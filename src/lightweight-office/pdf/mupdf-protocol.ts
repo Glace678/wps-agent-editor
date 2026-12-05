@@ -215,3 +215,66 @@ export type PdfWorkerFailure = {
 }
 
 export type PdfWorkerResponse = PdfWorkerSuccess | PdfWorkerFailure
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Only a matching operation may consume a worker response. Fail before passing
+ * invalid bytes or annotation lists on to the editor or the save pipeline. */
+export function isPdfWorkerResponse(value: unknown): value is PdfWorkerResponse {
+  return record(value) && typeof value.requestId === 'string' && typeof value.documentId === 'string'
+    && ((value.ok === true && 'result' in value) || (value.ok === false && record(value.error)
+      && typeof value.error.code === 'string' && typeof value.error.message === 'string'))
+}
+
+function textLine(value: unknown): boolean {
+  return record(value) && typeof value.text === 'string'
+    && [value.x, value.y, value.width, value.height].every(Number.isFinite)
+}
+
+function annotation(value: unknown): boolean {
+  if (!record(value) || typeof value.id !== 'string' || !Number.isInteger(value.pageIndex)
+      || !record(value.rect) || ![value.rect.x, value.rect.y, value.rect.width, value.rect.height].every(Number.isFinite)) return false
+  if (value.type === 'image') return ['image/jpeg', 'image/png', 'image/webp'].includes(String(value.mimeType))
+    && (value.previewPng === undefined || value.previewPng instanceof ArrayBuffer)
+  return value.type === 'text' && typeof value.text === 'string' && typeof value.underline === 'boolean'
+    && typeof value.color === 'string' && Number.isFinite(value.fontSize)
+    && record(value.font) && typeof value.font.fontId === 'string' && typeof value.font.familyName === 'string'
+    && Number.isInteger(value.font.faceIndex) && Number.isFinite(value.font.weight)
+    && (value.font.style === 'normal' || value.font.style === 'italic' || value.font.style === 'oblique')
+}
+
+export function isPdfMutationResult(value: unknown): value is PdfMutationResult {
+  return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
+    && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
+}
+
+function openResult(value: unknown): boolean {
+  return record(value) && ['encrypted', 'hasSignatures', 'canAnnotate', 'needsPassword'].every((key) => typeof value[key] === 'boolean')
+    && Array.isArray(value.pages) && value.pages.every((page: unknown) => record(page)
+      && Number.isInteger(page.index) && Number.isFinite(page.width) && Number.isFinite(page.height))
+    && isPdfMutationResult(value)
+}
+
+function hasHeader(value: unknown, bytes: readonly number[]): boolean {
+  if (!(value instanceof ArrayBuffer) || value.byteLength < bytes.length) return false
+  const header = new Uint8Array(value, 0, bytes.length)
+  return bytes.every((byte, index) => header[index] === byte)
+}
+
+export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): boolean {
+  switch (type) {
+    case 'open': return openResult(value)
+    case 'authenticate': return record(value) && (value.authenticated === false || (value.authenticated === true && openResult(value.document)))
+    case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
+      && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
+    case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+    case 'extractText': return typeof value === 'string'
+    case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
+      && value.lines.every(textLine) && Array.isArray(value.paragraphs) && value.paragraphs.every((paragraph: unknown) =>
+        record(paragraph) && textLine(paragraph) && Array.isArray(paragraph.lines) && paragraph.lines.every(textLine))
+    case 'close': return record(value) && value.closed === true
+    default: return isPdfMutationResult(value)
+  }
+}

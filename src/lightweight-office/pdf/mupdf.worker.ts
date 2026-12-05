@@ -31,6 +31,7 @@ import {
   WAE_METADATA_VERSION,
   WAE_NAME_PATTERN,
 } from './worker/wae-limits'
+import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 
 type MuPdfApi = typeof import('mupdf').default
@@ -92,14 +93,6 @@ function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike>): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer
-}
-
-function destroyObject(value: { destroy(): void } | null | undefined): void {
-  try {
-    value?.destroy()
-  } catch {
-    // MuPDF objects are explicitly released where practical; cleanup is best effort.
-  }
 }
 
 function disposeCurrent(): void {
@@ -184,14 +177,13 @@ function readWaeRecord(
   const match = WAE_NAME_PATTERN.exec(annotation.getName())
   if (!match) return null
 
-  const annotationObject = annotation.getObject()
   try {
-    const metadata = annotationObject.get('WAE')
-    if (!metadata.isDictionary()) return null
-    const versionObject = metadata.get('Version')
-    const kindObject = metadata.get('Kind')
-    const payloadObject = metadata.get('Payload')
-    try {
+    return withPdfHandles((own) => {
+      const metadata = own(own(annotation.getObject()).get('WAE'))
+      if (!metadata.isDictionary()) return null
+      const versionObject = own(metadata.get('Version'))
+      const kindObject = own(metadata.get('Kind'))
+      const payloadObject = own(metadata.get('Payload'))
       if (!versionObject.isNumber() || versionObject.asNumber() !== WAE_METADATA_VERSION) return null
       const kind = readPdfObjectString(kindObject)
       if (!kind || !payloadObject.isString()) return null
@@ -220,6 +212,8 @@ function readWaeRecord(
           firstLineIndent: typeof payload.firstLineIndent === 'number' && Number.isFinite(payload.firstLineIndent)
             && payload.firstLineIndent >= 0 ? payload.firstLineIndent : undefined,
           paragraph: payload.paragraph === true,
+          align: payload.align === 'right' || payload.align === 'center' || payload.align === 'left'
+            ? payload.align : undefined,
           underline: payload.underline === true,
           color,
         }
@@ -242,17 +236,12 @@ function readWaeRecord(
           const height = Math.max(1, annotationRect[3] - annotationRect[1])
           const scale = Math.min(2, 2048 / Math.max(width, height), Math.sqrt(4_000_000 / (width * height)))
           const pixmap = annotation.toPixmap(
-            mupdf.Matrix.scale(Math.max(scale, 0.1), Math.max(scale, 0.1)),
+            mupdf.Matrix.scale(scale, scale),
             mupdf.ColorSpace.DeviceRGB,
             true,
           )
           try {
-            const pngBuffer = pixmap.asPNG()
-            try {
-              result.previewPng = copyArrayBuffer(pngBuffer)
-            } finally {
-              destroyObject(pngBuffer as unknown as { destroy(): void })
-            }
+            result.previewPng = copyArrayBuffer(pixmap.asPNG())
           } finally {
             destroyObject(pixmap)
           }
@@ -260,16 +249,10 @@ function readWaeRecord(
         return result
       }
       return null
-    } finally {
-      destroyObject(versionObject)
-      destroyObject(kindObject)
-      destroyObject(payloadObject)
-      destroyObject(metadata)
-    }
+    })
   } catch {
+    // A non-WAE or unreadable annotation must still render as an ordinary PDF annotation.
     return null
-  } finally {
-    destroyObject(annotationObject)
   }
 }
 
@@ -278,13 +261,14 @@ function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
   for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
     try {
-      for (const annotation of page.getAnnotations()) {
-        try {
+      const annotations = page.getAnnotations()
+      try {
+        for (const annotation of annotations) {
           const record = readWaeRecord(page, pageIndex, annotation, true)
           if (record) records.push(record)
-        } finally {
-          destroyObject(annotation)
         }
+      } finally {
+        annotations.forEach(destroyObject)
       }
     } finally {
       destroyObject(page)
@@ -315,12 +299,11 @@ function hasSignatureFields(state: OpenDocumentState): boolean {
   for (let index = 0; index < state.document.countPages(); index += 1) {
     const page = state.document.loadPage(index)
     try {
-      for (const widget of page.getWidgets()) {
-        try {
-          if (widget.getFieldType() === 'signature') return true
-        } finally {
-          destroyObject(widget)
-        }
+      const widgets = page.getWidgets()
+      try {
+        if (widgets.some((widget) => widget.getFieldType() === 'signature')) return true
+      } finally {
+        widgets.forEach(destroyObject)
       }
     } finally {
       destroyObject(page)
@@ -378,12 +361,20 @@ function mutationTransfer(result: PdfMutationResult): Transferable[] {
 function findEditableAnnotation(state: OpenDocumentState, annotationId: string): LocatedAnnotation | null {
   for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
-    for (const annotation of page.getAnnotations()) {
-      const record = readWaeRecord(page, pageIndex, annotation, false)
-      if (record?.id === annotationId) return { page, annotation }
-      destroyObject(annotation)
+    let match: LocatedAnnotation['annotation'] | undefined
+    try {
+      const annotations = page.getAnnotations()
+      try {
+        match = annotations.find((annotation) => (
+          readWaeRecord(page, pageIndex, annotation, false)?.id === annotationId
+        ))
+        if (match) return { page, annotation: match }
+      } finally {
+        for (const annotation of annotations) if (annotation !== match) destroyObject(annotation)
+      }
+    } finally {
+      if (!match) destroyObject(page)
     }
-    destroyObject(page)
   }
   return null
 }
@@ -506,9 +497,6 @@ function writeMetadata(
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   record: PdfAnnotationRecord,
 ): void {
-  const metadata = state.document.newDictionary()
-  metadata.put('Version', WAE_METADATA_VERSION)
-  metadata.put('Kind', state.document.newName(record.type === 'text' ? 'Text' : 'Image'))
   const payload = record.type === 'text'
     ? record
     : {
@@ -518,13 +506,13 @@ function writeMetadata(
         rect: record.rect,
         mimeType: record.mimeType,
       }
-  metadata.put('Payload', state.document.newString(JSON.stringify(payload)))
-  const object = annotation.getObject()
-  try {
-    object.put('WAE', metadata)
-  } finally {
-    destroyObject(object)
-  }
+  withPdfHandles((own) => {
+    const metadata = own(state.document.newDictionary())
+    metadata.put('Version', own(state.document.newInteger(WAE_METADATA_VERSION)))
+    metadata.put('Kind', own(state.document.newName(record.type === 'text' ? 'Text' : 'Image')))
+    metadata.put('Payload', own(state.document.newString(JSON.stringify(payload))))
+    own(annotation.getObject()).put('WAE', metadata)
+  })
 }
 
 function applyTextAppearance(
@@ -540,10 +528,10 @@ function applyTextAppearance(
   const fontSize = Math.min(Math.max(record.fontSize, 0.1), 288)
   const color = colorComponents(record.color)
   const font = loadFont(state, record.font, fontData)
-  const displayList = new mupdf.DisplayList([0, 0, width, height])
-  const device = new mupdf.DisplayListDevice(displayList)
-  const clip = new mupdf.Path()
-  try {
+  withPdfHandles((own) => {
+    const displayList = own(new mupdf.DisplayList([0, 0, width, height]))
+    const device = own(new mupdf.DisplayListDevice(displayList))
+    const clip = own(new mupdf.Path())
     clip.rect(0, 0, width, height)
     device.clipPath(clip, false, mupdf.Matrix.identity)
     const padding = record.baseline === undefined ? Math.min(4, width / 8, height / 8) : 0
@@ -572,22 +560,19 @@ function applyTextAppearance(
         destroyObject(text)
       }
       if (record.underline && line) {
-        const path = new mupdf.Path()
-        const lineWidth = Math.max(0, Math.min(glyphAdvance(font, line, fontSize), width - padding - left))
-        path.moveTo(left, baseline + Math.max(1, fontSize * 0.08))
-        path.lineTo(left + lineWidth, baseline + Math.max(1, fontSize * 0.08))
-        const stroke = new mupdf.StrokeState({
-          lineCap: 'Butt',
-          lineJoin: 'Miter',
-          lineWidth: Math.max(0.6, fontSize / 18),
-          miterLimit: 10,
-        })
-        try {
+        withPdfHandles((ownLine) => {
+          const path = ownLine(new mupdf.Path())
+          const lineWidth = Math.max(0, Math.min(glyphAdvance(font, line, fontSize), width - padding - left))
+          path.moveTo(left, baseline + Math.max(1, fontSize * 0.08))
+          path.lineTo(left + lineWidth, baseline + Math.max(1, fontSize * 0.08))
+          const stroke = ownLine(new mupdf.StrokeState({
+            lineCap: 'Butt',
+            lineJoin: 'Miter',
+            lineWidth: Math.max(0.6, fontSize / 18),
+            miterLimit: 10,
+          }))
           device.strokePath(path, stroke, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, color, 1)
-        } finally {
-          destroyObject(stroke)
-          destroyObject(path)
-        }
+        })
       }
       baseline += lineHeight
     }
@@ -609,11 +594,7 @@ function applyTextAppearance(
       mupdf.Matrix.translate(rect[0], rect[1]),
       displayList,
     )
-  } finally {
-    destroyObject(clip)
-    destroyObject(device)
-    destroyObject(displayList)
-  }
+  })
 }
 
 function createImageAnnotation(
@@ -825,35 +806,28 @@ function renderPage(
     const scale = Math.min(requestedScale, pixelScale, sideScale)
     const matrix = rotationMatrix(rotation, scale)
     const transformedBounds = mupdf.Rect.transform(bounds, matrix)
-    const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, false)
-    const device = new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap)
-    try {
+    return withPdfHandles((own) => {
+      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, false))
+      const device = own(new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap))
       pixmap.clear(255)
       page.runPageContents(device, matrix)
-      for (const annotation of page.getAnnotations()) {
-        try {
+      const annotations = page.getAnnotations()
+      try {
+        for (const annotation of annotations) {
           if (!readWaeRecord(page, pageIndex, annotation, false)) annotation.run(device, matrix)
-        } finally {
-          destroyObject(annotation)
         }
+      } finally {
+        annotations.forEach(destroyObject)
       }
       page.runPageWidgets(device, matrix)
       device.close()
-      const pngBuffer = pixmap.asPNG()
-      try {
-        return {
-          pageIndex,
-          width: pixmap.getWidth(),
-          height: pixmap.getHeight(),
-          png: copyArrayBuffer(pngBuffer),
-        }
-      } finally {
-        destroyObject(pngBuffer as unknown as { destroy(): void })
+      return {
+        pageIndex,
+        width: pixmap.getWidth(),
+        height: pixmap.getHeight(),
+        png: copyArrayBuffer(pixmap.asPNG()),
       }
-    } finally {
-      destroyObject(device)
-      destroyObject(pixmap)
-    }
+    })
   } finally {
     destroyObject(page)
   }
@@ -876,6 +850,7 @@ function colorToHex(color: number[] | null | undefined): string | undefined {
 }
 
 interface ActiveTextLine {
+  truncated?: boolean
   bbox: [number, number, number, number]
   wmode: number
   horizontal: boolean
@@ -899,21 +874,17 @@ function textLayerForPage(
 ): PdfTextLayer {
   const page = state.document.loadPage(pageIndex)
   try {
-    const structuredText = page.toStructuredText({})
     const lines: PdfTextLine[] = []
     const paragraphs: PdfTextLayer['paragraphs'] = []
     const bounds = pageBounds(page)
     let blockStart = 0
     let active: ActiveTextLine | null = null
     let blockLineStart = 0
-    // walk 在整个 span 期间复用同一个 Font 对象，不能在 onChar 里提前销毁，
-    // 否则后续字符/行的取字会失效；统一在遍历结束后释放。
-    const seenFonts: InstanceType<typeof mupdf.Font>[] = []
     const finalizeLine = () => {
       if (!active) return
       const line = active
       active = null
-      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.wmode === 1 || !line.horizontal) return
+      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.wmode === 1 || !line.horizontal || line.truncated) return
       const text = line.text.trim()
       const [x0, y0, x1, y1] = line.bbox
       if (!text || x1 - x0 <= 0 || y1 - y0 <= 0) return
@@ -936,6 +907,7 @@ function textLayerForPage(
         color: line.color,
       })
     }
+    const structuredText = page.toStructuredText({})
     try {
       structuredText.walk({
         beginTextBlock() {
@@ -952,16 +924,22 @@ function textLayerForPage(
           }
         },
         onChar(c, origin, font, size, _quad, color) {
-          if (!active) return
-          if (active.text.length < MAX_TEXT_LINE_CHARS) active.text += c
-          if (!seenFonts.includes(font)) seenFonts.push(font)
-          if (active.fontFamily === undefined) {
-            active.fontFamily = stripSubsetFontPrefix(font.getName())
-            active.fontSize = size
-            active.baseline = origin[1] - active.bbox[1]
-            active.fontBold = font.isBold()
-            active.fontItalic = font.isItalic()
-            active.color = colorToHex(color)
+          // mupdf 1.28.1 creates and retains a distinct Font wrapper per glyph.
+          // Release it here, even when this line has been skipped.
+          try {
+            if (!active) return
+            if (active.text.length + c.length <= MAX_TEXT_LINE_CHARS) active.text += c
+            else active.truncated = true
+            if (active.fontFamily === undefined) {
+              active.fontFamily = stripSubsetFontPrefix(font.getName())
+              active.fontSize = size
+              active.baseline = origin[1] - active.bbox[1]
+              active.fontBold = font.isBold()
+              active.fontItalic = font.isItalic()
+              active.color = colorToHex(color)
+            }
+          } finally {
+            destroyObject(font)
           }
         },
         endLine() {
@@ -978,7 +956,6 @@ function textLayerForPage(
       })
       finalizeLine()
     } finally {
-      for (const font of seenFonts) destroyObject(font)
       destroyObject(structuredText)
     }
     return { pageIndex, lines, paragraphs }
@@ -1010,7 +987,8 @@ function saveDocument(state: OpenDocumentState): PdfSaveResult {
   // 会对每次改写报 “Can't alter an object other than in an operation”。
   // 用隐式操作：保存属于内部维护，不应进入用户的撤销栈。
   state.document.beginImplicitOperation()
-  let buffer: InstanceType<typeof mupdf.Buffer>
+  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+  let finished = false
   try {
     try {
       state.document.subsetFonts()
@@ -1029,15 +1007,13 @@ function saveDocument(state: OpenDocumentState): PdfSaveResult {
     if (buffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
     }
-  } catch (error) {
-    state.document.abandonOperation()
-    throw error
-  }
-  state.document.endOperation()
-  try {
-    return { data: copyArrayBuffer(buffer.asUint8Array()) }
+    const data = copyArrayBuffer(buffer.asUint8Array())
+    state.document.endOperation()
+    finished = true
+    return { data }
   } finally {
     destroyObject(buffer)
+    if (!finished) state.document.abandonOperation()
   }
 }
 
@@ -1055,17 +1031,19 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         error instanceof Error ? error.message : 'Could not open the PDF',
       )
     }
-    disposeCurrent()
-    current = {
-      documentId: request.documentId,
-      document,
-      encrypted: document.needsPassword()
-        || Boolean(document.getMetaData(mupdf.Document.META_ENCRYPTION)),
-      journalEnabled: false,
-      fonts: new Map(),
-    }
-    if (document.needsPassword()) {
-      const result: PdfOpenResult = {
+    // Construct *and inspect* the replacement before changing the active state.
+    // A later page/metadata error must not close an otherwise valid, dirty document.
+    try {
+      const needsPassword = document.needsPassword()
+      const encryption = needsPassword ? undefined : document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+      const next: OpenDocumentState = {
+        documentId: request.documentId,
+        document,
+        encrypted: needsPassword || Boolean(encryption && encryption !== 'none'),
+        journalEnabled: false,
+        fonts: new Map(),
+      }
+      const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
         encrypted: true,
         canAnnotate: false,
@@ -1075,10 +1053,14 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         canUndo: false,
         canRedo: false,
         dirty: false,
-      }
+      } : openResult(next)
+      disposeCurrent()
+      current = next
       return { result }
+    } catch (error) {
+      destroyObject(document)
+      throw error
     }
-    return { result: openResult(current) }
   }
 
   if (request.type === 'close') {
@@ -1093,7 +1075,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
 
   const state = requireDocument(request.documentId)
   if (request.type === 'authenticate') {
-    if (!state.document.needsPassword()) return { result: openResult(state) }
+    if (!state.document.needsPassword()) return { result: { authenticated: true, document: openResult(state) } }
     if (state.document.authenticatePassword(request.password) <= 0) {
       return { result: { authenticated: false } }
     }

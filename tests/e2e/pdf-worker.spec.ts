@@ -231,6 +231,7 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
     try {
       const disposeClient = () => client.dispose()
       const opened = await withTimeout('open', client.open(source), disposeClient)
+      const authentication = await withTimeout('authenticate open document', client.authenticate(''), disposeClient)
       const rendered = await withTimeout('render', client.render(0, 240, 0), disposeClient)
       const annotation = {
         id: crypto.randomUUID(),
@@ -238,6 +239,7 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
         pageIndex: 0,
         rect: { x: 0.1, y: 0.15, width: 0.45, height: 0.12 },
         text: 'Worker save round trip',
+        align: 'right' as const,
         font: {
           fontId: 'builtin:Helvetica',
           familyName: 'Helvetica',
@@ -298,6 +300,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
             ? reopened.annotations[0].text
             : null,
           reopenedDirty: reopened.dirty,
+          authenticated: authentication.authenticated,
+          authenticatedPages: authentication.document?.pages.length,
+          reopenedAlignment: reopened.annotations[0]?.type === 'text' ? reopened.annotations[0].align : undefined,
           coordinateErrors,
         }
       } finally {
@@ -327,6 +332,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
     redoCount: 1,
     savedHeader: '%PDF-',
     reopenedText: 'Worker save round trip',
+    authenticated: true,
+    authenticatedPages: 1,
+    reopenedAlignment: 'right',
     reopenedDirty: false,
   })
   expect(Math.max(...result.coordinateErrors)).toBeLessThan(1e-9)
