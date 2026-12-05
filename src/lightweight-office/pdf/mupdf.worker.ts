@@ -40,6 +40,7 @@ interface OpenDocumentState {
   documentId: string
   document: InstanceType<typeof mupdf.PDFDocument>
   encrypted: boolean
+  authenticated: boolean
   journalEnabled: boolean
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
 }
@@ -115,7 +116,7 @@ function requireDocument(documentId: string): OpenDocumentState {
 }
 
 function requireAuthenticated(state: OpenDocumentState): void {
-  if (state.document.needsPassword()) {
+  if (!state.authenticated) {
     throw new PdfWorkerError('password-required', 'The PDF password is required')
   }
 }
@@ -1040,6 +1041,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         documentId: request.documentId,
         document,
         encrypted: needsPassword || Boolean(encryption && encryption !== 'none'),
+        authenticated: !needsPassword,
         journalEnabled: false,
         fonts: new Map(),
       }
@@ -1075,10 +1077,13 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
 
   const state = requireDocument(request.documentId)
   if (request.type === 'authenticate') {
-    if (!state.document.needsPassword()) return { result: { authenticated: true, document: openResult(state) } }
+    if (state.authenticated) return { result: { authenticated: true, document: openResult(state) } }
     if (state.document.authenticatePassword(request.password) <= 0) {
       return { result: { authenticated: false } }
     }
+    // MuPDF's needsPassword() remains true for an encrypted file after a
+    // successful unlock. Retain that authorization only on this document.
+    state.authenticated = true
     return { result: { authenticated: true, document: openResult(state) } }
   }
 

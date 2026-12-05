@@ -270,13 +270,31 @@ assert.equal(pdfMessage('unsupported', 'conflict'), PDF_MESSAGES.en.conflict)
 
 async function productionWorkerRoundTrip(): Promise<void> {
   const module = await import('mupdf')
-  const pdf = new module.PDFDocument()
-  const bytes = withPdfHandles((own) => {
-    own(pdf)
-    const page = own(pdf.addPage([0, 0, 300, 400], 0, {}, ''))
+  const fixturePassword = 'local-pdf-fixture-password'
+  const longLine = 'A'.repeat(4_200)
+  const normalLine = 'Nearby line stays editable'
+  const makePdf = (options = '', text?: string) => withPdfHandles((own) => {
+    const pdf = own(new module.PDFDocument())
+    const font = text ? own(pdf.addSimpleFont(own(new module.Font('Helvetica')))) : undefined
+    const page = own(pdf.addPage(
+      [0, 0, text ? 2_200 : 300, 400],
+      0,
+      font ? { Font: { F1: font } } : {},
+      text ?? '',
+    ))
     pdf.insertPage(-1, page)
-    return Uint8Array.from(own(pdf.saveToBuffer('')).asUint8Array()).buffer
+    return Uint8Array.from(own(pdf.saveToBuffer(options)).asUint8Array()).buffer
   })
+  const bytes = makePdf()
+  const lockedBytes = makePdf(
+    `encrypt=aes-256,user-password=${fixturePassword},owner-password=local-pdf-owner-password`,
+  )
+  // A legal single line with over 4,096 characters, alongside ordinary editable text.
+  // Horizontal text scaling fits the entire line on the page rather than clipping it.
+  const longLineBytes = makePdf(
+    '',
+    `BT /F1 12 Tf 5 Tz 30 320 Td (${longLine}) Tj 100 Tz 0 -90 Td (${normalLine}) Tj ET`,
+  )
   const scope = new EventTarget()
   let acknowledgeClose: ((response: PdfWorkerResponse) => void) | undefined
   Object.assign(scope, {
@@ -313,18 +331,48 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(rendered.height, 200)
     assert.deepEqual([...new Uint8Array(rendered.png).slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
 
-    const undone = await deadline(client.undo(), 'undo annotation')
+    await assert.rejects(
+      deadline(client.open(new ArrayBuffer(0)), 'reject replacing dirty PDF with empty input'),
+      matchesCode('invalid-pdf'),
+    )
+    const undone = await deadline(client.undo(), 'undo edit after rejected open')
     assert.equal(undone.annotations.length, 0)
     assert.equal(undone.canRedo, true)
-    const redone = await deadline(client.redo(), 'redo annotation')
+    const redone = await deadline(client.redo(), 'redo edit after rejected open')
     assert.equal(redone.annotations[0]?.id, annotation.id)
-    const { data } = await deadline(client.save(), 'save real PDF')
+    const { data } = await deadline(client.save(), 'save current dirty PDF after rejected open')
     assert.equal(new TextDecoder().decode(data.slice(0, 5)), '%PDF-')
     const reopened = await deadline(client.open(data), 'reopen saved PDF')
     assert.match(JSON.stringify(reopened.annotations), /"align":"right"/)
     assert.equal(reopened.annotations[0]?.id, annotation.id)
+    assert.equal(reopened.annotations[0]?.type === 'text' && reopened.annotations[0].text, annotation.text)
     assert.equal(reopened.dirty, false)
     assert.equal(reopened.encrypted, false)
+
+    await deadline(client.open(longLineBytes), 'open long-line PDF')
+    const fullText = await deadline(client.extractText(), 'extract complete non-editable long line')
+    assert.ok(fullText.includes(longLine), 'the complete line remains in the underlying document')
+    const layer = await deadline(client.loadTextLayer(0), 'get editable text from the long-line PDF')
+    assert.deepEqual(layer.lines.map(({ text }) => text), [normalLine])
+    assert.deepEqual(layer.paragraphs.map(({ text }) => text), [normalLine])
+
+    const locked = await deadline(client.open(lockedBytes), 'open password-protected PDF')
+    assert.deepEqual(locked, {
+      needsPassword: true, encrypted: true, canAnnotate: false, hasSignatures: false,
+      pages: [], annotations: [], canUndo: false, canRedo: false, dirty: false,
+    })
+    await assert.rejects(deadline(client.extractText(), 'read locked PDF'), matchesCode('password-required'))
+    const badPassword = await deadline(client.authenticate('incorrect-fixture-password'), 'reject incorrect password')
+    assert.deepEqual(badPassword, { authenticated: false })
+    await assert.rejects(deadline(client.render(0, 150, 0), 'render locked PDF'), matchesCode('password-required'))
+    const unlocked = await deadline(client.authenticate(fixturePassword), 'unlock password-protected PDF')
+    assert.equal(unlocked.authenticated, true)
+    assert.equal(unlocked.document?.encrypted, true)
+    assert.equal(unlocked.document?.needsPassword, false)
+    assert.equal(unlocked.document?.pages.length, 1)
+    const unlockedPage = await deadline(client.render(0, 150, 0), 'render after authenticating')
+    assert.equal(unlockedPage.width, 150)
+    assert.equal(unlockedPage.height, 200)
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
