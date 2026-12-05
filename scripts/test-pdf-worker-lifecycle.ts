@@ -270,7 +270,8 @@ assert.equal(pdfMessage('unsupported', 'conflict'), PDF_MESSAGES.en.conflict)
 
 async function productionWorkerRoundTrip(): Promise<void> {
   const module = await import('mupdf')
-  const fixturePassword = 'local-pdf-fixture-password'
+  const fixturePassword = crypto.randomUUID()
+  const ownerPassword = crypto.randomUUID()
   const longLine = 'A'.repeat(4_200)
   const normalLine = 'Nearby line stays editable'
   const makePdf = (options = '', text?: string) => withPdfHandles((own) => {
@@ -287,7 +288,7 @@ async function productionWorkerRoundTrip(): Promise<void> {
   })
   const bytes = makePdf()
   const lockedBytes = makePdf(
-    `encrypt=aes-256,user-password=${fixturePassword},owner-password=local-pdf-owner-password`,
+    `encrypt=aes-256,user-password=${fixturePassword},owner-password=${ownerPassword}`,
   )
   // A legal single line with over 4,096 characters, alongside ordinary editable text.
   // Horizontal text scaling fits the entire line on the page rather than clipping it.
@@ -362,7 +363,7 @@ async function productionWorkerRoundTrip(): Promise<void> {
       pages: [], annotations: [], canUndo: false, canRedo: false, dirty: false,
     })
     await assert.rejects(deadline(client.extractText(), 'read locked PDF'), matchesCode('password-required'))
-    const badPassword = await deadline(client.authenticate('incorrect-fixture-password'), 'reject incorrect password')
+    const badPassword = await deadline(client.authenticate(crypto.randomUUID()), 'reject incorrect password')
     assert.deepEqual(badPassword, { authenticated: false })
     await assert.rejects(deadline(client.render(0, 150, 0), 'render locked PDF'), matchesCode('password-required'))
     const unlocked = await deadline(client.authenticate(fixturePassword), 'unlock password-protected PDF')
