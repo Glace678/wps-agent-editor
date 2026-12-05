@@ -19,6 +19,7 @@ async function installDesktopMock(
     const callbacks = new Map<number, (payload: unknown) => void>()
     let callbackId = 0
     let startupDrained = false
+    let saveAttempts = 0
     const invokedCommands: string[] = []
     const invokedMenuActions: string[] = []
     // D1: commands not whitelisted by this mock are recorded so tests can
@@ -62,7 +63,12 @@ async function installDesktopMock(
       if (command === 'app_menu_perform') return { success: true }
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
       if (command === 'files_list' || command === 'files_search') return []
-      if (command === 'files_get_recent') return []
+      if (command === 'files_get_recent') {
+        if (new URL(window.location.href).searchParams.get('session') === 'text') {
+          return [{ path: '/mock/first.txt', grantId: 'first-grant', name: 'first.txt', openedAt: 1_788_825_600_000 }]
+        }
+        return []
+      }
       if (command === 'files_session_load') {
         if (new URL(window.location.href).searchParams.get('session') === 'excel') {
           return {
@@ -108,6 +114,9 @@ async function installDesktopMock(
         return []
       }
       if (command === 'files_open') {
+        if (mockResponses.some(({ command }) => command === 'documents_save_text')) {
+          Object.assign(window, { __WAE_TEXT_SAVE_SETTLED__: true })
+        }
         return { path: '/mock/notes.txt', grantId: 'notes-grant', recent: [] }
       }
       if (command === 'files_stat') {
@@ -126,9 +135,18 @@ async function installDesktopMock(
         return new TextEncoder().encode('typed desktop bridge\n')
       }
       if (command === 'documents_save_text') {
+        saveAttempts += 1
+        if (saveAttempts === 1 && new URL(window.location.href).searchParams.get('saveFailure') === 'once') {
+          throw { code: 'io-error', message: 'Simulated disk write failure' }
+        }
         // Record the exact save payload (target path + content + encoding) so the
         // test can verify what the editor actually wrote, not just that it saved.
         (window as unknown as Record<string, unknown>).__WAE_SAVE_TEXT_CALL__ = args
+        if (new URL(window.location.href).searchParams.has('holdTextSave')) {
+          await new Promise<void>((resolve) => {
+            Object.assign(window, { __WAE_RELEASE_TEXT_SAVE__: resolve })
+          })
+        }
         return { success: true }
       }
       unknownCommands.push(command)
@@ -317,6 +335,88 @@ test('opens, edits, and saves a granted text startup file through typed commands
   expect(saveCall.text).toBe('changed through Tauri')
   expect(typeof saveCall.encoding).toBe('string')
   expect(saveCall.encoding.length).toBeGreaterThan(0)
+})
+
+test('does not rename or delete a recent file still open in a background tab', async ({ page }) => {
+  await page.goto('/?session=text')
+  const tabs = page.getByTestId('shell-document-tab-bar')
+  await expect(tabs.getByRole('tab').filter({ hasText: 'notes.txt' })).toHaveAttribute('aria-selected', 'true')
+  await page.getByRole('tab', { name: 'Recent', exact: true }).click()
+  const recent = page.getByRole('option').filter({ hasText: 'first.txt' })
+  for (const operation of ['rename', 'delete']) {
+    await recent.click({ button: 'right' })
+    await page.getByTestId(`recent-menu-${operation}`).click()
+    const notice = page.getByRole('dialog')
+    await expect(notice).toContainText('currently open in the editor')
+    await page.keyboard.press('Escape')
+    await expect(notice).toBeHidden()
+  }
+  await expect(tabs.getByRole('tab').filter({ hasText: 'first.txt' })).toHaveCount(1)
+})
+
+test('protects an unsaved draft when switching to another document tab', async ({ page }) => {
+  await page.goto('/?session=text')
+  const editor = page.getByTestId('text-editor-input')
+  const target = page.getByTestId('shell-document-tab-bar').getByRole('tab').filter({ hasText: 'first.txt' })
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('original unsaved notes')
+  await target.click()
+  const prompt = page.getByRole('dialog')
+  await expect(prompt).toContainText('notes.txt')
+  await page.keyboard.press('Escape')
+  await expect(prompt).toBeHidden()
+  await expect(editor).toHaveValue('original unsaved notes')
+  await expect(target).toHaveAttribute('aria-selected', 'false')
+
+  await target.click()
+  await expect(prompt).toBeVisible()
+  await page.keyboard.press('s')
+  await expect(prompt).toBeHidden()
+  await expect(target).toHaveAttribute('aria-selected', 'true')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  const saveCall = await page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__'))
+  expect(saveCall).toMatchObject({ path: '/mock/notes.txt', text: 'original unsaved notes' })
+})
+
+test('keeps a dirty tab open if its close-save fails and closes after a successful retry', async ({ page }) => {
+  await page.goto('/?session=text&saveFailure=once')
+  const editor = page.getByTestId('text-editor-input')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('draft that must survive a failed save')
+  await editor.press(process.platform === 'darwin' ? 'Meta+w' : 'Control+w')
+  const prompt = page.getByRole('dialog')
+  await expect(prompt).toBeVisible()
+  await page.keyboard.press('s')
+  await expect(prompt.getByRole('alert')).toBeVisible()
+  await expect(editor).toHaveValue('draft that must survive a failed save')
+  await expect(page.getByTestId('shell-document-tab-bar')).toContainText('notes.txt')
+
+  await page.keyboard.press('s')
+  await expect(prompt).toBeHidden()
+  await expect(page.getByTestId('shell-document-tab-bar')).not.toContainText('notes.txt')
+  const saveCall = await page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__'))
+  expect(saveCall).toMatchObject({ path: '/mock/notes.txt', text: 'draft that must survive a failed save' })
+})
+
+test('keeps newer Notepad edits dirty when a previous save finishes', async ({ page }) => {
+  await page.goto('/?startup=text&holdTextSave')
+  const editor = page.getByTestId('text-editor-input')
+  const tabBar = page.getByTestId('shell-document-tab-bar')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('First draft')
+  await editor.press(process.platform === 'darwin' ? 'Meta+s' : 'Control+s')
+  await expect.poll(() => page.evaluate(() =>
+    '__WAE_RELEASE_TEXT_SAVE__' in window)).toBe(true)
+  await editor.fill('New unsaved draft')
+  await page.evaluate(() => {
+    const windowWithSave = window as Window & { __WAE_RELEASE_TEXT_SAVE__?: () => void }
+    windowWithSave.__WAE_RELEASE_TEXT_SAVE__?.()
+  })
+  // Wait for the application to process the successful write and continue.
+  await expect.poll(() => page.evaluate(() =>
+    Reflect.get(window, '__WAE_TEXT_SAVE_SETTLED__'))).toBe(true)
+  await expect(editor).toHaveValue('New unsaved draft')
+  await expect(tabBar.locator('button[title^="Unsaved"]')).toHaveCount(1)
 })
 
 test('restores persisted folders and all document tabs through granted session paths', async ({ page }) => {

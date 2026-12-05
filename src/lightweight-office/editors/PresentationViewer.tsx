@@ -52,7 +52,7 @@ import type {
   PresentationEditResult,
 } from '@/types/presentation'
 import { documentBridge } from '../agent/document-bridge'
-import { getExtension, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
+import { getExtension, prepareCurrentPresentation, saveFileBuffer } from '../utils/file-io'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import {
   clearPresentationAnimations,
@@ -623,12 +623,12 @@ export function PresentationViewer({
           ? presentationBufferRef.current
           : null
         if (!buffer) {
-          const prepared = await readPresentationBuffer(filePath)
-          buffer = prepared.buffer
-          presentationBufferRef.current = buffer
-          presentationBufferFileRef.current = filePath
+          buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes, path) => {
+            presentationBufferRef.current = bytes
+            presentationBufferFileRef.current = path
+          })
         }
-        if (cancelled) return
+        if (!buffer || cancelled) return
         await nextViewer.open(buffer, {
           renderMode: 'slide',
           signal: abortController.signal,

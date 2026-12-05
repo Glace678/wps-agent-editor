@@ -153,7 +153,7 @@ async function main() {
   assert.equal(importedA2?.ct?.s?.[1]?.it, 1)
 
   const importedB2 = findCell(importedSheets[0], 1, 1)
-  assert.equal(importedB2?.f, 'SUM(1,2)')
+  assert.equal(importedB2?.f, '=SUM(1,2)')
   assert.equal(importedB2?.ct?.fa, '0.00')
   assert.equal(importedB2?.bg, '#FFF4F4')
 
