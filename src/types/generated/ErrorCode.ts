@@ -1,6 +1,7 @@
 // Generated from src-tauri/src/error.rs codes::ALL by scripts/generate-rust-types.mjs. Do not edit.
 export type ErrorCode =
   | 'access-denied'
+  | 'agent-collaboration-failed'
   | 'agent-command-timeout'
   | 'agent-model-required'
   | 'agent-run-expired'
@@ -60,6 +61,7 @@ export type ErrorCode =
   | 'provider-error'
   | 'provider-http-error'
   | 'provider-protocol-unsupported'
+  | 'provider-timeout'
   | 'pty-error'
   | 'pty-write-busy'
   | 'pty-write-timeout'

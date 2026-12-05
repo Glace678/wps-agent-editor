@@ -8,24 +8,9 @@ import type {
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 
-// Defensive replay guard for `agent-stream` frames. Frames are accumulated per
-// operationId: each frame carries an *incremental* content delta and the store
-// concatenates deltas into one event. If the upstream re-emits the exact same
-// delta (same runId + operationId + content) — e.g. on a listener resubscribe —
-// appending again would duplicate the streamed text. Track the last appended
-// delta per operation and skip an exact retransmission. The wire event has no
-// chunk/sequence id, so this is best-effort (flagged conditional in the review).
-const lastStreamDeltaByOperation = new Map<string, string>()
-
-function streamOperationKey(event: AgentCollaborationEvent): string {
-  return `${event.runId}|${event.operationId ?? ''}`
-}
-
-// wps_06 E1: stream placeholders are keyed per invocation (`inv:<agent>:
-// <token>`), while completions may still arrive addressed by the run id
-// (single-chat path / error results). Remembers the most recent invocation
-// key per (agent, runId) so such completions still land on the right bubble.
-const lastStreamKeyByRun = new Map<string, string>()
+// A run can invoke the same agent more than once. Keep every live key for
+// settlement, in recency order for the run-id-only completion fallback.
+const streamKeysByRun = new Map<string, Map<string, Set<string>>>()
 
 interface AgentState {
   agents: AgentConfig[]
@@ -100,8 +85,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       },
     })),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content) return {}
-    lastStreamKeyByRun.set(`${agentId}|${runId}`, streamKey)
+    if (!content) return state
+    const byAgent = streamKeysByRun.get(runId) ?? new Map<string, Set<string>>()
+    const keys = byAgent.get(agentId) ?? new Set<string>()
+    keys.delete(streamKey)
+    keys.add(streamKey)
+    byAgent.set(agentId, keys)
+    streamKeysByRun.set(runId, byAgent)
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -121,11 +111,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
     let index = current.findIndex((entry) => entry.streamingRunId === runIdOrKey)
-    // wps_06 E1: fall back to the latest invocation key of this (agent, run).
-    if (index < 0) {
-      const aliased = lastStreamKeyByRun.get(`${agentId}|${runIdOrKey}`)
-      if (aliased !== undefined) {
-        index = current.findIndex((entry) => entry.streamingRunId === aliased)
+    const byAgent = streamKeysByRun.get(runIdOrKey)
+    if (index < 0 && byAgent) {
+      // Fall back to the most recent *still-streaming* invocation of this agent.
+      const keys = [...(byAgent.get(agentId) ?? [])].reverse()
+      for (const key of keys) {
+        index = current.findIndex((entry) => entry.streamingRunId === key)
+        if (index >= 0) break
       }
     }
     // Carry the placeholder's stable id onto the completed bubble; mint one
@@ -144,38 +136,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { messages: { ...state.messages, [agentId]: next } }
   }),
   settleStreamingMessages: (runId, outcome) => set((state) => {
-    // Collect the stream keys recorded for the targeted run(s): the map is
-    // keyed `${agentId}|${runId}`.
-    const keysByAgent = new Map<string, Set<string>>()
-    for (const [mapKey, streamKey] of lastStreamKeyByRun) {
-      const separator = mapKey.indexOf('|')
-      const mappedAgentId = mapKey.slice(0, separator)
-      const mappedRunId = mapKey.slice(separator + 1)
-      if (runId !== null && mappedRunId !== runId) continue
-      let set = keysByAgent.get(mappedAgentId)
-      if (!set) {
-        set = new Set()
-        keysByAgent.set(mappedAgentId, set)
-      }
-      set.add(streamKey)
-    }
+    const keysByAgent = runId === null ? undefined : streamKeysByRun.get(runId)
+    if (runId === null) streamKeysByRun.clear()
+    else streamKeysByRun.delete(runId)
+
     const messages = { ...state.messages }
     let changed = false
-    for (const [agentId, keys] of keysByAgent) {
-      const current = messages[agentId]
-      if (!current) continue
+    for (const [agentId, current] of Object.entries(state.messages)) {
+      const keys = keysByAgent?.get(agentId)
+      if (runId !== null && !keys) continue
       const next: ChatMessage[] = []
       let agentChanged = false
       for (const message of current) {
-        if (message.streamingRunId && keys.has(message.streamingRunId)) {
-          agentChanged = true
-          // A cancelled bubble with no text never rendered real content.
-          if (outcome === 'cancelled' && message.content.trim() === '') {
-            continue
-          }
-          next.push({ ...message, streamingRunId: undefined })
-        } else {
+        if (message.streamingRunId === undefined || (runId !== null && !keys?.has(message.streamingRunId))) {
           next.push(message)
+          continue
+        }
+        agentChanged = true
+        // A cancelled bubble with no text never rendered real content.
+        if (outcome !== 'cancelled' || message.content.trim() !== '') {
+          next.push({ ...message, streamingRunId: undefined })
         }
       }
       if (agentChanged) {
@@ -183,38 +163,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         changed = true
       }
     }
-    // Also catch any streaming bubble whose runId mapping was never recorded
-    // (e.g. stream frames with an unparseable operationId) when a specific
-    // run settles, and always when settling every run.
-    for (const [agentId, current] of Object.entries(state.messages)) {
-      if (current.some((message) => message.streamingRunId !== undefined && !keysByAgent.get(agentId)?.has(message.streamingRunId))) {
-        const keys = keysByAgent.get(agentId)
-        const next: ChatMessage[] = []
-        let agentChanged = false
-        for (const message of current) {
-          const stray = message.streamingRunId !== undefined && (runId === null || !keys?.has(message.streamingRunId))
-          if (stray && runId === null) {
-            agentChanged = true
-            if (outcome === 'cancelled' && message.content.trim() === '') continue
-            next.push({ ...message, streamingRunId: undefined })
-          } else {
-            next.push(message)
-          }
-        }
-        if (agentChanged) {
-          messages[agentId] = next
-          changed = true
-        }
-      }
-    }
-    if (!changed) return {}
-    for (const [mapKey] of lastStreamKeyByRun) {
-      const separator = mapKey.indexOf('|')
-      if (runId === null || mapKey.slice(separator + 1) === runId) {
-        lastStreamKeyByRun.delete(mapKey)
-      }
-    }
-    return { messages }
+    return changed ? { messages } : state
   }),
   clearMessages: (agentId) =>
     set((state) => ({
@@ -306,13 +255,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const existing = collaborationEvents[duplicateIndex]
       if (event.type === 'agent-stream') {
         const delta = event.content ?? ''
-        const key = streamOperationKey(event)
-        // Skip an exact retransmission of the last delta instead of appending it
-        // a second time.
-        if (delta !== '' && lastStreamDeltaByOperation.get(key) === delta) {
-          return state
-        }
-        lastStreamDeltaByOperation.set(key, delta)
+        // The Tauri Channel delivers each indexed frame in order. Equal text
+        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
         collaborationEvents[duplicateIndex] = {
           ...existing,
           ...event,
@@ -329,18 +273,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
       return { collaborationEvents }
     }
-    if (event.type === 'agent-stream' && event.operationId) {
-      lastStreamDeltaByOperation.set(streamOperationKey(event), event.content ?? '')
-    }
     return {
       // wps_06 D2: bounded retention with protected run boundaries and an
       // inserted truncation marker instead of a silent blind slice.
       collaborationEvents: capCollaborationEvents([...state.collaborationEvents, event]),
     }
   }),
-  clearCollaborationEvents: () => {
-    lastStreamDeltaByOperation.clear()
-    lastStreamKeyByRun.clear()
-    return set({ collaborationEvents: [] })
-  },
+  clearCollaborationEvents: () => set({ collaborationEvents: [] }),
 }))

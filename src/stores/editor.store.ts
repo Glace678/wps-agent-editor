@@ -12,6 +12,39 @@ interface EditorState {
   setIsDirty: (v: boolean) => void
 }
 
+type NavigationGuard = (path: string | null, open: () => void) => boolean
+let navigationGuard: NavigationGuard | null = null
+const dirtyProbes = new Map<string, () => boolean>()
+
+/** Detect work not yet reported by an editor's asynchronous dirty callback. */
+export function registerDocumentDirtyProbe(path: string, probe: () => boolean): () => void {
+  dirtyProbes.set(path, probe)
+  return () => {
+    if (dirtyProbes.get(path) === probe) dirtyProbes.delete(path)
+  }
+}
+
+export function hasUnreportedDraft(path: string): boolean {
+  try {
+    return dirtyProbes.get(path)?.() ?? false
+  } catch (error) {
+    console.warn('[document-navigation] Could not verify whether the document is clean', error)
+    return true
+  }
+}
+
+export function registerDocumentNavigationGuard(guard: NavigationGuard): () => void {
+  navigationGuard = guard
+  return () => {
+    if (navigationGuard === guard) navigationGuard = null
+  }
+}
+
+/** Commit navigation already approved by the editor's close/save dialog. */
+export function commitDocumentNavigation(path: string | null, name?: string | null): void {
+  useEditorStore.setState({ currentFile: path, fileName: name ?? (path ? baseName(path) || null : null) })
+}
+
 export const useEditorStore = create<EditorState>((set) => ({
   currentFile: null,
   fileName: null,
@@ -20,8 +53,11 @@ export const useEditorStore = create<EditorState>((set) => ({
 
   // wps_09 C-3: reuse the shared baseName (handles trailing separators and
   // mixed slash styles consistently with the rest of the frontend).
-  setCurrentFile: (path, name) =>
-    set({ currentFile: path, fileName: name ?? (path ? baseName(path) || null : null) }),
+  setCurrentFile: (path, name) => {
+    const open = () => commitDocumentNavigation(path, name)
+    if (useEditorStore.getState().currentFile !== path && navigationGuard?.(path, open)) return
+    open()
+  },
   setEditorReady: (v) => set({ editorReady: v }),
   setIsDirty: (v) => set({ isDirty: v }),
 }))

@@ -381,47 +381,66 @@ export function CodeEditor({
       setStatus(t('codeEditor.debugUnsupported'))
       return
     }
+    const sessionId = crypto.randomUUID()
+    if (!useDebugStore.getState().beginSession(sessionId, filePath)) return
+    usePanelStore.getState().openTab('debug-console')
+    setStatus(t('codeEditor.debugStarting'))
     try {
       await saveCurrent()
+      if (useDebugStore.getState().sessionId !== sessionId) {
+        useDebugStore.getState().finishStarting(sessionId, { ok: false })
+        return
+      }
       const breakpoints = (useDebugStore.getState().breakpoints[filePath] ?? []).map((line) => ({ file: filePath, line }))
-      useDebugStore.getState().setStatus('starting')
-      usePanelStore.getState().openTab('debug-console')
-      setStatus(t('codeEditor.debugStarting'))
-      const sessionId = crypto.randomUUID()
       const result = await desktopApi.process.debugStart(
         sessionId,
         filePath,
         breakpoints,
-        (event) => handleDebugEvent(event),
+        (event) => {
+          if (useDebugStore.getState().sessionId !== sessionId) return
+          handleDebugEvent(sessionId, event)
+          if (event.event === 'exit') setStatus(t('codeEditor.debugSessionEnded'))
+        },
       )
+      if (!useDebugStore.getState().finishStarting(sessionId, result)) {
+        // A Stop during native startup may arrive before the process has
+        // been registered. Retry by its exact id once the start settles.
+        if (result.ok) {
+          await desktopApi.process.debugStop(sessionId).catch((error) => {
+            console.warn('[CodeEditor] Could not clean up a superseded debug session', error)
+          })
+        }
+        return
+      }
       if (result.ok) {
-        useDebugStore.getState().startSession(result.sessionId ?? sessionId, filePath, result.kind ?? 'node')
-        setStatus(t('codeEditor.debugRunning'))
-      } else if (result.error === 'unsupported') {
-        useDebugStore.getState().endSession()
-        setStatus(t('codeEditor.debugUnsupported'))
+        if (useDebugStore.getState().status === 'running') setStatus(t('codeEditor.debugRunning'))
       } else {
-        useDebugStore.getState().endSession()
-        setStatus(t('codeEditor.debugStartFailed'))
+        setStatus(t(result.error === 'unsupported' ? 'codeEditor.debugUnsupported' : 'codeEditor.debugStartFailed'))
       }
     } catch (error) {
-      // A rejected debugStart must not leave the session stuck in "starting".
       console.error('[CodeEditor] debugStart failed', error)
-      useDebugStore.getState().endSession()
-      setStatus(t('codeEditor.debugStartFailed'))
+      if (useDebugStore.getState().finishStarting(sessionId, { ok: false })) {
+        setStatus(t('codeEditor.debugStartFailed'))
+      }
     }
   }, [debuggable, filePath, saveCurrent, t])
 
   const stopDebug = useCallback(() => {
     const sessionId = useDebugStore.getState().sessionId
-    if (sessionId) void desktopApi.process.debugStop(sessionId)
+    if (sessionId) void desktopApi.process.debugStop(sessionId).catch((error) => {
+      console.warn('[CodeEditor] Could not stop debug session', error)
+    })
     useDebugStore.getState().endSession()
     setStatus(t('codeEditor.debugSessionEnded'))
   }, [t])
 
   const debugCommand = useCallback((command: DebugCommand) => {
     const sessionId = useDebugStore.getState().sessionId
-    if (sessionId) void desktopApi.process.debugCommand(sessionId, command)
+    if (sessionId && useDebugStore.getState().status !== 'starting') {
+      void desktopApi.process.debugCommand(sessionId, command).catch((error) => {
+        console.warn('[CodeEditor] Debugger rejected a command', error)
+      })
+    }
   }, [])
 
   const toggleDebug = useCallback(() => {

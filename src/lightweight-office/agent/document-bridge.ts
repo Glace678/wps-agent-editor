@@ -9,6 +9,7 @@ import type {
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
 import { errorMessage } from '@/platform/app-error'
+import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
 import { escapeHtmlText } from '../editors/notepad-tables'
 
@@ -54,7 +55,20 @@ const state: BridgeState = {
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
 const operationQueue = new LiveOperationQueue()
+// Run targets outlive the editor adapter. Closing or switching the editor is
+// not permission to bind a running conversation to a different document.
+const runTargets = new Map<string, string | null>()
 const runRevisions = new Map<string, number>()
+let documentGeneration = 0
+
+function changeIdentity(kind: DocKind, filePath: string | null): void {
+  if (state.kind === kind && state.filePath === filePath) return
+  documentGeneration += 1
+  state.revision = 0
+  pendingAgentEcho = false
+  if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
+  pendingEchoTimer = null
+}
 let suppressUserRevision = false
 // One-shot absorption of the async editor update that the agent's own mutation
 // provokes. A fixed wall-clock grace window would also swallow genuine user
@@ -119,42 +133,42 @@ function positionForCommand(command: AgentEditCommand): DocumentPosition | undef
 
 export const documentBridge = {
   setWord(superdoc: SuperDocInstance | null, filePath: string) {
+    changeIdentity('word', filePath)
     state.kind = 'word'
     state.filePath = filePath
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
+    changeIdentity('excel', filePath)
     state.kind = 'excel'
     state.filePath = filePath
     state.workbook = workbook
     state.superdoc = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setPdf(text: string, filePath: string) {
+    changeIdentity('pdf', filePath)
     state.kind = 'pdf'
     state.filePath = filePath
     state.pdfText = text
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setPlainText(text: string, filePath: string, source: 'user' | 'system' = 'user') {
     const sameDocument = state.kind === 'text' && state.filePath === filePath
+    changeIdentity('text', filePath)
     state.kind = 'text'
     state.filePath = filePath
     state.plainText = text
     state.superdoc = null
     state.workbook = null
     if (!sameDocument) state.codeEditor = null
-    if (!sameDocument) state.revision = 0
     if (sameDocument && source === 'user' && !suppressUserRevision) {
       state.revision += 1
       emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
@@ -166,14 +180,13 @@ export const documentBridge = {
   },
 
   setCodeEditor(editor: CodeEditorAdapter, filePath: string): void {
-    const sameDocument = state.kind === 'text' && state.filePath === filePath
+    changeIdentity('text', filePath)
     state.kind = 'text'
     state.filePath = filePath
     state.codeEditor = editor
     state.superdoc = null
     state.workbook = null
     state.plainText = editor.getValue()
-    if (!sameDocument) state.revision = 0
     notifyPlainTextListeners()
   },
 
@@ -188,6 +201,7 @@ export const documentBridge = {
   },
 
   clear() {
+    changeIdentity('none', null)
     state.kind = 'none'
     state.filePath = null
     state.superdoc = null
@@ -195,25 +209,41 @@ export const documentBridge = {
     state.codeEditor = null
     state.pdfText = ''
     state.plainText = ''
-    state.revision = 0
-    runRevisions.clear()
-    pendingAgentEcho = false
-    if (pendingEchoTimer !== null) {
-      clearTimeout(pendingEchoTimer)
-      pendingEchoTimer = null
-    }
+  },
+
+  beginRun(runId: string, filePath: string | null): void {
+    runTargets.set(runId, filePath)
+    runRevisions.delete(runId)
+  },
+
+  endRun(runId: string): void {
+    // A queued callback must not resurrect an already settled run.
+    operationQueue.cancelRun(runId)
+    runTargets.delete(runId)
+    runRevisions.delete(runId)
   },
 
   getState() {
     return { ...state }
   },
 
-  async execute(command: AgentEditCommand): Promise<DocumentOperationResult | unknown> {
+  async execute(
+    command: AgentEditCommand,
+    isSelected: (path: string) => boolean = () => true,
+  ): Promise<DocumentOperationResult | unknown> {
     const operationId = command.operationId ?? crypto.randomUUID()
     const operation = { ...command, operationId }
+    const generation = documentGeneration
+    const runId = operation.runId
+    const target = runId && runTargets.has(runId) ? runTargets.get(runId) : state.filePath
+    const stillCurrent = () =>
+      generation === documentGeneration
+      && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
+    const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
     return operationQueue.enqueue(
       { operationId, runId: command.runId },
       async () => {
+        if (!stillCurrent()) return stale()
         const expectedRevision = operation.runId
           ? runRevisions.get(operation.runId) ?? operation.baseRevision
           : operation.baseRevision
@@ -232,9 +262,13 @@ export const documentBridge = {
           baseRevision: state.revision,
           position: positionForCommand(operation),
         })
+        let appliedMutation = false
         try {
-          suppressUserRevision = true
+          // A listener can switch tabs synchronously while handling preparation.
+          if (!stillCurrent()) return stale()
+          suppressUserRevision = operation.action !== 'readDocument'
           const result = await executeVisibleCommand(operation)
+          if (!stillCurrent()) return stale()
           const normalized = (result && typeof result === 'object')
             ? result as DocumentOperationResult
             : { success: true, result } as DocumentOperationResult
@@ -242,22 +276,25 @@ export const documentBridge = {
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
-          const changesDocument = operation.action !== 'readDocument'
-          if (changesDocument) state.revision += 1
+          appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
+          if (appliedMutation) state.revision += 1
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
             position: positionForCommand(operation),
           })
-          if (changesDocument) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-          if (operation.runId) runRevisions.set(operation.runId, state.revision)
+          if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
+          if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
+            runRevisions.set(operation.runId, state.revision)
+          }
           return { ...normalized, operationId, revision: state.revision }
         } catch (error) {
+          if (!stillCurrent()) return stale()
           const message = errorMessage(error)
           emitDocumentEvent('operation-rejected', operation, { message })
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
           suppressUserRevision = false
-          if (operation.action !== 'readDocument') {
+          if (appliedMutation && stillCurrent()) {
             // Arm one-shot absorption for the echo update our own mutation fires.
             pendingAgentEcho = true
             if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
@@ -456,7 +493,7 @@ async function insertWordText(text: string, append: boolean): Promise<unknown> {
       ? `${before}${before.endsWith('\n') || !before ? '' : '\n'}${text}`
       : `${before}${text}`
     if (state.plainText !== before) notifyPlainTextListeners()
-    return { success: true, kind: 'text', content: state.plainText }
+    return { success: true, kind: 'text', content: state.plainText, changed: state.plainText !== before }
   }
 
   const editor = state.superdoc?.activeEditor as any
@@ -481,7 +518,7 @@ async function replaceWordText(search: string, replace: string, all?: boolean): 
   if (!search) return { success: false, error: 'Empty search' }
   if (state.kind === 'text') {
     const before = state.plainText
-    state.plainText = all ? before.split(search).join(replace) : before.replace(search, replace)
+    state.plainText = all ? before.split(search).join(replace) : before.replace(search, () => replace)
     const changed = before !== state.plainText
     if (changed) notifyPlainTextListeners()
     return { success: true, kind: 'text', replaced: search, changed, content: state.plainText }
@@ -532,18 +569,15 @@ async function readDocument(): Promise<unknown> {
     state.workbook !== snapshot.workbook
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
+    const doc = (snapshot.superdoc?.activeEditor as any)?.state?.doc
+    // Live content is authoritative, even when empty or the disk file moved.
+    if (doc) return { success: true, content: doc.textContent ?? '' }
     const { default: mammoth } = await import('mammoth')
     const arrayBuffer = await readFileBuffer(snapshot.filePath)
     const result = await mammoth.extractRawText({ arrayBuffer })
     if (identityStale()) {
       return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
     }
-    const doc = (state.superdoc?.activeEditor as any)?.state?.doc
-    // A live editor means the on-screen content is authoritative. Return it even
-    // when it is empty (textContent === ''); do NOT fall back to the on-disk
-    // mammoth text, which would be stale. Only when there is no live editor do we
-    // use the parsed disk content.
-    if (doc) return { success: true, content: doc.textContent ?? '' }
     return { success: true, content: result.value }
   }
   if (state.kind === 'excel' && state.workbook) {
