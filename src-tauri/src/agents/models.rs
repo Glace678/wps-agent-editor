@@ -175,9 +175,7 @@ impl AgentCacheUsage {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
-        self.reasoning_tokens = self
-            .reasoning_tokens
-            .saturating_add(other.reasoning_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
         self.refresh_hit_rate();
     }

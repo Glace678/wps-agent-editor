@@ -1,11 +1,10 @@
 use crate::{
-    error::{AppError, AppResult},
+    error::{codes, AppError, AppResult},
     providers::{
-        sse_limits::{bounded_sse_bytes, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
+        sse_limits::{SseEvent, SseFrames, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
         store::{ProviderProtocol, ProviderStore},
     },
 };
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{
     header::{CONTENT_LENGTH, CONTENT_TYPE},
@@ -281,9 +280,7 @@ async fn complete_openai(
                 payload = Some(value);
                 break;
             }
-            Err(error)
-                if include_stream_options && error_rejects_stream_options(&error) =>
-            {
+            Err(error) if include_stream_options && error_rejects_stream_options(&error) => {
                 log::warn!(
                     "provider rejected stream_options with HTTP 400; retrying without it: {error}"
                 );
@@ -291,8 +288,8 @@ async fn complete_openai(
             Err(error) => return Err(error),
         }
     }
-    let payload = payload
-        .expect("the request loop either sets a payload or returns the last error");
+    let payload =
+        payload.expect("the request loop either sets a payload or returns the last error");
     let (text, usage) = match payload {
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
@@ -509,7 +506,7 @@ async fn send_provider_payload(
         response = request.send() => response?,
         _ = tokio::time::sleep(RESPONSE_HEADERS_TIMEOUT) => {
             return Err(AppError::new(
-                "provider-timeout",
+                codes::PROVIDER_TIMEOUT,
                 "The provider did not return response headers in time",
             ));
         }
@@ -551,45 +548,27 @@ async fn send_provider_payload(
         return Ok(ProviderPayload::Json(value));
     }
 
-    // Byte-level frame cap while the body streams (wps_06 N-5).
-    let mut stream = bounded_sse_bytes(response).eventsource();
+    let mut stream = response.bytes_stream();
+    let mut frames = SseFrames::default();
     let mut events = Vec::new();
     let mut total_bytes = 0usize;
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(cancelled_error()),
-            next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
-                return Err(AppError::new(
-                    "provider-timeout",
-                    "The provider connection timed out while waiting for the next SSE event",
-                ));
-            }
-        };
-        let Some(event) = next else { break };
-        let event = event.map_err(|error| {
-            AppError::new(
-                "invalid-sse",
-                format!("Provider returned an invalid SSE stream: {error}"),
-            )
-        })?;
+    let mut accept = |event: SseEvent| -> AppResult<bool> {
         if event.data.trim() == "[DONE]" {
-            break;
+            return Ok(false);
         }
         total_bytes = total_bytes.saturating_add(event.data.len());
         if total_bytes > MAX_PROVIDER_BODY_BYTES || events.len() >= MAX_SSE_EVENTS {
             return Err(AppError::new(
-                "response-too-large",
+                codes::RESPONSE_TOO_LARGE,
                 "Provider SSE response exceeded its bounded event limit",
             ));
         }
         if event.data.trim().is_empty() {
-            continue;
+            return Ok(true);
         }
         let value = serde_json::from_str::<Value>(&event.data).map_err(|error| {
             AppError::new(
-                "invalid-provider-response",
+                codes::INVALID_PROVIDER_RESPONSE,
                 format!("Provider returned invalid SSE JSON: {error}"),
             )
         })?;
@@ -597,6 +576,39 @@ async fn send_provider_payload(
             observer(&event.event, &value)?;
         }
         events.push((event.event, value));
+        Ok(true)
+    };
+    let frame_error = |error| {
+        AppError::new(
+            codes::INVALID_SSE,
+            format!("Provider returned an invalid SSE stream: {error}"),
+        )
+    };
+    'stream: loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(cancelled_error()),
+            next = stream.next() => next,
+            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
+                return Err(AppError::new(
+                    codes::PROVIDER_TIMEOUT,
+                    "The provider connection timed out while waiting for the next SSE chunk",
+                ));
+            }
+        };
+        let Some(chunk) = next else {
+            if let Some(event) = frames.finish().map_err(frame_error)? {
+                accept(event)?;
+            }
+            break;
+        };
+        let chunk = chunk.map_err(|error| frame_error(std::io::Error::other(error)))?;
+        let mut bytes = chunk.as_ref();
+        while let Some(event) = frames.next(&mut bytes).map_err(frame_error)? {
+            if !accept(event)? {
+                break 'stream;
+            }
+        }
     }
     Ok(ProviderPayload::Events(events))
 }
@@ -646,7 +658,7 @@ async fn read_limited_body(
             next = stream.next() => next,
             _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
                 return Err(AppError::new(
-                    "provider-timeout",
+                    codes::PROVIDER_TIMEOUT,
                     "The provider connection timed out while sending the response body",
                 ));
             }
@@ -997,9 +1009,7 @@ fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &Value) {
             .max(usage.prompt_tokens.saturating_sub(usage.cache_read_tokens));
     }
     if usage.total_tokens == 0 {
-        usage.total_tokens = usage
-            .prompt_tokens
-            .saturating_add(usage.completion_tokens);
+        usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
     }
     usage.refresh_hit_rate();
 }
@@ -1053,11 +1063,8 @@ fn google_usage(value: Option<&Value>) -> AgentCacheUsage {
         cache_write_tokens: 0,
         completion_tokens: completion,
         reasoning_tokens: reasoning,
-        total_tokens: uint(value.get("totalTokenCount")).unwrap_or_else(|| {
-            prompt
-                .saturating_add(completion)
-                .saturating_add(reasoning)
-        }),
+        total_tokens: uint(value.get("totalTokenCount"))
+            .unwrap_or_else(|| prompt.saturating_add(completion).saturating_add(reasoning)),
         hit_rate: 0.0,
     };
     usage.refresh_hit_rate();
@@ -1300,6 +1307,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.text, "hello");
+        assert_eq!(result.usage.total_tokens, 6);
+    }
+
+    #[tokio::test]
+    async fn retains_last_delta_and_usage_when_provider_ends_without_a_separator() {
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"🌍\"}}],",
+            "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}",
+        );
+        let address = serve_once(response.as_bytes(), None);
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+        store
+            .set_base_url("ollama", &format!("http://{address}/v1"))
+            .unwrap();
+        let result = complete(
+            &store,
+            &test_agent(),
+            &[ProviderMessage {
+                role: "user".to_owned(),
+                content: "hi".to_owned(),
+            }],
+            "conversation",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.text, "你好🌍");
         assert_eq!(result.usage.total_tokens, 6);
     }
 

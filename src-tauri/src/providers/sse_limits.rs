@@ -1,139 +1,203 @@
-//! Shared bounds for provider Server-Sent-Events streams (wps_06 A1/N-5).
-//!
-//! * [`bounded_sse_bytes`] enforces a byte budget on an event frame while the
-//!   bytes are still streaming — before the eventsource parser accumulates
-//!   them — so a frame without a terminating blank line cannot grow without
-//!   bound.
-//! * [`SSE_IDLE_TIMEOUT`] bounds the gap between chunks (a stalled
-//!   connection), replacing the shared client's old *total* timeout that
-//!   killed legitimate long agent runs.
+//! Byte-oriented framing for bounded provider Server-Sent Events.
 
-use bytes::Bytes;
-use futures_util::{future, stream::StreamExt, Stream};
-use reqwest::Response;
-use std::time::Duration;
+use std::{io, time::Duration};
 
-/// Max bytes buffered while assembling ONE SSE event frame (from its first
-/// field line to the terminating blank line).
-pub(crate) const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
-
-/// No data for this long means the connection stalled. A long agent run still
-/// emits chunks frequently; only the silence between them is bounded.
+const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Waiting for the response headers themselves (connect succeeded but the
-/// server never sent a status line).
 pub(crate) const RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Wrap a response body so reading stops as soon as one event frame exceeds
-/// [`MAX_SSE_FRAME_BYTES`]. The returned stream plugs directly into
-/// `.eventsource()`.
-pub(crate) fn bounded_sse_bytes(
-    response: Response,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
-    response
-        .bytes_stream()
-        .scan(FrameBudget::default(), |budget, chunk| {
-            let item = match chunk {
-                Ok(bytes) => match budget.note_bytes(&bytes) {
-                    Ok(()) => Some(Ok(bytes)),
-                    Err(error) => Some(Err(error)),
-                },
-                Err(error) => Some(Err(std::io::Error::other(error))),
-            };
-            future::ready(item)
-        })
+pub(crate) struct SseEvent {
+    pub(crate) event: String,
+    pub(crate) data: String,
 }
 
-/// Rolling counter of bytes in the current event frame.
-#[derive(Debug, Default)]
-struct FrameBudget {
-    /// Bytes accumulated in the frame since its last blank-line terminator.
-    frame: usize,
-    /// Content bytes on the line currently being read.
-    line: usize,
-    /// A lone `\r` at the start of the current line (CRLF candidate).
-    lone_cr: bool,
+#[derive(Default)]
+pub(crate) struct SseFrames {
+    line: Vec<u8>,
+    frame_bytes: usize,
+    skip_lf: bool,
+    started: bool,
+    event: String,
+    data: String,
 }
 
-impl FrameBudget {
-    fn note_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        for &byte in bytes {
-            match byte {
-                b'\n' => {
-                    if self.line == 0 {
-                        // Empty line: blank-line terminator, the next event starts.
-                        self.frame = 0;
-                    } else {
-                        self.frame = self.frame.saturating_add(self.line + 1);
-                    }
-                    self.line = 0;
-                    self.lone_cr = false;
-                    if self.frame > MAX_SSE_FRAME_BYTES {
-                        return Err(frame_too_large());
-                    }
+impl SseFrames {
+    /// Return a complete event, leaving the unconsumed part of the chunk for the
+    /// next call. CR, LF and CRLF may each cross transport chunk boundaries.
+    pub(crate) fn next(&mut self, bytes: &mut &[u8]) -> io::Result<Option<SseEvent>> {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            *bytes = rest;
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                // Account for CRLF on a nonblank line as two wire bytes.
+                if self.frame_bytes != 0 {
+                    self.count_byte()?;
                 }
-                b'\r' if self.line == 0 && !self.lone_cr => self.lone_cr = true,
-                _ => {
-                    if self.lone_cr {
-                        // The \r was not followed by \n: count it as content.
-                        self.line += 1;
-                        self.lone_cr = false;
-                    }
-                    self.line += 1;
-                    if self.frame.saturating_add(self.line) > MAX_SSE_FRAME_BYTES {
-                        return Err(frame_too_large());
-                    }
-                }
+                continue;
             }
+            if byte == b'\r' || byte == b'\n' {
+                self.skip_lf = byte == b'\r';
+                if !self.line.is_empty() {
+                    self.count_byte()?;
+                }
+                if let Some(event) = self.finish_line()? {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            self.count_byte()?;
+            self.line.push(byte);
         }
+        Ok(None)
+    }
+
+    /// A clean EOF can finish a provider's final JSON event even when the
+    /// provider omitted its blank separator. Transport errors never flush.
+    pub(crate) fn finish(&mut self) -> io::Result<Option<SseEvent>> {
+        if self.line.is_empty() {
+            return Ok(self.dispatch());
+        }
+        Ok(self.finish_line()?.or_else(|| self.dispatch()))
+    }
+
+    fn count_byte(&mut self) -> io::Result<()> {
+        if self.frame_bytes == MAX_SSE_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSE frame exceeded its byte limit",
+            ));
+        }
+        self.frame_bytes += 1;
         Ok(())
     }
-}
 
-fn frame_too_large() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("SSE event frame exceeded the {MAX_SSE_FRAME_BYTES}-byte limit"),
-    )
+    fn finish_line(&mut self) -> io::Result<Option<SseEvent>> {
+        let line = std::str::from_utf8(&self.line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let line = if std::mem::replace(&mut self.started, true) {
+            line
+        } else {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        };
+        if line.is_empty() {
+            self.line.clear();
+            self.frame_bytes = 0;
+            return Ok(self.dispatch());
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => {
+                self.event.clear();
+                self.event.push_str(value);
+            }
+            "data" => {
+                self.data.push_str(value);
+                self.data.push('\n');
+            }
+            _ => {}
+        }
+        self.line.clear();
+        Ok(None)
+    }
+
+    fn dispatch(&mut self) -> Option<SseEvent> {
+        let event = std::mem::take(&mut self.event);
+        self.data.pop()?;
+        Some(SseEvent {
+            event: if event.is_empty() {
+                "message".to_owned()
+            } else {
+                event
+            },
+            data: std::mem::take(&mut self.data),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn budget_for(bytes: &[u8]) -> std::io::Result<FrameBudget> {
-        let mut budget = FrameBudget::default();
-        budget.note_bytes(bytes)?;
-        Ok(budget)
+    fn check_frame_restart(mut bytes: &[u8], remaining: usize) {
+        let mut frames = SseFrames::default();
+        assert_eq!(frames.next(&mut bytes).unwrap().unwrap().data, "hello");
+        assert!(frames.next(&mut bytes).unwrap().is_none());
+        assert_eq!(frames.frame_bytes, remaining);
     }
 
     #[test]
     fn blank_lines_reset_the_frame_budget() {
-        let budget = budget_for(b"data: hello\n\ndata: world\n").unwrap();
-        assert_eq!(budget.frame, "data: world\n".len());
+        check_frame_restart(b"data: hello\n\ndata: world\n", b"data: world\n".len());
     }
 
     #[test]
     fn crlf_blank_lines_are_recognised() {
-        let budget = budget_for(b"data: a\r\n\r\ndata: b\r\n").unwrap();
-        assert_eq!(budget.frame, "data: b\r\n".len());
+        check_frame_restart(
+            b"data: hello\r\n\r\ndata: world\r\n",
+            b"data: world\r\n".len(),
+        );
     }
 
     #[test]
     fn unterminated_oversized_frame_is_rejected() {
         let bytes = vec![b'x'; MAX_SSE_FRAME_BYTES + 1];
-        assert_eq!(
-            budget_for(&bytes).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
-        );
+        let error = SseFrames::default()
+            .next(&mut bytes.as_slice())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn multiple_lines_accumulate_until_the_blank_terminator() {
-        let err = budget_for(b"data: x\ndata: y\n\n").unwrap();
-        assert_eq!(err.frame, 0, "blank line reset after the event");
-        let growing = budget_for(b"data: x\ndata: y\n").unwrap();
-        assert_eq!(growing.frame, "data: x\ndata: y\n".len());
+        let input = b"data: x\ndata: y\n";
+        let mut frames = SseFrames::default();
+        assert!(frames.next(&mut input.as_slice()).unwrap().is_none());
+        assert_eq!(frames.frame_bytes, input.len());
+        assert_eq!(
+            frames.next(&mut b"\n".as_slice()).unwrap().unwrap().data,
+            "x\ny"
+        );
+        assert_eq!(frames.frame_bytes, 0);
+    }
+
+    #[test]
+    fn preserves_multibyte_crlf_and_multiline_data_at_every_chunk_boundary() {
+        let wire = "\u{feff}: hello\r\nevent: content\r\ndata: 中文\r\ndata: 🌍\r\n\r\n";
+        for chunk_size in 1..=wire.len() {
+            let mut frames = SseFrames::default();
+            let mut events = Vec::new();
+            for mut chunk in wire.as_bytes().chunks(chunk_size) {
+                while let Some(event) = frames.next(&mut chunk).unwrap() {
+                    events.push((event.event, event.data));
+                }
+            }
+            assert!(frames.finish().unwrap().is_none());
+            assert_eq!(
+                events,
+                [(String::from("content"), String::from("中文\n🌍"))]
+            );
+        }
+    }
+
+    #[test]
+    fn handles_lone_cr_and_flushes_final_data_with_or_without_final_line_ending() {
+        for ending in ["", "\r", "\n", "\r\n"] {
+            let wire = format!("event: first\rdata: hello\r\rdata: last{ending}");
+            let mut bytes = wire.as_bytes();
+            let mut frames = SseFrames::default();
+            let first = frames.next(&mut bytes).unwrap().unwrap();
+            assert_eq!(
+                (first.event.as_str(), first.data.as_str()),
+                ("first", "hello")
+            );
+            assert!(frames.next(&mut bytes).unwrap().is_none());
+            let last = frames.finish().unwrap().unwrap();
+            assert_eq!(
+                (last.event.as_str(), last.data.as_str()),
+                ("message", "last")
+            );
+            assert!(frames.finish().unwrap().is_none());
+        }
     }
 }

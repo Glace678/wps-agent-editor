@@ -250,10 +250,7 @@ pub fn app_window_new(
 }
 
 #[tauri::command]
-pub fn app_quit(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> AppResult<SuccessResult> {
+pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<SuccessResult> {
     request_quit(&app, &state)
 }
 
@@ -261,10 +258,7 @@ pub fn app_quit(
 /// dirty tabs (app_quit_confirmed) or cancel the whole flow
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
 /// application menu, and the native macOS menu.
-pub(crate) fn request_quit(
-    app: &tauri::AppHandle,
-    state: &AppState,
-) -> AppResult<SuccessResult> {
+pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
     let window_count = app.webview_windows().len();
     if !state.window_guard.lock().arm_quit(window_count) {
         return Ok(success());
@@ -280,10 +274,7 @@ pub(crate) fn request_quit(
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let force = state
-            .window_guard
-            .lock()
-            .quit_completely_unanswered();
+        let force = state.window_guard.lock().quit_completely_unanswered();
         if force {
             handle.exit(0);
         }

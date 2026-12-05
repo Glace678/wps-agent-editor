@@ -7,59 +7,80 @@ use crate::error::{codes, AppResult};
 use super::app_error;
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| app_error(codes::INVALID_PATH, "The destination has no parent directory"))?;
+    let parent = path.parent().ok_or_else(|| {
+        app_error(
+            codes::INVALID_PATH,
+            "The destination has no parent directory",
+        )
+    })?;
     fs::create_dir_all(parent).map_err(|error| {
         app_error(
-            "io-error",
+            codes::IO_ERROR,
             format!("Failed to create {}: {error}", parent.display()),
         )
     })?;
+    let parent_before = fs::canonicalize(parent).map_err(|error| {
+        app_error(
+            codes::IO_ERROR,
+            format!("Failed to resolve {}: {error}", parent.display()),
+        )
+    })?;
 
-    // Snapshot the security attributes of an existing destination so the
-    // rename-replacement below does not silently widen them (wps_01 N-6).
+    // Keep the temporary basename independent of the destination's length so a
+    // perfectly valid near-NAME_MAX document can still be saved.
+    let temporary_path = parent_before.join(format!(".wae.{}.tmp", Uuid::new_v4()));
+    #[cfg(any(unix, windows))]
     let preserved = PreservedSecurity::capture(path);
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let result = (|| -> AppResult<()> {
-        // Anchor the parent directory before writing so a directory swap between
-        // grant validation and the rename can be detected (wps_01 N-7).
-        let parent_before = fs::canonicalize(parent).map_err(|error| {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    if let Some(preserved) = &preserved {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(preserved.0.mode() & 0o777);
+    }
+    let file = options.open(&temporary_path).map_err(|error| {
+        app_error(
+            codes::IO_ERROR,
+            format!("Failed to create temporary file: {error}"),
+        )
+    })?;
+    // Own cleanup only after successful create_new. Drop file handles before
+    // removal on errors and before attempting replacement on Windows.
+    let mut temporary = RemoveUncommittedFile {
+        path: temporary_path,
+        committed: false,
+    };
+    let mut file = file;
+    file.write_all(data).map_err(|error| {
+        app_error(
+            codes::IO_ERROR,
+            format!("Failed to write temporary file: {error}"),
+        )
+    })?;
+    #[cfg(unix)]
+    if let Some(preserved) = &preserved {
+        file.set_permissions(preserved.0.clone()).map_err(|error| {
             app_error(
-                "io-error",
-                format!("Failed to resolve {}: {error}", parent.display()),
+                codes::IO_ERROR,
+                format!("Failed to preserve destination permissions: {error}"),
             )
         })?;
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| {
-                app_error(
-                    "io-error",
-                    format!("Failed to create temporary file: {error}"),
-                )
-            })?;
-        file.write_all(data)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| {
-                app_error(
-                    "io-error",
-                    format!("Failed to flush temporary file: {error}"),
-                )
-            })?;
-        // Re-check the parent right before the rename; a symlink/junction swap
-        // changes the canonical form and aborts the write. The residual window
-        // between this check and the rename is acknowledged; closing it fully
-        // requires openat/renameat (Unix) and handle-based replacement (Win).
+    }
+    file.sync_all().map_err(|error| {
+        app_error(
+            codes::IO_ERROR,
+            format!("Failed to flush temporary file: {error}"),
+        )
+    })?;
+    drop(file);
+
+    let mut attempt = 0;
+    loop {
+        // Recheck even between retries. A residual window remains between
+        // this check and rename; use the existing grant layer as well.
         let parent_after = fs::canonicalize(parent).map_err(|error| {
             app_error(
-                "io-error",
+                codes::IO_ERROR,
                 format!("Failed to re-resolve {}: {error}", parent.display()),
             )
         })?;
@@ -69,43 +90,84 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
                 "The destination directory changed while the file was being written",
             ));
         }
-        replace_file(&temporary, path)?;
-        if let Some(preserved) = preserved {
-            preserved.restore(path);
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        // wps_10 D1: a failed cleanup leaves an orphaned .{name}.{uuid}.tmp;
-        // log at debug so orphan accumulation is diagnosable without noise.
-        if let Err(error) = fs::remove_file(&temporary) {
-            log::debug!(
-                "could not remove temporary file {} after failed atomic write: {error}",
-                temporary.display()
-            );
+        match replace_file(&temporary.path, path) {
+            Ok(()) => break,
+            Err(error) => {
+                let Some(delay) = retry_delay(attempt, &error) else {
+                    return Err(app_error(
+                        codes::IO_ERROR,
+                        format!("Failed to replace {}: {error}", path.display()),
+                    ));
+                };
+                std::thread::sleep(delay);
+                attempt += 1;
+            }
         }
     }
-    result
-}
-
-#[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
-    fs::rename(source, destination).map_err(|error| {
-        app_error(
-            "io-error",
-            format!("Failed to replace {}: {error}", destination.display()),
-        )
-    })?;
-    if let Some(parent) = destination.parent() {
-        if let Ok(directory) = fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
+    temporary.committed = true;
+    #[cfg(windows)]
+    if let Some(preserved) = preserved {
+        preserved.restore(path);
+    }
+    #[cfg(not(windows))]
+    if let Err(error) = fs::File::open(&parent_before).and_then(|directory| directory.sync_all()) {
+        // A sync failure cannot undo a rename that has already committed.
+        log::warn!(
+            "Could not sync directory {} after replacement: {error}",
+            parent.display()
+        );
     }
     Ok(())
 }
 
+struct RemoveUncommittedFile {
+    path: std::path::PathBuf,
+    committed: bool,
+}
+
+impl Drop for RemoveUncommittedFile {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Err(error) = fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "Could not remove temporary file {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+fn retry_delay(attempt: usize, error: &std::io::Error) -> Option<std::time::Duration> {
+    if cfg!(windows) {
+        return windows_retry_delay(attempt, error.raw_os_error());
+    }
+    None
+}
+
+fn windows_retry_delay(attempt: usize, win32_error: Option<i32>) -> Option<std::time::Duration> {
+    const DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
+    // Match Win32 sharing/lock violations only; permission errors should be
+    // returned immediately. Test the numeric policy without an OS-dependent lock.
+    if matches!(win32_error, Some(32 | 33)) {
+        return DELAYS_MS
+            .get(attempt)
+            .copied()
+            .map(std::time::Duration::from_millis);
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(source, destination)
+}
+
 #[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -117,7 +179,6 @@ fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
         fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
 
-    let destination_display = destination.display().to_string();
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination: Vec<u16> = destination
         .as_os_str()
@@ -132,21 +193,14 @@ fn replace_file(source: &Path, destination: &Path) -> AppResult<()> {
         )
     };
     if replaced == 0 {
-        return Err(app_error(
-            "io-error",
-            format!(
-                "Failed to replace {}: {}",
-                destination_display,
-                std::io::Error::last_os_error()
-            ),
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 /// Security attributes of an existing destination that must survive the
-/// rename replacement. Capture before the temporary file is moved into place,
-/// restore afterwards.
+/// rename replacement. Apply to the Unix temporary file via its open handle
+/// before it is moved into place.
 #[cfg(unix)]
 struct PreservedSecurity(fs::Permissions);
 
@@ -156,15 +210,6 @@ impl PreservedSecurity {
         fs::metadata(path)
             .map(|metadata| Self(metadata.permissions()))
             .ok()
-    }
-
-    fn restore(self, path: &Path) {
-        if let Err(error) = fs::set_permissions(path, self.0) {
-            log::warn!(
-                "Failed to restore permissions on {} after atomic replace: {error}",
-                path.display()
-            );
-        }
     }
 }
 
@@ -210,7 +255,7 @@ impl PreservedSecurity {
         Some(Self { dacl, descriptor })
     }
 
-    fn restore(self, path: &Path) {
+    fn restore(&self, path: &Path) {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Security::{
             Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT},
@@ -229,7 +274,6 @@ impl PreservedSecurity {
                 core::ptr::null_mut(),
             )
         };
-        unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
         if status != 0 {
             log::warn!(
                 "Failed to restore DACL on {} after atomic replace (Win32 error {status})",
@@ -239,16 +283,13 @@ impl PreservedSecurity {
     }
 }
 
-#[cfg(not(any(windows, unix)))]
-struct PreservedSecurity;
-
-#[cfg(not(any(windows, unix)))]
-impl PreservedSecurity {
-    fn capture(_: &Path) -> Option<Self> {
-        None
+#[cfg(windows)]
+impl Drop for PreservedSecurity {
+    fn drop(&mut self) {
+        // The security descriptor owns the DACL pointer. Every pre-commit
+        // error and successful replacement must release it exactly once.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
     }
-
-    fn restore(self, _: &Path) {}
 }
 
 #[cfg(test)]
@@ -266,7 +307,49 @@ mod tests {
         write_atomic(&target, b"new contents").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "restrictive mode must survive the replace");
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "restrictive mode must survive the replace"
+        );
+    }
+
+    #[test]
+    fn bounded_windows_retry_only_applies_to_sharing_and_lock_violations() {
+        use super::windows_retry_delay;
+        use std::time::Duration;
+        assert_eq!(
+            windows_retry_delay(0, Some(32)),
+            Some(Duration::from_millis(10))
+        );
+        assert_eq!(
+            windows_retry_delay(4, Some(33)),
+            Some(Duration::from_millis(160))
+        );
+        assert_eq!(windows_retry_delay(5, Some(32)), None);
+        assert_eq!(windows_retry_delay(0, Some(5)), None);
+        assert_eq!(windows_retry_delay(0, None), None);
+    }
+
+    #[test]
+    fn failed_replacement_leaves_no_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("existing-directory");
+        std::fs::create_dir(&target).unwrap();
+        assert!(write_atomic(&target, b"new contents").is_err());
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_document_with_a_long_valid_basename() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join(format!("{}.docx", "a".repeat(240)));
+        std::fs::write(&target, b"old contents").unwrap();
+        write_atomic(&target, b"new contents").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::{
         envelope,
         presentation::{self, PresentationEditOperation, PresentationEditRequest},
     },
-    error::{AppError, AppResult},
+    error::{codes, AppError, AppResult},
     files::atomic::write_atomic,
     providers::store::ProviderStore,
 };
@@ -158,7 +158,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     write_atomic(&atomic_path, b"second")?;
     if fs::read(&atomic_path)? != b"second" {
         return Err(AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "Atomic file replacement did not preserve the final payload",
         ));
     }
@@ -172,7 +172,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     let (metadata, decoded) = envelope::decode::<serde_json::Value>(&encoded, 1024)?;
     if metadata["kind"] != "runtime-smoke" || decoded != binary_payload {
         return Err(AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "WAE1 binary envelope round trip failed",
         ));
     }
@@ -189,7 +189,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
         prepare_spreadsheet(&spreadsheet_path).await? == office_payload;
     if !report.word_raw_round_trip || !report.spreadsheet_raw_round_trip {
         return Err(AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "Modern Office raw document path changed bytes",
         ));
     }
@@ -207,7 +207,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     )?;
     let updated_data = updated.data.ok_or_else(|| {
         AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "PPTX edit returned no document bytes",
         )
     })?;
@@ -219,21 +219,24 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
         None,
     )?;
     let slide = inspected.slide.ok_or_else(|| {
-        AppError::new("runtime-smoke-failed", "PPTX inspection returned no slide")
+        AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            "PPTX inspection returned no slide",
+        )
     })?;
     let mut archive = ZipArchive::new(Cursor::new(updated_data))
-        .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))?;
+        .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))?;
     let mut opaque = Vec::new();
     archive
         .by_name("custom/opaque.bin")
-        .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))?
+        .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))?
         .read_to_end(&mut opaque)?;
     if slide.title != "Runtime smoke title"
         || slide.body != "Runtime smoke body"
         || opaque != b"preserve-me"
     {
         return Err(AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "PPTX OOXML edit did not preserve content and unknown parts",
         ));
     }
@@ -279,7 +282,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     report.agent_deltas = deltas.into_inner().expect("runtime delta lock");
     if completion.text != "Hello" || report.agent_deltas != ["Hel", "lo"] {
         return Err(AppError::new(
-            "runtime-smoke-failed",
+            codes::RUNTIME_SMOKE_FAILED,
             "Agent provider did not deliver the expected streaming SSE deltas",
         ));
     }
@@ -362,13 +365,13 @@ fn canary_pptx() -> AppResult<Vec<u8>> {
                 name,
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
             )
-            .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))?;
+            .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))?;
         writer.write_all(&data)?;
     }
     writer
         .finish()
         .map(Cursor::into_inner)
-        .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))
+        .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))
 }
 
 fn canary_docx() -> AppResult<Vec<u8>> {
@@ -391,13 +394,13 @@ fn canary_docx() -> AppResult<Vec<u8>> {
                 name,
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
             )
-            .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))?;
+            .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))?;
         writer.write_all(data)?;
     }
     writer
         .finish()
         .map(Cursor::into_inner)
-        .map_err(|error| AppError::new("runtime-smoke-failed", error.to_string()))
+        .map_err(|error| AppError::new(codes::RUNTIME_SMOKE_FAILED, error.to_string()))
 }
 
 fn write_report(path: &Path, report: &SmokeReport) -> AppResult<()> {

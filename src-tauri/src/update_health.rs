@@ -482,7 +482,7 @@ impl UpdateHealthTransaction {
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.code == "not-found" => {}
+            Err(error) if error.code == codes::NOT_FOUND => {}
             Err(error) => return Err(error),
         }
 
@@ -613,7 +613,8 @@ impl UpdateHealthTransaction {
                 }
                 state.stage = HealthStage::Aborted;
                 state.error = Some(format!("Cannot identify update health guardian: {error}"));
-                if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret) {
+                if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret)
+                {
                     log::error!(
                         "failed to persist aborted update-health state after guardian identity failure: {commit_error}"
                     );
@@ -671,26 +672,8 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
     paths.create()?;
     let paths = HealthPaths::new(fs::canonicalize(&paths.root)?);
     let _transaction_lock = lock_transaction(&paths)?;
-    let mut state = match read_state(&paths.state) {
-        Ok(state) => state,
-        Err(error) if error.code == "not-found" => {
-            clean_orphan_storage(&paths)?;
-            return Ok(());
-        }
-        Err(error) => {
-            // D-4: a truncated / externally modified transaction.json used to
-            // bubble out of setup and make the application unlaunchable with
-            // no self-service recovery. Treat an unreadable state as a dead
-            // transaction: quarantine it and continue as if none existed.
-            if recover_from_corrupt_state(&paths).is_ok() {
-                log::warn!(
-                    "Quarantined corrupt update transaction state after read failure: {}",
-                    error
-                );
-                return Ok(());
-            }
-            return Err(error);
-        }
+    let Some(mut state) = read_startup_state(&paths)? else {
+        return Ok(());
     };
     let guardian_secret = read_guardian_secret(&paths)?;
     verify_state_auth(&state, &guardian_secret)?;
@@ -779,7 +762,7 @@ pub(crate) fn mark_startup_healthy(app: &tauri::AppHandle) -> AppResult<bool> {
     let _transaction_lock = lock_transaction(&paths)?;
     let mut state = match read_state(&paths.state) {
         Ok(state) => state,
-        Err(error) if error.code == "not-found" => return Ok(false),
+        Err(error) if error.code == codes::NOT_FOUND => return Ok(false),
         Err(error) => return Err(error),
     };
     let guardian_secret = read_guardian_secret(&paths)?;
@@ -800,11 +783,20 @@ pub(crate) fn mark_startup_healthy(app: &tauri::AppHandle) -> AppResult<bool> {
         &process_identity,
         unix_time_ms()?,
     ) {
+        if guardian_restarted {
+            commit_state(&paths.state, &mut state, &guardian_secret)?;
+        }
         return Ok(false);
     }
     commit_state(&paths.state, &mut state, &guardian_secret)?;
     schedule_guardian_cleanup(paths.state, state);
     Ok(true)
+}
+
+fn awaiting_health_deadline(state: &HealthState) -> u64 {
+    state
+        .created_at_unix_ms
+        .saturating_add(AWAITING_HEALTH_ABSOLUTE_TIMEOUT.as_millis() as u64)
 }
 
 fn transition_to_started(
@@ -814,9 +806,14 @@ fn transition_to_started(
     now: u64,
     allow_rebind: bool,
 ) -> bool {
+    let deadline = match state.stage {
+        HealthStage::AwaitingHealth => Some(awaiting_health_deadline(state)),
+        HealthStage::Started if allow_rebind => state.deadline_unix_ms,
+        _ => None,
+    };
     if state.to_version != running_version
-        || !(state.stage == HealthStage::AwaitingHealth
-            || (state.stage == HealthStage::Started && allow_rebind))
+        || now < state.created_at_unix_ms
+        || !deadline.is_some_and(|deadline| now < deadline)
     {
         return false;
     }
@@ -838,6 +835,10 @@ fn transition_to_healthy(
         || state.startup_pid != Some(process_identity.pid)
         || state.startup_process_identity.as_ref() != Some(process_identity)
         || state.to_version != running_version
+        || !matches!(
+            (state.startup_at_unix_ms, state.deadline_unix_ms),
+            (Some(started), Some(deadline)) if started <= now && now < deadline
+        )
     {
         return false;
     }
@@ -953,9 +954,7 @@ fn run_guardian(state_path: &Path, transaction_id: &str, guardian_secret: &str) 
                 // still alive (hung new version) and independent of this
                 // guardian's process lifetime (the timer is anchored in the
                 // persisted state, not in owner_exit_observed).
-                let absolute_deadline = state
-                    .created_at_unix_ms
-                    .saturating_add(AWAITING_HEALTH_ABSOLUTE_TIMEOUT.as_millis() as u64);
+                let absolute_deadline = awaiting_health_deadline(&state);
                 if unix_time_ms().is_ok_and(|now| now >= absolute_deadline) {
                     rollback(state_path, state, guardian_secret)?;
                     return Ok(());
@@ -1174,6 +1173,13 @@ fn record_relaunch_failure(
 }
 
 fn restore_payload(state: &HealthState) -> AppResult<()> {
+    restore_payload_with(state, rename_with_retry)
+}
+
+fn restore_payload_with(
+    state: &HealthState,
+    rename: impl Fn(&Path, &Path) -> AppResult<()>,
+) -> AppResult<()> {
     if !state.backup_path.exists() {
         return Err(AppError::new(
             codes::UPDATE_ROLLBACK_BACKUP_MISSING,
@@ -1189,22 +1195,31 @@ fn restore_payload(state: &HealthState) -> AppResult<()> {
     let staging = parent.join(format!("{stem}.new"));
     let failed = parent.join(format!("{stem}.failed"));
     remove_path(&staging)?;
-    remove_path(&failed)?;
     let mut budget = CopyBudget::default();
-    copy_path(&state.backup_path, &staging, &mut budget)?;
+    if let Err(error) = copy_path(&state.backup_path, &staging, &mut budget) {
+        remove_path_logged(&staging);
+        return Err(error);
+    }
     if let Err(error) = verify_payload_digest(&staging, &state.backup_digest_sha256) {
         remove_path_logged(&staging);
         return Err(error);
     }
 
     if state.target_path.exists() {
-        rename_with_retry(&state.target_path, &failed)?;
+        // Delete a redundant prior displacement only while an installed
+        // payload is still present. A crash after moving the target away
+        // leaves .failed as the fallback until verified staging is in place.
+        let displaced = remove_path(&failed).and_then(|()| rename(&state.target_path, &failed));
+        if let Err(error) = displaced {
+            remove_path_logged(&staging);
+            return Err(error);
+        }
     }
-    if let Err(error) = rename_with_retry(&staging, &state.target_path) {
+    if let Err(error) = rename(&staging, &state.target_path) {
         if failed.exists() {
             // wps_10 D1: this is the emergency restore of the original target;
             // if it fails the application binary is missing from its path.
-            if let Err(restore_error) = rename_with_retry(&failed, &state.target_path) {
+            if let Err(restore_error) = rename(&failed, &state.target_path) {
                 log::error!(
                     "rollback restore of {} failed after rename failure: {restore_error}",
                     state.target_path.display()
@@ -1794,7 +1809,10 @@ fn remove_path(path: &Path) -> AppResult<()> {
 /// cleanups invisible; a missing path is still a silent no-op.
 fn remove_path_logged(path: &Path) {
     if let Err(error) = remove_path(path) {
-        log::warn!("update-health cleanup failed for {}: {error}", path.display());
+        log::warn!(
+            "update-health cleanup failed for {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -1828,7 +1846,10 @@ fn verify_restore_permissions(target: &Path) -> AppResult<()> {
     })();
     // wps_10 D1: a leftover write probe is harmless but worth a debug trace.
     if let Err(error) = fs::remove_file(&probe) {
-        log::debug!("could not remove rollback write probe {}: {error}", probe.display());
+        log::debug!(
+            "could not remove rollback write probe {}: {error}",
+            probe.display()
+        );
     }
     result
 }
@@ -1846,17 +1867,60 @@ fn write_initial_state(path: &Path, state: &HealthState, guardian_secret: &str) 
 }
 
 fn read_state(path: &Path) -> AppResult<HealthState> {
-    let state: HealthState = serde_json::from_slice(&fs::read(path)?)?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        schema_version: u32,
+    }
+
+    let bytes = fs::read(path)?;
+    // Detect incompatible versions before applying the current DTO shape:
+    // a future format may add, remove, or change fields and is not corruption.
+    let header: Header = serde_json::from_slice(&bytes)?;
+    validate_state_schema(header.schema_version)?;
+    let state: HealthState = serde_json::from_slice(&bytes)?;
     validate_state(&state)?;
     Ok(state)
 }
 
-/// Quarantine a damaged transaction.json and remove transaction-scoped orphan
-/// storage (backups, guardian copies, the guardian secret), returning the
-/// health directory to the "no active transaction" baseline (wps_02 D-4).
-fn recover_from_corrupt_state(paths: &HealthPaths) -> AppResult<()> {
-    crate::state::quarantine(&paths.state)?;
-    clean_orphan_storage(paths)
+fn read_startup_state(paths: &HealthPaths) -> AppResult<Option<HealthState>> {
+    match read_state(&paths.state) {
+        Ok(state) => Ok(Some(state)),
+        Err(error) if error.code == codes::NOT_FOUND => {
+            clean_orphan_storage(paths)?;
+            Ok(None)
+        }
+        Err(error) if error.code == codes::INVALID_DATA => {
+            // Invalid state cannot authorize rollback, but retain the last
+            // install backup for manual recovery. An I/O or schema error is
+            // not evidence of corruption and must not change the transaction.
+            let recovery = recover_from_corrupt_state(paths)?;
+            log::warn!(
+                "Quarantined corrupt update transaction in {}: {error}",
+                recovery.display()
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Preserve the unusable record and every possible rollback backup without
+/// interpreting paths from corrupt state. Later orphan cleanup must not
+/// remove this manual recovery material.
+fn recover_from_corrupt_state(paths: &HealthPaths) -> AppResult<PathBuf> {
+    let recovery = paths.root.join(format!("recovery-{}", Uuid::new_v4()));
+    fs::create_dir(&recovery)?;
+    restrict_health_directory(&recovery)?;
+    reject_storage_path_components(&paths.root, &paths.backups)?;
+    // Move backups first: if interrupted, the next attempt can safely retry
+    // with a new recovery directory; previously archived bytes survive.
+    fs::rename(&paths.backups, recovery.join("backups"))?;
+    fs::create_dir(&paths.backups)?;
+    restrict_health_directory(&paths.backups)?;
+    fs::rename(&paths.state, recovery.join("transaction.json"))?;
+    clean_orphan_storage(paths)?;
+    Ok(recovery)
 }
 
 fn commit_state(path: &Path, state: &mut HealthState, guardian_secret: &str) -> AppResult<()> {
@@ -1988,16 +2052,18 @@ fn validate_seal(seal: &str) -> AppResult<()> {
     }
 }
 
-fn validate_state(state: &HealthState) -> AppResult<()> {
-    if state.schema_version != HEALTH_SCHEMA_VERSION {
+fn validate_state_schema(actual: u32) -> AppResult<()> {
+    if actual != HEALTH_SCHEMA_VERSION {
         return Err(AppError::new(
-            "unsupported-data-version",
-            format!(
-                "Unsupported updater health data version {}; expected {}",
-                state.schema_version, HEALTH_SCHEMA_VERSION
-            ),
+            codes::UNSUPPORTED_DATA_VERSION,
+            format!("Unsupported updater health data version {actual}; expected {HEALTH_SCHEMA_VERSION}"),
         ));
     }
+    Ok(())
+}
+
+fn validate_state(state: &HealthState) -> AppResult<()> {
+    validate_state_schema(state.schema_version)?;
     validate_seal(&state.authentication_tag)?;
     validate_token(&state.transaction_id)?;
     let from_version = Version::parse(&state.from_version)
@@ -2340,7 +2406,10 @@ fn terminate_tree_with_proc(expected: &ProcessIdentity) -> AppResult<()> {
             if frozen.iter().any(|process| process.pid == descendant.pid) {
                 continue;
             }
-            if !frozen.iter().any(|process| process.pid == descendant.parent_pid) {
+            if !frozen
+                .iter()
+                .any(|process| process.pid == descendant.parent_pid)
+            {
                 continue;
             }
             if linux_process_parent_pid(descendant.pid)? != descendant.parent_pid {
@@ -3519,7 +3588,7 @@ fn validate_token(token: &str) -> AppResult<()> {
 fn clean_terminal_transaction(paths: &HealthPaths) -> AppResult<()> {
     let state = match read_state(&paths.state) {
         Ok(state) => state,
-        Err(error) if error.code == "not-found" => {
+        Err(error) if error.code == codes::NOT_FOUND => {
             clean_orphan_storage(paths)?;
             return Ok(());
         }
@@ -4160,6 +4229,42 @@ mod tests {
     }
 
     #[test]
+    fn file_restore_resumes_after_previous_target_was_displaced() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, mut state) = test_state(root.path(), PayloadKind::File);
+        let failed = root
+            .path()
+            .join(format!(".wae-rollback-{}.failed", state.transaction_id));
+        let staging = root
+            .path()
+            .join(format!(".wae-rollback-{}.new", state.transaction_id));
+        fs::create_dir_all(state.backup_path.parent().unwrap()).unwrap();
+        fs::write(&state.backup_path, b"old-version").unwrap();
+        state.backup_digest_sha256 = payload_digest(&state.backup_path).unwrap();
+        fs::write(&failed, b"displaced-version").unwrap();
+        fs::write(&staging, b"partial-copy").unwrap();
+
+        let error = restore_payload_with(&state, |source, destination| {
+            if source == staging {
+                return Err(std::io::Error::other("fixture: staging rename failed").into());
+            }
+            fs::rename(source, destination).map_err(Into::into)
+        })
+        .unwrap_err();
+        assert_eq!(error.code, codes::IO_ERROR);
+        assert_eq!(fs::read(&state.target_path).unwrap(), b"displaced-version");
+        assert_eq!(fs::read(&state.backup_path).unwrap(), b"old-version");
+        assert!(!staging.exists() && !failed.exists());
+
+        fs::rename(&state.target_path, &failed).unwrap();
+        restore_payload(&state).unwrap();
+
+        assert_eq!(fs::read(&state.target_path).unwrap(), b"old-version");
+        assert_eq!(fs::read(&state.backup_path).unwrap(), b"old-version");
+        assert!(!staging.exists() && !failed.exists());
+    }
+
+    #[test]
     fn directory_restore_replaces_all_files() {
         let root = tempfile::tempdir().unwrap();
         let (_, mut state) = test_state(root.path(), PayloadKind::Directory);
@@ -4282,6 +4387,50 @@ mod tests {
         ));
         assert!(!transition_to_healthy(&mut state, "2.0.1", &reused_pid, 12));
         assert!(transition_to_healthy(&mut state, "2.0.1", &first, 13));
+    }
+
+    #[test]
+    fn expired_health_deadlines_cannot_be_bypassed_between_guardian_polls() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, mut state) = test_state(root.path(), PayloadKind::File);
+        let process = identity(root.path(), 41, "first-start");
+        let expiry = awaiting_health_deadline(&state);
+        assert!(!transition_to_started(
+            &mut state,
+            "2.0.1",
+            process.clone(),
+            expiry,
+            false
+        ));
+        assert_eq!(state.stage, HealthStage::AwaitingHealth);
+        assert!(transition_to_started(
+            &mut state,
+            "2.0.1",
+            process.clone(),
+            10,
+            false
+        ));
+        let expiry = state.deadline_unix_ms.unwrap();
+        assert!(!transition_to_healthy(&mut state, "2.0.1", &process, 9));
+        assert!(!transition_to_healthy(
+            &mut state, "2.0.1", &process, expiry
+        ));
+        let replacement = identity(root.path(), 42, "second-start");
+        assert!(!transition_to_started(
+            &mut state,
+            "2.0.1",
+            replacement,
+            expiry,
+            true
+        ));
+        assert_eq!(state.stage, HealthStage::Started);
+        assert_eq!(state.healthy_at_unix_ms, None);
+        assert!(transition_to_healthy(
+            &mut state,
+            "2.0.1",
+            &process,
+            expiry - 1
+        ));
     }
 
     #[test]
@@ -4423,22 +4572,59 @@ mod tests {
         write_guardian_secret(&paths, TEST_SECRET).unwrap();
 
         assert!(read_state(&paths.state).is_err());
-        recover_from_corrupt_state(&paths).unwrap();
+        assert!(read_startup_state(&paths).unwrap().is_none());
 
         assert!(!paths.state.exists());
-        assert_eq!(
-            fs::read_dir(&paths.root)
-                .unwrap()
-                .flatten()
-                .filter(|entry| entry
-                    .file_name()
+        let recovery = fs::read_dir(&paths.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
                     .to_string_lossy()
-                    .starts_with("transaction.json.corrupt."))
-                .count(),
-            1
+                    .starts_with("recovery-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(recovery.join("transaction.json")).unwrap(),
+            br#"{ "transaction_id": "abc", "stage": "#
+        );
+        clean_terminal_transaction(&paths).unwrap();
+        assert_eq!(
+            fs::read(recovery.join("backups/stale/payload")).unwrap(),
+            b"old"
         );
         assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
         assert!(!paths.secret.exists());
+    }
+
+    #[test]
+    fn startup_read_error_or_newer_schema_leaves_recovery_material_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, state) = test_state(root.path(), PayloadKind::File);
+        let backup = &state.backup_path;
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(backup, b"old").unwrap();
+        write_guardian_secret(&paths, TEST_SECRET).unwrap();
+
+        // Trying to read a directory as a file is a portable I/O failure.
+        fs::create_dir(&paths.state).unwrap();
+        let error = read_startup_state(&paths).err().unwrap();
+        assert_ne!(error.code, codes::INVALID_DATA);
+        assert!(paths.state.is_dir());
+        assert_eq!(fs::read(backup).unwrap(), b"old");
+
+        fs::remove_dir(&paths.state).unwrap();
+        let future_state = serde_json::json!({
+            "schemaVersion": HEALTH_SCHEMA_VERSION + 1,
+            "updatedFields": true,
+        });
+        fs::write(&paths.state, serde_json::to_vec(&future_state).unwrap()).unwrap();
+        let error = read_startup_state(&paths).err().unwrap();
+        assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
+        assert!(paths.state.is_file());
+        assert!(paths.secret.is_file());
+        assert_eq!(fs::read(backup).unwrap(), b"old");
     }
 
     #[test]

@@ -389,7 +389,10 @@ fn esbuild_override_is_contained(candidate: &Path) -> std::io::Result<bool> {
     let Some(app_dir) = executable.parent() else {
         return Ok(false);
     };
-    let roots = [app_dir.to_path_buf(), app_dir.parent().unwrap_or(app_dir).to_path_buf()];
+    let roots = [
+        app_dir.to_path_buf(),
+        app_dir.parent().unwrap_or(app_dir).to_path_buf(),
+    ];
     let candidate = std::fs::canonicalize(candidate)?;
     for root in roots {
         if candidate.starts_with(&root) {

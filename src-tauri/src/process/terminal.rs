@@ -1,6 +1,9 @@
 use crate::{
     error::{codes, AppError, AppResult},
-    process::reaper::{self, MAX_SESSION_AGE, OUTPUT_LIMIT_BYTES},
+    process::{
+        reaper::{self, MAX_SESSION_AGE, OUTPUT_LIMIT_BYTES},
+        OutputUtf8,
+    },
 };
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -219,14 +222,15 @@ pub fn start(
     // bounded requests and time out instead of holding an IPC thread inside a
     // blocking write forever (wps_02 D-5/D-6). Started before the child is
     // spawned so a thread-creation failure needs no child cleanup.
-    let (write_sender, write_receiver) =
-        mpsc::sync_channel::<WriteRequest>(MAX_PENDING_WRITES);
+    let (write_sender, write_receiver) = mpsc::sync_channel::<WriteRequest>(MAX_PENDING_WRITES);
     let writer_started = std::thread::Builder::new()
         .name("pty-writer".to_owned())
         .spawn(move || {
             let mut writer = writer;
             while let Ok(request) = write_receiver.recv() {
-                let outcome = writer.write_all(&request.bytes).and_then(|_| writer.flush());
+                let outcome = writer
+                    .write_all(&request.bytes)
+                    .and_then(|_| writer.flush());
                 let _ = request.reply.send(outcome);
             }
         });
@@ -323,9 +327,7 @@ pub fn start(
         // Thread creation failed (rlimit/thread exhaustion): roll the registered
         // session back so the quota slot is not held until the 8 h reaper and no
         // output-less zombie session remains (wps_02 D-10).
-        sessions()
-            .lock()
-            .remove(&key(&label, &session.id));
+        sessions().lock().remove(&key(&label, &session.id));
         stop_session(&session);
         log::error!(
             "Failed to start PTY reader thread for session {}: {error}",
@@ -463,6 +465,7 @@ fn spawn_reader(
         // Unix-gated coalescing block.
         .spawn(#[allow(unused_mut)] move || {
             let mut buffer = [0_u8; 8192];
+            let mut decoder = OutputUtf8::default();
             // The 4 MiB notice fires once; over-limit bytes are drained and
             // discarded while the session itself stays alive (wps_10 B2).
             let mut limit_notice_sent = false;
@@ -516,7 +519,8 @@ fn spawn_reader(
                 } else {
                     count.min(OUTPUT_LIMIT_BYTES - previous)
                 };
-                let mut batch = String::from_utf8_lossy(&buffer[..keep]).into_owned();
+                let mut batch = String::new();
+                decoder.append(&buffer[..keep], &mut batch);
                 let mut over_limit = keep < count;
                 let mut eof = false;
 
@@ -560,7 +564,7 @@ fn spawn_reader(
                                 } else {
                                     extra.min(OUTPUT_LIMIT_BYTES - previous)
                                 };
-                                batch.push_str(&String::from_utf8_lossy(&buffer[..keep]));
+                                decoder.append(&buffer[..keep], &mut batch);
                                 if keep < extra {
                                     over_limit = true;
                                 }
@@ -569,6 +573,9 @@ fn spawn_reader(
                     }
                 }
 
+                if over_limit && !limit_notice_sent {
+                    decoder.finish(&mut batch);
+                }
                 if !batch.is_empty() {
                     emit_output(&session, &batch);
                 }
@@ -582,6 +589,11 @@ fn spawn_reader(
                 if eof {
                     break 'read;
                 }
+            }
+            let mut tail = String::new();
+            decoder.finish(&mut tail);
+            if !tail.is_empty() {
+                emit_output(&session, &tail);
             }
             if !session.stopping.swap(true, Ordering::SeqCst) {
                 reaper::terminate_process_tree_sync(session.pid);
@@ -622,7 +634,12 @@ fn wait_readable(fd: i32, timeout_ms: i32, stopping: &AtomicBool) -> std::io::Re
         }
         return Err(error);
     }
-    Ok(ready > 0 && pollfd.revents & libc::POLLIN != 0)
+    if pollfd.revents & libc::POLLNVAL != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // A hung-up peer can leave no queued bytes. Reading then reports EOF
+    // (or the PTY's platform-specific error) and lets the reader reap.
+    Ok(ready > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
 }
 
 fn ensure_reaper() {
@@ -705,4 +722,22 @@ mod tests {
             assert!(shell.is_absolute());
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn reader_poll_wakes_after_peer_hangs_up_without_output() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // A successful pipe transfers ownership of its two distinct descriptors.
+    let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let stopping = AtomicBool::new(false);
+    assert!(!wait_readable(reader.as_raw_fd(), 0, &stopping).unwrap());
+    drop(writer);
+    // On Linux the read end of an empty pipe reports only POLLHUP.
+    assert!(wait_readable(reader.as_raw_fd(), 0, &stopping).unwrap());
+    assert_eq!(std::fs::File::from(reader).read(&mut [0]).unwrap(), 0);
 }
