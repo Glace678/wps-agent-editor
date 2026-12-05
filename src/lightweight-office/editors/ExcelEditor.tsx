@@ -4,7 +4,7 @@ import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
-import type { Sheet } from '@fortune-sheet/core'
+import type { Op, Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
@@ -137,6 +137,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const onReadyRef = useRef(onReady)
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
+  const [watchInitialEdits, setWatchInitialEdits] = useState(true)
   const [error, setError] = useState(false)
   const [fontLibraryReady, setFontLibraryReady] = useState(false)
   const [fontFaces, setFontFaces] = useState<SystemFontFace[]>([])
@@ -221,6 +222,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   useEffect(() => {
     let cancelled = false
     setSheets(null)
+    setWatchInitialEdits(true)
     setError(false)
     workbookRef.current = null
     readyRef.current = false
@@ -1686,6 +1688,25 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     scheduleDirtyCheck()
   }, [scheduleDirtyCheck])
 
+  const handleInitialOperations = useCallback((operations: Op[]) => {
+    if (!suppressDirtyRef.current || dirtyReportedRef.current) return
+    // Fortune uses noHistory for workbook hydration. Regular keyboard/paste
+    // transactions report actual sheet-data patches, not selection alone.
+    if (!operations.some(({ id, path, op }) =>
+      (Boolean(id) && path[0] === 'data')
+      || op === 'insertRowCol' || op === 'deleteRowCol',
+    )) return
+
+    // The engine emits operations inside its state updater. Keep the close
+    // probe authoritative immediately, but notify the shell after the updater
+    // returns instead of updating a separate React component from render.
+    dirtyReportedRef.current = true
+    const generation = loadGenerationRef.current
+    queueMicrotask(() => {
+      if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
+    })
+  }, [])
+
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
     if (!api || readyRef.current) return
@@ -1703,9 +1724,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       const snapshot = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
       sheetsRef.current = snapshot
       lastContentSnapshotRef.current = snapshot
-      baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
-      dirtyReportedRef.current = false
+      // Preserve the imported baseline if a real edit already arrived. The
+      // dirty flag stays set until a successful save of the current snapshot.
+      if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
       suppressDirtyRef.current = false
+      setWatchInitialEdits(false)
     }, 500)
     onReadyRef.current()
   }, [cancelBaselineSettle, filePath])
@@ -1805,6 +1828,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         ref={handleWorkbookRef}
         data={sheets}
         onChange={handleChange}
+        onOp={watchInitialEdits ? handleInitialOperations : undefined}
         lang={workbookLanguage}
         defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
       />

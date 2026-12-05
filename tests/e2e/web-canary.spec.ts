@@ -620,3 +620,61 @@ test('records custom shortcuts and rejects conflicting assignments', async ({ pa
   ))).toBe('Ctrl+M')
   await page.screenshot({ path: testInfo.outputPath('shortcut-recorder-conflict.png') })
 })
+
+test('keeps the first XLSX paste dirty even before Fortune baseline settlement', async ({ page }) => {
+  await page.addInitScript(() => {
+    const timers: Window = window
+    const nativeSetTimeout = timers.setTimeout.bind(timers)
+    const nativeClearTimeout = timers.clearTimeout.bind(timers)
+    const held = new Map<number, () => void>()
+    let nextId = -1
+    timers.setTimeout = (handler, delay, ...args) => {
+      // Keep all workbook 500ms settle callbacks pending until the test has
+      // delivered its input. Other browser and app timeouts run normally.
+      if (delay === 500 && typeof handler === 'function' &&
+        document.querySelector('[data-testid="excel-editor-shell"]')) {
+        const id = nextId--
+        held.set(id, () => handler(...args))
+        return id
+      }
+      return nativeSetTimeout(handler, delay, ...args)
+    }
+    timers.clearTimeout = (id) => {
+      if (id === undefined || !held.delete(id)) nativeClearTimeout(id)
+    }
+    Object.assign(window, {
+      __WAE_HELD_EXCEL_TIMERS__: () => held.size,
+      __WAE_RELEASE_EXCEL_TIMERS__: () => {
+        for (const callback of held.values()) callback()
+        held.clear()
+      },
+    })
+  })
+  await page.goto('/?session=excel')
+
+  const tabBar = page.getByTestId('shell-document-tab-bar')
+  const dirtyButtons = tabBar.locator('button[title^="Unsaved"]')
+  const overlay = page.locator('.fortune-sheet-overlay').first()
+  await expect(overlay).toBeVisible()
+  await expect.poll(() => page.evaluate(() =>
+    Reflect.get(window, '__WAE_HELD_EXCEL_TIMERS__')())).toBeGreaterThan(0)
+  await overlay.click({ position: { x: 65, y: 35 } })
+  await expect(dirtyButtons).toHaveCount(0)
+
+  await overlay.evaluate((node) => {
+    if (!(node instanceof HTMLElement)) throw new Error('Missing workbook keyboard surface')
+    node.focus()
+    // Fortune arms its paste handler on the platform's keyboard shortcut.
+    // Dispatch the key without a native clipboard read so the fixture stays local.
+    const mac = navigator.platform.includes('Mac')
+    node.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'v', code: 'KeyV', ctrlKey: !mac, metaKey: mac, bubbles: true,
+    }))
+    const clipboard = new DataTransfer()
+    clipboard.setData('text/plain', 'first unsaved spreadsheet edit')
+    node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true }))
+  })
+  await expect(dirtyButtons).toHaveCount(1)
+  await page.evaluate(() => Reflect.get(window, '__WAE_RELEASE_EXCEL_TIMERS__')())
+  await expect(dirtyButtons).toHaveCount(1)
+})
