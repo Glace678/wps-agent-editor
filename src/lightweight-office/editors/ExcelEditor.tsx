@@ -4,10 +4,10 @@ import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
-import type { Sheet } from '@fortune-sheet/core'
+import type { Op, Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
-import { useEditorStore } from '@/stores/editor.store'
+import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
@@ -18,6 +18,7 @@ import {
 } from '../utils/excel-dirty'
 import {
   DEFAULT_SPREADSHEET_FONT_SIZE,
+  csvBufferToSheets,
   sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
@@ -119,6 +120,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
+  const loadGenerationRef = useRef(0)
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   /** Ignore Fortune churn until the workbook has settled after open. */
   const suppressDirtyRef = useRef(true)
   /** Content fingerprint of the last saved / loaded workbook (not UI selection). */
@@ -134,6 +137,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const onReadyRef = useRef(onReady)
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
+  const [watchInitialEdits, setWatchInitialEdits] = useState(true)
   const [error, setError] = useState(false)
   const [fontLibraryReady, setFontLibraryReady] = useState(false)
   const [fontFaces, setFontFaces] = useState<SystemFontFace[]>([])
@@ -218,6 +222,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   useEffect(() => {
     let cancelled = false
     setSheets(null)
+    setWatchInitialEdits(true)
     setError(false)
     workbookRef.current = null
     readyRef.current = false
@@ -243,7 +248,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         const buffer = await readSpreadsheetBuffer(filePath)
         if (cancelled) return
         if (openStat.exists) baselineStatRef.current = openStat
-        const loaded = await xlsxBufferToSheets(buffer)
+        const loaded = sourceExtension === 'csv'
+          ? csvBufferToSheets(buffer)
+          : await xlsxBufferToSheets(buffer)
         // The parse await can span a file switch; discard a stale result so it
         // cannot overwrite the newly requested workbook / baseline / state.
         if (cancelled) return
@@ -261,60 +268,86 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     load()
     return () => {
       cancelled = true
+      loadGenerationRef.current += 1
       documentBridge.clear()
       onRegisterSave(null)
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, onRegisterSave, reloadToken])
 
   useEffect(() => {
-    onRegisterSave(async () => {
-      const api = workbookRef.current
-      const snapshot = api?.getAllSheets?.() ?? sheetsRef.current
-      sheetsRef.current = snapshot
-      lastContentSnapshotRef.current = snapshot
+    onRegisterSave(() => {
+      const generation = loadGenerationRef.current
+      const isCurrent = () => loadGenerationRef.current === generation
+        && useEditorStore.getState().currentFile === filePath
+      const save = saveChainRef.current.then(async () => {
+        // A keyboard save can reach this callback while loading or after a
+        // failed parse. Never serialize an empty or previous document then.
+        if (!isCurrent() || !readyRef.current || !workbookRef.current) {
+          throw new Error(t('excelEditor.cannotLoadGeneric'))
+        }
+        const decision = await checkSaveConflict({
+          filePath,
+          baseline: baselineStatRef.current,
+          stat: (path) => desktopApi.files.stat(path),
+          confirm: (message) => window.confirm(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+        if (!isCurrent()) throw new Error(t('errors.cancelled'))
+        if (decision === 'reload') {
+          cancelPendingDirtyCheck()
+          onSaveSuccess()
+          setReloadToken((value) => value + 1)
+          return
+        }
 
-      // F5: refuse to silently overwrite an external change.
-      const decision = await checkSaveConflict({
-        filePath,
-        baseline: baselineStatRef.current,
-        stat: (path) => desktopApi.files.stat(path),
-        confirm: (message) => window.confirm(message),
-        conflictMessage: t('appShell.externalSaveConflict'),
-      })
-      if (decision === 'reload') {
-        cancelPendingDirtyCheck()
-        onSaveSuccess()
-        setReloadToken((value) => value + 1)
-        return
-      }
-
-      let target = savePathRef.current
-      if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
-        const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
-        const selected = await desktopApi.files.selectSaveFile(defaultName)
-        if (!selected) return
-        target = selected.path
+        let target = savePathRef.current
+        if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
+          const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
+          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
+          target = selected.path
+        }
+        // Snapshot after confirmation. Edits to the same tab while serializing
+        // or writing must remain dirty instead of being mistaken for saved.
+        const snapshot = workbookRef.current?.getAllSheets()
+        if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
+        const writtenFingerprint = fingerprintExcelSheets(snapshot)
+        const buffer = getExtension(target) === 'csv'
+          ? sheetsToCsvBuffer(snapshot)
+          : await sheetsToXlsxBuffer(snapshot)
+        if (!isCurrent()) throw new Error(t('errors.cancelled'))
+        await saveFileBuffer(target, buffer)
+        if (!isCurrent()) throw new Error(t('errors.cancelled'))
         savePathRef.current = target
-      }
-      // Serializer follows the actual target: CSV edits write real CSV,
-      // anything else writes XLSX (F4).
-      const buffer = getExtension(target) === 'csv'
-        ? sheetsToCsvBuffer(snapshot)
-        : await sheetsToXlsxBuffer(snapshot)
-      await saveFileBuffer(target, buffer)
-      if (target !== filePath) {
-        setCurrentFile(target)
-      } else {
-        // Our write becomes the new conflict baseline.
-        baselineStatRef.current = await desktopApi.files.stat(target)
-      }
-      // Saved state becomes the new clean baseline (clears the tab dirty dot).
-      cancelPendingDirtyCheck()
-      baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
-      dirtyReportedRef.current = false
-      onSaveSuccess()
+        if (target === filePath) {
+          const stat = await desktopApi.files.stat(target)
+          if (!isCurrent()) throw new Error(t('errors.cancelled'))
+          baselineStatRef.current = stat
+        }
+        baselineFingerprintRef.current = writtenFingerprint
+        const latest = workbookRef.current?.getAllSheets()
+        const changed = !latest || fingerprintExcelSheets(latest) !== writtenFingerprint
+        cancelPendingDirtyCheck()
+        dirtyReportedRef.current = changed
+        if (changed) {
+          onDirtyRef.current()
+          return
+        }
+        onSaveSuccess()
+        if (target !== filePath) setCurrentFile(target)
+      })
+      // Failure belongs to the individual caller and must not block the next save.
+      saveChainRef.current = save.catch(() => undefined)
+      return save
     })
-  }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
+  }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, reloadToken, setCurrentFile, t])
+
+  useEffect(() => registerDocumentDirtyProbe(filePath, () => {
+    if (dirtyReportedRef.current) return true
+    if (suppressDirtyRef.current) return false
+    const current = workbookRef.current?.getAllSheets()
+    return Boolean(current?.length && fingerprintExcelSheets(current) !== baselineFingerprintRef.current)
+  }), [filePath])
 
   useEffect(() => {
     const shell = shellRef.current
@@ -1655,6 +1688,25 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     scheduleDirtyCheck()
   }, [scheduleDirtyCheck])
 
+  const handleInitialOperations = useCallback((operations: Op[]) => {
+    if (!suppressDirtyRef.current || dirtyReportedRef.current) return
+    // Fortune uses noHistory for workbook hydration. Regular keyboard/paste
+    // transactions report actual sheet-data patches, not selection alone.
+    if (!operations.some(({ id, path, op }) =>
+      (Boolean(id) && path[0] === 'data')
+      || op === 'insertRowCol' || op === 'deleteRowCol',
+    )) return
+
+    // The engine emits operations inside its state updater. Keep the close
+    // probe authoritative immediately, but notify the shell after the updater
+    // returns instead of updating a separate React component from render.
+    dirtyReportedRef.current = true
+    const generation = loadGenerationRef.current
+    queueMicrotask(() => {
+      if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
+    })
+  }, [])
+
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
     if (!api || readyRef.current) return
@@ -1663,18 +1715,20 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
     // (Single rAF was too short �?click/selection still looked "dirty".)
     cancelBaselineSettle()
+    const generation = loadGenerationRef.current
     baselineSettleTimerRef.current = window.setTimeout(() => {
       baselineSettleTimerRef.current = null
-      // Guard against a file switch / re-mount while the timer was pending:
-      // only the workbook instance that scheduled this settle may lock the
-      // baseline, otherwise the new workbook would be treated as already saved.
-      if (workbookRef.current !== api) return
+      // Fortune recreates its imperative handle each time its context updates.
+      // Only a new document invalidates the pending baseline, not a render.
+      if (loadGenerationRef.current !== generation || !workbookRef.current) return
       const snapshot = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
       sheetsRef.current = snapshot
       lastContentSnapshotRef.current = snapshot
-      baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
-      dirtyReportedRef.current = false
+      // Preserve the imported baseline if a real edit already arrived. The
+      // dirty flag stays set until a successful save of the current snapshot.
+      if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
       suppressDirtyRef.current = false
+      setWatchInitialEdits(false)
     }, 500)
     onReadyRef.current()
   }, [cancelBaselineSettle, filePath])
@@ -1774,6 +1828,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         ref={handleWorkbookRef}
         data={sheets}
         onChange={handleChange}
+        onOp={watchInitialEdits ? handleInitialOperations : undefined}
         lang={workbookLanguage}
         defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
       />

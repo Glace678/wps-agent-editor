@@ -5,6 +5,8 @@ import { cn, formatDate } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useFileStore } from '@/stores/file.store'
 import { useEditorStore } from '@/stores/editor.store'
+import { useFileSessionStore } from '@/stores/file-session.store'
+import { isSamePath } from '@/lib/path'
 import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
@@ -36,6 +38,12 @@ interface MenuState {
   x: number
   y: number
   file: RecentFile
+}
+
+function isOpenInEditor(path: string): boolean {
+  const current = useEditorStore.getState().currentFile
+  return Boolean(current && isSamePath(current, path))
+    || useFileSessionStore.getState().openFiles.some((open) => isSamePath(open, path))
 }
 
 export function RecentFiles({ files, onOpen }: RecentFilesProps) {
@@ -135,7 +143,7 @@ export function RecentFiles({ files, onOpen }: RecentFilesProps) {
         }
         case 'rename': {
           // 正在编辑的文件重命名会让已打开的标签页指向失效路径（可能丢失未保存内容），按 Office 惯例阻止
-          if (useEditorStore.getState().currentFile === file.path) {
+          if (isOpenInEditor(file.path)) {
             showError(t('recentFiles.errorFileOpen'))
             break
           }
@@ -152,7 +160,7 @@ export function RecentFiles({ files, onOpen }: RecentFilesProps) {
           setDialog({ kind: 'history', file })
           break
         case 'delete':
-          if (useEditorStore.getState().currentFile === file.path) {
+          if (isOpenInEditor(file.path)) {
             showError(t('recentFiles.errorFileOpen'))
             break
           }
@@ -165,14 +173,19 @@ export function RecentFiles({ files, onOpen }: RecentFilesProps) {
   }, [files, onOpen, selectedPaths, setRecentFiles, showError, t, mapActionError])
 
   const submitRename = useCallback(async (file: RecentFile, newName: string) => {
+    if (isOpenInEditor(file.path)) return t('recentFiles.errorFileOpen')
     const result = await desktopApi.files.rename(file.path, newName)
     if (!result.success) return renameErrorMessage(result.errorCode)
     if (result.recent) setRecentFiles(result.recent)
     setDialog(null)
     return null
-  }, [renameErrorMessage, setRecentFiles])
+  }, [renameErrorMessage, setRecentFiles, t])
 
   const confirmDelete = useCallback(async (file: RecentFile) => {
+    if (isOpenInEditor(file.path)) {
+      showError(t('recentFiles.errorFileOpen'))
+      return
+    }
     const result = await desktopApi.files.delete(file.path)
     if (!result.success) {
       setDialog({
@@ -184,7 +197,7 @@ export function RecentFiles({ files, onOpen }: RecentFilesProps) {
     }
     if (result.recent) setRecentFiles(result.recent)
     setDialog(null)
-  }, [setRecentFiles, t])
+  }, [setRecentFiles, showError, t])
 
   if (files.length === 0) {
     return <p className="px-4 py-2 text-sm text-muted-foreground">{t('recentFiles.noRecentFiles')}</p>

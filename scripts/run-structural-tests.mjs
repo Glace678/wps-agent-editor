@@ -1,8 +1,7 @@
-// Runs the fast source-level regression scripts that do not need a browser.
+// Runs fast source-level and behavior regressions that do not need a browser.
 //
-// Scope (wps_07 B5): these are static guards over source text, not behavior
-// tests. Their match/doesNotMatch assertions are the minimum "banned/required
-// API shape" contract; executable behavior is covered by unit tests and e2e.
+// Source guards cover required API shapes; database-free unit cases exercise
+// executable behavior that does not require E2E browser fixtures.
 // To prevent a script from passing with zero executed assertions, every run
 // gets the assertion-count loader (scripts/lib/structural-assert-loader.mjs),
 // and a missing/zero STRUCTURAL_OK marker fails here even on exit code 0.
@@ -23,6 +22,7 @@ export const STRUCTURAL_TESTS = [
   'test-ctrl-w-close-tab.mjs',
   'test-document-tab-displacement.ts',
   'test-document-tab-reorder.mjs',
+  'test-engine-cache.mjs',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-dirty-fingerprint.mjs',
   'test-excel-features-roundtrip.ts',
@@ -50,6 +50,8 @@ export const STRUCTURAL_TESTS = [
   'test-office-shortcuts-catalog.mjs',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
+  'test-pdf-worker-lifecycle.ts',
+  'test-presentation-prepare-race.ts',
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',

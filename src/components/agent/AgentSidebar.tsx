@@ -1,3 +1,5 @@
+import { documentBridge } from '@/lightweight-office/agent/document-bridge'
+import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi } from '@/platform'
 import { useEffect, useState, useCallback } from 'react'
 import { Key, PanelRightClose, Users } from 'lucide-react'
@@ -140,6 +142,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
     if (!activeAgentId) return
     const runId = crypto.randomUUID()
+    documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
@@ -232,6 +235,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         setTaskStatus(t('agentUi.failed'))
       }
     } finally {
+      documentBridge.endRun(runId)
       // wps_06 A4: settle any streaming placeholder the result paths did
       // not — user stop and the outer catch used to leave it spinning.
       const wasStopping = useAgentStore.getState().isStopping
@@ -271,6 +275,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
     setIsRunning(true)
     const runId = crypto.randomUUID()
+    documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     setActiveRunId(runId)
     setIsStopping(false)
     clearCollaborationEvents()
@@ -316,6 +321,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         ? t('codeEditor.stopDebug')
         : t('agentUi.collaborationFailed', { error: t('agentUi.requestFailedGeneric') }))
     } finally {
+      documentBridge.endRun(runId)
       // wps_06 A4: agents missing from the results (cancelled, failed, or
       // never reached) keep their streaming bubble until this safety net.
       const wasStopping = useAgentStore.getState().isStopping

@@ -11,7 +11,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
-import { useEditorStore } from '@/stores/editor.store'
+import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { documentBridge } from '../agent/document-bridge'
 import { PdfToolbar, type PdfEditTool, type PdfFitMode, type PdfPageLayout } from '../components/PdfToolbar'
@@ -203,6 +203,12 @@ export function PdfViewer({
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
   const dirtyRef = useRef(false)
+  const queuedEditsRef = useRef(0)
+  const editEpochRef = useRef(0)
+  const saveInProgressRef = useRef(false)
+  const viewInputsRef = useRef({ language, onReady })
+  viewInputsRef.current = { language, onReady }
+  const [workerWarning, setWorkerWarning] = useState(false)
   const currentPageRef = useRef(1)
   const rotationRef = useRef<PdfRotation>(0)
   const layoutRef = useRef<PdfPageLayout>('single')
@@ -243,6 +249,17 @@ export function PdfViewer({
     selectedAnnotIdRef.current = annotationId
     setSelectedAnnotId(annotationId)
   }, [])
+
+  const hasUncommittedText = useCallback(() => {
+    const element = rootRef.current?.querySelector<HTMLElement>('.pdf-annot-text[contenteditable="true"]')
+    const id = element?.closest('[data-annot-id]')?.getAttribute('data-annot-id')
+    if (!element || !id) return false
+    const original = annotationsRef.current.find((item) => item.id === id)
+    return original?.type === 'text' && element.innerText.replace(/\r\n?/g, '\n').replace(/\n+$/, '') !== original.text
+  }, [])
+  const hasLocalEdits = useCallback(() => dirtyRef.current || queuedEditsRef.current > 0
+    || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText(), [hasUncommittedText])
+  useEffect(() => registerDocumentDirtyProbe(filePath, hasLocalEdits), [filePath, hasLocalEdits])
 
   pagesRef.current = pages
   annotationsRef.current = annotations
@@ -380,6 +397,9 @@ export function PdfViewer({
     mutationQueueRef.current = Promise.resolve()
     baselineRef.current = null
     dirtyRef.current = false
+    queuedEditsRef.current = 0
+    editEpochRef.current++
+    setWorkerWarning(false)
     clearRenderedPages()
     clearPreviewUrls()
     documentBridge.clear()
@@ -413,6 +433,7 @@ export function PdfViewer({
     // watchdog timeout instead of leaving UI/worker state diverged.
     const unsubscribeLateMutations = client.onLateMutation(({ result }) => {
       if (documentGenerationRef.current === generation && clientRef.current === client) {
+        setWorkerWarning(false)
         applyMutationResultRef.current(result)
       }
     })
@@ -421,14 +442,23 @@ export function PdfViewer({
     if (autoReopenRef.current?.path !== filePath) {
       autoReopenRef.current = { path: filePath, count: 0 }
     }
+    const unsubscribeRecovered = client.onRecovered(() => {
+      if (documentGenerationRef.current === generation && clientRef.current === client) setWorkerWarning(false)
+    })
     const unsubscribeDegraded = client.onDegraded(() => {
       if (documentGenerationRef.current !== generation || clientRef.current !== client) return
+      // Reopening loads the old bytes and destroys the live journal. Only a
+      // genuinely clean document may be transparently reloaded.
+      if (hasLocalEdits()) {
+        setWorkerWarning(true)
+        return
+      }
       const tracker = autoReopenRef.current
       if (tracker && tracker.count >= 1) {
         // The reopened client wedged again: stop and show the error rather
         // than looping; the user can reopen manually.
         setLoading(false)
-        setError(pdfMessage(language, 'workerDegraded'))
+        setError(pdfMessage(viewInputsRef.current.language, 'workerDegraded'))
         return
       }
       if (tracker) tracker.count += 1
@@ -447,7 +477,7 @@ export function PdfViewer({
       setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
       baselineRef.current = stat
       setLoading(false)
-      onReady()
+      viewInputsRef.current.onReady()
       extractTimer = window.setTimeout(() => {
         void client.extractText()
           .then((text) => {
@@ -469,9 +499,9 @@ export function PdfViewer({
         let result = await client.open(standaloneBuffer(bytes))
         let retry = false
         while (result.needsPassword) {
-          const password = window.prompt(pdfMessage(language, retry ? 'passwordRetry' : 'encryptedPrompt'))
+          const password = window.prompt(pdfMessage(viewInputsRef.current.language, retry ? 'passwordRetry' : 'encryptedPrompt'))
           if (password == null) {
-            throw new MuPdfClientError('password-cancelled', pdfMessage(language, 'passwordCancelled'))
+            throw new MuPdfClientError('password-cancelled', pdfMessage(viewInputsRef.current.language, 'passwordCancelled'))
           }
           const authenticated = await client.authenticate(password)
           if (!authenticated.authenticated || !authenticated.document) {
@@ -493,6 +523,7 @@ export function PdfViewer({
       documentGenerationRef.current += 1
       unsubscribeLateMutations()
       unsubscribeDegraded()
+      unsubscribeRecovered()
       if (extractTimer != null) window.clearTimeout(extractTimer)
       if (clientRef.current === client) clientRef.current = null
       client.dispose()
@@ -500,7 +531,7 @@ export function PdfViewer({
       clearPreviewUrls()
       documentBridge.clear()
     }
-  }, [clearPreviewUrls, clearRenderedPages, filePath, installAnnotations, language, onReady, reloadToken, setSelectedAnnotationId])
+  }, [clearPreviewUrls, clearRenderedPages, filePath, installAnnotations, hasLocalEdits, reloadToken, setSelectedAnnotationId])
 
   useEffect(() => {
     const element = scrollRef.current
@@ -884,6 +915,9 @@ export function PdfViewer({
     synchronizeSelection = false,
     afterCommit?: (result: PdfMutationResult) => void,
   ) => {
+    if (clientRef.current !== client) return
+    queuedEditsRef.current++
+    editEpochRef.current++
     const run = async () => {
       if (clientRef.current !== client) return
       try {
@@ -901,6 +935,8 @@ export function PdfViewer({
         }
       } catch (cause) {
         if (clientRef.current === client) showOperationError(description, cause)
+      } finally {
+        if (clientRef.current === client) queuedEditsRef.current--
       }
     }
     const next = mutationQueueRef.current.then(run, run)
@@ -1724,7 +1760,10 @@ export function PdfViewer({
 
   const saveDocument = useCallback(async () => {
     const client = clientRef.current
-    if (!client || saving) return
+    if (!client || saveInProgressRef.current) {
+      throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
+    }
+    saveInProgressRef.current = true
     setSaving(true)
     try {
       // 保存前丢弃所有未输入内容的新文本框，并收尾正在编辑的框
@@ -1734,6 +1773,7 @@ export function PdfViewer({
       if (clientRef.current !== client) {
         throw new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
       }
+      if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
       if (!dirtyRef.current) return
       let targetPath = filePath
       let saveAs = hasSignatures
@@ -1760,12 +1800,23 @@ export function PdfViewer({
         targetPath = selected.path
       }
 
+      if (clientRef.current !== client) throw new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
+      const epoch = editEpochRef.current
       const result = await client.save()
       await desktopApi.documents.saveBinary(targetPath, new Uint8Array(result.data))
+      if (clientRef.current !== client) return
+      const sameTarget = samePath(targetPath, filePath)
+      if (sameTarget) {
+        const stat = await desktopApi.files.stat(filePath)
+        if (clientRef.current !== client) return
+        baselineRef.current = stat
+      }
+      // Only confirm the snapshot that was actually persisted. A newly typed
+      // inline edit may not have blurred (and therefore queued) yet.
+      if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
       dirtyRef.current = false
       onSaveSuccess()
-      if (samePath(targetPath, filePath)) {
-        baselineRef.current = await desktopApi.files.stat(filePath)
+      if (sameTarget) {
         setReloadToken((value) => value + 1)
       } else {
         void desktopApi.files.open(targetPath)
@@ -1777,9 +1828,10 @@ export function PdfViewer({
       }
       throw error
     } finally {
+      saveInProgressRef.current = false
       setSaving(false)
     }
-  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, hasSignatures, language, onSaveSuccess, saving, setCurrentFile])
+  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, hasSignatures, hasUncommittedText, language, onSaveSuccess, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)
@@ -1900,6 +1952,11 @@ export function PdfViewer({
         }}
       />
 
+      {workerWarning && (
+        <p role="status" className="shrink-0 border-b px-3 py-1.5 text-xs">
+          {pdfMessage(language, 'workerEditsKept')}
+        </p>
+      )}
       {(hasSignatures || (!loading && pages.length > 0 && !canAnnotate)) && (
         <div className="shrink-0 border-b border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-100">
           {hasSignatures ? pdfMessage(language, 'signed') : pdfMessage(language, 'readOnly')}

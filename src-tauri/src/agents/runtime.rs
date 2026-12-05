@@ -597,9 +597,8 @@ impl AgentRuntime {
                 Ok(result)
             }
             Ok(Err(error)) => {
-                let mut event =
-                    AgentCollaborationEvent::new(run_id, "document-operation-rejected")
-                        .for_agent(agent);
+                let mut event = AgentCollaborationEvent::new(run_id, "document-operation-rejected")
+                    .for_agent(agent);
                 event.operation_id = Some(operation_id);
                 event.action = Some(call.tool.clone());
                 event.phase = Some("rejected".to_owned());
@@ -900,10 +899,8 @@ pub async fn run_agent_chat(
         // wps_06 E1: tie the message to this invocation+round, like the stream
         // frames, so two concurrent delegations to the same peer cannot have
         // their messages collapse onto one event in the UI.
-        message_event.operation_id = Some(format!(
-            "message:{}:{invocation_token}:{round}",
-            agent.id
-        ));
+        message_event.operation_id =
+            Some(format!("message:{}:{invocation_token}:{round}", agent.id));
         message_event.content = Some(response_text.clone());
         message_event.cache_usage = Some(response.usage);
         runtime.emit_event(window, &message_event)?;
@@ -923,15 +920,11 @@ pub async fn run_agent_chat(
             // streamed to the user and marked the whole message failed.
             // Deliver the prose of the final round with a limit notice.
             let prose = strip_tool_blocks(&response_text).trim().to_owned();
-            response_text = format!(
-                "{prose}\n\n(Reached the tool-round limit of {MAX_TOOL_ROUNDS} rounds.)"
-            );
+            response_text =
+                format!("{prose}\n\n(Reached the tool-round limit of {MAX_TOOL_ROUNDS} rounds.)");
             let mut limited =
                 AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
-            limited.operation_id = Some(format!(
-                "message:{}:{invocation_token}:limit",
-                agent.id
-            ));
+            limited.operation_id = Some(format!("message:{}:{invocation_token}:limit", agent.id));
             limited.content = Some(response_text.clone());
             runtime.emit_event(window, &limited)?;
             let result = AgentTaskResult::from_agent(
@@ -943,10 +936,7 @@ pub async fn run_agent_chat(
             );
             let mut complete =
                 AgentCollaborationEvent::new(run_id, "agent-complete").for_agent(agent);
-            complete.operation_id = Some(format!(
-                "complete:{}:{invocation_token}",
-                agent.id
-            ));
+            complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
             complete.content = Some(response_text);
             complete.cache_usage = Some(total_usage);
             runtime.emit_event(window, &complete)?;
@@ -1202,8 +1192,7 @@ pub async fn run_multi_agent_task(
         // Deliver the contributions that finished before the stop instead of
         // dropping them; the missing peers are listed as failures.
         let mut cancelled_event = AgentCollaborationEvent::new(run_id, "run-cancelled");
-        cancelled_event.content =
-            Some(build_run_complete_content(&completed, &[], &failures)?);
+        cancelled_event.content = Some(build_run_complete_content(&completed, &[], &failures)?);
         runtime.emit_event(window, &cancelled_event)?;
         return Ok(completed);
     }
@@ -1215,7 +1204,7 @@ pub async fn run_multi_agent_task(
             .next()
             .unwrap_or_else(|| (String::new(), "All Agent tasks failed".to_owned()));
         return Err(AppError::new(
-            "agent-collaboration-failed",
+            codes::AGENT_COLLABORATION_FAILED,
             format!("Agent {agent_id} failed: {message}"),
         ));
     }
@@ -1651,7 +1640,9 @@ mod tests {
     fn collaboration_mode_defaults_to_directed() {
         assert!(collaboration_is_directed(None));
         assert!(collaboration_is_directed(Some(CollaborationMode::Directed)));
-        assert!(!collaboration_is_directed(Some(CollaborationMode::Parallel)));
+        assert!(!collaboration_is_directed(Some(
+            CollaborationMode::Parallel
+        )));
     }
 
     #[test]

@@ -92,7 +92,9 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     let runner_script = path
         .extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|extension| runner::is_runner_supported_extension(&extension.to_ascii_lowercase()));
+        .is_some_and(|extension| {
+            runner::is_runner_supported_extension(&extension.to_ascii_lowercase())
+        });
     if runner_script {
         return false;
     }
@@ -218,16 +220,24 @@ fn sweep_stale_temp_files(root: &std::path::Path) {
 
     fn is_ours(name: &str) -> bool {
         // .<file-name>.<hyphenated-uuid>.tmp
-        let Some(rest) = name.strip_prefix('.') else { return false };
-        let Some(rest) = rest.strip_suffix(".tmp") else { return false };
-        let Some(uuid) = rest.rsplit_once('.').map(|(_, uuid)| uuid) else { return false };
+        let Some(rest) = name.strip_prefix('.') else {
+            return false;
+        };
+        let Some(rest) = rest.strip_suffix(".tmp") else {
+            return false;
+        };
+        let Some(uuid) = rest.rsplit_once('.').map(|(_, uuid)| uuid) else {
+            return false;
+        };
         let bytes = uuid.as_bytes();
         bytes.len() == 36
             && bytes[8] == b'-'
             && bytes[13] == b'-'
             && bytes[18] == b'-'
             && bytes[23] == b'-'
-            && uuid.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            && uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
     }
 
     fn is_directory_reparse(metadata: &std::fs::Metadata) -> bool {
@@ -250,14 +260,21 @@ fn sweep_stale_temp_files(root: &std::path::Path) {
     let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0_u8)]);
     while let Some((directory, depth)) = queue.pop_front() {
         if visited >= MAX_ENTRIES {
-            log::warn!("stale temp sweep hit entry cap at {}, stopping early", directory.display());
+            log::warn!(
+                "stale temp sweep hit entry cap at {}, stopping early",
+                directory.display()
+            );
             return;
         }
-        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
         for entry in entries.flatten() {
             visited += 1;
             let path = entry.path();
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_dir() {
                 // Never follow a directory symlink/junction out of app_data: a
                 // planted reparse point would otherwise let the sweep walk outside

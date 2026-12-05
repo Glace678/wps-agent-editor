@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import {
+  csvBufferToSheets,
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
@@ -295,10 +296,86 @@ async function assertExported(): Promise<void> {
   assert.ok(types.includes('dataBar'))
 }
 
+async function assertStrictFormatAndCellValues() {
+  const bytes = new TextEncoder().encode('PK Label,value\nWork,42').buffer
+  await assert.rejects(xlsxBufferToSheets(bytes))
+  const csv = csvBufferToSheets(bytes)
+  assert.equal(csv[0].celldata?.find(({ r, c }) => r === 1 && c === 1)?.v?.v, 42)
+
+  // A normal workbook with a single off-screen value can have very few
+  // stored cells but still exceed the editor's dense layout budget.
+  const sparse = new ExcelJS.Workbook()
+  sparse.addWorksheet('Wide layout').getCell('XFD80').value = 'Off-screen note'
+  await assert.rejects(xlsxBufferToSheets(new Uint8Array(await sparse.xlsx.writeBuffer()).buffer),
+    /spreadsheet layout is too large/)
+  const previousTimeZone = process.env.TZ
+  try {
+    // UTC fields represent the literal Excel time, even though 02:30 on this
+    // date does not exist in the America/Los_Angeles local time zone.
+    process.env.TZ = 'America/Los_Angeles'
+    const workbook = new ExcelJS.Workbook()
+    const source = workbook.addWorksheet('Native values', {
+      views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }],
+    })
+    source.getColumn(2).hidden = true
+    source.getColumn(2).width = 20
+    source.getRow(4).hidden = true
+    source.getRow(4).height = 24
+    const stamp = new Date('2025-03-09T02:30:45.001Z')
+    source.getCell('A1').value = stamp
+    source.getCell('A1').numFmt = 'yyyy-mm-dd hh:mm:ss.000'
+    source.getCell('A2').value = { formula: 'A1', result: stamp }
+    source.getCell('A2').numFmt = source.getCell('A1').numFmt
+    source.getCell('A3').value = { error: '#REF!' }
+    source.getCell('A4').value = { formula: '1/0', result: { error: '#DIV/0!' } }
+    source.getCell('A5').value = { formula: '1+2' }
+    source.getCell('A6').value = '#REF!'
+    source.getCell('A7').value = { text: 'Web note', hyperlink: 'https://example.test/help?q=x' }
+    source.getCell('A8').value = { text: 'Go to date', hyperlink: "#'Native values'!A1" }
+
+    const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+    const sheets = await xlsxBufferToSheets(sourceBuffer)
+    const firstCell = sheets[0].celldata?.find(({ r, c }) => r === 0 && c === 0)?.v
+    assert.equal(firstCell?.v, '2025-03-09T02:30:45.001')
+    const dateFormula = sheets[0].celldata?.find(({ r, c }) => r === 1 && c === 0)?.v
+    assert.equal(dateFormula?.f, '=A1')
+    assert.equal(dateFormula?.ct?.t, 'd')
+
+    // Saving in another time zone must write the exact same Excel wall time.
+    process.env.TZ = 'Asia/Shanghai'
+    const saved = new ExcelJS.Workbook()
+    await saved.xlsx.load(await sheetsToXlsxBuffer(sheets))
+    const roundTrip = saved.getWorksheet('Native values')
+    assert.ok(roundTrip)
+    assert.deepEqual(roundTrip.getCell('A1').value, stamp)
+    assert.deepEqual(roundTrip.getCell('A2').value, { formula: 'A1', result: stamp })
+    assert.deepEqual(roundTrip.getCell('A3').value, { error: '#REF!' })
+    assert.deepEqual(roundTrip.getCell('A4').value, { formula: '1/0', result: { error: '#DIV/0!' } })
+    assert.deepEqual(roundTrip.getCell('A5').value, { formula: '1+2' })
+    assert.equal(roundTrip.getCell('A6').value, '#REF!')
+    assert.deepEqual(roundTrip.getCell('A7').value,
+      { text: 'Web note', hyperlink: 'https://example.test/help?q=x' })
+    assert.deepEqual(roundTrip.getCell('A8').value,
+      { text: 'Go to date', hyperlink: "#'Native values'!A1" })
+    assert.equal(roundTrip.getColumn(2).hidden, true)
+    assert.equal(roundTrip.getColumn(2).width, 20)
+    assert.equal(roundTrip.getRow(4).hidden, true)
+    assert.equal(roundTrip.getRow(4).height, 24)
+    const frozen = roundTrip.views.find((view) => view.state === 'frozen')
+    assert.ok(frozen && 'xSplit' in frozen && 'ySplit' in frozen)
+    assert.equal(frozen.xSplit, 2)
+    assert.equal(frozen.ySplit, 3)
+  } finally {
+    if (previousTimeZone === undefined) delete process.env.TZ
+    else process.env.TZ = previousTimeZone
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
+  await assertStrictFormatAndCellValues()
   console.log('Excel features round-trip passed')
 }
 

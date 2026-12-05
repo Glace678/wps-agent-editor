@@ -29,6 +29,7 @@ pub mod codes {
     pub const INTERNAL: &str = "internal";
 
     // Agent runtime.
+    pub const AGENT_COLLABORATION_FAILED: &str = "agent-collaboration-failed";
     pub const AGENT_COMMAND_TIMEOUT: &str = "agent-command-timeout";
     pub const AGENT_MODEL_REQUIRED: &str = "agent-model-required";
     pub const AGENT_RUN_EXPIRED: &str = "agent-run-expired";
@@ -57,6 +58,7 @@ pub mod codes {
     pub const INVALID_PROVIDER_RESPONSE: &str = "invalid-provider-response";
     pub const INVALID_SSE: &str = "invalid-sse";
     pub const PROVIDER_ERROR: &str = "provider-error";
+    pub const PROVIDER_TIMEOUT: &str = "provider-timeout";
     pub const PROVIDER_PROTOCOL_UNSUPPORTED: &str = "provider-protocol-unsupported";
     pub const UNKNOWN_PROVIDER: &str = "unknown-provider";
 
@@ -157,6 +159,7 @@ pub mod codes {
         DEPENDENCY_MISSING,
         UNSUPPORTED,
         INTERNAL,
+        AGENT_COLLABORATION_FAILED,
         AGENT_COMMAND_TIMEOUT,
         AGENT_MODEL_REQUIRED,
         AGENT_RUN_EXPIRED,
@@ -184,6 +187,7 @@ pub mod codes {
         INVALID_SSE,
         PROVIDER_ERROR,
         PROVIDER_PROTOCOL_UNSUPPORTED,
+        PROVIDER_TIMEOUT,
         UNKNOWN_PROVIDER,
         DEBUG_START_FAILED,
         DEBUG_TRANSPILE_FAILED,
@@ -436,55 +440,33 @@ mod tests {
         );
     }
 
-    /// i18n guard: every registered code must have an entry under `errors`
-    /// in the English locale. The locale is a TS module, so we read it as
-    /// text and extract the section with brace matching (review report D2:
-    /// the old test skipped everything when the section was absent and so
-    /// always passed).
+    /// Verify the native contract against every locale, not just the fallback.
     #[test]
-    fn registered_codes_have_english_locale_entries() {
-        let locale_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("src")
-            .join("lib")
-            .join("i18n")
-            .join("locales")
-            .join("en.ts");
-        let source = std::fs::read_to_string(&locale_path).unwrap_or_else(|error| {
-            panic!(
-                "i18n guard: cannot read English locale at {}: {error}",
-                locale_path.display()
-            )
-        });
-        let section = source.find("errors: {").expect(
-            "i18n guard: en.ts has no `errors` section; every code in codes::ALL needs an entry",
-        );
-        let block_start = section + "errors: ".len();
-        let bytes = source.as_bytes();
-        let mut depth = 0_usize;
-        let mut end = block_start;
-        for (index, &byte) in bytes.iter().enumerate().skip(block_start) {
-            match byte {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = index;
-                        break;
-                    }
-                }
-                _ => {}
+    fn registered_codes_have_all_locale_entries() {
+        let locales =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/i18n/locales");
+        for locale in ["en", "ar", "de", "es", "fr", "ja", "pt", "ru", "zh-CN"] {
+            let locale_path = locales.join(format!("{locale}.ts"));
+            let source = std::fs::read_to_string(&locale_path).unwrap_or_else(|error| {
+                panic!("i18n guard: cannot read {}: {error}", locale_path.display())
+            });
+            let (_, source) = source
+                .split_once("\n  errors: {\n")
+                .unwrap_or_else(|| panic!("i18n guard: {locale}.ts has no errors section"));
+            let (block, _) = source
+                .split_once("\n  },")
+                .unwrap_or_else(|| panic!("i18n guard: {locale}.ts has no closing errors section"));
+            let keys: std::collections::HashSet<_> = block
+                .lines()
+                .filter_map(|line| line.trim().split_once(':'))
+                .map(|(key, _)| key.trim().trim_matches(['\'', '"']))
+                .collect();
+            for code in codes::ALL {
+                assert!(
+                    keys.contains(code),
+                    "error code `{code}` has no entry in {locale}.ts errors section"
+                );
             }
-        }
-        assert_eq!(depth, 0, "i18n guard: unbalanced braces in `errors` section");
-        let block = &source[block_start..=end];
-        for code in codes::ALL {
-            assert!(
-                block.contains(&format!("'{code}':"))
-                    || block.contains(&format!("\"{code}\":"))
-                    || block.contains(&format!("{code}:")),
-                "error code `{code}` has no entry in en.ts `errors` section"
-            );
         }
     }
 }

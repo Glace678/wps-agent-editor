@@ -134,9 +134,7 @@ impl PresentationEditOperation {
             | Self::UpdateText { slide_index, .. }
             | Self::UpdateNodeText { slide_index, .. }
             | Self::Duplicate { slide_index }
-            | Self::Delete { slide_index } => {
-                require_non_negative(*slide_index, "slideIndex")
-            }
+            | Self::Delete { slide_index } => require_non_negative(*slide_index, "slideIndex"),
             Self::Add { after_slide_index }
             | Self::ImportOutline {
                 after_slide_index, ..
@@ -176,6 +174,14 @@ pub struct PresentationEditResult {
 struct SlideRef {
     id: u32,
     relationship_id: String,
+    span: std::ops::Range<usize>,
+}
+
+#[derive(Debug)]
+struct SlideList {
+    refs: Vec<SlideRef>,
+    child_name: String,
+    end_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -276,13 +282,10 @@ pub fn edit(
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::Add { after_slide_index } => {
-            let after = Some(require_after_anchor(
-                after_slide_index,
-                initial_order.len(),
-            )?);
-            let template_index = after.unwrap_or(0).min(initial_order.len() - 1);
+            let after = require_after_anchor(after_slide_index, initial_order.len())?;
+            let template_index = after.min(initial_order.len() - 1);
             let template = initial_order[template_index].clone();
-            let new_index = insert_cloned_slide(&mut package, after, &template, true, None)?;
+            let new_index = insert_cloned_slide(&mut package, Some(after), &template, true, None)?;
             finish_result(package, initial_order.len() + 1, new_index)
         }
         PresentationEditOperation::Duplicate { slide_index } => {
@@ -1037,7 +1040,7 @@ fn validate_part_name(name: &str) -> AppResult<()> {
 }
 
 fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
-    let refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?;
+    let refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?.refs;
     if refs.len() > MAX_SLIDES {
         return Err(invalid_presentation(format!(
             "Presentation contains more than {MAX_SLIDES} slides"
@@ -1077,67 +1080,140 @@ fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
         .collect()
 }
 
-fn parse_slide_refs(xml: &[u8]) -> AppResult<Vec<SlideRef>> {
+fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
     ensure_xml_limit(xml)?;
-    let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(false);
+    let mut reader = NsReader::from_reader(xml);
     let mut refs = Vec::new();
     let mut slide_ids = HashSet::new();
     let mut relationship_ids = HashSet::new();
-    let mut saw_list = false;
-    loop {
-        match reader.read_event().map_err(xml_error)? {
-            Event::Start(event) if local_name(event.name().as_ref()) == b"sldIdLst" => {
-                saw_list = true;
+    let mut depth = 0_usize;
+    let mut list_name = None;
+    let mut end_offset = None;
+    let mut open_slide = None;
+    for _ in 0..MAX_XML_EVENTS {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    PRESENTATION_NS,
+                );
+                if depth == 1 && in_presentation_ns && tag.local_name().as_ref() == b"sldIdLst" {
+                    if list_name.is_some() {
+                        return Err(invalid_presentation("Duplicate presentation slide list"));
+                    }
+                    if !is_start {
+                        return Err(invalid_presentation("Presentation slide list is empty"));
+                    }
+                    list_name = Some(
+                        reader
+                            .decoder()
+                            .decode(tag.name().as_ref())
+                            .map_err(xml_error)?
+                            .into_owned(),
+                    );
+                } else if depth == 2
+                    && list_name.is_some()
+                    && end_offset.is_none()
+                    && in_presentation_ns
+                    && tag.local_name().as_ref() == b"sldId"
+                {
+                    let id = required_attribute_exact(tag, b"id", reader.decoder())?
+                        .parse::<u32>()
+                        .map_err(|_| invalid_presentation("Slide ID is not an unsigned integer"))?;
+                    let mut relationship_id = None;
+                    for attribute in tag.attributes() {
+                        let attribute = attribute.map_err(xml_error)?;
+                        let (namespace, local) = reader.resolver().resolve_attribute(attribute.key);
+                        if local.as_ref() == b"id"
+                            && bound_namespace(namespace, OFFICE_RELATIONSHIPS_NS)
+                        {
+                            if relationship_id.is_some() {
+                                return Err(invalid_presentation(
+                                    "Duplicate slide relationship attribute",
+                                ));
+                            }
+                            relationship_id = Some(
+                                attribute
+                                    .decoded_and_normalized_value(
+                                        quick_xml::XmlVersion::default(),
+                                        reader.decoder(),
+                                    )
+                                    .map_err(xml_error)?
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                    let relationship_id = relationship_id
+                        .ok_or_else(|| invalid_presentation("Slide relationship ID is missing"))?;
+                    if !slide_ids.insert(id) || !relationship_ids.insert(relationship_id.clone()) {
+                        return Err(invalid_presentation(
+                            "Duplicate presentation slide ID or relationship ID",
+                        ));
+                    }
+                    refs.push(SlideRef {
+                        id,
+                        relationship_id,
+                        span: start..reader.buffer_position() as usize,
+                    });
+                    if is_start {
+                        open_slide = Some(refs.len() - 1);
+                    }
+                }
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Presentation XML depth limit exceeded",
+                        ));
+                    }
+                }
             }
-            Event::Empty(event) | Event::Start(event)
-                if local_name(event.name().as_ref()) == b"sldId" =>
-            {
-                let id = required_attribute_exact(&event, b"id", reader.decoder())?
-                    .parse::<u32>()
-                    .map_err(|_| invalid_presentation("Slide ID is not an unsigned integer"))?;
-                // The relationship attribute is namespaced. Prefer r:id over the
-                // unqualified numeric `id` attribute.
-                let relationship_id = event
-                    .attributes()
-                    .with_checks(false)
-                    .filter_map(Result::ok)
-                    .find(|attribute| attribute.key.as_ref().ends_with(b":id"))
-                    .ok_or_else(|| invalid_presentation("Slide r:id is missing"))?
-                    .decoded_and_normalized_value(
-                        quick_xml::XmlVersion::default(),
-                        reader.decoder(),
-                    )
-                    .map_err(xml_error)?
-                    .into_owned();
-                if !slide_ids.insert(id) {
-                    return Err(invalid_presentation(format!(
-                        "Duplicate presentation slide ID: {id}"
-                    )));
+            Event::End(_) => {
+                if depth == 3 {
+                    if let Some(index) = open_slide.take() {
+                        refs[index].span.end = reader.buffer_position() as usize;
+                    }
+                } else if depth == 2 && list_name.is_some() && end_offset.is_none() {
+                    end_offset = Some(start);
                 }
-                if !relationship_ids.insert(relationship_id.clone()) {
-                    return Err(invalid_presentation(format!(
-                        "Duplicate presentation slide relationship ID: {relationship_id}"
-                    )));
-                }
-                refs.push(SlideRef {
-                    id,
-                    relationship_id,
-                });
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in presentation XML")
+                })?;
             }
             Event::DocType(_) => {
                 return Err(invalid_presentation(
                     "DTD declarations are not allowed in OOXML",
                 ));
             }
-            Event::Eof => break,
+            Event::Eof if depth == 0 => {
+                let list_name = list_name
+                    .ok_or_else(|| invalid_presentation("Presentation slide list is missing"))?;
+                let child_name = list_name.rsplit_once(':').map_or_else(
+                    || "sldId".to_owned(),
+                    |(prefix, _)| format!("{prefix}:sldId"),
+                );
+                let end_offset = end_offset
+                    .ok_or_else(|| invalid_presentation("Presentation slide list is unclosed"))?;
+                return Ok(SlideList {
+                    refs,
+                    child_name,
+                    end_offset,
+                });
+            }
+            Event::Eof => return Err(invalid_presentation("Unexpected end of presentation XML")),
             _ => {}
         }
     }
-    if !saw_list {
-        return Err(invalid_presentation("Presentation slide list is missing"));
-    }
-    Ok(refs)
+    Err(invalid_presentation(
+        "Presentation XML event limit exceeded",
+    ))
+}
+
+fn bound_namespace(namespace: ResolveResult<'_>, expected: &str) -> bool {
+    matches!(namespace, ResolveResult::Bound(namespace) if namespace.as_ref() == expected.as_bytes())
 }
 
 fn parse_relationships(xml: &[u8]) -> AppResult<Vec<Relationship>> {
@@ -1411,11 +1487,12 @@ fn select_title_and_body(shapes: &[ShapeInfo]) -> (Option<&ShapeInfo>, Option<&S
                     shape.placeholder_type.as_deref(),
                     Some("body" | "obj" | "subTitle")
                 )
-                && title.map_or(true, |title| title.id != shape.id)
+                && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
         })
         .or_else(|| {
             shapes.iter().find(|shape| {
-                shape.has_text_body && title.map_or(true, |title| title.id != shape.id)
+                shape.has_text_body
+                    && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
             })
         });
     (title, body)
@@ -1712,11 +1789,62 @@ fn insert_cloned_slide(
         let rels = if blank {
             new_slide_relationships(&rels)?
         } else {
-            rels
+            clone_slide_notes(package, template_path, &new_path, &rels)?
         };
         package.set_part(new_rels, rels);
     }
     register_slide(package, after, &new_path)
+}
+
+fn clone_slide_notes(
+    package: &mut Package<'_>,
+    source_slide: &str,
+    destination_slide: &str,
+    slide_rels: &[u8],
+) -> AppResult<Vec<u8>> {
+    let mut targets = HashMap::new();
+    let mut content_overrides = Vec::new();
+    for notes in parse_relationships(slide_rels)?
+        .into_iter()
+        .filter(|rel| rel.relationship_type.ends_with("/notesSlide") && rel.target_mode.is_none())
+    {
+        let source_part = resolve_relationship_target(source_slide, &notes.target)?;
+        let notes_xml = package.part(&source_part)?.to_vec();
+        let destination = next_collision_path(package, &source_part, &HashMap::new())?;
+        if let Some(notes_rels) = package.optional_part(&relationships_part_name(&source_part)) {
+            let mut backlinks = HashMap::new();
+            for relationship in parse_relationships(notes_rels)?.into_iter().filter(|rel| {
+                is_slide_relationship(&rel.relationship_type) && rel.target_mode.is_none()
+            }) {
+                // A notes page's backlink identifies its slide. Retain all
+                // independent relationships (notes master, media, hyperlinks).
+                if resolve_relationship_target(&source_part, &relationship.target)? == source_slide
+                {
+                    backlinks.insert(
+                        relationship.id,
+                        relative_target(&destination, destination_slide)?,
+                    );
+                }
+            }
+            let rewritten = modify_relationships(notes_rels, &HashSet::new(), &backlinks, &[])?;
+            package.set_part(relationships_part_name(&destination), rewritten);
+        }
+        let content_types = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
+        if let Some(content_type) = content_types.for_part(&source_part) {
+            content_overrides.push((destination.clone(), content_type.to_owned()));
+        }
+        package.set_part(destination.clone(), notes_xml);
+        targets.insert(notes.id, relative_target(destination_slide, &destination)?);
+    }
+    if targets.is_empty() {
+        return Ok(slide_rels.to_vec());
+    }
+    if !content_overrides.is_empty() {
+        let content_types =
+            modify_content_types(package.part(CONTENT_TYPES_PART)?, &[], &content_overrides)?;
+        package.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
+    }
+    modify_relationships(slide_rels, &HashSet::new(), &targets, &[])
 }
 
 fn new_text_slide(title: &str, body: &str) -> AppResult<Vec<u8>> {
@@ -1772,7 +1900,9 @@ fn register_slide(
     after: Option<usize>,
     new_path: &str,
 ) -> AppResult<usize> {
-    let mut refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?;
+    let xml = package.part(PRESENTATION_PART)?;
+    let list = parse_slide_refs(xml)?;
+    let refs = list.refs;
     let relationships = parse_relationships(package.part(PRESENTATION_RELS_PART)?)?;
     if refs.len() >= MAX_SLIDES {
         return Err(AppError::new(
@@ -1791,14 +1921,25 @@ fn register_slide(
     let insert_at = after
         .map_or(0, |value| value.saturating_add(1))
         .min(refs.len());
-    refs.insert(
-        insert_at,
-        SlideRef {
-            id: slide_id,
-            relationship_id: relationship_id.clone(),
-        },
-    );
-    let presentation = rewrite_slide_refs(package.part(PRESENTATION_PART)?, &refs)?;
+    let offset = refs
+        .get(insert_at)
+        .map_or(list.end_offset, |slide| slide.span.start);
+    let id = slide_id.to_string();
+    let mut item = BytesStart::new(&list.child_name);
+    item.push_attribute(("id", id.as_str()));
+    // The source may use an alias, a default namespace, or a local prefix
+    // declaration on individual slide IDs. Give the inserted attribute its
+    // own binding without changing any of the source document's bindings.
+    let (declaration, attribute) = if list.child_name.starts_with("r:") {
+        ("xmlns:rel", "rel:id")
+    } else {
+        ("xmlns:r", "r:id")
+    };
+    item.push_attribute((declaration, OFFICE_RELATIONSHIPS_NS));
+    item.push_attribute((attribute, relationship_id.as_str()));
+    let mut writer = Writer::new(Vec::new());
+    writer.write_event(Event::Empty(item)).map_err(xml_error)?;
+    let presentation = splice_presentation_xml(xml, offset..offset, &writer.into_inner())?;
     let target = relative_target(PRESENTATION_PART, new_path)?;
     let rels = modify_relationships(
         package.part(PRESENTATION_RELS_PART)?,
@@ -1823,18 +1964,22 @@ fn register_slide(
 }
 
 fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult<()> {
-    let mut refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?;
+    let xml = package.part(PRESENTATION_PART)?;
+    let list = parse_slide_refs(xml)?;
     let relationships = parse_relationships(package.part(PRESENTATION_RELS_PART)?)?;
-    let removed_ref = refs.remove(index);
+    let removed_ref = list
+        .refs
+        .get(index)
+        .ok_or_else(|| invalid_presentation("Deleted slide index is out of range"))?;
     let relationship = relationships
         .iter()
         .find(|relationship| relationship.id == removed_ref.relationship_id)
         .ok_or_else(|| invalid_presentation("Deleted slide relationship is missing"))?;
     let slide_path = resolve_relationship_target(PRESENTATION_PART, &relationship.target)?;
-    let presentation = rewrite_slide_refs(package.part(PRESENTATION_PART)?, &refs)?;
+    let presentation = splice_presentation_xml(xml, removed_ref.span.clone(), &[])?;
     let rels = modify_relationships(
         package.part(PRESENTATION_RELS_PART)?,
-        &HashSet::from([removed_ref.relationship_id]),
+        &HashSet::from([removed_ref.relationship_id.clone()]),
         &HashMap::new(),
         &[],
     )?;
@@ -2010,78 +2155,17 @@ fn find_slide_layout(package: &Package<'_>, slide: &str) -> AppResult<Option<Str
         .transpose()
 }
 
-fn rewrite_slide_refs(xml: &[u8], refs: &[SlideRef]) -> AppResult<Vec<u8>> {
-    let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::with_capacity(xml.len() + 128));
-    let mut in_list = false;
-    let mut nested_depth = 0_usize;
-    let mut skip_depth = 0_usize;
-    let mut found = false;
-    loop {
-        let event = reader.read_event().map_err(xml_error)?;
-        if skip_depth > 0 {
-            match event {
-                Event::Start(_) => skip_depth += 1,
-                Event::End(_) => skip_depth -= 1,
-                Event::Eof => return Err(invalid_presentation("Unexpected end of slide list")),
-                _ => {}
-            }
-            continue;
-        }
-        match event {
-            Event::Start(event) if local_name(event.name().as_ref()) == b"sldIdLst" => {
-                writer.write_event(Event::Start(event)).map_err(xml_error)?;
-                for slide in refs {
-                    let mut item = BytesStart::new("p:sldId");
-                    let id = slide.id.to_string();
-                    item.push_attribute(("id", id.as_str()));
-                    item.push_attribute(("r:id", slide.relationship_id.as_str()));
-                    writer.write_event(Event::Empty(item)).map_err(xml_error)?;
-                }
-                in_list = true;
-                found = true;
-            }
-            Event::Empty(event)
-                if in_list
-                    && nested_depth == 0
-                    && local_name(event.name().as_ref()) == b"sldId" => {}
-            Event::Start(event)
-                if in_list
-                    && nested_depth == 0
-                    && local_name(event.name().as_ref()) == b"sldId" =>
-            {
-                skip_depth = 1;
-            }
-            Event::Start(event) if in_list => {
-                nested_depth += 1;
-                writer.write_event(Event::Start(event)).map_err(xml_error)?;
-            }
-            Event::End(event)
-                if in_list
-                    && nested_depth == 0
-                    && local_name(event.name().as_ref()) == b"sldIdLst" =>
-            {
-                in_list = false;
-                writer.write_event(Event::End(event)).map_err(xml_error)?;
-            }
-            Event::End(event) if in_list => {
-                nested_depth = nested_depth.saturating_sub(1);
-                writer.write_event(Event::End(event)).map_err(xml_error)?;
-            }
-            Event::DocType(_) => {
-                return Err(invalid_presentation(
-                    "DTD declarations are not allowed in OOXML",
-                ));
-            }
-            Event::Eof => break,
-            event => writer.write_event(event).map_err(xml_error)?,
-        }
-    }
-    if !found {
-        return Err(invalid_presentation("Presentation slide list is missing"));
-    }
-    Ok(writer.into_inner())
+fn splice_presentation_xml(
+    xml: &[u8],
+    span: std::ops::Range<usize>,
+    replacement: &[u8],
+) -> AppResult<Vec<u8>> {
+    let mut output = Vec::with_capacity(xml.len() - span.len() + replacement.len());
+    output.extend_from_slice(&xml[..span.start]);
+    output.extend_from_slice(replacement);
+    output.extend_from_slice(&xml[span.end..]);
+    ensure_xml_limit(&output)?;
+    Ok(output)
 }
 
 fn modify_relationships(
@@ -2461,7 +2545,10 @@ fn next_collision_path(
             .join(format!("{stem}_wae{index}{extension}"))
             .to_string_lossy()
             .replace('\\', "/");
-        if !package.contains(&candidate) && !mapping.values().any(|path| path == &candidate) {
+        if !package.contains(&candidate)
+            && !package.contains(&relationships_part_name(&candidate))
+            && !mapping.values().any(|path| path == &candidate)
+        {
             return Ok(candidate);
         }
     }
@@ -2830,7 +2917,9 @@ mod tests {
         let operations = [
             PresentationEditOperation::Inspect { slide_index: -1 },
             PresentationEditOperation::Delete { slide_index: -2 },
-            PresentationEditOperation::Add { after_slide_index: -1 },
+            PresentationEditOperation::Add {
+                after_slide_index: -1,
+            },
             PresentationEditOperation::ReuseSlides {
                 after_slide_index: -5,
                 source_path: String::new(),
@@ -3225,6 +3314,122 @@ mod tests {
             untouched_input,
             make_pptx(&[("First", "One"), ("Second", "Two")], b"dest-media")
         );
+    }
+
+    #[test]
+    fn duplicate_slide_copies_notes_and_relinks_the_slide_without_touching_the_original() {
+        const NOTE: &str = "ppt/notesSlides/notesSlide1.xml";
+        const SLIDE: &str = "ppt/slides/slide1.xml";
+        let input = make_pptx(&[("First", "One")], b"media");
+        let mut package = Package::open(&input).unwrap();
+        let note_content = "<notes>Keep the presenter’s notes</notes>".as_bytes();
+        let notes_type =
+            "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+        let types = modify_content_types(
+            package.part(CONTENT_TYPES_PART).unwrap(),
+            &[],
+            &[(NOTE.to_owned(), notes_type.to_owned())],
+        )
+        .unwrap();
+        package.set_part(CONTENT_TYPES_PART.to_owned(), types);
+        let slide_rels_name = relationships_part_name(SLIDE);
+        let slide_rels = modify_relationships(
+            package.part(&slide_rels_name).unwrap(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[Relationship {
+                id: "rId5".to_owned(),
+                relationship_type: format!("{R_NS}/notesSlide"),
+                target: "../notesSlides/notesSlide1.xml".to_owned(),
+                target_mode: None,
+            }],
+        )
+        .unwrap();
+        let note_rels = format!(
+            r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{R_NS}/slide" Target="../slides/slide1.xml"/><Relationship Id="rId2" Type="{R_NS}/notesMaster" Target="../notesMasters/notesMaster1.xml"/></Relationships>"#,
+        ).into_bytes();
+        package.set_part(slide_rels_name.clone(), slide_rels.clone());
+        package.set_part(relationships_part_name(NOTE), note_rels.clone());
+        package.set_part(NOTE.to_owned(), note_content.to_vec());
+        let duplicated = edit(
+            request(
+                package.finish().unwrap(),
+                PresentationEditOperation::Duplicate { slide_index: 0 },
+            ),
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let opened = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&opened).unwrap();
+        let new_slide_rels =
+            parse_relationships(opened.part(&relationships_part_name(&slides[1])).unwrap())
+                .unwrap();
+        let note_link = new_slide_rels.iter().find(|rel| rel.id == "rId5").unwrap();
+        let second_note = resolve_relationship_target(&slides[1], &note_link.target).unwrap();
+        assert_ne!(second_note, NOTE);
+        assert_eq!(opened.part(&second_note).unwrap(), note_content);
+        let cloned_note_rels =
+            parse_relationships(opened.part(&relationships_part_name(&second_note)).unwrap())
+                .unwrap();
+        assert_eq!(
+            resolve_relationship_target(&second_note, &cloned_note_rels[0].target).unwrap(),
+            slides[1],
+        );
+        assert_eq!(
+            cloned_note_rels[1].target,
+            "../notesMasters/notesMaster1.xml"
+        );
+        let types = parse_content_types(opened.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        assert_eq!(types.for_part(&second_note), Some(notes_type));
+        assert_eq!(opened.part(&slide_rels_name).unwrap(), slide_rels);
+        assert_eq!(
+            opened.part(&relationships_part_name(NOTE)).unwrap(),
+            note_rels
+        );
+    }
+
+    #[test]
+    fn slide_list_edits_preserve_existing_extensions_and_namespace_aliases() {
+        let input = make_pptx(&[("First", "One"), ("Second", "Two")], b"media");
+        let mut package = Package::open(&input).unwrap();
+        let second = r#"<s:sldId id="257" rel:id="rId2" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ext:flag="keep"><s:extLst><s:ext uri="saved-extension"><ext:sldId>metadata</ext:sldId></s:ext></s:extLst></s:sldId>"#;
+        let original = format!(
+            r#"<s:presentation xmlns:s="{P_NS}" xmlns:rel="{R_NS}" xmlns:ext="urn:custom"><s:sldIdLst><s:sldId id="256" rel:id="rId1"/><!--keep-->{second}</s:sldIdLst><s:extLst><ext:sldIdLst/></s:extLst></s:presentation>"#,
+        );
+        package.set_part(PRESENTATION_PART.to_owned(), original.into_bytes());
+        let input = package.finish().unwrap();
+        let result = edit(
+            request(
+                input,
+                PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            ),
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        assert_eq!(inspect(result.clone(), 0).title, "First");
+        assert_eq!(inspect(result.clone(), 2).title, "Second");
+        let xml = String::from_utf8(read_zip_part(&result, PRESENTATION_PART)).unwrap();
+        assert!(xml.contains(second));
+        assert!(xml.contains("<!--keep-->"));
+        assert!(xml.contains("<s:sldId id=\"258\""));
+        let result = edit(
+            request(result, PresentationEditOperation::Delete { slide_index: 0 }),
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let xml = String::from_utf8(read_zip_part(&result, PRESENTATION_PART)).unwrap();
+        assert!(!xml.contains("rel:id=\"rId1\""));
+        assert!(xml.contains(second));
+        assert_eq!(inspect(result, 1).title, "Second");
     }
 
     #[test]

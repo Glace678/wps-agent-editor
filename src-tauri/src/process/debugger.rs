@@ -4,6 +4,7 @@ use crate::{
     process::{
         dependencies::resolve_executable,
         reaper::{self, MAX_SESSION_AGE, OUTPUT_LIMIT_BYTES},
+        OutputUtf8,
     },
 };
 use parking_lot::Mutex;
@@ -422,7 +423,11 @@ fn start_node(
             let mut line = Vec::new();
             loop {
                 line.clear();
-                match reader.read_until(b'\n', &mut line) {
+                // Bound the read itself, not only the bytes counted after it:
+                // read_until would otherwise wait and grow until a newline.
+                let remaining = OUTPUT_LIMIT_BYTES
+                    .saturating_sub(stderr_counter.load(Ordering::Relaxed));
+                match read_inspector_stderr_line(&mut reader, remaining, &mut line) {
                     // wps_10 D1: reader death must be traceable, like terminal.rs.
                     Ok(0) => {
                         log::debug!("node debug stderr reader reached EOF for session {stderr_id}");
@@ -488,7 +493,9 @@ fn start_node(
             log::warn!("inspector URL not received within start timeout for session {id}: {error}");
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
-                log::debug!("child kill after inspector timeout failed for session {id}: {kill_error}");
+                log::debug!(
+                    "child kill after inspector timeout failed for session {id}: {kill_error}"
+                );
             }
             return Ok(start_failure("failed"));
         }
@@ -577,6 +584,8 @@ fn start_python(
     }
     command
         .args(["-u", "-m", "pdb"])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .arg(&file_path)
         .current_dir(file_path.parent().unwrap_or_else(|| Path::new(".")))
         .stdin(Stdio::piped())
@@ -889,17 +898,16 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
         .name(format!("pdb-reader-{session_id}"))
         .spawn(move || {
             let mut bytes = [0_u8; 4096];
+            let mut decoder = OutputUtf8::default();
             loop {
                 match stdout.read(&mut bytes) {
                     Ok(0) => {
                         log::debug!("pdb reader reached EOF for session {}", session.id);
                         break;
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
-                        log::warn!(
-                            "pdb reader failed for session {}: {error}",
-                            session.id
-                        );
+                        log::warn!("pdb reader failed for session {}: {error}", session.id);
                         break;
                     }
                     Ok(count) => {
@@ -914,7 +922,9 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                             break;
                         }
                         let keep = count.min(OUTPUT_LIMIT_BYTES - previous);
-                        process_pdb_chunk(&session, &bytes[..keep]);
+                        let mut text = String::new();
+                        decoder.append(&bytes[..keep], &mut text);
+                        process_pdb_chunk(&session, &text);
                         if keep < count {
                             emit_event(
                                 &session,
@@ -934,7 +944,7 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
     }
 }
 
-fn process_pdb_chunk(session: &Arc<DebugSession>, bytes: &[u8]) {
+fn process_pdb_chunk(session: &Arc<DebugSession>, text: &str) {
     let DebugControl::Python { stdin, parser } = &session.control else {
         return;
     };
@@ -942,7 +952,7 @@ fn process_pdb_chunk(session: &Arc<DebugSession>, bytes: &[u8]) {
     let mut events = Vec::new();
     {
         let mut parser = parser.lock();
-        parser.buffer.push_str(&String::from_utf8_lossy(bytes));
+        parser.buffer.push_str(text);
         while let Some(index) = parser.buffer.find("(Pdb) ") {
             let prefix = parser.buffer[..index].to_owned();
             parser.buffer.drain(..index + "(Pdb) ".len());
@@ -1094,12 +1104,14 @@ fn spawn_output_reader(
         .name(format!("debug-{kind}-{session_id}"))
         .spawn(move || {
             let mut bytes = [0_u8; 8192];
+            let mut decoder = OutputUtf8::default();
             loop {
                 let count = match reader.read(&mut bytes) {
                     Ok(0) => {
                         log::debug!("debug {kind} reader reached EOF for session {}", session.id);
                         break;
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         log::warn!(
                             "debug {kind} reader failed for session {}: {error}",
@@ -1118,11 +1130,17 @@ fn spawn_output_reader(
                     break;
                 }
                 let keep = count.min(OUTPUT_LIMIT_BYTES - previous);
-                let text = String::from_utf8_lossy(&bytes[..keep]);
-                emit_event(
-                    &session,
-                    json!({ "event": "output", "kind": kind, "text": text }),
-                );
+                let mut text = String::new();
+                decoder.append(&bytes[..keep], &mut text);
+                if keep < count {
+                    decoder.finish(&mut text);
+                }
+                if !text.is_empty() {
+                    emit_event(
+                        &session,
+                        json!({ "event": "output", "kind": kind, "text": text }),
+                    );
+                }
                 if keep < count {
                     emit_event(
                         &session,
@@ -1133,6 +1151,14 @@ fn spawn_output_reader(
                     }
                     break;
                 }
+            }
+            let mut tail = String::new();
+            decoder.finish(&mut tail);
+            if !tail.is_empty() {
+                emit_event(
+                    &session,
+                    json!({ "event": "output", "kind": kind, "text": tail }),
+                );
             }
         })
     {
@@ -1163,7 +1189,10 @@ fn spawn_child_monitor(session: Arc<DebugSession>) {
                 }
                 Err(error) => {
                     // wps_10 D1: keep the OS error in the backend log.
-                    log::warn!("debug child try_wait failed for session {}: {error}", session.id);
+                    log::warn!(
+                        "debug child try_wait failed for session {}: {error}",
+                        session.id
+                    );
                     // wps_10 D2: raw error text no longer crosses into the UI;
                     // it resolves a stable messageKey client-side.
                     emit_event(
@@ -1373,6 +1402,17 @@ fn validate_breakpoints(
     Ok(normalized)
 }
 
+fn read_inspector_stderr_line(
+    reader: &mut impl BufRead,
+    remaining: usize,
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    // A byte beyond the cap distinguishes exact exhaustion from EOF.
+    reader
+        .take(remaining.saturating_add(1) as u64)
+        .read_until(b'\n', line)
+}
+
 fn inspector_url(line: &str) -> Option<String> {
     let start = line.find("ws://")?;
     let value = line[start..]
@@ -1504,6 +1544,18 @@ fn start_failure(error: &'static str) -> DebugStartResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_stderr_reads_only_its_remaining_budget_and_one_probe() {
+        let mut input = std::io::Cursor::new(b"ordinary stderr without a newline");
+        let mut output = Vec::new();
+        assert_eq!(
+            read_inspector_stderr_line(&mut input, 7, &mut output).unwrap(),
+            8
+        );
+        assert_eq!(output, b"ordinary");
+        assert_eq!(input.position(), 8);
+    }
 
     #[test]
     fn extracts_inspector_url() {

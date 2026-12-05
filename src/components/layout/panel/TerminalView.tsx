@@ -40,6 +40,10 @@ function loadTerminalDependencies() {
     import('@xterm/addon-fit'),
     import('@xterm/xterm/css/xterm.css'),
   ]).then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }))
+    .catch((error) => {
+      terminalDependencies = null
+      throw error
+    })
   return terminalDependencies
 }
 
@@ -67,7 +71,7 @@ export function TerminalView({ active }: { active: boolean }) {
   }, [])
 
   const closeSession = useCallback((sessionId: string) => {
-    closedSessionIdsRef.current.add(sessionId)
+    if (initializingRef.current.has(sessionId)) closedSessionIdsRef.current.add(sessionId)
     void desktopApi.process.terminalKill(sessionId).catch((error) => {
       console.error('[terminal] Failed to terminate PTY session', error)
     })
@@ -101,12 +105,16 @@ export function TerminalView({ active }: { active: boolean }) {
 
   useEffect(() => {
     for (const session of sessions) {
-      if (runtimesRef.current.has(session.id) || initializingRef.current.has(session.id)) continue
+      if (
+        session.status !== 'starting'
+        || runtimesRef.current.has(session.id)
+        || initializingRef.current.has(session.id)
+      ) continue
       const host = hostsRef.current.get(session.id)
       if (!host) continue
       initializingRef.current.add(session.id)
       void (async () => {
-        let pendingRuntime: TerminalRuntime | null = null
+        let unregisteredRuntime: TerminalRuntime | null = null
         try {
           const { Terminal, FitAddon } = await loadTerminalDependencies()
           if (closedSessionIdsRef.current.has(session.id)) return
@@ -127,10 +135,6 @@ export function TerminalView({ active }: { active: boolean }) {
             },
           })
           const fitAddon = new FitAddon()
-          terminal.loadAddon(fitAddon)
-          terminal.open(host)
-          fitAddon.fit()
-
           const disposables: IDisposable[] = []
           const resizeObserver = new ResizeObserver(() => {
             if (!host.isConnected || host.clientWidth === 0 || host.clientHeight === 0) return
@@ -138,19 +142,19 @@ export function TerminalView({ active }: { active: boolean }) {
             void desktopApi.process.terminalResize(session.id, terminal.cols, terminal.rows)
               .catch(() => undefined)
           })
+          unregisteredRuntime = { terminal, fitAddon, resizeObserver, disposables }
+          terminal.loadAddon(fitAddon)
+          terminal.open(host)
+          fitAddon.fit()
           resizeObserver.observe(host)
           disposables.push(terminal.onData((data) => {
             void desktopApi.process.terminalWrite(session.id, data).catch((error) => {
               terminal.write(`\r\n[${String(error)}]\r\n`)
             })
           }))
-          pendingRuntime = { terminal, fitAddon, resizeObserver, disposables }
-          if (closedSessionIdsRef.current.has(session.id) || hostsRef.current.get(session.id) !== host) {
-            disposeTerminalRuntime(pendingRuntime)
-            pendingRuntime = null
-            return
-          }
-          runtimesRef.current.set(session.id, pendingRuntime)
+          if (closedSessionIdsRef.current.has(session.id) || hostsRef.current.get(session.id) !== host) return
+          runtimesRef.current.set(session.id, unregisteredRuntime)
+          unregisteredRuntime = null
 
           const result = await desktopApi.process.terminalStart(
             session.id,
@@ -170,14 +174,15 @@ export function TerminalView({ active }: { active: boolean }) {
           if (closedSessionIdsRef.current.has(session.id) || hostsRef.current.get(session.id) !== host) {
             void desktopApi.process.terminalKill(session.id).catch(() => undefined)
             disposeRuntime(session.id)
-            pendingRuntime = null
             return
           }
           setSessions((current) => current.map((item) => item.id === session.id
-            ? { ...item, cwd: result.cwd, status: 'running' }
+            ? { ...item, cwd: result.cwd, status: item.status === 'starting' ? 'running' : item.status }
             : item))
           if (activeSessionIdRef.current === session.id) {
             requestAnimationFrame(() => {
+              if (runtimesRef.current.get(session.id)?.terminal !== terminal
+                || activeSessionIdRef.current !== session.id) return
               fitAddon.fit()
               terminal.focus()
             })
@@ -185,7 +190,6 @@ export function TerminalView({ active }: { active: boolean }) {
         } catch (error) {
           if (closedSessionIdsRef.current.has(session.id)) {
             disposeRuntime(session.id)
-            pendingRuntime = null
             return
           }
           console.error('[terminal] Failed to start PTY session', error)
@@ -194,12 +198,13 @@ export function TerminalView({ active }: { active: boolean }) {
           // dispose runtime，避免 PTY/listeners 残留。
           void desktopApi.process.terminalKill(session.id).catch(() => undefined)
           disposeRuntime(session.id)
-          pendingRuntime = null
           setSessions((current) => current.map((item) => item.id === session.id
             ? { ...item, status: 'error' }
             : item))
         } finally {
+          if (unregisteredRuntime) disposeTerminalRuntime(unregisteredRuntime)
           initializingRef.current.delete(session.id)
+          closedSessionIdsRef.current.delete(session.id)
         }
       })()
     }
@@ -209,7 +214,8 @@ export function TerminalView({ active }: { active: boolean }) {
     if (!active || !activeSessionId) return
     const runtime = runtimesRef.current.get(activeSessionId)
     if (!runtime) return
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+      if (runtimesRef.current.get(activeSessionId) !== runtime) return
       runtime.fitAddon.fit()
       runtime.terminal.focus()
       void desktopApi.process.terminalResize(
@@ -218,6 +224,7 @@ export function TerminalView({ active }: { active: boolean }) {
         runtime.terminal.rows,
       ).catch(() => undefined)
     })
+    return () => cancelAnimationFrame(frame)
   }, [active, activeSessionId, sessions])
 
   useEffect(() => {
@@ -236,7 +243,7 @@ export function TerminalView({ active }: { active: boolean }) {
       ...runtimesRef.current.keys(),
     ])
     for (const sessionId of sessionIds) {
-      closedSessionIdsRef.current.add(sessionId)
+      if (initializingRef.current.has(sessionId)) closedSessionIdsRef.current.add(sessionId)
       void desktopApi.process.terminalKill(sessionId).catch(() => undefined)
       disposeRuntime(sessionId)
     }

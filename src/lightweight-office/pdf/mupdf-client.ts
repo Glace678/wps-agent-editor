@@ -9,10 +9,12 @@ import type {
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfWorkerRequest,
-  PdfWorkerResponse,
 } from './mupdf-protocol'
+import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
 
 interface PendingRequest {
+  type: PdfWorkerRequest['type']
+  mutation: boolean
   documentId: string
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -62,7 +64,11 @@ export class MuPdfWorkerClient {
   private degraded = false
   // Mutations that timed out but may still complete in the worker; their late
   // responses are delivered to these listeners for reconciliation (wps_04 F6).
-  private readonly timedOutMutations = new Map<string, string>()
+  private readonly lateRequests = new Map<string, Pick<PendingRequest, 'documentId' | 'mutation' | 'type'>>()
+  private recoverableTimeout = false
+  private uncertainEdits = false
+  private readonly recoveredListeners = new Set<() => void>()
+  private static readonly MAX_TEXT_LAYER_PAGES = 24
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<() => void>()
 
@@ -76,26 +82,37 @@ export class MuPdfWorkerClient {
     this.worker.addEventListener('messageerror', this.handleMessageError)
   }
 
-  private readonly handleMessage = (event: MessageEvent<PdfWorkerResponse>) => {
+  private readonly handleMessage = (event: MessageEvent<unknown>) => {
     const response = event.data
-    const pending = this.pending.get(response.requestId)
-    if (!pending || pending.documentId !== response.documentId) {
-      // No live requester: this is a late response. For a timed-out mutation
-      // deliver it for reconciliation instead of silently dropping it
-      // (wps_04 F6).
-      if (
-        response.ok
-        && this.timedOutMutations.get(response.requestId) === response.documentId
-      ) {
-        this.timedOutMutations.delete(response.requestId)
-        const late: LateMutation = {
-          requestId: response.requestId,
-          result: response.result as PdfMutationResult,
-        }
-        for (const listener of this.lateMutationListeners) listener(late)
-      }
+    if (!isPdfWorkerResponse(response)) {
+      this.handleMessageError()
       return
     }
+    if (response.documentId !== this.documentId) return
+    const pending = this.pending.get(response.requestId)
+    const late = this.lateRequests.get(response.requestId)
+    if (!pending && !late) return
+    const type = pending?.type ?? late?.type
+    if (response.ok && (!type || !validPdfResult(type, response.result))) {
+      this.handleMessageError()
+      return
+    }
+    if (late) {
+      this.lateRequests.delete(response.requestId)
+      const recovered = this.recoverableTimeout && this.lateRequests.size === 0
+      if (recovered) {
+        this.degraded = false
+        this.recoverableTimeout = false
+      }
+      if (late.mutation && response.ok && isPdfMutationResult(response.result)) {
+        for (const listener of this.lateMutationListeners) {
+          listener({ requestId: response.requestId, result: response.result })
+        }
+      }
+      if (recovered) for (const listener of this.recoveredListeners) listener()
+      return
+    }
+    if (!pending) return
     this.pending.delete(response.requestId)
     this.clearTimer(response.requestId)
     if (response.ok) pending.resolve(response.result)
@@ -129,10 +146,22 @@ export class MuPdfWorkerClient {
     // requests fail-fast so the viewer can recreate the client, instead of the
     // previous behavior where only the current batch failed and new requests
     // kept posting into an unreliable channel.
+    this.uncertainEdits ||= this.hasUnsettledEdits
+    this.recoverableTimeout = false
+    this.lateRequests.clear()
     this.markDegraded(new MuPdfClientError(
       'message-error',
       'A PDF worker message could not be deserialized',
     ))
+  }
+
+  get hasUnsettledEdits(): boolean {
+    return this.uncertainEdits || [...this.pending.values(), ...this.lateRequests.values()].some((item) => item.mutation)
+  }
+
+  onRecovered(listener: () => void): () => void {
+    this.recoveredListeners.add(listener)
+    return () => this.recoveredListeners.delete(listener)
   }
 
   /** Whether the worker is wedged and the viewer must recreate the client. */
@@ -153,7 +182,10 @@ export class MuPdfWorkerClient {
   ): void {
     if (this.degraded) return
     this.degraded = true
-    for (const pending of this.pending.values()) pending.reject(error)
+    for (const [id, pending] of this.pending) {
+      if (this.recoverableTimeout) this.lateRequests.set(id, { type: pending.type, documentId: pending.documentId, mutation: pending.mutation })
+      pending.reject(error)
+    }
     this.pending.clear()
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
@@ -174,7 +206,8 @@ export class MuPdfWorkerClient {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     // A dead/crashed worker can no longer deliver these late responses.
-    this.timedOutMutations.clear()
+    this.lateRequests.clear()
+    this.recoverableTimeout = false
   }
 
   private request<TResult>(
@@ -198,6 +231,8 @@ export class MuPdfWorkerClient {
     const payload = { ...request, requestId, documentId: this.documentId } as PdfWorkerRequest
     return new Promise<TResult>((resolve, reject) => {
       this.pending.set(requestId, {
+        type: request.type,
+        mutation,
         documentId: this.documentId,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -206,15 +241,10 @@ export class MuPdfWorkerClient {
         if (!this.pending.has(requestId)) return
         this.pending.delete(requestId)
         this.timers.delete(requestId)
-        if (mutation) {
-          // The worker's serial queue may still execute this edit; remember
-          // the request so its eventual result reconciles the UI (wps_04 F6).
-          this.timedOutMutations.set(requestId, this.documentId)
-        }
-        // Fail every queued/future request at once instead of letting each
-        // wait its own timeout (wps_09 B-5). This request rejects separately
-        // below; mutation reconciliation stays possible because markDegraded
-        // deliberately does not clear timedOutMutations.
+        this.recoverableTimeout = true
+        this.lateRequests.set(requestId, { documentId: this.documentId, type: request.type, mutation })
+        // Track *every* posted request until the worker's serial queue drains.
+        // Late edits are reconciled; the same worker can then save its journal.
         this.markDegraded()
         const suffix = mutation
           ? ' The operation may still have been applied; the view reconciles automatically when the worker finishes it.'
@@ -236,7 +266,10 @@ export class MuPdfWorkerClient {
   }
 
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
-    return this.request({ type: 'open', data }, [data])
+    // A read posted after open belongs to that new operation, even while the
+    // previous document's page promise has not settled. Worker requests are FIFO.
+    this.textLayerCache.clear()
+    return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
 
   authenticate(password: string): Promise<{
@@ -256,9 +289,17 @@ export class MuPdfWorkerClient {
 
   loadTextLayer(pageIndex: number): Promise<PdfTextLayer> {
     const cached = this.textLayerCache.get(pageIndex)
-    if (cached) return cached
+    if (cached) {
+      this.textLayerCache.delete(pageIndex)
+      this.textLayerCache.set(pageIndex, cached)
+      return cached
+    }
     const promise = this.request<PdfTextLayer>({ type: 'loadTextLayer', pageIndex })
     this.textLayerCache.set(pageIndex, promise)
+    if (this.textLayerCache.size > MuPdfWorkerClient.MAX_TEXT_LAYER_PAGES) {
+      const oldest = this.textLayerCache.keys().next()
+      if (!oldest.done) this.textLayerCache.delete(oldest.value)
+    }
     // 失败后移出缓存，允许后续重试
     promise.catch(() => {
       if (this.textLayerCache.get(pageIndex) === promise) this.textLayerCache.delete(pageIndex)
@@ -338,6 +379,7 @@ export class MuPdfWorkerClient {
     this.rejectAllPending(error)
     this.textLayerCache.clear()
     this.degradedListeners.clear()
+    this.recoveredListeners.clear()
     this.lateMutationListeners.clear()
   }
 }

@@ -14,6 +14,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # The gzip baseline check verifies its recorded commit is an ancestor of HEAD.
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
@@ -46,12 +50,12 @@ jobs:
           --hooks src-tauri/windows/installer-hooks.nsh
       - run: npm run check:i18n
       - run: npm run check:providers
+      - run: npx playwright install --with-deps chromium
       - run: npm run test:web-canaries
       - run: npm run check:generated
       - run: npm run typecheck
       - run: npm run build:web
       - run: node scripts/release/check-bundle-inputs.mjs
-      - run: npx playwright install --with-deps chromium
       # C5: CI runners are slower than dev machines — widen whole-test and
       # per-step timeouts via env instead of inflating local defaults.
       - name: Run e2e tests
@@ -86,6 +90,10 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # The gzip baseline check verifies its recorded commit is an ancestor of HEAD.
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22

@@ -25,9 +25,10 @@ export function DebugConsoleView() {
     if (el) el.scrollTop = el.scrollHeight
   }, [consoleLines, status])
 
+  const canEvaluate = status === 'paused' || status === 'running'
   const evaluate = () => {
     const expression = input.trim()
-    if (!expression || status === 'idle' || !sessionId) return
+    if (!expression || !canEvaluate || !sessionId) return
     setInput('')
     useDebugStore.getState().addConsoleLine({ kind: 'eval', text: `> ${expression}` })
     // The eval result arrives via a routed debug event; if the invoke itself rejects
@@ -36,6 +37,7 @@ export function DebugConsoleView() {
     void desktopApi.process
       .debugEvaluate(sessionId, expression, crypto.randomUUID())
       .catch((evaluateError) => {
+        if (useDebugStore.getState().sessionId !== sessionId) return
         console.error('[DebugConsoleView] debugEvaluate failed:', evaluateError)
         useDebugStore.getState().addConsoleLine({
           kind: 'err',
@@ -174,7 +176,7 @@ export function DebugConsoleView() {
             className="min-w-0 flex-1 border-0 bg-transparent font-mono text-xs outline-none"
             placeholder={status === 'idle' ? t('bottomPanel.debugConsoleIdle') : t('bottomPanel.debugConsolePlaceholder')}
             value={input}
-            disabled={status === 'idle'}
+            disabled={!canEvaluate}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter') evaluate()

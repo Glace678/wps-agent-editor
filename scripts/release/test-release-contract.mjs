@@ -250,6 +250,17 @@ try {
   const signedWorkflow = await readFile(join(root, '.github/workflows/release.yml'), 'utf8')
   const stagingWorkflow = await readFile(join(root, '.github/workflows/staging-smoke.yml'), 'utf8')
   const unsignedWorkflow = await readFile(join(root, '.github/workflows/unsigned-prerelease.yml'), 'utf8')
+  for (const workflow of [ciWorkflow, signedWorkflow, unsignedWorkflow]) {
+    const jobs = workflow.split(/^  [\w-]+:\s*$/m)
+    for (const job of jobs.filter((job) => /npm run build:web/.test(job))) {
+      const checkout = job.match(/- uses: actions\/checkout@[^\n]+(?:\n +with:\n(?: {10}[^\n]+\n)+)?/)?.[0]
+      assert.match(checkout ?? '', /fetch-depth: 0/, 'renderer provenance needs reachable commit history')
+    }
+  }
+  const installBrowser = ciWorkflow.indexOf('npx playwright install --with-deps chromium')
+  assert.ok(installBrowser >= 0 && installBrowser < ciWorkflow.indexOf('npm run test:web-canaries'),
+    'browser must be installed before the canaries that use it')
+
   const unsignedConfig = await readFile(join(root, 'scripts/release/tauri-unsigned-config.mjs'), 'utf8')
   const releaseConfig = await readFile(join(root, 'scripts/release/tauri-release-config.mjs'), 'utf8')
   const healthGuardian = await readFile(join(root, 'src-tauri/src/update_health.rs'), 'utf8')

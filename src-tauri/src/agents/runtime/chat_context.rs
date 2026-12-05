@@ -222,9 +222,7 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
     while let Some(start) = find_tool_fence(remaining) {
         // Skip the fence's own line; the JSON body starts after the newline.
         remaining = &remaining[start + "```tool".len()..];
-        let line_end = remaining
-            .find('\n')
-            .unwrap_or(remaining.len());
+        let line_end = remaining.find('\n').unwrap_or(remaining.len());
         remaining = &remaining[line_end..];
         let Some(end) = remaining.find("```") else {
             // Unclosed fence — likely a forgotten closing line. Stop parsing
@@ -425,7 +423,8 @@ mod tests {
         let calls = parse_tool_calls("```tool\nnot json at all\n```").unwrap();
         assert!(calls.is_empty());
         // Trailing text after `tool` on the fence line disqualifies it.
-        let calls = parse_tool_calls("```tool trailing\n{\"tool\":\"read_document\"}\n```").unwrap();
+        let calls =
+            parse_tool_calls("```tool trailing\n{\"tool\":\"read_document\"}\n```").unwrap();
         assert!(calls.is_empty());
     }
 

@@ -23,7 +23,6 @@ const VOLATILE_SHEET_KEYS = new Set([
   'showGridLines',
   // Active sheet highlight — switching sheets is not an edit.
   'status',
-  'luckysheet_conditionformat_save',
   'luckysheet_alternateformat_save',
   'luckysheet_chart_active',
   'freezen',
@@ -39,6 +38,8 @@ const CONTENT_REFERENCE_KEYS = [
   'hyperlink',
   'filter',
   'dataVerification',
+  'frozen',
+  'luckysheet_conditionformat_save',
   'pivotTable',
 ] as const
 
@@ -48,6 +49,7 @@ const CONTENT_SCALAR_KEYS = [
   'order',
   'row',
   'column',
+  'hide',
   'isPivotTable',
 ] as const
 
@@ -79,7 +81,7 @@ export function excelSheetsShareContentReferences(
 /** Style fields that make an otherwise-empty cell document content. */
 const STYLE_CELL_KEYS = [
   'bg', 'ff', 'fc', 'bl', 'it', 'fs', 'cl', 'un', 'vt', 'ht',
-  'tb', 'tr', 'rt', 'mc', 'qp', 'ct',
+  'tb', 'tr', 'rt', 'mc', 'qp', 'ct', 'ps',
 ] as const
 
 /**
@@ -130,7 +132,7 @@ function normalizeCellValue(cell: Cell | undefined | null): unknown {
   if (cell == null) return null
   // Keep formula / display / style fields that constitute document content.
   const {
-    v, m, f, ct, bg, ff, fc, bl, it, fs, cl, un, vt, ht, tb, tr, rt, mc, qp,
+    v, m, f, ct, bg, ff, fc, bl, it, fs, cl, un, vt, ht, tb, tr, rt, mc, qp, ps,
   } = cell as Cell & Record<string, unknown>
   return stabilizeJson({
     v: v ?? null,
@@ -152,6 +154,8 @@ function normalizeCellValue(cell: Cell | undefined | null): unknown {
     rt: rt ?? null,
     mc: mc ?? null,
     qp: qp ?? null,
+    // The exporter persists note text, not popover position or visibility.
+    note: (ps as Cell['ps'])?.value ?? null,
   })
 }
 
@@ -185,6 +189,8 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
       'hyperlink',
       'filter',
       'dataVerification',
+      'frozen',
+      'luckysheet_conditionformat_save',
       'pivotTable',
       'isPivotTable',
     ]) {
@@ -200,6 +206,7 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
       order: sheet.order ?? order,
       row: sheet.row ?? null,
       column: sheet.column ?? null,
+      hide: sheet.hide ?? 0,
       cells: normalizeCells(sheet),
       ...contentExtras,
     })
