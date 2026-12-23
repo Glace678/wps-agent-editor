@@ -325,6 +325,14 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
     return Boolean(first?.classList.contains('fortune-toolbar-divider'))
   })
   expect(firstOverflowIsDivider).toBe(false)
+  // Font metrics and the viewport can settle after a click. A repack should
+  // update the open overflow, not dismiss the user's menu.
+  await page.setViewportSize({ width: 1220, height: 800 })
+  const overflow = page.locator('.fortune-toolbar-more-container')
+  await expect(overflow).toBeVisible()
+  await expect.poll(() => overflow.locator(':scope > :first-child').evaluate(
+    (first) => first.classList.contains('fortune-toolbar-divider'),
+  )).toBe(false)
   expect(errors).toEqual([])
 })
 

@@ -450,6 +450,8 @@ mod tests {
             let source = std::fs::read_to_string(&locale_path).unwrap_or_else(|error| {
                 panic!("i18n guard: cannot read {}: {error}", locale_path.display())
             });
+            // Git for Windows may check out these TypeScript fixtures as CRLF.
+            let source = source.replace("\r\n", "\n");
             let (_, source) = source
                 .split_once("\n  errors: {\n")
                 .unwrap_or_else(|| panic!("i18n guard: {locale}.ts has no errors section"));

@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..e6120fc 100644
+index c4486a2..20e62e6 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -3955,7 +3955,8 @@ var SheetOverlay = function SheetOverlay() {
@@ -122,9 +122,20 @@ index c4486a2..e6120fc 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = useState("#000000"),
-@@ -5611,40 +5635,80 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5610,41 +5634,92 @@ var Toolbar = function Toolbar(_ref) {
+     if (_.isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
++  function overflowAfter(index) {
++    var overflowItems = settings.toolbarItems.slice(index + 1);
++    while (overflowItems.length > 0 && overflowItems[0] === "|") {
++      overflowItems.shift();
++    }
++    if (!overflowItems.length) return null;
++    return overflowItems.map(function (name, i) {
++      return getToolbarItem(name, i);
++    });
++  }
    useEffect(function () {
 +    itemWidthsRef.current = [];
      setToolbarWrapIndex(-1);
@@ -221,7 +232,8 @@ index c4486a2..e6120fc 100644
 +    }
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
-+      if (moreItemsOpen) setMoreItems(null);
++      // A font or resize repack must not dismiss a menu the user just opened.
++      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
      }
@@ -230,20 +242,18 @@ index c4486a2..e6120fc 100644
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6661,7 +6725,11 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6661,9 +6736,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
 -        setMoreItems(settings.toolbarItems.slice(toolbarWrapIndex + 1).map(function (name, i) {
-+        var overflowItems = settings.toolbarItems.slice(toolbarWrapIndex + 1);
-+        while (overflowItems.length > 0 && overflowItems[0] === "|") {
-+          overflowItems.shift();
-+        }
-+        setMoreItems(overflowItems.map(function (name, i) {
-           return getToolbarItem(name, i);
-         }));
+-          return getToolbarItem(name, i);
+-        }));
++        setMoreItems(overflowAfter(toolbarWrapIndex));
        }
-@@ -10834,6 +10902,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+     }
+   })) : null));
+@@ -10834,6 +10907,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -255,7 +265,7 @@ index c4486a2..e6120fc 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11249,7 +11322,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11327,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -269,7 +279,7 @@ index c4486a2..e6120fc 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11357,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11362,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -284,7 +294,7 @@ index c4486a2..e6120fc 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..6f9e32e 100644
+index e404551..62b5b3f 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -3966,7 +3966,8 @@ var SheetOverlay = function SheetOverlay() {
@@ -407,9 +417,20 @@ index e404551..6f9e32e 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = React.useState("#000000"),
-@@ -5622,40 +5646,80 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5621,41 +5645,92 @@ var Toolbar = function Toolbar(_ref) {
+     if (___default['default'].isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
++  function overflowAfter(index) {
++    var overflowItems = settings.toolbarItems.slice(index + 1);
++    while (overflowItems.length > 0 && overflowItems[0] === "|") {
++      overflowItems.shift();
++    }
++    if (!overflowItems.length) return null;
++    return overflowItems.map(function (name, i) {
++      return getToolbarItem(name, i);
++    });
++  }
    React.useEffect(function () {
 +    itemWidthsRef.current = [];
      setToolbarWrapIndex(-1);
@@ -506,7 +527,8 @@ index e404551..6f9e32e 100644
 +    }
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
-+      if (moreItemsOpen) setMoreItems(null);
++      // A font or resize repack must not dismiss a menu the user just opened.
++      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
      }
@@ -515,20 +537,18 @@ index e404551..6f9e32e 100644
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6672,7 +6736,11 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6672,9 +6747,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
 -        setMoreItems(settings.toolbarItems.slice(toolbarWrapIndex + 1).map(function (name, i) {
-+        var overflowItems = settings.toolbarItems.slice(toolbarWrapIndex + 1);
-+        while (overflowItems.length > 0 && overflowItems[0] === "|") {
-+          overflowItems.shift();
-+        }
-+        setMoreItems(overflowItems.map(function (name, i) {
-           return getToolbarItem(name, i);
-         }));
+-          return getToolbarItem(name, i);
+-        }));
++        setMoreItems(overflowAfter(toolbarWrapIndex));
        }
-@@ -10845,6 +10913,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+     }
+   })) : null));
+@@ -10845,6 +10918,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -540,7 +560,7 @@ index e404551..6f9e32e 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11260,7 +11333,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11338,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -554,7 +574,7 @@ index e404551..6f9e32e 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11368,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11373,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

@@ -139,8 +139,12 @@ async fn version_info_reads_a_literal_unicode_path() {
     let source = system32.join("cmd.exe");
     let dir = tempfile::tempdir().unwrap();
     let sample = dir.path().join("版本 ‘测试’ O’Brien.exe");
-    std::fs::copy(&source, &sample).unwrap();
-    let expected = file_product_version(&shell, &source)
+    // System32 may resolve localized .mui version resources. Compare two
+    // identical standalone copies so only the quoted path differs.
+    let plain = dir.path().join("plain.exe");
+    std::fs::copy(&source, &plain).unwrap();
+    std::fs::copy(&plain, &sample).unwrap();
+    let expected = file_product_version(&shell, &plain)
         .await
         .expect("system version");
     assert_eq!(

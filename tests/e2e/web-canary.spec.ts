@@ -115,6 +115,7 @@ async function installDesktopMock(
       if (command === 'files_session_save') return null
       if (command === 'agents_list') return []
       if (command === 'providers_list') return providers
+      if (command === 'providers_get') return providers.find((provider) => provider.id === args?.providerId) ?? null
       if (command === 'providers_auth_status') return {}
       if (command === 'documents_list_fonts') return []
       if (command === 'app_take_startup_files') {

@@ -16,6 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
     {
         let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);
+        // The desktop crate defines no public C ABI. GNU ld otherwise auto-
+        // exports private Rust symbols into the auxiliary cdylib (>65,535).
+        // Explicit exports remain valid; the app EXE and MSVC are untouched.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
         // embed-resource names its raw GNU COFF object libresource.a.
         // Wrap that existing object, so only cfg(test) links the extra archive.
         cc::Build::new()
