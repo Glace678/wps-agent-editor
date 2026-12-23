@@ -7,7 +7,7 @@
 // out of the return value, so hiding is pinned by asserting the item key was
 // consumed (a gap in the `item-<n>` sequence) while later items still exist --
 // that distinguishes "created then hidden" from "never created".
-import { execFileSync } from 'node:child_process'
+import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,14 +24,14 @@ const sourcePath = join(root, 'src/lib/collaboration-transcript.ts')
 writeFileSync(entry, `
 export { buildCollaborationTranscript, stripToolFences, stripToolFencesLive, isSystemLineKey } from ${JSON.stringify(sourcePath)}
 `)
-const esbuildBin = join(root, 'node_modules/esbuild/bin/esbuild')
-execFileSync('node', [esbuildBin,
-  entry,
-  '--bundle',
-  '--format=esm',
-  '--platform=node',
-  `--outfile=${join(dir, 'out.mjs')}`,
-], { cwd: root, stdio: 'inherit' })
+await build({
+  entryPoints: [entry],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  outfile: join(dir, 'out.mjs'),
+  absWorkingDir: root,
+})
 const mod = await import(pathToFileURL(join(dir, 'out.mjs')).href)
 const { buildCollaborationTranscript, stripToolFences, stripToolFencesLive, isSystemLineKey } = mod
 
