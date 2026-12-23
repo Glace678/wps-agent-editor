@@ -279,4 +279,3 @@ fn encode_json_string_array(items: &[String]) -> String {
     out.push(']');
     out
 }
-

@@ -777,12 +777,7 @@ fn grant_recent(
             // recently opened file without an explicit open gesture in this session.
             let grant = files
                 .access
-                .grant_existing(
-                    owner,
-                    Path::new(&entry.path),
-                    false,
-                    GrantSource::Recent,
-                )
+                .grant_existing(owner, Path::new(&entry.path), false, GrantSource::Recent)
                 .ok()?;
             Some(RecentFile {
                 path: grant.path,

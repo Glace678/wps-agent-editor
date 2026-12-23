@@ -255,7 +255,9 @@ fn required_value<'a>(
 /// the loopback hosts the acceptance hook actually binds to.
 fn validate_fixture_base(url: &Url) -> Result<(), AppError> {
     if !url.is_special() || url.cannot_be_a_base() {
-        return Err(AppError::invalid("Fixture base URL must be an absolute hierarchical URL"));
+        return Err(AppError::invalid(
+            "Fixture base URL must be an absolute hierarchical URL",
+        ));
     }
     if !url.path().ends_with('/') {
         return Err(AppError::invalid(
@@ -263,9 +265,14 @@ fn validate_fixture_base(url: &Url) -> Result<(), AppError> {
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::invalid("Fixture base URL must not contain credentials"));
+        return Err(AppError::invalid(
+            "Fixture base URL must not contain credentials",
+        ));
     }
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"));
+    let loopback = matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
     match url.scheme() {
         "https" => {}
         "http" if loopback => {}

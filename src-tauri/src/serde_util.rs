@@ -21,7 +21,7 @@ pub fn stringify_unsafe_ints(value: Value) -> Value {
                 .map(|value| value as i128)
                 .or_else(|| number.as_u64().map(|value| value as i128));
             if let Some(integer) = integer {
-                if integer > MAX_SAFE_JS_INTEGER || integer < -MAX_SAFE_JS_INTEGER {
+                if !(-MAX_SAFE_JS_INTEGER..=MAX_SAFE_JS_INTEGER).contains(&integer) {
                     return Value::String(number.to_string());
                 }
             }

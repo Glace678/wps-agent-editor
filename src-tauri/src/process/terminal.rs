@@ -219,14 +219,15 @@ pub fn start(
     // bounded requests and time out instead of holding an IPC thread inside a
     // blocking write forever (wps_02 D-5/D-6). Started before the child is
     // spawned so a thread-creation failure needs no child cleanup.
-    let (write_sender, write_receiver) =
-        mpsc::sync_channel::<WriteRequest>(MAX_PENDING_WRITES);
+    let (write_sender, write_receiver) = mpsc::sync_channel::<WriteRequest>(MAX_PENDING_WRITES);
     let writer_started = std::thread::Builder::new()
         .name("pty-writer".to_owned())
         .spawn(move || {
             let mut writer = writer;
             while let Ok(request) = write_receiver.recv() {
-                let outcome = writer.write_all(&request.bytes).and_then(|_| writer.flush());
+                let outcome = writer
+                    .write_all(&request.bytes)
+                    .and_then(|_| writer.flush());
                 let _ = request.reply.send(outcome);
             }
         });
@@ -323,9 +324,7 @@ pub fn start(
         // Thread creation failed (rlimit/thread exhaustion): roll the registered
         // session back so the quota slot is not held until the 8 h reaper and no
         // output-less zombie session remains (wps_02 D-10).
-        sessions()
-            .lock()
-            .remove(&key(&label, &session.id));
+        sessions().lock().remove(&key(&label, &session.id));
         stop_session(&session);
         log::error!(
             "Failed to start PTY reader thread for session {}: {error}",

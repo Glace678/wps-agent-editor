@@ -488,7 +488,9 @@ fn start_node(
             log::warn!("inspector URL not received within start timeout for session {id}: {error}");
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
-                log::debug!("child kill after inspector timeout failed for session {id}: {kill_error}");
+                log::debug!(
+                    "child kill after inspector timeout failed for session {id}: {kill_error}"
+                );
             }
             return Ok(start_failure("failed"));
         }
@@ -896,10 +898,7 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                         break;
                     }
                     Err(error) => {
-                        log::warn!(
-                            "pdb reader failed for session {}: {error}",
-                            session.id
-                        );
+                        log::warn!("pdb reader failed for session {}: {error}", session.id);
                         break;
                     }
                     Ok(count) => {
@@ -1163,7 +1162,10 @@ fn spawn_child_monitor(session: Arc<DebugSession>) {
                 }
                 Err(error) => {
                     // wps_10 D1: keep the OS error in the backend log.
-                    log::warn!("debug child try_wait failed for session {}: {error}", session.id);
+                    log::warn!(
+                        "debug child try_wait failed for session {}: {error}",
+                        session.id
+                    );
                     // wps_10 D2: raw error text no longer crosses into the UI;
                     // it resolves a stable messageKey client-side.
                     emit_event(

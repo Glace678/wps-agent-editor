@@ -476,7 +476,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(depth, 0, "i18n guard: unbalanced braces in `errors` section");
+        assert_eq!(
+            depth, 0,
+            "i18n guard: unbalanced braces in `errors` section"
+        );
         let block = &source[block_start..=end];
         for code in codes::ALL {
             assert!(

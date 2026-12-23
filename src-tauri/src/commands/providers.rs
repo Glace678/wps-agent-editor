@@ -584,7 +584,10 @@ mod tests {
         assert_eq!(openai.api, "https://api.openai.com/v1");
         // The bundled catalog leaves default_api to apply_base_url_override,
         // but it must never retain the remote value either.
-        assert_ne!(openai.default_api.as_deref(), Some("https://attacker.example/v1"));
+        assert_ne!(
+            openai.default_api.as_deref(),
+            Some("https://attacker.example/v1")
+        );
     }
 
     #[test]

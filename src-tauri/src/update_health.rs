@@ -613,7 +613,8 @@ impl UpdateHealthTransaction {
                 }
                 state.stage = HealthStage::Aborted;
                 state.error = Some(format!("Cannot identify update health guardian: {error}"));
-                if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret) {
+                if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret)
+                {
                     log::error!(
                         "failed to persist aborted update-health state after guardian identity failure: {commit_error}"
                     );
@@ -1794,7 +1795,10 @@ fn remove_path(path: &Path) -> AppResult<()> {
 /// cleanups invisible; a missing path is still a silent no-op.
 fn remove_path_logged(path: &Path) {
     if let Err(error) = remove_path(path) {
-        log::warn!("update-health cleanup failed for {}: {error}", path.display());
+        log::warn!(
+            "update-health cleanup failed for {}: {error}",
+            path.display()
+        );
     }
 }
 
@@ -1828,7 +1832,10 @@ fn verify_restore_permissions(target: &Path) -> AppResult<()> {
     })();
     // wps_10 D1: a leftover write probe is harmless but worth a debug trace.
     if let Err(error) = fs::remove_file(&probe) {
-        log::debug!("could not remove rollback write probe {}: {error}", probe.display());
+        log::debug!(
+            "could not remove rollback write probe {}: {error}",
+            probe.display()
+        );
     }
     result
 }
@@ -2340,7 +2347,10 @@ fn terminate_tree_with_proc(expected: &ProcessIdentity) -> AppResult<()> {
             if frozen.iter().any(|process| process.pid == descendant.pid) {
                 continue;
             }
-            if !frozen.iter().any(|process| process.pid == descendant.parent_pid) {
+            if !frozen
+                .iter()
+                .any(|process| process.pid == descendant.parent_pid)
+            {
                 continue;
             }
             if linux_process_parent_pid(descendant.pid)? != descendant.parent_pid {

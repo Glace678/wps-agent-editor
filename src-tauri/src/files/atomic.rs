@@ -7,9 +7,12 @@ use crate::error::{codes, AppResult};
 use super::app_error;
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| app_error(codes::INVALID_PATH, "The destination has no parent directory"))?;
+    let parent = path.parent().ok_or_else(|| {
+        app_error(
+            codes::INVALID_PATH,
+            "The destination has no parent directory",
+        )
+    })?;
     fs::create_dir_all(parent).map_err(|error| {
         app_error(
             "io-error",
@@ -266,7 +269,11 @@ mod tests {
         write_atomic(&target, b"new contents").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "restrictive mode must survive the replace");
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "restrictive mode must survive the replace"
+        );
     }
 
     #[test]

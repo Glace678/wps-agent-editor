@@ -134,9 +134,7 @@ impl PresentationEditOperation {
             | Self::UpdateText { slide_index, .. }
             | Self::UpdateNodeText { slide_index, .. }
             | Self::Duplicate { slide_index }
-            | Self::Delete { slide_index } => {
-                require_non_negative(*slide_index, "slideIndex")
-            }
+            | Self::Delete { slide_index } => require_non_negative(*slide_index, "slideIndex"),
             Self::Add { after_slide_index }
             | Self::ImportOutline {
                 after_slide_index, ..
@@ -276,13 +274,10 @@ pub fn edit(
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::Add { after_slide_index } => {
-            let after = Some(require_after_anchor(
-                after_slide_index,
-                initial_order.len(),
-            )?);
-            let template_index = after.unwrap_or(0).min(initial_order.len() - 1);
+            let after = require_after_anchor(after_slide_index, initial_order.len())?;
+            let template_index = after.min(initial_order.len() - 1);
             let template = initial_order[template_index].clone();
-            let new_index = insert_cloned_slide(&mut package, after, &template, true, None)?;
+            let new_index = insert_cloned_slide(&mut package, Some(after), &template, true, None)?;
             finish_result(package, initial_order.len() + 1, new_index)
         }
         PresentationEditOperation::Duplicate { slide_index } => {
@@ -2830,7 +2825,9 @@ mod tests {
         let operations = [
             PresentationEditOperation::Inspect { slide_index: -1 },
             PresentationEditOperation::Delete { slide_index: -2 },
-            PresentationEditOperation::Add { after_slide_index: -1 },
+            PresentationEditOperation::Add {
+                after_slide_index: -1,
+            },
             PresentationEditOperation::ReuseSlides {
                 after_slide_index: -5,
                 source_path: String::new(),

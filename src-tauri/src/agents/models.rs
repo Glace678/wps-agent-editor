@@ -38,19 +38,14 @@ pub struct AgentRunTaskRequest {
 /// Collaboration styles accepted at the IPC boundary (wps_03 D9). The enum
 /// (rather than a free string) makes unknown modes a deserialization failure
 /// and ts-rs exports the closed union the frontend already uses.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
 #[serde(rename_all = "lowercase")]
 pub enum CollaborationMode {
+    #[default]
     Directed,
     Parallel,
-}
-
-impl Default for CollaborationMode {
-    fn default() -> Self {
-        Self::Directed
-    }
 }
 
 impl CollaborationMode {
@@ -175,9 +170,7 @@ impl AgentCacheUsage {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
-        self.reasoning_tokens = self
-            .reasoning_tokens
-            .saturating_add(other.reasoning_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
         self.refresh_hit_rate();
     }

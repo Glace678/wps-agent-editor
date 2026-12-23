@@ -281,9 +281,7 @@ async fn complete_openai(
                 payload = Some(value);
                 break;
             }
-            Err(error)
-                if include_stream_options && error_rejects_stream_options(&error) =>
-            {
+            Err(error) if include_stream_options && error_rejects_stream_options(&error) => {
                 log::warn!(
                     "provider rejected stream_options with HTTP 400; retrying without it: {error}"
                 );
@@ -291,8 +289,8 @@ async fn complete_openai(
             Err(error) => return Err(error),
         }
     }
-    let payload = payload
-        .expect("the request loop either sets a payload or returns the last error");
+    let payload =
+        payload.expect("the request loop either sets a payload or returns the last error");
     let (text, usage) = match payload {
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
@@ -997,9 +995,7 @@ fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &Value) {
             .max(usage.prompt_tokens.saturating_sub(usage.cache_read_tokens));
     }
     if usage.total_tokens == 0 {
-        usage.total_tokens = usage
-            .prompt_tokens
-            .saturating_add(usage.completion_tokens);
+        usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
     }
     usage.refresh_hit_rate();
 }
@@ -1053,11 +1049,8 @@ fn google_usage(value: Option<&Value>) -> AgentCacheUsage {
         cache_write_tokens: 0,
         completion_tokens: completion,
         reasoning_tokens: reasoning,
-        total_tokens: uint(value.get("totalTokenCount")).unwrap_or_else(|| {
-            prompt
-                .saturating_add(completion)
-                .saturating_add(reasoning)
-        }),
+        total_tokens: uint(value.get("totalTokenCount"))
+            .unwrap_or_else(|| prompt.saturating_add(completion).saturating_add(reasoning)),
         hit_rate: 0.0,
     };
     usage.refresh_hit_rate();

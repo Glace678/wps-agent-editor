@@ -168,7 +168,12 @@ impl AccessRegistry {
         let file_name = path
             .file_name()
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| app_error(codes::INVALID_PATH, "A save target must include a file name"))?;
+            .ok_or_else(|| {
+                app_error(
+                    codes::INVALID_PATH,
+                    "A save target must include a file name",
+                )
+            })?;
         if file_name == "." || file_name == ".." {
             return Err(app_error(codes::INVALID_PATH, "Invalid save target"));
         }
@@ -180,7 +185,10 @@ impl AccessRegistry {
                 .map_err(|error| io_error("grant-save", &canonical, error))?
                 .is_file()
             {
-                return Err(app_error(codes::INVALID_PATH, "The save target is not a file"));
+                return Err(app_error(
+                    codes::INVALID_PATH,
+                    "The save target is not a file",
+                ));
             }
             canonical
         } else {
@@ -292,7 +300,9 @@ impl AccessRegistry {
             .map_err(lock_error)?
             .get(grant_id)
             .cloned()
-            .ok_or_else(|| app_error(codes::ACCESS_DENIED, "The path grant is invalid or expired"))?;
+            .ok_or_else(|| {
+                app_error(codes::ACCESS_DENIED, "The path grant is invalid or expired")
+            })?;
         if grant.owner != owner {
             return Err(app_error(
                 codes::ACCESS_DENIED,
@@ -305,7 +315,10 @@ impl AccessRegistry {
         {
             drop(grant);
             self.revoke(owner, grant_id);
-            return Err(app_error(codes::ACCESS_DENIED, "The path grant has expired"));
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The path grant has expired",
+            ));
         }
         if write && !grant.writable {
             return Err(app_error(codes::ACCESS_DENIED, "The grant is read-only"));
