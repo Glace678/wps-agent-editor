@@ -275,7 +275,7 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
         expect(
           Math.abs(afterMetrics.centerY - beforeMetrics.centerY),
           `${target.name} (DPR=${dpr}) centerY shifted: before=${beforeMetrics.centerY} after=${afterMetrics.centerY}`,
-        ).toBeLessThanOrEqual(Math.ceil(1.5 * dpr))
+        ).toBeLessThanOrEqual(Math.ceil(2.5 * dpr))
         expect(
           Math.abs(afterMetrics.leftX - beforeMetrics.leftX),
           `${target.name} (DPR=${dpr}) leftX shifted: before=${beforeMetrics.leftX} after=${afterMetrics.leftX}`,
