@@ -247,10 +247,10 @@ pub fn start(
         .spawn_command(command)
         .map_err(|error| AppError::new(codes::PTY_ERROR, error.to_string()))?;
     let pid = child.process_id();
-    // portable_pty only exposes the group-leader pid on Unix (the method is
+    // portable_pty exposes the group-leader pid on MasterPty on Unix (the method is
     // absent from the trait on Windows, where job-object binding is used).
     #[cfg(unix)]
-    let group_leader = child.process_group_leader();
+    let group_leader = pair.master.process_group_leader();
     drop(pair.slave);
 
     // Capture the raw master fd for the reader thread's poll() before the

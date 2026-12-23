@@ -139,6 +139,7 @@ pub(crate) fn path_key(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod executable_policy_tests {
     use super::*;
+    #[cfg(windows)]
     use std::path::Path;
 
     #[cfg(windows)]
@@ -187,7 +188,7 @@ mod executable_policy_tests {
         assert!(!is_executable_file(&plain));
 
         // A nonexistent path is not blocked here; the caller handles missing-file errors.
-        assert!(!is_executable_file(temp.path().join("missing")));
+        assert!(!is_executable_file(&temp.path().join("missing")));
     }
 
     #[cfg(unix)]

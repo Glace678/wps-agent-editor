@@ -6,6 +6,7 @@
 //! omitted the direct `kill(pid)` backstop. They now live here exactly once
 //! (review report D1 / P1).
 
+#[cfg(windows)]
 use std::process::Stdio;
 use tokio::process::Command;
 
