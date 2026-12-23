@@ -1,23 +1,9 @@
 use super::*;
 
-pub(super) fn next_document_property_id(document: &XmlDocument) -> AppResult<u32> {
-    let mut maximum = 0_u32;
-    document.visit_elements(&mut |element| {
-        if element.is("wp:docPr") {
-            if let Some(id) = element.attribute("id").and_then(|value| value.parse().ok()) {
-                maximum = maximum.max(id);
-            }
-        }
-    });
-    maximum
-        .checked_add(1)
-        .ok_or_else(|| invalid_word("Drawing document property ID space is exhausted"))
-}
-
 pub(super) fn normalize_vml_images(
     nodes: &mut [XmlNode],
     image_relationship_ids: &HashSet<String>,
-    next_document_property_id: &mut u32,
+    drawing_ids: &mut DrawingIds,
 ) -> AppResult<usize> {
     let mut count = 0_usize;
     for node in nodes {
@@ -26,21 +12,13 @@ pub(super) fn normalize_vml_images(
         };
         if matches!(element.name(), b"w:pict" | b"w:object") {
             if let Some(candidate) = simple_vml_image(element, image_relationship_ids) {
-                let replacement = drawing_element(candidate, *next_document_property_id)?;
-                *next_document_property_id =
-                    next_document_property_id.checked_add(1).ok_or_else(|| {
-                        invalid_word("Drawing document property ID space is exhausted")
-                    })?;
+                let replacement = drawing_element(candidate, drawing_ids.allocate()?)?;
                 *node = XmlNode::Element(replacement);
                 count += 1;
                 continue;
             }
         }
-        count += normalize_vml_images(
-            &mut element.children,
-            image_relationship_ids,
-            next_document_property_id,
-        )?;
+        count += normalize_vml_images(&mut element.children, image_relationship_ids, drawing_ids)?;
     }
     Ok(count)
 }

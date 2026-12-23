@@ -1,4 +1,5 @@
 use super::*;
+use crate::documents::ids::NumericIds;
 
 pub(super) fn inspect_slide(
     package: &Package<'_>,
@@ -175,6 +176,26 @@ pub(super) fn select_title_and_body(
     (title, body)
 }
 
+fn slide_drawing_ids(xml: &[u8]) -> AppResult<NumericIds> {
+    let mut ids = NumericIds::new(1, u32::MAX);
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(element) | Event::Empty(element)
+                if element.local_name().as_ref() == b"cNvPr" =>
+            {
+                if let Some(raw) = optional_attribute_exact(&element, b"id", reader.decoder())? {
+                    if let Ok(id) = raw.parse::<u32>() {
+                        ids.reserve(id);
+                    }
+                }
+            }
+            Event::Eof => return Ok(ids),
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResult<Vec<u8>> {
     let shapes = parse_shapes(xml)?;
     let (title_shape, body_shape) = select_title_and_body(&shapes);
@@ -186,22 +207,20 @@ pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResul
         replacements.push((shape.id.clone(), body.to_owned()));
     }
     let mut output = rewrite_shape_text(xml, &replacements)?;
-    let max_id = shapes
-        .iter()
-        .filter_map(|shape| shape.id.parse::<u32>().ok())
-        .max()
-        .unwrap_or(1);
-    if title_shape.is_none() {
-        output = append_text_shape(&output, max_id.saturating_add(1), "title", title, 300_000)?;
-    }
-    if body_shape.is_none() {
-        output = append_text_shape(
-            &output,
-            max_id.saturating_add(if title_shape.is_none() { 2 } else { 1 }),
-            "body",
-            body,
-            1_300_000,
-        )?;
+    if title_shape.is_none() || body_shape.is_none() {
+        // Pictures, graphic frames, connectors and groups also own cNvPr IDs, not just text shapes.
+        let mut ids = slide_drawing_ids(xml)?;
+        for (missing, kind, text, y) in [
+            (title_shape.is_none(), "title", title, 300_000),
+            (body_shape.is_none(), "body", body, 1_300_000),
+        ] {
+            if missing {
+                let id = ids
+                    .allocate()
+                    .ok_or_else(|| invalid_presentation("Shape ID space is full"))?;
+                output = append_text_shape(&output, id, kind, text, y)?;
+            }
+        }
     }
     ensure_xml_limit(&output)?;
     Ok(output)

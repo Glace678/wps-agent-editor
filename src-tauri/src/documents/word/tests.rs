@@ -251,3 +251,44 @@ fn accepts_directory_entries_and_rejects_corrupt_part_crc() {
     assert_eq!(error.code, "invalid-document");
     assert!(error.message.contains("Cannot validate DOCX part"));
 }
+
+#[test]
+fn drawing_ids_respect_other_parts_and_sparse_maximum_without_changing_relationships() {
+    let vml = format!(
+        r##"<w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:p><w:r><w:pict><v:shape id="picture" type="#_x0000_t75" stroked="f" style="width:12pt;height:12pt"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p></w:document>"##
+    );
+    let header = format!(
+        r#"<w:hdr xmlns:w="{WORD_NS}" xmlns:alias="{DRAWING_WORD_NS}"><alias:docPr id="1"/><alias:docPr id="4294967295"/></w:hdr>"#
+    );
+    let data = minimal_package(
+        &vml,
+        &[
+            ("word/header1.xml", header.as_bytes()),
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"owned-fixture"),
+            ("custom/unchanged.bin", b"raw"),
+        ],
+    );
+    let output = normalize_package(data).unwrap();
+    assert_eq!(output.normalized_legacy_image_count, 1);
+    let body = String::from_utf8(read_part(&output.data, "word/document.xml")).unwrap();
+    assert!(body.contains(r#"<wp:docPr id="2""#));
+    assert_eq!(
+        read_part(&output.data, "word/header1.xml"),
+        header.as_bytes()
+    );
+    assert_eq!(
+        read_part(&output.data, "word/_rels/document.xml.rels"),
+        RELS
+    );
+    assert_eq!(read_part(&output.data, "custom/unchanged.bin"), b"raw");
+
+    let max_only = format!(
+        r#"<w:document xmlns:w="{WORD_NS}" xmlns:wp="{DRAWING_WORD_NS}"><wp:docPr id="4294967295"/></w:document>"#
+    );
+    let untouched = minimal_package(&max_only, &[]);
+    assert_eq!(
+        normalize_package(untouched.clone()).unwrap().data,
+        untouched
+    );
+}

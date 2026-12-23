@@ -4,6 +4,7 @@ pub(super) fn normalize_wordprocessing_xml(
     source: &[u8],
     remove_trailing_underline_spaces: bool,
     image_relationship_ids: &HashSet<String>,
+    drawing_ids: Option<&mut DrawingIds>,
 ) -> AppResult<XmlNormalization> {
     let mut document = XmlDocument::parse(source)?;
     if document.root().attribute("xmlns:w") != Some(WORD_NS)
@@ -26,15 +27,11 @@ pub(super) fn normalize_wordprocessing_xml(
         0
     };
     let tables = normalize_tables(&mut document.nodes);
-    let mut next_document_property_id = next_document_property_id(&document)?;
-    let legacy_images = if has_vml_namespaces {
-        normalize_vml_images(
-            &mut document.nodes,
-            image_relationship_ids,
-            &mut next_document_property_id,
-        )?
-    } else {
-        0
+    let legacy_images = match drawing_ids {
+        Some(ids) if has_vml_namespaces => {
+            normalize_vml_images(&mut document.nodes, image_relationship_ids, ids)?
+        }
+        _ => 0,
     };
 
     if legacy_images == 0 && tables == 0 && underline_runs == 0 {

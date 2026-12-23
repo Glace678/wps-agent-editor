@@ -110,3 +110,23 @@ pub(super) fn process_tree_edge_is_possible(
 ) -> bool {
     valid_process_id(parent_pid) && parent_pid == child_parent_pid && child_started > parent_started
 }
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn validate_linux_boot_id(value: &str) -> AppResult<&str> {
+    let valid = value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        });
+    if valid {
+        Ok(value)
+    } else {
+        Err(AppError::new(
+            codes::INVALID_DATA,
+            "Linux boot identity is malformed",
+        ))
+    }
+}

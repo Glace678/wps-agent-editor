@@ -1,4 +1,5 @@
 use super::*;
+use crate::documents::ids::NumericIds;
 
 pub(super) fn insert_cloned_slide(
     package: &mut Package<'_>,
@@ -144,13 +145,14 @@ fn register_slide(
         ));
     }
     let relationship_id = next_relationship_id(&relationships);
-    let slide_id = refs
-        .iter()
-        .map(|slide| slide.id)
-        .max()
-        .unwrap_or(255)
-        .checked_add(1)
-        .ok_or_else(|| invalid_presentation("Slide ID overflow"))?;
+    // ST_SlideId permits 256 through 2^31-1. A highest assigned value does not exhaust the holes.
+    let mut slide_ids = NumericIds::new(256, i32::MAX as u32);
+    for slide in &refs {
+        slide_ids.reserve(slide.id);
+    }
+    let slide_id = slide_ids
+        .allocate()
+        .ok_or_else(|| invalid_presentation("Slide ID space is full"))?;
     let insert_at = after
         .map_or(0, |value| value.saturating_add(1))
         .min(refs.len());

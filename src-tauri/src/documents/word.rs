@@ -4,6 +4,8 @@ mod plain_runs;
 use plain_runs::*;
 mod table_borders;
 use table_borders::*;
+mod drawing_ids;
+use drawing_ids::DrawingIds;
 mod vml_images;
 use vml_images::*;
 mod package_paths;
@@ -85,6 +87,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
         None => false,
     };
 
+    let mut drawing_ids = DrawingIds::for_package(&package)?;
     let mut replacements = BTreeMap::new();
     let mut normalized_legacy_image_count = 0_usize;
     let mut normalized_table_count = 0_usize;
@@ -103,6 +106,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
             &source_xml,
             !preserve_trailing_underline_spaces,
             &image_relationship_ids,
+            drawing_ids.as_mut(),
         )?;
         if normalized.legacy_images == 0 && normalized.tables == 0 && normalized.underline_runs == 0
         {

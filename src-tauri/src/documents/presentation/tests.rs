@@ -844,3 +844,47 @@ fn failed_edit_does_not_mutate_the_input_and_legacy_ppt_is_structured() {
     .unwrap_err();
     assert_eq!(error.code, "dependency-missing");
 }
+
+#[test]
+fn added_text_does_not_duplicate_picture_group_or_connector_ids() {
+    let xml = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name="Group"/></p:nvGrpSpPr><p:pic><p:nvPicPr><p:cNvPr id="2" name="Photo"/></p:nvPicPr></p:pic><p:cxnSp><p:nvCxnSpPr><p:cNvPr id="4294967295" name="Line"/></p:nvCxnSpPr></p:cxnSp></p:spTree></p:cSld></p:sld>"#
+    );
+    let output = update_slide_text(xml.as_bytes(), "Title", "Body").unwrap();
+    let shape_ids: Vec<_> = parse_shapes(&output)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(shape_ids, ["3", "4"]);
+    let saved = String::from_utf8(output).unwrap();
+    assert!(saved.contains(r#"id="2" name="Photo""#));
+    assert!(saved.contains(r#"id="4294967295" name="Line""#));
+}
+
+#[test]
+fn adding_slide_with_highest_valid_id_uses_a_hole_not_an_invalid_value() {
+    let mut parts = read_test_zip(&make_pptx(&[("high", "slide")], b"independent"));
+    let manifest = String::from_utf8(parts.remove(PRESENTATION_PART).unwrap()).unwrap();
+    let manifest = manifest.replace(r#"id="256""#, r#"id="2147483647""#);
+    parts.insert(PRESENTATION_PART.to_owned(), manifest.into_bytes());
+    let result = edit(
+        request(
+            write_test_zip(parts),
+            PresentationEditOperation::Add {
+                after_slide_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let data = result.data.unwrap();
+    let manifest = read_zip_part(&data, PRESENTATION_PART);
+    let ids: Vec<_> = parse_slide_refs(&manifest)
+        .unwrap()
+        .refs
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids, [2147483647, 256]);
+}
