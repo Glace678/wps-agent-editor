@@ -4,10 +4,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     ensure_default_icons();
     heal_relocated_tauri_permission_files();
-    tauri_build::build()
+    tauri_build::build();
+
+    // Tauri links the Win32 v6 controls manifest only into bin targets. Rust's
+    // standalone GNU unit harness also imports TaskDialogIndirect; the legacy
+    // system controls do not export it, so the harness used to exit before main.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing Cargo OUT_DIR")?);
+        // embed-resource names its raw GNU COFF object libresource.a.
+        // Wrap that existing object, so only cfg(test) links the extra archive.
+        cc::Build::new()
+            .cargo_metadata(false)
+            .object(out.join("libresource.a"))
+            .try_compile("wae_unit_resources")?;
+        println!("cargo:rustc-link-search=native={}", out.display());
+    }
+    Ok(())
 }
 
 fn ensure_default_icons() {

@@ -12,6 +12,7 @@ name = "office_agentic_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+cc = "1"
 png = "0.18"
 tauri-build = { version = "2", features = [] }
 
