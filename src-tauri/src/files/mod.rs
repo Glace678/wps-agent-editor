@@ -136,81 +136,6 @@ pub(crate) fn path_key(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-#[cfg(test)]
-mod executable_policy_tests {
-    use super::*;
-    #[cfg(windows)]
-    use std::path::Path;
-
-    #[cfg(windows)]
-    #[test]
-    fn executable_policy_is_case_insensitive_and_extension_specific() {
-        assert!(is_executable_file(Path::new("installer.exe")));
-        assert!(is_executable_file(Path::new("INSTALLER.EXE")));
-        assert!(is_executable_file(Path::new("setup.msi")));
-        assert!(is_executable_file(Path::new("setup.MSI")));
-        assert!(is_executable_file(Path::new("tool.scr")));
-        assert!(is_executable_file(Path::new("run.com")));
-        assert!(is_executable_file(Path::new("patch.pif")));
-        assert!(is_executable_file(Path::new("applet.cpl")));
-        // Decoy / double-extension names are allowed.
-        assert!(!is_executable_file(Path::new("installer.exe.txt")));
-        assert!(!is_executable_file(Path::new("installer.msi.txt")));
-        assert!(!is_executable_file(Path::new("notes.txt")));
-        // Runner script types are intentionally NOT blocked here.
-        assert!(!is_executable_file(Path::new("build.bat")));
-        assert!(!is_executable_file(Path::new("deploy.cmd")));
-        assert!(!is_executable_file(Path::new("run.ps1")));
-        assert!(!is_executable_file(Path::new("open.vbs")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn executable_policy_returns_a_stable_error() {
-        let error = ensure_file_can_be_opened(Path::new("tool.ExE")).unwrap_err();
-        assert_eq!(error.code, "executable-file-blocked");
-        assert_eq!(error.message_key, "errors.executable-file-blocked");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_executable_bit_blocks_file_but_plain_file_is_allowed() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let executable = temp.path().join("run-me");
-        std::fs::write(&executable, b"#!/bin/sh\necho hi\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(is_executable_file(&executable));
-
-        let plain = temp.path().join("notes.txt");
-        std::fs::write(&plain, b"hello").unwrap();
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!is_executable_file(&plain));
-
-        // A nonexistent path is not blocked here; the caller handles missing-file errors.
-        assert!(!is_executable_file(&temp.path().join("missing")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_executable_runner_scripts_are_not_blocked() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        for name in ["run.sh", "script.py", "build.zsh"] {
-            let path = temp.path().join(name);
-            std::fs::write(&path, b"echo hi\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(!is_executable_file(&path), "{name} must stay openable");
-            assert!(ensure_file_can_be_opened(&path).is_ok());
-        }
-        // A chmod +x extensionless binary is still refused.
-        let binary = temp.path().join("program");
-        std::fs::write(&binary, b"\x7fELF").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(is_executable_file(&binary));
-    }
-}
-
 /// Recursively remove atomic-write temporary files (`{name}.{uuid}.tmp`,
 /// written dotfile-style by [`crate::files::atomic::write_atomic`]) left over
 /// when a previous instance crashed or lost power. Bounded in depth and file
@@ -323,5 +248,80 @@ mod tests {
             path_string(Path::new(r"\\?\C:\workspace\CON")).unwrap(),
             r"\\?\C:\workspace\CON"
         );
+    }
+}
+
+#[cfg(test)]
+mod executable_policy_tests {
+    use super::*;
+    #[cfg(windows)]
+    use std::path::Path;
+
+    #[cfg(windows)]
+    #[test]
+    fn executable_policy_is_case_insensitive_and_extension_specific() {
+        assert!(is_executable_file(Path::new("installer.exe")));
+        assert!(is_executable_file(Path::new("INSTALLER.EXE")));
+        assert!(is_executable_file(Path::new("setup.msi")));
+        assert!(is_executable_file(Path::new("setup.MSI")));
+        assert!(is_executable_file(Path::new("tool.scr")));
+        assert!(is_executable_file(Path::new("run.com")));
+        assert!(is_executable_file(Path::new("patch.pif")));
+        assert!(is_executable_file(Path::new("applet.cpl")));
+        // Decoy / double-extension names are allowed.
+        assert!(!is_executable_file(Path::new("installer.exe.txt")));
+        assert!(!is_executable_file(Path::new("installer.msi.txt")));
+        assert!(!is_executable_file(Path::new("notes.txt")));
+        // Runner script types are intentionally NOT blocked here.
+        assert!(!is_executable_file(Path::new("build.bat")));
+        assert!(!is_executable_file(Path::new("deploy.cmd")));
+        assert!(!is_executable_file(Path::new("run.ps1")));
+        assert!(!is_executable_file(Path::new("open.vbs")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn executable_policy_returns_a_stable_error() {
+        let error = ensure_file_can_be_opened(Path::new("tool.ExE")).unwrap_err();
+        assert_eq!(error.code, "executable-file-blocked");
+        assert_eq!(error.message_key, "errors.executable-file-blocked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_executable_bit_blocks_file_but_plain_file_is_allowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("run-me");
+        std::fs::write(&executable, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&executable));
+
+        let plain = temp.path().join("notes.txt");
+        std::fs::write(&plain, b"hello").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&plain));
+
+        // A nonexistent path is not blocked here; the caller handles missing-file errors.
+        assert!(!is_executable_file(&temp.path().join("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_executable_runner_scripts_are_not_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["run.sh", "script.py", "build.zsh"] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"echo hi\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!is_executable_file(&path), "{name} must stay openable");
+            assert!(ensure_file_can_be_opened(&path).is_ok());
+        }
+        // A chmod +x extensionless binary is still refused.
+        let binary = temp.path().join("program");
+        std::fs::write(&binary, b"\x7fELF").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&binary));
     }
 }
