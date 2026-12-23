@@ -1,5 +1,5 @@
 use crate::{
-    error::AppError,
+    error::{codes, AppError},
     files::atomic::write_atomic,
     update_health::{self, UpdateHealthTransaction, ROLLBACK_PREFIX},
 };
@@ -357,7 +357,7 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
         let mut report = read_report(&spec.report_path)?;
         let from_version = Version::parse(&report.from_version).map_err(|error| {
             AppError::new(
-                "update-rollback-verification-failed",
+                codes::UPDATE_ROLLBACK_VERIFICATION_FAILED,
                 format!("Rollback report has an invalid source version: {error}"),
             )
         })?;
@@ -399,7 +399,7 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
         }
         if !update_health::mark_startup_healthy(app)? {
             return Err(AppError::new(
-                "update-health-confirmation-failed",
+                codes::UPDATE_HEALTH_CONFIRMATION_FAILED,
                 "The restarted updater smoke could not confirm its health transaction",
             ));
         }
@@ -424,13 +424,13 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
         }
         Err(error) => {
             return Err(AppError::new(
-                "update-tamper-test-failed",
+                codes::UPDATE_TAMPER_TEST_FAILED,
                 format!("Tampered updater failed for the wrong reason: {error}"),
             ));
         }
         Ok(_) => {
             return Err(AppError::new(
-                "update-tamper-test-failed",
+                codes::UPDATE_TAMPER_TEST_FAILED,
                 "Tampered updater payload was accepted",
             ));
         }
@@ -445,13 +445,13 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
     match invalid_update.install(&invalid_payload) {
         Ok(()) => {
             return Err(AppError::new(
-                "update-invalid-install-test-failed",
+                codes::UPDATE_INVALID_INSTALL_TEST_FAILED,
                 "Invalid-install fixture was unexpectedly installed",
             ));
         }
         Err(error) if is_signature_error(&error) => {
             return Err(AppError::new(
-                "update-invalid-install-test-failed",
+                codes::UPDATE_INVALID_INSTALL_TEST_FAILED,
                 format!("Invalid-install fixture did not pass signature verification: {error}"),
             ));
         }
@@ -461,7 +461,7 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
     report.invalid_install_executable_sha256 = Some(hex::encode(&after_invalid_install));
     if before_invalid_install != after_invalid_install {
         return Err(AppError::new(
-            "update-invalid-install-test-failed",
+            codes::UPDATE_INVALID_INSTALL_TEST_FAILED,
             "Rejected updater installation modified the original executable",
         ));
     }
@@ -502,13 +502,12 @@ async fn checked_update(
         .updater_builder()
         .endpoints(vec![endpoint.clone()])?
         .build()?;
-    let update = updater
-        .check()
-        .await?
-        .ok_or_else(|| AppError::new("update-not-available", "No smoke update is available"))?;
+    let update = updater.check().await?.ok_or_else(|| {
+        AppError::new(codes::UPDATE_NOT_AVAILABLE, "No smoke update is available")
+    })?;
     if update.version != expected_version.to_string() {
         return Err(AppError::new(
-            "update-version-mismatch",
+            codes::UPDATE_VERSION_MISMATCH,
             format!(
                 "Updater offered version {}, expected {expected_version}",
                 update.version

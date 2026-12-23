@@ -101,7 +101,8 @@ async function latePdfWrites() {
     assert.deepEqual((await queued).map((r) => r.status), ['rejected','rejected','rejected'])
     for (const req of worker.requests) {
       worker.dispatchEvent(new MessageEvent('message', { data: {
-        requestId: req.requestId, documentId: 'test-pdf', ok: true, result: {},
+        requestId: req.requestId, documentId: 'test-pdf', ok: true,
+        result: req.type === 'extractText' ? 'sample' : { canUndo: true, canRedo: false, dirty: true, annotations: [] },
       }}))
     }
     assert.deepEqual(observed, worker.requests.slice(1).map((r) => r.requestId))

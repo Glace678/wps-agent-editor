@@ -8,19 +8,6 @@ import type {
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 
-// Defensive replay guard for `agent-stream` frames. Frames are accumulated per
-// operationId: each frame carries an *incremental* content delta and the store
-// concatenates deltas into one event. If the upstream re-emits the exact same
-// delta (same runId + operationId + content) — e.g. on a listener resubscribe —
-// appending again would duplicate the streamed text. Track the last appended
-// delta per operation and skip an exact retransmission. The wire event has no
-// chunk/sequence id, so this is best-effort (flagged conditional in the review).
-const lastStreamDeltaByOperation = new Map<string, string>()
-
-function streamOperationKey(event: AgentCollaborationEvent): string {
-  return `${event.runId}|${event.operationId ?? ''}`
-}
-
 interface AgentState {
   agents: AgentConfig[]
   activeAgentId: string | null
@@ -246,13 +233,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const existing = collaborationEvents[duplicateIndex]
       if (event.type === 'agent-stream') {
         const delta = event.content ?? ''
-        const key = streamOperationKey(event)
-        // Skip an exact retransmission of the last delta instead of appending it
-        // a second time.
-        if (delta !== '' && lastStreamDeltaByOperation.get(key) === delta) {
-          return state
-        }
-        lastStreamDeltaByOperation.set(key, delta)
+        // The Tauri Channel delivers each indexed frame in order. Equal text
+        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
         collaborationEvents[duplicateIndex] = {
           ...existing,
           ...event,
@@ -269,17 +251,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
       return { collaborationEvents }
     }
-    if (event.type === 'agent-stream' && event.operationId) {
-      lastStreamDeltaByOperation.set(streamOperationKey(event), event.content ?? '')
-    }
     return {
       // wps_06 D2: bounded retention with protected run boundaries and an
       // inserted truncation marker instead of a silent blind slice.
       collaborationEvents: capCollaborationEvents([...state.collaborationEvents, event]),
     }
   }),
-  clearCollaborationEvents: () => {
-    lastStreamDeltaByOperation.clear()
-    return set({ collaborationEvents: [] })
-  },
+  clearCollaborationEvents: () => set({ collaborationEvents: [] }),
 }))

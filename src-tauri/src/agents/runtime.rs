@@ -1204,7 +1204,7 @@ pub async fn run_multi_agent_task(
             .next()
             .unwrap_or_else(|| (String::new(), "All Agent tasks failed".to_owned()));
         return Err(AppError::new(
-            "agent-collaboration-failed",
+            codes::AGENT_COLLABORATION_FAILED,
             format!("Agent {agent_id} failed: {message}"),
         ));
     }

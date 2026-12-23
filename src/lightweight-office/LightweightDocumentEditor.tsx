@@ -1,5 +1,6 @@
 import { desktopApi } from '@/platform'
 import {
+  Fragment,
   lazy,
   Suspense,
   useCallback,
@@ -12,7 +13,12 @@ import {
   type ReactNode,
 } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
-import { useEditorStore } from '@/stores/editor.store'
+import {
+  commitDocumentNavigation,
+  hasUnreportedDraft,
+  registerDocumentNavigationGuard,
+  useEditorStore,
+} from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
 import {
   useGlobalOfficeShortcutListener,
@@ -352,6 +358,8 @@ export function LightweightDocumentEditor() {
   const restoredActiveFile = useFileSessionStore((state) => state.activeFile)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
+  const savePathRef = useRef<string | null>(null)
+  const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
   const [tabs, setTabs] = useState<TabItem[]>([])
@@ -369,12 +377,9 @@ export function LightweightDocumentEditor() {
   const switchTab = useCallback(
     (tabId: string) => {
       const tab = tabsRef.current.find((t) => t.id === tabId)
-      if (tab) {
-        activateTab(tabId)
-        setCurrentFile(tab.path, tab.name)
-      }
+      if (tab) setCurrentFile(tab.path, tab.name)
     },
-    [activateTab, setCurrentFile],
+    [setCurrentFile],
   )
 
   const switchTabByOffset = useCallback(
@@ -384,12 +389,9 @@ export function LightweightDocumentEditor() {
       const currentIndex = list.findIndex((tab) => tab.id === activeTabId)
       const nextIndex = tabIndexByOffset(list.length, currentIndex, offset)
       const next = list[nextIndex]
-      if (next) {
-        activateTab(next.id)
-        setCurrentFile(next.path, next.name)
-      }
+      if (next) switchTab(next.id)
     },
-    [activateTab, activeTabId, setCurrentFile],
+    [activeTabId, switchTab],
   )
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -406,6 +408,13 @@ export function LightweightDocumentEditor() {
   }, [])
 
   const [savePromptTab, setSavePromptTab] = useState<TabItem | null>(null)
+  const [navigationPrompt, setNavigationPrompt] = useState<{ tab: TabItem; open: () => void } | null>(null)
+  const navigationPromptRef = useRef(navigationPrompt)
+  const clearNavigationPrompt = useCallback(() => {
+    navigationPromptRef.current = null
+    setNavigationPrompt(null)
+  }, [])
+  const [editorReset, setEditorReset] = useState(0)
 
   // Native close / quit / reload guard (wps_10 A1): a separate prompt state so
   // the tab-close flow is never disturbed.
@@ -417,28 +426,44 @@ export function LightweightDocumentEditor() {
       const currentTabs = tabsRef.current
       const index = currentTabs.findIndex((t) => t.id === tabId)
       if (index < 0) return
+      draftRevisions.current.delete(tabId)
 
       const remaining = currentTabs.filter((t) => t.id !== tabId)
       tabsRef.current = remaining
       setTabs(remaining)
 
       if (activeTabIdRef.current !== tabId) return
+      const selected = useEditorStore.getState().currentFile
+      if (selected && !sameDocumentPath(currentTabs[index].path, selected)) return
 
       if (remaining.length > 0) {
         // Prefer neighbor (like browser tabs), not always the first tab.
         const nextTab = remaining[Math.min(index, remaining.length - 1)]
         activateTab(nextTab.id)
-        setCurrentFile(nextTab.path, nextTab.name)
+        commitDocumentNavigation(nextTab.path, nextTab.name)
       } else {
         activateTab('')
-        setCurrentFile(null)
+        commitDocumentNavigation(null)
       }
     },
-    [activateTab, setCurrentFile],
+    [activateTab],
   )
+
+  const syncActiveDirty = useCallback(() => {
+    const path = useEditorStore.getState().currentFile
+    if (!path) return
+    const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
+    if (!active || active.dirty || !hasUnreportedDraft(path)) return
+    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: true } : tab)
+    tabsRef.current = next
+    setTabs(next)
+    setIsDirty(true)
+  }, [setIsDirty])
 
   const closeTab = useCallback(
     (tabId: string, force = false) => {
+      if (navigationPrompt || guardResolveRef.current) return
+      syncActiveDirty()
       const target = tabsRef.current.find((t) => t.id === tabId)
       if (!target) return
       if (target.dirty && !force) {
@@ -447,39 +472,51 @@ export function LightweightDocumentEditor() {
       }
       performCloseTab(tabId)
     },
-    [performCloseTab],
+    [navigationPrompt, performCloseTab, syncActiveDirty],
   )
 
-  const handleDialogSave = useCallback(async () => {
-    if (!savePromptTab) return
-    const tabToClose = savePromptTab
-    if (tabToClose.id !== activeTabIdRef.current) {
-      saveRef.current = null
-      switchTab(tabToClose.id)
+  const saveTab = useCallback(async (tab: TabItem, isCurrent: () => boolean = () => true) => {
+    if (tab.id !== activeTabIdRef.current) {
+      if (tabsRef.current.some((item) => item.id === activeTabIdRef.current && item.dirty)) {
+        throw new Error('Save the currently selected document before switching')
+      }
+      activateTab(tab.id)
+      commitDocumentNavigation(tab.path, tab.name)
     }
 
     const deadline = Date.now() + 5_000
-    while (!saveRef.current && Date.now() < deadline) {
+    while (isCurrent() && Date.now() < deadline) {
+      const save = saveRef.current
+      if (
+        save
+        && savePathRef.current === tab.path
+        && useEditorStore.getState().currentFile === tab.path
+        && activeTabIdRef.current === tab.id
+      ) {
+        await save()
+        syncActiveDirty()
+        // Only the editor can assert that the snapshot it wrote is still its
+        // latest content. A fulfilled no-op (cancelled Save As, missing
+        // instance, etc.) must not close a tab that remains dirty.
+        const latest = tabsRef.current.find((item) => item.id === tab.id)
+        if (latest?.dirty) throw new Error('The document did not report a completed save')
+        return
+      }
       await new Promise((resolve) => window.setTimeout(resolve, SAVE_HANDLER_POLL_INTERVAL_MS))
     }
-    const save = saveRef.current
-    if (!save) {
-      console.error('Document save handler was not registered before the close timeout')
-      return
-    }
+    if (isCurrent()) throw new Error('Document save handler was not registered before the close timeout')
+  }, [activateTab, syncActiveDirty])
 
-    try {
-      await save()
-    } catch (error) {
-      console.error('Document save failed while closing a tab', error)
-      return
-    }
-    performCloseTab(tabToClose.id)
+  const handleDialogSave = useCallback(async () => {
+    if (!savePromptTab) return
+    await saveTab(savePromptTab)
+    performCloseTab(savePromptTab.id)
     setSavePromptTab(null)
-  }, [performCloseTab, savePromptTab, switchTab])
+  }, [performCloseTab, savePromptTab, saveTab])
 
   const handleDialogDontSave = useCallback(() => {
     if (savePromptTab) {
+      if (savePromptTab.id === activeTabIdRef.current) setEditorReset((reset) => reset + 1)
       performCloseTab(savePromptTab.id)
     }
     setSavePromptTab(null)
@@ -491,63 +528,53 @@ export function LightweightDocumentEditor() {
 
   // --- Native close / quit / reload dirty-document guard (wps_10 A1) ---
 
-  const clearTabDirty = useCallback(
-    (tabId: string) => {
-      const nextTabs = tabsRef.current.map((tab) =>
-        tab.id === tabId ? { ...tab, dirty: false } : tab,
-      )
-      tabsRef.current = nextTabs
-      setTabs(nextTabs)
-      if (activeTabIdRef.current === tabId) setIsDirty(false)
-    },
-    [setIsDirty],
-  )
-
   const finishGuardPrompt = useCallback((choice: GuardChoice) => {
-    setGuardPromptTab(null)
     guardResolveRef.current?.(choice)
-    guardResolveRef.current = null
   }, [])
 
   const promptDirtyTab = useCallback(
     (tab: TabItem, signal: AbortSignal) =>
       new Promise<GuardChoice>((resolve) => {
-        guardResolveRef.current = resolve
-        setGuardPromptTab(tab)
-        // Another window cancelling the quit (or a newer native request
-        // replacing this flow) closes the prompt without a local answer.
-        signal.addEventListener(
-          'abort',
-          () => {
-            setGuardPromptTab(null)
+        if (signal.aborted) {
+          resolve('cancel')
+          return
+        }
+        const abort = () => finish('cancel')
+        const finish = (choice: GuardChoice) => {
+          signal.removeEventListener('abort', abort)
+          if (guardResolveRef.current === finish) {
             guardResolveRef.current = null
-            resolve('cancel')
-          },
-          { once: true },
-        )
+            setGuardPromptTab(null)
+          }
+          resolve(choice)
+        }
+        guardResolveRef.current = finish
+        setGuardPromptTab(tab)
+        signal.addEventListener('abort', abort, { once: true })
       }),
     [],
   )
 
   const resolveDirtyDocuments = useCallback(
     async (signal: AbortSignal): Promise<boolean> => {
-      // A tab-close prompt is already interacting with the user; do not stack
-      // a second modal. The native action waits for the next explicit attempt.
-      if (savePromptTab) return false
+      // Do not clear an unsaved draft in a window that ultimately stays open
+      // (this or another window may cancel a multi-window quit).
+      if (savePromptTab || navigationPrompt) return false
+      const discarded = new Map<string, number>()
       while (!signal.aborted) {
-        const dirtyTab = tabsRef.current.find((tab) => tab.dirty)
+        syncActiveDirty()
+        const revisionOf = (tab: TabItem) => draftRevisions.current.get(tab.id) ?? 0
+        const remaining = tabsRef.current.filter((tab) => tab.dirty && discarded.get(tab.id) !== revisionOf(tab))
+        const dirtyTab = remaining.find((tab) => tab.id === activeTabIdRef.current) ?? remaining[0]
         if (!dirtyTab) return true
+        const revision = revisionOf(dirtyTab)
         const choice = await promptDirtyTab(dirtyTab, signal)
-        if (signal.aborted) return false
-        if (choice === 'cancel') return false
-        if (choice === 'discard') {
-          clearTabDirty(dirtyTab.id)
-        }
-        // 'save' clears dirty through handleSaveSuccess; loop re-checks.
+        if (signal.aborted || choice === 'cancel') return false
+        if (choice === 'discard') discarded.set(dirtyTab.id, revision)
       }
       return false
     },
-    [clearTabDirty, promptDirtyTab, savePromptTab],
+    [navigationPrompt, promptDirtyTab, savePromptTab, syncActiveDirty],
   )
 
   useEffect(
@@ -557,35 +584,16 @@ export function LightweightDocumentEditor() {
 
   const handleGuardSave = useCallback(async () => {
     const tab = guardPromptTab
-    if (!tab) return
-    if (tab.id !== activeTabIdRef.current) {
-      saveRef.current = null
-      switchTab(tab.id)
-    }
-
-    const deadline = Date.now() + 5_000
-    while (!saveRef.current && Date.now() < deadline) {
-      await new Promise((resolve) => window.setTimeout(resolve, SAVE_HANDLER_POLL_INTERVAL_MS))
-    }
-    const save = saveRef.current
-    if (!save) {
-      console.error('Document save handler was not registered before the close timeout')
-      return
-    }
-    try {
-      await save()
-    } catch (error) {
-      // Keep the prompt open so the user can retry, discard, or cancel.
-      console.error('Document save failed while closing the window', error)
-      return
-    }
-    finishGuardPrompt('save')
-  }, [finishGuardPrompt, guardPromptTab, switchTab])
+    const prompt = guardResolveRef.current
+    if (!tab || !prompt) return
+    const isCurrent = () => guardResolveRef.current === prompt
+    await saveTab(tab, isCurrent)
+    if (isCurrent()) prompt('save')
+  }, [guardPromptTab, saveTab])
 
   const handleGuardDontSave = useCallback(() => {
-    if (guardPromptTab) clearTabDirty(guardPromptTab.id)
     finishGuardPrompt('discard')
-  }, [clearTabDirty, finishGuardPrompt, guardPromptTab])
+  }, [finishGuardPrompt])
 
   const handleGuardCancel = useCallback(() => {
     finishGuardPrompt('cancel')
@@ -607,30 +615,74 @@ export function LightweightDocumentEditor() {
         return
       }
       await desktopApi.files.open(target)
-    })()
-  }, [])
+      setCurrentFile(target)
+    })().catch((error: unknown) => {
+      console.error('Failed to open the selected document', error)
+    })
+  }, [setCurrentFile])
 
-  const handleDirty = useCallback(() => {
-    setIsDirty(true)
-    if (activeTabId) {
-      const nextTabs = tabsRef.current.map((tab) =>
-        tab.id === activeTabId ? { ...tab, dirty: true } : tab,
-      )
-      tabsRef.current = nextTabs
-      setTabs(nextTabs)
+  const updateDirty = useCallback((dirty: boolean) => {
+    if (!currentFile) return
+    const target = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+    if (target) {
+      if (dirty) draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
+      if (target.dirty !== dirty) {
+        const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+      }
     }
-  }, [activeTabId, setIsDirty])
+    if (useEditorStore.getState().currentFile === currentFile) setIsDirty(dirty)
+  }, [currentFile, setIsDirty])
 
-  const handleSaveSuccess = useCallback(() => {
-    setIsDirty(false)
-    if (activeTabId) {
-      const nextTabs = tabsRef.current.map((tab) =>
-        tab.id === activeTabId ? { ...tab, dirty: false } : tab,
-      )
-      tabsRef.current = nextTabs
-      setTabs(nextTabs)
+  const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
+  const handleSaveSuccess = useCallback(() => updateDirty(false), [updateDirty])
+
+  useEffect(() => {
+    let pendingRequest = 0
+    let disposed = false
+    const unregister = registerDocumentNavigationGuard((destination, open) => {
+      const path = useEditorStore.getState().currentFile
+      if (!path || (destination && sameDocumentPath(path, destination))) return false
+      syncActiveDirty()
+      const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
+      if (!active?.dirty) return false
+      const token = ++pendingRequest
+      // Several binary editors first request a Save As destination and then
+      // report save success synchronously. Re-check before showing a prompt.
+      queueMicrotask(() => {
+        if (disposed || token !== pendingRequest || useEditorStore.getState().currentFile !== path) return
+        const current = tabsRef.current.find((tab) => tab.id === active.id)
+        if (!current?.dirty) open()
+        else if (!savePromptTab && !guardResolveRef.current && !navigationPromptRef.current) {
+          const prompt = { tab: current, open }
+          navigationPromptRef.current = prompt
+          setNavigationPrompt(prompt)
+        }
+      })
+      return true
+    })
+    return () => {
+      disposed = true
+      unregister()
     }
-  }, [activeTabId, setIsDirty])
+  }, [savePromptTab, syncActiveDirty])
+
+  const saveBeforeNavigate = useCallback(async () => {
+    if (!navigationPrompt) return
+    await saveTab(navigationPrompt.tab, () => navigationPromptRef.current === navigationPrompt)
+    if (navigationPromptRef.current !== navigationPrompt) return
+    clearNavigationPrompt()
+    navigationPrompt.open()
+  }, [clearNavigationPrompt, navigationPrompt, saveTab])
+
+  const discardBeforeNavigate = useCallback(() => {
+    if (!navigationPrompt) return
+    updateDirty(false)
+    setEditorReset((reset) => reset + 1)
+    clearNavigationPrompt()
+    navigationPrompt.open()
+  }, [clearNavigationPrompt, navigationPrompt, updateDirty])
 
   useEffect(() => {
     if (!sessionHydrated || sessionRestoreAppliedRef.current) return
@@ -698,24 +750,33 @@ export function LightweightDocumentEditor() {
   ])
 
   const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
-    saveRef.current = fn
-  }, [])
+    if (fn && useEditorStore.getState().currentFile === currentFile) {
+      saveRef.current = fn
+      savePathRef.current = currentFile
+    } else if (!fn && savePathRef.current === currentFile) {
+      saveRef.current = null
+      savePathRef.current = null
+    }
+  }, [currentFile])
 
   const handleReady = useCallback(() => {
-    setEditorReady(true)
-  }, [setEditorReady])
+    if (useEditorStore.getState().currentFile === currentFile) setEditorReady(true)
+  }, [currentFile, setEditorReady])
 
   useEffect(() => {
-    // Drop the previous editor's save callback on file switch so a save shortcut
-    // fired before the new editor registers cannot invoke the old document's save.
-    saveRef.current = null
-    setEditorReady(false)
-    setIsDirty(false)
+    // Child effects may already have registered this file's handler.
+    if (savePathRef.current !== currentFile) {
+      saveRef.current = null
+      savePathRef.current = null
+      setEditorReady(false)
+    }
+    const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
+    setIsDirty(tab?.dirty ?? false)
     void desktopApi.documents.setCurrentFile(currentFile)
   }, [currentFile, setEditorReady, setIsDirty])
 
   // Shared Office shortcut dispatch for all document kinds
-  useGlobalOfficeShortcutListener(true)
+  useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
 
   const kind = currentFile ? getDocKind(currentFile) : null
   // PDF 也要注册外壳快捷键（Ctrl+Tab/W/O/P），否则 PDF 标签激活时它们全部失效
@@ -956,7 +1017,7 @@ export function LightweightDocumentEditor() {
             testId="shell-document-tab-bar"
           />
         )}
-        {renderContent()}
+        <Fragment key={editorReset}>{renderContent()}</Fragment>
       </div>
       {shortcutSettingsOpen && (
         <ShortcutSettingsModal onClose={() => setShortcutSettingsOpen(false)} />
@@ -968,6 +1029,15 @@ export function LightweightDocumentEditor() {
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}
+        />
+      )}
+      {navigationPrompt && (
+        <SaveConfirmDialog
+          isOpen
+          fileName={navigationPrompt.tab.name}
+          onSave={saveBeforeNavigate}
+          onDontSave={discardBeforeNavigate}
+          onCancel={clearNavigationPrompt}
         />
       )}
       {guardPromptTab && (

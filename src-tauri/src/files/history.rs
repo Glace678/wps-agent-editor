@@ -156,16 +156,8 @@ impl HistoryStore {
         }
         let directory = self.directory_for(path);
         let snapshot = directory.join(version_id);
-        if std::fs::metadata(&snapshot)
-            .map(|metadata| !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE)
-            .unwrap_or(false)
-        {
+        let Some((data, _)) = read_snapshot_candidate(&snapshot)? else {
             return Ok(false);
-        }
-        let data = match std::fs::read(snapshot) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
         };
         self.snapshot_unlocked(path, true)?;
         write_atomic(path, &data)?;
@@ -198,35 +190,29 @@ impl HistoryStore {
     }
 
     fn snapshot_unlocked(&self, path: &Path, force: bool) -> AppResult<bool> {
-        let mut file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+        let Some((data, source_mtime_ms)) = read_snapshot_candidate(path)? else {
+            return Ok(false);
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Ok(false);
-        }
-        // Read from the already-open handle with a hard bound of at most
-        // MAX_SNAPSHOT_SIZE + 1 bytes. If the file grew past the limit between
-        // the metadata check and the read, the actual byte count reflects it and
-        // we refuse instead of copying an over-large snapshot.
-        let mut reader = (&mut file).take(MAX_SNAPSHOT_SIZE.saturating_add(1));
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data)?;
         let actual_len = data.len() as u64;
-        if actual_len > MAX_SNAPSHOT_SIZE {
-            return Ok(false);
-        }
-        let source_mtime_ms = system_time_ms(metadata.modified().ok());
         let directory = self.directory_for(path);
         let mut index = self.read_index(&directory)?;
         if let Some(latest) = index.first() {
-            if latest.source_mtime_ms == source_mtime_ms && latest.size == actual_len {
-                return Ok(false);
-            }
-            if !force && now_ms().saturating_sub(latest.saved_at) < MIN_SNAPSHOT_INTERVAL_MS {
-                return Ok(false);
+            let latest_path = directory.join(&latest.id);
+            if latest_path.is_file() {
+                if !force && now_ms().saturating_sub(latest.saved_at) < MIN_SNAPSHOT_INTERVAL_MS {
+                    return Ok(false);
+                }
+                // Size + mtime alone can collide on coarse filesystems or
+                // after an external same-size edit restores the timestamp.
+                // A forced snapshot (including before Restore) must not drop
+                // distinct data. Compare real bytes only for matching metadata.
+                if latest.source_mtime_ms == source_mtime_ms
+                    && latest.size == actual_len
+                    && read_snapshot_candidate(&latest_path)?
+                        .is_some_and(|(previous, _)| previous == data)
+                {
+                    return Ok(false);
+                }
             }
         }
 
@@ -313,6 +299,35 @@ impl HistoryStore {
     }
 }
 
+fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
+    // Retain a regular-file and size precheck so obviously ineligible files
+    // do not enter an unbounded or unnecessary read. Revalidate the open
+    // handle and enforce the actual byte count in case the file grows.
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE {
+        return Ok(None);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    file.take(MAX_SNAPSHOT_SIZE + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_SNAPSHOT_SIZE {
+        return Ok(None);
+    }
+    Ok(Some((data, system_time_ms(metadata.modified().ok()))))
+}
+
 fn history_hash(value: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(value.as_bytes());
@@ -351,6 +366,53 @@ fn system_time_ms(time: Option<SystemTime>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restore_backups_same_size_edits_with_the_same_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("document.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for content in [b"version 1", b"version 2"] {
+            std::fs::write(&document, content).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&document)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+                .unwrap();
+            if content == b"version 1" {
+                assert!(store.snapshot(&document, true).await.unwrap());
+            }
+        }
+        let first = store.list(&document).await.unwrap().remove(0);
+        assert!(store.restore(&document, &first.id).await.unwrap());
+        assert_eq!(std::fs::read(&document).unwrap(), b"version 1");
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            b"version 2",
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_history_copy_does_not_replace_current_document() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("document.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+        std::fs::write(&document, b"keep current data").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let version = store.list(&document).await.unwrap().remove(0);
+        std::fs::File::options()
+            .write(true)
+            .open(store.directory_for(&document).join(&version.id))
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_SIZE + 1)
+            .unwrap();
+        assert!(!store.restore(&document, &version.id).await.unwrap());
+        assert_eq!(std::fs::read(&document).unwrap(), b"keep current data");
+    }
 
     #[tokio::test]
     async fn history_index_writes_and_requires_a_versioned_envelope() {

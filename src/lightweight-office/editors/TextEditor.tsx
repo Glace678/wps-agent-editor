@@ -816,25 +816,28 @@ export function TextEditor({
       options?: { encoding: TextEncoding; lineEnding: LineEnding },
     ): Promise<boolean> => {
       const runSave = async (): Promise<boolean> => {
-        let target = currentPathRef.current
+        const snapshotTabId = activeTabIdRef.current
+        const originalPath = currentPathRef.current
+        let target = originalPath
         if (saveAs || !target) {
           const defaultName = /\.[^./\\]+$/.test(displayName) ? displayName : `${displayName}.txt`
           target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
         }
-        if (!target) return false
+        if (!target || activeTabIdRef.current !== snapshotTabId || currentPathRef.current !== originalPath) {
+          return false
+        }
 
         // Snapshot the tab identity and text we are about to write. After the
         // disk write resolves we re-check these: if the user kept editing (or
         // switched tabs) while the save was in flight, we must NOT report the
         // document as clean.
-        const snapshotTabId = activeTabIdRef.current
         const value = textRef.current
         const targetLineEnding = options?.lineEnding ?? lineEndingRef.current
         const targetEncoding = options?.encoding ?? encodingRef.current
         const diskText = applyLineEnding(value, targetLineEnding)
         await desktopApi.documents.saveText(target, diskText, targetEncoding)
 
-        const sameTab = activeTabIdRef.current === snapshotTabId
+        const sameTab = activeTabIdRef.current === snapshotTabId && currentPathRef.current === originalPath
         const unchanged = sameTab && textRef.current === value
 
         // The disk now holds `value`. Advance the saved baseline, but only touch
@@ -843,10 +846,8 @@ export function TextEditor({
         if (sameTab) {
           savedTextRef.current = value
           currentPathRef.current = target
-          if (unchanged) {
-            dirtyRef.current = false
-            setIsDirty(false)
-          }
+          dirtyRef.current = !unchanged
+          setIsDirty(!unchanged)
           encodingRef.current = targetEncoding
           lineEndingRef.current = targetLineEnding
           setEncoding(targetEncoding)
@@ -860,18 +861,28 @@ export function TextEditor({
           setDisplayName(nextName)
           setDocumentType(nextName.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain')
         }
-        const opened = await desktopApi.files.open(target)
-        setRecentFiles(opened.recent)
-        if (target !== filePath) setCurrentFile(target, nextName)
         // Update the saved tab by its snapshotted id (not the active tab), so a
         // tab switch during the save cannot mark a different tab clean.
         replaceTabs(tabsRef.current.map((tab) => {
           if (tab.id !== snapshotTabId) return tab
           const tabText = sameTab ? textRef.current : tab.text
-          return { ...tab, path: target, name: nextName, savedText: value, dirty: tabText !== value }
+          return {
+            ...tab, path: target, name: nextName, savedText: value,
+            encoding: targetEncoding, lineEnding: targetLineEnding, dirty: tabText !== value,
+          }
         }))
-        onSaveSuccess()
-        return true
+        if (unchanged) {
+          onSaveSuccess()
+          if (target !== filePath) setCurrentFile(target, nextName)
+        } else if (sameTab) {
+          onDirty()
+        }
+        // Recent-file bookkeeping can lag or fail independently of a
+        // durable save; don't let it clear newer edits or block tab closing.
+        void desktopApi.files.open(target)
+          .then((opened) => setRecentFiles(opened.recent))
+          .catch((error) => console.warn('[TextEditor] recent-file update failed:', error))
+        return unchanged
       }
 
       // Serialize overlapping saves: a second save always waits for the first
@@ -880,7 +891,7 @@ export function TextEditor({
       saveChainRef.current = result.catch(() => undefined)
       return result
     },
-    [displayName, filePath, onSaveSuccess, replaceTabs, setCurrentFile, setIsDirty],
+    [displayName, filePath, onDirty, onSaveSuccess, replaceTabs, setCurrentFile, setIsDirty],
   )
 
   const saveAllDocuments = useCallback(async () => {
@@ -979,9 +990,11 @@ export function TextEditor({
 
   useEffect(() => {
     onRegisterSave(async () => {
-      await saveDocument(false)
+      if (!await saveDocument(false)) {
+        throw new Error(t('errors.cancelled'))
+      }
     })
-  }, [onRegisterSave, saveDocument])
+  }, [onRegisterSave, saveDocument, t])
 
   useEffect(() => {
     if (!findOpen) return

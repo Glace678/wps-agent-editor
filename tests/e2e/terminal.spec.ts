@@ -388,3 +388,26 @@ test('kills a session again when close wins a pending terminal start', async ({ 
   expect(end.starts).toHaveLength(1)
   expect(end.starts[0].sessionId).toBe(id)
 })
+
+test('keeps a terminal exited if its shell exits before startup is acknowledged', async ({ page }) => {
+  await installTerminalDesktopMock(page, 'manual')
+  await openTerminalPanel(page)
+  await expect.poll(async () => (await snapshot(page)).starts.length).toBe(1)
+  const id = await sessionId(page, 1)
+  await page.evaluate((sessionId) => {
+    const mock = (window as Window & {
+      __WAE_TERMINAL_MOCK__?: {
+        emitExit: (sessionId: string, code: number) => void
+        releaseStarts: () => void
+      }
+    }).__WAE_TERMINAL_MOCK__
+    if (!mock) throw new Error('Terminal mock missing')
+    mock.emitExit(sessionId, 0)
+    mock.releaseStarts()
+  }, id)
+  const tab = page.getByTestId('terminal-tab-1')
+  // The working directory proves the late native acknowledgement was handled.
+  await expect(tab.getByRole('button').first()).toHaveAttribute('title', '/mock/home')
+  await expect(tab).toHaveAttribute('data-terminal-status', 'exited')
+  expect((await snapshot(page)).starts).toHaveLength(1)
+})

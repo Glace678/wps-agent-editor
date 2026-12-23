@@ -5,11 +5,16 @@ const port = Number(process.env.WAE_E2E_PORT ?? new URL(tauriConfig.build.devUrl
 if (!Number.isInteger(port) || port < 1 || port > 65_535) {
   throw new Error('WAE_E2E_PORT must be a valid TCP port')
 }
+const workers = process.env.WAE_E2E_WORKERS === undefined ? undefined : Number(process.env.WAE_E2E_WORKERS)
+if (workers !== undefined && (!Number.isSafeInteger(workers) || workers < 1)) {
+  throw new Error('WAE_E2E_WORKERS must be a positive integer')
+}
 const baseURL = `http://127.0.0.1:${port}`
 
 export default defineConfig({
   testDir: './tests/e2e',
   fullyParallel: true,
+  workers,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? 'github' : 'list',

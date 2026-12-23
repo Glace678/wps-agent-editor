@@ -2,6 +2,14 @@ import { expect, test, type Page } from '@playwright/test'
 import ExcelJS from 'exceljs'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 
+declare global {
+  interface Window {
+    __WAE_TOUCH_TEST_WORKBOOK__: () => void
+    __WAE_WORKBOOK_READ_COUNT__: () => number
+    __WAE_SAVED_WORKBOOK_BYTES__: () => number[]
+  }
+}
+
 async function createExcelFixtureBytes(): Promise<number[]> {
   const workbook = new ExcelJS.Workbook()
   const worksheet = workbook.addWorksheet('Tooltip test')
@@ -18,7 +26,11 @@ async function installDesktopMock(
   await page.addInitScript((fixtureBytes) => {
     const callbacks = new Map<number, (payload: unknown) => void>()
     let callbackId = 0
+    let workbookModifiedAt = 1_788_825_600_000
+    let workbookReadCount = 0
+    let savedWorkbookBytes: number[] = []
     let startupDrained = false
+    let saveAttempts = 0
     const invokedCommands: string[] = []
     const invokedMenuActions: string[] = []
     // D1: commands not whitelisted by this mock are recorded so tests can
@@ -62,7 +74,12 @@ async function installDesktopMock(
       if (command === 'app_menu_perform') return { success: true }
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
       if (command === 'files_list' || command === 'files_search') return []
-      if (command === 'files_get_recent') return []
+      if (command === 'files_get_recent') {
+        if (new URL(window.location.href).searchParams.get('session') === 'text') {
+          return [{ path: '/mock/first.txt', grantId: 'first-grant', name: 'first.txt', openedAt: 1_788_825_600_000 }]
+        }
+        return []
+      }
       if (command === 'files_session_load') {
         if (new URL(window.location.href).searchParams.get('session') === 'excel') {
           return {
@@ -108,27 +125,44 @@ async function installDesktopMock(
         return []
       }
       if (command === 'files_open') {
+        if (mockResponses.some(({ command }) => command === 'documents_save_text')) {
+          Object.assign(window, { __WAE_TEXT_SAVE_SETTLED__: true })
+        }
         return { path: '/mock/notes.txt', grantId: 'notes-grant', recent: [] }
       }
       if (command === 'files_stat') {
         return {
           exists: true,
           size: fixtureBytes.length,
-          modifiedAt: 1_788_825_600_000,
+          modifiedAt: workbookModifiedAt,
           createdAt: 1_788_825_600_000,
           extension: 'xlsx',
         }
       }
       if (command === 'documents_read_file' || command === 'documents_prepare_spreadsheet') {
         if (new URL(window.location.href).searchParams.get('session') === 'excel') {
+          workbookReadCount++
           return Uint8Array.from(fixtureBytes)
         }
         return new TextEncoder().encode('typed desktop bridge\n')
       }
+      if (command === 'documents_save_binary' && args instanceof Uint8Array) {
+        savedWorkbookBytes = Array.from(args)
+        return null
+      }
       if (command === 'documents_save_text') {
+        saveAttempts += 1
+        if (saveAttempts === 1 && new URL(window.location.href).searchParams.get('saveFailure') === 'once') {
+          throw { code: 'io-error', message: 'Simulated disk write failure' }
+        }
         // Record the exact save payload (target path + content + encoding) so the
         // test can verify what the editor actually wrote, not just that it saved.
         (window as unknown as Record<string, unknown>).__WAE_SAVE_TEXT_CALL__ = args
+        if (new URL(window.location.href).searchParams.has('holdTextSave')) {
+          await new Promise<void>((resolve) => {
+            Object.assign(window, { __WAE_RELEASE_TEXT_SAVE__: resolve })
+          })
+        }
         return { success: true }
       }
       unknownCommands.push(command)
@@ -154,6 +188,9 @@ async function installDesktopMock(
       __TAURI_EVENT_PLUGIN_INTERNALS__: {
         unregisterListener() {},
       },
+      __WAE_TOUCH_TEST_WORKBOOK__: () => { workbookModifiedAt++ },
+      __WAE_WORKBOOK_READ_COUNT__: () => workbookReadCount,
+      __WAE_SAVED_WORKBOOK_BYTES__: () => savedWorkbookBytes,
       __WAE_TEST_COMMANDS__: invokedCommands,
       __WAE_TEST_MENU_ACTIONS__: invokedMenuActions,
       __WAE_UNKNOWN_COMMANDS__: unknownCommands,
@@ -317,6 +354,88 @@ test('opens, edits, and saves a granted text startup file through typed commands
   expect(saveCall.text).toBe('changed through Tauri')
   expect(typeof saveCall.encoding).toBe('string')
   expect(saveCall.encoding.length).toBeGreaterThan(0)
+})
+
+test('does not rename or delete a recent file still open in a background tab', async ({ page }) => {
+  await page.goto('/?session=text')
+  const tabs = page.getByTestId('shell-document-tab-bar')
+  await expect(tabs.getByRole('tab').filter({ hasText: 'notes.txt' })).toHaveAttribute('aria-selected', 'true')
+  await page.getByRole('tab', { name: 'Recent', exact: true }).click()
+  const recent = page.getByRole('option').filter({ hasText: 'first.txt' })
+  for (const operation of ['rename', 'delete']) {
+    await recent.click({ button: 'right' })
+    await page.getByTestId(`recent-menu-${operation}`).click()
+    const notice = page.getByRole('dialog')
+    await expect(notice).toContainText('currently open in the editor')
+    await page.keyboard.press('Escape')
+    await expect(notice).toBeHidden()
+  }
+  await expect(tabs.getByRole('tab').filter({ hasText: 'first.txt' })).toHaveCount(1)
+})
+
+test('protects an unsaved draft when switching to another document tab', async ({ page }) => {
+  await page.goto('/?session=text')
+  const editor = page.getByTestId('text-editor-input')
+  const target = page.getByTestId('shell-document-tab-bar').getByRole('tab').filter({ hasText: 'first.txt' })
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('original unsaved notes')
+  await target.click()
+  const prompt = page.getByRole('dialog')
+  await expect(prompt).toContainText('notes.txt')
+  await page.keyboard.press('Escape')
+  await expect(prompt).toBeHidden()
+  await expect(editor).toHaveValue('original unsaved notes')
+  await expect(target).toHaveAttribute('aria-selected', 'false')
+
+  await target.click()
+  await expect(prompt).toBeVisible()
+  await page.keyboard.press('s')
+  await expect(prompt).toBeHidden()
+  await expect(target).toHaveAttribute('aria-selected', 'true')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  const saveCall = await page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__'))
+  expect(saveCall).toMatchObject({ path: '/mock/notes.txt', text: 'original unsaved notes' })
+})
+
+test('keeps a dirty tab open if its close-save fails and closes after a successful retry', async ({ page }) => {
+  await page.goto('/?session=text&saveFailure=once')
+  const editor = page.getByTestId('text-editor-input')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('draft that must survive a failed save')
+  await editor.press(process.platform === 'darwin' ? 'Meta+w' : 'Control+w')
+  const prompt = page.getByRole('dialog')
+  await expect(prompt).toBeVisible()
+  await page.keyboard.press('s')
+  await expect(prompt.getByRole('alert')).toBeVisible()
+  await expect(editor).toHaveValue('draft that must survive a failed save')
+  await expect(page.getByTestId('shell-document-tab-bar')).toContainText('notes.txt')
+
+  await page.keyboard.press('s')
+  await expect(prompt).toBeHidden()
+  await expect(page.getByTestId('shell-document-tab-bar')).not.toContainText('notes.txt')
+  const saveCall = await page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__'))
+  expect(saveCall).toMatchObject({ path: '/mock/notes.txt', text: 'draft that must survive a failed save' })
+})
+
+test('keeps newer Notepad edits dirty when a previous save finishes', async ({ page }) => {
+  await page.goto('/?startup=text&holdTextSave')
+  const editor = page.getByTestId('text-editor-input')
+  const tabBar = page.getByTestId('shell-document-tab-bar')
+  await expect(editor).toHaveValue('typed desktop bridge\n')
+  await editor.fill('First draft')
+  await editor.press(process.platform === 'darwin' ? 'Meta+s' : 'Control+s')
+  await expect.poll(() => page.evaluate(() =>
+    '__WAE_RELEASE_TEXT_SAVE__' in window)).toBe(true)
+  await editor.fill('New unsaved draft')
+  await page.evaluate(() => {
+    const windowWithSave = window as Window & { __WAE_RELEASE_TEXT_SAVE__?: () => void }
+    windowWithSave.__WAE_RELEASE_TEXT_SAVE__?.()
+  })
+  // Wait for the application to process the successful write and continue.
+  await expect.poll(() => page.evaluate(() =>
+    Reflect.get(window, '__WAE_TEXT_SAVE_SETTLED__'))).toBe(true)
+  await expect(editor).toHaveValue('New unsaved draft')
+  await expect(tabBar.locator('button[title^="Unsaved"]')).toHaveCount(1)
 })
 
 test('restores persisted folders and all document tabs through granted session paths', async ({ page }) => {
@@ -519,4 +638,86 @@ test('records custom shortcuts and rejects conflicting assignments', async ({ pa
     JSON.parse(localStorage.getItem('office-shortcut-overrides') ?? '{}')['file.new']
   ))).toBe('Ctrl+M')
   await page.screenshot({ path: testInfo.outputPath('shortcut-recorder-conflict.png') })
+})
+
+test('keeps the first XLSX paste dirty even before Fortune baseline settlement', async ({ page }) => {
+  await page.addInitScript(() => {
+    const timers: Window = window
+    const nativeSetTimeout = timers.setTimeout.bind(timers)
+    const nativeClearTimeout = timers.clearTimeout.bind(timers)
+    const held = new Map<number, () => void>()
+    let nextId = -1
+    timers.setTimeout = (handler, delay, ...args) => {
+      // Keep all workbook 500ms settle callbacks pending until the test has
+      // delivered its input. Other browser and app timeouts run normally.
+      if (delay === 500 && typeof handler === 'function' &&
+        document.querySelector('[data-testid="excel-editor-shell"]')) {
+        const id = nextId--
+        held.set(id, () => handler(...args))
+        return id
+      }
+      return nativeSetTimeout(handler, delay, ...args)
+    }
+    timers.clearTimeout = (id) => {
+      if (id === undefined || !held.delete(id)) nativeClearTimeout(id)
+    }
+    Object.assign(window, {
+      __WAE_HELD_EXCEL_TIMERS__: () => held.size,
+      __WAE_RELEASE_EXCEL_TIMERS__: () => {
+        for (const callback of held.values()) callback()
+        held.clear()
+      },
+    })
+  })
+  await page.goto('/?session=excel')
+
+  const tabBar = page.getByTestId('shell-document-tab-bar')
+  const dirtyButtons = tabBar.locator('button[title^="Unsaved"]')
+  const overlay = page.locator('.fortune-sheet-overlay').first()
+  await expect(overlay).toBeVisible()
+  await expect.poll(() => page.evaluate(() =>
+    Reflect.get(window, '__WAE_HELD_EXCEL_TIMERS__')())).toBeGreaterThan(0)
+  await overlay.click({ position: { x: 65, y: 35 } })
+  await expect(dirtyButtons).toHaveCount(0)
+
+  await overlay.evaluate((node) => {
+    if (!(node instanceof HTMLElement)) throw new Error('Missing workbook keyboard surface')
+    node.focus()
+    // Fortune arms its paste handler on the platform's keyboard shortcut.
+    // Dispatch the key without a native clipboard read so the fixture stays local.
+    const mac = navigator.platform.includes('Mac')
+    node.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'v', code: 'KeyV', ctrlKey: !mac, metaKey: mac, bubbles: true,
+    }))
+    const clipboard = new DataTransfer()
+    clipboard.setData('text/plain', 'first unsaved spreadsheet edit')
+    node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true }))
+  })
+  await expect(dirtyButtons).toHaveCount(1)
+  await page.evaluate(() => Reflect.get(window, '__WAE_RELEASE_EXCEL_TIMERS__')())
+  await expect(dirtyButtons).toHaveCount(1)
+})
+
+
+test('Control+S saves the actual XLSX after accepting an external reload', async ({ page }) => {
+  await page.goto('/?session=excel')
+  const overlay = page.locator('.fortune-sheet-overlay').first()
+  await expect(overlay).toBeVisible()
+  const reads = await page.evaluate(() => window.__WAE_WORKBOOK_READ_COUNT__())
+  await page.evaluate(() => window.__WAE_TOUCH_TEST_WORKBOOK__())
+  const save = process.platform === 'darwin' ? 'Meta+s' : 'Control+s'
+  await overlay.click({ position: { x: 65, y: 35 } })
+  await Promise.all([
+    page.waitForEvent('dialog').then((dialog) => dialog.accept()),
+    page.keyboard.press(save),
+  ])
+  await expect.poll(() => page.evaluate(() => window.__WAE_WORKBOOK_READ_COUNT__())).toBeGreaterThan(reads)
+  await expect(overlay).toBeVisible()
+  await overlay.click({ position: { x: 65, y: 35 } })
+  await page.keyboard.press(save)
+  await expect.poll(() => page.evaluate(() => window.__WAE_SAVED_WORKBOOK_BYTES__().length)).toBeGreaterThan(0)
+  const bytes = await page.evaluate(() => window.__WAE_SAVED_WORKBOOK_BYTES__())
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.load(Uint8Array.from(bytes).buffer)
+  expect(workbook.worksheets[0].getCell('A1').value).toBe('Border tooltip')
 })

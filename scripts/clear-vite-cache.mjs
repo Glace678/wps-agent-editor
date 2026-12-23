@@ -4,26 +4,24 @@
 // preventing cold esbuild re-optimization on every `npm run dev` while still
 // guaranteeing patched engines never serve stale pre-bundled code.
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const stampPath = path.join(root, 'node_modules', '.office-agentic-vite-stamp')
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-function computeEnginePatchStamp() {
+function computeEnginePatchStamp(root) {
   const hash = createHash('sha256')
+  const lock = path.join(root, 'package-lock.json')
+  if (existsSync(lock)) hash.update(readFileSync(lock))
   const patchesDir = path.join(root, 'patches')
   if (existsSync(patchesDir)) {
-    for (const name of readdirSync(patchesDir).sort()) {
-      const full = path.join(patchesDir, name)
-      try {
-        if (!statSync(full).isFile()) continue
-        hash.update(`patch:${name}:`)
-        hash.update(readFileSync(full))
-      } catch {
-        /* ignore transient files */
-      }
+    const files = readdirSync(patchesDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.patch'))
+      .map((entry) => entry.name).sort()
+    for (const name of files) {
+      hash.update('patch:' + name + ':')
+      hash.update(readFileSync(path.join(patchesDir, name)))
     }
   }
   const trackedPaths = [
@@ -40,18 +38,16 @@ function computeEnginePatchStamp() {
     }
   }
   for (const file of trackedPaths) {
-    try {
-      const st = statSync(file)
-      hash.update(`${path.relative(root, file)}:${st.size}:${Math.trunc(st.mtimeMs)}\n`)
-    } catch {
-      hash.update(`${path.relative(root, file)}:missing\n`)
-    }
+    const st = statSync(file, { throwIfNoEntry: false })
+    const key = path.relative(root, file)
+    hash.update(key + ':' + (st ? st.size + ':' + Math.trunc(st.mtimeMs) : 'missing') + '\n')
   }
   return hash.digest('hex')
 }
 
-export function ensureViteCacheFresh({ force = false, silent = false } = {}) {
-  const stamp = computeEnginePatchStamp()
+export function ensureViteCacheFresh({ root = projectRoot, force = false, silent = false } = {}) {
+  const stamp = computeEnginePatchStamp(root)
+  const stampPath = path.join(root, 'node_modules', '.office-agentic-vite-stamp')
   const existingStamp = existsSync(stampPath) ? readFileSync(stampPath, 'utf8').trim() : ''
   const cacheDirs = [
     path.join(root, 'node_modules', '.vite'),
@@ -71,10 +67,17 @@ export function ensureViteCacheFresh({ force = false, silent = false } = {}) {
       }
     }
   }
-  try {
-    if (existsSync(path.join(root, 'node_modules'))) writeFileSync(stampPath, `${stamp}\n`, 'utf8')
-  } catch {
-    /* ignore read-only node_modules */
+  if (existsSync(path.dirname(stampPath))) {
+    const temporary = stampPath + '.' + process.pid
+    try {
+      writeFileSync(temporary, stamp + '\n', 'utf8')
+      renameSync(temporary, stampPath)
+    } catch (error) {
+      if (error.code !== 'EACCES' && error.code !== 'EPERM' && error.code !== 'EROFS') throw error
+      console.warn('Could not persist the Vite dependency cache stamp:', error.message)
+    } finally {
+      if (existsSync(temporary)) rmSync(temporary)
+    }
   }
   return cleared
 }

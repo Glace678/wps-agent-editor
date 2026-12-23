@@ -112,6 +112,23 @@ test('cell and track-size changes leave the reference fast path', () => {
   )
 })
 
+test('freeze, sheet visibility, conditional formats and note text are document changes', () => {
+  for (const change of [
+    { frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } } },
+    { hide: 1 },
+    { luckysheet_conditionformat_save: [{ type: 'default' }] },
+  ]) {
+    const before = [baseSheet]
+    const after = [{ ...baseSheet, ...change }]
+    assert.equal(excelSheetsShareContentReferences(before, after), false)
+    assert.equal(excelSheetsContentEqual(before, after), false)
+  }
+  const note = { value: 'Original', left: 1, top: 1, width: 100, height: 70, isShow: false }
+  const sheetWithNote = (ps) => [{ ...baseSheet, data: undefined, celldata: [{ r: 0, c: 0, v: { ps } }] }]
+  assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, isShow: true })), true)
+  assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, value: 'Changed' })), false)
+})
+
 test('ExcelEditor wires content fingerprint for dirty (not bare onDirty)', () => {
   assert.match(excelSrc, /fingerprintExcelSheets/)
   assert.match(excelSrc, /baselineFingerprintRef/)

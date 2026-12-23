@@ -56,6 +56,13 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const [homeMenuOpen, setHomeMenuOpen] = useState(false)
   const [operationError, setOperationError] = useState<string | null>(null)
 
+  useEffect(() => () => {
+    // Outstanding IPC responses from a closed panel may not change global
+    // selection or persisted directory after a remount.
+    loadRequestRef.current += 1
+    openFileRequestRef.current += 1
+  }, [])
+
   // 将桌面 API 的 rejection 映射为用户可见的本地化错误。
   const describeFileError = useCallback((error: unknown): string => {
     const code = typeof error === 'object' && error !== null && 'code' in error

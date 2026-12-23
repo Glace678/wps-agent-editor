@@ -1738,6 +1738,25 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn version_info_reads_a_literal_unicode_path() {
+        let windows = std::env::var_os("SystemRoot").expect("Windows system directory");
+        let system32 = PathBuf::from(windows).join("System32");
+        let shell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
+        let source = system32.join("cmd.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("版本 ‘测试’ O’Brien.exe");
+        std::fs::copy(&source, &sample).unwrap();
+        let expected = file_product_version(&shell, &source)
+            .await
+            .expect("system version");
+        assert_eq!(
+            file_product_version(&shell, &sample).await.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
     #[test]
     fn extension_is_case_insensitive() {
         assert_eq!(extension(Path::new("deck.PPT")), "ppt");

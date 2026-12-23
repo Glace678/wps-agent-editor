@@ -4,6 +4,7 @@ import type { TranslationKey } from '@/lib/i18n/types'
 import type {
   DebugEvent,
   DebugFrame,
+  DebugStartResult,
   DebugStatus,
   DebugVariable,
 } from '@/types/code'
@@ -48,6 +49,7 @@ let consoleId = 0
 
 interface DebugState {
   sessionId: string | null
+  pendingStartId: string | null
   status: DebugStatus
   kind: 'node' | 'python' | null
   sessionFile: string | null
@@ -62,7 +64,8 @@ interface DebugState {
 
   toggleBreakpoint: (file: string, line: number) => void
   clearBreakpoints: (file: string) => void
-  startSession: (sessionId: string, file: string, kind: 'node' | 'python') => void
+  beginSession: (sessionId: string, file: string) => boolean
+  finishStarting: (sessionId: string, result: DebugStartResult) => boolean
   setStatus: (status: DebugStatus, message?: string) => void
   setPaused: (frames: DebugFrame[], variables: DebugVariable[]) => void
   setResumed: () => void
@@ -73,6 +76,7 @@ interface DebugState {
 
 export const useDebugStore = create<DebugState>((set, get) => ({
   sessionId: null,
+  pendingStartId: null,
   status: 'idle',
   kind: null,
   sessionFile: null,
@@ -109,20 +113,41 @@ export const useDebugStore = create<DebugState>((set, get) => ({
     }
   },
 
-  startSession: (sessionId, file, kind) => {
+  beginSession: (sessionId, file) => {
+    if (get().status !== 'idle' || get().pendingStartId) return false
     consoleId += 1
     set({
-      status: 'running',
+      status: 'starting',
       sessionId,
-      kind,
+      pendingStartId: sessionId,
+      kind: null,
       sessionFile: file,
       currentFile: null,
       currentLine: null,
       frames: [],
       variables: [],
       statusMessage: '',
-      consoleLines: [{ id: `c${consoleId}`, kind: 'system', text: `调试会话已启动: ${file}` }],
+      consoleLines: [],
     })
+    return true
+  },
+
+  finishStarting: (sessionId, result) => {
+    const current = get()
+    if (current.pendingStartId !== sessionId) return false
+    set({ pendingStartId: null })
+    if (current.sessionId !== sessionId) return false
+    if (!result.ok) {
+      current.endSession()
+    } else {
+      set({
+        kind: result.kind ?? current.kind ?? 'node',
+        // Channels can deliver paused/output/error before invoke resolves.
+        // The acknowledgement must not replace a more recent channel state.
+        status: current.status === 'starting' ? 'running' : current.status,
+      })
+    }
+    return true
   },
 
   setStatus: (status, message) => set({ status, statusMessage: message ?? '' }),
@@ -187,11 +212,15 @@ if (typeof window !== 'undefined') {
   })
 }
 
-export function handleDebugEvent(event: DebugEvent): void {
+export function handleDebugEvent(sessionId: string, event: DebugEvent): void {
   const store = useDebugStore.getState()
+  if (store.sessionId !== sessionId) return
   switch (event.event) {
     case 'started':
-      // Session already marked by startSession()
+      useDebugStore.setState({
+        kind: event.kind,
+        status: store.status === 'starting' ? 'running' : store.status,
+      })
       break
     case 'output':
       store.addConsoleLine({ kind: event.kind === 'stderr' ? 'err' : 'out', text: event.text })

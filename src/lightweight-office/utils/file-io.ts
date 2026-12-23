@@ -80,6 +80,24 @@ export async function readPresentationBuffer(filePath: string): Promise<Presenta
   }
 }
 
+/**
+ * A native prepare cannot be cancelled once invoked. Publish its result only
+ * for the request whose renderer effect is still active, even when a newer
+ * effect opens the same path again.
+ */
+export async function prepareCurrentPresentation(
+  filePath: string,
+  signal: AbortSignal,
+  publish: (buffer: ArrayBuffer, path: string) => void,
+  read: (path: string) => Promise<Pick<PresentationFileBuffer, 'buffer'>> = readPresentationBuffer,
+): Promise<ArrayBuffer | null> {
+  if (signal.aborted) return null
+  const { buffer } = await read(filePath)
+  if (signal.aborted) return null
+  publish(buffer, filePath)
+  return buffer
+}
+
 /** Read XLSX directly or convert XLS/ODS through an available system Office suite. */
 export async function readSpreadsheetBuffer(filePath: string): Promise<ArrayBuffer> {
   const extension = getExtension(filePath)

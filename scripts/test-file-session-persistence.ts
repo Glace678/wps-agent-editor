@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
 import {
+  hasUnreportedDraft,
+  registerDocumentDirtyProbe,
+  registerDocumentNavigationGuard,
+  useEditorStore,
+} from '../src/stores/editor.store'
+import {
   selectFileSession,
   useFileSessionStore,
 } from '../src/stores/file-session.store'
@@ -54,4 +60,29 @@ assert.equal(session.activeFile, 'C:\\workspace\\one.txt')
 useFileSessionStore.getState().setDocuments(session.openFiles, 'C:\\missing.txt')
 assert.equal(useFileSessionStore.getState().activeFile, null)
 
-console.log('PASS  file session hydration, directory history, tab order, and active file')
+const first = '/workspace/first.txt'
+const second = '/workspace/second.txt'
+useEditorStore.getState().setCurrentFile(first)
+const deferred: Array<() => void> = []
+const unregisterNavigation = registerDocumentNavigationGuard((path, open) => {
+  assert.equal(path, second)
+  deferred.push(open)
+  return true
+})
+useEditorStore.getState().setCurrentFile(second, 'Second file')
+assert.equal(useEditorStore.getState().currentFile, first)
+assert.equal(deferred.length, 1)
+deferred[0]()
+assert.equal(useEditorStore.getState().currentFile, second)
+assert.equal(useEditorStore.getState().fileName, 'Second file')
+unregisterNavigation()
+
+const cleanupOldProbe = registerDocumentDirtyProbe(second, () => false)
+const cleanupNewProbe = registerDocumentDirtyProbe(second, () => true)
+cleanupOldProbe() // A delayed release may not remove the currently mounted editor.
+assert.equal(hasUnreportedDraft(second), true)
+assert.equal(hasUnreportedDraft(first), false)
+cleanupNewProbe()
+assert.equal(hasUnreportedDraft(second), false)
+
+console.log('PASS  file session hydration, directory history, tab order, and active file, deferred navigation, and draft-probe identity')

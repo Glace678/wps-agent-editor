@@ -19,7 +19,9 @@ export function subscribeDesktopEvent<T>(
   let disposed = false
   let unlisten: (() => void) | undefined
 
-  void desktopTransport.listen<T>(channel, (payload) => callback(payload)).then((dispose) => {
+  void desktopTransport.listen<T>(channel, (payload) => {
+    if (!disposed) callback(payload)
+  }).then((dispose) => {
     if (disposed) dispose()
     else unlisten = dispose
   }).catch((error: unknown) => {
@@ -27,6 +29,7 @@ export function subscribeDesktopEvent<T>(
   })
 
   return () => {
+    if (disposed) return
     disposed = true
     unlisten?.()
   }

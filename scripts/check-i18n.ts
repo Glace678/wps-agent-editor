@@ -253,7 +253,8 @@ const englishKeys = [...english.keys()].sort()
 // `debugger` namespace (5), agentUi.lineEventsTruncated and
 // agentUi.reasoningTokens.
 // 884 -> 886: wps_05 added menu.pasteHint and bottomPanel.problemsLoadFailed.
-assert(englishKeys.length === 886, `Expected 886 translation keys, received ${englishKeys.length}.`)
+// 886 -> 888: localized provider timeout and agent collaboration errors.
+assert(englishKeys.length === 888, `Expected 888 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

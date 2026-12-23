@@ -2,11 +2,10 @@
 // and that every baseline leaf is a non-empty string. Locales are discovered
 // from the locales/ directory rather than hardcoded, so a newly added locale that
 // is forgotten here fails loudly. Run: node scripts/verify-i18n-keys.mjs
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
+import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const localesDir = join(root, 'src/lib/i18n/locales')
@@ -30,16 +29,10 @@ for (const file of readdirSync(localesDir)) {
 }
 if (discovered.size === 0) throw new Error(`No locale files found in ${localesDir}`)
 
-const dir = mkdtempSync(join(tmpdir(), 'i18n-keys-'))
-const entry = join(dir, 'entry.ts')
-writeFileSync(entry, [...discovered.entries()]
-  .map(([code, name]) => `export { ${name} as l_${name} } from ${JSON.stringify(join(localesDir, `${code}.ts`))}`)
-  .join('\n'))
-
-const esbuildBin = join(root, 'node_modules/esbuild/bin/esbuild')
-execFileSync('node', [esbuildBin, entry, '--bundle', '--format=esm', '--platform=node',
-  `--outfile=${join(dir, 'out.mjs')}`], { cwd: root, stdio: 'inherit' })
-const mod = await import(pathToFileURL(join(dir, 'out.mjs')).href)
+const source = [...discovered.entries()]
+  .map(([code, name]) => 'export { ' + name + ' as l_' + name + ' } from ' + JSON.stringify(join(localesDir, code + '.ts')))
+  .join('\n')
+const mod = await loadVerifierEntry(source, root)
 
 const locales = {}
 for (const [code, name] of discovered) locales[code] = mod[`l_${name}`]

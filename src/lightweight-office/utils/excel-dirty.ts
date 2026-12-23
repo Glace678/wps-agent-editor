@@ -24,7 +24,6 @@ const VOLATILE_SHEET_KEYS = new Set([
   'showGridLines',
   // Active sheet highlight — switching sheets is not an edit.
   'status',
-  'luckysheet_conditionformat_save',
   'luckysheet_alternateformat_save',
   'luckysheet_chart_active',
   'freezen',
@@ -40,6 +39,8 @@ const CONTENT_REFERENCE_KEYS = [
   'hyperlink',
   'filter',
   'dataVerification',
+  'frozen',
+  'luckysheet_conditionformat_save',
   'pivotTable',
 ] as const
 
@@ -49,6 +50,7 @@ const CONTENT_SCALAR_KEYS = [
   'order',
   'row',
   'column',
+  'hide',
   'isPivotTable',
 ] as const
 
@@ -117,7 +119,8 @@ function normalizeCellValue(cell: Cell | undefined | null): unknown {
     rt: rt ?? null,
     mc: mc ?? null,
     qp: qp ?? null,
-    ps: ps ?? null,
+    // The exporter persists note text, not popover position or visibility.
+    note: (ps as Cell['ps'])?.value ?? null,
     bd: bd ?? null,
   })
 }
@@ -149,6 +152,8 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
       'hyperlink',
       'filter',
       'dataVerification',
+      'frozen',
+      'luckysheet_conditionformat_save',
       'pivotTable',
       'isPivotTable',
     ]) {
@@ -164,6 +169,7 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
       order: sheet.order ?? order,
       row: sheet.row ?? null,
       column: sheet.column ?? null,
+      hide: sheet.hide ?? 0,
       cells: normalizeCells(sheet),
       ...contentExtras,
     })

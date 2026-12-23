@@ -18,6 +18,7 @@ async function verifyVisibleWordOperations(): Promise<void> {
     state: {
       doc: {
         content: { size: 12 },
+        textContent: 'Unsaved live Word draft',
         descendants(visitor: (node: { isText: boolean; text: string }, position: number) => void) {
           visitor({ isText: true, text: 'Hello world' }, 1)
         },
@@ -43,6 +44,10 @@ async function verifyVisibleWordOperations(): Promise<void> {
   const events: DocumentEvent[] = []
   const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
   documentBridge.setWord({ activeEditor } as never, 'visible-word.docx')
+
+  // No matching disk file exists; the onscreen draft is authoritative.
+  const liveRead = await documentBridge.execute({ action: 'readDocument' })
+  assert.deepEqual(liveRead && typeof liveRead === 'object' && 'content' in liveRead && liveRead.content, 'Unsaved live Word draft')
 
   const insertResult = await documentBridge.execute({
     action: 'insertText',
@@ -171,9 +176,51 @@ async function verifyVisibleCodeRangeOperation(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyDocumentTargetAcrossTabChanges(): Promise<void> {
+  documentBridge.setPlainText('Alpha', 'a.txt', 'system')
+  documentBridge.beginRun('target-a', 'a.txt')
+  documentBridge.setPlainText('Beta', 'b.txt', 'system')
+  const lateFirst = await documentBridge.execute({ action: 'insertText', runId: 'target-a', text: ' change' })
+  assert.match(JSON.stringify(lateFirst), /STALE_DOCUMENT_TARGET/)
+  assert.equal(documentBridge.getState().plainText, 'Beta')
+
+  documentBridge.setPlainText('Alpha', 'a.txt', 'system')
+  const queued = documentBridge.execute({ action: 'insertText', runId: 'target-a', text: ' change' })
+  documentBridge.clear()
+  documentBridge.setPlainText('Beta', 'b.txt', 'system')
+  const afterSwitch = await queued
+  assert.match(JSON.stringify(afterSwitch), /STALE_DOCUMENT_TARGET/)
+  assert.equal(documentBridge.getState().plainText, 'Beta')
+  documentBridge.setPlainText('Alpha', 'a.txt', 'system')
+  let selectedPath = 'a.txt'
+  const adapterNotYetReplaced = documentBridge.execute(
+    { action: 'insertText', runId: 'target-a', text: ' change' },
+    (target) => selectedPath === target,
+  )
+  selectedPath = 'b.txt'
+  assert.match(JSON.stringify(await adapterNotYetReplaced), /STALE_DOCUMENT_TARGET/)
+  assert.equal(documentBridge.getState().plainText, 'Alpha')
+  documentBridge.endRun('target-a')
+
+  documentBridge.setPlainText('Beta', 'b.txt', 'system')
+  documentBridge.beginRun('target-b', 'b.txt')
+  const result = await documentBridge.execute({
+    action: 'replaceText', runId: 'target-b', search: 'Beta', replace: '$& (literal)',
+  })
+  assert.match(JSON.stringify(result), /"success":true/)
+  assert.equal(documentBridge.getState().plainText, '$& (literal)')
+  documentBridge.endRun('target-b')
+  await assert.rejects(
+    documentBridge.execute({ action: 'insertText', runId: 'target-b', text: ' change' }),
+    /AGENT_RUN_CANCELLED/,
+  )
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyVisibleCodeRangeOperation()
+  await verifyDocumentTargetAcrossTabChanges()
   console.log('PASS visible Word and code Agent document operations')
 }
 

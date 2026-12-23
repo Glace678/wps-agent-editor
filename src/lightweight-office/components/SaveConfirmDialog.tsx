@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 interface SaveConfirmDialogProps {
   fileName: string
@@ -92,7 +93,8 @@ export function SaveConfirmDialog({
   onDontSave,
   onCancel,
 }: SaveConfirmDialogProps) {
-  const { language } = useTranslation()
+  const { language, t } = useTranslation()
+  const dialogRef = useModalDialog<HTMLElement>({ closeOnEsc: false })
   const texts = SAVE_CONFIRM_TEXTS[language as LanguageCode] ?? SAVE_CONFIRM_TEXTS.en
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState(false)
@@ -105,6 +107,7 @@ export function SaveConfirmDialog({
     if (savingRef.current) return
     savingRef.current = true
     setSaving(true)
+    dialogRef.current?.focus()
     setSaveError(false)
     try {
       await onSave()
@@ -115,22 +118,24 @@ export function SaveConfirmDialog({
       savingRef.current = false
       setSaving(false)
     }
-  }, [onSave])
+  }, [dialogRef, onSave])
 
   useEffect(() => {
     if (!isOpen) return
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      // Ignore keys that are part of IME composition, not an explicit answer.
+      if (event.isComposing) return
       // Prevent propagation to underlying editors
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        onCancel()
+        if (!savingRef.current) onCancel()
         return
       }
 
       if (event.key === 's' || event.key === 'S') {
-        if (!event.ctrlKey && !event.metaKey) {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault()
           event.stopPropagation()
           void handleSave()
@@ -139,15 +144,15 @@ export function SaveConfirmDialog({
       }
 
       if (event.key === 'n' || event.key === 'N') {
-        if (!event.ctrlKey && !event.metaKey) {
+        if (!event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault()
           event.stopPropagation()
-          onDontSave()
+          if (!savingRef.current) onDontSave()
           return
         }
       }
 
-      if (event.key === 'Enter') {
+      if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault()
         event.stopPropagation()
         void handleSave()
@@ -172,12 +177,15 @@ export function SaveConfirmDialog({
       className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px] select-none"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onCancel()
+        if (event.target === event.currentTarget && !savingRef.current) onCancel()
       }}
     >
       <section
         className="flex w-full max-w-[420px] flex-col rounded-2xl border border-black/10 bg-[#f9f9f9] p-5 text-[#1f1f1f] shadow-2xl dark:border-white/10 dark:bg-[#202020] dark:text-[#f5f5f5]"
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
+        aria-busy={saving}
         aria-modal="true"
         aria-label={titleText}
       >
@@ -191,6 +199,7 @@ export function SaveConfirmDialog({
             className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/10 dark:hover:text-[#f5f5f5] transition-colors"
             aria-label={cancelText}
             onClick={onCancel}
+            disabled={saving}
           >
             <X className="h-4 w-4" />
           </button>
@@ -202,7 +211,7 @@ export function SaveConfirmDialog({
           </p>
           {saveError && (
             <p className="mt-2 text-[13px] text-red-600 dark:text-red-400" role="alert">
-              {language === 'zh-CN' ? '保存失败，请重试。' : 'The document could not be saved. Please try again.'}
+              {t('recentFiles.errorOperationFailed')}
             </p>
           )}
         </div>
@@ -220,6 +229,7 @@ export function SaveConfirmDialog({
             type="button"
             className="flex h-8 min-w-[76px] items-center justify-center rounded-lg border border-black/10 bg-secondary/80 px-4 text-[13px] font-medium text-foreground hover:bg-secondary active:bg-secondary/60 dark:border-white/10 dark:bg-[#303030] dark:text-[#f5f5f5] dark:hover:bg-[#3a3a3a] transition-colors cursor-pointer"
             onClick={onDontSave}
+            disabled={saving}
           >
             {dontSaveText}
           </button>
@@ -227,6 +237,7 @@ export function SaveConfirmDialog({
             type="button"
             className="flex h-8 min-w-[64px] items-center justify-center rounded-lg border border-black/10 bg-secondary/80 px-4 text-[13px] font-medium text-foreground hover:bg-secondary active:bg-secondary/60 dark:border-white/10 dark:bg-[#303030] dark:text-[#f5f5f5] dark:hover:bg-[#3a3a3a] transition-colors cursor-pointer"
             onClick={onCancel}
+            disabled={saving}
           >
             {cancelText}
           </button>

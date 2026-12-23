@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { base64ToBytes, encodeWae1 } from '../src/platform/binary'
 import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
+import { useAgentStore } from '../src/stores/agent.store'
+import { handleDebugEvent, useDebugStore } from '../src/stores/debug.store'
 import type { DesktopChannel, InvokeBody } from '../src/types/desktop-api'
 
 let nextChannelId = 0
@@ -104,7 +106,68 @@ async function main(): Promise<void> {
   channels[7].onmessage?.({ runId: 'collaboration-directed' })
   channels[7].onmessage?.({ runId: 'collaboration-parallel' })
   assert.deepEqual(delivered, ['agent-1', 'terminal-1', 'debug-1', 'collaboration-directed', 'collaboration-parallel'])
-  console.log('Desktop Channel lifecycle checks passed')
-}
+  }
 
 void main().finally(() => configureTauriBindings(undefined))
+
+// Keep the UI subscribed to the exact native debug session even while the
+// start response is in flight.
+const debug = useDebugStore.getState()
+assert.equal(debug.beginSession('fast', '/workspace/first.js'), true)
+assert.equal(debug.beginSession('concurrent', '/workspace/other.js'), false)
+handleDebugEvent('fast', { event: 'output', kind: 'stdout', text: 'early output' })
+handleDebugEvent('fast', { event: 'paused', reason: 'breakpoint', frames: [], variables: [] })
+assert.equal(debug.finishStarting('fast', { ok: true, kind: 'node' }), true)
+assert.equal(useDebugStore.getState().status, 'paused')
+assert.equal(useDebugStore.getState().consoleLines[0]?.text, 'early output')
+handleDebugEvent('fast', { event: 'exit', code: 0 })
+assert.equal(debug.finishStarting('fast', { ok: true, kind: 'node' }), false)
+assert.equal(useDebugStore.getState().status, 'idle')
+
+assert.equal(debug.beginSession('replacement', '/workspace/second.py'), true)
+handleDebugEvent('fast', { event: 'exit', code: 0 })
+handleDebugEvent('fast', { event: 'output', kind: 'stdout', text: 'stale output' })
+assert.equal(useDebugStore.getState().sessionId, 'replacement')
+assert.deepEqual(useDebugStore.getState().consoleLines, [])
+assert.equal(debug.finishStarting('fast', { ok: false }), false)
+assert.equal(debug.finishStarting('replacement', { ok: true, kind: 'python' }), true)
+assert.equal(useDebugStore.getState().status, 'running')
+assert.equal(useDebugStore.getState().kind, 'python')
+debug.endSession()
+
+assert.equal(debug.beginSession('stopping', '/workspace/stop.js'), true)
+debug.endSession()
+assert.equal(debug.beginSession('blocked-until-ack', '/workspace/after.js'), false)
+assert.equal(debug.finishStarting('stopping', { ok: true }), false)
+assert.equal(debug.beginSession('after-ack', '/workspace/after.js'), true)
+handleDebugEvent('after-ack', { event: 'exit', code: 1 })
+assert.equal(debug.finishStarting('after-ack', { ok: true }), false)
+assert.equal(useDebugStore.getState().status, 'idle')
+// Equal text in adjacent channel frames is part of the response, and runner
+// cleanup must settle all same-agent invocations, not only the last one.
+const agent = useAgentStore.getState()
+const delta = {
+  runId: 'run-with-peers',
+  type: 'agent-stream' as const,
+  windowLabel: 'main',
+  operationId: 'stream:peer:one:0',
+  timestamp: 10,
+  content: '哈',
+}
+agent.addCollaborationEvent(delta)
+agent.addCollaborationEvent(delta)
+assert.equal(useAgentStore.getState().collaborationEvents[0]?.content, '哈哈')
+agent.appendAssistantStream('peer', 'inv:first', delta.runId, 'first')
+agent.appendAssistantStream('peer', 'inv:second', delta.runId, 'second')
+agent.appendAssistantStream('peer', 'inv:blank', delta.runId, '  ')
+agent.appendAssistantStream('peer', 'inv:untouched', 'a-different-run', 'ongoing')
+agent.clearCollaborationEvents()
+agent.settleStreamingMessages(delta.runId, 'cancelled')
+assert.deepEqual(useAgentStore.getState().messages.peer.map((message) => [message.content, message.streamingRunId]), [
+  ['first', undefined],
+  ['second', undefined],
+  ['ongoing', 'inv:untouched'],
+])
+agent.settleStreamingMessages(null, 'error')
+assert.equal(useAgentStore.getState().messages.peer[2]?.streamingRunId, undefined)
+console.log('Desktop Channel lifecycle checks passed')

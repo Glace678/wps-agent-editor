@@ -17,11 +17,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
-bytes = "1"
 dirs = "6"
 dunce = "1"
 encoding_rs = "0.8"
-eventsource-stream = "0.2"
 fontdb = "0.23"
 futures-util = "0.3"
 hex = "0.4"

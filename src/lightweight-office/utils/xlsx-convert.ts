@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs'
 import type {
   Alignment as ExcelAlignment,
   Cell as ExcelCell,
+  CellErrorValue,
   CellIsOperators,
   Color as ExcelColor,
   DataValidation,
@@ -34,6 +35,18 @@ const INDEXED_COLORS = [
 // Excel hard limits (rows/cols are 0-based here, inclusive max).
 const EXCEL_MAX_ROW = 1_048_575
 const EXCEL_MAX_COLUMN = 16_383
+
+// Fortune allocates a dense matrix for every visited worksheet. Refuse to
+// open an oversized layout instead of expanding millions of empty cells.
+const MAX_RENDER_WORKBOOK_CELLS = 2_000_000
+
+function checkWorkbookRenderBudget(dimensions: Iterable<readonly [number, number]>): void {
+  let remaining = MAX_RENDER_WORKBOOK_CELLS
+  for (const [rows, columns] of dimensions) {
+    remaining -= rows * columns
+    if (remaining < 0) throw new Error('The spreadsheet layout is too large to display')
+  }
+}
 
 /** Drop illegal worksheet-name characters and guarantee uniqueness. */
 function uniqueSheetName(name: string, index: number, used: Set<string>): string {
@@ -220,19 +233,6 @@ function toFortuneInlineStringRuns(
   })
 }
 
-async function loadStyledWorkbook(buffer: ArrayBuffer): Promise<ExcelJS.Workbook | null> {
-  const bytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 4))
-  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) return null
-  try {
-    const workbook = new ExcelJS.Workbook()
-    await workbook.xlsx.load(buffer as never)
-    return workbook
-  } catch (error) {
-    console.warn('[ExcelEditor] 鏃犳硶璇诲彇宸ヤ綔绨块鑹叉牱寮忥紝浣跨敤鍩虹鏍煎紡:', error)
-    return null
-  }
-}
-
 function ensureSheetId(order: number, existing?: string): string {
   return existing && existing.length > 0 ? existing : `sheet_${order}_${Math.random().toString(36).slice(2, 9)}`
 }
@@ -322,13 +322,42 @@ function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | undefin
   }
 }
 
+function excelErrorValue(value: unknown): CellErrorValue | undefined {
+  switch (value) {
+    case '#N/A':
+    case '#REF!':
+    case '#NAME?':
+    case '#DIV/0!':
+    case '#NULL!':
+    case '#VALUE!':
+    case '#NUM!':
+      return { error: value }
+    default:
+      return undefined
+  }
+}
+
+function exportCellValue(cell: Cell): ExcelJS.CellFormulaValue['result'] {
+  if (cell.ct?.t === 'd' && typeof cell.v === 'string') {
+    // Excel has no time zone. An offset-less datetime is a UTC carrier for
+    // its wall-clock fields, including a time in the host's DST gap.
+    const input = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(cell.v)
+      ? cell.v + 'Z'
+      : cell.v
+    const date = new Date(input)
+    if (Number.isFinite(date.getTime())) return date
+  }
+  if (cell.ct?.t === 'e') return excelErrorValue(cell.v) ?? cell.v
+  return cell.v
+}
+
 function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | undefined): void {
   if (!cell) return
 
-  if (typeof cell.f === 'string' && cell.f.length > 0) {
-    excelCell.value = cell.v !== undefined
-      ? { formula: cell.f, result: cell.v as string | number | boolean }
-      : { formula: cell.f }
+  const formula = typeof cell.f === 'string' ? cell.f.replace(/^=/, '') : ''
+  if (formula) {
+    const result = exportCellValue(cell)
+    excelCell.value = result === undefined ? { formula } : { formula, result }
     return
   }
 
@@ -346,19 +375,9 @@ function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | undefin
     return
   }
 
-  // F3: imported date cells carry a local-time ISO string; restore a real
-  // Date (new Date parses offset-less datetimes as local) so the workbook
-  // stores a true date serial instead of text.
-  if (cell.ct?.t === 'd' && typeof cell.v === 'string') {
-    const parsed = new Date(cell.v)
-    if (!Number.isNaN(parsed.getTime())) {
-      excelCell.value = parsed
-      return
-    }
-  }
-
-  if (cell.v !== undefined) {
-    excelCell.value = cell.v as string | number | boolean
+  const value = exportCellValue(cell)
+  if (value !== undefined) {
+    excelCell.value = value
     return
   }
 
@@ -437,7 +456,7 @@ function normalizeExcelValue(value: unknown, depth = 0): SpreadsheetValue | unde
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return value
   }
-  if (value instanceof Date) return value
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : undefined
   if (typeof value !== 'object') return String(value)
 
   const record = value as Record<string, unknown>
@@ -454,10 +473,6 @@ function normalizeExcelValue(value: unknown, depth = 0): SpreadsheetValue | unde
   if (typeof record.hyperlink === 'string') return record.hyperlink
   if (typeof record.error === 'string') return record.error
   return String(value)
-}
-
-function normalizeExcelCellValue(cell: ExcelCell): SpreadsheetValue | undefined {
-  return normalizeExcelValue(cell.value)
 }
 
 function decodeCsvBuffer(buffer: ArrayBuffer): string {
@@ -611,14 +626,17 @@ function normalizeCsvValue(value: string): string | number | boolean {
   return value
 }
 
-function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
+export function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
   const bytes = new Uint8Array(buffer)
-  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b &&
+    ((bytes[2] === 3 && bytes[3] === 4) || (bytes[2] === 5 && bytes[3] === 6))) {
     throw new Error('Unsupported spreadsheet package. Convert ODS to XLSX with WPS or LibreOffice.')
   }
 
   const text = decodeCsvBuffer(buffer)
   const rows = parseCsv(text, detectCsvDelimiter(text))
+  const columnCount = rows.reduce((width, row) => Math.max(width, row.length), 0)
+  checkWorkbookRenderBudget([[Math.max(rows.length + 49, 84), Math.max(columnCount + 9, 60)]])
   const celldata: NonNullable<Sheet['celldata']> = []
   let maxColumns = 0
   rows.forEach((row, rowIndex) => {
@@ -721,21 +739,6 @@ function hasVisibleExplicitStyle(style: Partial<Cell>): boolean {
   return false
 }
 
-/** F3: format a Date as local-time ISO with no timezone suffix.
- *
- * ExcelJS hands back a `Date` in the host timezone; `toISOString()` shifts it
- * to UTC, so an early-morning value in UTC+8 crosses midnight and comes back
- * a day early. A datetime form without an offset ("2026-10-05T00:30:00") is
- * parsed by `new Date()` as *local* time on the same host, preserving the
- * calendar date. The export side converts it back to a real Date. */
-function formatLocalDateTimeIso(date: Date): string {
-  const pad = (value: number, width = 2): string => String(value).padStart(width, '0')
-  return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-    + `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-    + `.${pad(date.getMilliseconds(), 3)}`
-  )
-}
 
 function excelColumnWidthToPixels(width: number): number {
   return Math.max(
@@ -1362,11 +1365,54 @@ function collectFortuneConditionalFormats(
   return result.length > 0 ? result : undefined
 }
 
-export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
-  const styledWorkbook = await loadStyledWorkbook(buffer)
-  if (!styledWorkbook) return csvBufferToSheets(buffer)
+type SheetLinks = NonNullable<Sheet['hyperlink']>
 
-  const themeColors = parseThemeColors(styledWorkbook?.model.themes)
+function isWebHyperlink(address: string): boolean {
+  if (!/^https?:\/\//i.test(address)) return false
+  try {
+    const url = new URL(address)
+    return !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
+function isCellHyperlink(address: string): boolean {
+  return /^(?:(?:'(?:(?!').|'')+'|[^!#\[\]]+)!)?\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}\$?[1-9]\d{0,6})?$/i.test(address)
+}
+
+function importHyperlink(linkAddress: string): SheetLinks[string] | undefined {
+  if (linkAddress.startsWith('#') && isCellHyperlink(linkAddress.slice(1))) {
+    return { linkType: 'cellrange', linkAddress: linkAddress.slice(1) }
+  }
+  if (isWebHyperlink(linkAddress)) {
+    return { linkType: 'webpage', linkAddress }
+  }
+  return undefined
+}
+
+function exportHyperlink(link: SheetLinks[string], sheetName: string): string | undefined {
+  if (link.linkType === 'webpage' && isWebHyperlink(link.linkAddress)) return link.linkAddress
+  if (link.linkType === 'sheet') return "#'" + link.linkAddress.replaceAll("'", "''") + "'!A1"
+  if (link.linkType === 'cellrange' && isCellHyperlink(link.linkAddress)) {
+    const target = link.linkAddress.includes('!')
+      ? link.linkAddress : "'" + sheetName.replaceAll("'", "''") + "'!" + link.linkAddress
+    return '#' + target
+  }
+  return undefined
+}
+
+export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
+  const styledWorkbook = new ExcelJS.Workbook()
+  await styledWorkbook.xlsx.load(buffer as never)
+  if (!styledWorkbook.worksheets.length) {
+    throw new Error('The spreadsheet contains no worksheets')
+  }
+  checkWorkbookRenderBudget(styledWorkbook.worksheets.map((sheet) => [
+    Math.max(sheet.rowCount + 49, 84), Math.max(sheet.columnCount + 9, 60),
+  ] as const))
+
+  const themeColors = parseThemeColors(styledWorkbook.model.themes)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -1374,6 +1420,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
   return styledWorkbook.worksheets.map((styledSheet, order) => {
     const celldata: NonNullable<Sheet['celldata']> = []
+    const hyperlink: SheetLinks = {}
     // F2: includeEmpty so cells carrying style only (fill, border-backed
     // formatting, alignment) are not dropped on import.
     const rowlen: Record<string, number> = {}
@@ -1388,8 +1435,18 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         )
       }
       row.eachCell({ includeEmpty: true }, (styledCell, columnNumber) => {
-        const formula = styledCell.formula || undefined
-        const value = normalizeExcelCellValue(styledCell)
+        const formula = styledCell.formula
+          ? '=' + styledCell.formula.replace(/^=/, '')
+          : undefined
+        const rawValue = styledCell.value
+        if (rawValue && typeof rawValue === 'object' && 'hyperlink' in rawValue) {
+          const link = importHyperlink(rawValue.hyperlink)
+          if (link) hyperlink[(rowNumber - 1) + '_' + (columnNumber - 1)] = link
+        }
+        const cachedValue = formula && rawValue && typeof rawValue === 'object'
+          ? 'result' in rawValue ? rawValue.result : undefined
+          : rawValue
+        const value = normalizeExcelValue(cachedValue)
         const style = toFortuneStyle(styledCell, themeColors)
         if (value === undefined && formula === undefined) {
           // Blank cell: keep it only when its own formatting is visible.
@@ -1405,24 +1462,30 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
 
         const richTextRuns = toFortuneInlineStringRuns(styledCell, themeColors)
         const richTextValue = richTextRuns?.map((run) => String(run.v ?? '')).join('')
-        const normalizedValue = richTextValue ?? value ?? ''
+        const normalizedValue = richTextValue ?? value
+        const errorValue = cachedValue && typeof cachedValue === 'object' && 'error' in cachedValue
         const numberFormat = styledCell.numFmt?.trim() || 'General'
         const cellType = normalizedValue instanceof Date
           ? 'd'
-          : typeof normalizedValue === 'number'
-            ? 'n'
-            : typeof normalizedValue === 'boolean'
-              ? 'b'
-              : 'g'
+          : errorValue
+            ? 'e'
+            : typeof normalizedValue === 'number'
+              ? 'n'
+              : typeof normalizedValue === 'boolean'
+                ? 'b'
+                : 'g'
 
+        const cellValue = normalizedValue instanceof Date
+          ? normalizedValue.toISOString().slice(0, -1)
+          : normalizedValue
         celldata.push({
           r: rowNumber - 1,
           c: columnNumber - 1,
           v: {
-            v: normalizedValue instanceof Date
-              ? formatLocalDateTimeIso(normalizedValue)
-              : normalizedValue,
-            m: styledCell.text || String(normalizedValue),
+            v: cellValue,
+            m: cellValue === undefined
+              ? undefined
+              : normalizedValue instanceof Date ? String(cellValue) : styledCell.text || String(cellValue),
             f: formula,
             ct: richTextRuns
               ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
@@ -1455,6 +1518,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       celldata,
       config: Object.keys(config).length > 0 ? config : undefined,
       frozen: collectFortuneFrozen(styledSheet),
+      hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet),
       dataVerification: collectFortuneDataVerification(styledSheet),
@@ -1933,6 +1997,48 @@ function applyFortuneConditionalFormats(
   }
 }
 
+function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
+  const rowLimits = new Set([
+    ...Object.keys(sheet.config?.rowlen ?? {}),
+    ...Object.keys(sheet.config?.rowhidden ?? {}),
+  ])
+  for (const key of rowLimits) {
+    const index = Number(key)
+    if (!validCellCoord(index, 0)) continue
+    const row = worksheet.getRow(index + 1)
+    const pixels = sheet.config?.rowlen?.[key]
+    if (pixels !== undefined && Number.isFinite(pixels) && pixels > 0) {
+      row.height = pixels / POINT_TO_PIXEL
+    }
+    if (sheet.config?.rowhidden?.[key] === 1) row.hidden = true
+  }
+  const columnLimits = new Set([
+    ...Object.keys(sheet.config?.columnlen ?? {}),
+    ...Object.keys(sheet.config?.colhidden ?? {}),
+  ])
+  for (const key of columnLimits) {
+    const index = Number(key)
+    if (!validCellCoord(0, index)) continue
+    const column = worksheet.getColumn(index + 1)
+    const pixels = sheet.config?.columnlen?.[key]
+    if (pixels !== undefined && Number.isFinite(pixels) && pixels > 0) {
+      column.width = Math.max(1 / EXCEL_COLUMN_WIDTH_PX_FACTOR,
+        (pixels - EXCEL_COLUMN_WIDTH_PX_PADDING) / EXCEL_COLUMN_WIDTH_PX_FACTOR)
+    }
+    if (sheet.config?.colhidden?.[key] === 1) column.hidden = true
+  }
+  const freeze = sheet.frozen
+  if (!freeze?.range) return
+  const { row_focus, column_focus } = freeze.range
+  const xSplit = ['column', 'rangeColumn', 'both', 'rangeBoth'].includes(freeze.type)
+    && validCellCoord(0, column_focus) && column_focus < EXCEL_MAX_COLUMN
+    ? column_focus + 1 : 0
+  const ySplit = ['row', 'rangeRow', 'both', 'rangeBoth'].includes(freeze.type)
+    && validCellCoord(row_focus, 0) && row_focus < EXCEL_MAX_ROW
+    ? row_focus + 1 : 0
+  if (xSplit || ySplit) worksheet.views = [{ state: 'frozen', xSplit, ySplit }]
+}
+
 export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> {
   const workbook = new ExcelJS.Workbook()
   const sourceSheets = sheets.length > 0
@@ -1950,6 +2056,7 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   for (const [index, sheet] of sourceSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
+    exportSheetLayout(worksheet, sheet)
 
     const cells = authoredCells(sheet)
 
@@ -1958,7 +2065,13 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       // Skip malformed coordinates rather than letting exceljs misplace or throw.
       if (!validCellCoord(entry.r, entry.c)) continue
       const excelCell = worksheet.getCell(entry.r + 1, entry.c + 1)
-      applyFortuneCellValue(excelCell, entry.v)
+      const link = sheet.hyperlink?.[entry.r + '_' + entry.c]
+      const address = link ? exportHyperlink(link, worksheet.name) : undefined
+      if (address && entry.v?.v !== undefined && !entry.v.f) {
+        excelCell.value = { text: String(entry.v.v), hyperlink: address }
+      } else {
+        applyFortuneCellValue(excelCell, entry.v)
+      }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
       applyFortuneCellComment(excelCell, entry.v)
