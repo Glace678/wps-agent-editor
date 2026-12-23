@@ -18,7 +18,7 @@ function hostPlatform(): string {
 }
 
 function isWindowsRuntime(): boolean {
-  return /win/.test(hostPlatform())
+  return hostPlatform().startsWith('win')
 }
 
 /**

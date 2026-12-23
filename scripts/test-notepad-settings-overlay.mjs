@@ -1,10 +1,10 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const read = (relativePath) => fs.readFileSync(path.join(root, relativePath), 'utf8')
+const read = (relativePath) => readFeatureSource(path.join(root, relativePath), 'utf8')
 
 const settingsPage = read('src/lightweight-office/editors/NotepadSettingsPage.tsx')
 const textEditor = read('src/lightweight-office/editors/TextEditor.tsx')

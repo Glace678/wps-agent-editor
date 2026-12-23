@@ -1,0 +1,425 @@
+use super::*;
+#[cfg(windows)]
+use std::io::Read as _;
+use std::io::{Cursor, Write as _};
+#[cfg(windows)]
+use zip::ZipArchive;
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+fn minimal_pptx_with_metafile(extension: &str, data: &[u8]) -> Vec<u8> {
+    let media_path = format!("ppt/media/image1.{extension}");
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        (
+            "[Content_Types].xml".to_owned(),
+            format!(
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"{extension}\" ContentType=\"image/x-{extension}\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/></Types>"
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/presentation.xml".to_owned(),
+            b"<p:presentation xmlns:p=\"urn:p\"/>".to_vec(),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>".to_vec(),
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.{extension}\"/></Relationships>"
+            )
+            .into_bytes(),
+        ),
+        (media_path, data.to_vec()),
+    ] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[cfg(windows)]
+fn zip_part(data: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut file = archive.by_name(name).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    Some(bytes)
+}
+
+fn minimal_unchanged_docx() -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        (
+            "[Content_Types].xml",
+            b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"
+                .as_slice(),
+        ),
+        (
+            "word/document.xml",
+            b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"
+                .as_slice(),
+        ),
+    ] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[cfg(windows)]
+fn long_running_command() -> (PathBuf, Vec<OsString>) {
+    (
+        resolve_executable("cmd.exe").expect("Windows command processor"),
+        vec![
+            OsString::from("/D"),
+            OsString::from("/C"),
+            OsString::from("ping -n 6 127.0.0.1 >NUL"),
+        ],
+    )
+}
+
+#[cfg(windows)]
+const WINDOWS_TEST_EMF_SCRIPT: &str = r#"param(
+    [Parameter(Mandatory = $true)][string]$Destination
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$bitmap = [System.Drawing.Bitmap]::new(16, 16)
+$reference = [System.Drawing.Graphics]::FromImage($bitmap)
+$hdc = $reference.GetHdc()
+$metafile = $null
+try {
+    $frame = [System.Drawing.RectangleF]::new(0, 0, 16, 16)
+    $metafile = [System.Drawing.Imaging.Metafile]::new(
+        $Destination,
+        $hdc,
+        $frame,
+        [System.Drawing.Imaging.MetafileFrameUnit]::Pixel,
+        [System.Drawing.Imaging.EmfType]::EmfPlusDual
+    )
+}
+finally {
+    $reference.ReleaseHdc($hdc)
+    $reference.Dispose()
+    $bitmap.Dispose()
+}
+try {
+    $graphics = [System.Drawing.Graphics]::FromImage($metafile)
+    try {
+        $graphics.Clear([System.Drawing.Color]::White)
+        $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::Red, 2)
+        try { $graphics.DrawLine($pen, 1, 1, 14, 14) } finally { $pen.Dispose() }
+    }
+    finally { $graphics.Dispose() }
+}
+finally { $metafile.Dispose() }
+"#;
+
+#[cfg(unix)]
+fn long_running_command() -> (PathBuf, Vec<OsString>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![OsString::from("-c"), OsString::from("sleep 5")],
+    )
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn version_info_reads_a_literal_unicode_path() {
+    let windows = std::env::var_os("SystemRoot").expect("Windows system directory");
+    let system32 = PathBuf::from(windows).join("System32");
+    let shell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
+    let source = system32.join("cmd.exe");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("版本 ‘测试’ O’Brien.exe");
+    std::fs::copy(&source, &sample).unwrap();
+    let expected = file_product_version(&shell, &source)
+        .await
+        .expect("system version");
+    assert_eq!(
+        file_product_version(&shell, &sample).await.as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[test]
+fn extension_is_case_insensitive() {
+    assert_eq!(extension(Path::new("deck.PPT")), "ppt");
+    assert_eq!(extension(Path::new("book.ODS")), "ods");
+}
+
+#[test]
+fn ooxml_magic_accepts_normal_and_empty_zip_packages() {
+    assert!(looks_like_ooxml(b"PK\x03\x04payload"));
+    assert!(looks_like_ooxml(b"PK\x05\x06empty"));
+    assert!(!looks_like_ooxml(b"not a zip"));
+}
+
+#[test]
+fn converter_backend_ids_match_the_renderer_contract() {
+    assert_eq!(
+        wire_converter_id("libreoffice", DocumentKind::Word),
+        Some(PreparedOfficeConverter::Libreoffice)
+    );
+    assert_eq!(
+        wire_converter_id("wps-office", DocumentKind::Presentation),
+        Some(PreparedOfficeConverter::Wps)
+    );
+    assert_eq!(
+        wire_converter_id("microsoft-office", DocumentKind::Word),
+        Some(PreparedOfficeConverter::Word)
+    );
+    assert_eq!(
+        wire_converter_id("microsoft-office", DocumentKind::Presentation),
+        Some(PreparedOfficeConverter::Powerpoint)
+    );
+    assert_eq!(
+        wire_converter_id("microsoft-powerpoint", DocumentKind::Presentation),
+        Some(PreparedOfficeConverter::Powerpoint)
+    );
+}
+
+#[test]
+fn dependency_error_is_structured() {
+    let error = dependency_missing_error("ppt", PPTX_TARGET);
+    assert_eq!(error.code, "dependency-missing");
+    let details = error.details.expect("dependency details");
+    assert_eq!(details["dependency"], "office-converter");
+    assert_eq!(details["capability"], "presentation-convert");
+    assert_eq!(details["sourceFormat"], "ppt");
+    assert_eq!(details["targetFormat"], "pptx");
+    assert_eq!(details["outputLimitBytes"], MAX_DOCUMENT_INPUT_BYTES);
+}
+
+#[tokio::test]
+async fn modern_document_bytes_are_not_rewritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sample.docx");
+    let expected = minimal_unchanged_docx();
+    tokio::fs::write(&path, &expected).await.unwrap();
+    assert_eq!(prepare_word(&path).await.unwrap(), expected);
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data, expected);
+    assert!(!prepared.converted_from_legacy);
+    assert_eq!(prepared.converter, None);
+    assert!(!prepared.native_conversion_failed);
+    assert_eq!(prepared.normalized_legacy_image_count, 0);
+    assert_eq!(prepared.normalized_table_count, 0);
+    assert_eq!(prepared.removed_underline_run_count, 0);
+}
+
+#[tokio::test]
+async fn failed_metafile_rasterization_is_a_byte_exact_safe_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("invalid-media.pptx");
+    let expected = minimal_pptx_with_metafile("wmf", b"not-a-real-metafile");
+    tokio::fs::write(&path, &expected).await.unwrap();
+
+    let prepared = prepare_presentation_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data, expected);
+    assert_eq!(prepared.normalized_wmf_count, 0);
+    assert!(!prepared.converted_from_legacy);
+    assert_eq!(prepared.converter, None);
+    assert_eq!(
+        prepare_presentation_for_reuse(&path).await.unwrap(),
+        expected
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_system_drawing_rasterization_reports_a_real_count() {
+    let Some(powershell) = find_powershell() else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let emf_path = temp.path().join("source.emf");
+    let script_path = temp.path().join("generate-emf.ps1");
+    tokio::fs::write(&script_path, WINDOWS_TEST_EMF_SCRIPT)
+        .await
+        .unwrap();
+    let args = vec![
+        OsString::from("-NoLogo"),
+        OsString::from("-NoProfile"),
+        OsString::from("-NonInteractive"),
+        OsString::from("-ExecutionPolicy"),
+        OsString::from("Bypass"),
+        OsString::from("-File"),
+        script_path.into_os_string(),
+        OsString::from("-Destination"),
+        emf_path.as_os_str().to_owned(),
+    ];
+    let generated = run_process(&powershell, &args, Duration::from_secs(10), Some(&emf_path))
+        .await
+        .unwrap();
+    if !generated
+        .status
+        .is_some_and(|status| status.success() && emf_path.is_file())
+    {
+        // Minimal Windows images may disable System.Drawing. Production
+        // behavior in that environment is the tested byte-exact fallback.
+        return;
+    }
+
+    let emf = tokio::fs::read(&emf_path).await.unwrap();
+    let source = minimal_pptx_with_metafile("emf", &emf);
+    let (normalized, count) = normalize_presentation_media(source).await.unwrap();
+    assert_eq!(count, 1);
+    assert!(zip_part(&normalized, "ppt/media/image1.emf").is_none());
+    assert!(zip_part(&normalized, "ppt/media/image1.png")
+        .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n")));
+    let relationships = zip_part(&normalized, "ppt/slides/_rels/slide1.xml.rels").unwrap();
+    assert!(String::from_utf8(relationships)
+        .unwrap()
+        .contains("../media/image1.png"));
+}
+
+#[tokio::test]
+async fn oversized_input_is_rejected_before_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("oversized.doc");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_DOCUMENT_INPUT_BYTES + 1).unwrap();
+    let error = prepare_word(&path).await.unwrap_err();
+    assert_eq!(error.code, "file-too-large");
+    assert_eq!(error.details.unwrap()["stage"], "input");
+}
+
+#[tokio::test]
+async fn invalid_spreadsheet_extension_is_rejected() {
+    let error = prepare_spreadsheet(Path::new("book.csv"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid-argument");
+}
+
+#[tokio::test]
+async fn capped_reader_discards_excess_without_growing_buffer() {
+    let bytes = vec![b'x'; MAX_DIAGNOSTIC_BYTES + 8192];
+    let output = read_capped(std::io::Cursor::new(bytes)).await;
+    assert_eq!(output.bytes.len(), MAX_DIAGNOSTIC_BYTES);
+    assert!(output.truncated);
+}
+
+#[tokio::test]
+async fn converter_process_is_killed_at_timeout() {
+    let (executable, args) = long_running_command();
+    let result = run_process(&executable, &args, Duration::from_millis(50), None)
+        .await
+        .unwrap();
+    assert!(result.timed_out);
+    assert!(result.status.is_none());
+}
+
+#[tokio::test]
+async fn converter_process_is_killed_when_output_limit_is_observed() {
+    let temp = tempfile::tempdir().unwrap();
+    let output_path = temp.path().join("oversized-output.bin");
+    let file = std::fs::File::create(&output_path).unwrap();
+    file.set_len(MAX_DOCUMENT_INPUT_BYTES + 1).unwrap();
+    let (executable, args) = long_running_command();
+    let result = run_process(
+        &executable,
+        &args,
+        Duration::from_secs(5),
+        Some(&output_path),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.output_limit_bytes,
+        Some(MAX_DOCUMENT_INPUT_BYTES + 1)
+    );
+    assert!(!result.timed_out);
+    assert!(result.status.is_none());
+}
+
+#[tokio::test]
+async fn converter_probe_reports_paths_versions_and_capabilities_shape() {
+    let statuses = probe_office_converters().await;
+    let libreoffice = statuses
+        .iter()
+        .find(|status| status.id == "libreoffice")
+        .expect("LibreOffice probe entry");
+    assert!(libreoffice.capabilities.contains(&"word-convert"));
+    assert!(libreoffice.capabilities.contains(&"presentation-convert"));
+    assert!(libreoffice.capabilities.contains(&"spreadsheet-convert"));
+    for status in &statuses {
+        if status.available {
+            assert!(status.path.is_some());
+            assert!(!status.capabilities.is_empty());
+        }
+        if let Some(version) = &status.version {
+            assert!(status.available);
+            assert!(!version.trim().is_empty());
+            assert!(version.chars().count() <= 240);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn registered_office_components_are_discovered() {
+    for (vendor, kind, executable) in [
+        (OfficeVendor::Wps, DocumentKind::Word, "wps.exe"),
+        (OfficeVendor::Wps, DocumentKind::Presentation, "wpp.exe"),
+        (OfficeVendor::Wps, DocumentKind::Spreadsheet, "et.exe"),
+        (OfficeVendor::Microsoft, DocumentKind::Word, "WINWORD.EXE"),
+        (
+            OfficeVendor::Microsoft,
+            DocumentKind::Presentation,
+            "POWERPNT.EXE",
+        ),
+        (
+            OfficeVendor::Microsoft,
+            DocumentKind::Spreadsheet,
+            "EXCEL.EXE",
+        ),
+    ] {
+        let Some(registered) = registered_app_path(executable) else {
+            continue;
+        };
+        if resolve_executable(executable).is_some() {
+            continue;
+        }
+        assert_eq!(office_component_path(vendor, kind), Some(registered));
+    }
+}
+
+#[tokio::test]
+async fn word_prepare_cache_hits_and_invalidates_on_change() {
+    let build_docx = |text: &str| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cached.docx");
+    let first_bytes = build_docx("alpha");
+    tokio::fs::write(&path, &first_bytes).await.unwrap();
+
+    let first = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(first.data, first_bytes);
+    let second = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(second.data, first_bytes);
+
+    let updated_bytes = build_docx("beta-longer-content");
+    tokio::fs::write(&path, &updated_bytes).await.unwrap();
+    let third = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(third.data, updated_bytes);
+}

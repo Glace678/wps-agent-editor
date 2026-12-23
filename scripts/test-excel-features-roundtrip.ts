@@ -35,6 +35,7 @@ function buildSourceWorkbook(): Promise<ExcelJS.Buffer> {
     br: { col: 4, row: 6 },
   } as unknown as { tl: ExcelJS.Anchor; br: ExcelJS.Anchor })
 
+  worksheet.addImage(imageId, { tl: { col: 2, row: 3 }, ext: { width: 46, height: 23 } })
   ;(worksheet as unknown as {
     dataValidations: { add(address: string, validation: unknown): void }
   }).dataValidations.add('A3:A5', {
@@ -128,7 +129,9 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.equal(a2?.v?.ps?.isShow, false)
 
   // Image: present with a data URL and positive size.
-  assert.equal(sheet.images?.length, 1)
+  assert.equal(sheet.images?.length, 2)
+  assert.equal(sheet.images[1].width, 46)
+  assert.equal(sheet.images[1].height, 23)
   const image = sheet.images[0]
   assert.match(image.src, /^data:image\/png;base64,/)
   assert.ok(image.width > 0 && image.height > 0)
@@ -182,6 +185,8 @@ async function assertExported(): Promise<void> {
     row: 30,
     column: 12,
     config: {
+      columnlen: { 0: 100 },
+      rowlen: { 0: 25 },
       borderInfo: [
         {
           rangeType: 'cell',
@@ -220,8 +225,8 @@ async function assertExported(): Promise<void> {
     ],
     images: [{
       id: 'pic_1',
-      left: 80,
-      top: 30,
+      left: 180,
+      top: 39,
       width: 40,
       height: 20,
       src: `data:image/png;base64,${PNG_1X1_BASE64}`,
@@ -279,6 +284,12 @@ async function assertExported(): Promise<void> {
   const a2 = worksheet.getCell('A2')
   assert.equal(typeof a2.note === 'string' ? a2.note : '', 'fortune comment')
   assert.equal(worksheet.getImages().length, 1)
+  const { tl, br } = worksheet.getImages()[0].range
+  assert.deepEqual([tl.nativeCol, tl.nativeColOff, tl.nativeRow, tl.nativeRowOff], [2, 7 * 9525, 1, 14 * 9525])
+  assert.deepEqual([br.nativeCol, br.nativeColOff, br.nativeRow, br.nativeRowOff], [2, 47 * 9525, 2, 15 * 9525])
+  const [reopened] = await xlsxBufferToSheets(buffer)
+  assert.deepEqual(reopened.images?.map(({ left, top, width, height }) => [left, top, width, height]),
+    [[180, 39, 40, 20]])
 
   const dvModel = (worksheet as unknown as {
     dataValidations: { model: Record<string, { type: string; formulae: string[] }> }

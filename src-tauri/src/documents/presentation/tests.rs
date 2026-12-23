@@ -1,0 +1,846 @@
+use super::*;
+
+const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+fn request(data: Vec<u8>, operation: PresentationEditOperation) -> PresentationEditRequest {
+    PresentationEditRequest { data, operation }
+}
+
+#[test]
+fn negative_slide_indexes_are_rejected_at_the_boundary() {
+    let operations = [
+        PresentationEditOperation::Inspect { slide_index: -1 },
+        PresentationEditOperation::Delete { slide_index: -2 },
+        PresentationEditOperation::Add {
+            after_slide_index: -1,
+        },
+        PresentationEditOperation::ReuseSlides {
+            after_slide_index: -5,
+            source_path: String::new(),
+        },
+    ];
+    for operation in operations {
+        let error = operation.validate_indexes().unwrap_err();
+        assert_eq!(error.code, "presentation-node-not-found");
+    }
+    assert!(PresentationEditOperation::Delete { slide_index: 0 }
+        .validate_indexes()
+        .is_ok());
+}
+
+#[test]
+fn slide_index_bounds_are_enforced_not_clamped() {
+    assert_eq!(require_slide_index(0, 3).unwrap(), 0);
+    assert_eq!(require_slide_index(2, 3).unwrap(), 2);
+    let error = require_slide_index(3, 3).unwrap_err();
+    assert_eq!(error.code, "presentation-node-not-found");
+    let error = require_slide_index(99, 3).unwrap_err();
+    assert_eq!(error.code, "presentation-node-not-found");
+}
+
+#[test]
+fn after_anchor_allows_append_but_rejects_beyond_end() {
+    assert_eq!(require_after_anchor(0, 3).unwrap(), 0);
+    assert_eq!(require_after_anchor(2, 3).unwrap(), 2);
+    // `slide_count` means append; it anchors to the last existing slide.
+    assert_eq!(require_after_anchor(3, 3).unwrap(), 2);
+    let error = require_after_anchor(4, 3).unwrap_err();
+    assert_eq!(error.code, "presentation-node-not-found");
+}
+
+fn make_pptx(slides: &[(&str, &str)], marker: &[u8]) -> Vec<u8> {
+    let mut entries = BTreeMap::new();
+    let slide_overrides = (1..=slides.len())
+        .map(|index| {
+            format!(
+                "<Override PartName=\"/ppt/slides/slide{index}.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>"
+            )
+        })
+        .collect::<String>();
+    entries.insert(
+        CONTENT_TYPES_PART.to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"bin\" ContentType=\"application/octet-stream\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>{slide_overrides}<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/></Types>"
+        )
+        .into_bytes(),
+    );
+    entries.insert(
+        "_rels/.rels".to_owned(),
+        format!(
+            "<Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+        )
+        .into_bytes(),
+    );
+    let ids = (1..=slides.len())
+        .map(|index| format!("<p:sldId id=\"{}\" r:id=\"rId{}\"/>", 255 + index, index))
+        .collect::<String>();
+    entries.insert(
+        PRESENTATION_PART.to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:sldIdLst>{ids}</p:sldIdLst><p:extLst><p:ext uri=\"unknown-pres-extension\"/></p:extLst></p:presentation>"
+        )
+        .into_bytes(),
+    );
+    let relationships = (1..=slides.len())
+        .map(|index| {
+            format!(
+                "<Relationship Id=\"rId{index}\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide{index}.xml\"/>"
+            )
+        })
+        .collect::<String>();
+    entries.insert(
+        PRESENTATION_RELS_PART.to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\">{relationships}<Relationship Id=\"rId99\" Type=\"urn:example:unknown\" Target=\"../custom/opaque.bin\"/></Relationships>"
+        )
+        .into_bytes(),
+    );
+    entries.insert(
+        "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+        format!(
+            "<p:sldLayout xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+        )
+        .into_bytes(),
+    );
+    entries.insert("ppt/media/image1.bin".to_owned(), marker.to_vec());
+    entries.insert(
+        "ppt/customData/slide.bin".to_owned(),
+        [b"custom-data:".as_slice(), marker].concat(),
+    );
+    entries.insert(
+        "custom/opaque.bin".to_owned(),
+        b"opaque-unknown-part".to_vec(),
+    );
+    for (offset, (title, body)) in slides.iter().enumerate() {
+        let index = offset + 1;
+        entries.insert(
+            format!("ppt/slides/slide{index}.xml"),
+            slide_xml(title, body).into_bytes(),
+        );
+        entries.insert(
+            format!("ppt/slides/_rels/slide{index}.xml.rels"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"{R_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"{R_NS}/image\" Target=\"../media/image1.bin\"/><Relationship Id=\"rId8\" Type=\"urn:example:unknown-internal\" Target=\"../customData/slide.bin\"/><Relationship Id=\"rId9\" Type=\"urn:example:unknown-external\" Target=\"https://example.invalid/kept\" TargetMode=\"External\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+    }
+    write_test_zip(entries)
+}
+
+fn slide_xml(title: &str, body: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:cSld><p:spTree data-unknown=\"kept\"><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Body\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:extLst><p:ext uri=\"unknown-slide-extension\"/></p:extLst></p:sld>",
+        quick_xml::escape::escape(title),
+        quick_xml::escape::escape(body),
+    )
+}
+
+fn write_test_zip(entries: BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.set_comment("opaque-test-comment");
+    for (name, data) in entries {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn read_test_zip(data: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut entries = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        let name = file.name().to_owned();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        entries.insert(name, bytes);
+    }
+    entries
+}
+
+fn test_png(marker: &[u8]) -> Vec<u8> {
+    test_png_with_dimensions(1, 1, marker)
+}
+
+fn test_png_with_dimensions(width: u32, height: u32, marker: &[u8]) -> Vec<u8> {
+    let pixel = [
+        marker.first().copied().unwrap_or(0),
+        marker.get(1).copied().unwrap_or(0),
+        marker.get(2).copied().unwrap_or(0),
+        255,
+    ];
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for _ in 0..u64::from(width) * u64::from(height) {
+        pixels.extend_from_slice(&pixel);
+    }
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+    }
+    output
+}
+
+fn corrupt_png_chunk_crc(mut data: Vec<u8>, chunk_type: &[u8; 4]) -> Vec<u8> {
+    let type_offset = data
+        .windows(chunk_type.len())
+        .position(|window| window == chunk_type)
+        .expect("PNG chunk is present");
+    let length = u32::from_be_bytes(
+        data[type_offset - 4..type_offset]
+            .try_into()
+            .expect("PNG chunk length"),
+    ) as usize;
+    let crc_offset = type_offset + chunk_type.len() + length;
+    data[crc_offset] ^= 0xff;
+    data
+}
+
+fn insert_bad_ancillary_png_chunk(mut data: Vec<u8>) -> Vec<u8> {
+    let iend_type_offset = data
+        .windows(4)
+        .position(|window| window == b"IEND")
+        .expect("PNG IEND chunk is present");
+    let chunk_offset = iend_type_offset - 4;
+    // The zero CRC is intentionally invalid for the tEXt payload. This
+    // verifies that ancillary CRC errors are not silently skipped.
+    let chunk = [0, 0, 0, 1, b't', b'E', b'X', b't', b'x', 0, 0, 0, 0];
+    data.splice(chunk_offset..chunk_offset, chunk);
+    data
+}
+
+fn with_cross_slide_relationships(data: Vec<u8>) -> Vec<u8> {
+    let mut entries = read_test_zip(&data);
+    for (from, to) in [(1, 2), (2, 1)] {
+        let path = format!("ppt/slides/_rels/slide{from}.xml.rels");
+        let xml = String::from_utf8(entries.remove(&path).unwrap()).unwrap();
+        let relationship = format!(
+            "<Relationship Id=\"rId7\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slide{to}.xml\"/>"
+        );
+        entries.insert(
+            path,
+            xml.replace(
+                "</Relationships>",
+                &format!("{relationship}</Relationships>"),
+            )
+            .into_bytes(),
+        );
+    }
+    write_test_zip(entries)
+}
+
+fn with_legacy_metafiles(data: Vec<u8>) -> Vec<u8> {
+    let mut entries = read_test_zip(&data);
+    entries.insert("ppt/media/image1.wmf".to_owned(), b"wmf-source".to_vec());
+    entries.insert("ppt/media/image2.EMF".to_owned(), b"emf-source".to_vec());
+    entries.insert("ppt/media/image1.png".to_owned(), test_png(b"existing"));
+
+    let content_types = String::from_utf8(entries.remove(CONTENT_TYPES_PART).unwrap()).unwrap();
+    entries.insert(
+        CONTENT_TYPES_PART.to_owned(),
+        content_types
+            .replace(
+                "</Types>",
+                "<Default Extension=\"wmf\" ContentType=\"image/x-wmf\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/ppt/media/image2.EMF\" ContentType=\"image/x-emf\"/></Types>",
+            )
+            .into_bytes(),
+    );
+    let rels_path = "ppt/slides/_rels/slide1.xml.rels";
+    let relationships = String::from_utf8(entries.remove(rels_path).unwrap()).unwrap();
+    entries.insert(
+        rels_path.to_owned(),
+        relationships
+            .replace(
+                "</Relationships>",
+                &format!(
+                    "<Relationship Id=\"rId20\" Type=\"{R_NS}/image\" Target=\"../media/image1.wmf\" data-unknown=\"kept\"/><Relationship Id=\"rId21\" Type=\"{R_NS}/image\" Target=\"/ppt/media/image2.EMF\"/><Relationship Id=\"rId22\" Type=\"{R_NS}/image\" Target=\"https://example.invalid/external.wmf\" TargetMode=\"External\"/></Relationships>"
+                ),
+            )
+            .into_bytes(),
+    );
+    write_test_zip(entries)
+}
+
+fn read_zip_part(data: &[u8], name: &str) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut file = archive.by_name(name).unwrap();
+    let mut output = Vec::new();
+    file.read_to_end(&mut output).unwrap();
+    output
+}
+
+fn inspect(data: Vec<u8>, index: isize) -> PresentationSlideText {
+    edit(
+        request(
+            data,
+            PresentationEditOperation::Inspect { slide_index: index },
+        ),
+        None,
+    )
+    .unwrap()
+    .slide
+    .unwrap()
+}
+
+#[test]
+fn wire_shape_accepts_all_frontend_camel_case_operations() {
+    let operations = [
+        serde_json::json!({ "type": "inspect", "slideIndex": 2 }),
+        serde_json::json!({ "type": "add", "afterSlideIndex": 2 }),
+        serde_json::json!({
+            "type": "updateText",
+            "slideIndex": 2,
+            "title": "Title",
+            "body": "Body"
+        }),
+        serde_json::json!({
+            "type": "updateNodeText",
+            "slideIndex": 2,
+            "nodeId": "7",
+            "text": "updated"
+        }),
+        serde_json::json!({ "type": "duplicate", "slideIndex": 2 }),
+        serde_json::json!({ "type": "delete", "slideIndex": 2 }),
+        serde_json::json!({
+            "type": "importOutline",
+            "afterSlideIndex": 2,
+            "slides": [{ "title": "Outline", "body": "Text" }]
+        }),
+        serde_json::json!({
+            "type": "reuseSlides",
+            "afterSlideIndex": 2,
+            "sourcePath": "granted-source.pptx"
+        }),
+    ];
+    for operation in operations {
+        let decoded = serde_json::from_value::<PresentationEditRequest>(serde_json::json!({
+            "data": [80, 75],
+            "operation": operation
+        }));
+        assert!(decoded.is_ok());
+    }
+
+    let encoded = serde_json::to_value(result(Some(vec![80, 75]), 3, 1, None)).unwrap();
+    assert_eq!(encoded["data"], serde_json::json!([80, 75]));
+    assert_eq!(encoded["slideCount"], 3);
+    assert_eq!(encoded["currentSlideIndex"], 1);
+    assert_eq!(encoded["converter"], "powerpoint");
+    assert_eq!(encoded["normalizedWmfCount"], 0);
+}
+
+#[test]
+fn text_edits_fill_valid_empty_text_bodies() {
+    let xml = slide_xml("Old title", "Old body")
+        .replace("<a:r><a:t>Old title</a:t></a:r>", "<a:endParaRPr/>")
+        .replace("<a:r><a:t>Old body</a:t></a:r>", "<a:endParaRPr/>");
+    let updated = update_slide_text(xml.as_bytes(), "New title", "New body").unwrap();
+    let shapes = parse_shapes(&updated).unwrap();
+    let (title, body) = select_title_and_body(&shapes);
+    assert_eq!(title.unwrap().text, "New title");
+    assert_eq!(body.unwrap().text, "New body");
+}
+
+#[test]
+fn inspect_update_text_and_node_text_preserve_unknown_parts_and_relationships() {
+    let input = make_pptx(&[("First", "One"), ("Second", "Two")], b"dest-media");
+    let untouched_input = input.clone();
+    let original_slide_rels = read_zip_part(&input, "ppt/slides/_rels/slide1.xml.rels");
+    let result = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateText {
+                slide_index: 0,
+                title: "Roadmap & goals".to_owned(),
+                body: "Alpha < Beta".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let output = result.data.unwrap();
+    assert_eq!(result.slide_count, 2);
+    assert_eq!(
+        read_zip_part(&output, "custom/opaque.bin"),
+        b"opaque-unknown-part"
+    );
+    assert_eq!(
+        read_zip_part(&output, "ppt/slides/_rels/slide1.xml.rels"),
+        original_slide_rels
+    );
+    let archive = ZipArchive::new(Cursor::new(&output)).unwrap();
+    assert_eq!(archive.comment(), b"opaque-test-comment");
+    assert_eq!(
+        inspect(output.clone(), 0),
+        PresentationSlideText {
+            title: "Roadmap & goals".to_owned(),
+            body: "Alpha < Beta".to_owned(),
+        }
+    );
+    let node_result = edit(
+        request(
+            output,
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "3".to_owned(),
+                text: "Node-specific edit".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(node_result.data.unwrap(), 0).body,
+        "Node-specific edit"
+    );
+    assert_eq!(
+        untouched_input,
+        make_pptx(&[("First", "One"), ("Second", "Two")], b"dest-media")
+    );
+}
+
+#[test]
+fn duplicate_slide_copies_notes_and_relinks_the_slide_without_touching_the_original() {
+    const NOTE: &str = "ppt/notesSlides/notesSlide1.xml";
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    let input = make_pptx(&[("First", "One")], b"media");
+    let mut package = Package::open(&input).unwrap();
+    let note_content = "<notes>Keep the presenter’s notes</notes>".as_bytes();
+    let notes_type = "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+    let types = modify_content_types(
+        package.part(CONTENT_TYPES_PART).unwrap(),
+        &[],
+        &[(NOTE.to_owned(), notes_type.to_owned())],
+    )
+    .unwrap();
+    package.set_part(CONTENT_TYPES_PART.to_owned(), types);
+    let slide_rels_name = relationships_part_name(SLIDE);
+    let slide_rels = modify_relationships(
+        package.part(&slide_rels_name).unwrap(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &[Relationship {
+            id: "rId5".to_owned(),
+            relationship_type: format!("{R_NS}/notesSlide"),
+            target: "../notesSlides/notesSlide1.xml".to_owned(),
+            target_mode: None,
+        }],
+    )
+    .unwrap();
+    let note_rels = format!(
+        r#"<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{R_NS}/slide" Target="../slides/slide1.xml"/><Relationship Id="rId2" Type="{R_NS}/notesMaster" Target="../notesMasters/notesMaster1.xml"/></Relationships>"#,
+    ).into_bytes();
+    package.set_part(slide_rels_name.clone(), slide_rels.clone());
+    package.set_part(relationships_part_name(NOTE), note_rels.clone());
+    package.set_part(NOTE.to_owned(), note_content.to_vec());
+    let duplicated = edit(
+        request(
+            package.finish().unwrap(),
+            PresentationEditOperation::Duplicate { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let opened = Package::open(&duplicated).unwrap();
+    let slides = slide_order(&opened).unwrap();
+    let new_slide_rels =
+        parse_relationships(opened.part(&relationships_part_name(&slides[1])).unwrap()).unwrap();
+    let note_link = new_slide_rels.iter().find(|rel| rel.id == "rId5").unwrap();
+    let second_note = resolve_relationship_target(&slides[1], &note_link.target).unwrap();
+    assert_ne!(second_note, NOTE);
+    assert_eq!(opened.part(&second_note).unwrap(), note_content);
+    let cloned_note_rels =
+        parse_relationships(opened.part(&relationships_part_name(&second_note)).unwrap()).unwrap();
+    assert_eq!(
+        resolve_relationship_target(&second_note, &cloned_note_rels[0].target).unwrap(),
+        slides[1],
+    );
+    assert_eq!(
+        cloned_note_rels[1].target,
+        "../notesMasters/notesMaster1.xml"
+    );
+    let types = parse_content_types(opened.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+    assert_eq!(types.for_part(&second_note), Some(notes_type));
+    assert_eq!(opened.part(&slide_rels_name).unwrap(), slide_rels);
+    assert_eq!(
+        opened.part(&relationships_part_name(NOTE)).unwrap(),
+        note_rels
+    );
+}
+
+#[test]
+fn slide_list_edits_preserve_existing_extensions_and_namespace_aliases() {
+    let input = make_pptx(&[("First", "One"), ("Second", "Two")], b"media");
+    let mut package = Package::open(&input).unwrap();
+    let second = r#"<s:sldId id="257" rel:id="rId2" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ext:flag="keep"><s:extLst><s:ext uri="saved-extension"><ext:sldId>metadata</ext:sldId></s:ext></s:extLst></s:sldId>"#;
+    let original = format!(
+        r#"<s:presentation xmlns:s="{P_NS}" xmlns:rel="{R_NS}" xmlns:ext="urn:custom"><s:sldIdLst><s:sldId id="256" rel:id="rId1"/><!--keep-->{second}</s:sldIdLst><s:extLst><ext:sldIdLst/></s:extLst></s:presentation>"#,
+    );
+    package.set_part(PRESENTATION_PART.to_owned(), original.into_bytes());
+    let input = package.finish().unwrap();
+    let result = edit(
+        request(
+            input,
+            PresentationEditOperation::Add {
+                after_slide_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(inspect(result.clone(), 0).title, "First");
+    assert_eq!(inspect(result.clone(), 2).title, "Second");
+    let xml = String::from_utf8(read_zip_part(&result, PRESENTATION_PART)).unwrap();
+    assert!(xml.contains(second));
+    assert!(xml.contains("<!--keep-->"));
+    assert!(xml.contains("<s:sldId id=\"258\""));
+    let result = edit(
+        request(result, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    let xml = String::from_utf8(read_zip_part(&result, PRESENTATION_PART)).unwrap();
+    assert!(!xml.contains("rel:id=\"rId1\""));
+    assert!(xml.contains(second));
+    assert_eq!(inspect(result, 1).title, "Second");
+}
+
+#[test]
+fn add_duplicate_and_delete_update_slide_order_and_content_types() {
+    let input = make_pptx(&[("First", "One"), ("Second", "Two")], b"media");
+    let added = edit(
+        request(
+            input.clone(),
+            PresentationEditOperation::Add {
+                after_slide_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!((added.slide_count, added.current_slide_index), (3, 1));
+    let added_data = added.data.unwrap();
+    assert_eq!(
+        inspect(added_data.clone(), 1),
+        PresentationSlideText {
+            title: String::new(),
+            body: String::new(),
+        }
+    );
+    let content_types = String::from_utf8(read_zip_part(&added_data, CONTENT_TYPES_PART)).unwrap();
+    assert!(content_types.contains("/ppt/slides/slide3.xml"));
+    let added_slide =
+        String::from_utf8(read_zip_part(&added_data, "ppt/slides/slide3.xml")).unwrap();
+    assert!(!added_slide.contains("unknown-slide-extension"));
+    let added_relationships = parse_relationships(&read_zip_part(
+        &added_data,
+        "ppt/slides/_rels/slide3.xml.rels",
+    ))
+    .unwrap();
+    assert_eq!(added_relationships.len(), 1);
+    assert!(added_relationships[0]
+        .relationship_type
+        .ends_with("/slideLayout"));
+    let presentation_rels =
+        String::from_utf8(read_zip_part(&added_data, PRESENTATION_RELS_PART)).unwrap();
+    assert!(presentation_rels.contains("urn:example:unknown"));
+
+    let duplicated = edit(
+        request(
+            input.clone(),
+            PresentationEditOperation::Duplicate { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        (duplicated.slide_count, duplicated.current_slide_index),
+        (3, 1)
+    );
+    assert_eq!(inspect(duplicated.data.unwrap(), 1).title, "First");
+
+    let deleted = edit(
+        request(input, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap();
+    assert_eq!((deleted.slide_count, deleted.current_slide_index), (1, 0));
+    let deleted_data = deleted.data.unwrap();
+    assert_eq!(inspect(deleted_data.clone(), 0).title, "Second");
+    let content_types =
+        String::from_utf8(read_zip_part(&deleted_data, CONTENT_TYPES_PART)).unwrap();
+    assert!(!content_types.contains("/ppt/slides/slide1.xml"));
+    assert_eq!(
+        read_zip_part(&deleted_data, "custom/opaque.bin"),
+        b"opaque-unknown-part"
+    );
+}
+
+#[test]
+fn outline_import_and_slide_reuse_preserve_order_and_remap_media_conflicts() {
+    let destination = make_pptx(&[("Dest A", "A"), ("Dest B", "B")], b"dest-media");
+    let outlined = edit(
+        request(
+            destination.clone(),
+            PresentationEditOperation::ImportOutline {
+                after_slide_index: 0,
+                slides: vec![
+                    PresentationSlideText {
+                        title: "Outline 1".to_owned(),
+                        body: "Body 1".to_owned(),
+                    },
+                    PresentationSlideText {
+                        title: "Outline 2".to_owned(),
+                        body: "Body 2".to_owned(),
+                    },
+                ],
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let outlined_data = outlined.data.unwrap();
+    assert_eq!((outlined.slide_count, outlined.current_slide_index), (4, 1));
+    assert_eq!(inspect(outlined_data.clone(), 1).title, "Outline 1");
+    assert_eq!(inspect(outlined_data, 2).title, "Outline 2");
+
+    let source = with_cross_slide_relationships(make_pptx(
+        &[("Source 1", "Source body 1"), ("Source 2", "Source body 2")],
+        b"source-media",
+    ));
+    let reused = edit(
+        request(
+            destination,
+            PresentationEditOperation::ReuseSlides {
+                after_slide_index: 0,
+                source_path: "granted-source.pptx".to_owned(),
+            },
+        ),
+        Some(&source),
+    )
+    .unwrap();
+    assert_eq!((reused.slide_count, reused.current_slide_index), (4, 1));
+    let reused_data = reused.data.unwrap();
+    assert_eq!(inspect(reused_data.clone(), 1).title, "Source 1");
+    assert_eq!(inspect(reused_data.clone(), 2).title, "Source 2");
+    assert_eq!(
+        read_zip_part(&reused_data, "ppt/media/image1.bin"),
+        b"dest-media"
+    );
+    assert_eq!(
+        read_zip_part(&reused_data, "ppt/media/image1_wae1.bin"),
+        b"source-media"
+    );
+    let imported_rels = String::from_utf8(read_zip_part(
+        &reused_data,
+        "ppt/slides/_rels/slide3.xml.rels",
+    ))
+    .unwrap();
+    assert!(imported_rels.contains("../media/image1_wae1.bin"));
+    assert!(imported_rels.contains("../customData/slide_wae1.bin"));
+    assert!(imported_rels.contains("urn:example:unknown-internal"));
+    assert!(imported_rels.contains("urn:example:unknown-external"));
+    assert!(imported_rels.contains("Target=\"slide4.xml\""));
+    let second_imported_rels = String::from_utf8(read_zip_part(
+        &reused_data,
+        "ppt/slides/_rels/slide4.xml.rels",
+    ))
+    .unwrap();
+    assert!(second_imported_rels.contains("Target=\"slide3.xml\""));
+    assert_eq!(
+        read_zip_part(&reused_data, "ppt/customData/slide_wae1.bin"),
+        b"custom-data:source-media"
+    );
+}
+
+#[test]
+fn legacy_metafile_replacement_is_transactional_and_preserves_unknown_parts() {
+    let input = with_legacy_metafiles(make_pptx(&[("Only", "Slide")], b"media"));
+    let metafiles = extract_legacy_presentation_metafiles(&input).unwrap();
+    assert_eq!(metafiles.len(), 2);
+    assert!(metafiles
+        .iter()
+        .any(|item| item.package_path == "ppt/media/image1.wmf" && item.data == b"wmf-source"));
+    assert!(metafiles
+        .iter()
+        .any(|item| item.package_path == "ppt/media/image2.EMF" && item.data == b"emf-source"));
+
+    let converted = BTreeMap::from([
+        ("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png")),
+        ("ppt/media/image2.EMF".to_owned(), test_png(b"emf-png")),
+    ]);
+    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    assert_eq!(count, 2);
+
+    let entries = read_test_zip(&output);
+    assert!(!entries.contains_key("ppt/media/image1.wmf"));
+    assert!(!entries.contains_key("ppt/media/image2.EMF"));
+    assert_eq!(entries["ppt/media/image1.png"], test_png(b"existing"));
+    assert_eq!(entries["ppt/media/image1_wae1.png"], test_png(b"wmf-png"));
+    assert_eq!(entries["ppt/media/image2.png"], test_png(b"emf-png"));
+    assert_eq!(entries["custom/opaque.bin"], b"opaque-unknown-part");
+    assert_eq!(
+        entries[PRESENTATION_PART],
+        read_test_zip(&input)[PRESENTATION_PART]
+    );
+
+    let relationships =
+        String::from_utf8(entries["ppt/slides/_rels/slide1.xml.rels"].clone()).unwrap();
+    assert!(relationships.contains("Target=\"../media/image1_wae1.png\""));
+    assert!(relationships.contains("Target=\"/ppt/media/image2.png\""));
+    assert!(relationships.contains("data-unknown=\"kept\""));
+    assert!(relationships.contains("https://example.invalid/external.wmf"));
+
+    let content_types = String::from_utf8(entries[CONTENT_TYPES_PART].clone()).unwrap();
+    assert!(!content_types.contains("PartName=\"/ppt/media/image2.EMF\""));
+    assert!(content_types.contains("PartName=\"/ppt/media/image1_wae1.png\""));
+    assert!(content_types.contains("PartName=\"/ppt/media/image2.png\""));
+    assert!(content_types.contains("Extension=\"wmf\""));
+
+    let archive = ZipArchive::new(Cursor::new(&output)).unwrap();
+    assert_eq!(archive.comment(), b"opaque-test-comment");
+}
+
+#[test]
+fn legacy_metafile_replacement_changes_only_successful_items() {
+    let input = with_legacy_metafiles(make_pptx(&[("Only", "Slide")], b"media"));
+    let converted = BTreeMap::from([("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png"))]);
+    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    assert_eq!(count, 1);
+
+    let entries = read_test_zip(&output);
+    assert!(!entries.contains_key("ppt/media/image1.wmf"));
+    assert!(entries.contains_key("ppt/media/image1_wae1.png"));
+    assert_eq!(entries["ppt/media/image2.EMF"], b"emf-source");
+
+    let relationships =
+        String::from_utf8(entries["ppt/slides/_rels/slide1.xml.rels"].clone()).unwrap();
+    assert!(relationships.contains("Target=\"../media/image1_wae1.png\""));
+    assert!(relationships.contains("Target=\"/ppt/media/image2.EMF\""));
+    assert!(relationships.contains("https://example.invalid/external.wmf"));
+    assert!(relationships.contains("data-unknown=\"kept\""));
+
+    let content_types = String::from_utf8(entries[CONTENT_TYPES_PART].clone()).unwrap();
+    assert!(content_types.contains("PartName=\"/ppt/media/image1_wae1.png\""));
+    assert!(content_types.contains("PartName=\"/ppt/media/image2.EMF\""));
+    assert!(content_types.contains("ContentType=\"image/x-emf\""));
+}
+
+#[test]
+fn rasterized_png_validation_checks_dimensions_checksums_and_end() {
+    let valid = test_png(b"valid");
+    validate_rasterized_png("ppt/media/valid.wmf", &valid).unwrap();
+
+    let oversized = test_png_with_dimensions(MAX_RASTERIZED_IMAGE_DIMENSION + 1, 1, b"wide");
+    assert!(validate_rasterized_png("ppt/media/wide.wmf", &oversized).is_err());
+
+    let corrupt_idat = corrupt_png_chunk_crc(valid.clone(), b"IDAT");
+    assert!(validate_rasterized_png("ppt/media/bad-idat.wmf", &corrupt_idat).is_err());
+
+    let corrupt_ancillary = insert_bad_ancillary_png_chunk(valid.clone());
+    assert!(validate_rasterized_png("ppt/media/bad-ancillary.wmf", &corrupt_ancillary).is_err());
+
+    let mut trailing = valid;
+    trailing.extend_from_slice(b"unexpected");
+    assert!(validate_rasterized_png("ppt/media/trailing.wmf", &trailing).is_err());
+}
+
+#[test]
+fn invalid_or_unmatched_metafile_outputs_are_never_counted() {
+    let input = with_legacy_metafiles(make_pptx(&[("Only", "Slide")], b"media"));
+    let invalid = BTreeMap::from([("ppt/media/image1.wmf".to_owned(), b"not-a-png".to_vec())]);
+    assert_eq!(
+        replace_legacy_presentation_metafiles(&input, &invalid)
+            .unwrap_err()
+            .code,
+        "invalid-presentation"
+    );
+
+    let unmatched = BTreeMap::from([("ppt/media/missing.wmf".to_owned(), test_png(b"unused"))]);
+    let (output, count) = replace_legacy_presentation_metafiles(&input, &unmatched).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(output, input);
+}
+
+#[test]
+fn unsafe_zip_names_dtds_and_merged_output_limits_are_rejected() {
+    for name in ["../escape.bin", "ppt/./escape.bin", "ppt\\escape.bin"] {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"unsafe").unwrap();
+        let data = writer.finish().unwrap().into_inner();
+        let error = match Package::open(&data) {
+            Ok(_) => panic!("unsafe package name was accepted: {name}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "invalid-presentation");
+    }
+
+    let dtd = br#"<?xml version="1.0"?><!DOCTYPE presentation [<!ENTITY x "bad">]><p:presentation xmlns:p="urn:p"><p:sldIdLst/></p:presentation>"#;
+    assert_eq!(
+        parse_slide_refs(dtd).unwrap_err().code,
+        "invalid-presentation"
+    );
+
+    let package = Package {
+        source: &[],
+        original: BTreeMap::from([
+            ("one.bin".to_owned(), vec![1, 2, 3]),
+            ("two.bin".to_owned(), vec![4, 5, 6]),
+        ]),
+        replacements: BTreeMap::new(),
+        additions: BTreeMap::new(),
+        removals: HashSet::new(),
+    };
+    package.validate_active_limits(2, 3, 6).unwrap();
+    assert!(package.validate_active_limits(1, 3, 6).is_err());
+    assert!(package.validate_active_limits(2, 2, 6).is_err());
+    assert!(package.validate_active_limits(2, 3, 5).is_err());
+}
+
+#[test]
+fn failed_edit_does_not_mutate_the_input_and_legacy_ppt_is_structured() {
+    let input = make_pptx(&[("Only", "Slide")], b"media");
+    let original = input.clone();
+    let error = edit(
+        request(input, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "presentation-cannot-delete-only-slide");
+    assert_eq!(original, make_pptx(&[("Only", "Slide")], b"media"));
+
+    let legacy = vec![0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+    let error = edit(
+        request(
+            legacy,
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "dependency-missing");
+}

@@ -1,21 +1,21 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: Ctrl+W must close the shell DocumentTabBar tab, not only clear currentFile.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const shell = fs.readFileSync(
+const shell = readFeatureSource(
   path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
   'utf8',
 )
-const text = fs.readFileSync(
+const text = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/TextEditor.tsx'),
   'utf8',
 )
-const catalog = fs.readFileSync(
+const catalog = readFeatureSource(
   path.join(root, 'src/lib/office-shortcuts/catalog.ts'),
   'utf8',
 )

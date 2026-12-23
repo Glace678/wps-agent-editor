@@ -1,9 +1,9 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Unit tests for Excel dirty fingerprint (tab dirty-dot logic).
  * Run: npx tsx scripts/test-excel-dirty-fingerprint.mjs
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -13,7 +13,7 @@ import {
 } from '../src/lightweight-office/utils/excel-dirty.ts'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const excelSrc = fs.readFileSync(
+const excelSrc = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx'),
   'utf8',
 )

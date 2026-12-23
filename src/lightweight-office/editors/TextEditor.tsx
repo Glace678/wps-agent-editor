@@ -1,117 +1,39 @@
 import { desktopApi } from '@/platform'
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ChangeEvent,
-  type ClipboardEvent as ReactClipboardEvent,
-  type FocusEvent as ReactFocusEvent,
-  type FormEvent as ReactFormEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-} from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import DOMPurify from 'dompurify'
 import { useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { getThemePreference, setThemePreference, type ThemePreference } from '@/lib/theme'
-import {
-  consumeWheelZoomSteps,
-  normalizeWheelZoomDelta,
-} from '@/components/layout/modules/document-zoom-wheel'
-import {
-  useOfficeShortcuts,
-  type ShortcutHandlerMap,
-} from '@/lib/office-shortcuts'
+import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
+import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { documentBridge } from '../agent/document-bridge'
 import { readFileBuffer } from '../utils/file-io'
-import {
-  createFallbackSystemFontFaces,
-  getSystemFontFamilyNames,
-  loadSystemFontFaces,
-  type SystemFontFace,
-} from '../utils/system-fonts'
+import { createFallbackSystemFontFaces, getSystemFontFamilyNames, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
 import { InsertLinkDialog } from './text-editor/dialogs/InsertLinkDialog'
-import {
-  PageSetupDialog,
-  type NotepadPageSetup,
-} from './text-editor/dialogs/PageSetupDialog'
+import { PageSetupDialog, type NotepadPageSetup } from './text-editor/dialogs/PageSetupDialog'
 import { SaveAsDialog } from './text-editor/dialogs/SaveAsDialog'
 import { FindBar } from './text-editor/FindBar'
 import { MarkdownViewModeSelect } from './text-editor/MarkdownViewModeSelect'
 import { NotepadCommandBar } from './NotepadCommandBar'
 import { NotepadSettingsPage } from './NotepadSettingsPage'
-import {
-  applyLineEnding,
-  countLines,
-  decodeTextFile,
-  encodingLabel,
-  findTextMatches,
-  getCursorPosition,
-  getLineOffset,
-  lineEndingLabel,
-  type FindOptions,
-  type LineEnding,
-  type TextEncoding,
-} from './text-editor-utils'
-import {
-  findMarkdownBodyRegions,
-  findPlainTextBodyRegions,
-  findTableRegions,
-  insertHtmlTableAtSelection,
-  removeTableFromSource,
-  renderPlainTextTableDocument,
-  replaceMarkdownBodyRegion,
-  replaceTableInSource,
-  serializePlainTextTableDocument,
-  serializeTableElement,
-  shouldRecoverSyntaxEditMode,
-  shouldSkipPreviewTableRebuild,
-  stripTableRegions,
-} from './notepad-tables'
+import { applyLineEnding, countLines, decodeTextFile, encodingLabel, findTextMatches, getCursorPosition, getLineOffset, lineEndingLabel, type FindOptions, type LineEnding, type TextEncoding } from './text-editor-utils'
+import { findMarkdownBodyRegions, findPlainTextBodyRegions, findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
 import { escapeNotepadLinkAttribute, escapeNotepadLinkText, isSafeNotepadLink } from './text-editor/escape'
 import { fontStretchValue, spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
-import {
-  renderNotepadMarkdown,
-  serializeBodyRegionAtCaret,
-  serializeMarkdownBodyRegion,
-} from './text-editor/markdown'
-import {
-  elementForNode,
-  enableEditablePreviewRegions,
-  focusAdjacentTableCell,
-  focusMarkdownBodyRegion,
-  focusPlainTextBodyRegion,
-  locatePreviewRangeByOffsets,
-  rangeInsideRoot,
-} from './text-editor/preview-dom'
+import { renderNotepadMarkdown, serializeBodyRegionAtCaret, serializeMarkdownBodyRegion } from './text-editor/markdown'
+import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
 import { readBooleanSetting, readNumberSetting } from './text-editor/settings'
-import {
-  clearTableRowSelection,
-  insertTableRowAfter,
-  markTableRowInsertTarget,
-  markTableRowRangeSelected,
-  markTableSelected,
-  tableRowAtPoint,
-} from './text-editor/table'
-import {
-  applyNotepadTextZoom,
-  clampNotepadZoom,
-  NOTEPAD_FONT_POINT_TO_PIXEL,
-  NOTEPAD_WHEEL_ZOOM_IDLE_MS,
-  NOTEPAD_ZOOM_STEP,
-  restoreNotepadZoomAnchor,
-  type NotepadZoomAnchor,
-} from './text-editor/zoom'
+import { markTableSelected } from './text-editor/table'
+import { applyNotepadTextZoom, clampNotepadZoom, NOTEPAD_FONT_POINT_TO_PIXEL, NOTEPAD_WHEEL_ZOOM_IDLE_MS, NOTEPAD_ZOOM_STEP, restoreNotepadZoomAnchor, type NotepadZoomAnchor } from './text-editor/zoom'
+import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
+import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 
 interface TextEditorProps {
   filePath: string
@@ -128,12 +50,12 @@ interface TextEditorProps {
   onShellCloseTab?: () => void
 }
 
-interface SelectionRange {
+export interface SelectionRange {
   start: number
   end: number
 }
 
-interface TableDragCandidate {
+export interface TableDragCandidate {
   table: HTMLTableElement
   row: HTMLTableRowElement | null
   startCell: HTMLTableCellElement | null
@@ -170,6 +92,7 @@ interface TextTab {
 
 // 「搜索选中内容」与「帮助」外链：抽为顶部具名常量，避免散落在组件体内。
 const BING_SEARCH_URL = 'https://www.bing.com/search?q='
+
 const OFFICE_HELP_URL = 'https://support.microsoft.com/office'
 
 // Notepad undo history limits (F7):
@@ -178,6 +101,7 @@ const OFFICE_HELP_URL = 'https://support.microsoft.com/office'
 // - combined retained text is capped by a character budget so a 50 MiB log
 // cannot be copied hundreds of times in memory.
 const HISTORY_COALESCE_MS = 600
+
 const HISTORY_CHAR_BUDGET = 20_000_000
 
 function createTabId(): string {
@@ -1932,176 +1856,12 @@ export function TextEditor({
     syncPlainPreviewToSource,
   ])
 
-  const handlePreviewKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
-    const target = event.target as HTMLElement | null
-    const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
-    const root = previewRef.current
-
-    const selectedTable = selectedTableRef.current
-    if (selectedTable && root?.contains(selectedTable)) {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        clearTableRowSelection(selectedTable)
-        markTableSelected(selectedTable, null)
-        selectedTableRef.current = null
-        tableDragCandidateRef.current = null
-        return
-      }
-
-      if (event.key === 'Delete' || event.key === 'Backspace') {
-        event.preventDefault()
-        event.stopPropagation()
-        const rawIndex = selectedTable.getAttribute('data-notepad-table-index')
-        const tableIndex = rawIndex !== null
-          ? Number.parseInt(rawIndex, 10)
-          : Array.from(root.querySelectorAll('table')).indexOf(selectedTable)
-        if (tableIndex < 0) return
-
-        const allRows = Array.from(selectedTable.querySelectorAll<HTMLTableRowElement>('tr'))
-        const selectedRows = allRows.filter((row) =>
-          row.getAttribute('data-notepad-row-selected') === 'true',
-        )
-        if (selectedRows.length > 0 && selectedRows.length < allRows.length) {
-          commitTableHistory()
-          selectedRows.forEach((row) => row.remove())
-          clearTableRowSelection(selectedTable)
-          markTableSelected(selectedTable, null)
-          selectedTableRef.current = null
-          tableDragCandidateRef.current = null
-          markTableRowInsertTarget(rowInsertTargetRef.current, null)
-          rowInsertTargetRef.current = null
-          if (documentType === 'markdown') syncMarkdownTableToSource(selectedTable)
-          else syncPlainPreviewToSource(false)
-          scheduleTableHistoryCommit()
-          return
-        }
-
-        const sourceRegion = findTableRegions(textRef.current)[tableIndex]
-        const next = removeTableFromSource(textRef.current, tableIndex)
-        if (next === textRef.current) return
-
-        commitTableHistory()
-        clearTableRowSelection(selectedTable)
-        markTableSelected(selectedTable, null)
-        selectedTableRef.current = null
-        tableDragCandidateRef.current = null
-        markTableRowInsertTarget(rowInsertTargetRef.current, null)
-        rowInsertTargetRef.current = null
-        livePreviewSourceRef.current = null
-        lastPreviewShellRef.current = null
-        const caret = Math.min(sourceRegion?.start ?? 0, next.length)
-        applyText(next, caret, caret, true)
-        if (documentType === 'markdown' && findTableRegions(next).length === 0) {
-          setMarkdownView('syntax')
-          requestAnimationFrame(() => {
-            const editor = textareaRef.current
-            if (!editor) return
-            editor.focus()
-            editor.setSelectionRange(caret, caret)
-          })
-        }
-        return
-      }
-    }
-
-    if (!cell) {
-      const row = rowInsertTargetRef.current
-      if (
-        event.key === 'Enter'
-        && root
-        && target === root
-        && row
-        && row.isConnected
-        && root.contains(row)
-      ) {
-        event.preventDefault()
-        event.stopPropagation()
-        const inserted = insertTableRowAfter(row)
-        if (!inserted) return
-
-        markTableRowInsertTarget(row, inserted)
-        rowInsertTargetRef.current = inserted
-        enableEditablePreviewRegions(root, activeSpellCheck)
-
-        const table = inserted.closest('table') as HTMLTableElement | null
-        if (documentType === 'markdown' && table) syncMarkdownTableToSource(table)
-        else if (documentType === 'plain') syncPlainPreviewToSource(false)
-        scheduleTableHistoryCommit()
-        return
-      }
-
-      if (event.key === 'Tab') {
-        event.preventDefault()
-        event.stopPropagation()
-        if (event.shiftKey) {
-          document.execCommand('outdent')
-        } else {
-          document.execCommand('indent')
-        }
-        const markdownRegion = target?.closest?.('[data-notepad-markdown-region]') as HTMLElement | null
-        if (markdownRegion) {
-          const regionIndex = Number.parseInt(
-            markdownRegion.getAttribute('data-notepad-markdown-region') ?? '0',
-            10,
-          )
-          if (Number.isInteger(regionIndex)) {
-            const next = replaceMarkdownBodyRegion(
-              textRef.current,
-              regionIndex,
-              serializeMarkdownBodyRegion(markdownRegion),
-            )
-            if (next !== textRef.current) {
-              livePreviewSourceRef.current = next
-              lastPreviewShellRef.current = stripTableRegions(next)
-              applyText(next, selectionRef.current.start, selectionRef.current.end, false)
-              scheduleTableHistoryCommit()
-            }
-          }
-        }
-        return
-      }
-
-      return
-    }
-
-    if (!root?.contains(cell)) return
-    markTableRowInsertTarget(rowInsertTargetRef.current, null)
-    rowInsertTargetRef.current = null
-
-    if (event.key === 'Enter') {
-      event.preventDefault()
-      event.stopPropagation()
-      // Use Chromium's editing command so consecutive breaks and caret
-      // placement follow contenteditable semantics without reaching the
-      // editor-wide Enter shortcut chain.
-      document.execCommand('insertLineBreak')
-      return
-    }
-
-    if (event.key === 'Tab') {
-      event.preventDefault()
-      event.stopPropagation()
-      const direction = event.shiftKey ? -1 : 1
-      if (focusAdjacentTableCell(cell, direction)) return
-      if (documentType !== 'markdown') return
-      if (!root) return
-      const tables = Array.from(root.querySelectorAll('table'))
-      const table = cell.closest('table')
-      const tableIndex = table ? tables.indexOf(table) : -1
-      if (tableIndex >= 0) {
-        focusMarkdownBodyRegion(root, tableIndex + (direction > 0 ? 1 : 0), direction)
-      }
-    }
-  }, [
-    activeSpellCheck,
-    applyText,
-    commitTableHistory,
-    documentType,
-    scheduleTableHistoryCommit,
-    syncMarkdownTableToSource,
-    syncPlainPreviewToSource,
-  ])
+  const handlePreviewKeyDown = useNotepadTableKeyboard({
+    previewRef, selectedTableRef, tableDragCandidateRef, commitTableHistory, rowInsertTargetRef,
+    documentType, syncMarkdownTableToSource, syncPlainPreviewToSource, scheduleTableHistoryCommit,
+    textRef, livePreviewSourceRef, lastPreviewShellRef, applyText, setMarkdownView, textareaRef,
+    activeSpellCheck, selectionRef
+  })
 
   /**
    * Ctrl+左键点击链接：打开链接（参照 Windows 记事本行为）。
@@ -2137,177 +1897,10 @@ export function TextEditor({
     }
   }, [documentType])
 
-  const handlePreviewMouseDown = useCallback((event: ReactMouseEvent<HTMLElement>) => {
-    // Ctrl+点击链接：优先处理链接跳转
-    handleLinkCtrlClick(event)
-    if (event.defaultPrevented) return
-
-    if (event.button !== 0) return
-    const root = previewRef.current
-    const target = event.target as HTMLElement | null
-    if (!root || !target) return
-
-    const rootRect = root.getBoundingClientRect()
-    const verticalScrollbarWidth = root.offsetWidth - root.clientWidth
-    const horizontalScrollbarHeight = root.offsetHeight - root.clientHeight
-    const onVerticalScrollbar = verticalScrollbarWidth > 0
-      && event.clientX >= rootRect.right - verticalScrollbarWidth
-    const onHorizontalScrollbar = horizontalScrollbarHeight > 0
-      && event.clientY >= rootRect.bottom - horizontalScrollbarHeight
-    if (onVerticalScrollbar || onHorizontalScrollbar) return
-
-    markTableSelected(selectedTableRef.current, null)
-    clearTableRowSelection(selectedTableRef.current)
-    selectedTableRef.current = null
-    tableDragCandidateRef.current = null
-
-    const cell = target.closest('th, td') as HTMLTableCellElement | null
-    if (cell && root.contains(cell)) {
-      markTableRowInsertTarget(rowInsertTargetRef.current, null)
-      rowInsertTargetRef.current = null
-      const table = cell.closest('table') as HTMLTableElement | null
-      if (table) {
-        tableDragCandidateRef.current = {
-          table,
-          row: null,
-          startCell: cell,
-          startRow: cell.closest('tr') as HTMLTableRowElement | null,
-          currentRow: cell.closest('tr') as HTMLTableRowElement | null,
-          startX: event.clientX,
-          startY: event.clientY,
-          selected: false,
-        }
-        root.setAttribute('data-notepad-dragging', 'true')
-      }
-      return
-    }
-
-    if (target.closest(
-      '[data-notepad-text-region], [data-notepad-markdown-region]',
-    )) {
-      markTableRowInsertTarget(rowInsertTargetRef.current, null)
-      rowInsertTargetRef.current = null
-      return
-    }
-
-    const tables = Array.from(root.querySelectorAll<HTMLTableElement>('table'))
-    if (tables.length === 0 || target.closest('table')) return
-
-    const point = { x: event.clientX, y: event.clientY }
-    let regionIndex = tables.length
-    let atEnd = true
-    let bodyDirection: 1 | -1 = 1
-
-    const besideTable = tables.findIndex((table) => {
-      const rect = table.getBoundingClientRect()
-      return point.y >= rect.top && point.y <= rect.bottom
-        && (point.x < rect.left || point.x > rect.right)
-    })
-
-    if (besideTable >= 0) {
-      const table = tables[besideTable]
-      const row = Array.from(table.rows).find((candidate) => {
-        const rect = candidate.getBoundingClientRect()
-        return point.y >= rect.top && point.y <= rect.bottom
-      })
-      if (row) {
-        tableDragCandidateRef.current = {
-          table,
-          row,
-          startCell: null,
-          startRow: row,
-          currentRow: row,
-          startX: event.clientX,
-          startY: event.clientY,
-          selected: false,
-        }
-        root.setAttribute('data-notepad-dragging', 'true')
-        return
-      }
-
-      const rect = table.getBoundingClientRect()
-      const afterTable = point.x > rect.right
-      regionIndex = besideTable + (afterTable ? 1 : 0)
-      atEnd = !afterTable
-      bodyDirection = afterTable ? 1 : -1
-    } else {
-      const nextTable = tables.findIndex((table) => point.y < table.getBoundingClientRect().top)
-      regionIndex = nextTable >= 0 ? nextTable : tables.length
-      atEnd = nextTable < 0
-      bodyDirection = nextTable >= 0 ? -1 : 1
-    }
-
-    const focused = documentType === 'markdown'
-      ? focusMarkdownBodyRegion(root, regionIndex, bodyDirection)
-      : focusPlainTextBodyRegion(root, regionIndex, atEnd)
-    if (!focused) return
-
-    markTableRowInsertTarget(rowInsertTargetRef.current, null)
-    rowInsertTargetRef.current = null
-    event.preventDefault()
-    event.stopPropagation()
-  }, [documentType, handleLinkCtrlClick])
-
-  const handlePreviewMouseMove = useCallback((event: ReactMouseEvent<HTMLElement>) => {
-    const candidate = tableDragCandidateRef.current
-    const root = previewRef.current
-    if (!candidate || !root || (event.buttons & 1) === 0 || !root.contains(candidate.table)) return
-
-    const distance = Math.hypot(
-      event.clientX - candidate.startX,
-      event.clientY - candidate.startY,
-    )
-    if (distance < 5) return
-
-    const target = event.target as HTMLElement | null
-    const currentCell = target?.closest?.('th, td') as HTMLTableCellElement | null
-    const currentRow = currentCell && candidate.table.contains(currentCell)
-      ? currentCell.closest('tr') as HTMLTableRowElement | null
-      : tableRowAtPoint(candidate.table, event.clientY)
-    if (!currentRow || !candidate.startRow) return
-
-    const crossedCellBoundary = candidate.startCell
-      ? currentCell !== candidate.startCell || currentRow !== candidate.startRow
-      : true
-    if (!crossedCellBoundary && !candidate.row) return
-
-    candidate.selected = true
-    candidate.currentRow = currentRow
-    markTableRowInsertTarget(rowInsertTargetRef.current, null)
-    rowInsertTargetRef.current = null
-    markTableRowRangeSelected(candidate.table, candidate.startRow, currentRow)
-    selectedTableRef.current = candidate.table
-    root.focus({ preventScroll: true })
-    window.getSelection()?.removeAllRanges()
-    event.preventDefault()
-    event.stopPropagation()
-  }, [])
-
-  const handlePreviewMouseUp = useCallback((event: ReactMouseEvent<HTMLElement>) => {
-    const candidate = tableDragCandidateRef.current
-    tableDragCandidateRef.current = null
-    if (!candidate) return
-
-    const root = previewRef.current
-    root?.removeAttribute('data-notepad-dragging')
-    if (!root || !root.contains(candidate.table)) return
-    if (candidate.selected || selectedTableRef.current === candidate.table) {
-      root.focus({ preventScroll: true })
-      window.getSelection()?.removeAllRanges()
-      event.preventDefault()
-      event.stopPropagation()
-      return
-    }
-
-    if (candidate.row?.isConnected && root.contains(candidate.row)) {
-      markTableRowInsertTarget(rowInsertTargetRef.current, candidate.row)
-      rowInsertTargetRef.current = candidate.row
-      root.focus({ preventScroll: true })
-      window.getSelection()?.removeAllRanges()
-      event.preventDefault()
-      event.stopPropagation()
-    }
-  }, [])
+  const { handlePreviewMouseDown,handlePreviewMouseMove,handlePreviewMouseUp }=useNotepadPointerSelection({
+    handleLinkCtrlClick, previewRef, selectedTableRef, tableDragCandidateRef, rowInsertTargetRef,
+    documentType
+  })
 
   const handlePreviewPaste = useCallback((event: ReactClipboardEvent<HTMLElement>) => {
     const target = event.target as HTMLElement | null

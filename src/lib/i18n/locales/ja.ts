@@ -342,6 +342,7 @@ export const ja = {
     insertFunction: "関数の挿入",
   },
   agentUi: {
+    recoveryNotice: 'ローカルデータ {count} 件を復元または隔離しました。破損した元ファイルは保持されています。',
     addAttachment: 'ファイルを添付',
     attachmentPickerFailed: 'システムのファイル選択画面を開けませんでした。アプリを再起動してください。',
     removeAttachment: '添付ファイル {name} を削除',

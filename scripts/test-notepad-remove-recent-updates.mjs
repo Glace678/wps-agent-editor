@@ -1,3 +1,4 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural check: notepad “Recent updates” module UI + wiring are gone,
  * while settings and recent-files remain on the shipped sources.
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function read(rel) {
-  return fs.readFileSync(path.join(root, rel), 'utf8')
+  return readFeatureSource(path.join(root, rel), 'utf8')
 }
 
 let passed = 0
@@ -85,7 +86,7 @@ test('locale keys for recent-updates module are removed (en + zh-CN)', () => {
 test('all locale files drop the three dead keys', () => {
   const dir = path.join(root, 'src/lib/i18n/locales')
   for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
-    const src = fs.readFileSync(path.join(dir, file), 'utf8')
+    const src = readFeatureSource(path.join(dir, file), 'utf8')
     assert.doesNotMatch(src, /recentUpdates:/, file)
     assert.doesNotMatch(src, /recentUpdatesDescription:/, file)
     assert.doesNotMatch(src, /moduleVersion:/, file)

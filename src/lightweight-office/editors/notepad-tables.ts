@@ -70,13 +70,13 @@ function serializeColgroup(colgroup: HTMLTableColElement): string {
 
 /** Serialize a live DOM table to a single HTML table block (no surrounding newlines). */
 export function serializeTableElement(table: HTMLTableElement): string {
-  const renderCell = (cell: HTMLTableCellElement, fallback: 'th' | 'td'): string => {
-    const tag = cell.tagName.toLowerCase() === 'th' ? 'th' : fallback
+  const renderCell = (cell: HTMLTableCellElement): string => {
+    const tag = cell.tagName === 'TH' ? 'th' : 'td'
     return `<${tag}${serializeAttrs(cell, CELL_ATTR_WHITELIST)}>${serializeTableCellText(cellPlainText(cell))}</${tag}>`
   }
-  const renderRow = (row: HTMLTableRowElement, fallback: 'th' | 'td'): string => {
+  const renderRow = (row: HTMLTableRowElement): string => {
     const cells = Array.from(row.cells)
-      .map((cell) => renderCell(cell, fallback))
+      .map(renderCell)
       .join('')
     return `<tr${serializeAttrs(row, ROW_ATTR_WHITELIST)}>${cells}</tr>`
   }
@@ -89,21 +89,12 @@ export function serializeTableElement(table: HTMLTableElement): string {
   }
   for (const child of Array.from(table.children)) {
     if (child instanceof HTMLTableColElement) parts.push(serializeColgroup(child))
+    if (child instanceof HTMLTableRowElement) parts.push(renderRow(child))
+    if (!(child instanceof HTMLTableSectionElement)) continue
+    const tag = child.tagName.toLowerCase()
+    const rows = Array.from(child.rows).map(renderRow).join('')
+    parts.push(`<${tag}${serializeAttrs(child, ROW_ATTR_WHITELIST)}>${rows}</${tag}>`)
   }
-  if (table.tHead && table.tHead.rows.length > 0) {
-    parts.push('<thead>')
-    for (const row of Array.from(table.tHead.rows)) parts.push(renderRow(row, 'th'))
-    parts.push('</thead>')
-  }
-
-  const bodyRows =
-    table.tBodies.length > 0
-      ? Array.from(table.tBodies).flatMap((body) => Array.from(body.rows))
-      : Array.from(table.rows).filter((row) => !table.tHead || !table.tHead.contains(row))
-
-  parts.push('<tbody>')
-  for (const row of bodyRows) parts.push(renderRow(row, 'td'))
-  parts.push('</tbody>')
   parts.push('</table>')
   return parts.join('')
 }

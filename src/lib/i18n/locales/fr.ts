@@ -342,6 +342,7 @@ export const fr = {
     insertFunction: "Insérer une fonction",
   },
   agentUi: {
+    recoveryNotice: '{count} élément(s) de données locales récupéré(s) ou isolé(s). Les originaux endommagés ont été conservés.',
     addAttachment: 'Joindre des fichiers',
     attachmentPickerFailed: 'Impossible d’ouvrir le sélecteur de fichiers système. Redémarrez l’application.',
     removeAttachment: 'Retirer la pièce jointe {name}',

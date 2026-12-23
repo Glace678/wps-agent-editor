@@ -1,6 +1,6 @@
 import type { AgentAttachment, AgentAttachmentSource } from '@/types/agent'
 import { getFileGrantId } from '@/platform/grants'
-import { baseName } from '@/lib/path'
+import { baseName, pathKey } from '@/lib/path'
 
 export const AGENT_ATTACHMENT_MIME = 'application/x-officeagentic-attachments'
 export const MAX_AGENT_ATTACHMENTS = 12
@@ -30,13 +30,15 @@ export function dedupeAgentAttachments(
   current: AgentAttachment[],
   incoming: AgentAttachment[],
 ): AgentAttachment[] {
-  const result = [...current]
-  const seen = new Set(current.map((attachment) => attachment.path.toLocaleLowerCase()))
-  for (const attachment of incoming) {
-    if (!attachment.path || seen.has(attachment.path.toLocaleLowerCase())) continue
+  const result: AgentAttachment[] = []
+  const seen = new Set<string>()
+  for (const attachment of [...current, ...incoming]) {
+    if (!attachment.path) continue
+    const key = pathKey(attachment.path)
+    if (seen.has(key)) continue
     result.push(attachment)
-    seen.add(attachment.path.toLocaleLowerCase())
-    if (result.length >= MAX_AGENT_ATTACHMENTS) break
+    seen.add(key)
+    if (result.length === MAX_AGENT_ATTACHMENTS) break
   }
   return result
 }

@@ -342,6 +342,7 @@ export const zhCN = {
     insertFunction: "插入函数",
   },
   agentUi: {
+    recoveryNotice: '已恢复或隔离 {count} 项本地数据。原始损坏文件已保留。',
     addAttachment: '添加附件',
     attachmentPickerFailed: '无法打开系统文件选择器，请重启应用后重试。',
     removeAttachment: '移除附件 {name}',

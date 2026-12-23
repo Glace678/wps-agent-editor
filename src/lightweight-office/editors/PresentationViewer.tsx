@@ -1,103 +1,25 @@
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
-import {
-  buildTextIndex,
-  PptxViewer,
-  RECOMMENDED_ZIP_LIMITS,
-  type SlideHandle,
-  type TextIndexEntry,
-} from '@aiden0z/pptx-renderer'
-import {
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  FileText,
-  LoaderCircle,
-  Minimize2,
-  MoveHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Pencil,
-  Play,
-  Plus,
-  Presentation,
-  RefreshCw,
-  Scan,
-  Trash2,
-  ZoomIn,
-  ZoomOut,
-} from 'lucide-react'
+import { buildTextIndex, PptxViewer, RECOMMENDED_ZIP_LIMITS, type TextIndexEntry } from '@aiden0z/pptx-renderer'
+import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, Minimize2, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Play, Plus, Presentation, RefreshCw, Scan, Trash2, ZoomIn, ZoomOut } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
-  type WheelEvent as ReactWheelEvent,
-} from 'react'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { useEditorStore } from '@/stores/editor.store'
-import type {
-  PresentationEditOperation,
-  PresentationEditResult,
-} from '@/types/presentation'
+import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation, saveFileBuffer } from '../utils/file-io'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
-import {
-  clearPresentationAnimations,
-  extractPresentationSlideXml,
-  getPresentationTransition,
-  preparePresentationAnimations,
-  runNextPresentationAnimation,
-  type PresentationAnimationRuntime,
-  type PresentationTransition,
-} from './presentation-animation'
+import { clearPresentationAnimations, extractPresentationSlideXml, getPresentationTransition, preparePresentationAnimations, runNextPresentationAnimation, type PresentationAnimationRuntime, type PresentationTransition } from './presentation-animation'
 import './presentation-viewer.css'
-
-import {
-  DEFAULT_ASPECT_RATIO,
-  DEFAULT_THUMBNAIL_PANE_WIDTH,
-  MAX_THUMBNAIL_PANE_WIDTH,
-  MAX_ZOOM,
-  MIN_PRESENTATION_STAGE_WIDTH,
-  MIN_THUMBNAIL_PANE_WIDTH,
-  MIN_ZOOM,
-  NON_EDITABLE_PLACEHOLDER_TYPES,
-  PRESENTATION_CONTROLS_HIDE_MS,
-  THUMBNAIL_PANE_STORAGE_KEY,
-  THUMBNAIL_RENDER_WIDTH,
-  THUMBNAIL_RESIZER_WIDTH,
-  THUMBNAIL_ROW_CHROME_WIDTH,
-  WHEEL_NAVIGATION_IDLE_MS,
-  WHEEL_NAVIGATION_THRESHOLD,
-  ZOOM_STEP,
-  clamp,
-  copyBinaryData,
-  estimatedThumbnailScale,
-  isEditableTarget,
-  presentationMenuContentClass,
-  presentationMenuItemClass,
-  readStoredThumbnailPaneWidth,
-  resolvePresentationSavePath,
-} from '../utils/presentation-viewer-constants'
-import {
-  buildPresentationOutline,
-  mainSlideElement,
-  parseOutlineSlides,
-} from '../utils/presentation-outline'
+import { DEFAULT_ASPECT_RATIO, DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, copyBinaryData, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth, resolvePresentationSavePath } from '../utils/presentation-viewer-constants'
+import { buildPresentationOutline, mainSlideElement, parseOutlineSlides } from '../utils/presentation-outline'
 import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
+import { PresentationToolbarTooltip, SlideOutlineItem, SlideThumbnail } from './presentation-controls'
 
 interface PresentationViewerProps {
   filePath: string
@@ -113,7 +35,9 @@ interface ViewportSize {
 }
 
 type LoadError = 'legacy' | 'document' | null
+
 type SlideDirection = 'next' | 'previous'
+
 type SidebarView = 'outline' | 'slides'
 
 interface PresentationOutlineSlide {
@@ -132,176 +56,6 @@ interface InlineTextEdit {
   slideIndex: number
   entry: TextIndexEntry
   text: string
-}
-
-function PresentationToolbarTooltip({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="inline-flex shrink-0 items-center">{children}</span>
-      </TooltipTrigger>
-      <TooltipContent
-        side="bottom"
-        sideOffset={7}
-        className="whitespace-nowrap rounded-xl border border-[#7a7a7a] bg-[#555] px-3.5 py-1.5 text-center text-[15px] font-medium leading-normal text-white shadow-md"
-        data-testid="presentation-toolbar-tooltip"
-      >
-        {label}
-      </TooltipContent>
-    </Tooltip>
-  )
-}
-
-function SlideThumbnail({
-  viewer,
-  index,
-  active,
-  label,
-  aspectRatio,
-  onSelect,
-}: {
-  viewer: PptxViewer
-  index: number
-  active: boolean
-  label: string
-  aspectRatio: number
-  onSelect: (index: number) => void
-}) {
-  const itemRef = useRef<HTMLButtonElement>(null)
-  const hostRef = useRef<HTMLDivElement>(null)
-  const handleRef = useRef<SlideHandle | null>(null)
-  const [renderFailed, setRenderFailed] = useState(false)
-
-  useEffect(() => {
-    const item = itemRef.current
-    const host = hostRef.current
-    if (!item || !host) return
-
-    const dispose = () => {
-      handleRef.current?.dispose()
-      handleRef.current = null
-      host.replaceChildren()
-    }
-    const render = () => {
-      if (handleRef.current) return
-      setRenderFailed(false)
-      const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
-      if (!handle) {
-        setRenderFailed(true)
-        return
-      }
-      handleRef.current = handle
-      void handle.ready
-        .then(() => normalizeRenderedPresentationSpaces(host))
-        .catch(() => setRenderFailed(true))
-    }
-
-    if (typeof IntersectionObserver === 'undefined') {
-      render()
-      return dispose
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) render()
-      },
-      { root: null, rootMargin: '500px 0px' },
-    )
-    observer.observe(item)
-    return () => {
-      observer.disconnect()
-      dispose()
-    }
-  }, [aspectRatio, index, viewer])
-
-  useEffect(() => {
-    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [active])
-
-  return (
-    <button
-      ref={itemRef}
-      type="button"
-      className={cn(
-        'presentation-thumbnail group flex w-full items-start gap-1 border-l-2 py-2 pl-0.5 pr-1.5 text-left',
-        active
-          ? 'border-[#d24726] bg-black/[0.06] dark:bg-white/[0.07]'
-          : 'border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.05]',
-      )}
-      aria-current={active ? 'page' : undefined}
-      aria-label={label}
-      data-testid={`presentation-thumbnail-${index + 1}`}
-      onClick={() => onSelect(index)}
-    >
-      <span className="w-[18px] shrink-0 pt-1 text-right text-[10px] tabular-nums text-muted-foreground">
-        {index + 1}
-      </span>
-      <span
-        className={cn(
-          'presentation-thumbnail-frame relative block min-w-0 flex-1 overflow-hidden bg-white shadow-sm',
-          active ? 'ring-2 ring-[#d24726]' : 'ring-1 ring-black/15 dark:ring-white/20',
-        )}
-        style={{ aspectRatio }}
-        aria-hidden="true"
-      >
-        <span ref={hostRef} className="presentation-thumbnail-host block" />
-        {renderFailed ? (
-          <span className="absolute inset-0 flex items-center justify-center bg-[#f4f4f4] text-[#888]">
-            <Presentation className="h-5 w-5" />
-          </span>
-        ) : null}
-      </span>
-    </button>
-  )
-}
-
-function SlideOutlineItem({
-  index,
-  active,
-  title,
-  body,
-  fallbackTitle,
-  onSelect,
-}: {
-  index: number
-  active: boolean
-  title: string
-  body: string
-  fallbackTitle: string
-  onSelect: (index: number) => void
-}) {
-  const itemRef = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [active])
-
-  return (
-    <button
-      ref={itemRef}
-      type="button"
-      className={cn(
-        'presentation-outline-item flex w-full items-start text-left',
-        active && 'presentation-outline-item--active',
-      )}
-      aria-current={active ? 'page' : undefined}
-      aria-label={title ? `${fallbackTitle}: ${title}` : fallbackTitle}
-      data-testid={`presentation-outline-slide-${index + 1}`}
-      onClick={() => onSelect(index)}
-    >
-      <span className="presentation-outline-number" aria-hidden="true">{index + 1}</span>
-      <span className="min-w-0 flex-1">
-        <span className="presentation-outline-title">{title || fallbackTitle}</span>
-        {body ? (
-          <span className="presentation-outline-body">
-            {body.split('\n').map((line, lineIndex) => (
-              <span key={`${lineIndex}-${line}`}>{line}</span>
-            ))}
-          </span>
-        ) : null}
-      </span>
-    </button>
-  )
 }
 
 export function PresentationViewer({

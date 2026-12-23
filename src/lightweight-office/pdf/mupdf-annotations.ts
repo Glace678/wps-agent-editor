@@ -1,0 +1,242 @@
+import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextSpan } from './mupdf-protocol'
+import { parseWaePayload, readPdfObjectString, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
+import { destroyObject, withPdfHandles } from './worker/handles'
+import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
+import { normalizeRect, pageBounds } from './mupdf-geometry'
+
+export function readWaeRecord(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  includeImagePreview: boolean,
+): PdfAnnotationRecord | null {
+  const match = WAE_NAME_PATTERN.exec(annotation.getName())
+  if (!match) return null
+
+  try {
+    return withPdfHandles((own) => {
+      const metadata = own(own(annotation.getObject()).get('WAE'))
+      if (!metadata.isDictionary()) return null
+      const versionObject = own(metadata.get('Version'))
+      const kindObject = own(metadata.get('Kind'))
+      const payloadObject = own(metadata.get('Payload'))
+      if (!versionObject.isNumber() || versionObject.asNumber() !== WAE_METADATA_VERSION) return null
+      const kind = readPdfObjectString(kindObject)
+      if (!kind || !payloadObject.isString()) return null
+      const payload = parseWaePayload(payloadObject.asString())
+      if (!payload) return null
+      if (payload.id !== match[1] || !validNormalizedRect(payload.rect)) return null
+
+      const rect = normalizeRect(page, annotation.getRect())
+      if (kind === 'Text' && annotation.getType() === 'FreeText' && validFontDescriptor(payload.font)) {
+        const color = typeof payload.color === 'string' ? payload.color : '#000000'
+        const fontSize = typeof payload.fontSize === 'number' && Number.isFinite(payload.fontSize)
+          ? Math.min(Math.max(payload.fontSize, 0.1), 288)
+          : 14
+        return {
+          id: match[1],
+          type: 'text',
+          pageIndex,
+          rect,
+          text: annotation.getContents(),
+          font: payload.font,
+          fontSize,
+          baseline: typeof payload.baseline === 'number' && Number.isFinite(payload.baseline)
+            && payload.baseline >= 0 ? payload.baseline : undefined,
+          lineHeight: typeof payload.lineHeight === 'number' && Number.isFinite(payload.lineHeight)
+            && payload.lineHeight > 0 ? payload.lineHeight : undefined,
+          firstLineIndent: typeof payload.firstLineIndent === 'number' && Number.isFinite(payload.firstLineIndent)
+            && payload.firstLineIndent >= 0 ? payload.firstLineIndent : undefined,
+          paragraph: payload.paragraph === true,
+          align: payload.align === 'center' || payload.align === 'right' ? payload.align : 'left',
+          lineSpans: Array.isArray(payload.lineSpans) ? payload.lineSpans as PdfTextSpan[][] : undefined,
+          fontMono: payload.fontMono === true,
+          letterSpacingPt: typeof payload.letterSpacingPt === 'number' && Number.isFinite(payload.letterSpacingPt)
+            ? payload.letterSpacingPt : undefined,
+          underline: payload.underline === true,
+          color,
+        }
+      }
+
+      if (kind === 'Image' && annotation.getType() === 'Stamp') {
+        const mimeType = payload.mimeType === 'image/jpeg' || payload.mimeType === 'image/webp'
+          ? payload.mimeType
+          : 'image/png'
+        const result: PdfImageAnnotationRecord = {
+          id: match[1],
+          type: 'image',
+          pageIndex,
+          rect,
+          mimeType,
+        }
+        if (includeImagePreview) {
+          const annotationRect = annotation.getRect()
+          const width = Math.max(1, annotationRect[2] - annotationRect[0])
+          const height = Math.max(1, annotationRect[3] - annotationRect[1])
+          const scale = Math.min(2, 2048 / Math.max(width, height), Math.sqrt(4_000_000 / (width * height)))
+          const pixmap = annotation.toPixmap(
+            mupdf.Matrix.scale(scale, scale),
+            mupdf.ColorSpace.DeviceRGB,
+            true,
+          )
+          try {
+            result.previewPng = copyArrayBuffer(pixmap.asPNG())
+          } finally {
+            destroyObject(pixmap)
+          }
+        }
+        return result
+      }
+      return null
+    })
+  } catch {
+    // A non-WAE or unreadable annotation must still render as an ordinary PDF annotation.
+    return null
+  }
+}
+
+function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
+  const records: PdfAnnotationRecord[] = []
+  for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const annotations = page.getAnnotations()
+      try {
+        for (const annotation of annotations) {
+          const record = readWaeRecord(page, pageIndex, annotation, true)
+          if (record) records.push(record)
+        }
+      } finally {
+        annotations.forEach(destroyObject)
+      }
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return records
+}
+
+function pageInfos(state: OpenDocumentState): PdfPageInfo[] {
+  const pages: PdfPageInfo[] = []
+  for (let index = 0; index < state.document.countPages(); index += 1) {
+    const page = state.document.loadPage(index)
+    try {
+      const bounds = pageBounds(page)
+      pages.push({
+        index,
+        width: bounds[2] - bounds[0],
+        height: bounds[3] - bounds[1],
+      })
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return pages
+}
+
+function hasSignatureFields(state: OpenDocumentState): boolean {
+  for (let index = 0; index < state.document.countPages(); index += 1) {
+    const page = state.document.loadPage(index)
+    try {
+      const widgets = page.getWidgets()
+      try {
+        if (widgets.some((widget) => widget.getFieldType() === 'signature')) return true
+      } finally {
+        widgets.forEach(destroyObject)
+      }
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return false
+}
+
+function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
+  if (!state.journalEnabled) return { canUndo: false, canRedo: false, dirty: false }
+  const journal = state.document.getJournal()
+  return {
+    canUndo: state.document.canUndo(),
+    canRedo: state.document.canRedo(),
+    dirty: journal.position > 0,
+  }
+}
+
+export function openResult(state: OpenDocumentState): PdfOpenResult {
+  requireAuthenticated(state)
+  if (!state.journalEnabled) {
+    try {
+      state.document.enableJournal()
+      state.journalEnabled = true
+    } catch {
+      state.journalEnabled = false
+    }
+  }
+  const journal = journalState(state)
+  return {
+    needsPassword: false,
+    encrypted: state.encrypted,
+    canAnnotate: state.journalEnabled && state.document.hasPermission('annotate'),
+    hasSignatures: hasSignatureFields(state),
+    pages: pageInfos(state),
+    annotations: listAnnotations(state),
+    ...journal,
+  }
+}
+
+export function mutationResult(state: OpenDocumentState): PdfMutationResult {
+  return {
+    annotations: listAnnotations(state),
+    ...journalState(state),
+  }
+}
+
+/** 图片注释的 previewPng 是 ArrayBuffer，需要随响应 transfer 给 UI 线程。 */
+export function mutationTransfer(result: PdfMutationResult): Transferable[] {
+  return result.annotations.flatMap((record) => (
+    record.type === 'image' && record.previewPng ? [record.previewPng] : []
+  ))
+}
+
+export function findEditableAnnotation(state: OpenDocumentState, annotationId: string): LocatedAnnotation | null {
+  for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    let match: LocatedAnnotation['annotation'] | undefined
+    try {
+      const annotations = page.getAnnotations()
+      try {
+        match = annotations.find((annotation) => (
+          readWaeRecord(page, pageIndex, annotation, false)?.id === annotationId
+        ))
+        if (match) return { page, annotation: match }
+      } finally {
+        for (const annotation of annotations) if (annotation !== match) destroyObject(annotation)
+      }
+    } finally {
+      if (!match) destroyObject(page)
+    }
+  }
+  return null
+}
+
+export function writeMetadata(
+  state: OpenDocumentState,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfAnnotationRecord,
+): void {
+  const payload = record.type === 'text'
+    ? record
+    : {
+        id: record.id,
+        type: record.type,
+        pageIndex: record.pageIndex,
+        rect: record.rect,
+        mimeType: record.mimeType,
+      }
+  withPdfHandles((own) => {
+    const metadata = own(state.document.newDictionary())
+    metadata.put('Version', own(state.document.newInteger(WAE_METADATA_VERSION)))
+    metadata.put('Kind', own(state.document.newName(record.type === 'text' ? 'Text' : 'Image')))
+    metadata.put('Payload', own(state.document.newString(JSON.stringify(payload))))
+    own(annotation.getObject()).put('WAE', metadata)
+  })
+}

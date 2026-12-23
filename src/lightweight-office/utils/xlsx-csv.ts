@@ -1,0 +1,243 @@
+import type { Sheet } from '@fortune-sheet/core'
+import { authoredCells } from './excel-cell-data'
+import { asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, validCellCoord } from './xlsx-coordinates'
+import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
+
+function decodeCsvBuffer(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  if (
+    bytes.length >= 8
+    && bytes[0] === 0xd0
+    && bytes[1] === 0xcf
+    && bytes[2] === 0x11
+    && bytes[3] === 0xe0
+    && bytes[4] === 0xa1
+    && bytes[5] === 0xb1
+    && bytes[6] === 0x1a
+    && bytes[7] === 0xe1
+  ) {
+    throw new Error('Legacy .xls files require WPS, LibreOffice, or Microsoft Excel conversion.')
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2))
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const swapped = Uint8Array.from(bytes.subarray(2))
+    for (let index = 0; index + 1 < swapped.length; index += 2) {
+      const first = swapped[index]
+      swapped[index] = swapped[index + 1]
+      swapped[index + 1] = first
+    }
+    return new TextDecoder('utf-16le').decode(swapped)
+  }
+  const offset = bytes.length >= 3
+    && bytes[0] === 0xef
+    && bytes[1] === 0xbb
+    && bytes[2] === 0xbf
+    ? 3
+    : 0
+  return new TextDecoder('utf-8').decode(bytes.subarray(offset))
+}
+
+const CSV_DELIMITERS = [',', ';', '\t'] as const
+
+/** Collect up to `maxLines` physical lines while respecting quoted newlines. */
+function collectCsvSampleLines(text: string, maxLines: number): string[] {
+  const lines: string[] = []
+  let current = ''
+  let quoted = false
+  for (let index = 0; index < text.length && lines.length < maxLines; index++) {
+    const character = text[index]
+    if (character === '"') {
+      if (quoted && text[index + 1] === '"') {
+        current += character
+        index++
+        continue
+      }
+      quoted = !quoted
+      current += character
+      continue
+    }
+    if ((character === '\n' || character === '\r') && !quoted) {
+      if (character === '\r' && text[index + 1] === '\n') index++
+      lines.push(current)
+      current = ''
+      continue
+    }
+    current += character
+  }
+  if (lines.length < maxLines) lines.push(current)
+  return lines
+}
+
+/**
+ * Evaluate candidate delimiters across the first several lines (respecting
+ * quotes) rather than only the first row, so a header that happens to lack the
+ * delimiter (comment / single-field row) does not mis-classify the whole file.
+ */
+function detectCsvDelimiter(text: string): ',' | ';' | '\t' {
+  const totals: Record<string, number> = { ',': 0, ';': 0, '\t': 0 }
+  const linesWith: Record<string, number> = { ',': 0, ';': 0, '\t': 0 }
+  for (const line of collectCsvSampleLines(text, 10)) {
+    let quoted = false
+    const perLine: Record<string, number> = { ',': 0, ';': 0, '\t': 0 }
+    for (let index = 0; index < line.length; index++) {
+      const character = line[index]
+      if (character === '"') {
+        if (quoted && line[index + 1] === '"') index++
+        else quoted = !quoted
+        continue
+      }
+      if ((CSV_DELIMITERS as readonly string[]).includes(character)) {
+        perLine[character] += 1
+      }
+    }
+    for (const delimiter of CSV_DELIMITERS) {
+      totals[delimiter] += perLine[delimiter]
+      if (perLine[delimiter] > 0) linesWith[delimiter] += 1
+    }
+  }
+  const best = [...CSV_DELIMITERS]
+    .sort((a, b) => linesWith[b] - linesWith[a] || totals[b] - totals[a])[0]
+  return totals[best] > 0 ? best : ','
+}
+
+function parseCsv(text: string, delimiter: ',' | ';' | '\t'): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let field = ''
+  let quoted = false
+
+  const appendRow = () => {
+    row.push(field)
+    field = ''
+    if (rows.length >= 100_000) throw new Error('CSV row limit exceeded (100000).')
+    if (row.length > 16_384) throw new Error('CSV column limit exceeded (16384).')
+    rows.push(row)
+    row = []
+  }
+
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index]
+    if (character === '"') {
+      if (quoted && text[index + 1] === '"') {
+        field += '"'
+        index++
+      } else {
+        quoted = !quoted
+      }
+    } else if (!quoted && character === delimiter) {
+      row.push(field)
+      field = ''
+    } else if (!quoted && (character === '\r' || character === '\n')) {
+      if (character === '\r' && text[index + 1] === '\n') index++
+      appendRow()
+    } else {
+      field += character
+    }
+  }
+
+  if (quoted) throw new Error('CSV contains an unterminated quoted field.')
+  if (field.length > 0 || row.length > 0) appendRow()
+  return rows
+}
+
+function normalizeCsvValue(value: string): string | number | boolean {
+  const trimmed = value.trim()
+  if (trimmed === 'true') return true
+  if (trimmed === 'false') return false
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) {
+    const significantDigits = trimmed.replace(/[^0-9]/g, '').replace(/^0+/, '').length
+    const numeric = Number(trimmed)
+    if (significantDigits <= 15 && Number.isFinite(numeric)) return numeric
+  }
+  return value
+}
+
+export function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
+  const bytes = new Uint8Array(buffer)
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b &&
+    ((bytes[2] === 3 && bytes[3] === 4) || (bytes[2] === 5 && bytes[3] === 6))) {
+    throw new Error('Unsupported spreadsheet package. Convert ODS to XLSX with WPS or LibreOffice.')
+  }
+
+  const text = decodeCsvBuffer(buffer)
+  const rows = parseCsv(text, detectCsvDelimiter(text))
+  const columnCount = rows.reduce((width, row) => Math.max(width, row.length), 0)
+  checkWorkbookRenderBudget([[Math.max(rows.length + 49, 84), Math.max(columnCount + 9, 60)]])
+  const celldata: NonNullable<Sheet['celldata']> = []
+  let maxColumns = 0
+  rows.forEach((row, rowIndex) => {
+    maxColumns = Math.max(maxColumns, row.length)
+    row.forEach((rawValue, columnIndex) => {
+      if (rawValue === '') return
+      const value = normalizeCsvValue(rawValue)
+      celldata.push({
+        r: rowIndex,
+        c: columnIndex,
+        v: {
+          v: value,
+          m: rawValue,
+          ct: { fa: 'General', t: typeof value === 'number' ? 'n' : typeof value === 'boolean' ? 'b' : 'g' },
+          ff: DEFAULT_SPREADSHEET_FONT,
+          fs: DEFAULT_SPREADSHEET_FONT_SIZE,
+        },
+      })
+    })
+  })
+
+  return [{
+    name: 'Sheet1',
+    id: ensureSheetId(0),
+    celldata,
+    order: 0,
+    status: 1,
+    row: Math.max(rows.length + 49, 84),
+    column: Math.max(maxColumns + 9, 60),
+  } satisfies Sheet]
+}
+
+/** F4: serialize the first sheet back to CSV (RFC 4180, comma delimiter,
+ * CRLF). Only the first sheet is written, matching CSV's single-table model.
+ * Display text (`m`) is preferred so formatted numbers/dates round-trip the
+ * way the user sees them. */
+export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
+  const sheet = sheets[0]
+  if (!sheet) return new ArrayBuffer(0)
+  const cells = authoredCells(sheet)
+
+  let maxRow = -1
+  let maxColumn = -1
+  const values = new Map<string, string>()
+  for (const entry of cells || []) {
+    if (!validCellCoord(entry.r, entry.c)) continue
+    let text = ''
+    if (entry.v) {
+      text = typeof entry.v.m === 'string' && entry.v.m.length > 0
+        ? entry.v.m
+        : entry.v.v !== undefined && entry.v.v !== null
+          ? String(entry.v.v)
+          : ''
+    }
+    values.set(`${entry.r}_${entry.c}`, text)
+    maxRow = Math.max(maxRow, entry.r)
+    maxColumn = Math.max(maxColumn, entry.c)
+  }
+
+  const escapeCsvField = (value: string): string => {
+    if (/[",\r\n]/.test(value)) {
+      return `"${value.replace(/"/g, '""')}"`
+    }
+    return value
+  }
+
+  const lines: string[] = []
+  for (let row = 0; row <= maxRow; row += 1) {
+    const fields: string[] = []
+    for (let column = 0; column <= maxColumn; column += 1) {
+      fields.push(values.get(`${row}_${column}`) ?? '')
+    }
+    lines.push(fields.map(escapeCsvField).join(','))
+  }
+  return asArrayBuffer(new TextEncoder().encode(lines.join('\r\n')))
+}

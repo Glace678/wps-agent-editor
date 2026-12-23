@@ -1,3 +1,4 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: Excel column/row resize drags must live-preview content reflow
  * without corrupting Fortune's own commit, undo history, or collab ops, and the
@@ -25,24 +26,23 @@
  *    draw synchronization, never floating at raw unclamped mouse coordinates.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const util = fs.readFileSync(
+const util = readFeatureSource(
   path.join(root, 'src/lightweight-office/utils/excel-live-resize.ts'),
   'utf8',
 )
-const rendering = fs.readFileSync(
+const rendering = readFeatureSource(
   path.join(root, 'src/lightweight-office/utils/fortune-rendering.ts'),
   'utf8',
 )
-const themeCss = fs.readFileSync(
+const themeCss = readFeatureSource(
   path.join(root, 'src/lightweight-office/fortune-sheet-theme.css'),
   'utf8',
 )
-const editor = fs.readFileSync(
+const editor = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx'),
   'utf8',
 )

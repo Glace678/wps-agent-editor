@@ -1,9 +1,9 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Unit + structural: document tab reorder + tab navigation shortcuts.
  * Run: npx tsx scripts/test-document-tab-reorder.mjs
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -15,7 +15,7 @@ import { getCatalogBindingsForContext } from '../src/lib/office-shortcuts/catalo
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function read(rel) {
-  return fs.readFileSync(path.join(root, rel), 'utf8')
+  return readFeatureSource(path.join(root, rel), 'utf8')
 }
 
 let passed = 0

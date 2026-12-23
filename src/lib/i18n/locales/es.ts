@@ -342,6 +342,7 @@ export const es = {
     insertFunction: "Insertar función",
   },
   agentUi: {
+    recoveryNotice: 'Se recuperaron o aislaron {count} elementos de datos locales. Se conservaron los originales dañados.',
     addAttachment: 'Adjuntar archivos',
     attachmentPickerFailed: 'No se pudo abrir el selector de archivos del sistema. Reinicia la aplicación.',
     removeAttachment: 'Quitar el archivo adjunto {name}',

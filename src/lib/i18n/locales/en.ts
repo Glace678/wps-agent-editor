@@ -340,6 +340,7 @@ export const en = {
     insertFunction: "Insert Function",
   },
   agentUi: {
+    recoveryNotice: 'Recovered or isolated {count} local data item(s). Damaged originals were preserved.',
     addAttachment: 'Attach files',
     attachmentPickerFailed: 'Could not open the system file picker. Restart the app and try again.',
     removeAttachment: 'Remove attachment {name}',

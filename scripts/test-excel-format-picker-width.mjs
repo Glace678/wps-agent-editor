@@ -1,3 +1,4 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: the Excel number-format picker must size itself from VISIBLE row
  * labels, per language.
@@ -10,13 +11,12 @@
  *    search placeholder).
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const read = (relativePath) =>
-  fs.readFileSync(path.join(root, relativePath), 'utf8')
+  readFeatureSource(path.join(root, relativePath), 'utf8')
 const src = read('src/lightweight-office/editors/ExcelEditor.tsx')
 const labelSource = read('src/lightweight-office/utils/excel-picker-labels.ts')
 const widthSource = read('src/lightweight-office/utils/excel-picker-width.ts')

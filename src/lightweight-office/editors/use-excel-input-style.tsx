@@ -1,0 +1,118 @@
+import { useEffect } from 'react'
+import type { WorkbookInstance } from '@fortune-sheet/react'
+import type { Sheet } from '@fortune-sheet/core'
+import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-convert'
+import { getExcelCellFromSheet, isExcelInlineStringCell, resolveExcelCellEditorColors } from '../utils/excel-color'
+import { getActiveExcelCellEditor, syncExcelCellEditorLayout } from '../utils/excel-cell-editor'
+
+interface ExcelInputStyleOptions {
+  shellRef: React.RefObject<HTMLDivElement>
+  sheets: Sheet[]|null
+  fontLibraryReady: boolean
+  workbookRef: React.MutableRefObject<(WorkbookInstance & {
+    setToolbarWidth?: (width: number | null) => void
+    syncViewportSize?: (forceRedraw?: boolean) => void
+  }) | null>
+  activeCellColorSyncRef: React.MutableRefObject<() => void>
+}
+
+export function useExcelInputStyle({
+    shellRef, sheets, fontLibraryReady, workbookRef, activeCellColorSyncRef
+}: ExcelInputStyleOptions) {
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) return
+
+    let syncFrame: number | null = null
+    let isSyncingEditor = false
+    let observedInputBox: HTMLElement | null = null
+    const syncActiveCellColors = () => {
+      syncFrame = null
+      if (isSyncingEditor) return
+      const editor = shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
+      const input = editor?.querySelector<HTMLElement>('.luckysheet-cell-input')
+      const inputBox = editor?.closest<HTMLElement>('.luckysheet-input-box') ?? null
+      if (inputBox && inputBox !== observedInputBox) {
+        observedInputBox = inputBox
+        inputBoxStyleObserver.disconnect()
+        inputBoxStyleObserver.observe(inputBox, {
+          attributes: true,
+          attributeFilter: ['style'],
+          subtree: true,
+        })
+      }
+      const api = workbookRef.current
+      const selection = api?.getSelection?.()?.[0] as
+        | { row?: number[]; column?: number[]; row_focus?: number; column_focus?: number }
+        | undefined
+      const row = selection?.row_focus ?? selection?.row?.[0]
+      const column = selection?.column_focus ?? selection?.column?.[0]
+      if (!editor || !api || row === undefined || column === undefined) return
+
+      isSyncingEditor = true
+      try {
+        const cell = getExcelCellFromSheet(api, row, column)
+        syncExcelCellEditorLayout(shell, cell, DEFAULT_SPREADSHEET_FONT_SIZE)
+        const colors = resolveExcelCellEditorColors(
+          cell,
+          document.documentElement.classList.contains('dark'),
+        )
+        const editableElements = [editor, input].filter(
+          (element): element is HTMLElement => Boolean(element),
+        )
+        for (const element of editableElements) {
+          if (element.style.backgroundColor !== colors.background) {
+            element.style.backgroundColor = colors.background
+          }
+          if (element.style.color !== colors.foreground) element.style.color = colors.foreground
+          element.dataset.excelCellBackground = colors.background
+          element.dataset.excelCellForeground = colors.foreground
+        }
+
+        if (!getActiveExcelCellEditor(shell) && !isExcelInlineStringCell(cell)) {
+          input?.querySelectorAll<HTMLElement>('span').forEach((span) => {
+            if (span.classList.contains('fortune-formula-functionrange-cell')
+              || span.classList.contains('luckysheet-formula-text-color')) return
+            span.style.color = colors.foreground
+          })
+        }
+      } finally {
+        isSyncingEditor = false
+      }
+    }
+
+    const scheduleActiveCellColorSync = () => {
+      if (syncFrame !== null) cancelAnimationFrame(syncFrame)
+      syncFrame = requestAnimationFrame(syncActiveCellColors)
+    }
+    activeCellColorSyncRef.current = scheduleActiveCellColorSync
+
+    const inputBoxStyleObserver = new MutationObserver(() => {
+      if (!isSyncingEditor) syncActiveCellColors()
+    })
+    const editorObserver = new MutationObserver(scheduleActiveCellColorSync)
+    editorObserver.observe(shell, { childList: true, subtree: true })
+    const editorThemeObserver = new MutationObserver(scheduleActiveCellColorSync)
+    editorThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    })
+    shell.addEventListener('mousedown', scheduleActiveCellColorSync, true)
+    shell.addEventListener('dblclick', scheduleActiveCellColorSync, true)
+    shell.addEventListener('keydown', scheduleActiveCellColorSync, true)
+    shell.addEventListener('click', scheduleActiveCellColorSync, true)
+    scheduleActiveCellColorSync()
+
+    return () => {
+      activeCellColorSyncRef.current = () => {}
+      inputBoxStyleObserver.disconnect()
+      editorObserver.disconnect()
+      editorThemeObserver.disconnect()
+      shell.removeEventListener('mousedown', scheduleActiveCellColorSync, true)
+      shell.removeEventListener('dblclick', scheduleActiveCellColorSync, true)
+      shell.removeEventListener('keydown', scheduleActiveCellColorSync, true)
+      shell.removeEventListener('click', scheduleActiveCellColorSync, true)
+      if (syncFrame !== null) cancelAnimationFrame(syncFrame)
+    }
+  }, [sheets, fontLibraryReady])
+}

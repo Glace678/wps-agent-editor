@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import { parentDirectory } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { useEffect, useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
@@ -39,10 +40,13 @@ interface FileManagerProps {
 export function FileManager({ onCollapse }: FileManagerProps) {
   const { t } = useTranslation()
   const {
-    currentDir, entries, recentFiles, searchQuery, searchResults, isSearching,
     setCurrentDir, setEntries, setRecentFiles, setSearchQuery, setSearchResults, setIsSearching,
-  } = useFileStore()
-  const { setCurrentFile } = useEditorStore()
+  } = useFileStore.getState()
+  const { currentDir, entries, recentFiles, searchQuery, searchResults, isSearching } = useFileStore(
+    useShallow(({ currentDir, entries, recentFiles, searchQuery, searchResults, isSearching }) =>
+      ({ currentDir, entries, recentFiles, searchQuery, searchResults, isSearching })),
+  )
+  const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const mainDirectory = useFileSessionStore((state) => state.mainDirectory)
   const recentDirectories = useFileSessionStore((state) => state.recentDirectories)

@@ -342,6 +342,7 @@ export const pt = {
     insertFunction: "Inserir função",
   },
   agentUi: {
+    recoveryNotice: 'Foram recuperados ou isolados {count} itens de dados locais. Os originais danificados foram preservados.',
     addAttachment: 'Anexar arquivos',
     attachmentPickerFailed: 'Não foi possível abrir o seletor de arquivos do sistema. Reinicie o aplicativo.',
     removeAttachment: 'Remover o anexo {name}',

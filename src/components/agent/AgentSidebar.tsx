@@ -1,7 +1,8 @@
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi } from '@/platform'
-import { useEffect, useState, useCallback } from 'react'
+import { lazy, Suspense, useEffect, useState, useCallback } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Key, PanelRightClose, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -15,14 +16,17 @@ import {
 } from '@/lib/app-menu-events'
 import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
-import { AgentConfigDialog } from './AgentConfigDialog'
 import { TaskStatus } from './TaskStatus'
-import { ProviderSettings } from './ProviderSettings'
 import { CollaborationChat } from './CollaborationChat'
-import { CollaborationConfigDialog } from './CollaborationConfigDialog'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 import type { ConversationMessage } from '@/types/generated'
+
+// Settings are not part of the first workspace paint. Only their own overlay suspends.
+const AgentConfigDialog = lazy(() => import('./AgentConfigDialog').then((m) => ({ default: m.AgentConfigDialog })))
+const ProviderSettings = lazy(() => import('./ProviderSettings').then((m) => ({ default: m.ProviderSettings })))
+const CollaborationConfigDialog = lazy(() => import('./CollaborationConfigDialog').then((m) => ({ default: m.CollaborationConfigDialog })))
+const emptyMessages: ChatMessage[] = []
 
 let codexAutoImportStarted = false
 
@@ -48,15 +52,24 @@ interface AgentSidebarProps {
 export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const { language, t } = useTranslation()
   const {
-    agents, activeAgentId, messages, conversationIds, conversationSummaries,
-    codexImportResult, isImportingCodex, isRunning, taskStatus, activeRunId, isStopping,
     setAgents, setActiveAgentId, addMessage, appendAssistantStream, completeAssistantStream, settleStreamingMessages,
     setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    collaborationEvents, addCollaborationEvent, clearCollaborationEvents,
-  } = useAgentStore()
+    addCollaborationEvent, clearCollaborationEvents,
+  } = useAgentStore.getState()
+  const {
+    agents, activeAgentId, activeMessages, activeConversationId, conversationSummaries,
+    codexImportResult, isImportingCodex, isRunning, taskStatus, activeRunId, isStopping, collaborationEvents,
+  } = useAgentStore(useShallow((state) => ({
+    agents: state.agents, activeAgentId: state.activeAgentId,
+    activeMessages: state.messages[state.activeAgentId ?? ''] ?? emptyMessages,
+    activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
+    conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
+    isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
+    activeRunId: state.activeRunId, isStopping: state.isStopping, collaborationEvents: state.collaborationEvents,
+  })))
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null)
   const [showConfig, setShowConfig] = useState(false)
   const [showProviderSettings, setShowProviderSettings] = useState(false)
@@ -493,9 +506,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           providerId={activeAgent?.providerId ?? ''}
           model={activeAgent?.model ?? ''}
           reasoning={activeAgent?.reasoning}
-          messages={messages[activeAgentId ?? ''] || []}
+          messages={activeMessages}
           conversations={conversationSummaries}
-          activeConversationId={activeAgentId ? conversationIds[activeAgentId] : undefined}
+          activeConversationId={activeConversationId}
           isImportingCodex={isImportingCodex}
           codexImportResult={codexImportResult}
           isRunning={isRunning}
@@ -523,6 +536,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         </>
         )}
 
+        <Suspense fallback={<span role="status" className="sr-only">{t('bottomPanel.loading')}</span>}>
         {showConfig && editingAgent && (
           <AgentConfigDialog
             agent={editingAgent}
@@ -558,6 +572,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             }}
           />
         )}
+        </Suspense>
       </aside>
     </TooltipProvider>
   )

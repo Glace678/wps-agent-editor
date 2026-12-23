@@ -1,8 +1,8 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural + pure-logic checks for Excel toolbar hover shortcut decoration.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -10,8 +10,8 @@ import { createRequire } from 'node:module'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const srcPath = path.join(root, 'src/lightweight-office/utils/excel-toolbar-shortcuts.ts')
 const editorPath = path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx')
-const src = fs.readFileSync(srcPath, 'utf8')
-const editor = fs.readFileSync(editorPath, 'utf8')
+const src = readFeatureSource(srcPath, 'utf8')
+const editor = readFeatureSource(editorPath, 'utf8')
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
 const compiled = ts.transpileModule(src, {

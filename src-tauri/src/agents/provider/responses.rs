@@ -1,0 +1,260 @@
+use super::*;
+
+pub(super) fn openai_event_delta(value: &Value) -> AppResult<Option<String>> {
+    let content = value
+        .pointer("/choices/0/delta/content")
+        .or_else(|| value.pointer("/choices/0/message/content"));
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    let mut delta = String::new();
+    append_content(&mut delta, content)?;
+    Ok((!delta.is_empty()).then_some(delta))
+}
+
+pub(super) fn anthropic_event_delta<'a>(event_name: &str, value: &'a Value) -> Option<&'a str> {
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(event_name);
+    match event_type {
+        "content_block_start"
+            if value.pointer("/content_block/type").and_then(Value::as_str) == Some("text") =>
+        {
+            value.pointer("/content_block/text").and_then(Value::as_str)
+        }
+        "content_block_delta"
+            if value.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") =>
+        {
+            value.pointer("/delta/text").and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse_openai_events(
+    events: Vec<(String, Value)>,
+) -> AppResult<(String, AgentCacheUsage)> {
+    let mut text = String::new();
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    for (_, value) in events {
+        check_provider_error(&value)?;
+        if let Some(content) = value.pointer("/choices/0/delta/content") {
+            append_content(&mut text, content)?;
+        } else if let Some(content) = value.pointer("/choices/0/message/content") {
+            append_content(&mut text, content)?;
+        }
+        if let Some(reported) = value.get("usage") {
+            // wps_06 F3: merge field-by-field; a later partial usage chunk must
+            // not erase cache numbers or the measured flag from an earlier one.
+            merge_openai_stream_usage(&mut usage, reported);
+        }
+        validate_response_text(&text)?;
+    }
+    if text.is_empty() {
+        return Err(AppError::new(
+            "invalid-provider-response",
+            "OpenAI-compatible SSE response did not contain assistant text",
+        ));
+    }
+    Ok((text, usage))
+}
+
+pub(super) fn parse_anthropic_events(
+    events: Vec<(String, Value)>,
+) -> AppResult<(String, AgentCacheUsage)> {
+    let mut text = String::new();
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    for (event_name, value) in events {
+        check_provider_error(&value)?;
+        let event_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(&event_name);
+        match event_type {
+            "content_block_start" => {
+                if value.pointer("/content_block/type").and_then(Value::as_str) == Some("text") {
+                    if let Some(delta) =
+                        value.pointer("/content_block/text").and_then(Value::as_str)
+                    {
+                        text.push_str(delta);
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if value.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
+                    if let Some(delta) = value.pointer("/delta/text").and_then(Value::as_str) {
+                        text.push_str(delta);
+                    }
+                }
+            }
+            "message_start" => {
+                if let Some(reported) = value.pointer("/message/usage") {
+                    merge_anthropic_stream_usage(&mut usage, reported);
+                }
+            }
+            "message_delta" => {
+                if let Some(reported) = value.get("usage") {
+                    merge_anthropic_stream_usage(&mut usage, reported);
+                }
+            }
+            _ => {}
+        }
+        validate_response_text(&text)?;
+    }
+    if text.is_empty() {
+        return Err(AppError::new(
+            "invalid-provider-response",
+            "Anthropic SSE response did not contain assistant text",
+        ));
+    }
+    usage.refresh_hit_rate();
+    Ok((text, usage))
+}
+
+pub(super) fn parse_google_events(
+    events: Vec<(String, Value)>,
+) -> AppResult<(String, AgentCacheUsage)> {
+    let mut text = String::new();
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    for (_, value) in events {
+        check_provider_error(&value)?;
+        text.push_str(&google_text(&value));
+        if let Some(reported) = value.get("usageMetadata") {
+            usage = google_usage(Some(reported));
+        }
+        validate_response_text(&text)?;
+    }
+    if text.is_empty() {
+        return Err(AppError::new(
+            "invalid-provider-response",
+            "Google SSE response did not contain assistant text",
+        ));
+    }
+    Ok((text, usage))
+}
+
+fn merge_anthropic_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
+    if let Some(input) = uint(value.get("input_tokens")) {
+        usage.cache_miss_tokens = input;
+    }
+    if let Some(cache_read) = uint(value.get("cache_read_input_tokens")) {
+        usage.cache_read_tokens = cache_read;
+        usage.measured = true;
+    }
+    if let Some(cache_write) = uint(value.get("cache_creation_input_tokens")) {
+        usage.cache_write_tokens = cache_write;
+        usage.measured = true;
+    }
+    if let Some(output) = uint(value.get("output_tokens")) {
+        usage.completion_tokens = output;
+    }
+    usage.prompt_tokens = usage
+        .cache_miss_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+    usage.requests = 1;
+    usage.refresh_hit_rate();
+}
+
+fn append_content(output: &mut String, value: &Value) -> AppResult<()> {
+    if let Some(text) = value.as_str() {
+        output.push_str(text);
+        return Ok(());
+    }
+    if let Some(parts) = value.as_array() {
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                output.push_str(text);
+            }
+        }
+        return Ok(());
+    }
+    if value.is_null() {
+        return Ok(());
+    }
+    Err(AppError::new(
+        "invalid-provider-response",
+        "Provider returned an unsupported assistant content shape",
+    ))
+}
+
+pub(super) fn anthropic_text(value: &Value) -> String {
+    value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            (block["type"] == "text")
+                .then(|| block["text"].as_str())
+                .flatten()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn google_text(value: &Value) -> String {
+    value["candidates"]
+        .as_array()
+        .and_then(|candidates| candidates.first())
+        .and_then(|candidate| candidate["content"]["parts"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .unwrap_or("Provider reported an unspecified error");
+        return Err(AppError::new(
+            "provider-error",
+            truncate_chars(message, 2048),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn provider_error_message(body: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        for candidate in [
+            value.pointer("/error/message"),
+            value.pointer("/error/status"),
+            value.get("message"),
+        ] {
+            if let Some(message) = candidate.and_then(Value::as_str) {
+                return truncate_chars(message, 2048);
+            }
+        }
+    }
+    truncate_chars(&String::from_utf8_lossy(body), 2048)
+}
+
+pub(super) fn openai_text(value: &Value) -> Option<String> {
+    let content = value.pointer("/choices/0/message/content")?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    content.as_array().map(|parts| {
+        parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}

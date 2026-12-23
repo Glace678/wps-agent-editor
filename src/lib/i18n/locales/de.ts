@@ -342,6 +342,7 @@ export const de = {
     insertFunction: "Funktion einfügen",
   },
   agentUi: {
+    recoveryNotice: '{count} lokale Datenelemente wurden wiederhergestellt oder isoliert. Beschädigte Originale wurden aufbewahrt.',
     addAttachment: 'Dateien anhängen',
     attachmentPickerFailed: 'Die Systemdateiauswahl konnte nicht geöffnet werden. Starten Sie die App neu.',
     removeAttachment: 'Anhang {name} entfernen',

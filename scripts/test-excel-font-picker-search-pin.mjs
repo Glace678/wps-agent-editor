@@ -1,15 +1,15 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: Excel font/size picker search is pinned above the scroll list
  * (not sticky inside it), so options cannot paint through the search chrome.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const read = (relativePath) =>
-  fs.readFileSync(path.join(root, relativePath), 'utf8')
+  readFeatureSource(path.join(root, relativePath), 'utf8')
 const src = read('src/lightweight-office/editors/ExcelEditor.tsx')
 const kindSource = read('src/lightweight-office/utils/excel-picker-kind.ts')
 const copySource = read('src/lightweight-office/utils/excel-picker-copy.ts')
@@ -81,9 +81,9 @@ test('font/format/size picker kind detection covers Fortune locales + heuristics
 })
 
 test('font-size uses short localized placeholders', () => {
-  const en = fs.readFileSync(path.join(root, 'src/lib/i18n/locales/en.ts'), 'utf8')
-  const zh = fs.readFileSync(path.join(root, 'src/lib/i18n/locales/zh-CN.ts'), 'utf8')
-  const pt = fs.readFileSync(path.join(root, 'src/lib/i18n/locales/pt.ts'), 'utf8')
+  const en = readFeatureSource(path.join(root, 'src/lib/i18n/locales/en.ts'), 'utf8')
+  const zh = readFeatureSource(path.join(root, 'src/lib/i18n/locales/zh-CN.ts'), 'utf8')
+  const pt = readFeatureSource(path.join(root, 'src/lib/i18n/locales/pt.ts'), 'utf8')
   assert.match(en, /fontSizeSearchPlaceholder:\s*'Size'/)
   assert.match(zh, /fontSizeSearchPlaceholder:\s*'\\u5b57\\u53f7'/)
   // Must not use long phrases that force a wide size popup.
@@ -91,8 +91,8 @@ test('font-size uses short localized placeholders', () => {
 })
 
 test('i18n exposes format and font-size search placeholders', () => {
-  const en = fs.readFileSync(path.join(root, 'src/lib/i18n/locales/en.ts'), 'utf8')
-  const zh = fs.readFileSync(path.join(root, 'src/lib/i18n/locales/zh-CN.ts'), 'utf8')
+  const en = readFeatureSource(path.join(root, 'src/lib/i18n/locales/en.ts'), 'utf8')
+  const zh = readFeatureSource(path.join(root, 'src/lib/i18n/locales/zh-CN.ts'), 'utf8')
   assert.match(en, /fontSizeSearchPlaceholder/)
   assert.match(en, /formatSearchPlaceholder/)
   assert.match(zh, /fontSizeSearchPlaceholder/)

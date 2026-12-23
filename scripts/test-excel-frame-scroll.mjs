@@ -1,15 +1,15 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /** Structural coverage for frame-aligned Fortune scrollbar updates. */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const util = fs.readFileSync(
+const util = readFeatureSource(
   path.join(root, 'src/lightweight-office/utils/excel-frame-scroll.ts'),
   'utf8',
 )
-const editor = fs.readFileSync(
+const editor = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx'),
   'utf8',
 )

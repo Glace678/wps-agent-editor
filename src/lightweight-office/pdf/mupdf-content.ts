@@ -1,0 +1,303 @@
+import type { PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
+import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
+import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
+import { destroyObject, withPdfHandles } from './worker/handles'
+import { PdfWorkerError, copyArrayBuffer, mupdf, type OpenDocumentState } from './mupdf-engine'
+import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
+import { readWaeRecord } from './mupdf-annotations'
+
+export function renderPage(
+  state: OpenDocumentState,
+  pageIndex: number,
+  targetWidth: number,
+  rotation: PdfRotation,
+): PdfRenderResult {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const bounds = pageBounds(page)
+    const baseWidth = bounds[2] - bounds[0]
+    const baseHeight = bounds[3] - bounds[1]
+    const rotatedWidth = rotation === 90 || rotation === 270 ? baseHeight : baseWidth
+    const rotatedHeight = rotation === 90 || rotation === 270 ? baseWidth : baseHeight
+    const requestedScale = Math.max(0.05, targetWidth / rotatedWidth)
+    const pixelScale = Math.sqrt(MAX_PAGE_PIXELS / (rotatedWidth * rotatedHeight))
+    const sideScale = MAX_PAGE_SIDE / Math.max(rotatedWidth, rotatedHeight)
+    const scale = Math.min(requestedScale, pixelScale, sideScale)
+    const matrix = rotationMatrix(rotation, scale)
+    const transformedBounds = mupdf.Rect.transform(bounds, matrix)
+    return withPdfHandles((own) => {
+      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, false))
+      const device = own(new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap))
+      pixmap.clear(255)
+      page.runPageContents(device, matrix)
+      const annotations = page.getAnnotations()
+      try {
+        for (const annotation of annotations) {
+          if (!readWaeRecord(page, pageIndex, annotation, false)) annotation.run(device, matrix)
+        }
+      } finally {
+        annotations.forEach(destroyObject)
+      }
+      page.runPageWidgets(device, matrix)
+      device.close()
+      return {
+        pageIndex,
+        width: pixmap.getWidth(),
+        height: pixmap.getHeight(),
+        png: copyArrayBuffer(pixmap.asPNG()),
+      }
+    })
+  } finally {
+    destroyObject(page)
+  }
+}
+
+const MAX_TEXT_LINES_PER_PAGE = 8_000
+
+const MAX_TEXT_LINE_CHARS = 4_096
+
+/** MuPDF 结构化文本里的子集字体会带 6 字母前缀，如 "LNUHNF+SimSun"。 */
+function stripSubsetFontPrefix(name: string): string {
+  return name.replace(/^[A-Z]{6}\+/, '')
+}
+
+function colorToHex(color: number[] | null | undefined): string | undefined {
+  if (!Array.isArray(color) || color.length < 3) return undefined
+  const channel = (value: number) => Math.min(Math.max(Math.round(value * 255), 0), 255)
+    .toString(16)
+    .padStart(2, '0')
+  return `#${channel(color[0])}${channel(color[1])}${channel(color[2])}`
+}
+
+interface ActiveTextLine {
+  truncated?: boolean
+  bbox: [number, number, number, number]
+  wmode: number
+  horizontal: boolean
+  text: string
+  spans: PdfTextSpan[]
+  hasBodyStyle: boolean
+  fontFamily?: string
+  fontSize?: number
+  baseline?: number
+  fontBold?: boolean
+  fontItalic?: boolean
+  fontMono?: boolean
+  fontWeight?: number
+  color?: string
+}
+
+const LEADING_BULLET_OR_SPACE_RE = /^[\s•·▪▫◦●○■□◆◇▸▹►▶\-–—]+$/
+
+function trimLineSpans(spans: PdfTextSpan[]): PdfTextSpan[] {
+  const out = spans.map((s) => ({ ...s }))
+  while (out.length > 0 && /^\s+$/.test(out[0].text)) out.shift()
+  if (out.length > 0) out[0].text = out[0].text.replace(/^\s+/, '')
+  while (out.length > 0 && /^\s+$/.test(out[out.length - 1].text)) out.pop()
+  if (out.length > 0) out[out.length - 1].text = out[out.length - 1].text.replace(/\s+$/, '')
+  return out.filter((s) => s.text.length > 0)
+}
+
+export function textLayerForPage(
+  state: OpenDocumentState,
+  pageIndex: number,
+): PdfTextLayer {
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const lines: PdfTextLine[] = []
+    const paragraphs: PdfTextLayer['paragraphs'] = []
+    const images: PdfPageImage[] = []
+    const bounds = pageBounds(page)
+    let blockStart = 0
+    let active: ActiveTextLine | null = null
+    let blockLineStart = 0
+    const finalizeLine = () => {
+      if (!active) return
+      const line = active
+      active = null
+      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.wmode === 1 || !line.horizontal || line.truncated) return
+      const text = line.text.trim()
+      const [x0, y0, x1, y1] = line.bbox
+      if (!text || x1 - x0 <= 0 || y1 - y0 <= 0) return
+      const rect = normalizeRect(page, line.bbox)
+      if (rect.width <= 0 || rect.height <= 0) return
+      const spans = trimLineSpans(line.spans)
+      lines.push({
+        text: text.length > MAX_TEXT_LINE_CHARS ? text.slice(0, MAX_TEXT_LINE_CHARS) : text,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        fontFamily: line.fontFamily,
+        fontSize: typeof line.fontSize === 'number' && Number.isFinite(line.fontSize)
+          ? Math.min(Math.max(line.fontSize, 0.1), 288)
+          : undefined,
+        baseline: line.baseline,
+        fontBold: line.fontBold,
+        fontItalic: line.fontItalic,
+        fontMono: line.fontMono,
+        fontWeight: line.fontWeight,
+        color: line.color,
+        spans: spans.length > 0 ? spans : undefined,
+      })
+    }
+    const structuredText = page.toStructuredText('preserve-images')
+    try {
+      structuredText.walk({
+        beginTextBlock() {
+          blockStart = lines.length
+          blockLineStart = lines.length
+        },
+        beginLine(bbox, wmode, direction) {
+          finalizeLine()
+          active = {
+            bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
+            wmode,
+            horizontal: Math.abs(direction[1]) <= 0.1 && Math.abs(direction[0]) >= 0.9,
+            text: '',
+            spans: [],
+            hasBodyStyle: false,
+          }
+        },
+        onChar(c, origin, font, size, quad, color) {
+          try {
+            if (!active || active.truncated) return
+            const normalized = normalizePdfUnicodeText(c)
+            if (active.text.length + normalized.length > MAX_TEXT_LINE_CHARS) {
+              active.truncated = true
+              return
+            }
+            active.text += normalized
+            const rawFont = stripSubsetFontPrefix(font.getName())
+            const parsedFont = parsePdfFontName(rawFont)
+            const hexColor = colorToHex(color)
+            const bold = font.isBold() || (parsedFont.weightHint ?? 400) >= 600
+            const italic = font.isItalic() || Boolean(parsedFont.italicHint)
+            const mono = Boolean(font.isMono?.() || parsedFont.monoHint)
+            const weight = parsedFont.weightHint ?? (bold ? 700 : 400)
+            const isBodyChar = !LEADING_BULLET_OR_SPACE_RE.test(normalized)
+            if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
+              active.fontFamily = rawFont
+              active.fontSize = size
+              active.baseline = origin[1] - active.bbox[1]
+              active.fontBold = bold
+              active.fontItalic = italic
+              active.fontMono = mono
+              active.fontWeight = weight
+              active.color = hexColor
+              if (isBodyChar) active.hasBodyStyle = true
+            }
+            const quadW = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
+            const spaceWidthPt = normalized === ' ' && quadW > size * 0.38 ? Number(quadW.toFixed(2)) : undefined
+            const lastSpan = active.spans[active.spans.length - 1]
+            if (
+              !spaceWidthPt
+              && lastSpan
+              && !lastSpan.spaceWidthPt
+              && lastSpan.color === hexColor
+              && lastSpan.bold === bold
+              && lastSpan.italic === italic
+            ) {
+              lastSpan.text += normalized
+            } else {
+              active.spans.push(
+                spaceWidthPt
+                  ? { text: normalized, color: hexColor, bold, italic, spaceWidthPt }
+                  : { text: normalized, color: hexColor, bold, italic },
+              )
+            }
+          } finally {
+            destroyObject(font)
+          }
+        },
+        endLine() {
+          finalizeLine()
+        },
+        endTextBlock() {
+          finalizeLine()
+          const blockLines = lines.slice(blockLineStart)
+          const blockAlign = inferBlockAlign(blockLines, bounds[2] - bounds[0])
+          paragraphs.push(...textParagraphs(
+            lines.slice(blockStart), bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,
+          ))
+        },
+        onImageBlock(bbox, _matrix, image) {
+          try {
+            const rect = normalizeRect(page, bbox)
+            if (rect.width < 0.008 || rect.height < 0.008) return
+            const dup = images.some((item) => (
+              Math.abs(item.x - rect.x) < 0.004 && Math.abs(item.y - rect.y) < 0.004
+              && Math.abs(item.width - rect.width) < 0.004 && Math.abs(item.height - rect.height) < 0.004
+            ))
+            if (!dup) images.push(rect)
+          } finally {
+            destroyObject(image)
+          }
+        },
+      })
+      finalizeLine()
+    } finally {
+      destroyObject(structuredText)
+    }
+    return { pageIndex, lines, paragraphs, images }
+  } finally {
+    destroyObject(page)
+  }
+}
+
+export function extractText(state: OpenDocumentState): string {
+  const pages: string[] = []
+  for (let index = 0; index < state.document.countPages(); index += 1) {
+    const page = state.document.loadPage(index)
+    try {
+      const structuredText = page.toStructuredText({})
+      try {
+        pages.push(structuredText.asText())
+      } finally {
+        destroyObject(structuredText)
+      }
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return pages.join('\n\n')
+}
+
+export function saveDocument(state: OpenDocumentState): PdfSaveResult {
+  // subsetFonts()/garbage 收集会改写 PDF 对象，必须处于 operation 中，否则 MuPDF
+  // 会对每次改写报 “Can't alter an object other than in an operation”。
+  // 用隐式操作：保存属于内部维护，不应进入用户的撤销栈。
+  state.document.beginImplicitOperation()
+  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+  let finished = false
+  try {
+    try {
+      state.document.subsetFonts()
+    } catch (error) {
+      throw new PdfWorkerError(
+        'font-subset-failed',
+        error instanceof Error ? error.message : 'Could not subset embedded fonts',
+      )
+    }
+    buffer = state.document.saveToBuffer(
+      'compress=yes,compress-fonts=yes,garbage=deduplicate,encrypt=keep',
+    )
+    if (buffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (buffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+    }
+    const data = copyArrayBuffer(buffer.asUint8Array())
+    state.document.endOperation()
+    finished = true
+    return { data }
+  } finally {
+    destroyObject(buffer)
+    if (!finished) state.document.abandonOperation()
+  }
+}

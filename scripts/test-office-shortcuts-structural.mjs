@@ -1,3 +1,4 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural check: shared office-shortcuts module is consumed by
  * text editor + common document parent (Word/Excel path).
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function read(rel) {
-  return fs.readFileSync(path.join(root, rel), 'utf8')
+  return readFeatureSource(path.join(root, rel), 'utf8')
 }
 
 let passed = 0

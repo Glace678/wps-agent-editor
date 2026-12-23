@@ -342,6 +342,7 @@ export const ru = {
     insertFunction: "Вставить функцию",
   },
   agentUi: {
+    recoveryNotice: 'Восстановлено или изолировано локальных элементов данных: {count}. Повреждённые оригиналы сохранены.',
     addAttachment: 'Прикрепить файлы',
     attachmentPickerFailed: 'Не удалось открыть системное окно выбора файлов. Перезапустите приложение.',
     removeAttachment: 'Удалить вложение {name}',

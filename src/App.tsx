@@ -55,24 +55,9 @@ function runZoomMenuAction(action: ZoomMenuAction): void {
   invokeDocumentZoomCommand(action)
 }
 
-function recoverySummary(language: string, count: number): string {
-  const messages: Record<string, string> = {
-    'zh-CN': `已恢复或隔离 ${count} 项本地数据。原始损坏文件已保留。`,
-    en: `Recovered or isolated ${count} local data item(s). Damaged originals were preserved.`,
-    de: `${count} lokale Datenelemente wurden wiederhergestellt oder isoliert. Beschadigte Originale wurden beibehalten.`,
-    es: `Se recuperaron o aislaron ${count} elementos de datos locales. Se conservaron los originales danados.`,
-    fr: `${count} element(s) de donnees locales ont ete recuperes ou isoles. Les originaux endommages ont ete conserves.`,
-    ja: `ローカルデータ ${count} 件を復元または隔離しました。破損した元ファイルは保持されています。`,
-    pt: `${count} item(ns) de dados locais foram recuperados ou isolados. Os originais danificados foram preservados.`,
-    ru: `Восстановлено или изолировано локальных элементов данных: ${count}. Поврежденные оригиналы сохранены.`,
-    ar: `تمت استعادة أو عزل ${count} من عناصر البيانات المحلية مع الاحتفاظ بالملفات الاصلية التالفة.`,
-  }
-  return messages[language] ?? messages.en
-}
-
 export default function App() {
-  const { setRecentFiles } = useFileStore()
-  const { language, t } = useTranslation()
+  const setRecentFiles = useFileStore((state) => state.setRecentFiles)
+  const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
   useAgentBridge()
   useNativeCloseGuard()
@@ -358,7 +343,7 @@ export default function App() {
           data-testid="recovery-notice"
         >
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <span className="min-w-0 flex-1">{recoverySummary(language, recoveryNotices.length)}</span>
+          <span className="min-w-0 flex-1">{t('agentUi.recoveryNotice', { count: recoveryNotices.length })}</span>
           <button
             type="button"
             className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"

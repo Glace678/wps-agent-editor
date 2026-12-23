@@ -1,0 +1,253 @@
+use super::*;
+
+fn package(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in parts {
+        writer
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn minimal_package(document: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut parts = vec![
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#.as_slice(),
+            ),
+            ("word/document.xml", document.as_bytes()),
+        ];
+    parts.extend_from_slice(extra);
+    package(&parts)
+}
+
+fn utf16le_xml(source: &str) -> Vec<u8> {
+    let mut output = vec![0xff, 0xfe];
+    for unit in source.encode_utf16() {
+        output.extend_from_slice(&unit.to_le_bytes());
+    }
+    output
+}
+
+fn utf16_xml_without_bom(source: &str, little_endian: bool) -> Vec<u8> {
+    let mut output = Vec::new();
+    for unit in source.encode_utf16() {
+        let bytes = if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        output.extend_from_slice(&bytes);
+    }
+    output
+}
+
+fn read_part(data: &[u8], name: &str) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut file = archive.by_name(name).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+const RELS: &[u8] = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/><Relationship Id="rIdUnknown" Type="urn:unknown" Target="../custom/item.bin"/></Relationships>"#;
+
+#[test]
+fn normalizes_safe_vml_table_and_invisible_underline() {
+    let document = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1025" o:spid="_x0000_s1025" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage" o:title="Legacy &amp; image"/><o:lock v:ext="edit" aspectratio="t"/></v:shape></w:pict></w:r></w:p>
+<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let source = minimal_package(
+        &document,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"opaque-image"),
+            ("custom/item.bin", b"unknown-part"),
+        ],
+    );
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.normalized_legacy_image_count, 1);
+    assert_eq!(normalized.normalized_table_count, 1);
+    assert_eq!(normalized.removed_underline_run_count, 1);
+
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(xml.contains("<w:drawing"));
+    assert!(!xml.contains("<w:pict"));
+    assert!(xml.contains("r:embed=\"rIdImage\""));
+    assert!(xml.contains("cx=\"914400\" cy=\"457200\""));
+    assert!(xml.contains("descr=\"Legacy &amp; image\""));
+    assert!(xml.contains("<w:tblBorders><w:top w:val=\"nil\""));
+    assert!(xml.matches("<w:tcBorders>").count() >= 2);
+    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+
+    assert_eq!(
+        read_part(&normalized.data, "custom/item.bin"),
+        b"unknown-part"
+    );
+    assert_eq!(
+        read_part(&normalized.data, "word/_rels/document.xml.rels"),
+        RELS
+    );
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.normalized_legacy_image_count, 0);
+    assert_eq!(second.normalized_table_count, 0);
+    assert_eq!(second.removed_underline_run_count, 0);
+    assert_eq!(second.data, normalized.data);
+}
+
+#[test]
+fn respects_ul_trail_space_compatibility_setting() {
+    let document = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let settings = format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace/></w:settings>"#,);
+    let source = minimal_package(&document, &[("word/settings.xml", settings.as_bytes())]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 0);
+    assert_eq!(normalized.data, source);
+}
+
+#[test]
+fn skips_positioned_vml_and_complex_merged_tables() {
+    let document = format!(
+        r##"<w:document xmlns:w="{WORD_NS}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape type="#_x0000_t75" style="position:absolute;width:72pt;height:36pt"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p>
+<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:vMerge/><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl>
+</w:body></w:document>"##,
+    );
+    let source = minimal_package(&document, &[("word/_rels/document.xml.rels", RELS)]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.normalized_legacy_image_count, 0);
+    assert_eq!(normalized.normalized_table_count, 0);
+    assert_eq!(normalized.data, source);
+}
+
+#[test]
+fn malformed_xml_fails_without_mutating_the_source_buffer() {
+    let source = minimal_package(
+        &format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p></w:body></w:document>"#),
+        &[],
+    );
+    let original = source.clone();
+    let error = normalize_package(source.clone()).unwrap_err();
+    assert_eq!(error.code, "invalid-document");
+    assert_eq!(source, original);
+}
+
+#[test]
+fn rejects_dtd_depth_and_unsafe_zip_names() {
+    let dtd = minimal_package(
+        &format!(r#"<!DOCTYPE x [<!ENTITY x "boom">]><w:document xmlns:w="{WORD_NS}"/>"#),
+        &[],
+    );
+    assert_eq!(normalize_package(dtd).unwrap_err().code, "invalid-document");
+
+    let mut deep = format!(r#"<w:document xmlns:w="{WORD_NS}">"#);
+    for _ in 0..MAX_XML_DEPTH {
+        deep.push_str("<w:p>");
+    }
+    for _ in 0..MAX_XML_DEPTH {
+        deep.push_str("</w:p>");
+    }
+    deep.push_str("</w:document>");
+    let error = normalize_package(minimal_package(&deep, &[])).unwrap_err();
+    assert_eq!(error.code, "document-processing-limit");
+    assert_eq!(error.details.unwrap()["stage"], "xml-depth");
+
+    let unsafe_package = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", b"<document/>"),
+        ("word/../outside.bin", b"bad"),
+    ]);
+    assert_eq!(
+        normalize_package(unsafe_package).unwrap_err().code,
+        "invalid-document"
+    );
+}
+
+#[test]
+fn unchanged_valid_package_is_byte_identical() {
+    let source = minimal_package(
+        &format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#
+        ),
+        &[("custom/opaque.bin", b"opaque")],
+    );
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.data, source);
+    assert_eq!(normalized.normalized_legacy_image_count, 0);
+    assert_eq!(normalized.normalized_table_count, 0);
+    assert_eq!(normalized.removed_underline_run_count, 0);
+}
+
+#[test]
+fn utf16_wordprocessing_parts_are_preserved_instead_of_rejected() {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>UTF-16</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    for document in [
+        utf16le_xml(&xml),
+        utf16_xml_without_bom(&xml, true),
+        utf16_xml_without_bom(&xml, false),
+    ] {
+        let source = package(&[
+                (
+                    "[Content_Types].xml",
+                    br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+                ),
+                ("word/document.xml", &document),
+            ]);
+
+        let normalized = normalize_package(source.clone()).unwrap();
+        assert_eq!(normalized.data, source);
+        assert_eq!(normalized.normalized_legacy_image_count, 0);
+        assert_eq!(normalized.normalized_table_count, 0);
+        assert_eq!(normalized.removed_underline_run_count, 0);
+    }
+}
+
+#[test]
+fn accepts_directory_entries_and_rejects_corrupt_part_crc() {
+    let document = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>CRC</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .add_directory("word/", SimpleFileOptions::default())
+        .unwrap();
+    for (name, data) in [
+        ("[Content_Types].xml", b"<Types/>".as_slice()),
+        ("word/document.xml", document.as_bytes()),
+        ("custom/crc.bin", b"crc-payload-unique".as_slice()),
+    ] {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(data).unwrap();
+    }
+    let source = writer.finish().unwrap().into_inner();
+    assert_eq!(normalize_package(source.clone()).unwrap().data, source);
+
+    let mut corrupt = source;
+    let payload = b"crc-payload-unique";
+    let offset = corrupt
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .expect("stored test payload");
+    corrupt[offset] ^= 0xff;
+    let error = normalize_package(corrupt).unwrap_err();
+    assert_eq!(error.code, "invalid-document");
+    assert!(error.message.contains("Cannot validate DOCX part"));
+}

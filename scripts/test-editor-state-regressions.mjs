@@ -9,6 +9,7 @@ import { sheetsToXlsxBuffer, sheetsToCsvBuffer } from '../src/lightweight-office
 import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header.ts'
 import { inferBlockAlign, textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs.ts'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
+import { dedupeAgentAttachments } from '../src/lib/agent-attachments.ts'
 import { parentDirectory } from '../src/lib/path.ts'
 import { useAgentStore } from '../src/stores/agent.store.ts'
 import { AppError } from '../src/platform/app-error.ts'
@@ -30,6 +31,19 @@ function inputColorsAndPaths() {
   assert.equal(parentDirectory('\\\\server\\share', true), null)
   assert.equal(parentDirectory('/item.txt', false), '/')
   assert.equal(parentDirectory('/', false), null)
+  const attach = (path) => ({ path, name: path, source: 'picker', grantId: 'temporary' })
+  const filled = Array.from({ length: 12 }, (_, n) => attach(String(n)))
+  assert.deepEqual(dedupeAgentAttachments(filled, [attach('later')]), filled)
+  const platform = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    for (const [os, size] of [['Linux', 2], ['Darwin', 2], ['Win32', 1]]) {
+      Object.defineProperty(globalThis, 'navigator', { value: { platform: os }, configurable: true })
+      assert.equal(dedupeAgentAttachments([attach('a/A.txt')], [attach('a/a.txt')]).length, size)
+    }
+  } finally {
+    if (platform) Object.defineProperty(globalThis, 'navigator', platform)
+    else delete globalThis.navigator
+  }
   const nativeError = new Error('local error')
   assert.equal(AppError.from(nativeError).cause, nativeError)
   const tagged = Object.assign(new Error('tagged'), { code: 'invalid-path' })
@@ -154,7 +168,18 @@ function tableInsertion() {
     assert.equal(spanning.rowSpan, 3)
     assert.equal(insertTableRowAfter(body.rows[2]).cells.length, 3)
     assert.equal(insertTableRowAfter(table.tHead.rows[0]).cells.length, 3)
+    table.querySelector('thead tr').insertCell().textContent = 'head data'
+    table.insertAdjacentHTML('beforeend', '<tbody data-team="b"><tr><td rowspan="0">second</td></tr></tbody><tfoot class="total"><tr><td>total</td></tr></tfoot>')
     const serialized = serializeTableElement(table)
+    const saved = new JSDOM(serialized)
+    const reopened = saved.window.document.querySelector('table')
+    assert.equal(reopened.tBodies.length, 2)
+    assert.equal(reopened.tBodies[1].dataset.team, 'b')
+    assert.equal(reopened.tBodies[1].rows[0].cells[0].rowSpan, 0)
+    assert.equal(reopened.tFoot.className, 'total')
+    assert.equal(reopened.tFoot.textContent, 'total')
+    assert.equal(reopened.tHead.rows[0].lastElementChild.tagName, 'TD')
+    saved.window.close()
     assert.doesNotMatch(serialized, /data-notepad-/)
     assert.match(serialized, /data-user-id="u"/)
   } finally {

@@ -1,23 +1,23 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: shell chrome (document tab bar / notepad toolbar) must NOT sit
  * inside .document-zoom-target, so it stays full size at any document zoom.
  * Only the PDF page content keeps page-level CSS zoom, mounted below the tab bar.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const src = fs.readFileSync(
+const src = readFeatureSource(
   path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
   'utf8',
 )
-const textEditor = fs.readFileSync(
+const textEditor = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/TextEditor.tsx'),
   'utf8',
 )
-const pdfViewer = fs.readFileSync(
+const pdfViewer = readFeatureSource(
   path.join(root, 'src/lightweight-office/editors/PdfViewer.tsx'),
   'utf8',
 )

@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Trash2 } from 'lucide-react'
 import { desktopApi } from '@/platform'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
@@ -17,77 +10,21 @@ import type { FileStatInfo } from '@/types/file'
 import { documentBridge } from '../agent/document-bridge'
 import { PdfToolbar, type PdfEditTool, type PdfFitMode, type PdfPageLayout } from '../components/PdfToolbar'
 import { readFileBytes } from '../utils/file-io'
-import {
-  DEFAULT_OFFICE_FONT_FAMILY,
-  loadSystemFontFaces,
-  normalizeSystemFontFamilyName,
-  type SystemFontFace,
-} from '../utils/system-fonts'
+import { DEFAULT_OFFICE_FONT_FAMILY, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, renderLineSpansHtml, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
-import {
-  computeBodyLetterSpacingPt,
-  hasHeterogeneousSpans,
-  measureBodyEditMinSizePt,
-  measureSpaceWidthPt,
-  pdfTextBaselineShift,
-  pdfTextFontFamily,
-} from '../pdf/pdf-text-layout'
+import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt, measureSpaceWidthPt, pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
 import { normalizeFontMatchKey, parsePdfFontName } from '../pdf/pdf-text-normalize'
-import {
-  detectImageMime,
-  MAX_IMAGE_BYTES,
-  MAX_IMAGE_PIXELS,
-  readImageDimensions,
-} from '../pdf/pdf-image-header'
-import {
-  PDF_BASE_FONT,
-  PDF_BASE_FONTS,
-  pdfMessage,
-} from '../pdf/pdf-messages'
-import {
-  canonicalLayerStyle,
-  clampZoom,
-  editedPdfName,
-  errorMessage,
-  fontDescriptor,
-  isDigitKey,
-  isEditableTarget,
-  isPdfEmbeddableFont,
-  RESIZE_HANDLE_STYLES,
-  isZoomInKey,
-  isZoomOutKey,
-  isZoomResetKey,
-  sameNumberArray,
-  samePath,
-  standaloneBuffer,
-} from '../pdf/pdf-viewer-utils'
+import { detectImageMime, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, readImageDimensions } from '../pdf/pdf-image-header'
+import { PDF_BASE_FONT, PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
+import { canonicalLayerStyle, clampZoom, editedPdfName, errorMessage, fontDescriptor, isDigitKey, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, isZoomInKey, isZoomOutKey, isZoomResetKey, samePath, standaloneBuffer } from '../pdf/pdf-viewer-utils'
 import { PDF_TEXT_WRAP_TOLERANCE } from '../pdf/pdf-text-paragraphs'
-import {
-  normalizePdfRect,
-  pdfCanonicalToViewRect,
-  pdfViewSize,
-  pdfViewToCanonicalRect,
-} from '../pdf/pdf-coordinates'
-import type {
-  PdfAnnotationRecord,
-  PdfFontDescriptor,
-  PdfImageAnnotationRecord,
-  PdfMutationResult,
-  PdfNormalizedRect,
-  PdfOpenResult,
-  PdfPageImage,
-  PdfPageInfo,
-  PdfRotation,
-  PdfTextAnnotationRecord,
-  PdfTextLayer,
-  PdfTextParagraph,
-  PdfTextSpan,
-} from '../pdf/mupdf-protocol'
-
-const MAX_PAGE_CSS_WIDTH = 896
-const CONTAINER_H_PADDING = 32
-const PAGE_GAP = 16
+import { normalizePdfRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
+import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfOpenResult, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan } from '../pdf/mupdf-protocol'
+import { CONTAINER_H_PADDING, PAGE_GAP, basePageWidth } from './pdf-view-layout'
+import { usePdfPageVisibility } from './use-pdf-page-visibility'
+import { usePdfVisibleRenders } from './use-pdf-visible-renders'
+import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 
 interface PdfViewerProps {
   filePath: string
@@ -98,11 +35,14 @@ interface PdfViewerProps {
 }
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
-type PdfUiAnnotation = PdfTextAnnotationRecord | PdfUiImageAnnotation
+
+export type PdfUiAnnotation = PdfTextAnnotationRecord | PdfUiImageAnnotation
+
 type PdfTextPatch = Partial<Omit<PdfTextAnnotationRecord, 'id' | 'type' | 'pageIndex' | 'rect'>>
+
 type PdfTextUpdate = PdfTextPatch | ((record: PdfTextAnnotationRecord) => PdfTextAnnotationRecord)
 
-interface RenderedPage {
+export interface RenderedPage {
   url: string
   targetWidth: number
   rotation: PdfRotation
@@ -110,7 +50,7 @@ interface RenderedPage {
   deviceScale: number
 }
 
-interface DragState {
+export interface DragState {
   annotationId: string
   startX: number
   startY: number
@@ -119,10 +59,6 @@ interface DragState {
   pageHeight: number
   resizeCorner: string | null
   moved: boolean
-}
-
-function basePageWidth(clientWidth: number): number {
-  return Math.max(64, Math.min(MAX_PAGE_CSS_WIDTH, clientWidth - CONTAINER_H_PADDING))
 }
 
 export function PdfViewer({
@@ -671,57 +607,10 @@ export function PdfViewer({
     setCurrentPage(pageNumber)
   }, [])
 
-  useEffect(() => {
-    const element = scrollRef.current
-    if (!element || pages.length === 0) return
-    let frame = 0
-    const update = () => {
-      frame = 0
-      const viewport = element.getBoundingClientRect()
-      const visible: number[] = []
-      let nearest = currentPageRef.current - 1
-      let nearestDistance = Number.POSITIVE_INFINITY
-      element.querySelectorAll<HTMLElement>('[data-page-num]').forEach((page) => {
-        const index = Math.max(0, Number(page.dataset.pageNum) - 1)
-        const rect = page.getBoundingClientRect()
-        if (rect.bottom >= viewport.top && rect.top <= viewport.bottom) visible.push(index)
-        const distance = Math.abs((rect.top + rect.bottom) / 2 - (viewport.top + viewport.height / 2))
-        if (distance < nearestDistance) {
-          nearest = index
-          nearestDistance = distance
-        }
-      })
-      const pageNumber = nearest + 1
-      if (pageNumber !== currentPageRef.current) {
-        currentPageRef.current = pageNumber
-        setCurrentPage(pageNumber)
-      }
-      // F10: expose the scroller's visible band for line virtualization.
-      const viewTop = element.scrollTop
-      const viewBottom = viewTop + element.clientHeight
-      setTextViewport((previous) => (
-        previous.top === viewTop && previous.bottom === viewBottom
-          ? previous
-          : { top: viewTop, bottom: viewBottom }
-      ))
-      const first = visible.length > 0 ? Math.min(...visible) : nearest
-      const last = visible.length > 0 ? Math.max(...visible) : nearest
-      const targets: number[] = []
-      for (let index = Math.max(0, first - 2); index <= Math.min(pages.length - 1, last + 2); index += 1) {
-        targets.push(index)
-      }
-      setRenderTargets((previous) => sameNumberArray(previous, targets) ? previous : targets)
-    }
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(update)
-    }
-    element.addEventListener('scroll', schedule, { passive: true })
-    update()
-    return () => {
-      element.removeEventListener('scroll', schedule)
-      if (frame) cancelAnimationFrame(frame)
-    }
-  }, [displayWidth, layout, pages.length, rotation])
+  usePdfPageVisibility({
+    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setRenderTargets, displayWidth,
+    layout, rotation
+  })
 
   // F10: content-relative page bands (px) for text-layer line virtualization.
   // Derived from the same geometry the JSX renders (no forced sync layout).
@@ -763,124 +652,11 @@ export function PdfViewer({
     return () => media.removeEventListener('change', handleChange)
   }, [devicePixelRatio])
 
-  useEffect(() => {
-    const client = clientRef.current
-    if (!client || pages.length === 0) return
-    const targets = new Set(renderTargets)
-    // Live target set consulted when renders resolve; the closure `targets`
-    // above is stale by then (F8).
-    renderTargetsRef.current = targets
-
-    // Only a real change of the document-level render inputs invalidates
-    // in-flight renders. Scrolling (targetsKey) used to bump the epoch too,
-    // discarding renders of pages that stayed visible and re-requesting
-    // them (F8). A forced-page tick also reuses the current epoch.
-    const targetsKey = renderTargets.join(',')
-    const previousConfig = prevRenderConfigRef.current
-    const configChanged =
-      previousConfig.displayWidth !== displayWidth
-      || previousConfig.rotation !== rotation
-      || previousConfig.pagesLength !== pages.length
-    prevRenderConfigRef.current = {
-      displayWidth,
-      rotation,
-      pagesLength: pages.length,
-      targetsKey,
-    }
-    if (configChanged) {
-      renderEpochRef.current += 1
-      // In-flight results belong to the old geometry; they resolve stale.
-      inFlightRendersRef.current.clear()
-    }
-    const epoch = renderEpochRef.current
-
-    let changed = false
-    for (const [index, rendered] of renderedPagesRef.current) {
-      if (!targets.has(index)) {
-        URL.revokeObjectURL(rendered.url)
-        renderedPagesRef.current.delete(index)
-        changed = true
-      }
-    }
-    if (changed) setRenderRevision((value) => value + 1)
-
-    // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
-    // 避免提交后出现空白帧（点击外部时的闪烁）。
-    // 1K / 100% DPI 屏幕下默认 1x 栅格化发糊；使用 >=2x 超采样并严格对齐像素宽度，
-    // 避免 ±10% 旧图拉伸造成的双线性模糊。
-    const deviceScale = Math.min(Math.max(devicePixelRatio * 1.5, 2), 3)
-    const targetWidthAll = Math.max(64, Math.round(displayWidth * deviceScale))
-    const staleWidths = new Map<number, number>()
-    if (forcedRerenderRef.current.size > 0) {
-      for (const pageIndex of forcedRerenderRef.current) {
-        staleWidths.set(pageIndex, targetWidthAll)
-      }
-      forcedRerenderRef.current.clear()
-    }
-
-    for (const pageIndex of renderTargets) {
-      const forced = staleWidths.has(pageIndex)
-      const requiredWidth = targetWidthAll
-      const currentRendered = renderedPagesRef.current.get(pageIndex)
-      if (
-        !forced
-        && currentRendered
-        && currentRendered.rotation === rotation
-        && currentRendered.deviceScale === deviceScale
-        && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
-      ) continue
-
-      // F8: de-duplicate in-flight requests. Every scroll tick re-runs this
-      // effect; without this gate pages already rendering were requested a
-      // second time. The sequence makes stale responses (older request
-      // resolving after a newer one) drop instead of overwriting a fresh
-      // bitmap.
-      const inFlight = inFlightRendersRef.current.get(pageIndex)
-      if (
-        !forced
-        && inFlight
-        && inFlight.width === requiredWidth
-        && inFlight.rotation === rotation
-      ) continue
-      const sequence = inFlight?.sequence !== undefined
-        ? inFlight.sequence + 1
-        : (renderSequenceRef.current.get(pageIndex) ?? 0) + 1
-      renderSequenceRef.current.set(pageIndex, sequence)
-      inFlightRendersRef.current.set(pageIndex, {
-        width: requiredWidth,
-        rotation,
-        sequence,
-      })
-      void client.render(pageIndex, requiredWidth, rotation)
-        .then((result) => {
-          if (renderEpochRef.current !== epoch || clientRef.current !== client) return
-          // Only the latest request for this page may commit, and only while
-          // the page is still on screen.
-          if (inFlightRendersRef.current.get(pageIndex)?.sequence !== sequence) return
-          if (!renderTargetsRef.current.has(pageIndex)) {
-            inFlightRendersRef.current.delete(pageIndex)
-            return
-          }
-          inFlightRendersRef.current.delete(pageIndex)
-          const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-          const previous = renderedPagesRef.current.get(pageIndex)
-          renderedPagesRef.current.set(pageIndex, {
-            url,
-            targetWidth: requiredWidth,
-            rotation,
-            deviceScale,
-          })
-          if (previous) URL.revokeObjectURL(previous.url)
-          setRenderRevision((value) => value + 1)
-        })
-        .catch((cause) => {
-          if (inFlightRendersRef.current.get(pageIndex)?.sequence === sequence) {
-            inFlightRendersRef.current.delete(pageIndex)
-          }
-          console.error('[PdfViewer] page render failed:', pageIndex + 1, cause)
-        })
-    }
-  }, [devicePixelRatio, displayWidth, pages.length, renderDispatchTick, renderTargets, rotation])
+  usePdfVisibleRenders({
+    clientRef, pages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
+    renderEpochRef, inFlightRendersRef, renderedPagesRef, setRenderRevision, devicePixelRatio,
+    forcedRerenderRef, renderSequenceRef, renderDispatchTick
+  })
 
   // 可见页的结构化文字层懒加载（供鼠标划选/复制 PDF 原文），离屏即释放
   useEffect(() => {
@@ -1739,128 +1515,11 @@ export function PdfViewer({
     undoEdit,
   }
 
-  const startAnnotationDrag = useCallback((
-    event: React.PointerEvent<HTMLDivElement>,
-    annotation: PdfUiAnnotation,
-  ) => {
-    if (!editMode || event.button !== 0) return
-    // 首次进入编辑时全选；后续点击/拖选交给浏览器定位光标，不能阻止默认行为。
-    if ((event.target as HTMLElement).isContentEditable) {
-      event.stopPropagation()
-      return
-    }
-    // 正文就地编辑的草稿尚未写入 worker，不允许拖拽/缩放；单击直接回到编辑态
-    if (bodyDraftsRef.current.has(annotation.id)) {
-      event.preventDefault()
-      event.stopPropagation()
-      selectAnnotation(annotation)
-      enterTextAnnotationEdit(annotation.id, false, event.clientX, event.clientY)
-      return
-    }
-    // preventDefault 会阻止原生失焦：切到别的注释前先让当前编辑框提交内容
-    const activeElement = document.activeElement
-    if (
-      activeElement instanceof HTMLElement
-      && activeElement.classList.contains('pdf-annot-text')
-      && !event.currentTarget.contains(activeElement)
-    ) {
-      activeElement.blur()
-    }
-    event.preventDefault()
-    event.stopPropagation()
-    selectAnnotation(annotation)
-    const pageElement = scrollRef.current?.querySelector<HTMLElement>(
-      `[data-page-num="${annotation.pageIndex + 1}"]`,
-    )
-    const pageRect = pageElement?.getBoundingClientRect()
-    if (!pageRect) return
-    const target = event.target as HTMLElement
-    dragStateRef.current = {
-      annotationId: annotation.id,
-      startX: event.clientX,
-      startY: event.clientY,
-      originalViewRect: pdfCanonicalToViewRect(annotation.rect, rotationRef.current),
-      pageWidth: pageRect.width,
-      pageHeight: pageRect.height,
-      resizeCorner: target.classList.contains('pdf-annot-resize-handle')
-        ? target.dataset.corner ?? null
-        : null,
-      moved: false,
-    }
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const state = dragStateRef.current
-      if (!state || state.annotationId !== annotation.id) return
-      const dx = (moveEvent.clientX - state.startX) / state.pageWidth
-      const dy = (moveEvent.clientY - state.startY) / state.pageHeight
-      if (Math.abs(dx) + Math.abs(dy) > 0.001) state.moved = true
-      const original = state.originalViewRect
-      let next = { ...original }
-      const minWidth = 20 / state.pageWidth
-      const minHeight = 20 / state.pageHeight
-      if (state.resizeCorner) {
-        if (state.resizeCorner.includes('e')) next.width = original.width + dx
-        if (state.resizeCorner.includes('w')) {
-          next.width = original.width - dx
-          next.x = original.x + dx
-        }
-        if (state.resizeCorner.includes('s')) next.height = original.height + dy
-        if (state.resizeCorner.includes('n')) {
-          next.height = original.height - dy
-          next.y = original.y + dy
-        }
-        next.width = Math.max(next.width, minWidth)
-        next.height = Math.max(next.height, minHeight)
-      } else {
-        next.x = original.x + dx
-        next.y = original.y + dy
-      }
-      next = normalizePdfRect(next)
-      const canonical = pdfViewToCanonicalRect(next, rotationRef.current)
-      const updated = annotationsRef.current.map((record) => (
-        record.id === annotation.id ? { ...record, rect: canonical } : record
-      ))
-      annotationsRef.current = updated
-      setAnnotations(updated)
-    }
-
-    const onUp = () => {
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup', onUp)
-      document.removeEventListener('pointercancel', onUp)
-      dragDetachRef.current = null
-      const state = dragStateRef.current
-      dragStateRef.current = null
-      if (!state?.moved) {
-        // 已保存的正文行：点击后光标直接落在点击位置，不再全选。
-        if (
-          state && !state.resizeCorner
-          && annotation.type === 'text'
-          && (annotation.baseline !== undefined || currentToolRef.current === 'text')
-        ) {
-          enterTextAnnotationEdit(annotation.id, false, state.startX)
-        }
-        return
-      }
-      const currentAnnotation = annotationsRef.current.find((record) => record.id === annotation.id)
-      const client = clientRef.current
-      if (currentAnnotation && client) {
-        queueMutation(client, () => currentAnnotation.type === 'text'
-          ? upsertText(client, currentAnnotation)
-          : client.updateGeometry(currentAnnotation), 'move or resize annotation')
-      }
-    }
-
-    document.addEventListener('pointermove', onMove)
-    document.addEventListener('pointerup', onUp)
-    document.addEventListener('pointercancel', onUp)
-    dragDetachRef.current = () => {
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup', onUp)
-      document.removeEventListener('pointercancel', onUp)
-      dragStateRef.current = null
-    }
-  }, [editMode, enterTextAnnotationEdit, queueMutation, selectAnnotation, upsertText])
+  const startAnnotationDrag = usePdfAnnotationDrag({
+    editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
+    rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
+    queueMutation, upsertText
+  })
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

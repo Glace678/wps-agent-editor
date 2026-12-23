@@ -1,16 +1,16 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 /**
  * Structural: while the notepad settings dialog is open, Ctrl/Cmd + wheel must
  * NOT change the notepad zoom (font size). The handler still calls
  * preventDefault so the gesture cannot fall through to page-level zoom.
  */
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const readSource = (relativePath) =>
-  fs.readFileSync(path.join(root, relativePath), 'utf8')
+  readFeatureSource(path.join(root, relativePath), 'utf8')
 const textEditor = readSource('src/lightweight-office/editors/TextEditor.tsx')
 const zoomModule = readSource('src/lightweight-office/editors/text-editor/zoom.ts')
 const findBarModule = readSource('src/lightweight-office/editors/text-editor/FindBar.tsx')

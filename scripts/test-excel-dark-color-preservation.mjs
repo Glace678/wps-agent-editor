@@ -1,18 +1,18 @@
+import { readFeatureSource } from './lib/feature-contract-source.mjs'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const rendering = fs.readFileSync(
+const rendering = readFeatureSource(
   path.join(root, 'src/lightweight-office/utils/fortune-rendering.ts'),
   'utf8',
 )
-const xlsxConvert = fs.readFileSync(
+const xlsxConvert = readFeatureSource(
   path.join(root, 'src/lightweight-office/utils/xlsx-convert.ts'),
   'utf8',
 )
-const theme = fs.readFileSync(
+const theme = readFeatureSource(
   path.join(root, 'src/lightweight-office/fortune-sheet-theme.css'),
   'utf8',
 )
