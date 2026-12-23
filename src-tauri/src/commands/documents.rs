@@ -114,7 +114,7 @@ pub async fn documents_read_file(
     reader.read_to_end(&mut buffered).await?;
     if buffered.len() as u64 > MAX_READ_FILE_BYTES {
         return Err(AppError::new(
-            "file-too-large",
+            crate::error::codes::FILE_TOO_LARGE,
             "File exceeds the 100 MiB IPC read limit",
         ));
     }
@@ -348,7 +348,7 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
     };
     if png.is_empty() || png.len() > MAX_PNG_BYTES {
         return Err(AppError::new(
-            "invalid-binary",
+            crate::error::codes::INVALID_BINARY,
             "PNG clipboard payload must be between 1 byte and 25 MiB",
         ));
     }
@@ -364,7 +364,7 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(|error| {
             AppError::new(
-                "invalid-binary",
+                crate::error::codes::INVALID_BINARY,
                 format!("Cannot decode PNG header: {error}"),
             )
         })?;
@@ -373,38 +373,58 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
         // any allocation.
         let pixels = u64::from(info.width)
             .checked_mul(u64::from(info.height))
-            .ok_or_else(|| AppError::new("image-too-large", "PNG dimensions overflow"))?;
+            .ok_or_else(|| {
+                AppError::new(
+                    crate::error::codes::IMAGE_TOO_LARGE,
+                    "PNG dimensions overflow",
+                )
+            })?;
         if info.width == 0 || info.height == 0 || pixels > MAX_PIXELS {
             return Err(AppError::new(
-                "image-too-large",
+                crate::error::codes::IMAGE_TOO_LARGE,
                 "PNG dimensions exceed the 100 megapixel clipboard limit",
             ));
         }
 
         let output_size = reader.output_buffer_size().ok_or_else(|| {
-            AppError::new("invalid-binary", "PNG decoded size cannot be determined")
+            AppError::new(
+                crate::error::codes::INVALID_BINARY,
+                "PNG decoded size cannot be determined",
+            )
         })?;
         if output_size > MAX_DECODED_PIXEL_BYTES {
             return Err(AppError::new(
-                "image-too-large",
+                crate::error::codes::IMAGE_TOO_LARGE,
                 "PNG decoded buffer exceeds the per-image memory cap",
             ));
         }
         let mut decoded = vec![0; output_size];
         let frame = reader.next_frame(&mut decoded).map_err(|error| {
-            AppError::new("invalid-binary", format!("Cannot decode PNG: {error}"))
+            AppError::new(
+                crate::error::codes::INVALID_BINARY,
+                format!("Cannot decode PNG: {error}"),
+            )
         })?;
         let rgba = png_frame_to_rgba(&decoded[..frame.buffer_size()], frame.color_type)?;
 
-        let mut clipboard = arboard::Clipboard::new()
-            .map_err(|error| AppError::new("clipboard-unavailable", error.to_string()))?;
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| {
+            AppError::new(
+                crate::error::codes::CLIPBOARD_UNAVAILABLE,
+                error.to_string(),
+            )
+        })?;
         clipboard
             .set_image(arboard::ImageData {
                 width: frame.width as usize,
                 height: frame.height as usize,
                 bytes: Cow::Owned(rgba),
             })
-            .map_err(|error| AppError::new("clipboard-write-failed", error.to_string()))?;
+            .map_err(|error| {
+                AppError::new(
+                    crate::error::codes::CLIPBOARD_WRITE_FAILED,
+                    error.to_string(),
+                )
+            })?;
 
         Ok(serde_json::json!({
             "success": true,
@@ -424,14 +444,14 @@ fn png_frame_to_rgba(bytes: &[u8], color_type: png::ColorType) -> AppResult<Vec<
         png::ColorType::Grayscale => 1,
         png::ColorType::Indexed => {
             return Err(AppError::new(
-                "invalid-binary",
+                crate::error::codes::INVALID_BINARY,
                 "Indexed PNG was not expanded by the decoder",
             ))
         }
     };
     if bytes.len() % channels != 0 {
         return Err(AppError::new(
-            "invalid-binary",
+            crate::error::codes::INVALID_BINARY,
             "PNG pixel buffer has an invalid length",
         ));
     }

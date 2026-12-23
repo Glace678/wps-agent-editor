@@ -56,7 +56,7 @@ pub(super) fn parse_openai_events(
     }
     if text.is_empty() {
         return Err(AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             "OpenAI-compatible SSE response did not contain assistant text",
         ));
     }
@@ -110,7 +110,7 @@ pub(super) fn parse_anthropic_events(
     }
     if text.is_empty() {
         return Err(AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             "Anthropic SSE response did not contain assistant text",
         ));
     }
@@ -136,7 +136,7 @@ pub(super) fn parse_google_events(
     }
     if text.is_empty() {
         return Err(AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             "Google SSE response did not contain assistant text",
         ));
     }
@@ -184,7 +184,7 @@ fn append_content(output: &mut String, value: &Value) -> AppResult<()> {
         return Ok(());
     }
     Err(AppError::new(
-        "invalid-provider-response",
+        crate::error::codes::INVALID_PROVIDER_RESPONSE,
         "Provider returned an unsupported assistant content shape",
     ))
 }
@@ -223,7 +223,7 @@ pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
             .or_else(|| error.as_str())
             .unwrap_or("Provider reported an unspecified error");
         return Err(AppError::new(
-            "provider-error",
+            crate::error::codes::PROVIDER_ERROR,
             truncate_chars(message, 2048),
         ));
     }

@@ -41,6 +41,7 @@ export const ja = {
     aboutDetail: 'マルチ Agent コラボレーションに対応したクロスプラットフォーム文書エディター\nバージョン 2.0.0',
   },
   appShell: {
+    recoveryNotice: 'ローカルデータ {count} 件を復元または隔離しました。破損した元ファイルは保持されています。',
     noFile: 'ファイルが開かれていません',
     switchLightTheme: 'ライトテーマに切り替える',
     switchDarkTheme: 'ダークテーマに切り替える',
@@ -342,7 +343,6 @@ export const ja = {
     insertFunction: "関数の挿入",
   },
   agentUi: {
-    recoveryNotice: 'ローカルデータ {count} 件を復元または隔離しました。破損した元ファイルは保持されています。',
     addAttachment: 'ファイルを添付',
     attachmentPickerFailed: 'システムのファイル選択画面を開けませんでした。アプリを再起動してください。',
     removeAttachment: '添付ファイル {name} を削除',

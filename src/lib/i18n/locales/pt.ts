@@ -41,6 +41,7 @@ export const pt = {
     aboutDetail: 'Editor de documentos multiplataforma com colaboração multi-Agent\nVersão 2.0.0',
   },
   appShell: {
+    recoveryNotice: 'Foram recuperados ou isolados {count} itens de dados locais. Os originais danificados foram preservados.',
     noFile: 'Nenhum arquivo aberto',
     switchLightTheme: 'Alternar para o tema claro',
     switchDarkTheme: 'Alternar para o tema escuro',
@@ -342,7 +343,6 @@ export const pt = {
     insertFunction: "Inserir função",
   },
   agentUi: {
-    recoveryNotice: 'Foram recuperados ou isolados {count} itens de dados locais. Os originais danificados foram preservados.',
     addAttachment: 'Anexar arquivos',
     attachmentPickerFailed: 'Não foi possível abrir o seletor de arquivos do sistema. Reinicie o aplicativo.',
     removeAttachment: 'Remover o anexo {name}',

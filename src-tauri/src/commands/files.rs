@@ -131,7 +131,7 @@ pub async fn files_open_external(
         .stderr(Stdio::null());
     let mut child = command.spawn().map_err(|error| {
         AppError::new(
-            "open-failed",
+            crate::error::codes::OPEN_FAILED,
             format!("Failed to open the file with its system application: {error}"),
         )
     })?;
@@ -156,7 +156,7 @@ pub async fn files_open_external(
 pub(super) fn validate_binary_ipc_size(size: u64) -> AppResult<()> {
     if size > MAX_BINARY_IPC_BYTES {
         return Err(AppError::new(
-            "file-too-large",
+            crate::error::codes::FILE_TOO_LARGE,
             "Binary IPC payload exceeds the 100 MiB limit",
         )
         .with_details(serde_json::json!({
@@ -620,11 +620,12 @@ pub async fn files_copy_to_clipboard(
 
     let text = display.join("\n");
     tokio::task::spawn_blocking(move || {
-        let mut clipboard = arboard::Clipboard::new()
-            .map_err(|error| AppError::new("clipboard-failed", error.to_string()))?;
-        clipboard
-            .set_text(text)
-            .map_err(|error| AppError::new("clipboard-failed", error.to_string()))
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| {
+            AppError::new(crate::error::codes::CLIPBOARD_FAILED, error.to_string())
+        })?;
+        clipboard.set_text(text).map_err(|error| {
+            AppError::new(crate::error::codes::CLIPBOARD_FAILED, error.to_string())
+        })
     })
     .await
     .map_err(|error| AppError::internal(error.to_string()))??;

@@ -139,7 +139,7 @@ impl PresentationEditOperation {
         fn require_non_negative(index: isize, field: &str) -> AppResult<()> {
             if index < 0 {
                 Err(AppError::new(
-                    "presentation-node-not-found",
+                    crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
                     format!("{field} must not be negative: {index}"),
                 ))
             } else {
@@ -285,13 +285,13 @@ pub fn edit(
             let target = shapes.iter().find(|shape| shape.id == node_id);
             if target.is_none() {
                 return Err(AppError::new(
-                    "presentation-node-not-found",
+                    crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
                     format!("PRESENTATION_NODE_NOT_FOUND: shape {node_id} does not exist"),
                 ));
             }
             if !target.is_some_and(|shape| shape.has_text_body) {
                 return Err(AppError::new(
-                    "presentation-node-not-text",
+                    crate::error::codes::PRESENTATION_NODE_NOT_TEXT,
                     format!("PRESENTATION_NODE_NOT_TEXT: shape {node_id} has no text body"),
                 ));
             }
@@ -314,7 +314,7 @@ pub fn edit(
         PresentationEditOperation::Delete { slide_index } => {
             if initial_order.len() == 1 {
                 return Err(AppError::new(
-                    "presentation-cannot-delete-only-slide",
+                    crate::error::codes::PRESENTATION_CANNOT_DELETE_ONLY_SLIDE,
                     "PRESENTATION_CANNOT_DELETE_ONLY_SLIDE",
                 ));
             }
@@ -332,7 +332,7 @@ pub fn edit(
         } => {
             if slides.len() > MAX_SLIDES.saturating_sub(initial_order.len()) {
                 return Err(AppError::new(
-                    "presentation-too-many-slides",
+                    crate::error::codes::PRESENTATION_TOO_MANY_SLIDES,
                     format!("A presentation may contain at most {MAX_SLIDES} slides"),
                 ));
             }
@@ -365,26 +365,26 @@ pub fn edit(
         } => {
             let source_data = reuse_data.ok_or_else(|| {
                 AppError::new(
-                    "presentation-reuse-file-not-found",
+                    crate::error::codes::PRESENTATION_REUSE_FILE_NOT_FOUND,
                     "PRESENTATION_REUSE_FILE_NOT_FOUND",
                 )
             })?;
             let source = Package::open(source_data).map_err(|error| {
                 AppError::new(
-                    "presentation-reuse-invalid",
+                    crate::error::codes::PRESENTATION_REUSE_INVALID,
                     format!("PRESENTATION_REUSE_INSERT_FAILED: {error}"),
                 )
             })?;
             let source_order = slide_order(&source)?;
             if source_order.is_empty() {
                 return Err(AppError::new(
-                    "presentation-reuse-empty",
+                    crate::error::codes::PRESENTATION_REUSE_EMPTY,
                     "PRESENTATION_REUSE_INSERT_FAILED: source presentation has no slides",
                 ));
             }
             if source_order.len() > MAX_SLIDES.saturating_sub(initial_order.len()) {
                 return Err(AppError::new(
-                    "presentation-too-many-slides",
+                    crate::error::codes::PRESENTATION_TOO_MANY_SLIDES,
                     format!("A presentation may contain at most {MAX_SLIDES} slides"),
                 ));
             }
@@ -423,7 +423,7 @@ fn validate_operation_limits(operation: &PresentationEditOperation) -> AppResult
     let check_text = |value: &str| {
         if value.len() > MAX_EDIT_TEXT_BYTES {
             Err(AppError::new(
-                "presentation-text-too-large",
+                crate::error::codes::PRESENTATION_TEXT_TOO_LARGE,
                 "A presentation text edit may not exceed 4 MiB",
             ))
         } else {
@@ -446,14 +446,14 @@ fn validate_operation_limits(operation: &PresentationEditOperation) -> AppResult
                     .and_then(|value| value.checked_add(slide.body.len()))
                     .ok_or_else(|| {
                         AppError::new(
-                            "presentation-text-too-large",
+                            crate::error::codes::PRESENTATION_TEXT_TOO_LARGE,
                             "The presentation outline text size overflowed",
                         )
                     })
             })?;
             if total > MAX_OUTLINE_TEXT_BYTES {
                 return Err(AppError::new(
-                    "presentation-text-too-large",
+                    crate::error::codes::PRESENTATION_TEXT_TOO_LARGE,
                     "A presentation outline import may not exceed 16 MiB",
                 ));
             }
@@ -496,7 +496,7 @@ impl<'a> Package<'a> {
     fn open(source: &'a [u8]) -> AppResult<Self> {
         if source.len() > MAX_ARCHIVE_BYTES {
             return Err(AppError::new(
-                "file-too-large",
+                crate::error::codes::FILE_TOO_LARGE,
                 "Presentation exceeds the 100 MiB processing limit",
             ));
         }
@@ -680,7 +680,7 @@ impl<'a> Package<'a> {
         let output = writer.finish().map_err(zip_error)?.into_inner();
         if output.len() > MAX_ARCHIVE_BYTES {
             return Err(AppError::new(
-                "file-too-large",
+                crate::error::codes::FILE_TOO_LARGE,
                 "Edited presentation exceeds the 100 MiB processing limit",
             ));
         }
@@ -749,7 +749,7 @@ pub(crate) fn extract_legacy_presentation_metafiles(
         .collect::<Vec<_>>();
     if paths.len() > MAX_LEGACY_METAFILES {
         return Err(AppError::new(
-            "presentation-media-limit",
+            crate::error::codes::PRESENTATION_MEDIA_LIMIT,
             format!("Presentation contains more than {MAX_LEGACY_METAFILES} WMF/EMF media parts"),
         )
         .with_details(serde_json::json!({
@@ -782,7 +782,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
     }
     if converted.len() > MAX_LEGACY_METAFILES {
         return Err(AppError::new(
-            "presentation-media-limit",
+            crate::error::codes::PRESENTATION_MEDIA_LIMIT,
             "Too many converted presentation media parts",
         )
         .with_details(serde_json::json!({
@@ -800,7 +800,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
         }
         if png.len() as u64 > MAX_PART_BYTES {
             return Err(AppError::new(
-                "file-too-large",
+                crate::error::codes::FILE_TOO_LARGE,
                 "Rasterized presentation image exceeds the per-part limit",
             )
             .with_details(serde_json::json!({
@@ -1011,7 +1011,7 @@ fn require_slide_index(index: isize, slide_count: usize) -> AppResult<usize> {
         Ok(index)
     } else {
         Err(AppError::new(
-            "presentation-node-not-found",
+            crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
             format!("slideIndex {index} is out of range for {slide_count} slides"),
         ))
     }
@@ -1024,7 +1024,7 @@ fn require_after_anchor(index: isize, slide_count: usize) -> AppResult<usize> {
     let value = index as usize;
     if value > slide_count {
         Err(AppError::new(
-            "presentation-node-not-found",
+            crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
             format!("afterSlideIndex {value} is out of range for {slide_count} slides"),
         ))
     } else {

@@ -101,7 +101,12 @@ pub async fn agents_chat(
         .list()
         .into_iter()
         .find(|agent| agent.id == request.agent_id && agent.enabled)
-        .ok_or_else(|| AppError::new("agent-unavailable", "Agent is missing or disabled"))?;
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::AGENT_UNAVAILABLE,
+                "Agent is missing or disabled",
+            )
+        })?;
     let (run_id, cancellation) =
         state
             .agent_runtime

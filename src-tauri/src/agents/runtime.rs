@@ -274,7 +274,7 @@ impl AgentRuntime {
         let mut runs = self.active_runs.lock();
         if runs.contains_key(&run_id) {
             return Err(AppError::new(
-                "run-already-active",
+                codes::RUN_ALREADY_ACTIVE,
                 "An Agent run with this id is already active",
             ));
         }
@@ -407,7 +407,7 @@ impl AgentRuntime {
                 "renderer answered document request {request_id} after it expired; the edit may have been applied"
             );
             return Err(AppError::new(
-                "document-request-expired",
+                codes::DOCUMENT_REQUEST_EXPIRED,
                 "The Agent document request is unknown or has expired",
             ));
         };
@@ -422,7 +422,7 @@ impl AgentRuntime {
         drop(commands);
         pending.sender.send(Ok(result)).map_err(|_| {
             AppError::new(
-                "document-request-expired",
+                codes::DOCUMENT_REQUEST_EXPIRED,
                 "The Agent document request is no longer waiting for a result",
             )
         })
@@ -482,7 +482,10 @@ impl AgentRuntime {
             .get(&event.run_id)
             .cloned()
             .ok_or_else(|| {
-                AppError::new("agent-run-expired", "The Agent run is no longer active")
+                AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                )
             })?;
         if run.window_label != window.label() {
             return Err(AppError::denied(
@@ -614,7 +617,7 @@ impl AgentRuntime {
             Err(DocumentResultFailure::Cancelled) => Err(provider::cancelled_error()),
             Err(DocumentResultFailure::ChannelClosed) => {
                 let error = AppError::new(
-                    "document-request-expired",
+                    codes::DOCUMENT_REQUEST_EXPIRED,
                     "The document result channel closed before a result arrived",
                 );
                 let mut event = AgentCollaborationEvent::new(run_id, "document-operation-rejected")
@@ -668,7 +671,7 @@ impl AgentRuntime {
         }
         if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
             return Err(AppError::new(
-                "too-many-attachments",
+                codes::TOO_MANY_ATTACHMENTS,
                 format!("A message may contain at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments"),
             ));
         }
@@ -916,7 +919,7 @@ pub async fn run_agent_chat(
         }
         if !allow_document_tools {
             return Err(AppError::new(
-                "tools-disabled",
+                codes::TOOLS_DISABLED,
                 "Document tools are disabled during final synthesis",
             ));
         }
@@ -951,7 +954,7 @@ pub async fn run_agent_chat(
             || executed_tools.len().saturating_add(calls.len()) > MAX_EXECUTED_TOOLS
         {
             return Err(AppError::new(
-                "tool-call-limit",
+                codes::TOOL_CALL_LIMIT,
                 "Agent emitted too many document tool calls",
             ));
         }
@@ -1092,7 +1095,7 @@ pub async fn run_multi_agent_task(
             .cloned()
             .ok_or_else(|| {
                 AppError::new(
-                    "agent-unavailable",
+                    codes::AGENT_UNAVAILABLE,
                     format!("Agent {id} is missing or disabled"),
                 )
             })?;

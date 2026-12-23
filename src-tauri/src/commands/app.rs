@@ -81,7 +81,7 @@ fn open_url_with_windows_shell(url: &str) -> AppResult<()> {
     };
     if result <= 32 {
         return Err(AppError::new(
-            "open-failed",
+            crate::error::codes::OPEN_FAILED,
             format!("The system shell could not open the URL (code {result})"),
         ));
     }
@@ -90,12 +90,16 @@ fn open_url_with_windows_shell(url: &str) -> AppResult<()> {
 
 #[tauri::command]
 pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
-    let parsed = url::Url::parse(&url)
-        .map_err(|error| AppError::new("invalid-argument", format!("Invalid URL: {error}")))?;
+    let parsed = url::Url::parse(&url).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            format!("Invalid URL: {error}"),
+        )
+    })?;
     // The scheme allowlist is defense in depth, not the only injection barrier.
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(AppError::new(
-            "invalid-argument",
+            crate::error::codes::INVALID_ARGUMENT,
             "Only http(s) URLs can be opened externally",
         ));
     }
@@ -117,7 +121,10 @@ pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
                 .status()
         };
         let status = status.map_err(|error| {
-            AppError::new("open-failed", format!("Failed to open URL: {error}"))
+            AppError::new(
+                crate::error::codes::OPEN_FAILED,
+                format!("Failed to open URL: {error}"),
+            )
         })?;
         if !status.success() {
             let code = status.code().unwrap_or(-1);
@@ -126,7 +133,7 @@ pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
                 parsed.as_str()
             );
             return Err(AppError::new(
-                "open-failed",
+                crate::error::codes::OPEN_FAILED,
                 format!("External opener exited with status {code}"),
             ));
         }
@@ -466,10 +473,12 @@ pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    let update =
-        app.updater()?.check().await?.ok_or_else(|| {
-            AppError::new("update-not-available", "No newer release is available")
-        })?;
+    let update = app.updater()?.check().await?.ok_or_else(|| {
+        AppError::new(
+            crate::error::codes::UPDATE_NOT_AVAILABLE,
+            "No newer release is available",
+        )
+    })?;
     let version = update.version.clone();
     let downloaded = Arc::new(AtomicU64::new(0));
     let progress_downloaded = Arc::clone(&downloaded);

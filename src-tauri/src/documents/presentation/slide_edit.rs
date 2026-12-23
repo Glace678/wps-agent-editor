@@ -140,7 +140,7 @@ fn register_slide(
     let relationships = parse_relationships(package.part(PRESENTATION_RELS_PART)?)?;
     if refs.len() >= MAX_SLIDES {
         return Err(AppError::new(
-            "presentation-too-many-slides",
+            crate::error::codes::PRESENTATION_TOO_MANY_SLIDES,
             format!("A presentation may contain at most {MAX_SLIDES} slides"),
         ));
     }

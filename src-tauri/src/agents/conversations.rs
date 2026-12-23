@@ -275,7 +275,7 @@ impl ConversationStore {
                     format!("Could not read conversation {id}: {error}"),
                 );
                 Err(AppError::new(
-                    "conversation-corrupt",
+                    crate::error::codes::CONVERSATION_CORRUPT,
                     "The conversation record is damaged and was left unchanged",
                 )
                 .with_details(serde_json::json!({

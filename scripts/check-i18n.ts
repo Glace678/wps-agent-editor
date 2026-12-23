@@ -20,6 +20,22 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
 }
 
+// The generated DTO and all nine dictionaries use the registry. Producers must not
+// bypass it with a literal that can silently drift away from the localized key.
+function checkNativeErrorProducers(directory: string): void {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name)
+    if (entry.isDirectory()) {
+      checkNativeErrorProducers(path)
+    } else if (entry.name.endsWith('.rs') && entry.name !== 'tests.rs') {
+      const source = readFileSync(path, 'utf8')
+      assert(!/AppError::new\(\s*"[\w-]+"/.test(source), 'Use an error::codes constant in ' + path)
+    }
+  }
+}
+
+checkNativeErrorProducers(resolve(projectRoot, 'src-tauri/src'))
+
 function flatten(tree: unknown, prefix = ''): Map<string, string> {
   const result = new Map<string, string>()
   assert(typeof tree === 'object' && tree !== null, `Expected an object at ${prefix || '<root>'}`)
@@ -254,7 +270,8 @@ const englishKeys = [...english.keys()].sort()
 // agentUi.reasoningTokens.
 // 884 -> 886: wps_05 added menu.pasteHint and bottomPanel.problemsLoadFailed.
 // 886 -> 888: localized provider timeout and agent collaboration errors.
-assert(englishKeys.length === 888, `Expected 888 translation keys, received ${englishKeys.length}.`)
+// 888 -> 889: surface state-recovery notices to the desktop shell.
+assert(englishKeys.length === 889, `Expected 889 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

@@ -26,8 +26,8 @@ import type { ConversationMessage } from '@/types/generated'
 const AgentConfigDialog = lazy(() => import('./AgentConfigDialog').then((m) => ({ default: m.AgentConfigDialog })))
 const ProviderSettings = lazy(() => import('./ProviderSettings').then((m) => ({ default: m.ProviderSettings })))
 const CollaborationConfigDialog = lazy(() => import('./CollaborationConfigDialog').then((m) => ({ default: m.CollaborationConfigDialog })))
-const emptyMessages: ChatMessage[] = []
 
+const emptyEvents: AgentCollaborationEvent[] = []
 let codexAutoImportStarted = false
 
 function persistedMessages(messages: ChatMessage[]): ConversationMessage[] {
@@ -51,6 +51,7 @@ interface AgentSidebarProps {
 
 export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const { language, t } = useTranslation()
+  const [collaborationMode, setCollaborationMode] = useState<CollaborationMode | null>(null)
   const {
     setAgents, setActiveAgentId, addMessage, appendAssistantStream, completeAssistantStream, settleStreamingMessages,
     setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
@@ -60,23 +61,22 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     addCollaborationEvent, clearCollaborationEvents,
   } = useAgentStore.getState()
   const {
-    agents, activeAgentId, activeMessages, activeConversationId, conversationSummaries,
-    codexImportResult, isImportingCodex, isRunning, taskStatus, activeRunId, isStopping, collaborationEvents,
+    agents, activeAgentId, activeConversationId, conversationSummaries,
+    codexImportResult, isImportingCodex, isRunning, taskStatus, activeRunId, isStopping,
   } = useAgentStore(useShallow((state) => ({
     agents: state.agents, activeAgentId: state.activeAgentId,
-    activeMessages: state.messages[state.activeAgentId ?? ''] ?? emptyMessages,
     activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
     conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
     isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
-    activeRunId: state.activeRunId, isStopping: state.isStopping, collaborationEvents: state.collaborationEvents,
+    activeRunId: state.activeRunId, isStopping: state.isStopping,
   })))
+  const collaborationEvents = useAgentStore((state) => collaborationMode ? state.collaborationEvents : emptyEvents)
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null)
   const [showConfig, setShowConfig] = useState(false)
   const [showProviderSettings, setShowProviderSettings] = useState(false)
   const [resumeAgentConfig, setResumeAgentConfig] = useState(false)
   const [showCollaborationConfig, setShowCollaborationConfig] = useState(false)
   const [providers, setProviders] = useState<ProviderDefinition[]>([])
-  const [collaborationMode, setCollaborationMode] = useState<CollaborationMode | null>(null)
 
   const refreshConversations = useCallback(async () => {
     const summaries = await desktopApi.agents.conversations.list()
@@ -506,7 +506,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           providerId={activeAgent?.providerId ?? ''}
           model={activeAgent?.model ?? ''}
           reasoning={activeAgent?.reasoning}
-          messages={activeMessages}
           conversations={conversationSummaries}
           activeConversationId={activeConversationId}
           isImportingCodex={isImportingCodex}

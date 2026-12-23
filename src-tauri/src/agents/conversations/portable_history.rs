@@ -81,7 +81,7 @@ pub(super) fn parse_codex_rollout(
 
     let id = thread_id.ok_or_else(|| {
         AppError::new(
-            "invalid-codex-session",
+            crate::error::codes::INVALID_CODEX_SESSION,
             "Codex session did not contain a valid thread id",
         )
     })?;

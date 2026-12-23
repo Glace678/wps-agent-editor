@@ -546,7 +546,7 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     let mut url = Url::parse(value.trim())?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(AppError::new(
-            "invalid-base-url",
+            crate::error::codes::INVALID_BASE_URL,
             "Provider URLs cannot contain credentials",
         ));
     }
@@ -558,7 +558,7 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     });
     if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         return Err(AppError::new(
-            "invalid-base-url",
+            crate::error::codes::INVALID_BASE_URL,
             "Provider URLs must use HTTPS; HTTP is allowed only for loopback hosts",
         ));
     }
@@ -591,10 +591,14 @@ fn unix_millis() -> u64 {
 impl From<keyring::Error> for AppError {
     fn from(error: keyring::Error) -> Self {
         match error {
-            keyring::Error::NoEntry => {
-                AppError::new("credential-not-found", "No API key is stored")
-            }
-            _ => AppError::new("credential-store-failed", error.to_string()),
+            keyring::Error::NoEntry => AppError::new(
+                crate::error::codes::CREDENTIAL_NOT_FOUND,
+                "No API key is stored",
+            ),
+            _ => AppError::new(
+                crate::error::codes::CREDENTIAL_STORE_FAILED,
+                error.to_string(),
+            ),
         }
     }
 }
@@ -624,7 +628,10 @@ mod tests {
     fn credential_status_propagates_secure_store_failures() {
         let indexed = HashSet::from(["provider".to_owned()]);
         let error = reconcile_credential_index(&indexed, |_| {
-            Err(AppError::new("credential-store-failed", "unavailable"))
+            Err(AppError::new(
+                crate::error::codes::CREDENTIAL_STORE_FAILED,
+                "unavailable",
+            ))
         })
         .unwrap_err();
         assert_eq!(error.code, "credential-store-failed");

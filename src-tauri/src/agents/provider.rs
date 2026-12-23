@@ -125,7 +125,7 @@ pub async fn complete_streaming(
     let model = agent.model.trim();
     if model.is_empty() {
         return Err(AppError::new(
-            "agent-model-required",
+            codes::AGENT_MODEL_REQUIRED,
             format!("Agent {} does not have an explicit model", agent.id),
         ));
     }
@@ -169,7 +169,7 @@ pub async fn complete_streaming(
             .await
         }
         ProviderProtocol::Bedrock | ProviderProtocol::Unknown => Err(AppError::new(
-            "provider-protocol-unsupported",
+            codes::PROVIDER_PROTOCOL_UNSUPPORTED,
             format!(
                 "Provider {} uses an unsupported protocol; no fallback request was sent",
                 provider.id
@@ -224,7 +224,7 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             },
             _ => {
                 return Err(AppError::new(
-                    "unknown-provider",
+                    codes::UNKNOWN_PROVIDER,
                     format!("Unknown provider: {provider_id}"),
                 ))
             }
@@ -250,7 +250,7 @@ pub(crate) async fn read_bounded_json(response: Response) -> AppResult<Value> {
         .is_some_and(|length| length > MAX_PROVIDER_BODY_BYTES)
     {
         return Err(AppError::new(
-            "response-too-large",
+            codes::RESPONSE_TOO_LARGE,
             "Provider response exceeded the 2 MiB limit",
         ));
     }
@@ -260,7 +260,7 @@ pub(crate) async fn read_bounded_json(response: Response) -> AppResult<Value> {
         let chunk = chunk?;
         if body.len().saturating_add(chunk.len()) > MAX_PROVIDER_BODY_BYTES {
             return Err(AppError::new(
-                "response-too-large",
+                codes::RESPONSE_TOO_LARGE,
                 "Provider response exceeded the 2 MiB limit",
             ));
         }
@@ -268,7 +268,7 @@ pub(crate) async fn read_bounded_json(response: Response) -> AppResult<Value> {
     }
     serde_json::from_slice(&body).map_err(|error| {
         AppError::new(
-            "invalid-provider-response",
+            codes::INVALID_PROVIDER_RESPONSE,
             format!("Provider returned invalid JSON: {error}"),
         )
     })
@@ -296,7 +296,7 @@ fn uint(value: Option<&Value>) -> Option<u64> {
 fn validate_response_text(text: &str) -> AppResult<()> {
     if text.len() > MAX_RESPONSE_TEXT_BYTES {
         return Err(AppError::new(
-            "response-too-large",
+            codes::RESPONSE_TOO_LARGE,
             "Assistant text exceeded the 1 MiB limit",
         ));
     }
@@ -308,7 +308,7 @@ fn truncate_chars(value: &str, maximum: usize) -> String {
 }
 
 pub fn cancelled_error() -> AppError {
-    AppError::new("cancelled", "Agent run was cancelled")
+    AppError::new(codes::CANCELLED, "Agent run was cancelled")
 }
 
 #[cfg(test)]

@@ -55,13 +55,13 @@ pub(super) fn validate_agent(agent: &AgentConfig) -> AppResult<()> {
     }
     if agent.model.trim().is_empty() {
         return Err(AppError::new(
-            "agent-model-required",
+            crate::error::codes::AGENT_MODEL_REQUIRED,
             format!("Agent {} requires an explicit model", agent.id),
         ));
     }
     if agent.system_prompt.chars().count() > MAX_SYSTEM_PROMPT_CHARS {
         return Err(AppError::new(
-            "request-too-large",
+            crate::error::codes::REQUEST_TOO_LARGE,
             "Agent system prompt exceeded the 128 KiB character limit",
         ));
     }
@@ -79,14 +79,14 @@ pub(super) fn validate_messages(messages: &[ChatMessage]) -> AppResult<()> {
         let length = message.content.chars().count();
         if length > MAX_MESSAGE_CHARS {
             return Err(AppError::new(
-                "request-too-large",
+                crate::error::codes::REQUEST_TOO_LARGE,
                 "A chat message exceeded the 128 KiB character limit",
             ));
         }
         total = total.saturating_add(length);
         if total > MAX_REQUEST_CHARS {
             return Err(AppError::new(
-                "request-too-large",
+                crate::error::codes::REQUEST_TOO_LARGE,
                 "Agent chat history exceeded the 512 KiB character limit",
             ));
         }
@@ -387,7 +387,7 @@ pub(super) fn required_string(
     }
     if value.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
         return Err(AppError::new(
-            "tool-argument-too-large",
+            crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
             format!("Tool argument {field} exceeded the 64 KiB character limit"),
         ));
     }

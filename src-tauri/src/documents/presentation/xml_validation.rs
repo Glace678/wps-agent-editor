@@ -122,7 +122,7 @@ pub(super) fn local_name(name: &[u8]) -> &[u8] {
 }
 
 pub(super) fn invalid_presentation(message: impl Into<String>) -> AppError {
-    AppError::new("invalid-presentation", message)
+    AppError::new(crate::error::codes::INVALID_PRESENTATION, message)
 }
 
 pub(super) fn zip_error(error: impl std::fmt::Display) -> AppError {

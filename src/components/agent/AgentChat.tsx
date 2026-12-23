@@ -11,12 +11,10 @@ import {
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { WaitingText } from '@/components/ui/animated-ellipsis'
-import type { ChatMessage, AgentAttachment, AgentReasoningSelection } from '@/types/agent'
+import type { AgentAttachment, AgentReasoningSelection } from '@/types/agent'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
 import { useAgentStore } from '@/stores/agent.store'
 import { FileIcon } from '@/components/file-manager/FileIcon'
@@ -29,8 +27,7 @@ import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
 import { AgentModelPicker } from './AgentModelPicker'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
 import { AgentChatHistory } from './AgentChatHistory'
-import { AgentWelcomeCard } from './AgentWelcomeCard'
-import { AgentMessageList } from './AgentMessageList'
+import { AgentChatTranscript } from './AgentChatTranscript'
 import { STARTER_PROMPTS } from './starter-prompts'
 
 const STARTER_PROMPTS_LOOKUP = new Map(STARTER_PROMPTS.map((item) => [item.id, item]))
@@ -43,7 +40,6 @@ interface AgentChatProps {
   providerId: string
   model: string
   reasoning: AgentReasoningSelection | undefined
-  messages: ChatMessage[]
   conversations: ConversationSummary[]
   activeConversationId?: string
   isImportingCodex: boolean
@@ -68,7 +64,6 @@ export function AgentChat({
   providerId,
   model,
   reasoning,
-  messages,
   conversations,
   activeConversationId,
   isImportingCodex,
@@ -99,7 +94,6 @@ export function AgentChat({
   const removeDraftAttachment = useAgentStore((state) => state.removeDraftAttachment)
   const clearDraftAttachments = useAgentStore((state) => state.clearDraftAttachments)
 
-  const bottomRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const dragDepthRef = useRef(0)
   const [isDropActive, setIsDropActive] = useState(false)
@@ -107,9 +101,11 @@ export function AgentChat({
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [showHistory, setShowHistory] = useState(false)
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, isRunning])
+
+  // A stream delta changes the transcript, not the composer or history list.
+  const historyCount = useAgentStore((state) =>
+    showHistory && agentId ? state.messages[agentId]?.length ?? 0 : 0,
+  )
 
   useEffect(() => {
     const textarea = textareaRef.current
@@ -199,7 +195,7 @@ export function AgentChat({
           <AgentChatHistory
             conversations={conversations}
             activeConversationId={activeConversationId}
-            currentMessageCount={messages.length}
+            currentMessageCount={historyCount}
             isImportingCodex={isImportingCodex}
             importResult={codexImportResult}
             onClose={() => setShowHistory(false)}
@@ -211,41 +207,9 @@ export function AgentChat({
         )}
 
         {/* Main Chat Conversation Area */}
-        <ScrollArea className="min-h-0 flex-1 px-3 py-2">
-          <div className="space-y-4 py-2">
-            {/* Empty State Welcome Card with Starter Prompts */}
-            {messages.length === 0 && (
-              <AgentWelcomeCard
-                agentName={agentName}
-                agentColor={currentAgent?.color || '#3b82f6'}
-                agentRole={currentAgent?.role}
-                disabled={isRunning}
-                onSelectPrompt={handleStarterPrompt}
-              />
-            )}
-
-            {/* Chat Message List */}
-            <AgentMessageList
-              messages={messages}
-              agentName={agentName}
-              agentColor={currentAgent?.color || '#3b82f6'}
-            />
-
-            {/* Live Thinking Status */}
-            {isRunning && (
-              <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/60 px-3 py-2 text-xs text-muted-foreground shadow-xs">
-                <span className="relative flex h-2.5 w-2.5">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-primary" />
-                </span>
-                <span className="font-medium text-foreground">
-                  <WaitingText text={t('agentUi.thinking', { agent: agentName || t('agents.agent') })} />
-                </span>
-              </div>
-            )}
-            <div ref={bottomRef} />
-          </div>
-        </ScrollArea>
+        <AgentChatTranscript agentId={agentId} agentName={agentName}
+          agentColor={currentAgent?.color || '#3b82f6'} agentRole={currentAgent?.role}
+          isRunning={isRunning} onSelectPrompt={handleStarterPrompt} />
 
         {/* Space for collaboration & task status */}
         {beforeComposer}

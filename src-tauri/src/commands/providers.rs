@@ -103,7 +103,7 @@ pub async fn providers_detect_ollama(
         .await?;
     if !response.status().is_success() {
         return Err(AppError::new(
-            "connection-failed",
+            crate::error::codes::CONNECTION_FAILED,
             format!("Ollama returned HTTP {}", response.status()),
         ));
     }
@@ -406,7 +406,7 @@ async fn fetch_models_dev(client: &reqwest::Client) -> AppResult<Vec<ProviderDef
     let catalog = crate::agents::provider::read_bounded_json(response).await?;
     let payload: HashMap<String, Value> = serde_json::from_value(catalog).map_err(|error| {
         AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             format!("models.dev catalog returned invalid JSON: {error}"),
         )
     })?;

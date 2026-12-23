@@ -68,7 +68,7 @@ pub(super) async fn complete_openai(
             check_provider_error(&value)?;
             let text = openai_text(&value).ok_or_else(|| {
                 AppError::new(
-                    "invalid-provider-response",
+                    crate::error::codes::INVALID_PROVIDER_RESPONSE,
                     "OpenAI-compatible response did not contain assistant text",
                 )
             })?;
@@ -185,7 +185,7 @@ pub(super) async fn complete_anthropic(
     };
     if text.is_empty() {
         return Err(AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             "Anthropic response did not contain assistant text",
         ));
     }
@@ -260,7 +260,7 @@ pub(super) async fn complete_google(
     };
     if text.is_empty() {
         return Err(AppError::new(
-            "invalid-provider-response",
+            crate::error::codes::INVALID_PROVIDER_RESPONSE,
             "Google response did not contain assistant text",
         ));
     }

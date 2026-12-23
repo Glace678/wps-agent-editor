@@ -41,6 +41,7 @@ export const zhCN = {
     aboutDetail: '跨平台文档编辑器，支持多 Agent 协作\n版本 2.0.0',
   },
   appShell: {
+    recoveryNotice: '已恢复或隔离 {count} 项本地数据。原始损坏文件已保留。',
     noFile: '未打开文件',
     switchLightTheme: '切换到明亮模式',
     switchDarkTheme: '切换到暗夜模式',
@@ -342,7 +343,6 @@ export const zhCN = {
     insertFunction: "插入函数",
   },
   agentUi: {
-    recoveryNotice: '已恢复或隔离 {count} 项本地数据。原始损坏文件已保留。',
     addAttachment: '添加附件',
     attachmentPickerFailed: '无法打开系统文件选择器，请重启应用后重试。',
     removeAttachment: '移除附件 {name}',

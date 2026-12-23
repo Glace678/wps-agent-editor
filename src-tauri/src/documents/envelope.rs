@@ -9,16 +9,25 @@ pub fn encode<T: Serialize>(metadata: &T, payload: &[u8]) -> AppResult<Vec<u8>> 
     let metadata = serde_json::to_vec(metadata)?;
     if metadata.len() > MAX_METADATA_BYTES {
         return Err(AppError::new(
-            "invalid-binary",
+            crate::error::codes::INVALID_BINARY,
             "WAE1 metadata exceeds the 1 MiB limit",
         ));
     }
-    let metadata_len = u32::try_from(metadata.len())
-        .map_err(|_| AppError::new("invalid-binary", "WAE1 metadata length is invalid"))?;
+    let metadata_len = u32::try_from(metadata.len()).map_err(|_| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 metadata length is invalid",
+        )
+    })?;
     let capacity = HEADER_BYTES
         .checked_add(metadata.len())
         .and_then(|size| size.checked_add(payload.len()))
-        .ok_or_else(|| AppError::new("invalid-binary", "WAE1 envelope is too large"))?;
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::INVALID_BINARY,
+                "WAE1 envelope is too large",
+            )
+        })?;
     let mut output = Vec::with_capacity(capacity);
     output.extend_from_slice(MAGIC);
     output.extend_from_slice(&metadata_len.to_le_bytes());
@@ -30,29 +39,35 @@ pub fn encode<T: Serialize>(metadata: &T, payload: &[u8]) -> AppResult<Vec<u8>> 
 pub fn decode<T: DeserializeOwned>(data: &[u8], max_payload_bytes: usize) -> AppResult<(T, &[u8])> {
     if data.len() < HEADER_BYTES || &data[..MAGIC.len()] != MAGIC {
         return Err(AppError::new(
-            "invalid-binary",
+            crate::error::codes::INVALID_BINARY,
             "Binary IPC payload is not a WAE1 envelope",
         ));
     }
-    let metadata_len = u32::from_le_bytes(
-        data[4..8]
-            .try_into()
-            .map_err(|_| AppError::new("invalid-binary", "WAE1 header is truncated"))?,
-    ) as usize;
+    let metadata_len = u32::from_le_bytes(data[4..8].try_into().map_err(|_| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 header is truncated",
+        )
+    })?) as usize;
     if metadata_len > MAX_METADATA_BYTES {
         return Err(AppError::new(
-            "invalid-binary",
+            crate::error::codes::INVALID_BINARY,
             "WAE1 metadata exceeds the 1 MiB limit",
         ));
     }
     let payload_offset = HEADER_BYTES
         .checked_add(metadata_len)
         .filter(|offset| *offset <= data.len())
-        .ok_or_else(|| AppError::new("invalid-binary", "WAE1 metadata is truncated"))?;
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::INVALID_BINARY,
+                "WAE1 metadata is truncated",
+            )
+        })?;
     let payload = &data[payload_offset..];
     if payload.len() > max_payload_bytes {
         return Err(AppError::new(
-            "file-too-large",
+            crate::error::codes::FILE_TOO_LARGE,
             format!("WAE1 payload exceeds the {max_payload_bytes} byte limit"),
         ));
     }

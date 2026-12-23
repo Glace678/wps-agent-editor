@@ -343,7 +343,7 @@ export default function App() {
           data-testid="recovery-notice"
         >
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <span className="min-w-0 flex-1">{t('agentUi.recoveryNotice', { count: recoveryNotices.length })}</span>
+          <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
           <button
             type="button"
             className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"

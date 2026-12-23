@@ -34,7 +34,7 @@ pub(super) fn ensure_json_size(value: &Value, maximum: usize, label: &str) -> Ap
     let size = serde_json::to_vec(value)?.len();
     if size > maximum {
         return Err(AppError::new(
-            "response-too-large",
+            crate::error::codes::RESPONSE_TOO_LARGE,
             format!("{label} exceeded the {maximum}-byte limit"),
         ));
     }

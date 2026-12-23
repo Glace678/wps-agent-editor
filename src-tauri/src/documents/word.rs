@@ -705,7 +705,7 @@ fn valid_xml_char(character: char) -> bool {
 }
 
 fn invalid_word(message: impl Into<String>) -> AppError {
-    AppError::new("invalid-document", message)
+    AppError::new(crate::error::codes::INVALID_DOCUMENT, message)
 }
 
 fn zip_error(error: impl std::fmt::Display) -> AppError {
@@ -714,7 +714,7 @@ fn zip_error(error: impl std::fmt::Display) -> AppError {
 
 fn limit_error(stage: &str, actual: u64, limit: u64) -> AppError {
     AppError::new(
-        "document-processing-limit",
+        crate::error::codes::DOCUMENT_PROCESSING_LIMIT,
         "DOCX processing limit exceeded",
     )
     .with_details(serde_json::json!({

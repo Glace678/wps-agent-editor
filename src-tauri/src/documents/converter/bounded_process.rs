@@ -35,7 +35,7 @@ pub(super) async fn read_limited(path: &Path, stage: &str) -> AppResult<Vec<u8>>
 
 fn file_too_large_error(stage: &str, actual_bytes: u64) -> AppError {
     AppError::new(
-        "file-too-large",
+        crate::error::codes::FILE_TOO_LARGE,
         "Document exceeds the 100 MiB processing limit",
     )
     .with_details(json!({

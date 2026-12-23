@@ -247,7 +247,7 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             let slice: &[u8] = data.as_ref().as_ref();
             if slice.len() as u64 > MAX_FONT_BYTES {
                 return Err(AppError::new(
-                    "font-too-large",
+                    crate::error::codes::FONT_TOO_LARGE,
                     "Font exceeds the 32 MiB read limit",
                 ));
             }
@@ -263,7 +263,7 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             reader.read_to_end(&mut data)?;
             if data.len() as u64 > MAX_FONT_BYTES {
                 return Err(AppError::new(
-                    "font-too-large",
+                    crate::error::codes::FONT_TOO_LARGE,
                     "Font exceeds the 32 MiB read limit",
                 ));
             }

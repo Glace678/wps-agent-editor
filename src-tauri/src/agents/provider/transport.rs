@@ -25,7 +25,7 @@ pub(super) async fn send_provider_payload(
         .is_some_and(|length| length > MAX_PROVIDER_BODY_BYTES)
     {
         return Err(AppError::new(
-            "response-too-large",
+            crate::error::codes::RESPONSE_TOO_LARGE,
             "Provider response exceeded the 2 MiB limit",
         ));
     }
@@ -33,7 +33,7 @@ pub(super) async fn send_provider_payload(
         let body = read_limited_body(response, cancellation).await?;
         let detail = provider_error_message(&body);
         return Err(AppError::new(
-            "provider-http-error",
+            crate::error::codes::PROVIDER_HTTP_ERROR,
             format!("Provider returned HTTP {status}: {detail}"),
         ));
     }
@@ -46,7 +46,7 @@ pub(super) async fn send_provider_payload(
         let body = read_limited_body(response, cancellation).await?;
         let value = serde_json::from_slice(&body).map_err(|error| {
             AppError::new(
-                "invalid-provider-response",
+                crate::error::codes::INVALID_PROVIDER_RESPONSE,
                 format!("Provider returned invalid JSON: {error}"),
             )
         })?;
@@ -140,7 +140,7 @@ async fn read_limited_body(
         let chunk = chunk?;
         if body.len().saturating_add(chunk.len()) > MAX_PROVIDER_BODY_BYTES {
             return Err(AppError::new(
-                "response-too-large",
+                crate::error::codes::RESPONSE_TOO_LARGE,
                 "Provider response exceeded the 2 MiB limit",
             ));
         }

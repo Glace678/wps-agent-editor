@@ -41,6 +41,7 @@ export const ar = {
     aboutDetail: 'محرر مستندات متعدد المنصات يدعم التعاون بين عدة Agents\nالإصدار 2.0.0',
   },
   appShell: {
+    recoveryNotice: 'تم استرداد أو عزل {count} من عناصر البيانات المحلية. تم الاحتفاظ بالملفات الأصلية التالفة.',
     noFile: 'لا يوجد ملف مفتوح',
     switchLightTheme: 'التبديل إلى السمة الفاتحة',
     switchDarkTheme: 'التبديل إلى السمة الداكنة',
@@ -342,7 +343,6 @@ export const ar = {
     insertFunction: "إدراج دالة",
   },
   agentUi: {
-    recoveryNotice: 'تم استرداد أو عزل {count} من عناصر البيانات المحلية. تم الاحتفاظ بالملفات الأصلية التالفة.',
     addAttachment: 'إرفاق ملفات',
     attachmentPickerFailed: 'تعذر فتح منتقي ملفات النظام. أعد تشغيل التطبيق وحاول مرة أخرى.',
     removeAttachment: 'إزالة المرفق {name}',

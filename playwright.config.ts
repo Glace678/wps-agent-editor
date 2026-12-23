@@ -21,6 +21,7 @@ export default defineConfig({
   use: {
     baseURL,
     trace: 'retain-on-failure',
+    screenshot: process.env.WAE_E2E_SCREENSHOTS === '1' ? 'on' : 'off',
     // Use the installed Edge/Chromium on a real desktop when explicitly selected.
     launchOptions: { executablePath: process.env.WAE_E2E_CHROMIUM_PATH || undefined },
   },

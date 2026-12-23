@@ -41,6 +41,7 @@ export const de = {
     aboutDetail: 'Plattformübergreifender Dokumenteditor mit Multi-Agent-Zusammenarbeit\nVersion 2.0.0',
   },
   appShell: {
+    recoveryNotice: '{count} lokale Datenelemente wurden wiederhergestellt oder isoliert. Beschädigte Originale wurden aufbewahrt.',
     noFile: 'Keine Datei geöffnet',
     switchLightTheme: 'Zum hellen Design wechseln',
     switchDarkTheme: 'Zum dunklen Design wechseln',
@@ -342,7 +343,6 @@ export const de = {
     insertFunction: "Funktion einfügen",
   },
   agentUi: {
-    recoveryNotice: '{count} lokale Datenelemente wurden wiederhergestellt oder isoliert. Beschädigte Originale wurden aufbewahrt.',
     addAttachment: 'Dateien anhängen',
     attachmentPickerFailed: 'Die Systemdateiauswahl konnte nicht geöffnet werden. Starten Sie die App neu.',
     removeAttachment: 'Anhang {name} entfernen',

@@ -41,6 +41,7 @@ export const es = {
     aboutDetail: 'Editor de documentos multiplataforma con colaboración multi-Agent\nVersión 2.0.0',
   },
   appShell: {
+    recoveryNotice: 'Se recuperaron o aislaron {count} elementos de datos locales. Se conservaron los originales dañados.',
     noFile: 'Ningún archivo abierto',
     switchLightTheme: 'Cambiar al tema claro',
     switchDarkTheme: 'Cambiar al tema oscuro',
@@ -342,7 +343,6 @@ export const es = {
     insertFunction: "Insertar función",
   },
   agentUi: {
-    recoveryNotice: 'Se recuperaron o aislaron {count} elementos de datos locales. Se conservaron los originales dañados.',
     addAttachment: 'Adjuntar archivos',
     attachmentPickerFailed: 'No se pudo abrir el selector de archivos del sistema. Reinicia la aplicación.',
     removeAttachment: 'Quitar el archivo adjunto {name}',

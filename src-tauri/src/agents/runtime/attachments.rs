@@ -65,7 +65,7 @@ pub(super) async fn render_attachment(
         let task = tokio::task::spawn_blocking(move || {
             pdf_extract::extract_text(path).map_err(|error| {
                 AppError::new(
-                    "invalid-attachment",
+                    crate::error::codes::INVALID_ATTACHMENT,
                     format!("Cannot extract PDF attachment text: {error}"),
                 )
             })
@@ -154,7 +154,7 @@ pub(super) async fn await_attachment_extraction(
         Err(_) => {
             task.abort();
             Err(AppError::new(
-                "attachment-timeout",
+                crate::error::codes::ATTACHMENT_TIMEOUT,
                 "Attachment text extraction exceeded 20 seconds",
             ))
         }
@@ -207,13 +207,13 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
 ) -> AppResult<String> {
     let mut archive = zip::ZipArchive::new(reader).map_err(|error| {
         AppError::new(
-            "invalid-attachment",
+            crate::error::codes::INVALID_ATTACHMENT,
             format!("Cannot open zipped document attachment: {error}"),
         )
     })?;
     if archive.len() > MAX_ATTACHMENT_ARCHIVE_ENTRIES {
         return Err(AppError::new(
-            "attachment-archive-limit",
+            crate::error::codes::ATTACHMENT_ARCHIVE_LIMIT,
             "Document attachment contains too many archive entries",
         ));
     }
@@ -230,14 +230,14 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
     for (index, name) in selected {
         let mut entry = archive.by_index(index).map_err(|error| {
             AppError::new(
-                "invalid-attachment",
+                crate::error::codes::INVALID_ATTACHMENT,
                 format!("Cannot read document attachment part: {error}"),
             )
         })?;
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > MAX_ATTACHMENT_XML_BYTES {
             return Err(AppError::new(
-                "attachment-decompression-limit",
+                crate::error::codes::ATTACHMENT_DECOMPRESSION_LIMIT,
                 "Document attachment exceeded the 16 MiB XML extraction limit",
             ));
         }
@@ -331,10 +331,16 @@ pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
         match reader.read_event() {
             Ok(Event::Text(event)) => {
                 let decoded = event.decode().map_err(|error| {
-                    AppError::new("invalid-attachment", format!("Invalid XML text: {error}"))
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML text: {error}"),
+                    )
                 })?;
                 let decoded = unescape(&decoded).map_err(|error| {
-                    AppError::new("invalid-attachment", format!("Invalid XML escape: {error}"))
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML escape: {error}"),
+                    )
                 })?;
                 let value = decoded.trim();
                 if !value.is_empty() {
@@ -346,7 +352,10 @@ pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
             }
             Ok(Event::CData(event)) => {
                 let decoded = event.decode().map_err(|error| {
-                    AppError::new("invalid-attachment", format!("Invalid XML CDATA: {error}"))
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML CDATA: {error}"),
+                    )
                 })?;
                 let value = decoded.trim();
                 if !value.is_empty() {
@@ -359,7 +368,7 @@ pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
             Ok(Event::GeneralRef(event)) => {
                 let reference = event.decode().map_err(|error| {
                     AppError::new(
-                        "invalid-attachment",
+                        crate::error::codes::INVALID_ATTACHMENT,
                         format!("Invalid XML reference: {error}"),
                     )
                 })?;
@@ -371,7 +380,7 @@ pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
             }
             Ok(Event::DocType(_)) => {
                 return Err(AppError::new(
-                    "invalid-attachment",
+                    crate::error::codes::INVALID_ATTACHMENT,
                     "DTD declarations are not allowed in document attachments",
                 ));
             }
@@ -379,7 +388,7 @@ pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
             Ok(_) => {}
             Err(error) => {
                 return Err(AppError::new(
-                    "invalid-attachment",
+                    crate::error::codes::INVALID_ATTACHMENT,
                     format!("Cannot parse document attachment XML: {error}"),
                 ))
             }
@@ -403,7 +412,7 @@ pub(super) fn resolve_xml_reference(reference: &str) -> AppResult<char> {
     };
     resolved.ok_or_else(|| {
         AppError::new(
-            "invalid-attachment",
+            crate::error::codes::INVALID_ATTACHMENT,
             "Document attachment contains an unsupported XML entity reference",
         )
     })

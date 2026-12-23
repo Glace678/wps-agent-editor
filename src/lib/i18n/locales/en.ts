@@ -39,6 +39,7 @@ export const en = {
     aboutDetail: 'Cross-platform document editor with multi-Agent collaboration\nVersion 2.0.0',
   },
   appShell: {
+    recoveryNotice: 'Recovered or isolated {count} local data item(s). Damaged originals were preserved.',
     noFile: 'No file open',
     switchLightTheme: 'Switch to light theme',
     switchDarkTheme: 'Switch to dark theme',
@@ -340,7 +341,6 @@ export const en = {
     insertFunction: "Insert Function",
   },
   agentUi: {
-    recoveryNotice: 'Recovered or isolated {count} local data item(s). Damaged originals were preserved.',
     addAttachment: 'Attach files',
     attachmentPickerFailed: 'Could not open the system file picker. Restart the app and try again.',
     removeAttachment: 'Remove attachment {name}',

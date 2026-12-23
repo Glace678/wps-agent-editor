@@ -235,6 +235,51 @@ test('starts with the typed desktop bridge and renders the workspace', async ({ 
   expect(pageErrors).toEqual([])
 })
 
+test('streamed chat follows the bottom without stealing a reader’s place or draft', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByTestId('agent-new')).toBeVisible()
+  // Seed only this synthetic desktop fixture; the store, rendering, focus and scrolling are real.
+  const moduleUrl = await page.evaluate(() => performance.getEntriesByType('resource')
+    .map((entry) => entry.name).find((url) => new URL(url).pathname.endsWith('/stores/agent.store.ts')))
+  if (!moduleUrl) throw new Error('The production agent store did not load')
+  await page.evaluate(async (url) => {
+    const { useAgentStore }: typeof import('../../src/stores/agent.store') = await import(url)
+    const state = useAgentStore.getState()
+    state.setAgents([{ id: 'scroll-fixture', name: 'Fixture', role: '', systemPrompt: '',
+      providerId: 'ollama', model: 'fixture', color: '#234abc', enabled: true }])
+    state.setActiveAgentId('scroll-fixture')
+    for (let index = 0; index < 60; index++) {
+      state.addMessage('scroll-fixture', { id: String(index), role: 'user', content: 'Synthetic history ' + index })
+    }
+  }, moduleUrl)
+  const viewport = page.getByTestId('agent-transcript').locator('[data-radix-scroll-area-viewport]')
+  const gap = () => viewport.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(() => viewport.evaluate((el) => el.scrollHeight / el.clientHeight)).toBeGreaterThan(2)
+  await expect.poll(gap).toBeLessThanOrEqual(1)
+  const composer = page.getByTestId('agent-message-input')
+  await composer.fill('draft kept while reading')
+  await viewport.hover()
+  await page.mouse.wheel(0, -1200)
+  await expect.poll(gap).toBeGreaterThan(100)
+  await composer.focus()
+  const before = await viewport.evaluate((el) => el.scrollTop)
+  const append = (suffix: string) => page.evaluate(async ({ url, suffix }) => {
+    const { useAgentStore }: typeof import('../../src/stores/agent.store') = await import(url)
+    useAgentStore.getState().appendAssistantStream('scroll-fixture', 'stream', 'test-run', suffix)
+  }, { url: moduleUrl, suffix })
+  await append('first synthetic answer')
+  await expect(viewport.getByText('first synthetic answer')).toBeAttached()
+  await viewport.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
+  expect(await viewport.evaluate((el) => el.scrollTop)).toBeCloseTo(before, 0)
+  await expect(composer).toBeFocused()
+  await expect(composer).toHaveValue('draft kept while reading')
+  await viewport.evaluate((el) => { el.scrollTop = el.scrollHeight })
+  await expect.poll(gap).toBeLessThanOrEqual(1)
+  await append(' ' + 'second synthetic answer '.repeat(40))
+  await expect(viewport.getByText(/second synthetic answer/).first()).toBeAttached()
+  await expect.poll(gap).toBeLessThanOrEqual(1)
+})
+
 test('switches language and theme without loading an editor eagerly', async ({ page }) => {
   const editorChunks: string[] = []
   page.on('response', (response) => {
@@ -268,6 +313,10 @@ test('opens every application menu in every supported language', async ({ page }
   } as const
   const menuTops = ['file', 'edit', 'view', 'agent', 'help'] as const
 
+  const browserErrors: string[] = []
+  page.on('console', (entry) => { if (entry.type() === 'error') browserErrors.push(entry.text()) })
+  page.on('pageerror', (error) => browserErrors.push(error.message))
+  page.on('requestfailed', (request) => browserErrors.push(request.method() + ' ' + new URL(request.url()).pathname))
   await page.goto('/')
 
   for (const [language, expectedLabels] of Object.entries(menuLabels)) {
@@ -298,6 +347,7 @@ test('opens every application menu in every supported language', async ({ page }
       await expect(page.getByTestId('app-menu-content-edit')).toBeHidden()
     })
   }
+  expect(browserErrors).toEqual([])
 })
 
 test('dispatches every visible application menu action', async ({ page }) => {
