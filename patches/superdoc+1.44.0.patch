@@ -859,7 +859,7 @@ index 98d47d9..5ce476f 100644
  	resolveSequenceFieldTokens(mergedBlocks);
  	flowBlockCache?.commit();
 diff --git a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
-index 8784efb..aa1982e 100644
+index 8784efb..9be251d 100644
 --- a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 +++ b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 @@ -8928,8 +8928,8 @@ const FontSize = Extension.create({
@@ -994,7 +994,124 @@ index 8784efb..aa1982e 100644
  								for (let j = i + 1; j < allMaps.length; j++) {
  									newFrom = allMaps[j].map(newFrom, 1);
  									newTo = allMaps[j].map(newTo, -1);
-@@ -52853,8 +52903,8 @@ const makeDefaultItems = ({ superToolbar, toolbarIcons: toolbarIcons$1, toolbarT
+@@ -52606,76 +52656,46 @@ function composeToolbarFontOptions(documentOptions, configFonts, activation = BA
+ 	return merged.sort(compareToolbarFontOptions);
+ }
+ const TOOLBAR_FONT_SIZES = [
+-	{
+-		label: "8",
+-		key: "8pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "9",
+-		key: "9pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "10",
+-		key: "10pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "11",
+-		key: "11pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "12",
+-		key: "12pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "14",
+-		key: "14pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "18",
+-		key: "18pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "24",
+-		key: "24pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "30",
+-		key: "30pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "36",
+-		key: "36pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "48",
+-		key: "48pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "60",
+-		key: "60pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "72",
+-		key: "72pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "96",
+-		key: "96pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	}
++	{ label: "初号", key: "42pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小初", key: "36pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "一号", key: "26pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小一", key: "24pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "二号", key: "22pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小二", key: "18pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "三号", key: "16pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小三", key: "15pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "四号", key: "14pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小四", key: "12pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "五号", key: "10.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小五", key: "9pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "六号", key: "7.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小六", key: "6.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "七号", key: "5.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "八号", key: "5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "5", key: "5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "5.5", key: "5.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "6.5", key: "6.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "7.5", key: "7.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "8", key: "8pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "9", key: "9pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "10", key: "10pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "10.5", key: "10.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "11", key: "11pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "12", key: "12pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "14", key: "14pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "16", key: "16pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "18", key: "18pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "20", key: "20pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "22", key: "22pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "24", key: "24pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "26", key: "26pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "28", key: "28pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "30", key: "30pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "36", key: "36pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "48", key: "48pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "60", key: "60pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "72", key: "72pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "96", key: "96pt", props: { "data-item": "btn-fontSize-option" } }
+ ];
+ const RESPONSIVE_BREAKPOINTS = {
+ 	sm: 768,
+@@ -52853,11 +52873,11 @@ const makeDefaultItems = ({ superToolbar, toolbarIcons: toolbarIcons$1, toolbarT
  				return;
  			}
  			let sanitizedValue = sanitizeNumber(size$1, 12);
@@ -1004,8 +1121,12 @@ index 8784efb..aa1982e 100644
 +			if (sanitizedValue > 1638) sanitizedValue = 1638;
  			let sanitizedValueStr = String(sanitizedValue);
  			const foundSize = fontSizeOptions.find((i) => {
- 				return i.label === sanitizedValueStr || i.key === sanitizedValueStr;
-@@ -56546,7 +56596,7 @@ var SuperToolbar = class SuperToolbar extends import_eventemitter3.default {
+-				return i.label === sanitizedValueStr || i.key === sanitizedValueStr;
++				return i.label === sanitizedValueStr || i.key === sanitizedValueStr || i.key === `${sanitizedValueStr}pt`;
+ 			});
+ 			if (foundSize) fontSize.selectedValue.value = foundSize.key;
+ 			else fontSize.selectedValue.value = "";
+@@ -56546,7 +56566,7 @@ var SuperToolbar = class SuperToolbar extends import_eventemitter3.default {
  		if (!textStyleMark || !view?.dispatch || !state?.tr) return;
  		const [value, unit] = parseSizeUnit(argument ?? "");
  		if (Number.isNaN(value)) return;
@@ -1014,7 +1135,7 @@ index 8784efb..aa1982e 100644
  		const resolvedUnit = unit || "pt";
  		const mark = textStyleMark.create({ fontSize: `${clamped}${resolvedUnit}` });
  		const tr = state.tr.setStoredMarks([mark]);
-@@ -58589,7 +58639,7 @@ var ProseMirrorRenderer = class {
+@@ -58589,7 +58609,7 @@ var ProseMirrorRenderer = class {
  	}
  	initMobileStyles(editor, element) {
  		if (!element) return;
@@ -1023,7 +1144,7 @@ index 8784efb..aa1982e 100644
  		const initialWidth = element.offsetWidth;
  		const updateScale = () => {
  			const elementWidth = initialWidth;
-@@ -83210,6 +83260,10 @@ var Editor = class Editor extends EventEmitter {
+@@ -83210,6 +83230,10 @@ var Editor = class Editor extends EventEmitter {
  		this.#constructorFragment = resolvedOptions.fragment ?? null;
  		this.#checkHeadless(resolvedOptions);
  		this.setOptions(resolvedOptions);
@@ -1034,7 +1155,7 @@ index 8784efb..aa1982e 100644
  		this.#renderer = resolvedOptions.renderer ?? (domAvailable ? new ProseMirrorRenderer() : null);
  		this.#initTelemetry();
  		const { setHighContrastMode } = useHighContrastMode();
-@@ -84134,9 +84188,12 @@ var Editor = class Editor extends EventEmitter {
+@@ -84134,9 +84158,12 @@ var Editor = class Editor extends EventEmitter {
  	}
  	#createInitialState({ includePlugins = false } = {}) {
  		if (this._state) return;
@@ -1049,7 +1170,7 @@ index 8784efb..aa1982e 100644
  		let initialState = EditorState.create(config);
  		if (includePlugins) initialState = initialState.reconfigure({ plugins: [...this.extensionService.plugins] });
  		this.options.initialState = initialState;
-@@ -84153,16 +84210,22 @@ var Editor = class Editor extends EventEmitter {
+@@ -84153,16 +84180,22 @@ var Editor = class Editor extends EventEmitter {
  			if (!canUseDOM()) throw new Error("[super-editor] Cannot create an editor view without a renderer.");
  			this.#renderer = new ProseMirrorRenderer();
  		}
@@ -1074,7 +1195,7 @@ index 8784efb..aa1982e 100644
  	}
  	createNodeViews() {
  		if (this.options.skipViewCreation || typeof this.view?.setProps !== "function") return;
-@@ -91372,20 +91435,21 @@ const applyParagraphLineIndentation = (params$1) => {
+@@ -91372,20 +91405,21 @@ const applyParagraphLineIndentation = (params$1) => {
  	const paraIndentLeft = indent?.left ?? 0;
  	const paraIndentRight = indent?.right ?? 0;
  	const firstLineOffset = suppressFirstLineIndent ? 0 : (indent?.firstLine ?? 0) - (indent?.hanging ?? 0);
@@ -1100,7 +1221,7 @@ index 8784efb..aa1982e 100644
  	else if (firstLineOffset && !hasListMarkerLayout && resetContinuationTextIndent) lineEl.style.textIndent = "0px";
  };
  const resolveAvailableWidthForLine = (params$1) => {
-@@ -91808,6 +91872,7 @@ var renderMeasuredLines = (params$1) => {
+@@ -91808,6 +91842,7 @@ var renderMeasuredLines = (params$1) => {
  	const tableMarkerIndentLeft = measure.marker?.indentLeft ?? wordLayoutIndentLeft ?? (typeof paraIndent?.left === "number" ? paraIndent.left : 0);
  	const suppressFirstLineIndent = block.attrs?.suppressFirstLineIndent === true;
  	const firstLineOffset = suppressFirstLineIndent ? 0 : (paraIndent?.firstLine ?? 0) - (paraIndent?.hanging ?? 0);
@@ -1108,7 +1229,7 @@ index 8784efb..aa1982e 100644
  	const expandedRunsForBlock = containerKind === "body-fragment" ? expandRunsForInlineNewlines(block.runs) : void 0;
  	const paragraphEndsWithLineBreak = (block.runs.length > 0 ? block.runs[block.runs.length - 1] : null)?.kind === "lineBreak";
  	const markerLayout = wordLayout?.marker;
-@@ -91843,7 +91908,7 @@ var renderMeasuredLines = (params$1) => {
+@@ -91843,7 +91878,7 @@ var renderMeasuredLines = (params$1) => {
  				line,
  				indentLeftPx: paraIndentLeft,
  				indentRightPx: paraIndentRight,
@@ -1117,7 +1238,7 @@ index 8784efb..aa1982e 100644
  				isFirstLine,
  				isListFirstLine,
  				resolvedListTextStartPx: shouldUseResolvedListTextStart ? listFirstLineTextStartPx : void 0
-@@ -96665,7 +96730,7 @@ var DomPainter = class {
+@@ -96665,7 +96700,7 @@ var DomPainter = class {
  				gap.dataset.gapFrom = String(prevIndex);
  				gap.dataset.gapTo = String(idx);
  				const gapHeight = this.topOfIndex(idx) - this.topOfIndex(prevIndex) - this.virtualHeights[prevIndex] - this.virtualGap * 2;
@@ -1126,7 +1247,7 @@ index 8784efb..aa1982e 100644
  				this.virtualGapSpacers.push(gap);
  				this.virtualPagesEl.insertBefore(gap, cursor);
  			}
-@@ -96681,8 +96746,8 @@ var DomPainter = class {
+@@ -96681,8 +96716,8 @@ var DomPainter = class {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
  		const top$1 = this.topOfIndex(start$1);
  		const bottom$1 = this.contentTotalHeight() - this.topOfIndex(end$1 + 1);
@@ -1137,7 +1258,7 @@ index 8784efb..aa1982e 100644
  	}
  	updateSpacersForMountedPages(mountedPageIndices) {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
-@@ -96698,8 +96763,8 @@ var DomPainter = class {
+@@ -96698,8 +96733,8 @@ var DomPainter = class {
  		const clampedLast = Math.max(0, Math.min(last, Math.max(0, n - 1)));
  		const top$1 = this.topOfIndex(clampedFirst);
  		const bottom$1 = this.topOfIndex(n) - this.topOfIndex(clampedLast + 1) - this.virtualGap;
@@ -1148,7 +1269,7 @@ index 8784efb..aa1982e 100644
  	}
  	clearGapSpacers() {
  		for (const el of this.virtualGapSpacers) el.remove();
-@@ -96718,10 +96783,8 @@ var DomPainter = class {
+@@ -96718,10 +96753,8 @@ var DomPainter = class {
  		mount.innerHTML = "";
  		const pages = layout.pages;
  		if (pages.length === 0) return;
@@ -1161,7 +1282,7 @@ index 8784efb..aa1982e 100644
  			const spreadEl = this.doc.createElement("div");
  			spreadEl.classList.add(CLASS_NAMES$1.spread);
  			applyStyles(spreadEl, spreadStyles);
-@@ -101184,6 +101247,7 @@ function getCellTotalLines(cell) {
+@@ -101184,6 +101217,7 @@ function getCellTotalLines(cell) {
  	return getCellLines(cell).length;
  }
  var ROW_HEIGHT_EPSILON = .1;
@@ -1169,7 +1290,7 @@ index 8784efb..aa1982e 100644
  function getRowContentHeight(blockRow, rowMeasure) {
  	let contentHeight = 0;
  	for (let cellIdx = 0; cellIdx < rowMeasure.cells.length; cellIdx++) {
-@@ -101340,11 +101404,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
+@@ -101340,11 +101374,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
  		partialHeight: actualPartialHeight
  	};
  }
@@ -1188,7 +1309,7 @@ index 8784efb..aa1982e 100644
  	for (let i = startRow; i < block.rows.length; i++) {
  		const row = block.rows[i];
  		const rowMeasure = measure.rows[i];
-@@ -101355,7 +101426,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101355,7 +101396,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  			const rs = cellMeasure.rowSpan ?? 1;
  			if (rs > 1) maxRowspanEnd = Math.max(maxRowspanEnd, i + rs);
  		}
@@ -1197,7 +1318,7 @@ index 8784efb..aa1982e 100644
  			lastFitRow = i + 1;
  			if (maxRowspanEnd <= i + 1) lastCleanFitRow = i + 1;
  		} else {
-@@ -101365,6 +101436,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101365,6 +101406,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  				const topBorderPx = borderCollapse === "separate" && measure.tableBorderWidths ? measure.tableBorderWidths.top : 0;
  				remainingHeight = availableHeight - cellSpacingPx - topBorderPx;
  			}
@@ -1213,7 +1334,7 @@ index 8784efb..aa1982e 100644
  			if (fullPageHeight && rowHeight > fullPageHeight) {
  				const partialRow = computePartialRow(i, block.rows[i], measure, remainingHeight, void 0, fullPageHeight);
  				return {
-@@ -103430,7 +103510,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
+@@ -103430,7 +103480,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
  				let anchorHeight = getMeasureHeight(anchorBlock, anchorMeasure);
  				if (anchorBlock.kind === "table" && anchorMeasure.kind === "table" && anchorMeasure.rows.length > 0) {
  					const firstRowHeight = anchorMeasure.rows[0]?.height;
@@ -1224,7 +1345,7 @@ index 8784efb..aa1982e 100644
  				}
  				totalHeight += prevSpacingAfter + anchorHeight;
  			}
-@@ -110724,7 +110806,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
+@@ -110724,7 +110776,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
  	};
  	return null;
  };
@@ -1233,7 +1354,7 @@ index 8784efb..aa1982e 100644
  	let blockId = "";
  	let pageIndex = 0;
  	let column = 0;
-@@ -110773,11 +110855,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
+@@ -110773,11 +110825,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
  			}
  		}
  	}
@@ -1249,7 +1370,7 @@ index 8784efb..aa1982e 100644
  		column: 0,
  		lineIndex: -1
  	};
-@@ -111557,21 +111641,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
+@@ -111557,21 +111611,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
  				const tableFragment = fragment;
  				let tableMinPos = null;
  				let tableMaxPos = null;
@@ -1318,7 +1439,7 @@ index 8784efb..aa1982e 100644
  							}
  						}
  					}
-@@ -114032,24 +114154,23 @@ function resolvePointerPositionHit(options) {
+@@ -114032,24 +114124,23 @@ function resolvePointerPositionHit(options) {
  	if (domContainer != null && clientX != null && clientY != null) {
  		const domPos = clickToPositionDom(domContainer, clientX, clientY);
  		const domLayoutEpoch = readLayoutEpochFromDom(domContainer, clientX, clientY) ?? layoutEpoch;
@@ -1359,7 +1480,7 @@ index 8784efb..aa1982e 100644
  		}
  	}
  	return clickToPositionGeometry(layout, blocks, measures, containerPoint, { geometryHelper });
-@@ -114712,6 +114833,9 @@ var EditorInputManager = class {
+@@ -114712,6 +114803,9 @@ var EditorInputManager = class {
  	get dragLastHitPageIndex() {
  		return this.#dragLastRawHit?.pageIndex ?? null;
  	}
@@ -1369,7 +1490,7 @@ index 8784efb..aa1982e 100644
  	get dragLastRawHit() {
  		return this.#dragLastRawHit;
  	}
-@@ -116236,7 +116360,11 @@ var EditorInputManager = class {
+@@ -116236,7 +116330,11 @@ var EditorInputManager = class {
  			return;
  		}
  		if (active instanceof HTMLElement) active.blur();
@@ -1382,7 +1503,7 @@ index 8784efb..aa1982e 100644
  		this.#focusEditorView(view);
  	}
  	#focusEditorView(view) {
-@@ -117092,6 +117220,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117092,6 +117190,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  		const pmEnd = Number(lineEl.dataset.pmEnd ?? "NaN");
  		if (!Number.isFinite(pmStart) || !Number.isFinite(pmEnd)) continue;
  		if (pos < pmStart || pos > pmEnd) continue;
@@ -1410,7 +1531,7 @@ index 8784efb..aa1982e 100644
  		const spanEls = Array.from(lineEl.querySelectorAll("span[data-pm-start]"));
  		for (const spanEl of spanEls) {
  			const spanStart = Number(spanEl.dataset.pmStart ?? "NaN");
-@@ -117101,13 +117250,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117101,13 +117220,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			const textNode = spanEl.firstChild;
  			if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
  				const spanRect = spanEl.getBoundingClientRect();
@@ -1425,7 +1546,7 @@ index 8784efb..aa1982e 100644
  			}
  			const text = textNode.textContent ?? "";
  			const charOffset = Math.max(0, Math.min(text.length, pos - spanStart));
-@@ -117115,23 +117258,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117115,23 +117228,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			range.setStart(textNode, charOffset);
  			range.setEnd(textNode, charOffset);
  			const rangeRect = range.getBoundingClientRect();
@@ -1451,7 +1572,7 @@ index 8784efb..aa1982e 100644
  	}
  	return null;
  }
-@@ -119508,40 +119639,46 @@ function normalizeRotation(rotation) {
+@@ -119508,40 +119609,46 @@ function normalizeRotation(rotation) {
  function degToRad(degrees) {
  	return degrees * Math.PI / 180;
  }
@@ -1512,7 +1633,7 @@ index 8784efb..aa1982e 100644
  var fontMetricsCache = /* @__PURE__ */ new Map();
  var MAX_CACHE_SIZE = 1e3;
  var METRICS_TEST_STRING = "MHgypbdlÁÉÍ";
-@@ -119565,7 +119702,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
+@@ -119565,7 +119672,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
  	const key = getFontKey(fontInfo);
  	const cached = fontMetricsCache.get(key);
  	if (cached) return cached;
@@ -1521,7 +1642,7 @@ index 8784efb..aa1982e 100644
  	const textMetrics = ctx$1.measureText(METRICS_TEST_STRING);
  	let ascent;
  	let descent;
-@@ -121116,7 +121253,7 @@ function buildFontString(run, fontContext) {
+@@ -121116,7 +121223,7 @@ function buildFontString(run, fontContext) {
  	};
  }
  function measureText(text, font, ctx$1, _fontFamily, _letterSpacing) {
@@ -1530,7 +1651,7 @@ index 8784efb..aa1982e 100644
  	const metrics = ctx$1.measureText(text);
  	const advanceWidth = metrics.width;
  	const paintedWidth = (metrics.actualBoundingBoxLeft || 0) + (metrics.actualBoundingBoxRight || 0);
-@@ -121146,6 +121283,7 @@ function finalizeLineMetrics(line, spacing) {
+@@ -121146,6 +121253,7 @@ function finalizeLineMetrics(line, spacing) {
  	const metrics = calculateTypographyMetrics(line.maxFontSize, spacing, line.maxFontInfo);
  	const imageH = line.maxImageHeight ?? 0;
  	if (imageH > metrics.lineHeight) metrics.lineHeight = imageH;
@@ -1538,7 +1659,7 @@ index 8784efb..aa1982e 100644
  	return metrics;
  }
  function calculateEmptyParagraphMetrics(fontSize, spacing, fontInfo) {
-@@ -121302,7 +121440,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121302,7 +121410,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  	const measureAtomicText$1 = (text, run, fontSize) => {
  		const family = fontContext.resolvePhysical(run.fontFamily || "Arial, sans-serif", faceOf(run));
  		const weight = run.bold ? "bold" : "normal";
@@ -1547,7 +1668,7 @@ index 8784efb..aa1982e 100644
  		const displayText = applyTextTransform(text, run);
  		return displayText ? ctx$1.measureText(displayText).width : 0;
  	};
-@@ -121562,6 +121700,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121562,6 +121670,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		runsToProcess = expandedRuns;
  	}
  	const totalTabRuns = runsToProcess.reduce((count, run) => isTabRun(run) ? count + 1 : count, 0);
@@ -1574,7 +1695,7 @@ index 8784efb..aa1982e 100644
  	const trimTrailingWrapSpaces = (lineToTrim) => {
  		const lastRun = runsToProcess[lineToTrim.toRun];
  		if (!lastRun || !("text" in lastRun) || typeof lastRun.text !== "string") return;
-@@ -121571,8 +121729,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121571,8 +121699,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		const sliceText = lastRun.text.slice(sliceStart, sliceEnd);
  		let trimCount = 0;
  		for (let i = sliceText.length - 1; i >= 0 && sliceText[i] === " "; i -= 1) trimCount += 1;
@@ -1584,7 +1705,7 @@ index 8784efb..aa1982e 100644
  		const keptText = sliceText.slice(0, Math.max(0, sliceText.length - trimCount));
  		const { font } = buildFontString(lastRun, fontContext);
  		const fullWidth = measureRunWidth(sliceText, font, ctx$1, lastRun, sliceStart);
-@@ -122105,7 +122262,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122105,7 +122232,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  				};
  				else {
  					const boundarySpacing = resolveBoundarySpacing(currentLine.width, isRunStart, run);
@@ -1593,7 +1714,7 @@ index 8784efb..aa1982e 100644
  						trimTrailingWrapSpaces(currentLine);
  						const metrics = finalizeLineMetrics(currentLine, spacing);
  						const completedLine = {
-@@ -122200,7 +122357,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122200,7 +122327,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					};
  					else {
  						const boundarySpacing$1 = resolveBoundarySpacing(currentLine.width, isRunStart$1, run);
@@ -1602,7 +1723,7 @@ index 8784efb..aa1982e 100644
  							trimTrailingWrapSpaces(currentLine);
  							const metrics = finalizeLineMetrics(currentLine, spacing);
  							const completedLine = {
-@@ -122267,7 +122424,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122267,7 +122394,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					if (currentLine && currentLine.width > 0 && currentLine.segments && currentLine.segments.length > 0) {
  						const remainingWidth = currentLine.maxWidth - currentLine.width;
  						if (remainingWidth > WIDTH_FUDGE_PX$1) {
@@ -1611,7 +1732,7 @@ index 8784efb..aa1982e 100644
  							if (firstChunk && firstChunk.text.length > 0 && firstChunk.text.length < wordToBreak.length) {
  								const firstChunkEnd = wordToBreakStart + firstChunk.text.length;
  								currentLine.toRun = runIndex;
-@@ -122616,6 +122773,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122616,6 +122743,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		lines.push(fallbackLine);
  	}
  	if (currentLine) {
@@ -1619,7 +1740,7 @@ index 8784efb..aa1982e 100644
  		const metrics = finalizeLineMetrics(currentLine, spacing);
  		const finalLine = {
  			...currentLine,
-@@ -122742,7 +122900,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122742,7 +122870,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  	}
  	if ((block.attrs?.borderCollapse ?? (block.attrs?.cellSpacing != null ? "separate" : "collapse")) !== "separate" && block.rows.length > 0) {
  		const tableBordersForBands = block.attrs?.borders;
@@ -1628,7 +1749,7 @@ index 8784efb..aa1982e 100644
  		const gridlineBand = (gridline) => {
  			let band = 0;
  			const rowAbove = gridline > 0 ? block.rows[gridline - 1] : void 0;
-@@ -122761,8 +122919,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122761,8 +122889,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  			for (const cell of rowBelow?.cells ?? []) band = Math.max(band, getBorderBandWidthPx((cell.attrs?.borders)?.top));
  			return band;
  		};
@@ -1638,7 +1759,7 @@ index 8784efb..aa1982e 100644
  	}
  	block.rows.forEach((row, index) => {
  		const spec = row.attrs?.rowHeight;
-@@ -123030,42 +123187,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
+@@ -123030,42 +123157,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
  	const letterSpacing = run.kind === "text" || run.kind === void 0 ? run.letterSpacing || 0 : 0;
  	return roundValue(getMeasuredTextWidth(applyTextTransform(text, run, startOffset), font, letterSpacing, ctx$1));
  };
@@ -1727,7 +1848,7 @@ index 8784efb..aa1982e 100644
  	return chunks;
  };
  var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTabEndX) => {
-@@ -123085,12 +123261,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
+@@ -123085,12 +123231,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
  		...precedingTabEndX !== void 0 ? { precedingTabEndX } : {}
  	});
  };
@@ -1747,7 +1868,7 @@ index 8784efb..aa1982e 100644
  };
  var sanitizePositive = (value) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
  const sanitizeIndent = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
-@@ -123107,7 +123288,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
+@@ -123107,7 +123258,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
  		bold: run.bold,
  		italic: run.italic
  	}, fontContext);
@@ -1756,7 +1877,7 @@ index 8784efb..aa1982e 100644
  	const displayText = applyTextTransform(run.text, run);
  	const metrics = ctx$1.measureText(displayText);
  	const advanceWidth = metrics.width;
-@@ -126822,7 +127003,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -126822,7 +126973,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  				...editorOptions,
  				element: this.#hiddenHost,
  				editorProps: normalizedEditorProps,
@@ -1766,7 +1887,7 @@ index 8784efb..aa1982e 100644
  			});
  			this.#wrapOffscreenEditorFocus(this.#editor);
  			this.#editor.presentationEditor = this;
-@@ -127943,6 +128125,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -127943,6 +128095,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		};
  		this.#painterAdapter.reset();
  		this.#pageGeometryHelper = null;
@@ -1799,7 +1920,7 @@ index 8784efb..aa1982e 100644
  		this.#pendingDocChange = true;
  		this.#scheduleRerender();
  	}
-@@ -128729,14 +128937,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128729,14 +128907,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#applyZoom();
  		this.#painterAdapter.setZoom(zoom);
  		this.emit("zoomChange", { zoom });
@@ -1819,7 +1940,7 @@ index 8784efb..aa1982e 100644
  	}
  	destroy() {
  		if (this.#rafHandle != null) safeCleanup(() => {
-@@ -130840,7 +131049,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -130840,7 +131019,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#syncSelectedFieldAnnotationClass(selection);
  		this.#syncSelectedStructuredContentBlockClass(selection);
  		this.#syncSelectedStructuredContentInlineClass(selection);
@@ -1828,7 +1949,7 @@ index 8784efb..aa1982e 100644
  		if (selection instanceof CellSelection) {
  			try {
  				this.#localSelectionLayer.innerHTML = "";
-@@ -132500,7 +132709,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132500,7 +132679,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#viewportHost.style.width = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minWidth = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minHeight = `${scaledHeight$1}px`;
@@ -1837,7 +1958,7 @@ index 8784efb..aa1982e 100644
  			this.#viewportHost.style.overflow = "";
  			this.#viewportHost.style.transform = "";
  			this.#painterHost.style.width = `${totalWidth}px`;
-@@ -132514,12 +132723,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132514,12 +132693,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#selectionOverlay.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
  			return;
  		}
@@ -1874,7 +1995,7 @@ index 8784efb..aa1982e 100644
  		this.#viewportHost.style.overflow = "";
  		this.#viewportHost.style.transform = "";
  		this.#painterHost.style.width = `${maxWidth}px`;
-@@ -135558,6 +135790,31 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135558,6 +135760,31 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		const imageMetadata = ref(null);
  		const dragState = ref(null);
  		const forcedCleanup = ref(false);
@@ -1906,7 +2027,7 @@ index 8784efb..aa1982e 100644
  		function readLockMode(element) {
  			return element?.dataset?.lockMode || element?.getAttribute?.("data-lock-mode") || null;
  		}
-@@ -135666,8 +135923,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135666,8 +135893,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  				position: "absolute",
  				left: `${expansion}px`,
  				top: `${expansion}px`,
@@ -1917,7 +2038,7 @@ index 8784efb..aa1982e 100644
  				border: "2px solid #4A90E2",
  				pointerEvents: "none",
  				zIndex: Z_INDEX_GUIDELINE$1,
-@@ -135719,16 +135976,23 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135719,16 +135946,23 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			const editor = resizeEditor.value;
  			if (!isValidEditor(editor) || !imageMetadata.value || !props.imageElement) return;
  			const rect = props.imageElement.getBoundingClientRect();
@@ -1945,7 +2066,7 @@ index 8784efb..aa1982e 100644
  			const pmView = editor.view.dom;
  			pmView.style.pointerEvents = "none";
  			document.addEventListener("mousemove", onDocumentMouseMove$1);
-@@ -135736,8 +136000,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135736,8 +135970,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			document.addEventListener("keydown", onEscapeKey);
  			emit("resize-start", {
  				blockId: props.imageElement.getAttribute("data-sd-block-id"),
@@ -1956,7 +2077,7 @@ index 8784efb..aa1982e 100644
  			});
  		}
  		function throttle$1(func, limit) {
-@@ -135765,21 +136029,22 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135765,21 +135999,22 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  				cancel
  			};
  		}
@@ -1987,7 +2108,7 @@ index 8784efb..aa1982e 100644
  			const minWidth = imageMetadata.value.minWidth;
  			const minHeight = imageMetadata.value.minHeight;
  			const maxWidth = imageMetadata.value.maxWidth;
-@@ -135802,12 +136067,14 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135802,12 +136037,14 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			}
  			dragState.value.constrainedWidth = newWidth;
  			dragState.value.constrainedHeight = newHeight;
@@ -2003,7 +2124,7 @@ index 8784efb..aa1982e 100644
  		const onDocumentMouseMove$1 = mouseMoveThrottle.throttled;
  		function onEscapeKey(event) {
  			if (event.key === "Escape" && dragState.value) {
-@@ -135818,6 +136085,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135818,6 +136055,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		}
  		function onDocumentMouseUp(event) {
  			if (!dragState.value) return;
@@ -2012,7 +2133,7 @@ index 8784efb..aa1982e 100644
  			const finalWidth = dragState.value.constrainedWidth;
  			const finalHeight = dragState.value.constrainedHeight;
  			const blockId = props.imageElement?.getAttribute("data-sd-block-id");
-@@ -135831,25 +136100,25 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135831,25 +136070,25 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			}
  			const widthDelta = Math.abs(finalWidth - dragState.value.initialWidth);
  			const heightDelta = Math.abs(finalHeight - dragState.value.initialHeight);
@@ -2048,7 +2169,7 @@ index 8784efb..aa1982e 100644
  			}
  			try {
  				const { state, dispatch } = editor.view;
-@@ -135860,7 +136129,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135860,7 +136099,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Image position marker (data-pm-start) not found"
  					});
@@ -2057,7 +2178,7 @@ index 8784efb..aa1982e 100644
  				}
  				const imagePos = parseInt(pmStartAttr, 10);
  				if (!Number.isFinite(imagePos) || imagePos < 0) {
-@@ -135868,7 +136137,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135868,7 +136107,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Invalid image position marker"
  					});
@@ -2066,7 +2187,7 @@ index 8784efb..aa1982e 100644
  				}
  				const imageNode = state.doc.nodeAt(imagePos);
  				if (!imageNode || imageNode.type.name !== "image") {
-@@ -135876,7 +136145,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135876,7 +136115,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Invalid image node at position"
  					});
@@ -2075,7 +2196,7 @@ index 8784efb..aa1982e 100644
  				}
  				tr.setNodeAttribute(imagePos, "size", {
  					width: Math.round(newWidth),
-@@ -135897,11 +136166,13 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135897,11 +136136,13 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  					newWidth,
  					newHeight
  				});
@@ -2089,7 +2210,7 @@ index 8784efb..aa1982e 100644
  			}
  		}
  		watch(() => props.imageElement, () => {
-@@ -135917,6 +136188,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135917,6 +136158,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		});
  		onBeforeUnmount(() => {
  			mouseMoveThrottle.cancel();
@@ -2098,7 +2219,7 @@ index 8784efb..aa1982e 100644
  				document.removeEventListener("mousemove", onDocumentMouseMove$1);
  				document.removeEventListener("mouseup", onDocumentMouseUp);
 diff --git a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
-index 9fb9d99..d0887bd 100644
+index 9fb9d99..95cc953 100644
 --- a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 +++ b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 @@ -8949,8 +8949,8 @@ const FontSize = require_create_headless_toolbar.Extension.create({
@@ -2233,7 +2354,124 @@ index 9fb9d99..d0887bd 100644
  								for (let j = i + 1; j < allMaps.length; j++) {
  									newFrom = allMaps[j].map(newFrom, 1);
  									newTo = allMaps[j].map(newTo, -1);
-@@ -52908,8 +52958,8 @@ const makeDefaultItems = ({ superToolbar, toolbarIcons: toolbarIcons$1, toolbarT
+@@ -52661,76 +52711,46 @@ function composeToolbarFontOptions(documentOptions, configFonts, activation = re
+ 	return merged.sort(compareToolbarFontOptions);
+ }
+ const TOOLBAR_FONT_SIZES = [
+-	{
+-		label: "8",
+-		key: "8pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "9",
+-		key: "9pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "10",
+-		key: "10pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "11",
+-		key: "11pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "12",
+-		key: "12pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "14",
+-		key: "14pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "18",
+-		key: "18pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "24",
+-		key: "24pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "30",
+-		key: "30pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "36",
+-		key: "36pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "48",
+-		key: "48pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "60",
+-		key: "60pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "72",
+-		key: "72pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	},
+-	{
+-		label: "96",
+-		key: "96pt",
+-		props: { "data-item": "btn-fontSize-option" }
+-	}
++	{ label: "初号", key: "42pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小初", key: "36pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "一号", key: "26pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小一", key: "24pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "二号", key: "22pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小二", key: "18pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "三号", key: "16pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小三", key: "15pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "四号", key: "14pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小四", key: "12pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "五号", key: "10.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小五", key: "9pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "六号", key: "7.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "小六", key: "6.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "七号", key: "5.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "八号", key: "5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "5", key: "5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "5.5", key: "5.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "6.5", key: "6.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "7.5", key: "7.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "8", key: "8pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "9", key: "9pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "10", key: "10pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "10.5", key: "10.5pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "11", key: "11pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "12", key: "12pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "14", key: "14pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "16", key: "16pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "18", key: "18pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "20", key: "20pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "22", key: "22pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "24", key: "24pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "26", key: "26pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "28", key: "28pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "30", key: "30pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "36", key: "36pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "48", key: "48pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "60", key: "60pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "72", key: "72pt", props: { "data-item": "btn-fontSize-option" } },
++	{ label: "96", key: "96pt", props: { "data-item": "btn-fontSize-option" } }
+ ];
+ const RESPONSIVE_BREAKPOINTS = {
+ 	sm: 768,
+@@ -52908,11 +52928,11 @@ const makeDefaultItems = ({ superToolbar, toolbarIcons: toolbarIcons$1, toolbarT
  				return;
  			}
  			let sanitizedValue = sanitizeNumber(size$1, 12);
@@ -2243,8 +2481,12 @@ index 9fb9d99..d0887bd 100644
 +			if (sanitizedValue > 1638) sanitizedValue = 1638;
  			let sanitizedValueStr = String(sanitizedValue);
  			const foundSize = fontSizeOptions.find((i) => {
- 				return i.label === sanitizedValueStr || i.key === sanitizedValueStr;
-@@ -56610,7 +56660,7 @@ var SuperToolbar = class SuperToolbar extends require_eventemitter3.import_event
+-				return i.label === sanitizedValueStr || i.key === sanitizedValueStr;
++				return i.label === sanitizedValueStr || i.key === sanitizedValueStr || i.key === `${sanitizedValueStr}pt`;
+ 			});
+ 			if (foundSize) fontSize.selectedValue.value = foundSize.key;
+ 			else fontSize.selectedValue.value = "";
+@@ -56610,7 +56630,7 @@ var SuperToolbar = class SuperToolbar extends require_eventemitter3.import_event
  		if (!textStyleMark || !view?.dispatch || !state?.tr) return;
  		const [value, unit] = require_create_headless_toolbar.parseSizeUnit(argument ?? "");
  		if (Number.isNaN(value)) return;
@@ -2253,7 +2495,7 @@ index 9fb9d99..d0887bd 100644
  		const resolvedUnit = unit || "pt";
  		const mark = textStyleMark.create({ fontSize: `${clamped}${resolvedUnit}` });
  		const tr = state.tr.setStoredMarks([mark]);
-@@ -58653,7 +58703,7 @@ var ProseMirrorRenderer = class {
+@@ -58653,7 +58673,7 @@ var ProseMirrorRenderer = class {
  	}
  	initMobileStyles(editor, element) {
  		if (!element) return;
@@ -2262,7 +2504,7 @@ index 9fb9d99..d0887bd 100644
  		const initialWidth = element.offsetWidth;
  		const updateScale = () => {
  			const elementWidth = initialWidth;
-@@ -83276,6 +83326,10 @@ var Editor = class Editor extends EventEmitter {
+@@ -83276,6 +83296,10 @@ var Editor = class Editor extends EventEmitter {
  		this.#constructorFragment = resolvedOptions.fragment ?? null;
  		this.#checkHeadless(resolvedOptions);
  		this.setOptions(resolvedOptions);
@@ -2273,7 +2515,7 @@ index 9fb9d99..d0887bd 100644
  		this.#renderer = resolvedOptions.renderer ?? (domAvailable ? new ProseMirrorRenderer() : null);
  		this.#initTelemetry();
  		const { setHighContrastMode } = useHighContrastMode();
-@@ -84200,9 +84254,12 @@ var Editor = class Editor extends EventEmitter {
+@@ -84200,9 +84224,12 @@ var Editor = class Editor extends EventEmitter {
  	}
  	#createInitialState({ includePlugins = false } = {}) {
  		if (this._state) return;
@@ -2288,7 +2530,7 @@ index 9fb9d99..d0887bd 100644
  		let initialState = require_SuperConverter.EditorState.create(config);
  		if (includePlugins) initialState = initialState.reconfigure({ plugins: [...this.extensionService.plugins] });
  		this.options.initialState = initialState;
-@@ -84219,16 +84276,22 @@ var Editor = class Editor extends EventEmitter {
+@@ -84219,16 +84246,22 @@ var Editor = class Editor extends EventEmitter {
  			if (!canUseDOM()) throw new Error("[super-editor] Cannot create an editor view without a renderer.");
  			this.#renderer = new ProseMirrorRenderer();
  		}
@@ -2313,7 +2555,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	createNodeViews() {
  		if (this.options.skipViewCreation || typeof this.view?.setProps !== "function") return;
-@@ -91451,20 +91514,21 @@ const applyParagraphLineIndentation = (params$1) => {
+@@ -91451,20 +91484,21 @@ const applyParagraphLineIndentation = (params$1) => {
  	const paraIndentLeft = indent?.left ?? 0;
  	const paraIndentRight = indent?.right ?? 0;
  	const firstLineOffset = suppressFirstLineIndent ? 0 : (indent?.firstLine ?? 0) - (indent?.hanging ?? 0);
@@ -2339,7 +2581,7 @@ index 9fb9d99..d0887bd 100644
  	else if (firstLineOffset && !hasListMarkerLayout && resetContinuationTextIndent) lineEl.style.textIndent = "0px";
  };
  const resolveAvailableWidthForLine = (params$1) => {
-@@ -91887,6 +91951,7 @@ var renderMeasuredLines = (params$1) => {
+@@ -91887,6 +91921,7 @@ var renderMeasuredLines = (params$1) => {
  	const tableMarkerIndentLeft = measure.marker?.indentLeft ?? wordLayoutIndentLeft ?? (typeof paraIndent?.left === "number" ? paraIndent.left : 0);
  	const suppressFirstLineIndent = block.attrs?.suppressFirstLineIndent === true;
  	const firstLineOffset = suppressFirstLineIndent ? 0 : (paraIndent?.firstLine ?? 0) - (paraIndent?.hanging ?? 0);
@@ -2347,7 +2589,7 @@ index 9fb9d99..d0887bd 100644
  	const expandedRunsForBlock = containerKind === "body-fragment" ? require_SuperConverter.expandRunsForInlineNewlines(block.runs) : void 0;
  	const paragraphEndsWithLineBreak = (block.runs.length > 0 ? block.runs[block.runs.length - 1] : null)?.kind === "lineBreak";
  	const markerLayout = wordLayout?.marker;
-@@ -91922,7 +91987,7 @@ var renderMeasuredLines = (params$1) => {
+@@ -91922,7 +91957,7 @@ var renderMeasuredLines = (params$1) => {
  				line,
  				indentLeftPx: paraIndentLeft,
  				indentRightPx: paraIndentRight,
@@ -2356,7 +2598,7 @@ index 9fb9d99..d0887bd 100644
  				isFirstLine,
  				isListFirstLine,
  				resolvedListTextStartPx: shouldUseResolvedListTextStart ? listFirstLineTextStartPx : void 0
-@@ -96744,7 +96809,7 @@ var DomPainter = class {
+@@ -96744,7 +96779,7 @@ var DomPainter = class {
  				gap.dataset.gapFrom = String(prevIndex);
  				gap.dataset.gapTo = String(idx);
  				const gapHeight = this.topOfIndex(idx) - this.topOfIndex(prevIndex) - this.virtualHeights[prevIndex] - this.virtualGap * 2;
@@ -2365,7 +2607,7 @@ index 9fb9d99..d0887bd 100644
  				this.virtualGapSpacers.push(gap);
  				this.virtualPagesEl.insertBefore(gap, cursor);
  			}
-@@ -96760,8 +96825,8 @@ var DomPainter = class {
+@@ -96760,8 +96795,8 @@ var DomPainter = class {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
  		const top$1 = this.topOfIndex(start$1);
  		const bottom$1 = this.contentTotalHeight() - this.topOfIndex(end$1 + 1);
@@ -2376,7 +2618,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	updateSpacersForMountedPages(mountedPageIndices) {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
-@@ -96777,8 +96842,8 @@ var DomPainter = class {
+@@ -96777,8 +96812,8 @@ var DomPainter = class {
  		const clampedLast = Math.max(0, Math.min(last, Math.max(0, n - 1)));
  		const top$1 = this.topOfIndex(clampedFirst);
  		const bottom$1 = this.topOfIndex(n) - this.topOfIndex(clampedLast + 1) - this.virtualGap;
@@ -2387,7 +2629,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	clearGapSpacers() {
  		for (const el of this.virtualGapSpacers) el.remove();
-@@ -96797,10 +96862,8 @@ var DomPainter = class {
+@@ -96797,10 +96832,8 @@ var DomPainter = class {
  		mount.innerHTML = "";
  		const pages = layout.pages;
  		if (pages.length === 0) return;
@@ -2400,7 +2642,7 @@ index 9fb9d99..d0887bd 100644
  			const spreadEl = this.doc.createElement("div");
  			spreadEl.classList.add(CLASS_NAMES$1.spread);
  			applyStyles(spreadEl, spreadStyles);
-@@ -101263,6 +101326,7 @@ function getCellTotalLines(cell) {
+@@ -101263,6 +101296,7 @@ function getCellTotalLines(cell) {
  	return getCellLines(cell).length;
  }
  var ROW_HEIGHT_EPSILON = .1;
@@ -2408,7 +2650,7 @@ index 9fb9d99..d0887bd 100644
  function getRowContentHeight(blockRow, rowMeasure) {
  	let contentHeight = 0;
  	for (let cellIdx = 0; cellIdx < rowMeasure.cells.length; cellIdx++) {
-@@ -101419,11 +101483,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
+@@ -101419,11 +101453,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
  		partialHeight: actualPartialHeight
  	};
  }
@@ -2427,7 +2669,7 @@ index 9fb9d99..d0887bd 100644
  	for (let i = startRow; i < block.rows.length; i++) {
  		const row = block.rows[i];
  		const rowMeasure = measure.rows[i];
-@@ -101434,7 +101505,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101434,7 +101475,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  			const rs = cellMeasure.rowSpan ?? 1;
  			if (rs > 1) maxRowspanEnd = Math.max(maxRowspanEnd, i + rs);
  		}
@@ -2436,7 +2678,7 @@ index 9fb9d99..d0887bd 100644
  			lastFitRow = i + 1;
  			if (maxRowspanEnd <= i + 1) lastCleanFitRow = i + 1;
  		} else {
-@@ -101444,6 +101515,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101444,6 +101485,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  				const topBorderPx = borderCollapse === "separate" && measure.tableBorderWidths ? measure.tableBorderWidths.top : 0;
  				remainingHeight = availableHeight - cellSpacingPx - topBorderPx;
  			}
@@ -2452,7 +2694,7 @@ index 9fb9d99..d0887bd 100644
  			if (fullPageHeight && rowHeight > fullPageHeight) {
  				const partialRow = computePartialRow(i, block.rows[i], measure, remainingHeight, void 0, fullPageHeight);
  				return {
-@@ -103509,7 +103589,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
+@@ -103509,7 +103559,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
  				let anchorHeight = getMeasureHeight(anchorBlock, anchorMeasure);
  				if (anchorBlock.kind === "table" && anchorMeasure.kind === "table" && anchorMeasure.rows.length > 0) {
  					const firstRowHeight = anchorMeasure.rows[0]?.height;
@@ -2463,7 +2705,7 @@ index 9fb9d99..d0887bd 100644
  				}
  				totalHeight += prevSpacingAfter + anchorHeight;
  			}
-@@ -110808,7 +110890,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
+@@ -110808,7 +110860,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
  	};
  	return null;
  };
@@ -2472,7 +2714,7 @@ index 9fb9d99..d0887bd 100644
  	let blockId = "";
  	let pageIndex = 0;
  	let column = 0;
-@@ -110857,11 +110939,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
+@@ -110857,11 +110909,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
  			}
  		}
  	}
@@ -2488,7 +2730,7 @@ index 9fb9d99..d0887bd 100644
  		column: 0,
  		lineIndex: -1
  	};
-@@ -111641,21 +111725,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
+@@ -111641,21 +111695,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
  				const tableFragment = fragment;
  				let tableMinPos = null;
  				let tableMaxPos = null;
@@ -2557,7 +2799,7 @@ index 9fb9d99..d0887bd 100644
  							}
  						}
  					}
-@@ -114116,24 +114238,23 @@ function resolvePointerPositionHit(options) {
+@@ -114116,24 +114208,23 @@ function resolvePointerPositionHit(options) {
  	if (domContainer != null && clientX != null && clientY != null) {
  		const domPos = clickToPositionDom(domContainer, clientX, clientY);
  		const domLayoutEpoch = readLayoutEpochFromDom(domContainer, clientX, clientY) ?? layoutEpoch;
@@ -2598,7 +2840,7 @@ index 9fb9d99..d0887bd 100644
  		}
  	}
  	return clickToPositionGeometry(layout, blocks, measures, containerPoint, { geometryHelper });
-@@ -114796,6 +114917,9 @@ var EditorInputManager = class {
+@@ -114796,6 +114887,9 @@ var EditorInputManager = class {
  	get dragLastHitPageIndex() {
  		return this.#dragLastRawHit?.pageIndex ?? null;
  	}
@@ -2608,7 +2850,7 @@ index 9fb9d99..d0887bd 100644
  	get dragLastRawHit() {
  		return this.#dragLastRawHit;
  	}
-@@ -116320,7 +116444,11 @@ var EditorInputManager = class {
+@@ -116320,7 +116414,11 @@ var EditorInputManager = class {
  			return;
  		}
  		if (active instanceof HTMLElement) active.blur();
@@ -2621,7 +2863,7 @@ index 9fb9d99..d0887bd 100644
  		this.#focusEditorView(view);
  	}
  	#focusEditorView(view) {
-@@ -117176,6 +117304,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117176,6 +117274,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  		const pmEnd = Number(lineEl.dataset.pmEnd ?? "NaN");
  		if (!Number.isFinite(pmStart) || !Number.isFinite(pmEnd)) continue;
  		if (pos < pmStart || pos > pmEnd) continue;
@@ -2649,7 +2891,7 @@ index 9fb9d99..d0887bd 100644
  		const spanEls = Array.from(lineEl.querySelectorAll("span[data-pm-start]"));
  		for (const spanEl of spanEls) {
  			const spanStart = Number(spanEl.dataset.pmStart ?? "NaN");
-@@ -117185,13 +117334,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117185,13 +117304,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			const textNode = spanEl.firstChild;
  			if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
  				const spanRect = spanEl.getBoundingClientRect();
@@ -2664,7 +2906,7 @@ index 9fb9d99..d0887bd 100644
  			}
  			const text = textNode.textContent ?? "";
  			const charOffset = Math.max(0, Math.min(text.length, pos - spanStart));
-@@ -117199,23 +117342,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117199,23 +117312,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			range.setStart(textNode, charOffset);
  			range.setEnd(textNode, charOffset);
  			const rangeRect = range.getBoundingClientRect();
@@ -2690,7 +2932,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	return null;
  }
-@@ -119593,40 +119724,46 @@ function normalizeRotation(rotation) {
+@@ -119593,40 +119694,46 @@ function normalizeRotation(rotation) {
  function degToRad(degrees) {
  	return degrees * Math.PI / 180;
  }
@@ -2751,7 +2993,7 @@ index 9fb9d99..d0887bd 100644
  var fontMetricsCache = /* @__PURE__ */ new Map();
  var MAX_CACHE_SIZE = 1e3;
  var METRICS_TEST_STRING = "MHgypbdlÁÉÍ";
-@@ -119650,7 +119787,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
+@@ -119650,7 +119757,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
  	const key = getFontKey(fontInfo);
  	const cached = fontMetricsCache.get(key);
  	if (cached) return cached;
@@ -2760,7 +3002,7 @@ index 9fb9d99..d0887bd 100644
  	const textMetrics = ctx$1.measureText(METRICS_TEST_STRING);
  	let ascent;
  	let descent;
-@@ -121201,7 +121338,7 @@ function buildFontString(run, fontContext) {
+@@ -121201,7 +121308,7 @@ function buildFontString(run, fontContext) {
  	};
  }
  function measureText(text, font, ctx$1, _fontFamily, _letterSpacing) {
@@ -2769,7 +3011,7 @@ index 9fb9d99..d0887bd 100644
  	const metrics = ctx$1.measureText(text);
  	const advanceWidth = metrics.width;
  	const paintedWidth = (metrics.actualBoundingBoxLeft || 0) + (metrics.actualBoundingBoxRight || 0);
-@@ -121231,6 +121368,7 @@ function finalizeLineMetrics(line, spacing) {
+@@ -121231,6 +121338,7 @@ function finalizeLineMetrics(line, spacing) {
  	const metrics = calculateTypographyMetrics(line.maxFontSize, spacing, line.maxFontInfo);
  	const imageH = line.maxImageHeight ?? 0;
  	if (imageH > metrics.lineHeight) metrics.lineHeight = imageH;
@@ -2777,7 +3019,7 @@ index 9fb9d99..d0887bd 100644
  	return metrics;
  }
  function calculateEmptyParagraphMetrics(fontSize, spacing, fontInfo) {
-@@ -121387,7 +121525,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121387,7 +121495,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  	const measureAtomicText$1 = (text, run, fontSize) => {
  		const family = fontContext.resolvePhysical(run.fontFamily || "Arial, sans-serif", faceOf(run));
  		const weight = run.bold ? "bold" : "normal";
@@ -2786,7 +3028,7 @@ index 9fb9d99..d0887bd 100644
  		const displayText = applyTextTransform(text, run);
  		return displayText ? ctx$1.measureText(displayText).width : 0;
  	};
-@@ -121647,6 +121785,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121647,6 +121755,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		runsToProcess = expandedRuns;
  	}
  	const totalTabRuns = runsToProcess.reduce((count, run) => isTabRun(run) ? count + 1 : count, 0);
@@ -2813,7 +3055,7 @@ index 9fb9d99..d0887bd 100644
  	const trimTrailingWrapSpaces = (lineToTrim) => {
  		const lastRun = runsToProcess[lineToTrim.toRun];
  		if (!lastRun || !("text" in lastRun) || typeof lastRun.text !== "string") return;
-@@ -121656,8 +121814,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121656,8 +121784,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		const sliceText = lastRun.text.slice(sliceStart, sliceEnd);
  		let trimCount = 0;
  		for (let i = sliceText.length - 1; i >= 0 && sliceText[i] === " "; i -= 1) trimCount += 1;
@@ -2823,7 +3065,7 @@ index 9fb9d99..d0887bd 100644
  		const keptText = sliceText.slice(0, Math.max(0, sliceText.length - trimCount));
  		const { font } = buildFontString(lastRun, fontContext);
  		const fullWidth = measureRunWidth(sliceText, font, ctx$1, lastRun, sliceStart);
-@@ -122190,7 +122347,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122190,7 +122317,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  				};
  				else {
  					const boundarySpacing = resolveBoundarySpacing(currentLine.width, isRunStart, run);
@@ -2832,7 +3074,7 @@ index 9fb9d99..d0887bd 100644
  						trimTrailingWrapSpaces(currentLine);
  						const metrics = finalizeLineMetrics(currentLine, spacing);
  						const completedLine = {
-@@ -122285,7 +122442,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122285,7 +122412,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					};
  					else {
  						const boundarySpacing$1 = resolveBoundarySpacing(currentLine.width, isRunStart$1, run);
@@ -2841,7 +3083,7 @@ index 9fb9d99..d0887bd 100644
  							trimTrailingWrapSpaces(currentLine);
  							const metrics = finalizeLineMetrics(currentLine, spacing);
  							const completedLine = {
-@@ -122352,7 +122509,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122352,7 +122479,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					if (currentLine && currentLine.width > 0 && currentLine.segments && currentLine.segments.length > 0) {
  						const remainingWidth = currentLine.maxWidth - currentLine.width;
  						if (remainingWidth > WIDTH_FUDGE_PX$1) {
@@ -2850,7 +3092,7 @@ index 9fb9d99..d0887bd 100644
  							if (firstChunk && firstChunk.text.length > 0 && firstChunk.text.length < wordToBreak.length) {
  								const firstChunkEnd = wordToBreakStart + firstChunk.text.length;
  								currentLine.toRun = runIndex;
-@@ -122701,6 +122858,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122701,6 +122828,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		lines.push(fallbackLine);
  	}
  	if (currentLine) {
@@ -2858,7 +3100,7 @@ index 9fb9d99..d0887bd 100644
  		const metrics = finalizeLineMetrics(currentLine, spacing);
  		const finalLine = {
  			...currentLine,
-@@ -122827,7 +122985,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122827,7 +122955,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  	}
  	if ((block.attrs?.borderCollapse ?? (block.attrs?.cellSpacing != null ? "separate" : "collapse")) !== "separate" && block.rows.length > 0) {
  		const tableBordersForBands = block.attrs?.borders;
@@ -2867,7 +3109,7 @@ index 9fb9d99..d0887bd 100644
  		const gridlineBand = (gridline) => {
  			let band = 0;
  			const rowAbove = gridline > 0 ? block.rows[gridline - 1] : void 0;
-@@ -122846,8 +123004,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122846,8 +122974,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  			for (const cell of rowBelow?.cells ?? []) band = Math.max(band, require_SuperConverter.getBorderBandWidthPx((cell.attrs?.borders)?.top));
  			return band;
  		};
@@ -2877,7 +3119,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	block.rows.forEach((row, index) => {
  		const spec = row.attrs?.rowHeight;
-@@ -123115,42 +123272,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
+@@ -123115,42 +123242,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
  	const letterSpacing = run.kind === "text" || run.kind === void 0 ? run.letterSpacing || 0 : 0;
  	return roundValue(getMeasuredTextWidth(applyTextTransform(text, run, startOffset), font, letterSpacing, ctx$1));
  };
@@ -2966,7 +3208,7 @@ index 9fb9d99..d0887bd 100644
  	return chunks;
  };
  var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTabEndX) => {
-@@ -123170,12 +123346,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
+@@ -123170,12 +123316,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
  		...precedingTabEndX !== void 0 ? { precedingTabEndX } : {}
  	});
  };
@@ -2986,7 +3228,7 @@ index 9fb9d99..d0887bd 100644
  };
  var sanitizePositive = (value) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
  const sanitizeIndent = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
-@@ -123192,7 +123373,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
+@@ -123192,7 +123343,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
  		bold: run.bold,
  		italic: run.italic
  	}, fontContext);
@@ -2995,7 +3237,7 @@ index 9fb9d99..d0887bd 100644
  	const displayText = applyTextTransform(run.text, run);
  	const metrics = ctx$1.measureText(displayText);
  	const advanceWidth = metrics.width;
-@@ -126909,7 +127090,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -126909,7 +127060,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  				...editorOptions,
  				element: this.#hiddenHost,
  				editorProps: normalizedEditorProps,
@@ -3005,7 +3247,7 @@ index 9fb9d99..d0887bd 100644
  			});
  			this.#wrapOffscreenEditorFocus(this.#editor);
  			this.#editor.presentationEditor = this;
-@@ -128030,6 +128212,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128030,6 +128182,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		};
  		this.#painterAdapter.reset();
  		this.#pageGeometryHelper = null;
@@ -3038,7 +3280,7 @@ index 9fb9d99..d0887bd 100644
  		this.#pendingDocChange = true;
  		this.#scheduleRerender();
  	}
-@@ -128816,14 +129024,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128816,14 +128994,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#applyZoom();
  		this.#painterAdapter.setZoom(zoom);
  		this.emit("zoomChange", { zoom });
@@ -3058,7 +3300,7 @@ index 9fb9d99..d0887bd 100644
  	}
  	destroy() {
  		if (this.#rafHandle != null) safeCleanup(() => {
-@@ -130927,7 +131136,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -130927,7 +131106,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#syncSelectedFieldAnnotationClass(selection);
  		this.#syncSelectedStructuredContentBlockClass(selection);
  		this.#syncSelectedStructuredContentInlineClass(selection);
@@ -3067,7 +3309,7 @@ index 9fb9d99..d0887bd 100644
  		if (selection instanceof require_SuperConverter.CellSelection) {
  			try {
  				this.#localSelectionLayer.innerHTML = "";
-@@ -132587,7 +132796,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132587,7 +132766,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#viewportHost.style.width = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minWidth = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minHeight = `${scaledHeight$1}px`;
@@ -3076,7 +3318,7 @@ index 9fb9d99..d0887bd 100644
  			this.#viewportHost.style.overflow = "";
  			this.#viewportHost.style.transform = "";
  			this.#painterHost.style.width = `${totalWidth}px`;
-@@ -132601,12 +132810,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132601,12 +132780,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#selectionOverlay.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
  			return;
  		}
@@ -3113,7 +3355,7 @@ index 9fb9d99..d0887bd 100644
  		this.#viewportHost.style.overflow = "";
  		this.#viewportHost.style.transform = "";
  		this.#painterHost.style.width = `${maxWidth}px`;
-@@ -135650,6 +135882,31 @@ var _sfc_main$3 = {
+@@ -135650,6 +135852,31 @@ var _sfc_main$3 = {
  		const imageMetadata = (0, vue.ref)(null);
  		const dragState = (0, vue.ref)(null);
  		const forcedCleanup = (0, vue.ref)(false);
@@ -3145,7 +3387,7 @@ index 9fb9d99..d0887bd 100644
  		function readLockMode(element) {
  			return element?.dataset?.lockMode || element?.getAttribute?.("data-lock-mode") || null;
  		}
-@@ -135758,8 +136015,8 @@ var _sfc_main$3 = {
+@@ -135758,8 +135985,8 @@ var _sfc_main$3 = {
  				position: "absolute",
  				left: `${expansion}px`,
  				top: `${expansion}px`,
@@ -3156,7 +3398,7 @@ index 9fb9d99..d0887bd 100644
  				border: "2px solid #4A90E2",
  				pointerEvents: "none",
  				zIndex: Z_INDEX_GUIDELINE$1,
-@@ -135811,16 +136068,23 @@ var _sfc_main$3 = {
+@@ -135811,16 +136038,23 @@ var _sfc_main$3 = {
  			const editor = resizeEditor.value;
  			if (!isValidEditor(editor) || !imageMetadata.value || !props.imageElement) return;
  			const rect = props.imageElement.getBoundingClientRect();
@@ -3184,7 +3426,7 @@ index 9fb9d99..d0887bd 100644
  			const pmView = editor.view.dom;
  			pmView.style.pointerEvents = "none";
  			document.addEventListener("mousemove", onDocumentMouseMove$1);
-@@ -135828,8 +136092,8 @@ var _sfc_main$3 = {
+@@ -135828,8 +136062,8 @@ var _sfc_main$3 = {
  			document.addEventListener("keydown", onEscapeKey);
  			emit("resize-start", {
  				blockId: props.imageElement.getAttribute("data-sd-block-id"),
@@ -3195,7 +3437,7 @@ index 9fb9d99..d0887bd 100644
  			});
  		}
  		function throttle$1(func, limit) {
-@@ -135857,21 +136121,22 @@ var _sfc_main$3 = {
+@@ -135857,21 +136091,22 @@ var _sfc_main$3 = {
  				cancel
  			};
  		}
@@ -3226,7 +3468,7 @@ index 9fb9d99..d0887bd 100644
  			const minWidth = imageMetadata.value.minWidth;
  			const minHeight = imageMetadata.value.minHeight;
  			const maxWidth = imageMetadata.value.maxWidth;
-@@ -135894,12 +136159,14 @@ var _sfc_main$3 = {
+@@ -135894,12 +136129,14 @@ var _sfc_main$3 = {
  			}
  			dragState.value.constrainedWidth = newWidth;
  			dragState.value.constrainedHeight = newHeight;
@@ -3242,7 +3484,7 @@ index 9fb9d99..d0887bd 100644
  		const onDocumentMouseMove$1 = mouseMoveThrottle.throttled;
  		function onEscapeKey(event) {
  			if (event.key === "Escape" && dragState.value) {
-@@ -135910,6 +136177,8 @@ var _sfc_main$3 = {
+@@ -135910,6 +136147,8 @@ var _sfc_main$3 = {
  		}
  		function onDocumentMouseUp(event) {
  			if (!dragState.value) return;
@@ -3251,7 +3493,7 @@ index 9fb9d99..d0887bd 100644
  			const finalWidth = dragState.value.constrainedWidth;
  			const finalHeight = dragState.value.constrainedHeight;
  			const blockId = props.imageElement?.getAttribute("data-sd-block-id");
-@@ -135923,25 +136192,25 @@ var _sfc_main$3 = {
+@@ -135923,25 +136162,25 @@ var _sfc_main$3 = {
  			}
  			const widthDelta = Math.abs(finalWidth - dragState.value.initialWidth);
  			const heightDelta = Math.abs(finalHeight - dragState.value.initialHeight);
@@ -3287,7 +3529,7 @@ index 9fb9d99..d0887bd 100644
  			}
  			try {
  				const { state, dispatch } = editor.view;
-@@ -135952,7 +136221,7 @@ var _sfc_main$3 = {
+@@ -135952,7 +136191,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Image position marker (data-pm-start) not found"
  					});
@@ -3296,7 +3538,7 @@ index 9fb9d99..d0887bd 100644
  				}
  				const imagePos = parseInt(pmStartAttr, 10);
  				if (!Number.isFinite(imagePos) || imagePos < 0) {
-@@ -135960,7 +136229,7 @@ var _sfc_main$3 = {
+@@ -135960,7 +136199,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Invalid image position marker"
  					});
@@ -3305,7 +3547,7 @@ index 9fb9d99..d0887bd 100644
  				}
  				const imageNode = state.doc.nodeAt(imagePos);
  				if (!imageNode || imageNode.type.name !== "image") {
-@@ -135968,7 +136237,7 @@ var _sfc_main$3 = {
+@@ -135968,7 +136207,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Invalid image node at position"
  					});
@@ -3314,7 +3556,7 @@ index 9fb9d99..d0887bd 100644
  				}
  				tr.setNodeAttribute(imagePos, "size", {
  					width: Math.round(newWidth),
-@@ -135989,11 +136258,13 @@ var _sfc_main$3 = {
+@@ -135989,11 +136228,13 @@ var _sfc_main$3 = {
  					newWidth,
  					newHeight
  				});
@@ -3328,7 +3570,7 @@ index 9fb9d99..d0887bd 100644
  			}
  		}
  		(0, vue.watch)(() => props.imageElement, () => {
-@@ -136009,6 +136280,7 @@ var _sfc_main$3 = {
+@@ -136009,6 +136250,7 @@ var _sfc_main$3 = {
  		});
  		(0, vue.onBeforeUnmount)(() => {
  			mouseMoveThrottle.cancel();

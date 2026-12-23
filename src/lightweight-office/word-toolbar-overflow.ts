@@ -57,10 +57,10 @@ const VISUAL_ORDER = [
   'indentleft',
   'indentright',
   'lineHeight',
-  'linkedStyles',
   'formattingMarks',
   'copyFormat',
   'clearFormatting',
+  'linkedStyles',
 ] as const
 
 /** 首次出现前的兜底值；出现后会被当前主题下的 DOM 实测宽度替代。 */
@@ -134,7 +134,8 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     for (const wrapper of row.querySelectorAll<HTMLElement>('.sd-toolbar-item-ctn')) {
       const marker = wrapper.querySelector<HTMLElement>("[data-item^='btn-']")
       const markerName = marker?.dataset.item
-      const width = wrapper.getBoundingClientRect().width
+      const cs = getComputedStyle(wrapper)
+      const width = wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
       if (markerName?.startsWith('btn-') && width > 0) {
         measuredItemWidths.set(markerName.slice(4), width)
       }
@@ -178,19 +179,26 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     const available = toolbar.getAvailableWidth?.() ?? 0
     if (!available || orderedItems.length === 0) return false
 
+    const orderedNames = new Set(orderedItems.map(itemName))
     const widths = orderedItems.map((item) => (
       measuredItemWidths.get(itemName(item))
       ?? FALLBACK_ITEM_WIDTHS[itemName(item)]
       ?? DEFAULT_ITEM_WIDTH
     ))
     const totalWidth = widths.reduce((sum, width) => sum + width, 0)
-    // Undo/redo/tracking buttons live in the side groups, outside the ordered
-    // center list. Include their actual widths and both inter-group gaps; without
-    // this reservation the last center item sits underneath the pinned overflow.
-    const sideGroupsWidth = Array.from(toolbarRow()?.querySelectorAll<HTMLElement>(
-      ":scope > [data-toolbar-position='left'], :scope > [data-toolbar-position='right']",
-    ) ?? []).reduce((sum, group) => sum + group.getBoundingClientRect().width, 0)
-    const fullBudget = Math.max(0, available - rowHorizontalPadding - sideGroupsWidth - groupGap * 2)
+    // Only subtract side-group items that are NOT already counted inside
+    // orderedItems; subtracting the full left/right group widths double-counted
+    // undo/redo/zoom/tracking (~190px) and left a wide empty gap before "...".
+    const uncountedSideWidth = Array.from(toolbarRow()?.querySelectorAll<HTMLElement>(
+      ":scope > [data-toolbar-position='left'] .sd-toolbar-item-ctn, :scope > [data-toolbar-position='right'] .sd-toolbar-item-ctn",
+    ) ?? []).reduce((sum, wrapper) => {
+      const marker = wrapper.querySelector<HTMLElement>("[data-item^='btn-']")
+      const name = marker?.dataset.item?.slice(4) ?? ''
+      if (name && orderedNames.has(name)) return sum
+      const cs = getComputedStyle(wrapper)
+      return sum + wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
+    }, 0)
+    const fullBudget = Math.max(0, available - rowHorizontalPadding - uncountedSideWidth - groupGap * 2)
     const needsOverflow = totalWidth > fullBudget + WIDTH_EPSILON
     const budget = Math.max(0, fullBudget - (needsOverflow ? overflowSlotWidth : 0))
 

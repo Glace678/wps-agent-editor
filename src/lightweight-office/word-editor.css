@@ -502,6 +502,13 @@ body .toolbar-dropdown-menu:has(.toolbar-dropdown-option[data-item='btn-lineHeig
   padding: 0 3px 0 2px !important;
 }
 
+body .sd-toolbar-dropdown-menu:has(.toolbar-dropdown-option[data-item='btn-fontSize-option']),
+body .toolbar-dropdown-menu:has(.toolbar-dropdown-option[data-item='btn-fontSize-option']) {
+  min-width: 72px !important;
+  max-height: 300px !important;
+  overflow-y: auto !important;
+}
+
 /* ⋯ 弹层：贴工具栏右下、按行折行，规格同 Excel「更多」菜单 */
 .word-editor-panel .overflow-menu {
   position: relative;

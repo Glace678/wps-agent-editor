@@ -23,8 +23,12 @@ export function getExcelToolbarPickerKindForPicker(
     .join(' ')
     .toLocaleLowerCase()
 
-  // Font color / background color / non-list combos must not get a search field.
-  if (EXCEL_FONT_COLOR_LABEL_RE.test(label) || EXCEL_BG_COLOR_LABEL_RE.test(label)) {
+  // Font color / background color / border / non-list combos must not get a search field.
+  if (
+    EXCEL_FONT_COLOR_LABEL_RE.test(label)
+    || EXCEL_BG_COLOR_LABEL_RE.test(label)
+    || popup.querySelector('.fortune-border-select-option, .fortune-border-select-menu')
+  ) {
     return null
   }
 
@@ -48,10 +52,12 @@ export function getExcelToolbarPickerKindForPicker(
     && texts.some((text) => EXCEL_FORMAT_OPTION_HINT_RE.test(text.toLocaleLowerCase()))
   if (looksLikeFormatList) return 'format'
 
-  // Font lists are long and mostly non-numeric family names (Arial, 微软雅黑…).
+  // Font lists are long, icon-free, and mostly non-numeric family names (Arial, 微软雅黑…).
+  const hasOptionIcons = options.some((option) => Boolean(option.querySelector('svg')))
   const nonNumeric = texts.filter((text) => !/^\d+(?:\.\d+)?%?$/.test(text))
   const looksLikeFontList =
-    texts.length >= 8
+    !hasOptionIcons
+    && texts.length >= 8
     && nonNumeric.length >= Math.max(6, Math.floor(texts.length * 0.7))
     && nonNumeric.some((text) => /[A-Za-z一-鿿぀-ヿЀ-ӿ]/.test(text))
 

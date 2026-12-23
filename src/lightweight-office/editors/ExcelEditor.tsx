@@ -87,6 +87,12 @@ interface ExcelEditorProps {
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
 }
 
+import {
+  CHINESE_FONT_SIZES,
+  EXCEL_NUMERIC_FONT_SIZES,
+  parseChineseOrNumericFontSize,
+} from '../utils/chinese-font-sizes'
+
 const DIRTY_CHECK_SETTLE_MS = 120
 
 function normalizeExcelPickerSearchText(value: string) {
@@ -94,15 +100,7 @@ function normalizeExcelPickerSearchText(value: string) {
 }
 
 function parseExcelFontSizeForPicker(value: string): number | null {
-  const normalized = value.trim().replace(/\s*(?:pt|\u78c5)\s*$/i, '')
-  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return null
-
-  const size = Number(normalized)
-  if (!Number.isFinite(size) || size < EXCEL_FONT_SIZE_MIN || size > EXCEL_FONT_SIZE_MAX) {
-    return null
-  }
-
-  return Math.round(size * 100) / 100
+  return parseChineseOrNumericFontSize(value, EXCEL_FONT_SIZE_MIN, EXCEL_FONT_SIZE_MAX)
 }
 
 // --- color logic moved to utils/excel-color.ts ---
@@ -1129,14 +1127,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       popup.dataset.excelPickerKind = kind
 
       if (kind === 'font-size') {
-        // Font size dropdown: no search bar; display choices directly (Requirement 1)
+        // Font size dropdown: WPS-style Chinese typography sizes (初号–八号) followed by numeric pt sizes.
         popup.dataset.excelPickerSearchReady = 'true'
         popup.dataset.excelPickerKind = 'font-size'
 
         popup.style.whiteSpace = 'normal'
-        popup.style.minWidth = '52px'
-        popup.style.width = '56px'
-        popup.style.maxWidth = '64px'
+        popup.style.minWidth = '72px'
+        popup.style.width = '76px'
+        popup.style.maxWidth = '88px'
         popup.style.boxSizing = 'border-box'
         popup.style.overflow = 'hidden'
         select.style.minWidth = '100%'
@@ -1144,18 +1142,24 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         select.style.maxWidth = '100%'
         select.style.boxSizing = 'border-box'
 
-        // Check if 8 is in options; if not, prepend 8 (Image 1)
-        const existingOptions = Array.from(select.querySelectorAll<HTMLElement>('.fortune-toolbar-select-option'))
-        const has8 = existingOptions.some((opt) => opt.textContent?.trim() === '8')
-        if (!has8) {
-          const opt8 = document.createElement('div')
-          opt8.className = 'fortune-toolbar-select-option'
-          opt8.tabIndex = 0
+        const buildSizeOption = (label: string, pt: number) => {
+          const opt = document.createElement('div')
+          opt.className = 'fortune-toolbar-select-option'
+          opt.tabIndex = 0
+          opt.dataset.fontSizePt = String(pt)
           const textDiv = document.createElement('div')
           textDiv.className = 'fortuen-toolbar-text'
-          textDiv.textContent = '8'
-          opt8.appendChild(textDiv)
-          select.prepend(opt8)
+          textDiv.textContent = label
+          opt.appendChild(textDiv)
+          return opt
+        }
+
+        select.innerHTML = ''
+        for (const item of CHINESE_FONT_SIZES) {
+          select.appendChild(buildSizeOption(item.label, item.pt))
+        }
+        for (const pt of EXCEL_NUMERIC_FONT_SIZES) {
+          select.appendChild(buildSizeOption(String(pt), pt))
         }
 
         const comboText = container.querySelector<HTMLElement>('.fortune-toolbar-combo-text')

@@ -5,13 +5,22 @@
  * next selection update. Re-run SuperDoc's own submit path when the field
  * loses focus with a changed, valid size so click-away applies too.
  */
+import { parseChineseOrNumericFontSize, resolveChineseFontSizePt } from './utils/chinese-font-sizes'
+
 const SIZE_INPUT_CLASS = 'button-text-input--font-size'
-const SIZE_VALUE_RE = /^\d{1,4}(\.5)?$/
 const MIN_SIZE = 1
 const MAX_SIZE = 1638
 
 function isFontSizeInput(target: EventTarget | null): target is HTMLInputElement {
   return target instanceof HTMLInputElement && target.classList.contains(SIZE_INPUT_CLASS)
+}
+
+function setInputNumericValue(input: HTMLInputElement, pt: number): void {
+  const next = String(pt)
+  if (input.value === next) return
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  setter?.call(input, next)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
 let installed = false
@@ -33,7 +42,11 @@ export function installWordFontSizeApplyOnBlur(): () => void {
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (!isFontSizeInput(event.target)) return
-    if (event.key === 'Enter' || event.key === 'Tab') keyboardSubmitted = true
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      const chinesePt = resolveChineseFontSizePt(event.target.value)
+      if (chinesePt !== null) setInputNumericValue(event.target, chinesePt)
+      keyboardSubmitted = true
+    }
   }
 
   const onFocusOut = (event: FocusEvent) => {
@@ -48,9 +61,10 @@ export function installWordFontSizeApplyOnBlur(): () => void {
     if (startValue === null) return
 
     const raw = input.value.trim()
-    if (raw === startValue || !SIZE_VALUE_RE.test(raw)) return
-    const size = Number(raw)
-    if (!Number.isFinite(size) || size < MIN_SIZE || size > MAX_SIZE) return
+    if (raw === startValue) return
+    const size = parseChineseOrNumericFontSize(raw, MIN_SIZE, MAX_SIZE)
+    if (size === null) return
+    setInputNumericValue(input, size)
 
     input.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Enter',
