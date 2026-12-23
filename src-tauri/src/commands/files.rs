@@ -875,6 +875,11 @@ mod tests {
             FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap();
         let executable = temp.path().join("payload.EXE");
         std::fs::write(&executable, b"payload").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let stored = StoredSessionPath {
             path: executable.to_string_lossy().into_owned(),
             writable: true,
@@ -924,6 +929,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("tool.exe");
         std::fs::write(&path, b"MZ").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let error = read_binary_limited(&path).unwrap_err();
         assert_eq!(error.code, "executable-file-blocked");

@@ -325,6 +325,12 @@ mod tests {
         let document = directory.path().join("notes.txt");
         fs::write(&application, b"application").expect("write application fixture");
         fs::write(&executable, b"payload").expect("write executable fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+                .expect("mark executable fixture");
+        }
         fs::write(&document, b"notes").expect("write document fixture");
 
         let arguments = vec![
