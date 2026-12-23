@@ -20,7 +20,7 @@ import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { desktopApi } from '@/platform'
-import { loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
+import { getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { createFullWordEditorModules } from '../word-toolbar'
 import { installWordToolbarTooltipLocalization } from '../word-toolbar-i18n'
 import { installWordToolbarOverflowPolicy, type SuperToolbarLike } from '../word-toolbar-overflow'
@@ -107,6 +107,13 @@ const WORD_FONT_EMPTY_TEXTS: Record<LanguageCode, string> = {
   ar: 'لا توجد خطوط مطابقة',
 }
 
+const SUPERDOC_TELEMETRY_DISABLED = { enabled: false }
+
+// Start fetching & parsing the lazy SuperDoc engine chunk as soon as WordEditor
+// loads so it overlaps with Rust document preparation and font enumeration
+// instead of waiting serially until <SuperDocEditor> mounts.
+void import('superdoc').catch(() => {})
+
 function clampWordPercent(value: number): number {
   return Math.min(500, Math.max(10, Math.round(value)))
 }
@@ -127,8 +134,16 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
-  const [wordEditorModules, setWordEditorModules] = useState<ReturnType<typeof createFullWordEditorModules> | null>(null)
-  const [wordFontFaces, setWordFontFaces] = useState<SystemFontFace[]>([])
+  const [wordFontFaces, setWordFontFaces] = useState<SystemFontFace[]>(
+    () => getCachedSystemFontFaces(language) ?? [],
+  )
+  const [wordEditorModules, setWordEditorModules] = useState<ReturnType<typeof createFullWordEditorModules> | null>(() => {
+    const cached = getCachedSystemFontFaces(language)
+    return cached ? createFullWordEditorModules(cached, language) : null
+  })
+  const modulesLanguageRef = useRef<LanguageCode | null>(
+    getCachedSystemFontFaces(language) ? language : null,
+  )
   const isInitializedRef = useRef(false)
   const initGateTimerRef = useRef<number | null>(null)
   const editorRootRef = useRef<HTMLDivElement | null>(null)
@@ -237,9 +252,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   }, [])
 
   useEffect(() => {
+    const cached = getCachedSystemFontFaces(language)
+    if (cached && modulesLanguageRef.current === language) return
     let cancelled = false
     void loadSystemFontFaces(language).then((fontFaces) => {
       if (!cancelled) {
+        modulesLanguageRef.current = language
         setWordFontFaces(fontFaces)
         setWordEditorModules(createFullWordEditorModules(fontFaces, language))
       }
@@ -307,22 +325,25 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       const isLegacy = getExtension(filePath) === 'doc'
       try {
         setLoadingMode(isLegacy ? 'legacy' : 'word')
-        // Capture the on-disk stat before any edit (F5 conflict detection).
-        const openStat = await desktopApi.files.stat(filePath)
+        // Capture the on-disk stat (F5 conflict detection) in parallel with preparing the Word bytes.
+        const [openStat, wordFile] = await Promise.all([
+          desktopApi.files.stat(filePath),
+          readWordBuffer(filePath),
+        ])
         if (cancelled) return
         if (openStat.exists) baselineStatRef.current = openStat
-        const wordFile = await readWordBuffer(filePath)
         const { buffer } = wordFile
-        if (cancelled) return
 
         const prepared = await prepareWordBytes(filePath, buffer, wordFile.convertedFromLegacy)
         if (cancelled) return
 
         savePathRef.current = resolveSavePathForWord(filePath)
-        const fileBytes = new Uint8Array(prepared.bytes.byteLength)
-        fileBytes.set(prepared.bytes)
+        const filePart =
+          prepared.bytes.byteOffset === 0 && prepared.bytes.byteLength === prepared.bytes.buffer.byteLength
+            ? (prepared.bytes.buffer as ArrayBuffer)
+            : prepared.bytes.slice().buffer
         setDocument(
-          new File([fileBytes.buffer], prepared.displayName, {
+          new File([filePart], prepared.displayName, {
             type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           }),
         )
@@ -712,6 +733,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           document={document}
           documentMode="editing"
           role="editor"
+          telemetry={SUPERDOC_TELEMETRY_DISABLED}
           zoom={zoomConfig}
           onEditorCreate={({ editor }) => {
             setEditorInstance(editor)

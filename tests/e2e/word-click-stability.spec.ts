@@ -1,0 +1,184 @@
+import { expect, test, type Page } from '@playwright/test'
+import { createMultipageTableDocx } from './support/minimal-docx'
+import { e2eTestTimeout } from './support/timeouts'
+
+const docxBytesPromise = createMultipageTableDocx()
+
+async function installWordDesktopMock(page: Page): Promise<void> {
+  const bytes = Array.from(await docxBytesPromise)
+  await page.addInitScript((rawBytes: number[]) => {
+    const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
+      const meta = new TextEncoder().encode(JSON.stringify(metadata))
+      const out = new Uint8Array(8 + meta.length + payload.length)
+      out.set([0x57, 0x41, 0x45, 0x31], 0)
+      new DataView(out.buffer).setUint32(4, meta.length, true)
+      out.set(meta, 8)
+      out.set(payload, 8 + meta.length)
+      return out
+    }
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/table-report.docx', grantId: 'word-grant' }],
+          activeFile: '/mock/table-report.docx',
+        }
+      }
+      if (command === 'files_stat') {
+        return {
+          exists: true,
+          size: rawBytes.length,
+          modifiedAt: 1_788_825_600_000,
+          createdAt: 1_788_825_600_000,
+          extension: 'docx',
+        }
+      }
+      if (command === 'documents_prepare_word') {
+        return encodeWae1(
+          {
+            convertedFromLegacy: false,
+            converter: null,
+            nativeConversionFailed: false,
+            normalizedLegacyImageCount: 0,
+            normalizedTableCount: 0,
+            removedUnderlineRunCount: 0,
+          },
+          Uint8Array.from(rawBytes),
+        )
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(rawBytes)
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, bytes)
+}
+
+test('clicking text in a multipage split table causes zero vertical wobble and no page thrash', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installWordDesktopMock(page)
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(400)
+
+  const scrollTargets = await page.evaluate(() => {
+    const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+    const maxScroll = sc ? Math.max(0, sc.scrollHeight - sc.clientHeight) : 0
+    return [0.35, 0.65, 0.88].map((ratio) => Math.round(maxScroll * ratio))
+  })
+  expect(scrollTargets[0]).toBeGreaterThan(2000)
+
+  for (const scrollY of scrollTargets) {
+    await page.evaluate((y) => {
+      const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+      if (sc) sc.scrollTop = y
+    }, scrollY)
+    await page.waitForTimeout(200)
+
+    const before = await page.evaluate(() => {
+      const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+      const lines = Array.from(document.querySelectorAll<HTMLElement>('.superdoc-line'))
+        .filter((el) => {
+          const r = el.getBoundingClientRect()
+          return r.top > 150 && r.bottom < 700 && (el.textContent ?? '').trim().length > 8
+        })
+      const idx = Math.max(1, Math.floor(lines.length / 2))
+      const cur = lines[idx]
+      const prev = lines[idx - 1]
+      if (!cur || !prev) return null
+      const r = cur.getBoundingClientRect()
+      return {
+        pm: cur.dataset.pmStart ?? '',
+        prevPm: prev.dataset.pmStart ?? '',
+        curTop: r.top,
+        prevTop: prev.getBoundingClientRect().top,
+        x: r.left + 80,
+        y: r.top + r.height / 2,
+        scrollTop: sc?.scrollTop ?? 0,
+        pages: Array.from(document.querySelectorAll<HTMLElement>('.superdoc-page')).map((p) => p.dataset.pageIndex).join(','),
+      }
+    })
+    expect(before).not.toBeNull()
+    if (!before) continue
+
+    await page.mouse.move(before.x, before.y)
+    await page.mouse.down()
+    await page.waitForTimeout(70)
+    const down = await page.evaluate(({ pm, prevPm }) => {
+      const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+      const c = document.querySelector<HTMLElement>(`.superdoc-line[data-pm-start="${pm}"]`)
+      const p = document.querySelector<HTMLElement>(`.superdoc-line[data-pm-start="${prevPm}"]`)
+      const caret = document.querySelector<HTMLElement>('.presentation-editor__selection-caret')
+      return {
+        curTop: c?.getBoundingClientRect().top ?? NaN,
+        prevTop: p?.getBoundingClientRect().top ?? NaN,
+        caretTop: caret?.getBoundingClientRect().top ?? NaN,
+        scrollTop: sc?.scrollTop ?? 0,
+        pages: Array.from(document.querySelectorAll<HTMLElement>('.superdoc-page')).map((el) => el.dataset.pageIndex).join(','),
+      }
+    }, before)
+
+    await page.mouse.up()
+    await page.waitForTimeout(70)
+    const up = await page.evaluate(({ pm, prevPm }) => {
+      const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+      const c = document.querySelector<HTMLElement>(`.superdoc-line[data-pm-start="${pm}"]`)
+      const p = document.querySelector<HTMLElement>(`.superdoc-line[data-pm-start="${prevPm}"]`)
+      const caret = document.querySelector<HTMLElement>('.presentation-editor__selection-caret')
+      return {
+        curTop: c?.getBoundingClientRect().top ?? NaN,
+        prevTop: p?.getBoundingClientRect().top ?? NaN,
+        caretTop: caret?.getBoundingClientRect().top ?? NaN,
+        scrollTop: sc?.scrollTop ?? 0,
+        pages: Array.from(document.querySelectorAll<HTMLElement>('.superdoc-page')).map((el) => el.dataset.pageIndex).join(','),
+      }
+    }, before)
+
+    expect(Math.abs(down.curTop - before.curTop), `scrollY=${scrollY} clicked line shifted on mousedown`).toBeLessThan(0.01)
+    expect(Math.abs(down.prevTop - before.prevTop), `scrollY=${scrollY} line above shifted on mousedown`).toBeLessThan(0.01)
+    expect(Math.abs(up.curTop - before.curTop), `scrollY=${scrollY} clicked line shifted on mouseup`).toBeLessThan(0.01)
+    expect(Math.abs(up.prevTop - before.prevTop), `scrollY=${scrollY} line above shifted on mouseup`).toBeLessThan(0.01)
+    expect(down.scrollTop).toBe(before.scrollTop)
+    expect(up.scrollTop).toBe(before.scrollTop)
+    expect(down.pages, `scrollY=${scrollY} spurious page mount on mousedown`).toBe(before.pages)
+    expect(up.pages, `scrollY=${scrollY} spurious page unmount on mouseup`).toBe(before.pages)
+    expect(Math.abs(up.caretTop - up.curTop), `scrollY=${scrollY} caret misaligned`).toBeLessThan(4)
+  }
+
+  // Verify normal drag selection still works after gating drag-buffer virtualization pins
+  const dragLine = await page.evaluate(() => {
+    const el = Array.from(document.querySelectorAll<HTMLElement>('.superdoc-line'))
+      .find((line) => {
+        const r = line.getBoundingClientRect()
+        return r.top > 200 && r.bottom < 600 && (line.textContent ?? '').trim().length > 20
+      })
+    return el ? el.getBoundingClientRect().toJSON() : null
+  })
+  expect(dragLine).not.toBeNull()
+  if (dragLine) {
+    await page.mouse.move(dragLine.left + 20, dragLine.top + dragLine.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(dragLine.left + 180, dragLine.top + dragLine.height / 2, { steps: 6 })
+    await page.mouse.up()
+    await page.waitForTimeout(80)
+    const selRectCount = await page.locator('.presentation-editor__selection-rect').count()
+    expect(selRectCount).toBeGreaterThan(0)
+  }
+})

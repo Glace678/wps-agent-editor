@@ -46,3 +46,54 @@ export async function createMinimalPagedDocx(pageCount = 8): Promise<Uint8Array>
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createMultipageTableDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  const makeRow = (title: string, count: number, prefix: string) => {
+    const ps = [`<w:p><w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr><w:t>${title}</w:t></w:r></w:p>`]
+    for (let i = 1; i <= count; i++) {
+      ps.push(`<w:p><w:pPr><w:spacing w:line="300" w:lineRule="auto"/></w:pPr><w:r><w:t>${prefix} line ${i}: multipage split table click stability verification paragraph.</w:t></w:r></w:p>`)
+    }
+    return `<w:tr><w:tc><w:tcPr><w:tcW w:w="9026" w:type="dxa"/></w:tcPr>${ps.join('')}</w:tc></w:tr>`
+  }
+  const tableXml = `<w:tbl><w:tblPr><w:tblW w:w="9026" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="9026"/></w:tblGrid>`
+    + makeRow('Section 1', 35, 'S1')
+    + makeRow('Section 2', 160, 'S2')
+    + makeRow('Section 3', 160, 'S3')
+    + makeRow('Section 4', 25, 'S4')
+    + '</w:tbl>'
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${tableXml}
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}

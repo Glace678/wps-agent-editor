@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
 for (const patchFile of committedPatches) {
@@ -39,6 +40,10 @@ check(
 check(
   installedVersion('superdoc') === '1.44.0',
   'superdoc version drifted from 1.44.0; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
+  '@fortune-sheet/react version drifted from 1.0.4; regenerate its patch with patch-package',
 )
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
@@ -66,9 +71,23 @@ check(
   `expected one ESM and one CJS superdoc layout chunk, found ${layoutChunks.length}`,
 )
 for (const chunk of layoutChunks) {
+  const source = readText(path.join(chunksDir, chunk))
   check(
-    readText(path.join(chunksDir, chunk)).includes('#isSemanticFlowMode'),
-    `superdoc zoom patch marker '#isSemanticFlowMode' missing from ${chunk}`
+    source.includes('#isSemanticFlowMode')
+      && source.includes('assignInitialBlockNodeMetadata')
+      && source.includes('isActiveDragSelection'),
+    `superdoc patch markers missing from ${chunk}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button'),
+    `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }

@@ -6,7 +6,7 @@ use quick_xml::{
     Reader, Writer,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{Cursor, Read, Write},
     path::{Component, Path},
 };
@@ -125,6 +125,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
 struct Package<'a> {
     source: &'a [u8],
     names: HashSet<String>,
+    cached_parts: HashMap<String, Vec<u8>>,
 }
 
 impl<'a> Package<'a> {
@@ -140,6 +141,7 @@ impl<'a> Package<'a> {
 
         let mut names = HashSet::with_capacity(archive.len());
         let mut folded_names = HashSet::with_capacity(archive.len());
+        let mut cached_parts = HashMap::new();
         let mut total = 0_u64;
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(zip_error)?;
@@ -166,27 +168,50 @@ impl<'a> Package<'a> {
             if total > MAX_EXPANDED_BYTES {
                 return Err(limit_error("expanded-archive", total, MAX_EXPANDED_BYTES));
             }
-            if is_processed_xml_part(&name) && file.size() > MAX_XML_BYTES as u64 {
+            let processed_xml = is_processed_xml_part(&name);
+            if processed_xml && file.size() > MAX_XML_BYTES as u64 {
                 return Err(limit_error("xml-part", file.size(), MAX_XML_BYTES as u64)
                     .with_details(serde_json::json!({ "part": name })));
             }
             if !file.is_dir() {
                 let declared_size = file.size();
-                let expanded = std::io::copy(
-                    &mut file.by_ref().take(MAX_PART_BYTES + 1),
-                    &mut std::io::sink(),
-                )
-                .map_err(|error| {
-                    invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
-                })?;
-                if expanded > MAX_PART_BYTES {
-                    return Err(limit_error("expanded-part", expanded, MAX_PART_BYTES)
-                        .with_details(serde_json::json!({ "part": name })));
-                }
-                if expanded != declared_size {
-                    return Err(invalid_word(format!(
-                        "Expanded size does not match ZIP metadata for part: {name}"
-                    )));
+                if processed_xml {
+                    let limit = MAX_XML_BYTES as u64;
+                    let mut bytes = Vec::with_capacity(declared_size.min(limit) as usize);
+                    file.by_ref()
+                        .take(limit + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| {
+                            invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                        })?;
+                    let expanded = bytes.len() as u64;
+                    if expanded > limit {
+                        return Err(limit_error("expanded-part", expanded, limit)
+                            .with_details(serde_json::json!({ "part": name })));
+                    }
+                    if expanded != declared_size {
+                        return Err(invalid_word(format!(
+                            "Expanded size does not match ZIP metadata for part: {name}"
+                        )));
+                    }
+                    cached_parts.insert(name, bytes);
+                } else {
+                    let expanded = std::io::copy(
+                        &mut file.by_ref().take(MAX_PART_BYTES + 1),
+                        &mut std::io::sink(),
+                    )
+                    .map_err(|error| {
+                        invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                    })?;
+                    if expanded > MAX_PART_BYTES {
+                        return Err(limit_error("expanded-part", expanded, MAX_PART_BYTES)
+                            .with_details(serde_json::json!({ "part": name })));
+                    }
+                    if expanded != declared_size {
+                        return Err(invalid_word(format!(
+                            "Expanded size does not match ZIP metadata for part: {name}"
+                        )));
+                    }
                 }
             }
         }
@@ -198,7 +223,11 @@ impl<'a> Package<'a> {
                 )));
             }
         }
-        Ok(Self { source, names })
+        Ok(Self {
+            source,
+            names,
+            cached_parts,
+        })
     }
 
     fn word_content_parts(&self) -> Vec<String> {
@@ -218,6 +247,9 @@ impl<'a> Package<'a> {
     }
 
     fn optional_part(&self, name: &str) -> AppResult<Option<Vec<u8>>> {
+        if let Some(cached) = self.cached_parts.get(name) {
+            return Ok(Some(cached.clone()));
+        }
         if !self.names.contains(name) {
             return Ok(None);
         }
@@ -305,6 +337,7 @@ impl<'a> Package<'a> {
             XmlDocument::parse(bytes)?;
         }
 
+        let replaced_names: Vec<String> = replacements.keys().cloned().collect();
         let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(source.comment().to_vec().into_boxed_slice());
@@ -341,12 +374,21 @@ impl<'a> Package<'a> {
             ));
         }
         // Parsing the completed central directory makes the in-memory rewrite
-        // atomic: callers receive either a complete ZIP or an error.
-        let completed = Package::open(&output)?;
-        if completed.names != self.names {
+        // atomic without re-decompressing already-validated raw-copied media.
+        let mut completed = ZipArchive::new(Cursor::new(&output)).map_err(zip_error)?;
+        let completed_names: HashSet<String> = completed.file_names().map(str::to_owned).collect();
+        if completed_names != self.names {
             return Err(invalid_word(
                 "Normalized DOCX did not preserve the original part set",
             ));
+        }
+        for name in &replaced_names {
+            let mut entry = completed.by_name(name).map_err(zip_error)?;
+            std::io::copy(&mut entry, &mut std::io::sink()).map_err(|error| {
+                invalid_word(format!(
+                    "Cannot validate rewritten DOCX part {name}: {error}"
+                ))
+            })?;
         }
         Ok(output)
     }

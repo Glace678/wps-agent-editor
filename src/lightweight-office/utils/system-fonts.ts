@@ -68,14 +68,26 @@ export function createFallbackSystemFontFaces(language: LanguageCode): SystemFon
 export const FALLBACK_SYSTEM_FONT_FACES: SystemFontFace[] = createFallbackSystemFontFaces('en')
 
 const systemFontFacesPromises = new Map<LanguageCode, Promise<SystemFontFace[]>>()
+const resolvedSystemFontFaces = new Map<LanguageCode, SystemFontFace[]>()
+
+export function getCachedSystemFontFaces(language: LanguageCode): SystemFontFace[] | null {
+  return resolvedSystemFontFaces.get(language) ?? null
+}
 
 export function loadSystemFontFaces(language: LanguageCode): Promise<SystemFontFace[]> {
   let request = systemFontFacesPromises.get(language)
   if (!request) {
     const fallback = createFallbackSystemFontFaces(language)
     request = desktopApi.documents.listFonts(language)
-      .then((faces) => faces.length > 0 ? faces : fallback)
-      .catch(() => fallback)
+      .then((faces) => {
+        const result = faces.length > 0 ? faces : fallback
+        resolvedSystemFontFaces.set(language, result)
+        return result
+      })
+      .catch(() => {
+        resolvedSystemFontFaces.set(language, fallback)
+        return fallback
+      })
     systemFontFacesPromises.set(language, request)
   }
   return request

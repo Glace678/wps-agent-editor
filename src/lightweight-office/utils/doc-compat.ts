@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import { getExtension } from './file-io'
 
 export type PrepareWordResult = {
@@ -18,20 +17,64 @@ function isZipPackage(bytes: Uint8Array): boolean {
     )
 }
 
+const zipNameDecoder = new TextDecoder('utf-8')
+
 /**
- * A DOCX is an OPC package, not just any ZIP. Reject arbitrary/empty/corrupt
- * archives that merely share the ZIP magic so they are not handed to the editor.
+ * Fast zero-decompression ZIP Central Directory scanner to confirm OPC DOCX
+ * structure ([Content_Types].xml + word/document.xml) without JSZip parsing
+ * the entire archive a second time (SuperDoc parses the ZIP itself right after).
  */
 async function looksLikeDocxPackage(bytes: Uint8Array): Promise<boolean> {
-  try {
-    const zip = await JSZip.loadAsync(bytes)
-    const names = Object.keys(zip.files)
-    if (!zip.file('[Content_Types].xml')) return false
-    // A WordprocessingML main document part is mandatory.
-    return names.some((name) => /^word\/document\.xml$/i.test(name))
-  } catch {
-    return false
+  const len = bytes.byteLength
+  if (len < 22) return false
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len)
+  const minEocd = Math.max(0, len - 22 - 65535)
+  let eocdOffset = -1
+  for (let i = len - 22; i >= minEocd; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      const commentLen = view.getUint16(i + 20, true)
+      if (i + 22 + commentLen === len) {
+        eocdOffset = i
+        break
+      }
+    }
   }
+  if (eocdOffset < 0) return false
+
+  const entryCount = view.getUint16(eocdOffset + 10, true)
+  const cdSize = view.getUint32(eocdOffset + 12, true)
+  const cdOffset = view.getUint32(eocdOffset + 16, true)
+
+  // ZIP64 archives use 0xffff / 0xffffffff sentinels; fall back to JSZip lazily.
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    try {
+      const { default: JSZip } = await import('jszip')
+      const zip = await JSZip.loadAsync(bytes)
+      if (!zip.file('[Content_Types].xml')) return false
+      return Object.keys(zip.files).some((name) => /^word\/document\.xml$/i.test(name))
+    } catch {
+      return false
+    }
+  }
+
+  if (cdOffset + cdSize > eocdOffset) return false
+  let pos = cdOffset
+  let hasContentTypes = false
+  let hasDocumentXml = false
+  for (let i = 0; i < entryCount && pos + 46 <= eocdOffset; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) return false
+    const nameLen = view.getUint16(pos + 28, true)
+    const extraLen = view.getUint16(pos + 30, true)
+    const commentLen = view.getUint16(pos + 32, true)
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen
+    if (nextPos > len) return false
+    const name = zipNameDecoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen))
+    if (name === '[Content_Types].xml') hasContentTypes = true
+    else if (/^word\/document\.xml$/i.test(name)) hasDocumentXml = true
+    if (hasContentTypes && hasDocumentXml) return true
+    pos = nextPos
+  }
+  return false
 }
 
 /** Validate the OOXML bytes prepared by the Rust conversion service. */

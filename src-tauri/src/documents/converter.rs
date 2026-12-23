@@ -11,15 +11,14 @@ use crate::{
 use serde::Serialize;
 use serde_json::{json, Value};
 #[cfg(windows)]
+use std::{collections::BTreeMap, ffi::OsStr};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    ffi::OsStr,
-};
-use std::{
+    collections::VecDeque,
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -213,7 +212,7 @@ impl CapturedOutput {
 
 /// Prepared Word bytes plus the compatibility metadata consumed by the
 /// renderer. The byte-only wrapper below is retained for agent extraction.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedWord {
     pub data: Vec<u8>,
     pub converted_from_legacy: bool,
@@ -252,15 +251,98 @@ struct MetafileManifestItem {
     target: PathBuf,
 }
 
+const MAX_WORD_CACHE_ENTRIES: usize = 16;
+const MAX_WORD_CACHE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WORD_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WordCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified_nanos: i128,
+}
+
+#[derive(Default)]
+struct WordPrepareCache {
+    entries: VecDeque<(WordCacheKey, PreparedWord)>,
+    total_bytes: usize,
+}
+
+impl WordPrepareCache {
+    fn get(&mut self, key: &WordCacheKey) -> Option<PreparedWord> {
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(index)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: WordCacheKey, value: PreparedWord) {
+        let size = value.data.len();
+        if size > MAX_WORD_CACHE_ENTRY_BYTES {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.entries.remove(index) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_WORD_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(size) > MAX_WORD_CACHE_TOTAL_BYTES)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.push_back((key, value));
+    }
+}
+
+fn word_prepare_cache() -> &'static Mutex<WordPrepareCache> {
+    static CACHE: OnceLock<Mutex<WordPrepareCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(WordPrepareCache::default()))
+}
+
+async fn word_cache_key(path: &Path) -> Option<WordCacheKey> {
+    let metadata = tokio::fs::metadata(path).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    let modified_nanos = match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(err) => -(err.duration().as_nanos() as i128),
+    };
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
+    Some(WordCacheKey {
+        path: canonical,
+        len: metadata.len(),
+        modified_nanos,
+    })
+}
+
 pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
     Ok(prepare_word_with_metadata(path).await?.data)
 }
 
 pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> {
-    match extension(path).as_str() {
+    let cache_key = word_cache_key(path).await;
+    if let Some(ref key) = cache_key {
+        if let Ok(mut guard) = word_prepare_cache().lock() {
+            if let Some(hit) = guard.get(key) {
+                return Ok(hit);
+            }
+        }
+    }
+
+    let prepared = match extension(path).as_str() {
         "docx" => {
             let normalized = normalize_word(read_limited(path, "input").await?).await?;
-            Ok(PreparedWord {
+            PreparedWord {
                 data: normalized.data,
                 converted_from_legacy: false,
                 converter: None,
@@ -268,7 +350,7 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
                 normalized_legacy_image_count: normalized.normalized_legacy_image_count,
                 normalized_table_count: normalized.normalized_table_count,
                 removed_underline_run_count: normalized.removed_underline_run_count,
-            })
+            }
         }
         "doc" | "odt" => {
             let converted = convert(path, DOCX_TARGET).await?;
@@ -276,7 +358,7 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
                 AppError::internal("Word converter backend has no renderer contract mapping")
             })?;
             let normalized = normalize_word(converted.data).await?;
-            Ok(PreparedWord {
+            PreparedWord {
                 data: normalized.data,
                 converted_from_legacy: true,
                 converter: Some(converter),
@@ -286,10 +368,17 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
                 normalized_legacy_image_count: normalized.normalized_legacy_image_count,
                 normalized_table_count: normalized.normalized_table_count,
                 removed_underline_run_count: normalized.removed_underline_run_count,
-            })
+            }
         }
-        _ => Err(AppError::invalid("Expected a DOC, DOCX, or ODT document")),
+        _ => return Err(AppError::invalid("Expected a DOC, DOCX, or ODT document")),
+    };
+
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = word_prepare_cache().lock() {
+            guard.insert(key, prepared.clone());
+        }
     }
+    Ok(prepared)
 }
 
 async fn normalize_word(data: Vec<u8>) -> AppResult<word::WordNormalization> {
@@ -1879,5 +1968,35 @@ mod tests {
             }
             assert_eq!(office_component_path(vendor, kind), Some(registered));
         }
+    }
+
+    #[tokio::test]
+    async fn word_prepare_cache_hits_and_invalidates_on_change() {
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cached.docx");
+        let first_bytes = build_docx("alpha");
+        tokio::fs::write(&path, &first_bytes).await.unwrap();
+
+        let first = prepare_word_with_metadata(&path).await.unwrap();
+        assert_eq!(first.data, first_bytes);
+        let second = prepare_word_with_metadata(&path).await.unwrap();
+        assert_eq!(second.data, first_bytes);
+
+        let updated_bytes = build_docx("beta-longer-content");
+        tokio::fs::write(&path, &updated_bytes).await.unwrap();
+        let third = prepare_word_with_metadata(&path).await.unwrap();
+        assert_eq!(third.data, updated_bytes);
     }
 }
