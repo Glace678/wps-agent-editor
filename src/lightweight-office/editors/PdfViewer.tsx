@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { Trash2 } from 'lucide-react'
 import { desktopApi } from '@/platform'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
@@ -23,7 +24,14 @@ import {
   type SystemFontFace,
 } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
-import { pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
+import { extractEditedLineSpans, renderLineSpansHtml, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
+import {
+  hasHeterogeneousSpans,
+  measureBodyEditMinSizePt,
+  pdfTextBaselineShift,
+  pdfTextFontFamily,
+} from '../pdf/pdf-text-layout'
+import { normalizeFontMatchKey, parsePdfFontName } from '../pdf/pdf-text-normalize'
 import {
   detectImageMime,
   MAX_IMAGE_BYTES,
@@ -66,11 +74,13 @@ import type {
   PdfMutationResult,
   PdfNormalizedRect,
   PdfOpenResult,
+  PdfPageImage,
   PdfPageInfo,
   PdfRotation,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextParagraph,
+  PdfTextSpan,
 } from '../pdf/mupdf-protocol'
 
 const MAX_PAGE_CSS_WIDTH = 896
@@ -158,6 +168,11 @@ export function PdfViewer({
   const [editMode, setEditMode] = useState(false)
   const [currentTool, setCurrentTool] = useState<PdfEditTool>(null)
   const [selectedAnnotId, setSelectedAnnotId] = useState<string | null>(null)
+  const [selectedPageImage, setSelectedPageImage] = useState<{
+    pageIndex: number
+    index: number
+    rect: PdfPageImage
+  } | null>(null)
   const [editFontFamily, setEditFontFamily] = useState(DEFAULT_OFFICE_FONT_FAMILY)
   const [editFontSize, setEditFontSize] = useState(14)
   const [editFontBold, setEditFontBold] = useState(false)
@@ -221,9 +236,10 @@ export function PdfViewer({
   const editModeRef = useRef(editMode)
   const currentToolRef = useRef(currentTool)
   const selectedAnnotIdRef = useRef<string | null>(null)
+  const selectedPageImageRef = useRef<{ pageIndex: number; index: number; rect: PdfPageImage } | null>(null)
   // 文本工具在页面上新建的文本框：等 worker 在页面对应位置生成注释、元素挂载后立即进入编辑
   const pendingTextEditRef = useRef<Set<string>>(new Set())
-  const pendingBodyClickXRef = useRef<Map<string, number>>(new Map())
+  const pendingBodyClickPosRef = useRef<Map<string, { x: number; y: number }>>(new Map())
   // 刚创建、用户尚未输入任何内容的文本框（blur/退出编辑时为空或仍是占位符则自动删除）
   const freshTextAnnotationsRef = useRef<Set<string>>(new Set())
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
@@ -235,6 +251,8 @@ export function PdfViewer({
     redactionRect: PdfNormalizedRect
     redactionRects: PdfNormalizedRect[]
     originalText: string
+    originalLineSpans?: PdfTextSpan[][]
+    backgroundColor: string
   }>())
   // 正文被涂改的页：撤销/重做后这些页的位图与文字层都要重新拉取
   const bodyEditedPagesRef = useRef(new Set<number>())
@@ -242,6 +260,19 @@ export function PdfViewer({
   const setSelectedAnnotationId = useCallback((annotationId: string | null) => {
     selectedAnnotIdRef.current = annotationId
     setSelectedAnnotId(annotationId)
+    if (annotationId) {
+      selectedPageImageRef.current = null
+      setSelectedPageImage(null)
+    }
+  }, [])
+
+  const selectPageImage = useCallback((target: { pageIndex: number; index: number; rect: PdfPageImage } | null) => {
+    selectedPageImageRef.current = target
+    setSelectedPageImage(target)
+    if (target) {
+      selectedAnnotIdRef.current = null
+      setSelectedAnnotId(null)
+    }
   }, [])
 
   pagesRef.current = pages
@@ -741,7 +772,9 @@ export function PdfViewer({
 
     // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
     // 避免提交后出现空白帧（点击外部时的闪烁）。
-    const deviceScale = Math.min(Math.max(devicePixelRatio, 1), 3)
+    // 1K / 100% DPI 屏幕下默认 1x 栅格化发糊；使用 >=2x 超采样并严格对齐像素宽度，
+    // 避免 ±10% 旧图拉伸造成的双线性模糊。
+    const deviceScale = Math.min(Math.max(devicePixelRatio * 1.5, 2), 3)
     const targetWidthAll = Math.max(64, Math.round(displayWidth * deviceScale))
     const staleWidths = new Map<number, number>()
     if (forcedRerenderRef.current.size > 0) {
@@ -760,8 +793,7 @@ export function PdfViewer({
         && currentRendered
         && currentRendered.rotation === rotation
         && currentRendered.deviceScale === deviceScale
-        && requiredWidth >= currentRendered.targetWidth * 0.9
-        && requiredWidth <= currentRendered.targetWidth * 1.1
+        && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
       ) continue
 
       // F8: de-duplicate in-flight requests. Every scroll tick re-runs this
@@ -939,39 +971,58 @@ export function PdfViewer({
     text: string,
     bold: boolean,
     italic: boolean,
+    weightHint?: number,
+    mono?: boolean,
   ): SystemFontFace => {
-    if (family) {
-      const key = normalizeSystemFontFamilyName(family)
-      const sameFamily = eligibleFontFaces.filter(
-        (face) => normalizeSystemFontFamilyName(face.familyName) === key,
-      )
-      if (sameFamily.length > 0) {
-        const targetWeight = bold ? 700 : 400
-        return [...sameFamily].sort((left, right) => {
-          const leftItalic = left.style !== 'normal'
-          const rightItalic = right.style !== 'normal'
-          return Math.abs(left.weight - targetWeight) - Math.abs(right.weight - targetWeight)
-            || Number(leftItalic !== italic) - Number(rightItalic !== italic)
-        })[0]
+    const parsed = parsePdfFontName(family)
+    const targetWeight = weightHint ?? parsed.weightHint ?? (bold ? 700 : 400)
+    const targetItalic = italic || Boolean(parsed.italicHint)
+    const pickBest = (candidates: SystemFontFace[]) => [...candidates].sort((left, right) => {
+      const leftItalic = left.style !== 'normal'
+      const rightItalic = right.style !== 'normal'
+      return Math.abs(left.weight - targetWeight) - Math.abs(right.weight - targetWeight)
+        || Number(leftItalic !== targetItalic) - Number(rightItalic !== targetItalic)
+    })[0]
+    if (parsed.aliases.length > 0) {
+      const aliasSet = new Set(parsed.aliases)
+      const matched = eligibleFontFaces.filter((face) => (
+        aliasSet.has(normalizeFontMatchKey(face.familyName))
+        || aliasSet.has(normalizeFontMatchKey(face.displayName))
+      ))
+      if (matched.length > 0) return pickBest(matched)
+    }
+    if (mono || parsed.monoHint) {
+      for (const monoFamily of ['Courier New', 'Consolas']) {
+        const monoFaces = eligibleFontFaces.filter(
+          (face) => normalizeFontMatchKey(face.familyName) === normalizeFontMatchKey(monoFamily),
+        )
+        if (monoFaces.length > 0) return pickBest(monoFaces)
       }
     }
     if (isCJKText(text)) {
-      const cjk = selectFontFace('Microsoft YaHei', bold, italic)
-      if (cjk.fontId) return cjk
+      for (const cjkFamily of ['DengXian', 'Microsoft YaHei', 'SimSun']) {
+        const cjkFaces = eligibleFontFaces.filter(
+          (face) => normalizeFontMatchKey(face.familyName) === normalizeFontMatchKey(cjkFamily),
+        )
+        if (cjkFaces.length > 0) return pickBest(cjkFaces)
+      }
     }
-    return PDF_BASE_FONT
-  }, [eligibleFontFaces, isCJKText, selectFontFace])
+    return pickBest(PDF_BASE_FONTS) ?? PDF_BASE_FONT
+  }, [eligibleFontFaces, isCJKText])
 
   /** 就地编辑草稿失焦：有改动则「涂白原文 + 原位写新字」；无改动/Esc 则丢弃草稿。 */
   const commitBodyDraft = useCallback((
     annotationId: string,
     raw: string,
     cancel: boolean,
+    editedLineSpans?: PdfTextSpan[][],
   ) => {
     const draft = bodyDraftsRef.current.get(annotationId)
     if (!draft) return false
     const client = clientRef.current
-    const unchanged = raw === draft.originalText
+    const spansChanged = editedLineSpans !== undefined
+      && JSON.stringify(editedLineSpans) !== JSON.stringify(draft.originalLineSpans)
+    const unchanged = raw === draft.originalText && !spansChanged
     if (cancel || !client) {
       bodyDraftsRef.current.delete(annotationId)
       const next = annotationsRef.current.filter((record) => record.id !== annotationId)
@@ -993,7 +1044,11 @@ export function PdfViewer({
       return true
     }
     bodyDraftsRef.current.delete(annotationId)
-    const record: PdfTextAnnotationRecord = { ...resolved, text: raw }
+    const record: PdfTextAnnotationRecord = {
+      ...resolved,
+      text: raw,
+      lineSpans: editedLineSpans ?? resolved.lineSpans,
+    }
     const pageIndex = record.pageIndex
     bodyEditedPagesRef.current.add(pageIndex)
     const refreshPage = () => {
@@ -1077,7 +1132,13 @@ export function PdfViewer({
         && (rootRef.current?.querySelector('[data-testid="pdf-toolbar"]')?.contains(relatedTarget)
           || (relatedTarget instanceof Element
             && !!relatedTarget.closest('[role="listbox"][data-testid$="-menu"]')))
-      const raw = element.innerText.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+      const extracted = extractEditedLineSpans(
+        element,
+        annotation.color,
+        annotation.font.weight >= 700,
+        annotation.font.style !== 'normal',
+      )
+      const raw = extracted.text.replace(/\n+$/, '')
       // 焦点只是移到工具栏（改字体/颜色）且内容未改时，保持草稿不丢（退出可编辑态）
       if (!cancel && movingToToolbar && raw === draft.originalText) {
         element.contentEditable = 'false'
@@ -1086,7 +1147,7 @@ export function PdfViewer({
       element.contentEditable = 'false'
       const selection = window.getSelection()
       if (selection && element.contains(selection.anchorNode)) selection.removeAllRanges()
-      commitBodyDraft(annotation.id, raw, cancel)
+      commitBodyDraft(annotation.id, raw, cancel, extracted.lineSpans)
       return
     }
     const toolbar = rootRef.current?.querySelector('[data-testid="pdf-toolbar"]')
@@ -1095,7 +1156,13 @@ export function PdfViewer({
       && !!relatedTarget.closest('[role="listbox"][data-testid$="-menu"]')
     const movingToToolbar = movingToFormatMenu
       || (relatedTarget instanceof Node && toolbar?.contains(relatedTarget))
-    const raw = element.innerText.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
+    const extracted = extractEditedLineSpans(
+      element,
+      annotation.color,
+      annotation.font.weight >= 700,
+      annotation.font.style !== 'normal',
+    )
+    const raw = extracted.text.replace(/\n+$/, '')
     const isEmpty = !raw.trim()
     const unchangedPlaceholder = raw === annotation.text
       && freshTextAnnotationsRef.current.has(annotation.id)
@@ -1115,7 +1182,11 @@ export function PdfViewer({
       }
       return
     }
-    if (raw !== annotation.text) commitText({ ...annotation, text: raw })
+    const nextCandidate: PdfTextAnnotationRecord = { ...annotation, text: raw, lineSpans: extracted.lineSpans }
+    const nextLineSpans = hasHeterogeneousSpans(nextCandidate) ? extracted.lineSpans : undefined
+    if (raw !== annotation.text || JSON.stringify(nextLineSpans) !== JSON.stringify(annotation.lineSpans)) {
+      commitText({ ...annotation, text: raw, lineSpans: nextLineSpans })
+    }
   }, [commitBodyDraft, commitText, queueMutation])
 
   const blurActiveTextEditor = useCallback(() => {
@@ -1131,7 +1202,7 @@ export function PdfViewer({
     syncTextEditState(record)
   }, [setSelectedAnnotationId, syncTextEditState])
 
-  const placeCaretAtX = useCallback((element: HTMLElement, clientX: number) => {
+  const placeCaretAtPoint = useCallback((element: HTMLElement, clientX: number, clientY?: number) => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
     let bestOffset: { node: Node; offset: number } | null = null
     let bestDistance = Number.POSITIVE_INFINITY
@@ -1144,7 +1215,10 @@ export function PdfViewer({
         range.collapse(true)
         const rect = range.getBoundingClientRect()
         const x = rect.width > 0 ? rect.left : element.getBoundingClientRect().left
-        const distance = Math.abs(x - clientX)
+        const dy = clientY != null && rect.height > 0
+          ? Math.abs(rect.top + rect.height / 2 - clientY) * 10
+          : 0
+        const distance = dy + Math.abs(x - clientX)
         if (distance < bestDistance) {
           bestDistance = distance
           bestOffset = { node: textNode, offset }
@@ -1165,6 +1239,7 @@ export function PdfViewer({
     annotationId: string,
     selectAll: boolean,
     clickX?: number,
+    clickY?: number,
   ) => {
     const element = rootRef.current?.querySelector<HTMLElement>(
       `[data-annot-id="${annotationId}"] .pdf-annot-text`,
@@ -1173,7 +1248,7 @@ export function PdfViewer({
     element.contentEditable = 'true'
     element.focus()
     if (clickX != null && !selectAll) {
-      placeCaretAtX(element, clickX)
+      placeCaretAtPoint(element, clickX, clickY)
       return
     }
     if (selectAll) {
@@ -1183,13 +1258,14 @@ export function PdfViewer({
       selection?.removeAllRanges()
       selection?.addRange(range)
     }
-  }, [placeCaretAtX])
+  }, [placeCaretAtPoint])
 
   /** 点击正文段落：多行共用一个草稿，保留原字号、行距和首行缩进。 */
   const startBodyParagraphEdit = useCallback((
     pageIndex: number,
     paragraph: PdfTextParagraph,
     clickX?: number,
+    clickY?: number,
   ) => {
     const existingId = annotationsRef.current
       .find((annotation) => annotation.type === 'text'
@@ -1198,17 +1274,27 @@ export function PdfViewer({
         && Math.abs(annotation.rect.y - paragraph.y) < 0.002)?.id
     if (existingId) {
       setSelectedAnnotationId(existingId)
-      enterTextAnnotationEdit(existingId, false, clickX)
+      enterTextAnnotationEdit(existingId, false, clickX, clickY)
       return
     }
     // 进入前先提交正在编辑的其他框
     blurActiveTextEditor()
     discardFreshAnnotations()
+    selectPageImage(null)
     const fontSize = paragraph.fontSize && Number.isFinite(paragraph.fontSize) ? paragraph.fontSize : 12
-    const face = matchBodyFontFace(paragraph.fontFamily, paragraph.text, Boolean(paragraph.fontBold), Boolean(paragraph.fontItalic))
+    const face = matchBodyFontFace(
+      paragraph.fontFamily,
+      paragraph.text,
+      Boolean(paragraph.fontBold),
+      Boolean(paragraph.fontItalic),
+      paragraph.fontWeight,
+      paragraph.fontMono,
+    )
     const canonicalRect: PdfNormalizedRect = {
       x: paragraph.x, y: paragraph.y, width: paragraph.width, height: paragraph.height,
     }
+    const pageImg = scrollRef.current?.querySelector<HTMLImageElement>(`[data-page-num="${pageIndex + 1}"] > img`)
+    const backgroundColor = samplePageBackgroundColor(pageImg, canonicalRect)
     const annotation: PdfTextAnnotationRecord = {
       id: crypto.randomUUID(),
       type: 'text',
@@ -1222,14 +1308,36 @@ export function PdfViewer({
       firstLineIndent: paragraph.firstLineIndent,
       paragraph: paragraph.lines.length > 1,
       align: paragraph.align ?? 'left',
+      lineSpans: paragraph.lineSpans,
+      fontMono: paragraph.fontMono,
       underline: false,
       color: paragraph.color ?? '#000000',
+    }
+    // Prevent initial clipping / extra line wraps when browser font metrics are slightly wider than PDF ink.
+    const pageInfo = pagesRef.current[pageIndex]
+    if (pageInfo) {
+      const { widthPt, heightPt } = measureBodyEditMinSizePt(
+        annotation,
+        paragraph.lines.map((line) => line.text),
+      )
+      const neededW = widthPt > 0 ? (widthPt + 2) / pageInfo.width : 0
+      const neededH = heightPt > 0 ? heightPt / pageInfo.height : 0
+      const maxW = Math.max(canonicalRect.width, 1 - canonicalRect.x - 0.004)
+      const maxH = Math.max(canonicalRect.height, 1 - canonicalRect.y - 0.004)
+      if (neededW > canonicalRect.width + 0.003) {
+        annotation.rect = { ...annotation.rect, width: Math.min(maxW, neededW) }
+      }
+      if (neededH > annotation.rect.height + 0.002) {
+        annotation.rect = { ...annotation.rect, height: Math.min(maxH, neededH) }
+      }
     }
     bodyDraftsRef.current.set(annotation.id, {
       annotation,
       redactionRect: canonicalRect,
       redactionRects: paragraph.lines.map(({ x, y, width, height }) => ({ x, y, width, height })),
       originalText: paragraph.text,
+      originalLineSpans: paragraph.lineSpans,
+      backgroundColor,
     })
     const next = [...annotationsRef.current, annotation]
     annotationsRef.current = next
@@ -1237,12 +1345,13 @@ export function PdfViewer({
     setSelectedAnnotationId(annotation.id)
     syncTextEditState(annotation)
     pendingTextEditRef.current.add(annotation.id)
-    if (clickX != null) pendingBodyClickXRef.current.set(annotation.id, clickX)
+    if (clickX != null) pendingBodyClickPosRef.current.set(annotation.id, { x: clickX, y: clickY ?? 0 })
   }, [
     blurActiveTextEditor,
     discardFreshAnnotations,
     enterTextAnnotationEdit,
     matchBodyFontFace,
+    selectPageImage,
     setSelectedAnnotationId,
     syncTextEditState,
   ])
@@ -1253,9 +1362,9 @@ export function PdfViewer({
     for (const annotationId of pending) {
       if (annotations.some((record) => record.id === annotationId && record.type === 'text')) {
         pending.delete(annotationId)
-        const clickX = pendingBodyClickXRef.current.get(annotationId)
-        pendingBodyClickXRef.current.delete(annotationId)
-        enterTextAnnotationEdit(annotationId, clickX == null, clickX)
+        const clickPos = pendingBodyClickPosRef.current.get(annotationId)
+        pendingBodyClickPosRef.current.delete(annotationId)
+        enterTextAnnotationEdit(annotationId, clickPos == null, clickPos?.x, clickPos?.y)
       }
     }
   }, [annotations, enterTextAnnotationEdit])
@@ -1272,7 +1381,26 @@ export function PdfViewer({
         ),
       )
       if (!record) return
-      const next = typeof update === 'function' ? update(record) : { ...record, ...update }
+      const el = rootRef.current?.querySelector<HTMLElement>(`[data-annot-id="${annotationId}"] .pdf-annot-text`)
+      const baseRecord = el
+        ? (() => {
+            const extracted = extractEditedLineSpans(el, record.color, record.font.weight >= 700, record.font.style !== 'normal')
+            return { ...record, text: extracted.text.replace(/\n+$/, ''), lineSpans: extracted.lineSpans }
+          })()
+        : record
+      const rawNext = typeof update === 'function' ? update(baseRecord) : { ...baseRecord, ...update }
+      const syncedSpans = rawNext.lineSpans && (rawNext.color !== baseRecord.color || rawNext.font.weight !== baseRecord.font.weight || rawNext.font.style !== baseRecord.font.style)
+        ? rawNext.lineSpans.map((spans) => spans.map((span) => ({
+            ...span,
+            color: rawNext.color !== baseRecord.color ? rawNext.color : span.color,
+            bold: rawNext.font.weight !== baseRecord.font.weight ? rawNext.font.weight >= 700 : span.bold,
+            italic: rawNext.font.style !== baseRecord.font.style ? rawNext.font.style !== 'normal' : span.italic,
+          })))
+        : rawNext.lineSpans
+      const next: PdfTextAnnotationRecord = {
+        ...rawNext,
+        lineSpans: hasHeterogeneousSpans({ ...rawNext, lineSpans: syncedSpans }) ? syncedSpans : undefined,
+      }
       bodyDraftsRef.current.set(annotationId, {
         ...bodyDraftsRef.current.get(annotationId)!,
         annotation: next,
@@ -1295,7 +1423,19 @@ export function PdfViewer({
       if (!record) {
         throw new MuPdfClientError('annotation-not-found', 'The selected PDF text no longer exists')
       }
-      const next = typeof update === 'function' ? update(record) : { ...record, ...update }
+      const rawNext = typeof update === 'function' ? update(record) : { ...record, ...update }
+      const syncedSpans = rawNext.lineSpans && (rawNext.color !== record.color || rawNext.font.weight !== record.font.weight || rawNext.font.style !== record.font.style)
+        ? rawNext.lineSpans.map((spans) => spans.map((span) => ({
+            ...span,
+            color: rawNext.color !== record.color ? rawNext.color : span.color,
+            bold: rawNext.font.weight !== record.font.weight ? rawNext.font.weight >= 700 : span.bold,
+            italic: rawNext.font.style !== record.font.style ? rawNext.font.style !== 'normal' : span.italic,
+          })))
+        : rawNext.lineSpans
+      const next: PdfTextAnnotationRecord = {
+        ...rawNext,
+        lineSpans: hasHeterogeneousSpans({ ...rawNext, lineSpans: syncedSpans }) ? syncedSpans : undefined,
+      }
       return upsertText(client, next)
     }, 'edit text')
   }, [queueMutation, syncTextEditState, upsertText])
@@ -1411,6 +1551,30 @@ export function PdfViewer({
   }, [language, queueMutation, setSelectedAnnotationId, showOperationError])
 
   const removeSelectedAnnotation = useCallback(() => {
+    const pageImgTarget = selectedPageImageRef.current
+    if (pageImgTarget) {
+      const client = clientRef.current
+      selectPageImage(null)
+      if (!client) return
+      const { pageIndex, rect } = pageImgTarget
+      bodyEditedPagesRef.current.add(pageIndex)
+      const refreshPage = () => {
+        forcedRerenderRef.current.add(pageIndex)
+        setRenderDispatchTick((value) => value + 1)
+        textLayersRef.current.delete(pageIndex)
+        client.invalidateTextLayer(pageIndex)
+        void client.loadTextLayer(pageIndex)
+          .then((layer) => {
+            if (clientRef.current === client) {
+              textLayersRef.current.set(pageIndex, layer)
+              setTextLayerVersion((value) => value + 1)
+            }
+          })
+          .catch((cause) => console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause))
+      }
+      queueMutation(client, () => client.deletePageImage(pageIndex, rect), 'delete page image', false, refreshPage)
+      return
+    }
     const id = selectedAnnotIdRef.current
     if (!id) return
     // 未提交的正文草稿只存在于本地，直接丢弃即可
@@ -1426,7 +1590,7 @@ export function PdfViewer({
     if (!client) return
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation')
-  }, [queueMutation, setSelectedAnnotationId])
+  }, [queueMutation, selectPageImage, setSelectedAnnotationId])
 
   /** 撤销/重做可能恢复或再次涂除正文：重拉相关页的位图与文字层。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
@@ -1493,7 +1657,7 @@ export function PdfViewer({
       event.preventDefault()
       event.stopPropagation()
       selectAnnotation(annotation)
-      enterTextAnnotationEdit(annotation.id, false, event.clientX)
+      enterTextAnnotationEdit(annotation.id, false, event.clientX, event.clientY)
       return
     }
     // preventDefault 会阻止原生失焦：切到别的注释前先让当前编辑框提交内容
@@ -1613,10 +1777,11 @@ export function PdfViewer({
       if (isEditableTarget(event.target) && !formatShortcut && !historyShortcut) return
       if (event.key === 'Escape') {
         setSelectedAnnotationId(null)
+        selectPageImage(null)
         setCurrentTool(null)
         return
       }
-      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedAnnotIdRef.current) {
+      if ((event.key === 'Delete' || event.key === 'Backspace') && (selectedAnnotIdRef.current || selectedPageImageRef.current)) {
         event.preventDefault()
         actions.removeSelectedAnnotation()
         return
@@ -1648,6 +1813,7 @@ export function PdfViewer({
   // 必须主动让正在编辑的文本框失焦（触发提交/空框删除）
   useEffect(() => {
     if (editMode) return
+    selectPageImage(null)
     // 工具栏铅笔按钮会阻止 mousedown 失焦：退出时主动收尾编辑框并清理空框
     discardFreshAnnotations()
     blurActiveTextEditor()
@@ -1838,6 +2004,7 @@ export function PdfViewer({
         fontFaces={eligibleFontFaces}
         canUndoEdit={canUndoEdit}
         canRedoEdit={canRedoEdit}
+        canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
         onPrevPage={() => goToPage(currentPageRef.current - 1)}
         onNextPage={() => goToPage(currentPageRef.current + 1)}
         onGoToPage={goToPage}
@@ -1880,9 +2047,14 @@ export function PdfViewer({
         onToggleUnderline={toggleUnderline}
         onSetFontColor={(color) => {
           setEditFontColor(color)
-          updateSelectedText({ color })
+          updateSelectedText((record) => ({
+            ...record,
+            color,
+            lineSpans: record.lineSpans?.map((spans) => spans.map((span) => ({ ...span, color }))),
+          }))
         }}
         onInsertImage={() => fileInputRef.current?.click()}
+        onDeleteSelection={removeSelectedAnnotation}
         onUndoEdit={undoEdit}
         onRedoEdit={redoEdit}
         onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
@@ -2001,11 +2173,12 @@ export function PdfViewer({
                       pointerEvents: editMode ? 'auto' : 'none',
                     }}
                     onPointerDown={(event) => {
-                      if (!editMode || (event.target as HTMLElement).closest('[data-annot-id]')) return
+                      if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
                       if (currentTool !== 'text') {
                         // 切回选择态：丢弃暂存的空文本框（原生失焦会先提交正在编辑的框）
                         discardFreshAnnotations()
                         setSelectedAnnotationId(null)
+                        selectPageImage(null)
                         return
                       }
                       // preventDefault 会阻止原生失焦：新建前先结束正在编辑的文本框
@@ -2058,6 +2231,67 @@ export function PdfViewer({
                           ))}
                         </div>
                       )}
+                      {/* 编辑模式：可点击选中并删除 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
+                      {editMode && textLayer && textLayer.images?.length > 0 && (
+                        <div
+                          className="absolute inset-0"
+                          data-testid={`pdf-page-images-layer-${pageIndex}`}
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          {textLayer.images.map((imgRect, imgIndex) => {
+                            const isSelectedImg = selectedPageImage?.pageIndex === pageIndex
+                              && selectedPageImage?.index === imgIndex
+                            return (
+                              <div
+                                key={`img-${imgIndex}`}
+                                data-pdf-page-image={`${pageIndex}-${imgIndex}`}
+                                role="button"
+                                tabIndex={0}
+                                aria-label={t('notepad.delete')}
+                                className={cn(
+                                  'absolute rounded-[2px] border border-transparent transition-colors hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
+                                  isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
+                                )}
+                                style={{
+                                  left: `${imgRect.x * 100}%`,
+                                  top: `${imgRect.y * 100}%`,
+                                  width: `${imgRect.width * 100}%`,
+                                  height: `${imgRect.height * 100}%`,
+                                  pointerEvents: 'auto',
+                                  cursor: 'pointer',
+                                }}
+                                onPointerDown={(event) => {
+                                  event.preventDefault()
+                                  event.stopPropagation()
+                                  blurActiveTextEditor()
+                                  discardFreshAnnotations()
+                                  selectPageImage({ pageIndex, index: imgIndex, rect: imgRect })
+                                }}
+                              >
+                                {isSelectedImg && (
+                                  <button
+                                    type="button"
+                                    data-testid="pdf-page-image-delete-btn"
+                                    title={t('notepad.delete')}
+                                    className="absolute -right-2 -top-2 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
+                                    onPointerDown={(event) => {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                    }}
+                                    onClick={(event) => {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      removeSelectedAnnotation()
+                                    }}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
                       {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
                       {editMode && textLayer && (
                         <div
@@ -2091,7 +2325,7 @@ export function PdfViewer({
                               onClick={(event) => {
                                 event.preventDefault()
                                 event.stopPropagation()
-                                startBodyParagraphEdit(pageIndex, paragraph, event.clientX)
+                                startBodyParagraphEdit(pageIndex, paragraph, event.clientX, event.clientY)
                               }}
                             />
                           ))}
@@ -2103,14 +2337,17 @@ export function PdfViewer({
                           ? previewUrlsRef.current.get(annotation.id)
                           : undefined
                         const fontScale = canonicalWidth / page.width
-                        const isBodyDraft = bodyDraftsRef.current.has(annotation.id)
+                        const bodyDraft = bodyDraftsRef.current.get(annotation.id)
+                        const isBodyDraft = Boolean(bodyDraft)
+                        const richSpans = annotation.type === 'text' && hasHeterogeneousSpans(annotation)
                         return (
                           <div
                             key={annotation.id}
                             data-annot-id={annotation.id}
+                            data-pdf-body-draft={isBodyDraft ? 'true' : undefined}
                             className={cn(
                               'absolute',
-                              isBodyDraft ? 'cursor-text' : 'cursor-move',
+                              isBodyDraft ? 'z-10 cursor-text' : 'cursor-move',
                               selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
                             )}
                             style={{
@@ -2130,10 +2367,12 @@ export function PdfViewer({
                           >
                             {annotation.type === 'text' ? (
                               <div
-                                className={cn('h-full w-full overflow-hidden', isBodyDraft && 'bg-white')}
+                                className="h-full w-full overflow-hidden"
+                                style={isBodyDraft ? { backgroundColor: bodyDraft?.backgroundColor ?? '#ffffff' } : undefined}
                                 data-pdf-text-viewport
                               >
                                 <div
+                                  key={richSpans ? 'rich' : 'plain'}
                                   className={cn(
                                     'pdf-annot-text h-full w-full outline-none',
                                     '[&_div]:indent-0 [&_p]:indent-0',
@@ -2143,7 +2382,9 @@ export function PdfViewer({
                                   dir="auto"
                                   suppressContentEditableWarning
                                   style={{
-                                    width: annotation.paragraph ? `calc(100% + ${PDF_TEXT_WRAP_TOLERANCE * fontScale}px)` : undefined,
+                                    width: annotation.paragraph
+                                      ? `calc(100% + ${PDF_TEXT_WRAP_TOLERANCE * fontScale}px)`
+                                      : undefined,
                                     color: annotation.color,
                                     fontFamily: pdfTextFontFamily(annotation),
                                     fontSize: `${annotation.fontSize * fontScale}px`,
@@ -2193,9 +2434,10 @@ export function PdfViewer({
                                       cancel,
                                     )
                                   }}
-                                >
-                                  {annotation.text}
-                                </div>
+                                  {...(richSpans
+                                    ? { dangerouslySetInnerHTML: { __html: renderLineSpansHtml(annotation) } }
+                                    : { children: annotation.text })}
+                                />
                               </div>
                             ) : previewUrl ? (
                               <img src={previewUrl} alt="" className="h-full w-full object-fill" draggable={false} />

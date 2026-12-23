@@ -23,6 +23,22 @@ export interface PdfFontDescriptor {
   style: 'normal' | 'italic' | 'oblique'
 }
 
+export interface PdfTextSpan {
+  text: string
+  color?: string
+  bold?: boolean
+  italic?: boolean
+  fontSize?: number
+  fontFamily?: string
+}
+
+export interface PdfPageImage {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export interface PdfTextAnnotationRecord {
   id: string
   type: 'text'
@@ -39,6 +55,8 @@ export interface PdfTextAnnotationRecord {
   paragraph?: boolean
   /** Horizontal alignment of each rendered line within rect. Defaults to left. */
   align?: PdfTextAlign
+  lineSpans?: PdfTextSpan[][]
+  fontMono?: boolean
   underline: boolean
   color: string
 }
@@ -150,6 +168,13 @@ export type PdfWorkerRequest =
       annotationId: string
     }
   | {
+      type: 'deletePageImage'
+      requestId: string
+      documentId: string
+      pageIndex: number
+      rect: PdfNormalizedRect
+    }
+  | {
       type: 'undo' | 'redo' | 'save' | 'close'
       requestId: string
       documentId: string
@@ -180,18 +205,23 @@ export interface PdfTextLine {
   baseline?: number
   fontBold?: boolean
   fontItalic?: boolean
+  fontMono?: boolean
+  fontWeight?: number
   color?: string
+  spans?: PdfTextSpan[]
 }
 
 export interface PdfTextLayer {
   pageIndex: number
   lines: PdfTextLine[]
   paragraphs: PdfTextParagraph[]
+  images: PdfPageImage[]
 }
 
 /** A contiguous body paragraph, with source lines retained for precise redaction. */
 export interface PdfTextParagraph extends PdfTextLine {
   lines: PdfTextLine[]
+  lineSpans?: PdfTextSpan[][]
   lineHeight?: number
   firstLineIndent?: number
   align?: PdfTextAlign

@@ -1,0 +1,135 @@
+import type { PdfNormalizedRect, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+/**
+ * Render heterogeneous inline-styled lines as sanitized HTML so React never
+ * reconciles individual <span> fibers inside a browser-mutated contentEditable.
+ */
+export function renderLineSpansHtml(record: PdfTextAnnotationRecord): string {
+  const lines = record.lineSpans
+  if (!lines || lines.length === 0) return escapeHtml(record.text)
+  return lines
+    .map((spans) => spans.map((span) => {
+      const styles: string[] = [`color:${rgbCssToHex(span.color, record.color)}`]
+      if (span.bold) styles.push('font-weight:700')
+      if (span.italic) styles.push('font-style:italic')
+      return `<span style="${styles.join(';')}">${escapeHtml(span.text)}</span>`
+    }).join(''))
+    .join('\n')
+}
+
+export function rgbCssToHex(value: string | null | undefined, fallback = '#000000'): string {
+  if (!value) return fallback
+  const trimmed = value.trim()
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase()
+  const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed)
+  if (!match) return fallback
+  const toHex = (raw: string) => Math.min(255, Math.max(0, Number(raw))).toString(16).padStart(2, '0')
+  return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`
+}
+
+/**
+ * Sample the background color right around a paragraph bounding box from the
+ * rendered PDF page image so inline body edits blend seamlessly onto colored
+ * callouts/code boxes instead of pasting a stark white rectangle.
+ */
+export function samplePageBackgroundColor(
+  img: HTMLImageElement | null | undefined,
+  rect: PdfNormalizedRect,
+): string {
+  if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return '#ffffff'
+  try {
+    const nw = img.naturalWidth
+    const nh = img.naturalHeight
+    const pad = 6
+    const sx = Math.max(0, Math.floor(rect.x * nw) - pad)
+    const sy = Math.max(0, Math.floor(rect.y * nh) - pad)
+    const ex = Math.min(nw, Math.ceil((rect.x + rect.width) * nw) + pad)
+    const ey = Math.min(nh, Math.ceil((rect.y + rect.height) * nh) + pad)
+    const cw = Math.max(1, ex - sx)
+    const ch = Math.max(1, ey - sy)
+    const canvas = document.createElement('canvas')
+    canvas.width = cw
+    canvas.height = ch
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return '#ffffff'
+    ctx.drawImage(img, sx, sy, cw, ch, 0, 0, cw, ch)
+    const data = ctx.getImageData(0, 0, cw, ch).data
+    const rs: number[] = []
+    const gs: number[] = []
+    const bs: number[] = []
+    const pushPx = (x: number, y: number) => {
+      const idx = (y * cw + x) * 4
+      if (data[idx + 3] < 200) return
+      rs.push(data[idx]); gs.push(data[idx + 1]); bs.push(data[idx + 2])
+    }
+    const stepX = Math.max(1, Math.floor(cw / 24))
+    const stepY = Math.max(1, Math.floor(ch / 16))
+    for (let x = 0; x < cw; x += stepX) { pushPx(x, 0); pushPx(x, ch - 1) }
+    for (let y = 1; y < ch - 1; y += stepY) { pushPx(0, y); pushPx(cw - 1, y) }
+    if (rs.length === 0) return '#ffffff'
+    const median = (arr: number[]) => arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)]
+    const hex = (n: number) => n.toString(16).padStart(2, '0')
+    return `#${hex(median(rs))}${hex(median(gs))}${hex(median(bs))}`
+  } catch {
+    return '#ffffff'
+  }
+}
+
+/**
+ * Serialize a contentEditable PDF text box back into plain text + per-line
+ * styled runs so inline colors and weights survive editing and saving.
+ */
+export function extractEditedLineSpans(
+  root: HTMLElement,
+  fallbackColor: string,
+  fallbackBold: boolean,
+  fallbackItalic: boolean,
+): { text: string; lineSpans: PdfTextSpan[][] } {
+  const lines: PdfTextSpan[][] = [[]]
+  const appendRun = (text: string, color: string, bold: boolean, italic: boolean) => {
+    if (!text) return
+    const current = lines[lines.length - 1]
+    const prev = current[current.length - 1]
+    if (prev && prev.color === color && prev.bold === bold && prev.italic === italic) {
+      prev.text += text
+    } else {
+      current.push({ text, color, bold, italic })
+    }
+  }
+  const walk = (node: Node, color: string, bold: boolean, italic: boolean) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const parts = (node.textContent ?? '').replace(/\r\n?/g, '\n').split('\n')
+      parts.forEach((part, idx) => {
+        if (idx > 0) lines.push([])
+        appendRun(part, color, bold, italic)
+      })
+      return
+    }
+    if (!(node instanceof HTMLElement)) return
+    if (node.tagName === 'BR') {
+      lines.push([])
+      return
+    }
+    const isBlock = node !== root && (node.tagName === 'DIV' || node.tagName === 'P')
+    if (isBlock && lines[lines.length - 1].length > 0) lines.push([])
+    const nextColor = node.style.color ? rgbCssToHex(node.style.color, color) : color
+    const fw = node.style.fontWeight
+    const nextBold = fw ? (fw === 'bold' || Number(fw) >= 600) : (node.tagName === 'B' || node.tagName === 'STRONG' ? true : bold)
+    const nextItalic = node.style.fontStyle ? node.style.fontStyle !== 'normal' : (node.tagName === 'I' || node.tagName === 'EM' ? true : italic)
+    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic)
+    if (isBlock && node.nextSibling) lines.push([])
+  }
+  walk(root, fallbackColor, fallbackBold, fallbackItalic)
+  while (lines.length > 1 && lines[lines.length - 1].length === 0) lines.pop()
+  const text = lines.map((spans) => spans.map((s) => s.text).join('')).join('\n')
+  return { text, lineSpans: lines }
+}

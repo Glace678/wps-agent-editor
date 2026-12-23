@@ -1,0 +1,197 @@
+import { expect, test, type Page } from '@playwright/test'
+import fs from 'node:fs'
+import zlib from 'node:zlib'
+import { normalizePdfUnicodeText } from '../../src/lightweight-office/pdf/pdf-text-normalize'
+import { e2eTestTimeout } from './support/timeouts'
+
+function makeSolidPng(w: number, h: number): Uint8Array {
+  const crcTable = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+    crcTable[n] = c >>> 0
+  }
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const chunk = (type: string, data: Buffer) => {
+    const out = Buffer.alloc(12 + data.length)
+    out.writeUInt32BE(data.length, 0)
+    out.write(type, 4, 4, 'ascii')
+    data.copy(out, 8)
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+    return out
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2
+  const raw = Buffer.alloc((1 + w * 3) * h, 140)
+  for (let y = 0; y < h; y++) raw[y * (1 + w * 3)] = 0
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+async function buildFidelityTestPdf(): Promise<number[]> {
+  const { default: mupdf } = await import('mupdf')
+  const outBuf = new mupdf.Buffer()
+  const writer = new mupdf.DocumentWriter(outBuf, 'pdf', 'compress')
+  const helv = new mupdf.Font('Helvetica')
+  const monoBold = new mupdf.Font('Courier-Bold')
+  const cjkPath = ['C:/Windows/Fonts/Deng.ttf', 'C:/Windows/Fonts/msyh.ttc', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'].find((p) => fs.existsSync(p))
+  const textFont = cjkPath ? new mupdf.Font('DengXian-Regular', fs.readFileSync(cjkPath), 0) : helv
+  const drawText = (dev: ReturnType<typeof writer.beginPage>, font: InstanceType<typeof mupdf.Font>, size: number, x: number, y: number, str: string, rgb: [number, number, number]) => {
+    const t = new mupdf.Text()
+    t.showString(font, [size, 0, 0, -size, x, y], str)
+    dev.fillText(t, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, rgb, 1)
+    t.destroy()
+  }
+  const dev = writer.beginPage([0, 0, 842, 595])
+  const fsFloat = 16.00935173034668
+  // Multi-line bullet group with mixed red keyword + Kangxi radical text when CJK font is available
+  const hasKangxiGlyphs = textFont.encodeCharacter('\u2F24') !== 0 && textFont.encodeCharacter('\u2F5A') !== 0
+  const prefix1 = hasKangxiGlyphs ? '• LineOne \u2F24\u2F5A ' : '• LineOne alpha '
+  drawText(dev, textFont, fsFloat, 60, 70, prefix1, [0.15, 0.15, 0.15])
+  let ax = 60
+  for (const ch of prefix1) ax += Math.max(textFont.advanceGlyph(textFont.encodeCharacter(ch)), 0.25) * fsFloat
+  drawText(dev, textFont, fsFloat, ax, 70, 'REDKEY', [0.92, 0.08, 0.08])
+  drawText(dev, textFont, fsFloat, 60, 94, '• LineTwo beta details', [0.15, 0.15, 0.15])
+  drawText(dev, textFont, fsFloat, 60, 118, '• LineThree must remain visible', [0.15, 0.15, 0.15])
+  // Yellow-shaded monospace code box (mupdf Path.rect takes x0, y0, x1, y1)
+  const bg = new mupdf.Path(); bg.rect(60, 160, 480, 220)
+  dev.fillPath(bg, false, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, [0.94, 0.94, 0.65], 1)
+  bg.destroy()
+  drawText(dev, monoBold, 13.007599, 72, 194, '400549: mov %rax,(%rbx)', [0, 0, 0])
+  // Embedded PNG image
+  const img = new mupdf.Image(makeSolidPng(200, 100))
+  dev.fillImage(img, [200, 0, 0, 100, 60, 260], 1)
+  img.destroy()
+  writer.endPage()
+  writer.close()
+  const doc = new mupdf.PDFDocument(Uint8Array.from(outBuf.asUint8Array()))
+  doc.subsetFonts()
+  const finalBuf = doc.saveToBuffer('compress=yes,garbage=deduplicate')
+  return Array.from(finalBuf.asUint8Array())
+}
+
+async function installMock(page: Page, pdfBytes: number[]): Promise<void> {
+  await page.addInitScript((bytes: number[]) => {
+    let currentPdf = Uint8Array.from(bytes)
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null, currentDirectory: null, recentDirectories: [],
+          openFiles: [{ path: '/mock/fidelity.pdf', grantId: 'pdf-grant' }],
+          activeFile: '/mock/fidelity.pdf',
+        }
+      }
+      if (command === 'documents_read_file') return currentPdf
+      if (command === 'files_stat') {
+        return { exists: true, size: currentPdf.length, modifiedAt: 1_788_825_600_000, createdAt: 1_788_825_600_000, extension: 'pdf' }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (['files_list', 'files_search', 'files_get_recent', 'agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts', 'app_take_startup_files', 'app_take_recovery_notices'].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, pdfBytes)
+}
+
+test('PDF editing preserves colors, formats float font size, samples colored background, deletes embedded images, and renders crisply', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const pdfBytes = await buildFidelityTestPdf()
+  await installMock(page, pdfBytes)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const pageImg = page.locator('[data-page-num="1"] > img')
+  await pageImg.waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(300)
+
+  // 1. Crisp supersampled rendering even at DPR=1 (>= 1.9x naturalWidth/clientWidth)
+  const sharpness = await pageImg.evaluate((el: HTMLImageElement) => ({
+    naturalWidth: el.naturalWidth,
+    clientWidth: el.clientWidth,
+  }))
+  expect(sharpness.naturalWidth).toBeGreaterThanOrEqual(Math.floor(sharpness.clientWidth * 1.9))
+
+  // Enter edit mode
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.locator('[data-pdf-body-paragraph]').first().waitFor({ timeout: 15_000 })
+
+  // 2. Click multi-line bullet group with mixed red keyword + float 16.00935173pt size
+  await page.locator('[data-pdf-body-paragraph]').first().click()
+  const draft = page.locator('[data-pdf-body-draft="true"] .pdf-annot-text')
+  await draft.waitFor({ timeout: 5_000 })
+
+  // Font size toolbar label must be cleanly rounded ("16"), never raw 16.00935173034668
+  const fontSizeText = (await page.getByTestId('pdf-font-size').textContent())?.trim()
+  expect(fontSizeText).toBe('16')
+  const fsBox = await page.getByTestId('pdf-font-size').evaluate((el) => ({ scrollW: el.scrollWidth, clientW: el.clientWidth }))
+  expect(fsBox.scrollW).toBeLessThanOrEqual(fsBox.clientW + 1)
+
+  // Red inline span must remain red (not turned black) and all 3 bullet lines must be fully unclipped
+  const draftInfo = await draft.evaluate((el) => {
+    const htmlEl = el as HTMLElement
+    const spans = Array.from(htmlEl.querySelectorAll('span')).map((s) => ({
+      text: s.textContent ?? '',
+      color: getComputedStyle(s).color,
+    }))
+    const vp = htmlEl.closest<HTMLElement>('[data-pdf-text-viewport]')
+    return {
+      text: htmlEl.innerText,
+      spans,
+      overflow: vp ? getComputedStyle(vp).overflow : '',
+      scrollH: htmlEl.scrollHeight,
+      clientH: htmlEl.clientHeight,
+    }
+  })
+  expect(draftInfo.text).toContain('LineThree must remain visible')
+  // Kangxi radicals must be normalized to standard CJK Unified Ideographs (一/大/片/入)
+  expect(normalizePdfUnicodeText('\u2F00\u2F24\u2F5A\u2F0A')).toBe('一大片入')
+  expect(draftInfo.text).not.toMatch(/[\u2F00-\u2FDF]/)
+  if (draftInfo.text.includes('大')) expect(draftInfo.text).toContain('大片')
+  expect(draftInfo.scrollH).toBeLessThanOrEqual(draftInfo.clientH + 4)
+  const redSpan = draftInfo.spans.find((s) => s.text.includes('REDKEY'))
+  expect(redSpan?.color).toMatch(/rgb\(\s*23[0-9],\s*2[0-9],\s*2[0-9]\s*\)/)
+  await page.keyboard.press('Escape')
+
+  // 3. Click assembly code over yellow shaded box: background must be sampled yellow (NOT #ffffff) + monospace
+  const codePara = page.locator('[data-pdf-body-paragraph]').nth(1)
+  await codePara.click()
+  const codeDraft = page.locator('[data-pdf-body-draft="true"]')
+  await codeDraft.waitFor({ timeout: 5_000 })
+  const codeStyle = await codeDraft.evaluate((el) => {
+    const vp = el.querySelector<HTMLElement>('[data-pdf-text-viewport]')
+    const txt = el.querySelector<HTMLElement>('.pdf-annot-text')
+    return {
+      bg: vp ? getComputedStyle(vp).backgroundColor : '',
+      ff: txt ? getComputedStyle(txt).fontFamily : '',
+    }
+  })
+  expect(codeStyle.bg).not.toBe('rgb(255, 255, 255)')
+  expect(codeStyle.ff.toLowerCase()).toMatch(/courier|consolas|mono/)
+  await page.keyboard.press('Escape')
+
+  // 4. Embedded PDF image can be selected, deleted, and undone
+  const embeddedImg = page.locator('[data-pdf-page-image="0-0"]')
+  await embeddedImg.waitFor({ timeout: 5_000 })
+  await embeddedImg.click()
+  await page.getByTestId('pdf-page-image-delete-btn').click()
+  await expect(page.locator('[data-pdf-page-image]')).toHaveCount(0, { timeout: 10_000 })
+  await page.getByTestId('pdf-edit-undo').click()
+  await expect(page.locator('[data-pdf-page-image]')).toHaveCount(1, { timeout: 10_000 })
+})

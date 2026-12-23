@@ -49,7 +49,7 @@ export function textParagraphs(
     const advance = previous ? baseline(line) - baseline(previous) : 0
     const leftDelta = previous ? Math.abs(line.x - previous.x) * pageWidth : 0
     const sameStyle = previous && previous.fontFamily === line.fontFamily
-      && Math.abs((previous.fontSize ?? 12) - fontSize) <= 0.01
+      && Math.abs((previous.fontSize ?? 12) - fontSize) <= 0.15
       && previous.fontBold === line.fontBold && previous.fontItalic === line.fontItalic
       && previous.color === line.color
     // The first line may be indented. Later lines should share a left edge.
@@ -78,6 +78,11 @@ export function textParagraphs(
       width: Math.max(...group.map((line) => line.x + line.width)) - x,
       height: Math.max(...group.map((line) => line.y + line.height)) - y,
       text: group.map((line) => line.text).join('\n'),
+      lineSpans: group.map((line) => (
+        line.spans && line.spans.length > 0
+          ? line.spans
+          : [{ text: line.text, color: line.color, bold: line.fontBold, italic: line.fontItalic }]
+      )),
       baseline: (first.baseline ?? 0) + (first.y - y) * pageHeight,
       lineHeight: group.length > 1
         ? ((last.y - first.y) * pageHeight + (last.baseline ?? 0) - (first.baseline ?? 0)) / (group.length - 1)

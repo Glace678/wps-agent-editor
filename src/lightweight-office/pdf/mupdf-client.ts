@@ -315,6 +315,10 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'deleteAnnotation', annotationId }, [], true)
   }
 
+  deletePageImage(pageIndex: number, rect: PdfImageAnnotationRecord['rect']): Promise<PdfMutationResult> {
+    return this.request({ type: 'deletePageImage', pageIndex, rect }, [], true)
+  }
+
   undo(): Promise<PdfMutationResult> {
     return this.request({ type: 'undo' }, [], true)
   }

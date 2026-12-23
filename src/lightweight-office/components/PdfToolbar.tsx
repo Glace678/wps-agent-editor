@@ -20,6 +20,7 @@ import {
   RectangleVertical,
   RotateCcw,
   RotateCw,
+  Trash2,
   Type,
   Underline,
   Undo2,
@@ -31,6 +32,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
+import { formatPdfFontSizeLabel } from '../pdf/pdf-text-normalize'
 
 export type PdfFitMode = 'custom' | 'page' | 'width'
 export type PdfPageLayout = 'single' | 'two'
@@ -55,6 +57,7 @@ interface PdfToolbarProps {
   fontFaces: SystemFontFace[]
   canUndoEdit: boolean
   canRedoEdit: boolean
+  canDeleteSelection?: boolean
   onPrevPage: () => void
   onNextPage: () => void
   onGoToPage: (page: number) => void
@@ -76,6 +79,7 @@ interface PdfToolbarProps {
   onToggleUnderline: () => void
   onSetFontColor: (color: string) => void
   onInsertImage: () => void
+  onDeleteSelection?: () => void
   onUndoEdit: () => void
   onRedoEdit: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
@@ -272,6 +276,7 @@ export function PdfToolbar({
   fontFaces,
   canUndoEdit,
   canRedoEdit,
+  canDeleteSelection,
   onPrevPage,
   onNextPage,
   onGoToPage,
@@ -293,6 +298,7 @@ export function PdfToolbar({
   onToggleUnderline,
   onSetFontColor,
   onInsertImage,
+  onDeleteSelection,
   onUndoEdit,
   onRedoEdit,
   onRegisterFocusPageInput,
@@ -524,12 +530,12 @@ export function PdfToolbar({
                   <button
                     ref={fontSizeTriggerRef}
                     type="button"
-                    className="flex h-7 w-14 items-center justify-between rounded-[4px] border border-black/10 bg-background px-2 text-[12px] text-foreground/80 hover:bg-black/[0.07] dark:border-white/20 dark:hover:bg-white/[0.08]"
+                    className="flex h-7 w-14 shrink-0 items-center justify-between gap-0.5 overflow-hidden rounded-[4px] border border-black/10 bg-background px-1.5 text-[12px] text-foreground/80 hover:bg-black/[0.07] dark:border-white/20 dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-size"
                     aria-expanded={fontSizeDropdownOpen}
                     onClick={toggleFontSizeDropdown}
                   >
-                    <span className="tabular-nums">{fontSize}</span>
+                    <span className="min-w-0 truncate tabular-nums">{formatPdfFontSizeLabel(fontSize)}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
                   </button>
                 </RichTooltip>
@@ -551,11 +557,11 @@ export function PdfToolbar({
                         key={size}
                         type="button"
                         role="option"
-                        aria-selected={fontSize === size}
+                        aria-selected={Math.abs(fontSize - size) < 0.1}
                         className={cn(
                           'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums',
                           'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
-                          fontSize === size && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
+                          Math.abs(fontSize - size) < 0.1 && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
                         )}
                         onClick={() => {
                           onSetFontSize(size)
@@ -666,6 +672,19 @@ export function PdfToolbar({
                   document.body,
                 )}
               </div>
+
+              {onDeleteSelection && (
+                <ToolButton
+                  name={t('notepad.delete')}
+                  shortcut="Delete"
+                  description={t('notepad.delete')}
+                  disabled={!canDeleteSelection}
+                  testId="pdf-edit-delete"
+                  onClick={onDeleteSelection}
+                >
+                  <Trash2 className={ICON} />
+                </ToolButton>
+              )}
 
               <Divider />
             </>

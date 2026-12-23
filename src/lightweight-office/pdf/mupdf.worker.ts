@@ -5,6 +5,7 @@ import type {
   PdfMutationResult,
   PdfNormalizedRect,
   PdfOpenResult,
+  PdfPageImage,
   PdfPageInfo,
   PdfRenderResult,
   PdfRotation,
@@ -12,10 +13,12 @@ import type {
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextLine,
+  PdfTextSpan,
   PdfWorkerRequest,
   PdfWorkerResponse,
 } from './mupdf-protocol'
 import { PDF_TEXT_WRAP_TOLERANCE, inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
+import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
 import {
   BUILTIN_PDF_FONTS,
   MAX_FONT_BYTES,
@@ -220,6 +223,9 @@ function readWaeRecord(
           firstLineIndent: typeof payload.firstLineIndent === 'number' && Number.isFinite(payload.firstLineIndent)
             && payload.firstLineIndent >= 0 ? payload.firstLineIndent : undefined,
           paragraph: payload.paragraph === true,
+          align: payload.align === 'center' || payload.align === 'right' ? payload.align : 'left',
+          lineSpans: Array.isArray(payload.lineSpans) ? payload.lineSpans as PdfTextSpan[][] : undefined,
+          fontMono: payload.fontMono === true,
           underline: payload.underline === true,
           color,
         }
@@ -534,56 +540,139 @@ function applyTextAppearance(
   record: PdfTextAnnotationRecord,
   fontData?: ArrayBuffer,
 ): void {
+  const bounds = pageBounds(page)
   const rect = denormalizeRect(page, record.rect)
-  const width = Math.max(1, rect[2] - rect[0])
-  const height = Math.max(1, rect[3] - rect[1])
+  let width = Math.max(1, rect[2] - rect[0])
+  let height = Math.max(1, rect[3] - rect[1])
   const fontSize = Math.min(Math.max(record.fontSize, 0.1), 288)
-  const color = colorComponents(record.color)
+  const defaultColor = colorComponents(record.color)
   const font = loadFont(state, record.font, fontData)
+  const padding = record.baseline === undefined ? Math.min(4, width / 8, height / 8) : 0
+  const lineHeight = record.lineHeight ?? fontSize * 1.2
+  const firstLineIndent = record.firstLineIndent ?? 0
+  const isBodySingleLine = record.baseline !== undefined && !record.paragraph
+  const logicalParas = record.text.replaceAll('\r\n', '\n').split('\n')
+  const rawLines: string[] = []
+  const visualSpans: PdfTextSpan[][] = []
+  const sliceLineSpans = (para: string, spans: PdfTextSpan[] | undefined, wrapped: string[]) => {
+    if (!spans?.length) {
+      wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color }]))
+      return
+    }
+    const charColors: string[] = []
+    for (const sp of spans) {
+      for (const _ of sp.text) charColors.push(sp.color ?? record.color)
+    }
+    let pos = 0
+    for (const line of wrapped) {
+      const idx = para.indexOf(line, pos)
+      const start = idx >= 0 ? idx : pos
+      const out: PdfTextSpan[] = []
+      let ci = start
+      for (const ch of line) {
+        const c = charColors[ci] ?? record.color
+        if (out.length > 0 && out[out.length - 1].color === c) out[out.length - 1].text += ch
+        else out.push({ text: ch, color: c })
+        ci += 1
+      }
+      visualSpans.push(out.length > 0 ? out : [{ text: line, color: record.color }])
+      pos = ci
+    }
+  }
+  if (isBodySingleLine) {
+    logicalParas.forEach((para, idx) => {
+      rawLines.push(para)
+      visualSpans.push(record.lineSpans?.[idx]?.length ? record.lineSpans[idx] : [{ text: para, color: record.color }])
+    })
+    const neededWidth = rawLines.reduce((max, line, idx) => (
+      Math.max(max, glyphAdvance(font, line, fontSize) + (idx === 0 ? firstLineIndent : 0) + 2)
+    ), width)
+    const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
+    width = Math.min(maxPageWidth, Math.max(width, neededWidth))
+    rect[2] = rect[0] + width
+  } else {
+    logicalParas.forEach((para, idx) => {
+      const wrapped = wrapText(
+        font,
+        para,
+        fontSize,
+        Math.max(1, width - padding * 2),
+        idx === 0 ? firstLineIndent : 0,
+        record.paragraph,
+      )
+      wrapped.forEach((line) => rawLines.push(line))
+      sliceLineSpans(para, record.lineSpans?.[idx], wrapped)
+    })
+  }
+  if (record.baseline !== undefined && rawLines.length > 1) {
+    const neededHeight = (record.baseline ?? fontSize) + (rawLines.length - 1) * lineHeight + fontSize * 0.45
+    const maxPageHeight = Math.max(height, bounds[3] - rect[1] - 2)
+    height = Math.min(maxPageHeight, Math.max(height, neededHeight))
+    rect[3] = rect[1] + height
+  }
+  const normalizedRect = normalizeRect(page, rect)
+  const storedRecord: PdfTextAnnotationRecord = { ...record, rect: normalizedRect }
+  const fallbackFont = [...state.fonts.values()].find((candidate) => candidate !== font)
+  const resolveCharFont = (ch: string) => (
+    font.encodeCharacter(ch) !== 0 || !fallbackFont || fallbackFont.encodeCharacter(ch) === 0
+      ? font
+      : fallbackFont
+  )
   const displayList = new mupdf.DisplayList([0, 0, width, height])
   const device = new mupdf.DisplayListDevice(displayList)
   const clip = new mupdf.Path()
   try {
     clip.rect(0, 0, width, height)
     device.clipPath(clip, false, mupdf.Matrix.identity)
-    const padding = record.baseline === undefined ? Math.min(4, width / 8, height / 8) : 0
-    const lineHeight = record.lineHeight ?? fontSize * 1.2
-    const firstLineIndent = record.firstLineIndent ?? 0
-    const lines = record.baseline === undefined || record.paragraph
-      ? wrapText(font, record.text, fontSize, Math.max(1, width - padding * 2), firstLineIndent, record.paragraph)
-      : record.text.replaceAll('\r\n', '\n').split('\n')
     let baseline = record.baseline ?? padding + fontSize
-    for (const [lineIndex, line] of lines.entries()) {
-      if (baseline > height - padding + fontSize * 0.25) break
+    for (const [lineIndex, line] of rawLines.entries()) {
+      if (record.baseline === undefined && baseline > height - padding + fontSize * 0.25) break
       const firstLineExtra = lineIndex === 0 ? firstLineIndent : 0
-      let left: number
-      if (record.align === 'right') {
-        left = width - padding - glyphAdvance(font, line, fontSize) - firstLineExtra
-      } else if (record.align === 'center') {
-        left = padding + (width - padding * 2 - glyphAdvance(font, line, fontSize)) / 2 - firstLineExtra
-      } else {
-        left = padding + firstLineExtra
-      }
-      const text = new mupdf.Text()
-      try {
-        text.showString(font, [fontSize, 0, 0, -fontSize, left, baseline], line)
-        device.fillText(text, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, color, 1)
-      } finally {
-        destroyObject(text)
+      const lineAdv = glyphAdvance(font, line, fontSize)
+      let left = record.align === 'right'
+        ? width - padding - lineAdv - firstLineExtra
+        : record.align === 'center'
+          ? padding + (width - padding * 2 - lineAdv) / 2 - firstLineExtra
+          : padding + firstLineExtra
+      const spans: PdfTextSpan[] = visualSpans[lineIndex]?.length
+        ? visualSpans[lineIndex]
+        : [{ text: line, color: record.color }]
+      let cursorX = left
+      for (const span of spans) {
+        if (!span.text) continue
+        const spanColor = span.color ? colorComponents(span.color) : defaultColor
+        let seg = ''
+        let segFont = font
+        const flushSeg = () => {
+          if (!seg) return
+          const textObj = new mupdf.Text()
+          try {
+            textObj.showString(segFont, [fontSize, 0, 0, -fontSize, cursorX, baseline], seg)
+            device.fillText(textObj, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, spanColor, 1)
+          } finally {
+            destroyObject(textObj)
+          }
+          cursorX += glyphAdvance(segFont, seg, fontSize)
+          seg = ''
+        }
+        for (const ch of span.text) {
+          const cf = resolveCharFont(ch)
+          if (cf !== segFont && seg) flushSeg()
+          segFont = cf
+          seg += ch
+        }
+        flushSeg()
       }
       if (record.underline && line) {
         const path = new mupdf.Path()
-        const lineWidth = Math.max(0, Math.min(glyphAdvance(font, line, fontSize), width - padding - left))
+        const lineWidth = Math.max(0, Math.min(cursorX - left, width - padding - left))
         path.moveTo(left, baseline + Math.max(1, fontSize * 0.08))
         path.lineTo(left + lineWidth, baseline + Math.max(1, fontSize * 0.08))
         const stroke = new mupdf.StrokeState({
-          lineCap: 'Butt',
-          lineJoin: 'Miter',
-          lineWidth: Math.max(0.6, fontSize / 18),
-          miterLimit: 10,
+          lineCap: 'Butt', lineJoin: 'Miter', lineWidth: Math.max(0.6, fontSize / 18), miterLimit: 10,
         })
         try {
-          device.strokePath(path, stroke, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, color, 1)
+          device.strokePath(path, stroke, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, defaultColor, 1)
         } finally {
           destroyObject(stroke)
           destroyObject(path)
@@ -596,13 +685,11 @@ function applyTextAppearance(
     annotation.setRect(rect)
     annotation.setContents(record.text)
     annotation.setBorderWidth(0)
-    annotation.setDefaultAppearance('Helvetica', fontSize, color)
+    annotation.setDefaultAppearance('Helvetica', fontSize, defaultColor)
     annotation.setFlags(annotation.getFlags() | mupdf.PDFAnnotation.IS_PRINT)
     annotation.setModificationDate(new Date())
-    // Finish automatic FreeText updates before installing our exact baseline
-    // and clipping. Later setters/update() would regenerate the stock layout.
     annotation.update()
-    writeMetadata(state, annotation, record)
+    writeMetadata(state, annotation, storedRecord)
     annotation.setAppearanceFromDisplayList(
       null,
       null,
@@ -799,6 +886,40 @@ function deleteAnnotation(state: OpenDocumentState, annotationId: string): void 
   }
 }
 
+function deletePageImage(
+  state: OpenDocumentState,
+  pageIndex: number,
+  rect: PdfNormalizedRect,
+): void {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const sourceRect = denormalizeRect(page, rect)
+    const redaction = page.createAnnotation('Redact')
+    try {
+      redaction.setRect(sourceRect)
+      redaction.update()
+      page.applyRedactions(
+        false,
+        mupdf.PDFPage.REDACT_IMAGE_REMOVE,
+        mupdf.PDFPage.REDACT_LINE_ART_NONE,
+        mupdf.PDFPage.REDACT_TEXT_NONE,
+      )
+    } finally {
+      try {
+        page.deleteAnnotation(redaction)
+      } catch {
+        // Redact annotation already removed by applyRedactions.
+      }
+      destroyObject(redaction)
+    }
+  } finally {
+    destroyObject(page)
+  }
+}
+
 function rotationMatrix(rotation: PdfRotation, scale: number): [number, number, number, number, number, number] {
   return mupdf.Matrix.concat(mupdf.Matrix.rotate(rotation), mupdf.Matrix.scale(scale, scale))
 }
@@ -880,34 +1001,43 @@ interface ActiveTextLine {
   wmode: number
   horizontal: boolean
   text: string
+  spans: PdfTextSpan[]
+  hasBodyStyle: boolean
   fontFamily?: string
   fontSize?: number
   baseline?: number
   fontBold?: boolean
   fontItalic?: boolean
+  fontMono?: boolean
+  fontWeight?: number
   color?: string
 }
 
-/**
- * 把 MuPDF 结构化文本转成行与段落数据，分别供浏览选择与整段编辑使用，
- * 同时携带每行首个字符的字体/字号/颜色，供「点原文直接改」就地编辑时匹配样式。
- * 坐标与注释共用同一套 CropBox 归一化空间（未旋转系，旋转由 CSS 层处理）。
- */
+const LEADING_BULLET_OR_SPACE_RE = /^[\s•·▪▫◦●○■□◆◇▸▹►▶\-–—]+$/
+
+function trimLineSpans(spans: PdfTextSpan[]): PdfTextSpan[] {
+  const out = spans.map((s) => ({ ...s }))
+  while (out.length > 0 && /^\s+$/.test(out[0].text)) out.shift()
+  if (out.length > 0) out[0].text = out[0].text.replace(/^\s+/, '')
+  while (out.length > 0 && /^\s+$/.test(out[out.length - 1].text)) out.pop()
+  if (out.length > 0) out[out.length - 1].text = out[out.length - 1].text.replace(/\s+$/, '')
+  return out.filter((s) => s.text.length > 0)
+}
+
 function textLayerForPage(
   state: OpenDocumentState,
   pageIndex: number,
 ): PdfTextLayer {
   const page = state.document.loadPage(pageIndex)
   try {
-    const structuredText = page.toStructuredText({})
+    const structuredText = page.toStructuredText('preserve-images')
     const lines: PdfTextLine[] = []
     const paragraphs: PdfTextLayer['paragraphs'] = []
+    const images: PdfPageImage[] = []
     const bounds = pageBounds(page)
     let blockStart = 0
     let active: ActiveTextLine | null = null
     let blockLineStart = 0
-    // walk 在整个 span 期间复用同一个 Font 对象，不能在 onChar 里提前销毁，
-    // 否则后续字符/行的取字会失效；统一在遍历结束后释放。
     const seenFonts: InstanceType<typeof mupdf.Font>[] = []
     const finalizeLine = () => {
       if (!active) return
@@ -919,8 +1049,8 @@ function textLayerForPage(
       if (!text || x1 - x0 <= 0 || y1 - y0 <= 0) return
       const rect = normalizeRect(page, line.bbox)
       if (rect.width <= 0 || rect.height <= 0) return
+      const spans = trimLineSpans(line.spans)
       lines.push({
-        // 截断时不加省略号：省略号会混入正文文本，污染「点原文直接改」的匹配与回填。
         text: text.length > MAX_TEXT_LINE_CHARS ? text.slice(0, MAX_TEXT_LINE_CHARS) : text,
         x: rect.x,
         y: rect.y,
@@ -933,7 +1063,10 @@ function textLayerForPage(
         baseline: line.baseline,
         fontBold: line.fontBold,
         fontItalic: line.fontItalic,
+        fontMono: line.fontMono,
+        fontWeight: line.fontWeight,
         color: line.color,
+        spans: spans.length > 0 ? spans : undefined,
       })
     }
     try {
@@ -949,19 +1082,46 @@ function textLayerForPage(
             wmode,
             horizontal: Math.abs(direction[1]) <= 0.1 && Math.abs(direction[0]) >= 0.9,
             text: '',
+            spans: [],
+            hasBodyStyle: false,
           }
         },
         onChar(c, origin, font, size, _quad, color) {
           if (!active) return
-          if (active.text.length < MAX_TEXT_LINE_CHARS) active.text += c
+          const normalized = normalizePdfUnicodeText(c)
+          if (active.text.length < MAX_TEXT_LINE_CHARS) active.text += normalized
           if (!seenFonts.includes(font)) seenFonts.push(font)
-          if (active.fontFamily === undefined) {
-            active.fontFamily = stripSubsetFontPrefix(font.getName())
+          const rawFont = stripSubsetFontPrefix(font.getName())
+          const parsedFont = parsePdfFontName(rawFont)
+          const hexColor = colorToHex(color)
+          const bold = font.isBold() || (parsedFont.weightHint ?? 400) >= 600
+          const italic = font.isItalic() || Boolean(parsedFont.italicHint)
+          const mono = Boolean(font.isMono?.() || parsedFont.monoHint)
+          const weight = parsedFont.weightHint ?? (bold ? 700 : 400)
+          const isBodyChar = !LEADING_BULLET_OR_SPACE_RE.test(normalized)
+          if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
+            active.fontFamily = rawFont
             active.fontSize = size
             active.baseline = origin[1] - active.bbox[1]
-            active.fontBold = font.isBold()
-            active.fontItalic = font.isItalic()
-            active.color = colorToHex(color)
+            active.fontBold = bold
+            active.fontItalic = italic
+            active.fontMono = mono
+            active.fontWeight = weight
+            active.color = hexColor
+            if (isBodyChar) active.hasBodyStyle = true
+          }
+          if (active.text.length <= MAX_TEXT_LINE_CHARS) {
+            const lastSpan = active.spans[active.spans.length - 1]
+            if (
+              lastSpan
+              && lastSpan.color === hexColor
+              && lastSpan.bold === bold
+              && lastSpan.italic === italic
+            ) {
+              lastSpan.text += normalized
+            } else {
+              active.spans.push({ text: normalized, color: hexColor, bold, italic })
+            }
           }
         },
         endLine() {
@@ -975,13 +1135,22 @@ function textLayerForPage(
             lines.slice(blockStart), bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,
           ))
         },
+        onImageBlock(bbox) {
+          const rect = normalizeRect(page, bbox)
+          if (rect.width < 0.008 || rect.height < 0.008) return
+          const dup = images.some((item) => (
+            Math.abs(item.x - rect.x) < 0.004 && Math.abs(item.y - rect.y) < 0.004
+            && Math.abs(item.width - rect.width) < 0.004 && Math.abs(item.height - rect.height) < 0.004
+          ))
+          if (!dup) images.push(rect)
+        },
       })
       finalizeLine()
     } finally {
       for (const font of seenFonts) destroyObject(font)
       destroyObject(structuredText)
     }
-    return { pageIndex, lines, paragraphs }
+    return { pageIndex, lines, paragraphs, images }
   } finally {
     destroyObject(page)
   }
@@ -1181,6 +1350,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'deleteAnnotation') {
     withOperation(state, 'Delete PDF annotation', () => {
       deleteAnnotation(state, request.annotationId)
+    })
+    const result = mutationResult(state)
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'deletePageImage') {
+    withOperation(state, 'Delete PDF image', () => {
+      deletePageImage(state, request.pageIndex, request.rect)
     })
     const result = mutationResult(state)
     return {
