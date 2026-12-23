@@ -46,12 +46,17 @@ jobs:
           --hooks src-tauri/windows/installer-hooks.nsh
       - run: npm run check:i18n
       - run: npm run check:providers
-      - run: npm run test:web-canaries
+      - run: npx playwright install --with-deps chromium
+      - name: Run web canaries
+        run: npm run test:web-canaries
+        env:
+          WAE_E2E_TEST_TIMEOUT_MS: '120000'
+          WAE_E2E_STEP_TIMEOUT_MS: '45000'
+          WAE_PERF_BUDGET_FACTOR: '3'
       - run: npm run check:generated
       - run: npm run typecheck
       - run: npm run build:web
       - run: node scripts/release/check-bundle-inputs.mjs
-      - run: npx playwright install --with-deps chromium
       # C5: CI runners are slower than dev machines — widen whole-test and
       # per-step timeouts via env instead of inflating local defaults.
       - name: Run e2e tests
