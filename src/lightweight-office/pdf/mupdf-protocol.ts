@@ -30,6 +30,7 @@ export interface PdfTextSpan {
   italic?: boolean
   fontSize?: number
   fontFamily?: string
+  spaceWidthPt?: number
 }
 
 export interface PdfPageImage {
@@ -57,6 +58,7 @@ export interface PdfTextAnnotationRecord {
   align?: PdfTextAlign
   lineSpans?: PdfTextSpan[][]
   fontMono?: boolean
+  letterSpacingPt?: number
   underline: boolean
   color: string
 }

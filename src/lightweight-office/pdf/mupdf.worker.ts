@@ -226,6 +226,8 @@ function readWaeRecord(
           align: payload.align === 'center' || payload.align === 'right' ? payload.align : 'left',
           lineSpans: Array.isArray(payload.lineSpans) ? payload.lineSpans as PdfTextSpan[][] : undefined,
           fontMono: payload.fontMono === true,
+          letterSpacingPt: typeof payload.letterSpacingPt === 'number' && Number.isFinite(payload.letterSpacingPt)
+            ? payload.letterSpacingPt : undefined,
           underline: payload.underline === true,
           color,
         }
@@ -559,9 +561,14 @@ function applyTextAppearance(
       wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color }]))
       return
     }
-    const charColors: string[] = []
+    const charMeta: Array<{ color: string; spaceWidthPt?: number }> = []
     for (const sp of spans) {
-      for (const _ of sp.text) charColors.push(sp.color ?? record.color)
+      const c = sp.color ?? record.color
+      if (sp.spaceWidthPt && sp.text === ' ') {
+        charMeta.push({ color: c, spaceWidthPt: sp.spaceWidthPt })
+      } else {
+        for (const _ of sp.text) charMeta.push({ color: c })
+      }
     }
     let pos = 0
     for (const line of wrapped) {
@@ -570,9 +577,13 @@ function applyTextAppearance(
       const out: PdfTextSpan[] = []
       let ci = start
       for (const ch of line) {
-        const c = charColors[ci] ?? record.color
-        if (out.length > 0 && out[out.length - 1].color === c) out[out.length - 1].text += ch
-        else out.push({ text: ch, color: c })
+        const meta = charMeta[ci] ?? { color: record.color }
+        const prev = out[out.length - 1]
+        if (!meta.spaceWidthPt && prev && !prev.spaceWidthPt && prev.color === meta.color) {
+          prev.text += ch
+        } else {
+          out.push(meta.spaceWidthPt ? { text: ch, color: meta.color, spaceWidthPt: meta.spaceWidthPt } : { text: ch, color: meta.color })
+        }
         ci += 1
       }
       visualSpans.push(out.length > 0 ? out : [{ text: line, color: record.color }])
@@ -637,10 +648,29 @@ function applyTextAppearance(
       const spans: PdfTextSpan[] = visualSpans[lineIndex]?.length
         ? visualSpans[lineIndex]
         : [{ text: line, color: record.color }]
+      const track = record.letterSpacingPt ?? 0
       let cursorX = left
       for (const span of spans) {
         if (!span.text) continue
+        if (span.spaceWidthPt && span.text === ' ') {
+          cursorX += span.spaceWidthPt + track
+          continue
+        }
         const spanColor = span.color ? colorComponents(span.color) : defaultColor
+        if (track !== 0) {
+          for (const ch of span.text) {
+            const cf = resolveCharFont(ch)
+            const textObj = new mupdf.Text()
+            try {
+              textObj.showString(cf, [fontSize, 0, 0, -fontSize, cursorX, baseline], ch)
+              device.fillText(textObj, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, spanColor, 1)
+            } finally {
+              destroyObject(textObj)
+            }
+            cursorX += glyphAdvance(cf, ch, fontSize) + track
+          }
+          continue
+        }
         let seg = ''
         let segFont = font
         const flushSeg = () => {
@@ -1086,7 +1116,7 @@ function textLayerForPage(
             hasBodyStyle: false,
           }
         },
-        onChar(c, origin, font, size, _quad, color) {
+        onChar(c, origin, font, size, quad, color) {
           if (!active) return
           const normalized = normalizePdfUnicodeText(c)
           if (active.text.length < MAX_TEXT_LINE_CHARS) active.text += normalized
@@ -1111,16 +1141,24 @@ function textLayerForPage(
             if (isBodyChar) active.hasBodyStyle = true
           }
           if (active.text.length <= MAX_TEXT_LINE_CHARS) {
+            const quadW = Math.hypot(quad[2] - quad[0], quad[3] - quad[1])
+            const spaceWidthPt = normalized === ' ' && quadW > size * 0.38 ? Number(quadW.toFixed(2)) : undefined
             const lastSpan = active.spans[active.spans.length - 1]
             if (
-              lastSpan
+              !spaceWidthPt
+              && lastSpan
+              && !lastSpan.spaceWidthPt
               && lastSpan.color === hexColor
               && lastSpan.bold === bold
               && lastSpan.italic === italic
             ) {
               lastSpan.text += normalized
             } else {
-              active.spans.push({ text: normalized, color: hexColor, bold, italic })
+              active.spans.push(
+                spaceWidthPt
+                  ? { text: normalized, color: hexColor, bold, italic, spaceWidthPt }
+                  : { text: normalized, color: hexColor, bold, italic },
+              )
             }
           }
         },

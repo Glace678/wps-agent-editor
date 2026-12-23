@@ -26,8 +26,10 @@ import {
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, renderLineSpansHtml, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import {
+  computeBodyLetterSpacingPt,
   hasHeterogeneousSpans,
   measureBodyEditMinSizePt,
+  measureSpaceWidthPt,
   pdfTextBaselineShift,
   pdfTextFontFamily,
 } from '../pdf/pdf-text-layout'
@@ -240,6 +242,7 @@ export function PdfViewer({
   // 文本工具在页面上新建的文本框：等 worker 在页面对应位置生成注释、元素挂载后立即进入编辑
   const pendingTextEditRef = useRef<Set<string>>(new Set())
   const pendingBodyClickPosRef = useRef<Map<string, { x: number; y: number }>>(new Map())
+  const pendingBodyFitRef = useRef<Map<string, { expectedLines: number; passes: number }>>(new Map())
   // 刚创建、用户尚未输入任何内容的文本框（blur/退出编辑时为空或仍是占位符则自动删除）
   const freshTextAnnotationsRef = useRef<Set<string>>(new Set())
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
@@ -1313,21 +1316,24 @@ export function PdfViewer({
       underline: false,
       color: paragraph.color ?? '#000000',
     }
-    // Prevent initial clipping / extra line wraps when browser font metrics are slightly wider than PDF ink.
+    // Recover original PDF tracking (e.g. negative Tc in PowerPoint exports) and ensure
+    // initial box width/height never clip trailing glyphs or wrap lines prematurely.
     const pageInfo = pagesRef.current[pageIndex]
     if (pageInfo) {
+      const tracked = computeBodyLetterSpacingPt(annotation, paragraph.lines, pageInfo.width)
+      if (tracked !== undefined) annotation.letterSpacingPt = tracked
       const { widthPt, heightPt } = measureBodyEditMinSizePt(
         annotation,
         paragraph.lines.map((line) => line.text),
       )
-      const neededW = widthPt > 0 ? (widthPt + 2) / pageInfo.width : 0
+      const neededW = widthPt > 0 ? (widthPt + 4) / pageInfo.width : 0
       const neededH = heightPt > 0 ? heightPt / pageInfo.height : 0
       const maxW = Math.max(canonicalRect.width, 1 - canonicalRect.x - 0.004)
       const maxH = Math.max(canonicalRect.height, 1 - canonicalRect.y - 0.004)
-      if (neededW > canonicalRect.width + 0.003) {
+      if (neededW > canonicalRect.width) {
         annotation.rect = { ...annotation.rect, width: Math.min(maxW, neededW) }
       }
-      if (neededH > annotation.rect.height + 0.002) {
+      if (neededH > annotation.rect.height + 0.001) {
         annotation.rect = { ...annotation.rect, height: Math.min(maxH, neededH) }
       }
     }
@@ -1345,6 +1351,7 @@ export function PdfViewer({
     setSelectedAnnotationId(annotation.id)
     syncTextEditState(annotation)
     pendingTextEditRef.current.add(annotation.id)
+    pendingBodyFitRef.current.set(annotation.id, { expectedLines: paragraph.lines.length, passes: 0 })
     if (clickX != null) pendingBodyClickPosRef.current.set(annotation.id, { x: clickX, y: clickY ?? 0 })
   }, [
     blurActiveTextEditor,
@@ -1355,6 +1362,60 @@ export function PdfViewer({
     setSelectedAnnotationId,
     syncTextEditState,
   ])
+
+  useLayoutEffect(() => {
+    const pendingFit = pendingBodyFitRef.current
+    if (pendingFit.size === 0) return
+    let changed = false
+    const next = annotationsRef.current.map((record) => {
+      if (record.type !== 'text') return record
+      const meta = pendingFit.get(record.id)
+      if (!meta) return record
+      const box = rootRef.current?.querySelector<HTMLElement>(`[data-annot-id="${record.id}"]`)
+      const vp = box?.querySelector<HTMLElement>('[data-pdf-text-viewport]')
+      const txt = box?.querySelector<HTMLElement>('.pdf-annot-text')
+      const pageEl = box?.closest<HTMLElement>('[data-page-num]')
+      if (!box || !vp || !txt || !pageEl) return record
+      const pageRect = pageEl.getBoundingClientRect()
+      if (pageRect.width <= 0 || pageRect.height <= 0) return record
+      const walker = document.createTreeWalker(txt, NodeFilter.SHOW_TEXT)
+      const range = document.createRange()
+      const tops = new Set<number>()
+      while (walker.nextNode()) {
+        range.selectNodeContents(walker.currentNode)
+        for (const r of range.getClientRects()) if (r.width > 0) tops.add(Math.round(r.top))
+      }
+      const wrappedExtra = meta.expectedLines > 1 && tops.size > meta.expectedLines
+      const overflowW = txt.scrollWidth - txt.clientWidth
+      const overflowH = meta.expectedLines > 1 ? vp.scrollHeight - vp.clientHeight : 0
+      const maxW = Math.max(record.rect.width, 1 - record.rect.x - 0.004)
+      const maxH = Math.max(record.rect.height, 1 - record.rect.y - 0.004)
+      let width = record.rect.width
+      let height = record.rect.height
+      if (wrappedExtra || overflowW > 1) {
+        const fsPx = Number.parseFloat(getComputedStyle(txt).fontSize) || 14
+        const stepPx = Math.max(overflowW + 6, Math.ceil(fsPx * 1.35))
+        width = Math.min(maxW, width + stepPx / pageRect.width)
+      }
+      if (!wrappedExtra && overflowH > 1) {
+        height = Math.min(maxH, (vp.scrollHeight + 2) / pageRect.height)
+      }
+      if (meta.passes >= 2 || (width === record.rect.width && height === record.rect.height)) {
+        pendingFit.delete(record.id)
+        return record
+      }
+      meta.passes += 1
+      changed = true
+      const updated = { ...record, rect: { ...record.rect, width, height } }
+      const draft = bodyDraftsRef.current.get(record.id)
+      if (draft) bodyDraftsRef.current.set(record.id, { ...draft, annotation: updated })
+      return updated
+    })
+    if (changed) {
+      annotationsRef.current = next
+      setAnnotations(next)
+    }
+  }, [annotations])
 
   useEffect(() => {
     const pending = pendingTextEditRef.current
@@ -2390,6 +2451,9 @@ export function PdfViewer({
                                     fontSize: `${annotation.fontSize * fontScale}px`,
                                     fontStyle: annotation.font.style === 'normal' ? 'normal' : 'italic',
                                     fontWeight: annotation.font.weight,
+                                    letterSpacing: annotation.letterSpacingPt
+                                      ? `${annotation.letterSpacingPt * fontScale}px`
+                                      : undefined,
                                     lineHeight: annotation.lineHeight ? `${annotation.lineHeight * fontScale}px` : 1.2,
                                     textIndent: `${(annotation.firstLineIndent ?? 0) * fontScale}px`,
                                     transform: `translateY(${pdfTextBaselineShift(annotation, fontScale)}px)`,
@@ -2435,7 +2499,15 @@ export function PdfViewer({
                                     )
                                   }}
                                   {...(richSpans
-                                    ? { dangerouslySetInnerHTML: { __html: renderLineSpansHtml(annotation) } }
+                                    ? {
+                                        dangerouslySetInnerHTML: {
+                                          __html: renderLineSpansHtml(
+                                            annotation,
+                                            fontScale,
+                                            measureSpaceWidthPt(annotation),
+                                          ),
+                                        },
+                                      }
                                     : { children: annotation.text })}
                                 />
                               </div>

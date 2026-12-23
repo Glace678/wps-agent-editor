@@ -52,15 +52,24 @@ async function buildFidelityTestPdf(): Promise<number[]> {
   }
   const dev = writer.beginPage([0, 0, 842, 595])
   const fsFloat = 16.00935173034668
-  // Multi-line bullet group with mixed red keyword + Kangxi radical text when CJK font is available
+  // Multi-line bullet group with hanging-indent space (8.65pt), negative tracking (-0.166pt), mixed red keyword, and Kangxi radicals
   const hasKangxiGlyphs = textFont.encodeCharacter('\u2F24') !== 0 && textFont.encodeCharacter('\u2F5A') !== 0
-  const prefix1 = hasKangxiGlyphs ? '• LineOne \u2F24\u2F5A ' : '• LineOne alpha '
-  drawText(dev, textFont, fsFloat, 60, 70, prefix1, [0.15, 0.15, 0.15])
-  let ax = 60
-  for (const ch of prefix1) ax += Math.max(textFont.advanceGlyph(textFont.encodeCharacter(ch)), 0.25) * fsFloat
-  drawText(dev, textFont, fsFloat, ax, 70, 'REDKEY', [0.92, 0.08, 0.08])
-  drawText(dev, textFont, fsFloat, 60, 94, '• LineTwo beta details', [0.15, 0.15, 0.15])
-  drawText(dev, textFont, fsFloat, 60, 118, '• LineThree must remain visible', [0.15, 0.15, 0.15])
+  const prefix1 = hasKangxiGlyphs ? 'LineOne \u2F24\u2F5A ' : 'LineOne alpha '
+  const drawTracked = (font: InstanceType<typeof mupdf.Font>, size: number, x: number, y: number, str: string, rgb: [number, number, number]) => {
+    let ax = x
+    for (const ch of str) {
+      drawText(dev, font, size, ax, y, ch, rgb)
+      ax += Math.max(font.advanceGlyph(font.encodeCharacter(ch)), 0.25) * size - 0.166
+    }
+    return ax
+  }
+  drawText(dev, helv, fsFloat, 60, 70, '•', [0.15, 0.15, 0.15])
+  const redStart = drawTracked(textFont, fsFloat, 74.25, 70, prefix1, [0.15, 0.15, 0.15])
+  drawTracked(textFont, fsFloat, redStart, 70, 'REDKEY', [0.92, 0.08, 0.08])
+  drawText(dev, helv, fsFloat, 60, 94, '•', [0.15, 0.15, 0.15])
+  drawTracked(textFont, fsFloat, 74.25, 94, 'LineTwo beta details', [0.15, 0.15, 0.15])
+  drawText(dev, helv, fsFloat, 60, 118, '•', [0.15, 0.15, 0.15])
+  drawTracked(textFont, fsFloat, 74.25, 118, 'LineThree must remain completely visible here', [0.15, 0.15, 0.15])
   // Yellow-shaded monospace code box (mupdf Path.rect takes x0, y0, x1, y1)
   const bg = new mupdf.Path(); bg.rect(60, 160, 480, 220)
   dev.fillPath(bg, false, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, [0.94, 0.94, 0.65], 1)
@@ -151,20 +160,36 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
       color: getComputedStyle(s).color,
     }))
     const vp = htmlEl.closest<HTMLElement>('[data-pdf-text-viewport]')
+    const walker = document.createTreeWalker(htmlEl, NodeFilter.SHOW_TEXT)
+    const range = document.createRange()
+    const tops = new Set<number>()
+    while (walker.nextNode()) {
+      range.selectNodeContents(walker.currentNode)
+      for (const r of range.getClientRects()) if (r.width > 0) tops.add(Math.round(r.top))
+    }
+    const spaceSpan = htmlEl.querySelector<HTMLElement>('span[data-space-pt]')
     return {
       text: htmlEl.innerText,
       spans,
+      hasWideSpaceSpan: Boolean(spaceSpan),
+      renderedLines: tops.size,
       overflow: vp ? getComputedStyle(vp).overflow : '',
-      scrollH: htmlEl.scrollHeight,
-      clientH: htmlEl.clientHeight,
+      scrollW: htmlEl.scrollWidth,
+      clientW: htmlEl.clientWidth,
+      scrollH: vp ? vp.scrollHeight : htmlEl.scrollHeight,
+      clientH: vp ? vp.clientHeight : htmlEl.clientHeight,
     }
   })
-  expect(draftInfo.text).toContain('LineThree must remain visible')
+  expect(draftInfo.text).toContain('LineThree must remain completely visible here')
   // Kangxi radicals must be normalized to standard CJK Unified Ideographs (一/大/片/入)
   expect(normalizePdfUnicodeText('\u2F00\u2F24\u2F5A\u2F0A')).toBe('一大片入')
   expect(draftInfo.text).not.toMatch(/[\u2F00-\u2FDF]/)
   if (draftInfo.text.includes('大')) expect(draftInfo.text).toContain('大片')
-  expect(draftInfo.scrollH).toBeLessThanOrEqual(draftInfo.clientH + 4)
+  // Must not wrap onto a 4th line or clip horizontally/vertically, and must preserve hanging-indent space
+  expect(draftInfo.renderedLines).toBe(3)
+  expect(draftInfo.hasWideSpaceSpan).toBe(true)
+  expect(draftInfo.scrollW).toBeLessThanOrEqual(draftInfo.clientW + 2)
+  expect(draftInfo.scrollH).toBeLessThanOrEqual(draftInfo.clientH + 3)
   const redSpan = draftInfo.spans.find((s) => s.text.includes('REDKEY'))
   expect(redSpan?.color).toMatch(/rgb\(\s*23[0-9],\s*2[0-9],\s*2[0-9]\s*\)/)
   await page.keyboard.press('Escape')

@@ -1,4 +1,4 @@
-import type { PdfTextAnnotationRecord } from './mupdf-protocol'
+import type { PdfTextAnnotationRecord, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
 
 let measurementContext: CanvasRenderingContext2D | null | undefined
 
@@ -12,7 +12,7 @@ export function pdfTextFontFamily(record: PdfTextAnnotationRecord): string {
   return `${JSON.stringify(record.font.familyName)}, ${fallback}`
 }
 
-/** True when a text annotation contains inline color/weight/italic variations. */
+/** True when a text annotation contains inline color/weight/italic/wide-space variations. */
 export function hasHeterogeneousSpans(record: PdfTextAnnotationRecord): boolean {
   const lines = record.lineSpans
   if (!lines || lines.length === 0) return false
@@ -22,12 +22,77 @@ export function hasHeterogeneousSpans(record: PdfTextAnnotationRecord): boolean 
   for (const spans of lines) {
     for (const span of spans) {
       if (!span.text) continue
+      if (span.spaceWidthPt) return true
       if (span.color && span.color.toLowerCase() !== baseColor) return true
       if (span.bold !== undefined && span.bold !== baseBold) return true
       if (span.italic !== undefined && span.italic !== baseItalic) return true
     }
   }
   return false
+}
+
+export function measureSpaceWidthPt(record: PdfTextAnnotationRecord): number {
+  const measurement = getMeasurementContext()
+  if (!measurement) return record.fontSize * 0.28
+  measurement.font = `${record.font.style} ${record.font.weight} ${record.fontSize}px ${pdfTextFontFamily(record)}`
+  return measurement.measureText(' ').width || record.fontSize * 0.28
+}
+
+function measureStyledLineWidthPt(
+  measurement: CanvasRenderingContext2D,
+  lineText: string,
+  spans: PdfTextSpan[] | undefined,
+  letterSpacingPt: number,
+): number {
+  let width = 0
+  let chars = 0
+  if (spans && spans.length > 0) {
+    for (const span of spans) {
+      if (!span.text) continue
+      if (span.spaceWidthPt && span.text === ' ') {
+        width += span.spaceWidthPt
+      } else {
+        width += measurement.measureText(span.text).width
+      }
+      chars += Array.from(span.text).length
+    }
+  } else {
+    width = measurement.measureText(lineText).width
+    chars = Array.from(lineText).length
+  }
+  if (letterSpacingPt !== 0 && chars > 1) width += letterSpacingPt * (chars - 1)
+  return width
+}
+
+/**
+ * Derive exact per-character tracking (pt) by comparing PDF's actual rendered
+ * line widths against the matched browser font's advance, recovering PDF `Tc`
+ * tracking (e.g. -0.0104 Tc in PowerPoint exports) so text stays stationary.
+ */
+export function computeBodyLetterSpacingPt(
+  record: PdfTextAnnotationRecord,
+  lines: PdfTextLine[],
+  pageWidthPt: number,
+): number | undefined {
+  const measurement = getMeasurementContext()
+  if (!measurement || pageWidthPt <= 0) return undefined
+  measurement.font = `${record.font.style} ${record.font.weight} ${record.fontSize}px ${pdfTextFontFamily(record)}`
+  const samples: number[] = []
+  for (const line of lines) {
+    const chars = Array.from(line.text).length
+    if (chars < 5) continue
+    const pdfW = line.width * pageWidthPt
+    const browserW = measureStyledLineWidthPt(measurement, line.text, line.spans, 0)
+    if (pdfW <= 0 || browserW <= 0) continue
+    samples.push((pdfW - browserW) / (chars - 1))
+  }
+  if (samples.length === 0) return undefined
+  samples.sort((a, b) => a - b)
+  const median = samples[Math.floor(samples.length / 2)]
+  const minTrack = -record.fontSize * 0.08
+  const maxTrack = record.fontSize * 0.03
+  const clamped = Math.min(maxTrack, Math.max(minTrack, median))
+  return Math.abs(clamped) >= 0.03 ? Number(clamped.toFixed(3)) : undefined
 }
 
 /**
@@ -42,11 +107,13 @@ export function measureBodyEditMinSizePt(
   const fontSize = record.fontSize
   const lineHeight = record.lineHeight ?? fontSize * 1.2
   const firstLineIndent = record.firstLineIndent ?? 0
+  const letterSpacingPt = record.letterSpacingPt ?? 0
   let widthPt = 0
   if (measurement) {
     measurement.font = `${record.font.style} ${record.font.weight} ${fontSize}px ${pdfTextFontFamily(record)}`
     sourceLines.forEach((line, idx) => {
-      const w = measurement.measureText(line).width + (idx === 0 ? firstLineIndent : 0)
+      const w = measureStyledLineWidthPt(measurement, line, record.lineSpans?.[idx], letterSpacingPt)
+        + (idx === 0 ? firstLineIndent : 0)
       if (w > widthPt) widthPt = w
     })
   }

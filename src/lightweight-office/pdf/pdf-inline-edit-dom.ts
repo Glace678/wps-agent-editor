@@ -13,7 +13,11 @@ function escapeHtml(text: string): string {
  * Render heterogeneous inline-styled lines as sanitized HTML so React never
  * reconciles individual <span> fibers inside a browser-mutated contentEditable.
  */
-export function renderLineSpansHtml(record: PdfTextAnnotationRecord): string {
+export function renderLineSpansHtml(
+  record: PdfTextAnnotationRecord,
+  fontScale = 1,
+  normalSpacePt = record.fontSize * 0.28,
+): string {
   const lines = record.lineSpans
   if (!lines || lines.length === 0) return escapeHtml(record.text)
   return lines
@@ -21,7 +25,15 @@ export function renderLineSpansHtml(record: PdfTextAnnotationRecord): string {
       const styles: string[] = [`color:${rgbCssToHex(span.color, record.color)}`]
       if (span.bold) styles.push('font-weight:700')
       if (span.italic) styles.push('font-style:italic')
-      return `<span style="${styles.join(';')}">${escapeHtml(span.text)}</span>`
+      let attrs = `style="${styles.join(';')}"`
+      if (span.spaceWidthPt && span.text === ' ') {
+        const extraPx = Math.max(0, (span.spaceWidthPt - normalSpacePt) * fontScale)
+        if (extraPx > 0.25) {
+          styles.push(`word-spacing:${extraPx.toFixed(2)}px`)
+          attrs = `data-space-pt="${span.spaceWidthPt.toFixed(2)}" style="${styles.join(';')}"`
+        }
+      }
+      return `<span ${attrs}>${escapeHtml(span.text)}</span>`
     }).join(''))
     .join('\n')
 }
@@ -95,22 +107,35 @@ export function extractEditedLineSpans(
   fallbackItalic: boolean,
 ): { text: string; lineSpans: PdfTextSpan[][] } {
   const lines: PdfTextSpan[][] = [[]]
-  const appendRun = (text: string, color: string, bold: boolean, italic: boolean) => {
+  const appendRun = (
+    text: string,
+    color: string,
+    bold: boolean,
+    italic: boolean,
+    spaceWidthPt?: number,
+  ) => {
     if (!text) return
     const current = lines[lines.length - 1]
     const prev = current[current.length - 1]
-    if (prev && prev.color === color && prev.bold === bold && prev.italic === italic) {
+    if (
+      !spaceWidthPt
+      && prev
+      && !prev.spaceWidthPt
+      && prev.color === color
+      && prev.bold === bold
+      && prev.italic === italic
+    ) {
       prev.text += text
     } else {
-      current.push({ text, color, bold, italic })
+      current.push(spaceWidthPt ? { text, color, bold, italic, spaceWidthPt } : { text, color, bold, italic })
     }
   }
-  const walk = (node: Node, color: string, bold: boolean, italic: boolean) => {
+  const walk = (node: Node, color: string, bold: boolean, italic: boolean, spaceWidthPt?: number) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const parts = (node.textContent ?? '').replace(/\r\n?/g, '\n').split('\n')
       parts.forEach((part, idx) => {
         if (idx > 0) lines.push([])
-        appendRun(part, color, bold, italic)
+        appendRun(part, color, bold, italic, part === ' ' ? spaceWidthPt : undefined)
       })
       return
     }
@@ -125,7 +150,9 @@ export function extractEditedLineSpans(
     const fw = node.style.fontWeight
     const nextBold = fw ? (fw === 'bold' || Number(fw) >= 600) : (node.tagName === 'B' || node.tagName === 'STRONG' ? true : bold)
     const nextItalic = node.style.fontStyle ? node.style.fontStyle !== 'normal' : (node.tagName === 'I' || node.tagName === 'EM' ? true : italic)
-    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic)
+    const rawSpacePt = node.dataset.spacePt ? Number.parseFloat(node.dataset.spacePt) : Number.NaN
+    const nextSpacePt = Number.isFinite(rawSpacePt) && rawSpacePt > 0 ? rawSpacePt : undefined
+    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic, nextSpacePt)
     if (isBlock && node.nextSibling) lines.push([])
   }
   walk(root, fallbackColor, fallbackBold, fallbackItalic)
