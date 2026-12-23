@@ -1,22 +1,85 @@
-// Vite 依赖预打包缓存里是打补丁前的 superdoc；补丁改写 node_modules 后
-// lockfile 哈希不变，dev server 重启也不会重新预打包（页面继续跑旧引擎）。
-// 清掉缓存，下次 dev 启动强制重新预打包。生产 build 每次从 node_modules
-// 重新打包，不受影响。
-//
-// 引擎补丁本身由 patch-package 在 postinstall 时从 patches/ 应用
-// （git-style diff，无法应用即失败），本脚本只负责缓存失效。
-import { existsSync, rmSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+// Stamp-verified Vite dependency cache invalidator.
+// Only clears node_modules/.vite when engine patches, patched node_modules
+// artifacts, or vite.config.ts actually changed (or when --force is passed),
+// preventing cold esbuild re-optimization on every `npm run dev` while still
+// guaranteeing patched engines never serve stale pre-bundled code.
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const stampPath = path.join(root, 'node_modules', '.office-agentic-vite-stamp')
 
-for (const cacheDir of [
-  path.join(root, 'node_modules', '.vite'),
-  path.join(root, 'node_modules', '.vite-temp'),
-]) {
-  if (existsSync(cacheDir)) {
-    rmSync(cacheDir, { recursive: true, force: true })
-    console.log(`cleared stale Vite dependency cache: ${path.relative(root, cacheDir)}`)
+function computeEnginePatchStamp() {
+  const hash = createHash('sha256')
+  const patchesDir = path.join(root, 'patches')
+  if (existsSync(patchesDir)) {
+    for (const name of readdirSync(patchesDir).sort()) {
+      const full = path.join(patchesDir, name)
+      try {
+        if (!statSync(full).isFile()) continue
+        hash.update(`patch:${name}:`)
+        hash.update(readFileSync(full))
+      } catch {
+        /* ignore transient files */
+      }
+    }
   }
+  const trackedPaths = [
+    path.join(root, 'vite.config.ts'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', 'index.esm.js'),
+    path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist', 'aiden0z-pptx-renderer.es.js'),
+  ]
+  const superdocChunks = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks')
+  if (existsSync(superdocChunks)) {
+    for (const name of readdirSync(superdocChunks).sort()) {
+      if (/^(?:src|SuperConverter|DocxZipper)-.*\.es\.js$/.test(name)) {
+        trackedPaths.push(path.join(superdocChunks, name))
+      }
+    }
+  }
+  for (const file of trackedPaths) {
+    try {
+      const st = statSync(file)
+      hash.update(`${path.relative(root, file)}:${st.size}:${Math.trunc(st.mtimeMs)}\n`)
+    } catch {
+      hash.update(`${path.relative(root, file)}:missing\n`)
+    }
+  }
+  return hash.digest('hex')
+}
+
+export function ensureViteCacheFresh({ force = false, silent = false } = {}) {
+  const stamp = computeEnginePatchStamp()
+  const existingStamp = existsSync(stampPath) ? readFileSync(stampPath, 'utf8').trim() : ''
+  const cacheDirs = [
+    path.join(root, 'node_modules', '.vite'),
+    path.join(root, 'node_modules', '.vite-temp'),
+  ]
+  const hasCache = cacheDirs.some((dir) => existsSync(dir))
+  if (!force && existingStamp === stamp) {
+    return false
+  }
+  let cleared = false
+  if (hasCache) {
+    for (const cacheDir of cacheDirs) {
+      if (existsSync(cacheDir)) {
+        rmSync(cacheDir, { recursive: true, force: true })
+        cleared = true
+        if (!silent) console.log(`cleared stale Vite dependency cache: ${path.relative(root, cacheDir)}`)
+      }
+    }
+  }
+  try {
+    if (existsSync(path.join(root, 'node_modules'))) writeFileSync(stampPath, `${stamp}\n`, 'utf8')
+  } catch {
+    /* ignore read-only node_modules */
+  }
+  return cleared
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const force = process.argv.includes('--force')
+  ensureViteCacheFresh({ force })
 }

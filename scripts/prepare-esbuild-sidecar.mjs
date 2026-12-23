@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // Anchor all repo-relative paths to this script's location (scripts/ -> repo
 // root), so the sidecar preparation works regardless of the caller's cwd.
@@ -182,26 +182,48 @@ async function cpToStableTemp(source, name) {
   return destination
 }
 
-async function main() {
-  const target = argument('--target') ?? hostTarget()
+export async function ensureEsbuildSidecar({ target: requestedTarget, silent = false } = {}) {
+  const target = requestedTarget ?? argument('--target') ?? hostTarget()
   const definition = targets[target]
   if (!definition) throw new Error(`Unsupported esbuild sidecar target: ${target}`)
   const version = await packageVersion()
   const installed = resolve(root, 'node_modules', '@esbuild', definition.package, definition.executable)
+  const suffix = target.includes('windows') ? '.exe' : ''
+  const destination = resolve(root, 'src-tauri', 'binaries', `esbuild-${target}${suffix}`)
+  const stampFile = resolve(root, 'node_modules', `.office-agentic-esbuild-stamp-${target}`)
+
+  // Ultra-fast path (<1 ms): if destination exists and matches the installed
+  // esbuild binary size + pinned version stamp, reuse without spawning esbuild.exe.
+  if (existsSync(destination) && existsSync(installed) && existsSync(stampFile)) {
+    try {
+      const [dstStat, srcStat, stamp] = await Promise.all([
+        stat(destination),
+        stat(installed),
+        readFile(stampFile, 'utf8'),
+      ])
+      if (stamp.trim() === `${version}:${srcStat.size}` && dstStat.size === srcStat.size) {
+        if (!silent) console.log(`Reusing prepared esbuild ${version} for ${target}`)
+        return
+      }
+    } catch {
+      // fall through to full verification
+    }
+  }
+
   const downloaded = !existsSync(installed)
   const source = downloaded
     ? await downloadPackage(definition.package, version, definition.executable)
     : installed
-  const suffix = target.includes('windows') ? '.exe' : ''
-  const destination = resolve(root, 'src-tauri', 'binaries', `esbuild-${target}${suffix}`)
   await mkdir(resolve(root, 'src-tauri', 'binaries'), { recursive: true })
   // Fast path: an already-prepared sidecar of the pinned version is reused,
-  // avoiding the copy + version exec on every dev start.
+  // avoiding the copy on every dev start.
   if (existsSync(destination) && canExecuteTarget(target)) {
     try {
       const existing = execFileSync(destination, ['--version'], { encoding: 'utf8', windowsHide: true }).trim()
       if (existing === version) {
-        console.log(`Reusing prepared esbuild ${version} for ${target}`)
+        const dstStat = await stat(destination)
+        await writeFile(stampFile, `${version}:${dstStat.size}\n`, 'utf8').catch(() => {})
+        if (!silent) console.log(`Reusing prepared esbuild ${version} for ${target}`)
         if (downloaded) await rm(resolve(source, '..'), { recursive: true, force: true })
         return
       }
@@ -214,14 +236,19 @@ async function main() {
   if (canExecuteTarget(target)) {
     const versionOutput = execFileSync(destination, ['--version'], { encoding: 'utf8', windowsHide: true }).trim()
     if (versionOutput !== version) throw new Error(`esbuild sidecar version mismatch: ${versionOutput} != ${version}`)
-    console.log(`Prepared esbuild ${version} for ${target} (version verified)`)
+    const dstStat = await stat(destination)
+    await writeFile(stampFile, `${version}:${dstStat.size}\n`, 'utf8').catch(() => {})
+    if (!silent) console.log(`Prepared esbuild ${version} for ${target} (version verified)`)
   } else {
     const metadata = await stat(destination)
     if (!metadata.isFile() || metadata.size <= 0) {
       throw new Error(`Prepared esbuild sidecar is empty for ${target}`)
     }
-    console.log(`Prepared esbuild ${version} for ${target} (execution deferred to native runner)`)
+    await writeFile(stampFile, `${version}:${metadata.size}\n`, 'utf8').catch(() => {})
+    if (!silent) console.log(`Prepared esbuild ${version} for ${target} (execution deferred to native runner)`)
   }
 }
 
-await main()
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await ensureEsbuildSidecar()
+}

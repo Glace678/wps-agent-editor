@@ -1,31 +1,25 @@
-import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { createConnection } from 'node:net'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import {
+  computeRootHash,
+  formatUrlHost,
+  inspectPort,
+  parsePort,
+  toProbeHost,
+} from './lib/dev-server-port.mjs'
+import { ensureViteCacheFresh } from './clear-vite-cache.mjs'
 
 const tauriConfig = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'))
 const devServerUrl = new URL(tauriConfig.build.devUrl)
 const DEFAULT_HOST = process.env.TAURI_DEV_HOST || devServerUrl.hostname
-const DEFAULT_PORT = Number(devServerUrl.port)
-const IDENTITY_PATH = '/__office_agentic_dev_server'
-const IDENTITY_APP = 'office-agentic'
-const PROBE_TIMEOUT_MS = 800
-const STARTUP_GRACE_MS = 3_000
-const STARTUP_RETRY_MS = 200
+const DEFAULT_PORT = parsePort(process.env.OFFICE_AGENTIC_DEV_PORT) ?? Number(devServerUrl.port)
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const projectRoot = realpathSync.native(resolve(scriptDirectory, '..'))
-const expectedRootHash = createHash('sha256')
-  .update(normalizeProjectRoot(projectRoot))
-  .digest('hex')
-
-function normalizeProjectRoot(value) {
-  const normalized = value.replaceAll('\\', '/')
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-}
+const expectedRootHash = computeRootHash(projectRoot)
 
 function readServerTarget(args) {
   let host = DEFAULT_HOST
@@ -65,83 +59,8 @@ function readServerTarget(args) {
     throw new Error(`Invalid Vite port: ${String(port)}`)
   }
 
-  const probeHost = ['0.0.0.0', '::', '[::]'].includes(host) ? '127.0.0.1' : host
+  const probeHost = toProbeHost(host)
   return { host, port, probeHost }
-}
-
-function formatUrlHost(host) {
-  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
-}
-
-async function readIdentity(host, port) {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
-
-  try {
-    const response = await fetch(
-      `http://${formatUrlHost(host)}:${port}${IDENTITY_PATH}`,
-      {
-        cache: 'no-store',
-        signal: controller.signal,
-      },
-    )
-
-    if (!response.ok) return null
-    return await response.json()
-  } catch {
-    return null
-  } finally {
-    clearTimeout(timeout)
-  }
-}
-
-function canConnect(host, port) {
-  return new Promise((resolveConnection) => {
-    const socket = createConnection({ host, port })
-    let settled = false
-
-    const finish = (isOpen) => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      resolveConnection(isOpen)
-    }
-
-    socket.setTimeout(PROBE_TIMEOUT_MS)
-    socket.once('connect', () => finish(true))
-    socket.once('timeout', () => finish(false))
-    socket.once('error', () => finish(false))
-  })
-}
-
-function isExpectedServer(identity) {
-  return (
-    identity?.app === IDENTITY_APP && identity?.rootHash === expectedRootHash
-  )
-}
-
-function delay(milliseconds) {
-  return new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds))
-}
-
-async function inspectPort(host, port) {
-  if (isExpectedServer(await readIdentity(host, port))) {
-    return 'same-project'
-  }
-
-  if (!(await canConnect(host, port))) {
-    return 'free'
-  }
-
-  const deadline = Date.now() + STARTUP_GRACE_MS
-  while (Date.now() < deadline) {
-    await delay(STARTUP_RETRY_MS)
-    if (isExpectedServer(await readIdentity(host, port))) {
-      return 'same-project'
-    }
-  }
-
-  return 'occupied'
 }
 
 function isProcessRunning(pid) {
@@ -155,28 +74,42 @@ function isProcessRunning(pid) {
 
 async function main() {
   const forwardedArgs = process.argv.slice(2)
-  const { port, probeHost } = readServerTarget(forwardedArgs)
-  const portState = await inspectPort(probeHost, port)
+  const { host, port, probeHost } = readServerTarget(forwardedArgs)
+  const portCheck = await inspectPort({ host, probeHost, port, expectedRootHash })
 
-  if (portState === 'same-project') {
+  if (portCheck.status === 'same-project') {
     console.log(
       `[dev:web] Reusing this project's existing Vite server at http://${formatUrlHost(probeHost)}:${port}.`,
     )
     return
   }
 
-  if (portState === 'occupied') {
+  if (portCheck.status === 'blocked') {
+    throw new Error(
+      `Port ${port} on ${host} cannot be bound (${portCheck.code}: likely reserved by the OS or Windows Hyper-V/WinNAT). Run "npm run dev" for automatic port fallback, pass "--port <port>", or inspect "netsh interface ipv4 show excludedportrange protocol=tcp".`,
+    )
+  }
+
+  if (portCheck.status === 'occupied') {
     throw new Error(
       `Port ${port} is already used by another process. It was left running because it could not be verified as this project's Vite server.`,
     )
   }
+
+  if (portCheck.status === 'error') {
+    throw new Error(
+      `Failed to probe ${host}:${port} (${portCheck.code}: ${portCheck.message}).`,
+    )
+  }
+
+  ensureViteCacheFresh()
 
   const require = createRequire(import.meta.url)
   const vitePackage = require.resolve('vite/package.json')
   const viteExecutable = resolve(dirname(vitePackage), 'bin/vite.js')
   const viteProcess = spawn(process.execPath, [viteExecutable, ...forwardedArgs], {
     cwd: projectRoot,
-    env: process.env,
+    env: { ...process.env, OFFICE_AGENTIC_DEV_PORT: String(port) },
     stdio: 'inherit',
     windowsHide: true,
   })

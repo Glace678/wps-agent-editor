@@ -8,7 +8,11 @@ import tauriConfig from './src-tauri/tauri.conf.json'
 
 const host = process.env.TAURI_DEV_HOST
 const devServerUrl = new URL(tauriConfig.build.devUrl)
-const devServerPort = Number(devServerUrl.port)
+const overridePort = Number(process.env.OFFICE_AGENTIC_DEV_PORT)
+const devServerPort =
+  Number.isInteger(overridePort) && overridePort >= 1 && overridePort <= 65_535
+    ? overridePort
+    : Number(devServerUrl.port)
 const devServerIdentityPath = '/__office_agentic_dev_server'
 
 function normalizeProjectRoot(projectRoot: string): string {
@@ -101,10 +105,25 @@ export default defineConfig({
       '@': resolve(__dirname, 'src'),
     },
   },
-  // SuperDoc is patched in place for Word fidelity. Loading its ESM files
-  // directly prevents Vite's dependency cache from serving stale code.
+  // Stamp-verified cache invalidation in scripts/clear-vite-cache.mjs automatically
+  // clears node_modules/.vite whenever patches/ or patched engine chunks change,
+  // so SuperDoc can be safely pre-bundled in dev instead of serving 70+ raw ESM chunks.
+  // Keep only MuPDF excluded because it initializes WASM with top-level await.
   optimizeDeps: {
-    exclude: ['superdoc', '@superdoc-dev/react', 'mupdf'],
+    exclude: ['mupdf'],
+    include: [
+      'react',
+      'react-dom/client',
+      'lucide-react',
+      'zustand',
+      '@tauri-apps/api/core',
+      '@tauri-apps/api/event',
+      '@fortune-sheet/react',
+      'exceljs',
+      'jszip',
+      'superdoc',
+      '@superdoc-dev/react',
+    ],
     esbuildOptions: {
       target: 'esnext',
     },
@@ -117,6 +136,9 @@ export default defineConfig({
     host: host || devServerUrl.hostname,
     port: devServerPort,
     strictPort: true,
+    warmup: {
+      clientFiles: ['./main.tsx', '../App.tsx', '../index.css'],
+    },
     hmr: host
       ? {
           protocol: 'ws',

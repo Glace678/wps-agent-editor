@@ -1,18 +1,18 @@
 export type ProviderLogoAsset = { kind: 'image'; url: string }
 
-const svgModules = import.meta.glob('../assets/provider-logos/*.svg', {
-  eager: true,
-  import: 'default',
-  query: '?url',
-}) as Record<string, string>
-
-const imageModules = import.meta.glob('../assets/provider-logos/*.{png,ico,webp,avif}', {
-  eager: true,
-  import: 'default',
-  query: '?url',
-}) as Record<string, string>
-
 import { baseName } from '@/lib/path'
+
+// Lazy glob: avoids 182 eager HTTP module requests on Vite dev boot and keeps
+// ~1.3 MB of unused provider logos out of the initial production entry graph.
+const svgLoaders = import.meta.glob('../assets/provider-logos/*.svg', {
+  import: 'default',
+  query: '?url',
+}) as Record<string, () => Promise<string>>
+
+const imageLoaders = import.meta.glob('../assets/provider-logos/*.{png,ico,webp,avif}', {
+  import: 'default',
+  query: '?url',
+}) as Record<string, () => Promise<string>>
 
 function providerIdFromPath(path: string): string {
   return baseName(path).replace(/\.[^.]+$/, '')
@@ -20,32 +20,21 @@ function providerIdFromPath(path: string): string {
 
 // Build the lookup table on a null-prototype object so lookups by ids like
 // "constructor" / "toString" never resolve to inherited Object.prototype props.
-const providerLogoAssets: Readonly<Record<string, ProviderLogoAsset>> = (() => {
-  const map: Record<string, ProviderLogoAsset> = Object.create(null)
-  for (const [path, url] of Object.entries(svgModules)) {
-    map[providerIdFromPath(path)] = { kind: 'image', url }
+const providerLogoLoaders: Readonly<Record<string, () => Promise<string>>> = (() => {
+  const map: Record<string, () => Promise<string>> = Object.create(null)
+  for (const [path, loader] of Object.entries(svgLoaders)) {
+    map[providerIdFromPath(path)] = loader
   }
-  for (const [path, url] of Object.entries(imageModules)) {
-    map[providerIdFromPath(path)] = { kind: 'image', url }
+  for (const [path, loader] of Object.entries(imageLoaders)) {
+    map[providerIdFromPath(path)] = loader
   }
   return Object.freeze(map)
 })()
 
-function isLogoAsset(value: unknown): value is ProviderLogoAsset {
-  return typeof value === 'object'
-    && value !== null
-    && (value as ProviderLogoAsset).kind === 'image'
-    && typeof (value as ProviderLogoAsset).url === 'string'
-}
+const resolvedLogoAssets = new Map<string, ProviderLogoAsset>()
+const inflightLogoLoads = new Map<string, Promise<ProviderLogoAsset | undefined>>()
 
-function lookupLogoAsset(providerId: string): ProviderLogoAsset | undefined {
-  if (typeof providerId !== 'string' || providerId.length === 0) return undefined
-  if (!Object.prototype.hasOwnProperty.call(providerLogoAssets, providerId)) return undefined
-  const asset = providerLogoAssets[providerId]
-  return isLogoAsset(asset) ? asset : undefined
-}
-
-export const BUILTIN_PROVIDER_LOGO_IDS = Object.freeze(Object.keys(providerLogoAssets).sort())
+export const BUILTIN_PROVIDER_LOGO_IDS = Object.freeze(Object.keys(providerLogoLoaders).sort())
 
 /**
  * Name-based fallbacks for custom providers whose id is `custom-<uuid>` but
@@ -57,23 +46,61 @@ const PROVIDER_NAME_ALIASES: ReadonlyArray<{ pattern: RegExp; assetId: string }>
   { pattern: /(^|[^a-z])amd([^a-z]|$)/i, assetId: 'amd' },
 ]
 
-export function getProviderLogoAsset(providerId: string): ProviderLogoAsset | undefined {
-  return lookupLogoAsset(providerId)
+function resolveAssetId(providerId: string, providerName?: string): string | undefined {
+  if (typeof providerId === 'string' && providerId.length > 0
+    && Object.prototype.hasOwnProperty.call(providerLogoLoaders, providerId)) {
+    return providerId
+  }
+  if (!providerName) return undefined
+  const haystack = `${providerId} ${providerName}`
+  const alias = PROVIDER_NAME_ALIASES.find((entry) => entry.pattern.test(haystack))
+  if (alias && Object.prototype.hasOwnProperty.call(providerLogoLoaders, alias.assetId)) {
+    return alias.assetId
+  }
+  return undefined
 }
 
-/** Direct id lookup first, then brand-name alias matching for custom providers. */
+export function getProviderLogoAsset(providerId: string): ProviderLogoAsset | undefined {
+  const assetId = resolveAssetId(providerId)
+  return assetId ? resolvedLogoAssets.get(assetId) : undefined
+}
+
+/** Synchronous cache lookup for already-loaded logos (direct id or alias). */
 export function resolveProviderLogoAsset(
   providerId: string,
   providerName?: string,
 ): ProviderLogoAsset | undefined {
-  const direct = lookupLogoAsset(providerId)
-  if (direct) return direct
-  if (!providerName) return undefined
-  const haystack = `${providerId} ${providerName}`
-  const alias = PROVIDER_NAME_ALIASES.find((entry) => entry.pattern.test(haystack))
-  return alias ? lookupLogoAsset(alias.assetId) : undefined
+  const assetId = resolveAssetId(providerId, providerName)
+  return assetId ? resolvedLogoAssets.get(assetId) : undefined
+}
+
+/** Lazily loads only the single requested provider logo and caches its URL. */
+export function loadProviderLogoAsset(
+  providerId: string,
+  providerName?: string,
+): Promise<ProviderLogoAsset | undefined> {
+  const assetId = resolveAssetId(providerId, providerName)
+  if (!assetId) return Promise.resolve(undefined)
+  const cached = resolvedLogoAssets.get(assetId)
+  if (cached) return Promise.resolve(cached)
+  const existing = inflightLogoLoads.get(assetId)
+  if (existing) return existing
+  const loader = providerLogoLoaders[assetId]
+  const request = loader()
+    .then((url) => {
+      if (typeof url !== 'string' || url.length === 0) return undefined
+      const asset: ProviderLogoAsset = { kind: 'image', url }
+      resolvedLogoAssets.set(assetId, asset)
+      return asset
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      inflightLogoLoads.delete(assetId)
+    })
+  inflightLogoLoads.set(assetId, request)
+  return request
 }
 
 export function hasProviderLogo(providerId: string): boolean {
-  return lookupLogoAsset(providerId) !== undefined
+  return resolveAssetId(providerId) !== undefined
 }

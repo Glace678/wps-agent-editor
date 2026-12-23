@@ -1,4 +1,9 @@
-import { resolveProviderLogoAsset } from '@/lib/provider-logos'
+import { useEffect, useState } from 'react'
+import {
+  loadProviderLogoAsset,
+  resolveProviderLogoAsset,
+  type ProviderLogoAsset,
+} from '@/lib/provider-logos'
 
 export interface ProviderLogoProps {
   providerId: string
@@ -22,7 +27,26 @@ export function ProviderLogo({
   title,
   decorative = false,
 }: ProviderLogoProps) {
-  const asset = resolveProviderLogoAsset(providerId, providerName)
+  const cached = resolveProviderLogoAsset(providerId, providerName)
+  const [loaded, setLoaded] = useState<ProviderLogoAsset | undefined>(cached)
+
+  useEffect(() => {
+    const syncAsset = resolveProviderLogoAsset(providerId, providerName)
+    if (syncAsset) {
+      setLoaded(syncAsset)
+      return
+    }
+    let cancelled = false
+    setLoaded(undefined)
+    void loadProviderLogoAsset(providerId, providerName).then((next) => {
+      if (!cancelled && next) setLoaded(next)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [providerId, providerName])
+
+  const asset = cached ?? loaded
   const label = title || providerName
 
   if (asset?.kind === 'image') {
