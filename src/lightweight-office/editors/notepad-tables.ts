@@ -53,6 +53,7 @@ function serializeAttrs(el: Element, whitelist: readonly string[]): string {
     out += ` ${name}="${escapeHtmlText(el.getAttribute(name) ?? '')}"`
   }
   for (const attr of Array.from(el.attributes)) {
+    if (attr.name.startsWith('data-notepad-')) continue
     if (attr.name.startsWith('data-') && !whitelist.includes(attr.name)) {
       out += ` ${attr.name}="${escapeHtmlText(attr.value)}"`
     }

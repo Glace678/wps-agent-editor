@@ -109,7 +109,7 @@ impl AgentStore {
         let mut agents = self.agents.write();
         let mut candidate = agents.clone();
         let original_len = candidate.len();
-        candidate.retain(|agent| agent.id != id);
+        candidate.retain(|agent| agent.id != id.trim());
         let removed = original_len != candidate.len();
         if removed {
             atomic_write_json(
@@ -148,7 +148,10 @@ mod tests {
                 description: None,
             })
             .unwrap();
-        assert_eq!(AgentStore::new(path).unwrap().list().len(), 1);
+        let reopened = AgentStore::new(path.clone()).unwrap();
+        assert_eq!(reopened.list().len(), 1);
+        assert!(reopened.delete(" writer  ").unwrap());
+        assert!(AgentStore::new(path).unwrap().list().is_empty());
     }
 
     #[test]

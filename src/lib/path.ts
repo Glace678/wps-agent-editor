@@ -66,3 +66,21 @@ export function pathKey(path: string): string {
 export function isSamePath(a: string, b: string): boolean {
   return pathKey(a) === pathKey(b)
 }
+
+/** Parent for the file tree. Drive and UNC share roots are never made drive-relative. */
+export function parentDirectory(value: string, windows: boolean): string | null {
+  if (!value) return null
+  if (!windows) {
+    const path = value.replace(/\/+$/, '')
+    const index = path.lastIndexOf('/')
+    return index < 0 ? null : path.slice(0, index) || '/'
+  }
+  const path = value.replace(/\//g, '\\')
+  const root = /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i.exec(path)?.[0]
+  if (!root) return null
+  const base = root.endsWith('\\') ? root : root + '\\'
+  const parts = path.slice(root.length).split('\\').filter(Boolean)
+  if (!parts.length) return null
+  parts.pop()
+  return base + parts.join('\\')
+}

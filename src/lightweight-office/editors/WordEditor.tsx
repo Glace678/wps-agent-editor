@@ -362,6 +362,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     load()
     return () => {
       cancelled = true
+      if (initGateTimerRef.current !== null) {
+        window.clearTimeout(initGateTimerRef.current)
+        initGateTimerRef.current = null
+      }
+      clearViewSnapshotTimer()
       const inst = instanceRef.current as {
         __wordToolbarResizeCleanup?: () => void
         __wordToolbarOverflowCleanup?: () => void
@@ -376,9 +381,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         delete inst.__wordFontColorPickerCleanup
       }
       documentBridge.clear()
-      onRegisterSave(null)
     }
-  }, [filePath, onRegisterSave, reloadToken])
+  }, [clearViewSnapshotTimer, filePath, reloadToken])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
   const zoomRef = useRef(zoom)
@@ -680,6 +684,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       }
       onSaveSuccess()
     })
+    return () => onRegisterSave(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
 
   if (error) {

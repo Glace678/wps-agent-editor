@@ -10,7 +10,8 @@ import type {
   WorksheetViewFrozen,
 } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
-import type { Cell, CellMatrix, Context, Sheet } from '@fortune-sheet/core'
+import type { Cell, Context, Sheet } from '@fortune-sheet/core'
+import { authoredCells } from './excel-cell-data'
 import { DEFAULT_OFFICE_FONT_FAMILY } from './system-fonts'
 
 type ExtendedExcelColor = Partial<ExcelColor> & {
@@ -234,23 +235,6 @@ async function loadStyledWorkbook(buffer: ArrayBuffer): Promise<ExcelJS.Workbook
 
 function ensureSheetId(order: number, existing?: string): string {
   return existing && existing.length > 0 ? existing : `sheet_${order}_${Math.random().toString(36).slice(2, 9)}`
-}
-
-/** 灏嗕簩缁?data 鐭╅樀杞洖 Fortune Sheet celldata */
-function matrixToCelldata(data: CellMatrix | undefined): Sheet['celldata'] {
-  if (!data?.length) return []
-  const celldata: NonNullable<Sheet['celldata']> = []
-  for (let r = 0; r < data.length; r++) {
-    const row = data[r]
-    if (!row) continue
-    for (let c = 0; c < row.length; c++) {
-      const cell = row[c]
-      if (cell != null && (cell.v !== undefined || cell.m !== undefined || cell.f)) {
-        celldata.push({ r, c, v: cell })
-      }
-    }
-  }
-  return celldata
 }
 
 function resolveFortuneFontFamily(value: Cell['ff']): string | undefined {
@@ -674,9 +658,7 @@ function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
 export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
   const sheet = sheets[0]
   if (!sheet) return new ArrayBuffer(0)
-  const cells = (sheet.celldata && sheet.celldata.length > 0)
-    ? sheet.celldata
-    : matrixToCelldata(sheet.data)
+  const cells = authoredCells(sheet)
 
   let maxRow = -1
   let maxColumn = -1
@@ -1969,9 +1951,7 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
 
-    const cells = (sheet.celldata && sheet.celldata.length > 0)
-      ? sheet.celldata
-      : matrixToCelldata(sheet.data)
+    const cells = authoredCells(sheet)
 
     let wroteContent = false
     for (const entry of cells || []) {

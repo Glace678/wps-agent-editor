@@ -68,18 +68,22 @@ export function isExcelFontColorPickerTrigger(target: Element) {
 export function normalizeExcelToolbarColor(value: string | null | undefined): string | undefined {
   const color = value?.trim().toLowerCase()
   if (!color) return undefined
-  if (/^#[0-9a-f]{6}$/.test(color)) return color
-  if (/^#[0-9a-f]{3}$/.test(color)) {
-    return `#${[...color.slice(1)].map((channel) => channel.repeat(2)).join('')}`
+  const hex = /^#([a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8})$/.exec(color)
+  if (hex) {
+    const digits = hex[1].length < 5 ? [...hex[1]].map((digit) => digit.repeat(2)).join('') : hex[1]
+    return digits.slice(6) === '00' ? undefined : '#' + digits.slice(0, 6)
   }
-
-  const channels = color.match(/\d+(?:\.\d+)?/g)?.slice(0, 3).map(Number)
-  if (!channels || channels.length !== 3 || channels.some((channel) => !Number.isFinite(channel))) {
-    return undefined
+  const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+)(%)?)?\s*\)$/.exec(color)
+  if (!rgb) return undefined
+  if (rgb[4] !== undefined) {
+    const alpha = Number(rgb[4])
+    if (!Number.isFinite(alpha) || alpha <= 0 || alpha > (rgb[5] ? 100 : 1)) return undefined
   }
-  return `#${channels
-    .map((channel) => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, '0'))
-    .join('')}`
+  const channels = rgb.slice(1, 4).map(Number)
+  if (channels.some((channel) => !Number.isFinite(channel))) return undefined
+  return '#' + channels.map((channel) =>
+    Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, '0'),
+  ).join('')
 }
 
 export function getExcelFontColorCommand(target: Element): ExcelFontColorCommand | null {

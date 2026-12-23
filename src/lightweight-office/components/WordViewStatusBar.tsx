@@ -233,6 +233,7 @@ export function WordViewStatusBar({
   const expectedPercentRef = useRef<number | null>(null)
   const applyFitRef = useRef<(choice: FitZoomChoice) => void>(() => {})
   const sliderFrameRef = useRef<number | null>(null)
+  const pendingSliderIndex = useRef(0)
   const [menuOpen, setMenuOpen] = useState(false)
   const [zoomChoice, setZoomChoice] = useState<ZoomChoice>(() => fixedChoice(percent))
   const [customPercent, setCustomPercent] = useState(String(percent))
@@ -490,11 +491,11 @@ export function WordViewStatusBar({
             aria-label={t('wordLayout.displayScale')}
             aria-valuetext={`${percent}%`}
             onChange={(event) => {
-              const index = Number(event.target.value)
+              pendingSliderIndex.current = Number(event.target.value)
               if (sliderFrameRef.current !== null) return
               sliderFrameRef.current = requestAnimationFrame(() => {
                 sliderFrameRef.current = null
-                applyPercent(ZOOM_SLIDER_VALUES[index] ?? 100)
+                applyPercent(ZOOM_SLIDER_VALUES[pendingSliderIndex.current] ?? 100)
               })
             }}
           />

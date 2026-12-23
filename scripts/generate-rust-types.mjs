@@ -23,7 +23,7 @@ const EXPECTED_DTOS = new Set([
   'ChatMessage', 'ChatRole',
   'CollaborationMode',
   'CodeRunResult', 'CodexImportFailure', 'CodexImportResult', 'CommandSuccess',
-  'ConversationMessage', 'ConversationRecord', 'ConversationSaveRequest',
+  'ConversationAttachment', 'ConversationMessage', 'ConversationRecord', 'ConversationSaveRequest',
   'ConversationSource', 'ConversationSummary', 'CustomProviderConfig', 'DebugBreakpoint',
   'DebugCommand', 'DebugStartResult', 'DependencyStatus', 'ErrorCode', 'ExecutedToolCall',
   'FileDialogKind', 'FileEntry', 'FileOperationResult', 'FileSessionSaveRequest',

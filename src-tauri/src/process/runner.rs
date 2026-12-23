@@ -383,9 +383,7 @@ pub(crate) fn bundled_esbuild_path() -> PathBuf {
 /// directory tree (the executable's directory or its parent — the same two
 /// roots searched by the bundled-path fallback below). wps_01 N-11.
 fn esbuild_override_is_contained(candidate: &Path) -> std::io::Result<bool> {
-    let Some(executable) = std::env::current_exe().ok() else {
-        return Ok(false);
-    };
+    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
     let Some(app_dir) = executable.parent() else {
         return Ok(false);
     };

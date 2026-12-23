@@ -22,12 +22,16 @@ export function inferBlockAlign(
   const first = lines[0]
   let leftHits = 0
   let rightHits = 0
+  let centerHits = 0
   for (const line of lines.slice(1)) {
     const leftDelta = Math.abs(line.x - first.x) * pageWidth
     const rightDelta = Math.abs((line.x + line.width) - (first.x + first.width)) * pageWidth
+    const centerDelta = Math.abs((line.x + line.width / 2) - (first.x + first.width / 2)) * pageWidth
+    if (centerDelta <= tolerance * (line.fontSize ?? 12) * 2) centerHits += 1
     if (leftDelta <= tolerance * (line.fontSize ?? 12) * 2) leftHits += 1
     if (rightDelta <= tolerance * (line.fontSize ?? 12) * 2) rightHits += 1
   }
+  if (centerHits > Math.max(leftHits, rightHits) && centerHits >= lines.length - 2) return 'center'
   if (rightHits > leftHits && rightHits >= lines.length - 2) return 'right'
   if (leftHits >= lines.length - 2) return 'left'
   return 'left'
@@ -40,6 +44,12 @@ export function textParagraphs(
   pageHeight: number,
   blockAlign?: PdfTextAlign,
 ): PdfTextParagraph[] {
+  const align = blockAlign ?? inferBlockAlign(lines, pageWidth)
+  const anchor = (line: PdfTextLine) => {
+    if (align === 'right') return line.x + line.width
+    if (align === 'center') return line.x + line.width / 2
+    return line.x
+  }
   const groups: PdfTextLine[][] = []
   for (const line of lines) {
     const group = groups.at(-1)
@@ -47,13 +57,13 @@ export function textParagraphs(
     const fontSize = line.fontSize ?? 12
     const baseline = (item: PdfTextLine) => item.y * pageHeight + (item.baseline ?? 0)
     const advance = previous ? baseline(line) - baseline(previous) : 0
-    const leftDelta = previous ? Math.abs(line.x - previous.x) * pageWidth : 0
+    const anchorDelta = previous ? Math.abs(anchor(line) - anchor(previous)) * pageWidth : 0
     const sameStyle = previous && previous.fontFamily === line.fontFamily
       && Math.abs((previous.fontSize ?? 12) - fontSize) <= 0.15
       && previous.fontBold === line.fontBold && previous.fontItalic === line.fontItalic
       && previous.color === line.color
     // The first line may be indented. Later lines should share a left edge.
-    const aligned = group && leftDelta <= fontSize * (group.length === 1 ? 3 : 0.25)
+    const aligned = group && anchorDelta <= fontSize * (align === 'left' && group.length === 1 ? 3 : 0.25)
     const overlaps = previous && Math.min(previous.x + previous.width, line.x + line.width)
       > Math.max(previous.x, line.x)
     const previousAdvance = group && group.length > 1
@@ -87,8 +97,8 @@ export function textParagraphs(
       lineHeight: group.length > 1
         ? ((last.y - first.y) * pageHeight + (last.baseline ?? 0) - (first.baseline ?? 0)) / (group.length - 1)
         : undefined,
-      firstLineIndent: (first.x - x) * pageWidth,
-      align: blockAlign ?? 'left',
+      firstLineIndent: align === 'left' ? (first.x - x) * pageWidth : 0,
+      align,
       lines: group,
     }
   })

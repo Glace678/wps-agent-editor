@@ -43,9 +43,13 @@ export interface ChatMessage {
   id?: string
   timestamp?: number
   attachments?: AgentAttachment[]
+  /** Display-only history, never grants access to an old file. */
+  attachmentPreviews?: Array<Pick<AgentAttachment, 'name' | 'path'>>
   cacheUsage?: AgentCacheUsage
   /** Renderer-only correlation key while an assistant response is streaming. */
   streamingRunId?: string
+  /** Owning run of this transient invocation; never persisted. */
+  streamingOwnerRunId?: string
 }
 
 /** Provider-reported prompt-cache usage. A rate is never estimated as measured. */

@@ -45,7 +45,7 @@ impl WindowGuard {
     /// Begin a quit flow. Returns false if one is already armed (a duplicate
     /// menu/shortcut invocation — ignore).
     pub(crate) fn arm_quit(&mut self, windows: usize) -> bool {
-        if self.quit.armed {
+        if windows == 0 || self.quit.armed {
             return false;
         }
         self.quit.armed = true;
@@ -106,6 +106,15 @@ mod tests {
         guard.mark_close_confirmed("main");
         assert!(guard.take_close_allowed("main"));
         assert!(!guard.take_close_allowed("main"));
+    }
+
+    #[test]
+    fn empty_window_set_does_not_arm_quit() {
+        let mut guard = WindowGuard::default();
+        assert!(!guard.arm_quit(0));
+        assert!(!guard.quit_completely_unanswered());
+        assert!(guard.arm_quit(1));
+        assert!(guard.confirm_quit());
     }
 
     #[test]

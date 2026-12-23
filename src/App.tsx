@@ -1,3 +1,4 @@
+import { parentDirectory } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
 import { useEffect, useState } from 'react'
@@ -251,8 +252,7 @@ export default function App() {
       const recent = await desktopApi.files.getRecent()
       setRecentFiles(recent)
       // 同步文件树到该文件所在目录，便于继续浏览
-      const sep = desktopApi.app.platform === 'win32' ? '\\' : '/'
-      const dir = filePath.split(/[/\\]/).slice(0, -1).join(sep)
+      const dir = parentDirectory(filePath, desktopApi.app.platform === 'win32')
       // A file-dialog grant authorizes the selected file, not its parent.
       // Keep the existing tree unless that directory already has its own grant.
       if (dir && desktopApi.files.getGrantId(dir)) {

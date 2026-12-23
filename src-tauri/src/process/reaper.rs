@@ -220,7 +220,7 @@ pub fn bind_pid(_pid: u32) {}
 /// reuse-proof paradigm is pidfd + identity verification, used by the update
 /// rollback path in `update_health.rs`.
 pub async fn terminate_process_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
+    let Some(pid) = pid.filter(|pid| *pid > 1) else {
         return;
     };
     #[cfg(unix)]
@@ -252,7 +252,7 @@ pub async fn terminate_process_tree(pid: Option<u32>) {
 /// debugger) that have no async runtime available. Same semantics as
 /// [`terminate_process_tree`].
 pub fn terminate_process_tree_sync(pid: Option<u32>) {
-    let Some(pid) = pid else {
+    let Some(pid) = pid.filter(|pid| *pid > 1) else {
         return;
     };
     #[cfg(unix)]

@@ -13,6 +13,7 @@ import type {
 } from './mupdf-protocol'
 
 interface PendingRequest {
+  mutation: boolean
   documentId: string
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -83,11 +84,9 @@ export class MuPdfWorkerClient {
       // No live requester: this is a late response. For a timed-out mutation
       // deliver it for reconciliation instead of silently dropping it
       // (wps_04 F6).
-      if (
-        response.ok
-        && this.timedOutMutations.get(response.requestId) === response.documentId
-      ) {
+      if (this.timedOutMutations.get(response.requestId) === response.documentId) {
         this.timedOutMutations.delete(response.requestId)
+        if (!response.ok) return
         const late: LateMutation = {
           requestId: response.requestId,
           result: response.result as PdfMutationResult,
@@ -153,7 +152,10 @@ export class MuPdfWorkerClient {
   ): void {
     if (this.degraded) return
     this.degraded = true
-    for (const pending of this.pending.values()) pending.reject(error)
+    for (const [id, pending] of this.pending) {
+      if (pending.mutation) this.timedOutMutations.set(id, pending.documentId)
+      pending.reject(error)
+    }
     this.pending.clear()
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
@@ -198,6 +200,7 @@ export class MuPdfWorkerClient {
     const payload = { ...request, requestId, documentId: this.documentId } as PdfWorkerRequest
     return new Promise<TResult>((resolve, reject) => {
       this.pending.set(requestId, {
+        mutation,
         documentId: this.documentId,
         resolve: resolve as (value: unknown) => void,
         reject,

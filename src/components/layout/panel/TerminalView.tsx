@@ -91,6 +91,7 @@ export function TerminalView({ active }: { active: boolean }) {
       status: 'starting',
     }
     initializedRef.current = true
+    sessionsRef.current = [...sessionsRef.current, session]
     setSessions((current) => [...current, session])
     setActiveSessionId(session.id)
   }, [])
@@ -178,6 +179,7 @@ export function TerminalView({ active }: { active: boolean }) {
             : item))
           if (activeSessionIdRef.current === session.id) {
             requestAnimationFrame(() => {
+              if (closedSessionIdsRef.current.has(session.id) || activeSessionIdRef.current !== session.id) return
               fitAddon.fit()
               terminal.focus()
             })
@@ -209,7 +211,8 @@ export function TerminalView({ active }: { active: boolean }) {
     if (!active || !activeSessionId) return
     const runtime = runtimesRef.current.get(activeSessionId)
     if (!runtime) return
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+      if (closedSessionIdsRef.current.has(activeSessionId) || activeSessionIdRef.current !== activeSessionId) return
       runtime.fitAddon.fit()
       runtime.terminal.focus()
       void desktopApi.process.terminalResize(
@@ -218,6 +221,7 @@ export function TerminalView({ active }: { active: boolean }) {
         runtime.terminal.rows,
       ).catch(() => undefined)
     })
+    return () => cancelAnimationFrame(frame)
   }, [active, activeSessionId, sessions])
 
   useEffect(() => {

@@ -1,3 +1,4 @@
+import { normalizeExcelToolbarColor } from '../utils/excel-color'
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 
@@ -96,19 +97,14 @@ export function rgbToHex(rgb: RGB): string {
 }
 
 export function hexToRgb(hex: string): RGB | null {
-  const cleaned = hex.trim().replace(/^#/, '')
-  if (cleaned.length === 3) {
-    const r = Number.parseInt(cleaned[0] + cleaned[0], 16)
-    const g = Number.parseInt(cleaned[1] + cleaned[1], 16)
-    const b = Number.parseInt(cleaned[2] + cleaned[2], 16)
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return { r, g, b }
-  } else if (cleaned.length === 6) {
-    const r = Number.parseInt(cleaned.slice(0, 2), 16)
-    const g = Number.parseInt(cleaned.slice(2, 4), 16)
-    const b = Number.parseInt(cleaned.slice(4, 6), 16)
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return { r, g, b }
+  const value = hex.trim()
+  const color = normalizeExcelToolbarColor(/^[a-f\d]{3,8}$/i.test(value) ? '#' + value : value)
+  if (!color) return null
+  return {
+    r: Number.parseInt(color.slice(1, 3), 16),
+    g: Number.parseInt(color.slice(3, 5), 16),
+    b: Number.parseInt(color.slice(5, 7), 16),
   }
-  return null
 }
 
 const WHEEL_SIZE = 148

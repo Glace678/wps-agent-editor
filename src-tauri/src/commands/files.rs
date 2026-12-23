@@ -128,14 +128,18 @@ pub async fn files_open_external(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            AppError::new(
-                "open-failed",
-                format!("Failed to open the file with its system application: {error}"),
-            )
-        })?;
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|error| {
+        AppError::new(
+            "open-failed",
+            format!("Failed to open the file with its system application: {error}"),
+        )
+    })?;
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = child.wait().await {
+            log::warn!("Could not reap desktop opener: {error}");
+        }
+    });
     let recent = if writable {
         state.files.recent.add(&file, writable).await?
     } else {

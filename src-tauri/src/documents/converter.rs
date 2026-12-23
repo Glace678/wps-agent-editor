@@ -1087,8 +1087,16 @@ async fn run_process(
     output_path: Option<&Path>,
 ) -> std::io::Result<ProcessResult> {
     let mut command = Command::new(executable);
+    command.args(args);
+    run_bounded_command(command, timeout, output_path).await
+}
+
+async fn run_bounded_command(
+    mut command: Command,
+    timeout: Duration,
+    output_path: Option<&Path>,
+) -> std::io::Result<ProcessResult> {
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1177,9 +1185,19 @@ async fn join_capture(task: Option<JoinHandle<CapturedOutput>>) -> CapturedOutpu
 }
 
 async fn command_version(executable: &Path, args: &[OsString]) -> Option<String> {
-    let result = run_process(executable, args, Duration::from_secs(3), None)
-        .await
-        .ok()?;
+    let mut command = Command::new(executable);
+    command.args(args);
+    read_command_version(command).await
+}
+
+async fn read_command_version(command: Command) -> Option<String> {
+    let result = match run_bounded_command(command, Duration::from_secs(3), None).await {
+        Ok(result) => result,
+        Err(error) => {
+            log::debug!("Converter version probe could not start: {error}");
+            return None;
+        }
+    };
     if result.timed_out || !result.status.is_some_and(|status| status.success()) {
         return None;
     }
@@ -1438,20 +1456,15 @@ fn find_descendant(
 
 #[cfg(windows)]
 async fn file_product_version(powershell: &Path, path: &Path) -> Option<String> {
-    let escaped_path = path.to_string_lossy().replace('\'', "''");
-    command_version(
-        powershell,
-        &[
-            OsString::from("-NoLogo"),
-            OsString::from("-NoProfile"),
-            OsString::from("-NonInteractive"),
-            OsString::from("-Command"),
-            OsString::from(format!(
-                "(Get-Item -LiteralPath '{escaped_path}').VersionInfo.ProductVersion"
-            )),
-        ],
-    )
-    .await
+    let mut command = Command::new(powershell);
+    command.env("WAE_VERSION_PROBE_PATH", path).args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "(Get-Item -LiteralPath $env:WAE_VERSION_PROBE_PATH).VersionInfo.ProductVersion",
+    ]);
+    read_command_version(command).await
 }
 
 #[cfg(windows)]

@@ -48,6 +48,10 @@ export class AppError extends Error implements AppErrorData {
       }, error.cause)
     }
 
+    if (error instanceof Error && !('code' in error) && !('messageKey' in error)) {
+      return new AppError({ code: 'invoke-failed', message: error.message, command }, error)
+    }
+
     const parsed = typeof error === 'string' ? parseSerializedError(error) : error
     if (isRecord(parsed)) {
       // Backend codes belong to the generated union (codes::ALL); the value
@@ -70,9 +74,6 @@ export class AppError extends Error implements AppErrorData {
       }, error)
     }
 
-    if (error instanceof Error) {
-      return new AppError({ code: 'invoke-failed', message: error.message, command }, error)
-    }
 
     return new AppError({
       code: 'invoke-failed',

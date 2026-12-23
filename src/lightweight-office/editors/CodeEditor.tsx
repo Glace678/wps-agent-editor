@@ -501,6 +501,8 @@ export function CodeEditor({
   debugCommandRef.current = debugCommand
 
   useEffect(() => {
+    let cursorTimer: number | undefined
+    setAgentCursor(null)
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
       if (event.engine !== 'monaco' || event.type !== 'cursor-moved' || !event.position?.line || !event.position.column) return
       const editor = editorRef.current
@@ -511,10 +513,14 @@ export function CodeEditor({
       })
       if (!visible) return
       setAgentCursor({ x: visible.left, y: visible.top, label: event.agentName || 'Agent' })
-      window.setTimeout(() => setAgentCursor(null), 1800)
+      window.clearTimeout(cursorTimer)
+      cursorTimer = window.setTimeout(() => setAgentCursor(null), 1800)
     })
-    return unsubscribe
-  }, [])
+    return () => {
+      unsubscribe()
+      window.clearTimeout(cursorTimer)
+    }
+  }, [filePath])
 
   useEffect(() => {
     configureMonaco()

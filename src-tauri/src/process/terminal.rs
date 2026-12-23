@@ -119,9 +119,61 @@ fn orphan_marker_path(window: &WebviewWindow, label: &str, id: &str) -> Option<P
 }
 
 #[cfg(unix)]
-fn record_orphan_marker(marker: &PathBuf, group_leader: i32) {
-    let payload = serde_json::json!({ "pgid": group_leader }).to_string();
-    let _ = std::fs::write(marker, payload);
+fn marker_group(value: &serde_json::Value) -> Option<i32> {
+    let group = value.get("pgid")?.as_i64()?;
+    if !(2..=i64::from(i32::MAX)).contains(&group) {
+        return None;
+    }
+    Some(group as i32)
+}
+
+// Match the recorded process incarnation, not just a potentially recycled PID.
+// Keep the numeric id out of any shell and use the system ps on both Unix targets.
+#[cfg(unix)]
+fn group_start_stamp(group: i32) -> Option<String> {
+    if group <= 1 || unsafe { libc::getpgid(group) } != group {
+        return None;
+    }
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &group.to_string(), "-o", "lstart="])
+        .env("LC_ALL", "C")
+        .output();
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        _ => return None,
+    };
+    let stamp = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!stamp.is_empty()).then_some(stamp)
+}
+
+#[cfg(unix)]
+fn record_orphan_marker(marker: &std::path::Path, group_leader: i32) {
+    if let Some(started) = group_start_stamp(group_leader) {
+        let payload = serde_json::json!({ "pgid": group_leader, "started": started });
+        if let Err(error) = std::fs::write(marker, payload.to_string()) {
+            log::debug!("Could not persist terminal process marker: {error}");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_recorded_group(path: &std::path::Path) {
+    let Ok(content) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&content) else {
+        return;
+    };
+    let Some(group) = marker_group(&value) else {
+        return;
+    };
+    let Some(expected) = value.get("started").and_then(|stamp| stamp.as_str()) else {
+        return;
+    };
+    if group_start_stamp(group).as_deref() == Some(expected) {
+        // Only a positive, validated group leader can reach the group signal.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
 }
 
 fn clear_orphan_marker(session: &TerminalSession) {
@@ -143,23 +195,11 @@ pub fn reap_orphan_sessions(app: &tauri::AppHandle) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(group) = value.get("pgid").and_then(|value| value.as_i64()) {
-                    if let Ok(group) = i32::try_from(group) {
-                        #[cfg(unix)]
-                        unsafe {
-                            libc::kill(-group, libc::SIGKILL);
-                        }
-                        // On Windows the killing is handled through the
-                        // kill-on-close job object; the marker is still cleared.
-                        #[cfg(not(unix))]
-                        let _ = group;
-                    }
-                }
-            }
+        #[cfg(unix)]
+        reap_recorded_group(&path);
+        if let Err(error) = std::fs::remove_file(&path) {
+            log::debug!("Could not remove stale terminal marker: {error}");
         }
-        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -582,17 +622,7 @@ fn spawn_reader(
                     break 'read;
                 }
             }
-            if !session.stopping.swap(true, Ordering::SeqCst) {
-                reaper::terminate_process_tree_sync(session.pid);
-                let _ = session.child.lock().kill();
-            }
-            let code = session
-                .child
-                .lock()
-                .try_wait()
-                .ok()
-                .flatten()
-                .map(|status| status.exit_code());
+            let code = terminate_session_child(&session);
             sessions()
                 .lock()
                 .remove(&key(&session.window_label, &session.id));
@@ -652,12 +682,38 @@ fn ensure_reaper() {
 }
 
 fn stop_session(session: &TerminalSession) {
-    if session.stopping.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    reaper::terminate_process_tree_sync(session.pid);
-    let _ = session.child.lock().kill();
+    terminate_session_child(session);
     clear_orphan_marker(session);
+}
+
+fn terminate_session_child(session: &TerminalSession) -> Option<u32> {
+    let mut child = session.child.lock();
+    let first = !session.stopping.swap(true, Ordering::SeqCst);
+    match child.try_wait() {
+        Ok(Some(status)) => return Some(status.exit_code()),
+        Err(error) => log::debug!("PTY exit status not ready: {error}"),
+        Ok(None) => {}
+    }
+    if first {
+        reaper::terminate_process_tree_sync(session.pid);
+    }
+    if let Err(error) = child.kill() {
+        log::debug!("Could not stop PTY child: {error}");
+        return match child.try_wait() {
+            Ok(status) => status.map(|status| status.exit_code()),
+            Err(error) => {
+                log::warn!("Could not query PTY exit status: {error}");
+                None
+            }
+        };
+    }
+    match child.wait() {
+        Ok(status) => Some(status.exit_code()),
+        Err(error) => {
+            log::warn!("Could not reap PTY child: {error}");
+            None
+        }
+    }
 }
 
 fn emit_output(session: &TerminalSession, text: &str) {
@@ -683,6 +739,15 @@ fn emit_exit(session: &TerminalSession, code: Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_marker_accepts_only_specific_positive_groups() {
+        for group in [-9_i64, -1, 0, 1, i64::MAX] {
+            assert_eq!(marker_group(&serde_json::json!({ "pgid": group })), None);
+        }
+        assert_eq!(marker_group(&serde_json::json!({ "pgid": 42 })), Some(42));
+    }
 
     #[test]
     fn validates_session_ids() {

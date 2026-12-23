@@ -18,6 +18,7 @@ export function AgentMessageList({
     <>
       {messages.map((msg, i) => {
         const isUser = msg.role === 'user'
+        const attachments = msg.attachments ?? msg.attachmentPreviews
         // wps_09 A-3: key on the stable message id, which is minted once at
         // creation and carried through stream completion. Streaming frames
         // mutate the same object, and completion preserves the id, so the
@@ -60,9 +61,9 @@ export function AgentMessageList({
               )}
 
               {/* Attachments within message */}
-              {msg.attachments && msg.attachments.length > 0 && (
+              {attachments && attachments.length > 0 && (
                 <div className={cn('flex flex-wrap gap-1.5', msg.content && 'mt-2')}>
-                  {msg.attachments.map((attachment) => (
+                  {attachments.map((attachment) => (
                     <span
                       key={attachment.path}
                       className={cn(
@@ -85,7 +86,7 @@ export function AgentMessageList({
                   only available signal. Once the wire message carries structured
                   tool metadata, switch this to `msg.toolCalls?.length`
                   (review §07-26B). */}
-              {!isUser && msg.content.includes('```tool') && (
+              {!isUser && msg.content?.includes('```tool') && (
                 <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
                   <Wrench className="h-3 w-3 text-amber-500" />
                   <span>{t('agentUi.documentOperationExecuted')}</span>

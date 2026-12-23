@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict'
+import { mock } from 'node:test'
+import { JSDOM } from 'jsdom'
+import ExcelJS from 'exceljs'
+import { normalizeExcelToolbarColor } from '../src/lightweight-office/utils/excel-color.ts'
+import { hexToRgb } from '../src/lightweight-office/components/ExcelCircularColorPicker.tsx'
+import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty.ts'
+import { sheetsToXlsxBuffer, sheetsToCsvBuffer } from '../src/lightweight-office/utils/xlsx-convert.ts'
+import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header.ts'
+import { inferBlockAlign, textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs.ts'
+import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
+import { parentDirectory } from '../src/lib/path.ts'
+import { useAgentStore } from '../src/stores/agent.store.ts'
+import { AppError } from '../src/platform/app-error.ts'
+import { documentBridge } from '../src/lightweight-office/agent/document-bridge.ts'
+import { insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
+import { serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
+
+function inputColorsAndPaths() {
+  assert.equal(normalizeExcelToolbarColor('#1a2b3c80'), '#1a2b3c')
+  assert.equal(normalizeExcelToolbarColor('#abc0'), undefined)
+  assert.equal(normalizeExcelToolbarColor('rgba(0, 0, 0, 0)'), undefined)
+  assert.equal(normalizeExcelToolbarColor('rgb(1, 16, 255)'), '#0110ff')
+  assert.equal(normalizeExcelToolbarColor('name1tag2tag3'), undefined)
+  assert.deepEqual(hexToRgb('rgb(1, 16, 255)'), { r: 1, g: 16, b: 255 })
+  assert.equal(parentDirectory('C:\\a.txt', true), 'C:\\')
+  assert.equal(parentDirectory('D:/Users/', true), 'D:\\')
+  assert.equal(parentDirectory('D:\\', true), null)
+  assert.equal(parentDirectory('\\\\server\\share\\item.txt', true), '\\\\server\\share\\')
+  assert.equal(parentDirectory('\\\\server\\share', true), null)
+  assert.equal(parentDirectory('/item.txt', false), '/')
+  assert.equal(parentDirectory('/', false), null)
+  const nativeError = new Error('local error')
+  assert.equal(AppError.from(nativeError).cause, nativeError)
+  const tagged = Object.assign(new Error('tagged'), { code: 'invalid-path' })
+  assert.equal(AppError.from(tagged).code, 'invalid-path')
+}
+
+async function workbook() {
+  const stale = [{ r: 0, c: 0, v: { v: 'old' } }]
+  const sheet = { name: 'Pulse', id: 's', celldata: stale, data: [[
+    { v: 'current' }, { bg: '#123456' }, { ps: { value: 'note' } },
+    { ct: { t: 'inlineStr', s: [{ v: 'rich' }] } },
+  ]] }
+  assert.notEqual(fingerprintExcelSheets([sheet]), fingerprintExcelSheets([{ ...sheet, data: undefined }]))
+  assert.equal(fingerprintExcelSheets([{ ...sheet, data: undefined, celldata: [null, ...stale] }]),
+    fingerprintExcelSheets([{ ...sheet, data: undefined }]))
+  assert.equal(fingerprintExcelSheets([{ ...sheet, data: [] }]),
+    fingerprintExcelSheets([{ ...sheet, data: undefined, celldata: [] }]))
+  const csv = new TextDecoder().decode(sheetsToCsvBuffer([sheet]))
+  assert.match(csv, /^current/)
+  assert.doesNotMatch(csv, /old/)
+  const exportFile = new ExcelJS.Workbook()
+  await exportFile.xlsx.load(await sheetsToXlsxBuffer([sheet]))
+  const ws = exportFile.worksheets[0]
+  assert.equal(ws.getCell('A1').value, 'current')
+  assert.equal(ws.getCell('B1').fill.fgColor.argb, 'FF123456')
+  assert.ok(JSON.stringify(ws.getCell('C1').note).includes('note'))
+  assert.equal(ws.getCell('D1').value.richText[0].text, 'rich')
+}
+
+function imageHeadersAndLayout() {
+  const buffer = new Uint8Array(32)
+  const png = buffer.subarray(5, 29)
+  png.set([73, 72, 68, 82], 12)
+  new DataView(png.buffer, png.byteOffset).setUint32(16, 0x80000001)
+  new DataView(png.buffer, png.byteOffset).setUint32(20, 18)
+  assert.deepEqual(readImageHeaderDimensions(png, 'image/png'), { width: 2147483649, height: 18 })
+  const jpeg = Uint8Array.of(255,216,255,255,208,255,1,255,192,0,11,8,0,17,0,23,1,1,17,0)
+  assert.deepEqual(readImageHeaderDimensions(jpeg, 'image/jpeg'), { width: 23, height: 17 })
+  assert.equal(readImageHeaderDimensions(jpeg.slice(0, 12), 'image/jpeg'), null)
+  for (const align of ['right', 'center']) {
+    const width = [0.2, 0.6, 0.4]
+    const lines = width.map((w, i) => ({
+      x: align === 'right' ? 0.9 - w : 0.55 - w / 2, width: w,
+      y: 0.2 + i * 0.015, height: 0.012, fontSize: 12, text: 'line',
+    }))
+    assert.equal(inferBlockAlign(lines, 700), align)
+    const groups = textParagraphs(lines, 700, 1000, align)
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].firstLineIndent, 0)
+  }
+}
+
+async function latePdfWrites() {
+  let worker
+  const previousWorker = globalThis.Worker
+  globalThis.Worker = class extends EventTarget {
+    requests = []
+    constructor() { super(); worker = this }
+    postMessage(message) { this.requests.push(message) }
+    terminate() {}
+  }
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const client = new MuPdfWorkerClient('test-pdf')
+  try {
+    const observed = []
+    client.onLateMutation((event) => observed.push(event.requestId))
+    const queued = Promise.allSettled([client.extractText(), client.deleteAnnotation('a'), client.deleteAnnotation('b')])
+    mock.timers.tick(120_000)
+    assert.deepEqual((await queued).map((r) => r.status), ['rejected','rejected','rejected'])
+    for (const req of worker.requests) {
+      worker.dispatchEvent(new MessageEvent('message', { data: {
+        requestId: req.requestId, documentId: 'test-pdf', ok: true, result: {},
+      }}))
+    }
+    assert.deepEqual(observed, worker.requests.slice(1).map((r) => r.requestId))
+  } finally {
+    client.dispose()
+    mock.timers.reset()
+    if (previousWorker === undefined) delete globalThis.Worker
+    else globalThis.Worker = previousWorker
+  }
+}
+
+function scopedStreams() {
+  const s = useAgentStore.getState()
+  s.appendAssistantStream('agent', 'one', 'first-run', 'A')
+  s.appendAssistantStream('agent', 'two', 'first-run', 'B')
+  s.appendAssistantStream('agent', 'three', 'other-run', 'C')
+  s.completeAssistantStream('agent', 'first-run', { role: 'assistant', content: 'done' })
+  s.settleStreamingMessages('first-run', 'cancelled')
+  const history = useAgentStore.getState().messages.agent
+  assert.deepEqual(history.map((m) => [m.content, m.streamingRunId]),
+    [['A', undefined], ['done', undefined], ['C', 'three']])
+  s.settleStreamingMessages(null, 'error')
+  assert.equal(useAgentStore.getState().messages.agent[2].streamingRunId, undefined)
+}
+
+async function documentSwitches() {
+  documentBridge.setWord(null, 'a.docx')
+  assert.equal((await documentBridge.execute({ action: 'insertText', text: 'not applied' })).success, false)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 1)
+  const pending = documentBridge.execute({ action: 'appendParagraph', text: 'old' })
+  documentBridge.setPlainText('new', 'b.txt', 'system')
+  assert.equal((await pending).success, false)
+  assert.equal(documentBridge.getState().plainText, 'new')
+  assert.equal(documentBridge.getState().revision, 0)
+  documentBridge.clear()
+}
+
+function tableInsertion() {
+  const dom = new JSDOM('<table data-notepad-table-index="4" data-user-id="u"><thead><tr><th colspan="3">h</th></tr></thead><tbody><tr><td rowspan="2" colspan="2">a</td><td>b</td></tr><tr><td>c</td></tr><tr><td>d</td><td>e</td><td>f</td></tr></tbody></table>')
+  const names = ['document','HTMLTableSectionElement','HTMLTableRowElement','HTMLTableColElement','HTMLElement','Node']
+  const oldGlobals = new Map(names.map((key) => [key, globalThis[key]]))
+  try {
+    for (const name of names) globalThis[name] = dom.window[name]
+    const table = document.querySelector('table')
+    const body = table.tBodies[0]
+    const spanning = body.rows[0].cells[0]
+    assert.equal(insertTableRowAfter(body.rows[0]).cells.length, 1)
+    assert.equal(spanning.rowSpan, 3)
+    assert.equal(insertTableRowAfter(body.rows[2]).cells.length, 3)
+    assert.equal(insertTableRowAfter(table.tHead.rows[0]).cells.length, 3)
+    const serialized = serializeTableElement(table)
+    assert.doesNotMatch(serialized, /data-notepad-/)
+    assert.match(serialized, /data-user-id="u"/)
+  } finally {
+    for (const [name, value] of oldGlobals) {
+      if (value === undefined) delete globalThis[name]
+      else globalThis[name] = value
+    }
+    dom.window.close()
+  }
+}
+
+inputColorsAndPaths()
+await workbook()
+imageHeadersAndLayout()
+await latePdfWrites()
+scopedStreams()
+await documentSwitches()
+tableInsertion()
+console.log('Editor state, persistence and lifecycle regressions passed')

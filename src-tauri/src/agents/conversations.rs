@@ -31,6 +31,16 @@ pub enum ConversationSource {
     Codex,
 }
 
+/// Display-only history. Never persist access grants, credentials or the file contents.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationAttachment {
+    pub name: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
@@ -38,6 +48,9 @@ pub enum ConversationSource {
 pub struct ConversationMessage {
     pub role: ChatRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub attachments: Option<Vec<ConversationAttachment>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub timestamp: Option<u64>,
@@ -179,6 +192,18 @@ impl ConversationStore {
         home_dir: &Path,
         notices: RecoveryNotices,
     ) -> AppResult<Self> {
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".codex"));
+        Self::with_codex_home(root, codex_home, notices)
+    }
+
+    fn with_codex_home(
+        root: PathBuf,
+        codex_home: PathBuf,
+        notices: RecoveryNotices,
+    ) -> AppResult<Self> {
         fs::create_dir_all(&root)?;
         let index_path = root.join("index.json");
         let index: ConversationIndex =
@@ -212,10 +237,6 @@ impl ConversationStore {
                 ),
             );
         }
-        let codex_home = std::env::var_os("CODEX_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir.join(".codex"));
         Ok(Self {
             root: Arc::new(root),
             index_path: Arc::new(index_path),
@@ -270,9 +291,13 @@ impl ConversationStore {
         // Hold the composite write lock across the record + summary + index update
         // so a concurrent delete cannot interleave and resurrect the record.
         let _gate = self.write_gate.lock();
-        request
-            .messages
-            .retain(|message| !message.content.trim().is_empty());
+        request.messages.retain(|message| {
+            !message.content.trim().is_empty()
+                || message
+                    .attachments
+                    .as_ref()
+                    .is_some_and(|items| !items.is_empty())
+        });
         let now = unix_millis();
         let existing = self
             .summaries
@@ -736,6 +761,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
             let role = parse_portable_role(payload.get("role")?.as_str()?)?;
             let content = extract_content(payload.get("content")?);
             (!content.trim().is_empty()).then_some(ConversationMessage {
+                attachments: None,
                 role,
                 content,
                 timestamp: None,
@@ -744,6 +770,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
         "agent_message" => {
             let content = extract_content(payload.get("content")?);
             (!content.trim().is_empty()).then_some(ConversationMessage {
+                attachments: None,
                 role: ChatRole::Assistant,
                 content,
                 timestamp: None,
@@ -761,6 +788,7 @@ fn event_message(payload: &Value) -> Option<ConversationMessage> {
     };
     let content = payload.get("message").and_then(Value::as_str)?.to_owned();
     (!content.trim().is_empty()).then_some(ConversationMessage {
+        attachments: None,
         role,
         content,
         timestamp: None,
@@ -1011,13 +1039,45 @@ mod tests {
             ),
         )
         .unwrap();
-        let store = ConversationStore::new(temp.path().join("data"), &home).unwrap();
+        // Always use this disposable fixture, even when a host exports CODEX_HOME.
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
         let first = store.import_codex().unwrap();
         assert_eq!(first.imported, 1);
         assert_eq!(store.get(id).unwrap().messages.len(), 1);
         let second = store.import_codex().unwrap();
         assert_eq!(second.skipped, 1);
         assert_eq!(second.imported, 0);
+    }
+
+    #[test]
+    fn attachment_only_history_survives_restart_without_grant_or_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("history");
+        let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+        let request: ConversationSaveRequest = serde_json::from_value(serde_json::json!({
+            "id": "attachment-only", "messages": [{
+                "role": "user", "content": "", "attachments": [
+                    { "name": "notes.txt", "path": "notes.txt", "grantId": "not-a-persistent-grant" }
+                ]
+            }]
+        })).unwrap();
+        store.save(request).unwrap();
+        drop(store);
+        let record = ConversationStore::new(root, temp.path())
+            .unwrap()
+            .get("attachment-only")
+            .unwrap();
+        assert_eq!(record.messages.len(), 1);
+        let message = &record.messages[0];
+        assert_eq!(message.attachments.as_ref().unwrap()[0].name, "notes.txt");
+        let serialized = serde_json::to_string(message).unwrap();
+        assert!(!serialized.contains("grantId"));
+        assert!(!serialized.contains("not-a-persistent-grant"));
     }
 
     #[test]
@@ -1049,6 +1109,7 @@ mod tests {
                 conversation: ConversationRecord {
                     summary,
                     messages: vec![ConversationMessage {
+                        attachments: None,
                         role: ChatRole::User,
                         content: "hello".into(),
                         timestamp: None,

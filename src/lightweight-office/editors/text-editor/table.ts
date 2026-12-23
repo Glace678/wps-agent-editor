@@ -76,42 +76,61 @@ export function tableRowAtPoint(
   }) ?? null
 }
 
-export function insertTableRowAfter(row: HTMLTableRowElement): HTMLTableRowElement | null {
-  const table = row.closest('table') as HTMLTableElement | null
-  if (!table) return null
+interface CellSpan {
+  cell: HTMLTableCellElement
+  left: number
+  right: number
+  bottom: number
+}
 
-  const allRows = getDirectRows(table)
-  const insertAt = allRows.indexOf(row)
-
-  // Columns in the new row that are already occupied by cells above carrying a
-  // rowspan extending into this row; we must not add a cell there.
-  const occupied = new Set<number>()
-  for (let r = 0; r < insertAt; r += 1) {
-    let cursor = 0
-    for (const cell of Array.from(allRows[r].cells)) {
-      const span = Math.max(1, cell.colSpan)
-      if (cell.rowSpan > 1 && r + cell.rowSpan > insertAt) {
-        for (let c = 0; c < span; c += 1) occupied.add(cursor + c)
+/** Span coordinates are section-local and use exclusive right and bottom edges. */
+function sectionLayout(section: HTMLTableSectionElement, insertion?: number) {
+  let width = 0
+  let active: CellSpan[] = []
+  const crossing: CellSpan[] = []
+  for (const [r, row] of Array.from(section.rows).entries()) {
+    active = active.filter((span) => span.bottom > r).sort((a, b) => a.left - b.left)
+    let col = 0
+    for (const cell of Array.from(row.cells)) {
+      for (const span of active) {
+        if (col + cell.colSpan <= span.left) break
+        if (col < span.right) col = span.right
       }
-      cursor += span
+      const right = col + cell.colSpan
+      const bottom = cell.rowSpan === 0 ? Infinity : r + cell.rowSpan
+      const span = { cell, left: col, right, bottom }
+      if (bottom > r + 1) active.push(span)
+      if (insertion !== undefined && r < insertion && bottom > insertion) crossing.push(span)
+      col = right
+      width = Math.max(width, col)
     }
   }
+  return { width, crossing }
+}
 
-  // Total grid width implied by the reference row's own column spans.
-  let gridWidth = 0
-  for (const cell of Array.from(row.cells)) gridWidth += Math.max(1, cell.colSpan)
-  const newCellCount = Math.max(1, gridWidth - occupied.size)
-
-  const parentSection = row.parentElement as HTMLTableSectionElement | null
-  const body = table.tBodies[0] ?? table.createTBody()
-  const inserted = parentSection?.tagName === 'THEAD'
-    ? body.insertRow(0)
-    : parentSection instanceof HTMLTableSectionElement
-      ? parentSection.insertRow(row.sectionRowIndex + 1)
-      : table.insertRow(row.rowIndex + 1)
-  for (let index = 0; index < newCellCount; index += 1) {
-    const cell = inserted.insertCell()
-    cell.append(document.createElement('br'))
+export function insertTableRowAfter(row: HTMLTableRowElement): HTMLTableRowElement | null {
+  const table = row.closest('table')
+  const section = row.parentElement
+  if (!table || !(section instanceof HTMLTableSectionElement)) return null
+  const afterHeader = section.tagName === 'THEAD'
+  const target = afterHeader ? table.tBodies[0] ?? table.createTBody() : section
+  const insertion = afterHeader ? 0 : row.sectionRowIndex + 1
+  const { width, crossing } = sectionLayout(target, insertion)
+  let gridWidth = Math.max(1, width)
+  for (const other of Array.from(table.children)) {
+    if (other !== target && other instanceof HTMLTableSectionElement) {
+      gridWidth = Math.max(gridWidth, sectionLayout(other).width)
+    }
+  }
+  const movesExistingRows = insertion < target.rows.length
+  const inserted = target.insertRow(insertion)
+  let occupied = 0
+  for (const { cell, left, right } of crossing) {
+    occupied += right - left
+    if (movesExistingRows && cell.rowSpan > 0) cell.rowSpan++
+  }
+  for (let i = occupied; i < gridWidth; i++) {
+    inserted.insertCell().append(document.createElement('br'))
   }
   return inserted
 }

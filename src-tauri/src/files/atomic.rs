@@ -232,13 +232,20 @@ impl PreservedSecurity {
                 core::ptr::null_mut(),
             )
         };
-        unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
         if status != 0 {
             log::warn!(
                 "Failed to restore DACL on {} after atomic replace (Win32 error {status})",
                 path.display()
             );
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PreservedSecurity {
+    fn drop(&mut self) {
+        // GetNamedSecurityInfoW allocates the owner of the DACL on the local heap.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
     }
 }
 

@@ -1,4 +1,5 @@
-import type { Cell, CellMatrix, Sheet } from '@fortune-sheet/core'
+import type { Cell, Sheet } from '@fortune-sheet/core'
+import { authoredCells } from './excel-cell-data'
 
 /**
  * Pure dirty-detection helpers for Excel (Fortune Sheet).
@@ -76,42 +77,6 @@ export function excelSheetsShareContentReferences(
   return true
 }
 
-/** Style fields that make an otherwise-empty cell document content. */
-const STYLE_CELL_KEYS = [
-  'bg', 'ff', 'fc', 'bl', 'it', 'fs', 'cl', 'un', 'vt', 'ht',
-  'tb', 'tr', 'rt', 'mc', 'qp', 'ct',
-] as const
-
-/**
- * A cell counts as content when it holds a value/formula OR any authored style.
- * Previously only v/m/f were checked, so applying a background / font / align to
- * an empty cell was invisible to the fingerprint and never flagged dirty.
- */
-function cellHasContentOrStyle(cell: Cell): boolean {
-  const c = cell as Cell & Record<string, unknown>
-  if (c.v !== undefined || c.m !== undefined || c.f) return true
-  for (const key of STYLE_CELL_KEYS) {
-    if (c[key] !== undefined) return true
-  }
-  return false
-}
-
-function matrixToCelldata(data: CellMatrix | undefined): NonNullable<Sheet['celldata']> {
-  if (!data?.length) return []
-  const celldata: NonNullable<Sheet['celldata']> = []
-  for (let r = 0; r < data.length; r++) {
-    const row = data[r]
-    if (!row) continue
-    for (let c = 0; c < row.length; c++) {
-      const cell = row[c]
-      if (cell != null && cellHasContentOrStyle(cell)) {
-        celldata.push({ r, c, v: cell })
-      }
-    }
-  }
-  return celldata
-}
-
 /** Drop undefined keys so {} and missing fields compare equal. */
 function stabilizeJson(value: unknown): unknown {
   if (value === null || value === undefined) return null
@@ -130,7 +95,7 @@ function normalizeCellValue(cell: Cell | undefined | null): unknown {
   if (cell == null) return null
   // Keep formula / display / style fields that constitute document content.
   const {
-    v, m, f, ct, bg, ff, fc, bl, it, fs, cl, un, vt, ht, tb, tr, rt, mc, qp,
+    v, m, f, ct, bg, ff, fc, bl, it, fs, cl, un, vt, ht, tb, tr, rt, mc, qp, ps, bd,
   } = cell as Cell & Record<string, unknown>
   return stabilizeJson({
     v: v ?? null,
@@ -152,14 +117,13 @@ function normalizeCellValue(cell: Cell | undefined | null): unknown {
     rt: rt ?? null,
     mc: mc ?? null,
     qp: qp ?? null,
+    ps: ps ?? null,
+    bd: bd ?? null,
   })
 }
 
 function normalizeCells(sheet: Sheet): unknown[] {
-  const raw = sheet.celldata?.length
-    ? sheet.celldata
-    : matrixToCelldata(sheet.data)
-  return [...(raw || [])]
+  return authoredCells(sheet)
     .map((cell) => ({
       r: cell.r,
       c: cell.c,

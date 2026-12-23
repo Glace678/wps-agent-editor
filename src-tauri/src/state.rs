@@ -154,7 +154,26 @@ where
             Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => Err(error),
             Err(primary_error) => recover_versioned_json(path, resource, notices, primary_error),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A prior recovery may have quarantined the primary before an interrupted write.
+            let backup = backup_path(path);
+            match std::fs::read(&backup) {
+                Ok(bytes) => {
+                    let value = decode_versioned_json(&bytes, resource)?;
+                    crate::files::atomic::write_atomic(path, &bytes)?;
+                    push_recovery_notice(
+                        notices,
+                        resource,
+                        "restored-backup",
+                        &backup,
+                        format!("Restored missing {resource} from a validated backup"),
+                    );
+                    Ok(value)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                Err(error) => Err(error.into()),
+            }
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -185,8 +204,8 @@ fn recover_versioned_json<T: DeserializeOwned + Default>(
     primary_error: AppError,
 ) -> AppResult<T> {
     let backup = backup_path(path);
-    if let Ok(bytes) = std::fs::read(&backup) {
-        match decode_versioned_json::<T>(&bytes, resource) {
+    match std::fs::read(&backup) {
+        Ok(bytes) => match decode_versioned_json::<T>(&bytes, resource) {
             Ok(value) => {
                 let quarantined = quarantine(path)?;
                 crate::files::atomic::write_atomic(path, &bytes)?;
@@ -200,8 +219,19 @@ fn recover_versioned_json<T: DeserializeOwned + Default>(
                 return Ok(value);
             }
             Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => return Err(error),
-            Err(_) => {}
-        }
+            Err(error) => {
+                let quarantined = quarantine(&backup)?;
+                push_recovery_notice(
+                    notices,
+                    resource,
+                    "quarantined",
+                    &quarantined,
+                    format!("Isolated damaged backup: {error}"),
+                );
+            }
+        },
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        Err(_) => log::debug!("No backup exists for {resource}"),
     }
 
     let quarantined = quarantine(path)?;
@@ -385,6 +415,22 @@ mod tests {
         assert_eq!(value.version, DATA_SCHEMA_VERSION);
         assert_eq!(notices.lock()[0].action, "quarantined");
         assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        let clean: TestFile = read_versioned_json(&path, "test state", &notices).unwrap();
+        assert_eq!(clean.version, DATA_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn missing_primary_recovers_the_remaining_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let data = br#"{"version":1,"value":"survives"}"#;
+        std::fs::write(backup_path(&path), data).unwrap();
+        let notices = new_recovery_notices();
+        let state: TestFile = read_versioned_json(&path, "test", &notices).unwrap();
+        assert_eq!(state.value, "survives");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(notices.lock()[0].action, "restored-backup");
     }
 
     #[test]

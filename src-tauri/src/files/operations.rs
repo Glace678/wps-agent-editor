@@ -256,6 +256,40 @@ pub fn stat_file(path: &Path) -> AppResult<FileStatInfo> {
     }
 }
 
+/// Renaming must not turn a writable document into a launcher. This check is
+/// independent of the native open policy (which allows editing existing scripts).
+fn ensure_rename_destination(source: &Path, target: &Path) -> AppResult<()> {
+    let extension = target
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let blocked = || {
+        app_error(
+            codes::EXECUTABLE_FILE_BLOCKED,
+            "Cannot rename a document into an executable",
+        )
+    };
+    if source != target
+        && matches!(
+            extension.as_str(),
+            "exe" | "msi" | "scr" | "com" | "pif" | "cpl" | "bat" | "cmd"
+        )
+    {
+        return Err(blocked());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::process::runner::is_runner_supported_extension(&extension)
+            && std::fs::metadata(source)?.permissions().mode() & 0o111 != 0
+        {
+            return Err(blocked());
+        }
+    }
+    super::ensure_file_can_be_opened(target)
+}
+
 pub fn rename_file(
     path: &Path,
     new_name: &str,
@@ -271,6 +305,7 @@ pub fn rename_file(
         .parent()
         .ok_or_else(|| app_error(codes::INVALID_PATH, "The file has no parent directory"))?
         .join(trimmed);
+    ensure_rename_destination(path, &target)?;
     if target == path {
         return Ok((
             FileOperationResult {
@@ -332,7 +367,7 @@ pub fn show_in_folder(path: &Path) -> AppResult<()> {
     if !path.exists() {
         return Err(app_error("not-found", "The file no longer exists"));
     }
-    let mut command = if cfg!(target_os = "windows") {
+    let command = if cfg!(target_os = "windows") {
         let mut command = Command::new("explorer.exe");
         command.arg(format!("/select,{}", path.display()));
         command
@@ -345,10 +380,31 @@ pub fn show_in_folder(path: &Path) -> AppResult<()> {
         command.arg(path.parent().unwrap_or(path));
         command
     };
-    command
-        .spawn()
-        .map(|_| ())
+    launch_desktop_command(command)
         .map_err(|error| app_error("open-failed", format!("Failed to reveal the file: {error}")))
+}
+
+/// Report launch errors to the caller; do not keep it waiting while a GUI is open.
+pub(crate) fn launch_desktop_command(mut command: Command) -> std::io::Result<()> {
+    let (started, result) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("desktop-child".into())
+        .spawn(move || match command.spawn() {
+            Ok(mut child) => {
+                if started.send(Ok(())).is_err() {
+                    log::debug!("Desktop launch caller already closed");
+                }
+                if let Err(error) = child.wait() {
+                    log::warn!("Failed to reap desktop process: {error}");
+                }
+            }
+            Err(error) => {
+                if let Err(undelivered) = started.send(Err(error)) {
+                    log::debug!("Desktop launch failed after caller closed: {undelivered}");
+                }
+            }
+        })?;
+    result.recv().map_err(std::io::Error::other)?
 }
 
 fn to_entry(path: PathBuf, metadata: std::fs::Metadata, grant_id: String) -> AppResult<FileEntry> {
@@ -436,4 +492,20 @@ fn system_time_ms(time: Option<SystemTime>) -> u64 {
     time.and_then(|value| value.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn rename_policy_preserves_original_while_rejecting_a_blocked_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "notes").unwrap();
+        let error = rename_file(&original, "notes.EXE").unwrap_err();
+        assert_eq!(error.code, codes::EXECUTABLE_FILE_BLOCKED);
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "notes");
+        assert!(!dir.path().join("notes.EXE").exists());
+    }
 }

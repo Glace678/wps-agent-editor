@@ -117,33 +117,54 @@ function positionForCommand(command: AgentEditCommand): DocumentPosition | undef
   return { line: command.line, column: command.column }
 }
 
+let documentGeneration = 0
+
+function resetRevisionState(): void {
+  documentGeneration++
+  state.revision = 0
+  runRevisions.clear()
+  suppressUserRevision = false
+  pendingAgentEcho = false
+  if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
+  pendingEchoTimer = null
+}
+
+function armPendingEcho(): void {
+  pendingAgentEcho = true
+  if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
+  pendingEchoTimer = setTimeout(() => {
+    pendingAgentEcho = false
+    pendingEchoTimer = null
+  }, AGENT_ECHO_TIMEOUT_MS)
+}
+
 export const documentBridge = {
   setWord(superdoc: SuperDocInstance | null, filePath: string) {
+    if (state.kind !== 'word' || state.filePath !== filePath) resetRevisionState()
     state.kind = 'word'
     state.filePath = filePath
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
+    if (state.kind !== 'excel' || state.filePath !== filePath) resetRevisionState()
     state.kind = 'excel'
     state.filePath = filePath
     state.workbook = workbook
     state.superdoc = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setPdf(text: string, filePath: string) {
+    if (state.kind !== 'pdf' || state.filePath !== filePath) resetRevisionState()
     state.kind = 'pdf'
     state.filePath = filePath
     state.pdfText = text
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
-    state.revision = 0
   },
 
   setPlainText(text: string, filePath: string, source: 'user' | 'system' = 'user') {
@@ -154,7 +175,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     if (!sameDocument) state.codeEditor = null
-    if (!sameDocument) state.revision = 0
+    if (!sameDocument) resetRevisionState()
     if (sameDocument && source === 'user' && !suppressUserRevision) {
       state.revision += 1
       emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
@@ -173,7 +194,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.plainText = editor.getValue()
-    if (!sameDocument) state.revision = 0
+    if (!sameDocument) resetRevisionState()
     notifyPlainTextListeners()
   },
 
@@ -195,13 +216,7 @@ export const documentBridge = {
     state.codeEditor = null
     state.pdfText = ''
     state.plainText = ''
-    state.revision = 0
-    runRevisions.clear()
-    pendingAgentEcho = false
-    if (pendingEchoTimer !== null) {
-      clearTimeout(pendingEchoTimer)
-      pendingEchoTimer = null
-    }
+    resetRevisionState()
   },
 
   getState() {
@@ -211,9 +226,12 @@ export const documentBridge = {
   async execute(command: AgentEditCommand): Promise<DocumentOperationResult | unknown> {
     const operationId = command.operationId ?? crypto.randomUUID()
     const operation = { ...command, operationId }
+    const generation = documentGeneration
+    const staleResult = () => ({ success: false, operationId, error: 'The active document changed' })
     return operationQueue.enqueue(
       { operationId, runId: command.runId },
       async () => {
+        if (generation !== documentGeneration) return staleResult()
         const expectedRevision = operation.runId
           ? runRevisions.get(operation.runId) ?? operation.baseRevision
           : operation.baseRevision
@@ -235,6 +253,7 @@ export const documentBridge = {
         try {
           suppressUserRevision = true
           const result = await executeVisibleCommand(operation)
+          if (generation !== documentGeneration) return staleResult()
           const normalized = (result && typeof result === 'object')
             ? result as DocumentOperationResult
             : { success: true, result } as DocumentOperationResult
@@ -242,8 +261,11 @@ export const documentBridge = {
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
-          const changesDocument = operation.action !== 'readDocument'
-          if (changesDocument) state.revision += 1
+          const changesDocument = operation.action !== 'readDocument' && normalized.changed !== false
+          if (changesDocument) {
+            state.revision += 1
+            armPendingEcho()
+          }
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
             position: positionForCommand(operation),
@@ -256,16 +278,7 @@ export const documentBridge = {
           emitDocumentEvent('operation-rejected', operation, { message })
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
-          suppressUserRevision = false
-          if (operation.action !== 'readDocument') {
-            // Arm one-shot absorption for the echo update our own mutation fires.
-            pendingAgentEcho = true
-            if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
-            pendingEchoTimer = setTimeout(() => {
-              pendingAgentEcho = false
-              pendingEchoTimer = null
-            }, AGENT_ECHO_TIMEOUT_MS)
-          }
+          if (generation === documentGeneration) suppressUserRevision = false
         }
       },
     )
@@ -369,9 +382,15 @@ function executeCodeCommand(command: AgentEditCommand): DocumentOperationResult 
   // Clamp both endpoints to finite, in-bounds integers so malformed agent ranges
   // (negative, NaN, Infinity, overshoot, or end before start) cannot reach the
   // adapter.
-  const start = clampCodePosition(editor, codePosition(command).lineNumber, codePosition(command).column)
+  if (command.line !== undefined || command.column !== undefined) {
+    if (finiteInt(command.line) === null || finiteInt(command.column) === null) {
+      return { success: false, error: 'Invalid code edit range: start must be finite integers' }
+    }
+  }
+  const position = codePosition(command)
+  const start = clampCodePosition(editor, position.lineNumber, position.column)
   let end: { lineNumber: number; column: number }
-  if (typeof command.endLine === 'number' || typeof command.endColumn === 'number') {
+  if (command.endLine !== undefined || command.endColumn !== undefined) {
     const endLine = finiteInt(command.endLine)
     const endColumn = finiteInt(command.endColumn)
     if (endLine === null || endColumn === null) {

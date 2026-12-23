@@ -25,13 +25,17 @@ import type { ConversationMessage } from '@/types/generated'
 let codexAutoImportStarted = false
 
 function persistedMessages(messages: ChatMessage[]): ConversationMessage[] {
-  return messages
-    .filter((message) => !message.streamingRunId && message.content.trim())
-    .map((message) => ({
+  return messages.flatMap((message) => {
+    if (message.streamingRunId) return []
+    const previews = message.attachments ?? message.attachmentPreviews
+    if (!message.content.trim() && !previews?.length) return []
+    return [{
       role: message.role,
       content: message.content,
       timestamp: message.timestamp,
-    }))
+      attachments: previews?.map(({ name, path }) => ({ name, path })),
+    }]
+  })
 }
 
 interface AgentSidebarProps {
@@ -138,7 +142,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
   const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
-    if (!activeAgentId) return
+    if (!activeAgentId || useAgentStore.getState().isRunning || (!content.trim() && !attachments.length)) return
     const runId = crypto.randomUUID()
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
@@ -263,7 +267,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     rootAgentId: string,
     mode: CollaborationMode,
   ) => {
-    if (!AGENT_COLLABORATION_ENABLED) return
+    if (!AGENT_COLLABORATION_ENABLED || useAgentStore.getState().isRunning || !task.trim()) return
     if (agentIds.length < 2) {
       setTaskStatus(t('agentUi.enableAtLeastTwo'))
       return

@@ -263,9 +263,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => {
       cancelled = true
       documentBridge.clear()
-      onRegisterSave(null)
     }
-  }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, onRegisterSave, reloadToken])
+  }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
 
   useEffect(() => {
     onRegisterSave(async () => {
@@ -315,6 +314,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       dirtyReportedRef.current = false
       onSaveSuccess()
     })
+    return () => onRegisterSave(null)
   }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {

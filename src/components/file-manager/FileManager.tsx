@@ -1,3 +1,4 @@
+import { parentDirectory } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { useEffect, useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -173,19 +174,20 @@ export function FileManager({ onCollapse }: FileManagerProps) {
         if (requestId === searchRequestRef.current) setIsSearching(false)
       }
     }, 300)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      if (requestId === searchRequestRef.current) {
+        searchRequestRef.current++
+        setIsSearching(false)
+      }
+    }
   }, [searchQuery, currentDir, setSearchResults, setIsSearching, describeFileError])
 
   const goUp = useCallback(() => {
     const dir = useFileStore.getState().currentDir
     if (!dir) return
-    const sep = desktopApi.app.platform === 'win32' ? '\\' : '/'
-    const parts = dir.split(sep)
-    if (parts.length > 1) {
-      parts.pop()
-      const parent = parts.join(sep) || sep
-      if (desktopApi.files.getGrantId(parent)) void loadDir(parent)
-    }
+    const parent = parentDirectory(dir, desktopApi.app.platform === 'win32')
+    if (parent && desktopApi.files.getGrantId(parent)) void loadDir(parent)
   }, [loadDir])
 
   useEffect(() => {
