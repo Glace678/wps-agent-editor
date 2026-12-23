@@ -1,10 +1,15 @@
 import type { WorkbookInstance } from '@fortune-sheet/react'
+import type { Cell } from '@fortune-sheet/core'
 import {
   excelSelectionsEqual,
   getExcelCellFromSheet,
   resolveExcelCellEditorColors,
   type ExcelFontColorTarget,
 } from './excel-color'
+import {
+  getFortuneLiveContext,
+  resolveFortuneCellFontStack,
+} from './fortune-rendering'
 
 export type ExcelCellEditorTextSelection = {
   range: Range
@@ -203,4 +208,72 @@ export function syncExcelCellEditorFontColor(
     span.style.color = foreground
   })
   return true
+}
+
+const EDITOR_LINE_HEIGHT_RATIO = 1.05
+
+function setStyleIfChanged(
+  element: HTMLElement,
+  property: keyof CSSStyleDeclaration,
+  value: string,
+) {
+  if (element.style[property] !== value) {
+    ;(element.style as unknown as Record<string, string>)[property as string] = value
+  }
+}
+
+export function syncExcelCellEditorLayout(
+  shell: HTMLElement,
+  cell: Cell | null | undefined,
+  defaultFontSize: number,
+) {
+  const inner = shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
+  const input = inner?.querySelector<HTMLElement>('.luckysheet-cell-input')
+  if (!inner || !input) return
+
+  const liveCtx = getFortuneLiveContext(shell)
+  const zoomRatio = Number(liveCtx?.zoomRatio) > 0 ? Number(liveCtx?.zoomRatio) : 1
+  const vtRaw = cell?.vt
+  const vt: 0 | 1 | 2 = (vtRaw === 1 || String(vtRaw) === '1')
+    ? 1
+    : (vtRaw === 2 || String(vtRaw) === '2')
+      ? 2
+      : 0
+  const htRaw = cell?.ht
+  const ht: 0 | 1 | 2 = (htRaw === 0 || String(htRaw) === '0')
+    ? 0
+    : (htRaw === 2 || String(htRaw) === '2')
+      ? 2
+      : 1
+
+  const fsNum = Number(cell?.fs)
+  const fontSizePt = Number.isFinite(fsNum) && fsNum > 0
+    ? Math.ceil(fsNum)
+    : (liveCtx?.defaultFontSize || defaultFontSize)
+  const fontWeight = (cell?.bl === 1 || String(cell?.bl) === '1') ? 'bold' : 'normal'
+  const fontStyle = (cell?.it === 1 || String(cell?.it) === '1') ? 'italic' : 'normal'
+  const fontFamily = resolveFortuneCellFontStack(cell?.ff, liveCtx?.lang)
+
+  setStyleIfChanged(inner, 'display', 'flex')
+  setStyleIfChanged(inner, 'alignItems', vt === 1 ? 'flex-start' : vt === 2 ? 'flex-end' : 'center')
+  setStyleIfChanged(inner, 'textAlign', ht === 0 ? 'center' : ht === 2 ? 'right' : 'left')
+  setStyleIfChanged(inner, 'fontFamily', fontFamily)
+  setStyleIfChanged(inner, 'fontSize', `${fontSizePt}pt`)
+  setStyleIfChanged(inner, 'fontWeight', fontWeight)
+  setStyleIfChanged(inner, 'fontStyle', fontStyle)
+  setStyleIfChanged(inner, 'lineHeight', String(EDITOR_LINE_HEIGHT_RATIO))
+  setStyleIfChanged(inner, 'paddingTop', '0px')
+  setStyleIfChanged(inner, 'paddingBottom', '0px')
+  setStyleIfChanged(inner, 'paddingLeft', '2px')
+  setStyleIfChanged(inner, 'paddingRight', ht === 2 ? '1px' : '2px')
+
+  const verticalOrigin = vt === 1 ? 'top' : vt === 2 ? 'bottom' : 'center'
+  const isUnitZoom = Math.abs(zoomRatio - 1) < 0.001
+  setStyleIfChanged(input, 'transformOrigin', `left ${verticalOrigin}`)
+  input.dataset.excelZoomOne = isUnitZoom ? 'true' : 'false'
+  if (isUnitZoom) {
+    if (input.style.transform !== 'none') input.style.setProperty('transform', 'none', 'important')
+  } else {
+    setStyleIfChanged(input, 'transform', `scale(${zoomRatio})`)
+  }
 }

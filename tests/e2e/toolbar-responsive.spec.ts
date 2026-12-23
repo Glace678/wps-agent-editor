@@ -118,6 +118,35 @@ async function toolbarSnapshot(page: Page, kind: EditorKind) {
   }, kind)
 }
 
+async function excelLiveSyncSnapshot(page: Page) {
+  return page.evaluate(() => {
+    const container = document.querySelector<HTMLElement>('.fortune-sheet-container')
+    const overlay = document.querySelector<HTMLElement>('.fortune-sheet-overlay')
+    const canvas = document.querySelector<HTMLCanvasElement>('canvas.fortune-sheet-canvas')
+    const bar = document.querySelector<HTMLElement>('.fortune-toolbar')
+    if (!container || !overlay || !canvas || !bar) return null
+    const barRect = bar.getBoundingClientRect()
+    const items = Array.from(bar.querySelectorAll<HTMLElement>('.fortune-toolbar-item'))
+    const moreBtn = bar.querySelector<HTMLElement>('.fortune-toolbar-more-button')
+    const regularItems = items.filter((el) => el !== moreBtn)
+    const lastRegular = regularItems.at(-1)
+    const moreRect = moreBtn?.getBoundingClientRect() ?? null
+    return {
+      containerWidth: Math.round(container.clientWidth),
+      overlayWidth: Math.round(overlay.clientWidth),
+      canvasCssWidth: Math.round(canvas.getBoundingClientRect().width),
+      hasMore: Boolean(moreBtn),
+      trailingDividerBeforeMore: Boolean(
+        moreBtn && lastRegular?.classList.contains('fortune-toolbar-divider'),
+      ),
+      moreRightGap: moreRect ? Math.round(barRect.right - moreRect.right) : 0,
+      gapBeforeMore: moreRect && lastRegular
+        ? Math.round(moreRect.left - lastRegular.getBoundingClientRect().right)
+        : 0,
+    }
+  })
+}
+
 for (const kind of ['excel', 'word'] as const) {
   test(`${kind} toolbar reflows in both directions before sidebar mouseup`, async ({ page }) => {
     test.setTimeout(e2eTestTimeout(90_000))
@@ -149,10 +178,23 @@ for (const kind of ['excel', 'word'] as const) {
     expect(narrowed!.lastRight).toBeLessThanOrEqual(narrowed!.rowRight + 1)
     expect(narrowed!.overlaps).toBe(false)
     if (kind === 'excel') {
-      // Only the toolbar reflows on drag frames; the costly canvas layout is
-      // still deferred until panel idle.
-      expect(await page.locator('.fortune-sheet-overlay').evaluate((element) => element.clientWidth))
-        .toBe(canvasWidth)
+      // Live resize: canvas and sheet overlay must track the container width
+      // on drag frames before mouseup (zero right-side black void).
+      await expect.poll(async () => {
+        const snap = await excelLiveSyncSnapshot(page)
+        if (!snap) return 999
+        return Math.max(
+          Math.abs(snap.overlayWidth - snap.containerWidth),
+          Math.abs(snap.canvasCssWidth - snap.containerWidth),
+        )
+      }).toBeLessThanOrEqual(2)
+      const liveNarrow = await excelLiveSyncSnapshot(page)
+      expect(liveNarrow!.overlayWidth).toBeLessThan(canvasWidth! - 100)
+      expect(liveNarrow!.trailingDividerBeforeMore).toBe(false)
+      if (liveNarrow!.hasMore) {
+        expect(liveNarrow!.moreRightGap).toBeLessThanOrEqual(14)
+        expect(liveNarrow!.gapBeforeMore).toBeLessThan(16)
+      }
     }
 
     await page.mouse.move(handle!.x - 400, handle!.y + 200, { steps: 10 })
@@ -179,7 +221,184 @@ for (const kind of ['excel', 'word'] as const) {
     const leftDragged = await toolbarSnapshot(page, kind)
     expect(leftDragged!.lastRight).toBeLessThanOrEqual(leftDragged!.rowRight + 1)
     expect(leftDragged!.overlaps).toBe(false)
+    if (kind === 'excel') {
+      // Left sidebar drag (narrowing and widening) must also live-sync before mouseup.
+      await expect.poll(async () => {
+        const snap = await excelLiveSyncSnapshot(page)
+        if (!snap) return 999
+        return Math.max(
+          Math.abs(snap.overlayWidth - snap.containerWidth),
+          Math.abs(snap.canvasCssWidth - snap.containerWidth),
+        )
+      }).toBeLessThanOrEqual(2)
+      const liveLeft = await excelLiveSyncSnapshot(page)
+      expect(liveLeft!.overlayWidth).toBeLessThan(canvasWidth! - 100)
+      expect(liveLeft!.trailingDividerBeforeMore).toBe(false)
+
+      // Drag left sidebar outward (widening Excel) while STILL holding mouse down.
+      await page.mouse.move(leftHandle!.x - 120, leftHandle!.y + 200, { steps: 10 })
+      await expect.poll(async () => {
+        const snap = await excelLiveSyncSnapshot(page)
+        if (!snap) return 999
+        return Math.max(
+          Math.abs(snap.overlayWidth - snap.containerWidth),
+          Math.abs(snap.canvasCssWidth - snap.containerWidth),
+        )
+      }).toBeLessThanOrEqual(2)
+      const liveWidened = await excelLiveSyncSnapshot(page)
+      expect(liveWidened!.overlayWidth).toBeGreaterThan(canvasWidth! + 60)
+      expect(liveWidened!.trailingDividerBeforeMore).toBe(false)
+      if (liveWidened!.hasMore) {
+        expect(liveWidened!.moreRightGap).toBeLessThanOrEqual(14)
+        expect(liveWidened!.gapBeforeMore).toBeLessThan(16)
+      }
+    }
     await page.mouse.up()
     expect(errors).toEqual([])
   })
 }
+
+test('excel toolbar repacks dynamically when cell font width changes and omits orphan overflow dividers', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Fonts')
+  ws.getCell('A1').value = 'Wide'
+  ws.getCell('A1').font = { name: 'Times New Roman', size: 11 }
+  ws.getCell('B1').value = 'Narrow'
+  ws.getCell('B1').font = { name: 'Segoe UI', size: 11 }
+  const bytes = new Uint8Array(await wb.xlsx.writeBuffer())
+  await page.addInitScript(({ bytes }) => {
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_list' || command === 'files_search'
+        || command === 'files_get_recent' || command === 'agents_list'
+        || command === 'agents_conversations_list' || command === 'providers_list'
+        || command === 'documents_list_fonts' || command === 'app_take_startup_files'
+        || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/fonts.xlsx', grantId: 'g' }],
+          activeFile: '/mock/fonts.xlsx',
+        }
+      }
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'h' }
+      if (command === 'files_stat') {
+        return { exists: true, size: bytes.length, modifiedAt: 1_788_825_600_000, createdAt: 1_788_825_600_000, extension: 'xlsx' }
+      }
+      if (command === 'documents_prepare_spreadsheet') return Uint8Array.from(bytes)
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, { bytes: Array.from(bytes) })
+
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+  await page.locator('.fortune-toolbar').waitFor()
+  await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0).toBeGreaterThan(15)
+  const wideFontSnap = await toolbarSnapshot(page, 'excel')
+  // Move selection to B1 (Segoe UI — ~60px narrower than Times New Roman)
+  await page.locator('.fortune-cell-area').click({ position: { x: 110, y: 12 } })
+  await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0)
+    .toBeGreaterThan(wideFontSnap!.count)
+  const narrowFontLive = await excelLiveSyncSnapshot(page)
+  expect(narrowFontLive!.trailingDividerBeforeMore).toBe(false)
+  expect(narrowFontLive!.moreRightGap).toBeLessThanOrEqual(14)
+  expect(narrowFontLive!.gapBeforeMore).toBeLessThan(16)
+
+  // Open overflow menu and confirm it has no leading divider.
+  await page.locator('.fortune-toolbar-more-button').click()
+  const firstOverflowIsDivider = await page.locator('.fortune-toolbar-more-container').evaluate((el) => {
+    const first = el.firstElementChild
+    return Boolean(first?.classList.contains('fortune-toolbar-divider'))
+  })
+  expect(firstOverflowIsDivider).toBe(false)
+  expect(errors).toEqual([])
+})
+
+test('right agent sidebar collapse/expand syncs Excel live without GPU-layer flash or post-collapse lag', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && msg.text().includes('ResizeObserver')) errors.push(msg.text())
+  })
+  await installDesktopMock(page, 'excel')
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await page.locator('.fortune-toolbar').waitFor()
+  await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0).toBeGreaterThan(15)
+
+  const initial = await excelLiveSyncSnapshot(page)
+  expect(initial).not.toBeNull()
+
+  const traceDuring = async (trigger: () => Promise<void>) => {
+    await page.evaluate(() => {
+      ;(window as unknown as { __animSamples?: unknown[] }).__animSamples = []
+      const t0 = performance.now()
+      const tick = () => {
+        const center = document.querySelector<HTMLElement>('[data-panel="document-editor"]')
+        const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
+        const canvas = document.querySelector<HTMLCanvasElement>('canvas.fortune-sheet-canvas')
+        const ct = document.querySelector<HTMLElement>('.fortune-sheet-container')
+        const ov = document.querySelector<HTMLElement>('.fortune-sheet-overlay')
+        const csCenter = center ? getComputedStyle(center) : null
+        const csShell = shell ? getComputedStyle(shell) : null
+        const csCanvas = canvas ? getComputedStyle(canvas) : null
+        ;(window as unknown as { __animSamples: unknown[] }).__animSamples.push({
+          t: Math.round(performance.now() - t0),
+          anim: center?.getAttribute('data-animating') === 'true',
+          promoted: (csCenter?.transform !== 'none')
+            || (csShell?.transform !== 'none')
+            || (csCanvas?.transform !== 'none')
+            || (csShell?.perspective !== 'none')
+            || (csCanvas?.imageRendering === 'crisp-edges'),
+          ctW: Math.round(ct?.clientWidth ?? 0),
+          ovW: Math.round(ov?.clientWidth ?? 0),
+        })
+        if (performance.now() - t0 < 240) requestAnimationFrame(tick)
+      }
+      requestAnimationFrame(tick)
+    })
+    await trigger()
+    await page.waitForTimeout(260)
+    return page.evaluate(() => (
+      (window as unknown as { __animSamples: Array<{ t: number; anim: boolean; promoted: boolean; ctW: number; ovW: number }> }).__animSamples
+    ))
+  }
+
+  // Collapse right Agent sidebar: Excel must expand live during animation (never frozen at old width).
+  const collapseSamples = await traceDuring(async () => {
+    await page.locator('[data-panel="agent-assistant"] [data-panel-content] button').first().click()
+  })
+  expect(collapseSamples.some((s) => s.promoted)).toBe(false)
+  const animCollapseFrames = collapseSamples.filter((s) => s.anim)
+  expect(animCollapseFrames.some((s) => s.ovW > initial!.overlayWidth + 40)).toBe(true)
+  const afterCollapse = await excelLiveSyncSnapshot(page)
+  expect(Math.abs(afterCollapse!.overlayWidth - afterCollapse!.containerWidth)).toBeLessThanOrEqual(2)
+  expect(Math.abs(afterCollapse!.canvasCssWidth - afterCollapse!.containerWidth)).toBeLessThanOrEqual(2)
+
+  // Expand right Agent sidebar: zero GPU-layer promotion flash and live shrink sync.
+  const expandSamples = await traceDuring(async () => {
+    await page.locator('[data-panel="agent-assistant"] [data-panel-collapsed-rail] button').first().click()
+  })
+  expect(expandSamples.some((s) => s.promoted)).toBe(false)
+  const animExpandFrames = expandSamples.filter((s) => s.anim)
+  expect(animExpandFrames.some((s) => s.ovW < afterCollapse!.overlayWidth - 40)).toBe(true)
+  const afterExpand = await excelLiveSyncSnapshot(page)
+  expect(Math.abs(afterExpand!.overlayWidth - afterExpand!.containerWidth)).toBeLessThanOrEqual(2)
+  expect(Math.abs(afterExpand!.canvasCssWidth - afterExpand!.containerWidth)).toBeLessThanOrEqual(2)
+  expect(errors).toEqual([])
+})

@@ -1,5 +1,6 @@
 import { desktopApi } from '@/platform'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
@@ -11,7 +12,7 @@ import { useEditorStore } from '@/stores/editor.store'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
-import { configureFortuneRendering } from '../utils/fortune-rendering'
+import { configureFortuneRendering, getFortuneLiveContext } from '../utils/fortune-rendering'
 import {
   excelSheetsShareContentReferences,
   fingerprintExcelSheets,
@@ -68,6 +69,7 @@ import {
   getActiveExcelCellEditor,
   restoreExcelCellEditorTextRange,
   syncExcelCellEditorFontColor,
+  syncExcelCellEditorLayout,
   type ExcelCellEditorTextSelection,
 } from '../utils/excel-cell-editor'
 import {
@@ -112,6 +114,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const shellRef = useRef<HTMLDivElement>(null)
   const workbookRef = useRef<(WorkbookInstance & {
     setToolbarWidth?: (width: number | null) => void
+    syncViewportSize?: (forceRedraw?: boolean) => void
   }) | null>(null)
   const savePathRef = useRef(filePath)
   // File stat captured at open/save; compared before overwriting to detect
@@ -524,39 +527,60 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     if (!shell || !sheets || !fontLibraryReady) return
 
     let syncFrame: number | null = null
+    let isSyncingEditor = false
+    let observedInputBox: HTMLElement | null = null
     const syncActiveCellColors = () => {
       syncFrame = null
+      if (isSyncingEditor) return
       const editor = shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
       const input = editor?.querySelector<HTMLElement>('.luckysheet-cell-input')
+      const inputBox = editor?.closest<HTMLElement>('.luckysheet-input-box') ?? null
+      if (inputBox && inputBox !== observedInputBox) {
+        observedInputBox = inputBox
+        inputBoxStyleObserver.disconnect()
+        inputBoxStyleObserver.observe(inputBox, {
+          attributes: true,
+          attributeFilter: ['style'],
+          subtree: true,
+        })
+      }
       const api = workbookRef.current
-      const selection = api?.getSelection?.()?.[0]
-      const row = selection?.row?.[0]
-      const column = selection?.column?.[0]
+      const selection = api?.getSelection?.()?.[0] as
+        | { row?: number[]; column?: number[]; row_focus?: number; column_focus?: number }
+        | undefined
+      const row = selection?.row_focus ?? selection?.row?.[0]
+      const column = selection?.column_focus ?? selection?.column?.[0]
       if (!editor || !api || row === undefined || column === undefined) return
 
-      const cell = getExcelCellFromSheet(api, row, column)
-      const colors = resolveExcelCellEditorColors(
-        cell,
-        document.documentElement.classList.contains('dark'),
-      )
-      const editableElements = [editor, input].filter(
-        (element): element is HTMLElement => Boolean(element),
-      )
-      for (const element of editableElements) {
-        if (element.style.backgroundColor !== colors.background) {
-          element.style.backgroundColor = colors.background
+      isSyncingEditor = true
+      try {
+        const cell = getExcelCellFromSheet(api, row, column)
+        syncExcelCellEditorLayout(shell, cell, DEFAULT_SPREADSHEET_FONT_SIZE)
+        const colors = resolveExcelCellEditorColors(
+          cell,
+          document.documentElement.classList.contains('dark'),
+        )
+        const editableElements = [editor, input].filter(
+          (element): element is HTMLElement => Boolean(element),
+        )
+        for (const element of editableElements) {
+          if (element.style.backgroundColor !== colors.background) {
+            element.style.backgroundColor = colors.background
+          }
+          if (element.style.color !== colors.foreground) element.style.color = colors.foreground
+          element.dataset.excelCellBackground = colors.background
+          element.dataset.excelCellForeground = colors.foreground
         }
-        if (element.style.color !== colors.foreground) element.style.color = colors.foreground
-        element.dataset.excelCellBackground = colors.background
-        element.dataset.excelCellForeground = colors.foreground
-      }
 
-      if (!getActiveExcelCellEditor(shell) && !isExcelInlineStringCell(cell)) {
-        input?.querySelectorAll<HTMLElement>('span').forEach((span) => {
-          if (span.classList.contains('fortune-formula-functionrange-cell')
-            || span.classList.contains('luckysheet-formula-text-color')) return
-          span.style.color = colors.foreground
-        })
+        if (!getActiveExcelCellEditor(shell) && !isExcelInlineStringCell(cell)) {
+          input?.querySelectorAll<HTMLElement>('span').forEach((span) => {
+            if (span.classList.contains('fortune-formula-functionrange-cell')
+              || span.classList.contains('luckysheet-formula-text-color')) return
+            span.style.color = colors.foreground
+          })
+        }
+      } finally {
+        isSyncingEditor = false
       }
     }
 
@@ -566,6 +590,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
     activeCellColorSyncRef.current = scheduleActiveCellColorSync
 
+    const inputBoxStyleObserver = new MutationObserver(() => {
+      if (!isSyncingEditor) syncActiveCellColors()
+    })
     const editorObserver = new MutationObserver(scheduleActiveCellColorSync)
     editorObserver.observe(shell, { childList: true, subtree: true })
     const editorThemeObserver = new MutationObserver(scheduleActiveCellColorSync)
@@ -581,6 +608,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
     return () => {
       activeCellColorSyncRef.current = () => {}
+      inputBoxStyleObserver.disconnect()
       editorObserver.disconnect()
       editorThemeObserver.disconnect()
       shell.removeEventListener('mousedown', scheduleActiveCellColorSync, true)
@@ -596,61 +624,43 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     if (!shell || !sheets) return
 
     // Fortune Sheet only observes window.resize. Forward container resizes
-    // (sidebar dragging, split-pane changes) so its canvas and scrollbars
-    // remain flush with the visible Excel viewport.
-    //
-    // One forward costs a full worksheet relayout: canvas backing realloc +
-    // complete redraw + a Workbook React render (100-400ms on real sheets).
-    // Panel collapse/expand animations and divider drags resize the container
-    // every frame; forwarding each tick used to serialize ~10 of those and
-    // froze the renderer for >1s. So while a panel animation or drag is in
-    // progress, hold the forward and emit a single one when it settles.
-    const PANEL_BUSY_SELECTOR = '[data-animating="true"], [data-panel-resizing="true"]'
-    const isPanelBusy = () => document.querySelector(PANEL_BUSY_SELECTOR) !== null
-    let pendingForward = false
-    let lastForwardAt = 0
-    let trailingTimer: number | null = null
-    let busyPollFrame: number | null = null
+    // (sidebar drag AND sidebar collapse/expand animations) synchronously in
+    // the same rendering frame via `flushSync` + `syncViewportSize` (which
+    // skips full row/col data recalculation and paints in useLayoutEffect
+    // before the browser paints). This eliminates both collapse black voids
+    // and expand/collapse settle lag.
+    let pendingForceRedraw = false
+    let viewportResizeFrame: number | null = null
     let toolbarResizeFrame: number | null = null
     let toolbar: HTMLElement | null = null
     let lastToolbarWidth: number | null = null
 
-    const forwardResizeNow = () => {
-      pendingForward = false
-      lastForwardAt = performance.now()
-      window.dispatchEvent(new Event('resize'))
-    }
-
-    const waitForPanelIdle = () => {
-      if (busyPollFrame !== null) return
-      const poll = () => {
-        busyPollFrame = null
-        if (!pendingForward) return
-        if (isPanelBusy()) {
-          busyPollFrame = requestAnimationFrame(poll)
-          return
-        }
-        forwardResizeNow()
+    const syncViewportNow = (forceRedraw = false) => {
+      const shouldForce = forceRedraw || pendingForceRedraw
+      pendingForceRedraw = false
+      const api = workbookRef.current
+      if (api?.syncViewportSize) {
+        api.syncViewportSize(shouldForce)
+      } else {
+        window.dispatchEvent(new Event('resize'))
       }
-      busyPollFrame = requestAnimationFrame(poll)
     }
 
     const resizeToolbar = () => {
-      // Workbook's first render has no sheet/toolbar yet. Discover it after its
-      // data-initialization effect rather than caching null for the whole session.
-      toolbar ??= shell.querySelector<HTMLElement>('.fortune-toolbar')
-      if (!toolbar) return
-      toolbarMountObserver.disconnect()
-      // Shell ResizeObserver reports the outer panel width, not necessarily the
-      // toolbar's own content width. Observing the actual row is required for
-      // live overflow updates during sidebar drags.
-      toolbarResizeObserver.disconnect()
-      toolbarResizeObserver.observe(toolbar)
+      // Workbook's first render has no sheet/toolbar yet. Discover and observe
+      // it once after its data-initialization effect rather than re-observing
+      // every frame (which queues recursive ResizeObserver loop errors).
+      if (!toolbar || !toolbar.isConnected) {
+        const found = shell.querySelector<HTMLElement>('.fortune-toolbar')
+        if (!found) return
+        toolbar = found
+        toolbarMountObserver.disconnect()
+        toolbarResizeObserver.disconnect()
+        toolbarResizeObserver.observe(toolbar)
+      }
       const width = toolbar.clientWidth
       if (width === lastToolbarWidth) return
       lastToolbarWidth = width
-      // A lightweight prop update keeps the toolbar responsive while the
-      // expensive worksheet canvas resize remains deferred until panel idle.
       workbookRef.current?.setToolbarWidth?.(width)
     }
     const scheduleToolbarResize = () => {
@@ -660,10 +670,23 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         resizeToolbar()
       })
     }
-    const toolbarResizeObserver = new ResizeObserver(scheduleToolbarResize)
+    const scheduleViewportSync = () => {
+      if (viewportResizeFrame !== null) return
+      viewportResizeFrame = requestAnimationFrame(() => {
+        viewportResizeFrame = null
+        syncViewportNow(false)
+      })
+    }
+    const toolbarResizeObserver = new ResizeObserver(() => {
+      flushSync(resizeToolbar)
+    })
     const toolbarMountObserver = new MutationObserver(scheduleToolbarResize)
     toolbarMountObserver.observe(shell, { childList: true, subtree: true })
-    const panelActivityObserver = new MutationObserver(scheduleToolbarResize)
+    const handlePanelActivity = () => {
+      scheduleToolbarResize()
+      scheduleViewportSync()
+    }
+    const panelActivityObserver = new MutationObserver(handlePanelActivity)
     const panelLayout = shell.closest('[data-panel="document-editor"]')?.parentElement
       ?? shell.parentElement
     if (panelLayout) {
@@ -675,36 +698,38 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
     scheduleToolbarResize()
 
-    const notifyFortuneOfResize = () => {
+    const handleContainerResize = () => {
+      if (viewportResizeFrame !== null) {
+        cancelAnimationFrame(viewportResizeFrame)
+        viewportResizeFrame = null
+      }
+      if (toolbarResizeFrame !== null) {
+        cancelAnimationFrame(toolbarResizeFrame)
+        toolbarResizeFrame = null
+      }
+      // ResizeObserver fires before browser paint. Batching toolbar + viewport
+      // updates in one flushSync commits React and runs Sheet's useLayoutEffect
+      // canvas draw synchronously before paint — 0-frame lag on sidebar toggle
+      // and drag alike.
+      flushSync(() => {
+        resizeToolbar()
+        syncViewportNow(false)
+      })
+    }
+    const handleThemeChange = () => {
+      pendingForceRedraw = true
       scheduleToolbarResize()
-      pendingForward = true
-      if (isPanelBusy()) {
-        waitForPanelIdle()
-        return
-      }
-      // Isolated resize (window maximize, layout settle): forward promptly.
-      if (performance.now() - lastForwardAt > 300) {
-        forwardResizeNow()
-        return
-      }
-      // Burst (e.g. OS window edge drag): coalesce to a trailing forward.
-      if (trailingTimer !== null) return
-      trailingTimer = window.setTimeout(() => {
-        trailingTimer = null
-        if (!pendingForward) return
-        if (isPanelBusy()) waitForPanelIdle()
-        else forwardResizeNow()
-      }, 120)
+      scheduleViewportSync()
     }
 
-    const resizeObserver = new ResizeObserver(notifyFortuneOfResize)
+    const resizeObserver = new ResizeObserver(handleContainerResize)
     resizeObserver.observe(shell)
-    const themeObserver = new MutationObserver(notifyFortuneOfResize)
+    const themeObserver = new MutationObserver(handleThemeChange)
     themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class'],
     })
-    notifyFortuneOfResize()
+    scheduleViewportSync()
 
     const getZoomStepButtons = () => shell.querySelectorAll<HTMLElement>(
       '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
@@ -1072,9 +1097,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
-      pendingForward = false
-      if (busyPollFrame !== null) cancelAnimationFrame(busyPollFrame)
-      if (trailingTimer !== null) window.clearTimeout(trailingTimer)
+      if (viewportResizeFrame !== null) cancelAnimationFrame(viewportResizeFrame)
       disposeZoomBridge()
     }
     // fontLibraryReady gates the shell render (see live-resize effect above).
@@ -1705,16 +1728,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         return
       }
       try {
-        const ctx = (api as { sheetCtx?: Record<string, unknown> }).sheetCtx
-        if (ctx && typeof ctx === 'object') {
-          const newDpr = window.devicePixelRatio || 1
-          ctx.devicePixelRatio = newDpr
-          // 触发 Fortune 重建 canvas context �?backing store
-          const evt = new UIEvent('resize', { bubbles: false, cancelable: false })
-          window.dispatchEvent(evt)
-        }
+        const newDpr = window.devicePixelRatio || 1
+        const liveCtx = getFortuneLiveContext(shellRef.current)
+        if (liveCtx) liveCtx.devicePixelRatio = newDpr
+        window.dispatchEvent(new Event('resize'))
       } catch {
-        /* 内部结构变化时安全兜�?*/
+        /* 内部结构变化时安全兜底 */
       }
       attach()
     }

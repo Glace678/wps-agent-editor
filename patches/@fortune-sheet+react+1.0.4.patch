@@ -1,8 +1,92 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..5d8fe7c 100644
+index c4486a2..e6120fc 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
-@@ -5527,7 +5527,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -3955,7 +3955,8 @@ var SheetOverlay = function SheetOverlay() {
+ 
+ var Sheet = function Sheet(_ref) {
+   var _context$config, _context$config2, _context$config3;
+-  var sheet = _ref.sheet;
++  var sheet = _ref.sheet,
++    syncViewportRef = _ref.syncViewportRef;
+   var data = sheet.data;
+   var containerRef = useRef(null);
+   var placeholderRef = useRef(null);
+@@ -3964,22 +3965,46 @@ var Sheet = function Sheet(_ref) {
+     setContext = _useContext.setContext,
+     refs = _useContext.refs,
+     settings = _useContext.settings;
++  var contextRef = useRef(context);
++  contextRef.current = context;
++  var syncViewport = useCallback(function (forceRedraw) {
++    if (!data) return;
++    var canvas = refs.canvas.current;
++    var placeholder = placeholderRef.current;
++    if (!canvas || !placeholder) return;
++    var nextW = placeholder.clientWidth;
++    var nextH = placeholder.clientHeight;
++    if (nextW <= 0 || nextH <= 0) return;
++    var nextDpr = settings.devicePixelRatio === 0 ? (typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio : settings.devicePixelRatio;
++    var cur = contextRef.current;
++    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++      return;
++    }
++    setContext(function (draftCtx) {
++      if (settings.devicePixelRatio === 0) {
++        draftCtx.devicePixelRatio = nextDpr;
++      }
++      if (draftCtx.visibledatarow.length === 0 || draftCtx.visibledatacolumn.length === 0) {
++        updateContextWithSheetData(draftCtx, data);
++      }
++      updateContextWithCanvas(draftCtx, canvas, placeholder);
++    });
++  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
+   useEffect(function () {
++    if (syncViewportRef) {
++      syncViewportRef.current = syncViewport;
++    }
+     function resize() {
+-      if (!data) return;
+-      setContext(function (draftCtx) {
+-        if (settings.devicePixelRatio === 0) {
+-          draftCtx.devicePixelRatio = (typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio;
+-        }
+-        updateContextWithSheetData(draftCtx, data);
+-        updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
+-      });
++      syncViewport(false);
+     }
+     window.addEventListener("resize", resize);
+     return function () {
++      if (syncViewportRef && syncViewportRef.current === syncViewport) {
++        syncViewportRef.current = null;
++      }
+       window.removeEventListener("resize", resize);
+     };
+-  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
++  }, [syncViewport, syncViewportRef]);
+   useEffect(function () {
+     if (!data) return;
+     setContext(function (draftCtx) {
+@@ -3994,7 +4019,7 @@ var Sheet = function Sheet(_ref) {
+   useEffect(function () {
+     initFreeze(context, refs.globalCache, context.currentSheetId);
+   }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
+-  useEffect(function () {
++  useLayoutEffect(function () {
+     var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
+     if (context.groupValuesRefreshData.length > 0) {
+       return;
+@@ -4132,7 +4157,7 @@ var Button = function Button(_ref) {
+     selected = _ref.selected,
+     children = _ref.children;
+   return /*#__PURE__*/React.createElement("div", {
+-    className: "fortune-toolbar-button fortune-toolbar-item",
++    className: iconId === "more" ? "fortune-toolbar-button fortune-toolbar-item fortune-toolbar-more-button" : "fortune-toolbar-button fortune-toolbar-item",
+     onClick: onClick,
+     tabIndex: 0,
+     "data-tips": tooltip,
+@@ -5527,7 +5552,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -12,7 +96,24 @@ index c4486a2..5d8fe7c 100644
    var _useContext = useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5572,7 +5573,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5537,14 +5563,12 @@ var Toolbar = function Toolbar(_ref) {
+     handleRedo = _useContext.handleRedo;
+   var contextRef = useRef(context);
+   var containerRef = useRef(null);
++  var itemWidthsRef = useRef([]);
++  var moreButtonWidthRef = useRef(30);
+   var _useState = useState(-1),
+     _useState2 = _slicedToArray(_useState, 2),
+     toolbarWrapIndex = _useState2[0],
+     setToolbarWrapIndex = _useState2[1];
+-  var _useState3 = useState([]),
+-    _useState4 = _slicedToArray(_useState3, 2),
+-    itemLocations = _useState4[0],
+-    setItemLocations = _useState4[1];
+   var _useDialog = useDialog(),
+     showDialog = _useDialog.showDialog,
+     hideDialog = _useDialog.hideDialog;
+@@ -5572,7 +5596,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = locale(context).format;
@@ -21,7 +122,128 @@ index c4486a2..5d8fe7c 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = useState("#000000"),
-@@ -10834,6 +10835,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -5611,40 +5635,80 @@ var Toolbar = function Toolbar(_ref) {
+     subMenu.style.display = "none";
+   }, []);
+   useEffect(function () {
++    itemWidthsRef.current = [];
+     setToolbarWrapIndex(-1);
+   }, [settings.toolbarItems, settings.customToolbarItems]);
+-  useEffect(function () {
+-    if (toolbarWrapIndex === -1) {
+-      var container = containerRef.current;
+-      if (!container) return;
+-      var items = container.querySelectorAll(".fortune-toolbar-item");
+-      if (!items) return;
+-      var locations = [];
+-      var containerRect = container.getBoundingClientRect();
+-      for (var i = 0; i < items.length; i += 1) {
+-        var item = items[i];
+-        var itemRect = item.getBoundingClientRect();
+-        locations.push(itemRect.left - containerRect.left + itemRect.width);
+-      }
+-      setItemLocations(locations);
+-    }
+-  }, [toolbarWrapIndex, sheetWidth]);
+-  useEffect(function () {
+-    if (itemLocations.length === 0) return;
++  useLayoutEffect(function () {
+     var container = containerRef.current;
+     if (!container) return;
+-    var moreButtonWidth = 50;
+-    for (var i = itemLocations.length - 1; i >= 0; i -= 1) {
+-      var loc = itemLocations[i];
+-      if (loc + moreButtonWidth < container.clientWidth) {
+-        setToolbarWrapIndex(i - itemLocations.length + settings.toolbarItems.length);
+-        if (i === itemLocations.length - 1) {
+-          setMoreItems(null);
++    var customCount = settings.customToolbarItems ? settings.customToolbarItems.length : 0;
++    var customPrefix = customCount > 0 ? customCount + 1 : 0;
++    var totalItems = customPrefix + settings.toolbarItems.length;
++    if (totalItems === 0) return;
++    var containerStyle = window.getComputedStyle(container);
++    var availableWidth = container.clientWidth - (parseFloat(containerStyle.paddingLeft) || 0) - (parseFloat(containerStyle.paddingRight) || 0);
++    if (availableWidth <= 0) return;
++    var allNodes = container.querySelectorAll(".fortune-toolbar-item");
++    var itemNodes = [];
++    for (var n = 0; n < allNodes.length; n += 1) {
++      var node = allNodes[n];
++      if (node.classList.contains("fortune-toolbar-more-button")) {
++        var moreSt = window.getComputedStyle(node);
++        var moreW = node.getBoundingClientRect().width + (parseFloat(moreSt.marginRight) || 0) * 2;
++        if (moreW > 0) moreButtonWidthRef.current = moreW;
++      } else {
++        itemNodes.push(node);
++      }
++    }
++    var widths = itemWidthsRef.current;
++    if (toolbarWrapIndex === -1 && itemNodes.length === totalItems) {
++      var firstW = itemNodes[0].getBoundingClientRect().width;
++      if (firstW <= 0) return;
++      widths = new Array(totalItems);
++      for (var k = 0; k < totalItems; k += 1) {
++        var el = itemNodes[k];
++        var st = window.getComputedStyle(el);
++        widths[k] = el.getBoundingClientRect().width + (parseFloat(st.marginLeft) || 0) + (parseFloat(st.marginRight) || 0);
++      }
++      itemWidthsRef.current = widths;
++    } else if (widths.length === totalItems) {
++      for (var v = 0; v < itemNodes.length && v < totalItems; v += 1) {
++        var vel = itemNodes[v];
++        var vst = window.getComputedStyle(vel);
++        var vw = vel.getBoundingClientRect().width + (parseFloat(vst.marginLeft) || 0) + (parseFloat(vst.marginRight) || 0);
++        if (vw > 0) widths[v] = vw;
++      }
++    }
++    if (widths.length !== totalItems) return;
++    var totalWidth = 0;
++    for (var t = 0; t < totalItems; t += 1) totalWidth += widths[t];
++    var nextWrapIndex;
++    if (totalWidth <= availableWidth + 0.5) {
++      nextWrapIndex = settings.toolbarItems.length - 1;
++    } else {
++      var budget = availableWidth - moreButtonWidthRef.current;
++      var used = 0;
++      var lastVisible = customPrefix - 1;
++      for (var j = 0; j < totalItems; j += 1) {
++        if (used + widths[j] <= budget + 0.5) {
++          used += widths[j];
++          lastVisible = j;
++        } else {
++          break;
+         }
+-        break;
+       }
++      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
++      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
++        nextWrapIndex -= 1;
++      }
++    }
++    if (nextWrapIndex !== toolbarWrapIndex) {
++      setToolbarWrapIndex(nextWrapIndex);
++      if (moreItemsOpen) setMoreItems(null);
++    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
++      setMoreItems(null);
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++  });
+   var getToolbarItem = useCallback(function (name, i) {
+     var _toolbarItemSelectedF;
+     var tooltip = toolbar[name];
+@@ -6661,7 +6725,11 @@ var Toolbar = function Toolbar(_ref) {
+       if (moreItemsOpen) {
+         setMoreItems(null);
+       } else {
+-        setMoreItems(settings.toolbarItems.slice(toolbarWrapIndex + 1).map(function (name, i) {
++        var overflowItems = settings.toolbarItems.slice(toolbarWrapIndex + 1);
++        while (overflowItems.length > 0 && overflowItems[0] === "|") {
++          overflowItems.shift();
++        }
++        setMoreItems(overflowItems.map(function (name, i) {
+           return getToolbarItem(name, i);
+         }));
+       }
+@@ -10834,6 +10902,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -29,21 +251,25 @@ index c4486a2..5d8fe7c 100644
 +    _useToolbarWidth2 = _slicedToArray(_useToolbarWidth, 2),
 +    toolbarWidth = _useToolbarWidth2[0],
 +    setToolbarWidth = _useToolbarWidth2[1];
++  var syncViewportRef = useRef(null);
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11249,7 +11254,9 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11322,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
 -    return generateAPIs(context, setContextWithProduce, handleUndo, handleRedo, mergedSettings, cellInput.current, scrollbarX.current, scrollbarY.current);
 +    return Object.assign(generateAPIs(context, setContextWithProduce, handleUndo, handleRedo, mergedSettings, cellInput.current, scrollbarX.current, scrollbarY.current), {
-+      setToolbarWidth: setToolbarWidth
++      setToolbarWidth: setToolbarWidth,
++      syncViewportSize: function syncViewportSize(forceRedraw) {
++        if (syncViewportRef.current) syncViewportRef.current(Boolean(forceRedraw));
++      }
 +    });
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,7 +11286,8 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11357,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -51,13 +277,101 @@ index c4486a2..5d8fe7c 100644
 +    setMoreItems: setMoreToolbarItems,
 +    toolbarWidth: toolbarWidth
    })), mergedSettings.showFormulaBar && /*#__PURE__*/React.createElement(FxEditor, null)), /*#__PURE__*/React.createElement(Sheet, {
-     sheet: sheet
+-    sheet: sheet
++    sheet: sheet,
++    syncViewportRef: syncViewportRef
    }), mergedSettings.showSheetTabs && /*#__PURE__*/React.createElement(SheetTab, null), /*#__PURE__*/React.createElement(ContextMenu, null), /*#__PURE__*/React.createElement(FilterMenu, null), /*#__PURE__*/React.createElement(SheetTabContextMenu, null), context.showSheetList && /*#__PURE__*/React.createElement(SheetList, null), moreToolbarItems && (/*#__PURE__*/React.createElement(MoreItemsContaier, {
+     onClose: onMoreToolbarItemsClose
+   }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..9f3896b 100644
+index e404551..6f9e32e 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
-@@ -5538,7 +5538,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -3966,7 +3966,8 @@ var SheetOverlay = function SheetOverlay() {
+ 
+ var Sheet = function Sheet(_ref) {
+   var _context$config, _context$config2, _context$config3;
+-  var sheet = _ref.sheet;
++  var sheet = _ref.sheet,
++    syncViewportRef = _ref.syncViewportRef;
+   var data = sheet.data;
+   var containerRef = React.useRef(null);
+   var placeholderRef = React.useRef(null);
+@@ -3975,22 +3976,46 @@ var Sheet = function Sheet(_ref) {
+     setContext = _useContext.setContext,
+     refs = _useContext.refs,
+     settings = _useContext.settings;
++  var contextRef = React.useRef(context);
++  contextRef.current = context;
++  var syncViewport = React.useCallback(function (forceRedraw) {
++    if (!data) return;
++    var canvas = refs.canvas.current;
++    var placeholder = placeholderRef.current;
++    if (!canvas || !placeholder) return;
++    var nextW = placeholder.clientWidth;
++    var nextH = placeholder.clientHeight;
++    if (nextW <= 0 || nextH <= 0) return;
++    var nextDpr = settings.devicePixelRatio === 0 ? (typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio : settings.devicePixelRatio;
++    var cur = contextRef.current;
++    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++      return;
++    }
++    setContext(function (draftCtx) {
++      if (settings.devicePixelRatio === 0) {
++        draftCtx.devicePixelRatio = nextDpr;
++      }
++      if (draftCtx.visibledatarow.length === 0 || draftCtx.visibledatacolumn.length === 0) {
++        core.updateContextWithSheetData(draftCtx, data);
++      }
++      core.updateContextWithCanvas(draftCtx, canvas, placeholder);
++    });
++  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
+   React.useEffect(function () {
++    if (syncViewportRef) {
++      syncViewportRef.current = syncViewport;
++    }
+     function resize() {
+-      if (!data) return;
+-      setContext(function (draftCtx) {
+-        if (settings.devicePixelRatio === 0) {
+-          draftCtx.devicePixelRatio = (typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio;
+-        }
+-        core.updateContextWithSheetData(draftCtx, data);
+-        core.updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
+-      });
++      syncViewport(false);
+     }
+     window.addEventListener("resize", resize);
+     return function () {
++      if (syncViewportRef && syncViewportRef.current === syncViewport) {
++        syncViewportRef.current = null;
++      }
+       window.removeEventListener("resize", resize);
+     };
+-  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
++  }, [syncViewport, syncViewportRef]);
+   React.useEffect(function () {
+     if (!data) return;
+     setContext(function (draftCtx) {
+@@ -4005,7 +4030,7 @@ var Sheet = function Sheet(_ref) {
+   React.useEffect(function () {
+     core.initFreeze(context, refs.globalCache, context.currentSheetId);
+   }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
+-  React.useEffect(function () {
++  React.useLayoutEffect(function () {
+     var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
+     if (context.groupValuesRefreshData.length > 0) {
+       return;
+@@ -4143,7 +4168,7 @@ var Button = function Button(_ref) {
+     selected = _ref.selected,
+     children = _ref.children;
+   return /*#__PURE__*/React__default['default'].createElement("div", {
+-    className: "fortune-toolbar-button fortune-toolbar-item",
++    className: iconId === "more" ? "fortune-toolbar-button fortune-toolbar-item fortune-toolbar-more-button" : "fortune-toolbar-button fortune-toolbar-item",
+     onClick: onClick,
+     tabIndex: 0,
+     "data-tips": tooltip,
+@@ -5538,7 +5563,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -67,7 +381,24 @@ index e404551..9f3896b 100644
    var _useContext = React.useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5583,7 +5584,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5548,14 +5574,12 @@ var Toolbar = function Toolbar(_ref) {
+     handleRedo = _useContext.handleRedo;
+   var contextRef = React.useRef(context);
+   var containerRef = React.useRef(null);
++  var itemWidthsRef = React.useRef([]);
++  var moreButtonWidthRef = React.useRef(30);
+   var _useState = React.useState(-1),
+     _useState2 = _slicedToArray(_useState, 2),
+     toolbarWrapIndex = _useState2[0],
+     setToolbarWrapIndex = _useState2[1];
+-  var _useState3 = React.useState([]),
+-    _useState4 = _slicedToArray(_useState3, 2),
+-    itemLocations = _useState4[0],
+-    setItemLocations = _useState4[1];
+   var _useDialog = useDialog(),
+     showDialog = _useDialog.showDialog,
+     hideDialog = _useDialog.hideDialog;
+@@ -5583,7 +5607,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = core.locale(context).format;
@@ -76,7 +407,128 @@ index e404551..9f3896b 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = React.useState("#000000"),
-@@ -10845,6 +10846,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -5622,40 +5646,80 @@ var Toolbar = function Toolbar(_ref) {
+     subMenu.style.display = "none";
+   }, []);
+   React.useEffect(function () {
++    itemWidthsRef.current = [];
+     setToolbarWrapIndex(-1);
+   }, [settings.toolbarItems, settings.customToolbarItems]);
+-  React.useEffect(function () {
+-    if (toolbarWrapIndex === -1) {
+-      var container = containerRef.current;
+-      if (!container) return;
+-      var items = container.querySelectorAll(".fortune-toolbar-item");
+-      if (!items) return;
+-      var locations = [];
+-      var containerRect = container.getBoundingClientRect();
+-      for (var i = 0; i < items.length; i += 1) {
+-        var item = items[i];
+-        var itemRect = item.getBoundingClientRect();
+-        locations.push(itemRect.left - containerRect.left + itemRect.width);
+-      }
+-      setItemLocations(locations);
+-    }
+-  }, [toolbarWrapIndex, sheetWidth]);
+-  React.useEffect(function () {
+-    if (itemLocations.length === 0) return;
++  React.useLayoutEffect(function () {
+     var container = containerRef.current;
+     if (!container) return;
+-    var moreButtonWidth = 50;
+-    for (var i = itemLocations.length - 1; i >= 0; i -= 1) {
+-      var loc = itemLocations[i];
+-      if (loc + moreButtonWidth < container.clientWidth) {
+-        setToolbarWrapIndex(i - itemLocations.length + settings.toolbarItems.length);
+-        if (i === itemLocations.length - 1) {
+-          setMoreItems(null);
++    var customCount = settings.customToolbarItems ? settings.customToolbarItems.length : 0;
++    var customPrefix = customCount > 0 ? customCount + 1 : 0;
++    var totalItems = customPrefix + settings.toolbarItems.length;
++    if (totalItems === 0) return;
++    var containerStyle = window.getComputedStyle(container);
++    var availableWidth = container.clientWidth - (parseFloat(containerStyle.paddingLeft) || 0) - (parseFloat(containerStyle.paddingRight) || 0);
++    if (availableWidth <= 0) return;
++    var allNodes = container.querySelectorAll(".fortune-toolbar-item");
++    var itemNodes = [];
++    for (var n = 0; n < allNodes.length; n += 1) {
++      var node = allNodes[n];
++      if (node.classList.contains("fortune-toolbar-more-button")) {
++        var moreSt = window.getComputedStyle(node);
++        var moreW = node.getBoundingClientRect().width + (parseFloat(moreSt.marginRight) || 0) * 2;
++        if (moreW > 0) moreButtonWidthRef.current = moreW;
++      } else {
++        itemNodes.push(node);
++      }
++    }
++    var widths = itemWidthsRef.current;
++    if (toolbarWrapIndex === -1 && itemNodes.length === totalItems) {
++      var firstW = itemNodes[0].getBoundingClientRect().width;
++      if (firstW <= 0) return;
++      widths = new Array(totalItems);
++      for (var k = 0; k < totalItems; k += 1) {
++        var el = itemNodes[k];
++        var st = window.getComputedStyle(el);
++        widths[k] = el.getBoundingClientRect().width + (parseFloat(st.marginLeft) || 0) + (parseFloat(st.marginRight) || 0);
++      }
++      itemWidthsRef.current = widths;
++    } else if (widths.length === totalItems) {
++      for (var v = 0; v < itemNodes.length && v < totalItems; v += 1) {
++        var vel = itemNodes[v];
++        var vst = window.getComputedStyle(vel);
++        var vw = vel.getBoundingClientRect().width + (parseFloat(vst.marginLeft) || 0) + (parseFloat(vst.marginRight) || 0);
++        if (vw > 0) widths[v] = vw;
++      }
++    }
++    if (widths.length !== totalItems) return;
++    var totalWidth = 0;
++    for (var t = 0; t < totalItems; t += 1) totalWidth += widths[t];
++    var nextWrapIndex;
++    if (totalWidth <= availableWidth + 0.5) {
++      nextWrapIndex = settings.toolbarItems.length - 1;
++    } else {
++      var budget = availableWidth - moreButtonWidthRef.current;
++      var used = 0;
++      var lastVisible = customPrefix - 1;
++      for (var j = 0; j < totalItems; j += 1) {
++        if (used + widths[j] <= budget + 0.5) {
++          used += widths[j];
++          lastVisible = j;
++        } else {
++          break;
+         }
+-        break;
+       }
++      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
++      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
++        nextWrapIndex -= 1;
++      }
++    }
++    if (nextWrapIndex !== toolbarWrapIndex) {
++      setToolbarWrapIndex(nextWrapIndex);
++      if (moreItemsOpen) setMoreItems(null);
++    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
++      setMoreItems(null);
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++  });
+   var getToolbarItem = React.useCallback(function (name, i) {
+     var _toolbarItemSelectedF;
+     var tooltip = toolbar[name];
+@@ -6672,7 +6736,11 @@ var Toolbar = function Toolbar(_ref) {
+       if (moreItemsOpen) {
+         setMoreItems(null);
+       } else {
+-        setMoreItems(settings.toolbarItems.slice(toolbarWrapIndex + 1).map(function (name, i) {
++        var overflowItems = settings.toolbarItems.slice(toolbarWrapIndex + 1);
++        while (overflowItems.length > 0 && overflowItems[0] === "|") {
++          overflowItems.shift();
++        }
++        setMoreItems(overflowItems.map(function (name, i) {
+           return getToolbarItem(name, i);
+         }));
+       }
+@@ -10845,6 +10913,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -84,21 +536,25 @@ index e404551..9f3896b 100644
 +    _useToolbarWidth2 = _slicedToArray(_useToolbarWidth, 2),
 +    toolbarWidth = _useToolbarWidth2[0],
 +    setToolbarWidth = _useToolbarWidth2[1];
++  var syncViewportRef = React.useRef(null);
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11260,7 +11265,9 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11333,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
 -    return generateAPIs(context, setContextWithProduce, handleUndo, handleRedo, mergedSettings, cellInput.current, scrollbarX.current, scrollbarY.current);
 +    return Object.assign(generateAPIs(context, setContextWithProduce, handleUndo, handleRedo, mergedSettings, cellInput.current, scrollbarX.current, scrollbarY.current), {
-+      setToolbarWidth: setToolbarWidth
++      setToolbarWidth: setToolbarWidth,
++      syncViewportSize: function syncViewportSize(forceRedraw) {
++        if (syncViewportRef.current) syncViewportRef.current(Boolean(forceRedraw));
++      }
 +    });
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,7 +11297,8 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11368,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -106,5 +562,9 @@ index e404551..9f3896b 100644
 +    setMoreItems: setMoreToolbarItems,
 +    toolbarWidth: toolbarWidth
    })), mergedSettings.showFormulaBar && /*#__PURE__*/React__default['default'].createElement(FxEditor, null)), /*#__PURE__*/React__default['default'].createElement(Sheet, {
-     sheet: sheet
+-    sheet: sheet
++    sheet: sheet,
++    syncViewportRef: syncViewportRef
    }), mergedSettings.showSheetTabs && /*#__PURE__*/React__default['default'].createElement(SheetTab, null), /*#__PURE__*/React__default['default'].createElement(ContextMenu, null), /*#__PURE__*/React__default['default'].createElement(FilterMenu, null), /*#__PURE__*/React__default['default'].createElement(SheetTabContextMenu, null), context.showSheetList && /*#__PURE__*/React__default['default'].createElement(SheetList, null), moreToolbarItems && (/*#__PURE__*/React__default['default'].createElement(MoreItemsContaier, {
+     onClose: onMoreToolbarItemsClose
+   }, moreToolbarItems)), !___default['default'].isEmpty(context.contextMenu) && (/*#__PURE__*/React__default['default'].createElement("div", {

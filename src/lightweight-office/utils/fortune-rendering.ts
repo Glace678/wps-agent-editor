@@ -13,7 +13,9 @@ import {
 } from './system-fonts'
 
 const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2')
+const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
 const ACTIVE_CELL_PAINT = Symbol('officeagentic.fortune.active-cell-paint')
+const ACTIVE_INLINE_TEXT = Symbol('officeagentic.fortune.active-inline-text')
 const DRAW_METHODS = [
   'drawMain',
   'drawRowHeader',
@@ -26,9 +28,11 @@ const CELL_DRAW_METHODS = [
   { name: 'cellOverflowRender', contextIndex: 4, conditionalFormatIndex: 10 },
 ] as const
 const FORTUNE_LANGUAGES = ['en', 'zh', 'es', 'ru', 'zh-TW', 'hi'] as const
+const LIGHT_WORKSHEET_BACKGROUND = '#ffffff'
 const DARK_WORKSHEET_BACKGROUND = '#000000'
 const DARK_WORKSHEET_TEXT = '#f5f5f5'
 const DARK_WORKSHEET_GRID = '#2a2a2a'
+export const FORTUNE_FALLBACK_FONT_STACK = '"Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif'
 
 type CanvasDrawMethod = (this: Canvas, ...args: unknown[]) => unknown
 type ConditionalFormatStyle = {
@@ -43,6 +47,9 @@ type CellPaintState = {
 type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
 }
+type PatchedRenderContext = CanvasRenderingContext2D & {
+  [ACTIVE_INLINE_TEXT]?: boolean
+}
 type SpreadsheetFontMenuItem = {
   familyName: string
   menuName: string
@@ -50,6 +57,9 @@ type SpreadsheetFontMenuItem = {
 
 export interface FortuneLiveContextLike {
   currentSheetId?: string
+  devicePixelRatio?: number
+  lang?: string
+  defaultFontSize?: number
   zoomRatio?: number
   scrollLeft?: number
   scrollTop?: number
@@ -374,28 +384,102 @@ function withDarkWorksheetHeader(
   }
 }
 
+const dprResyncPending = new WeakSet<HTMLCanvasElement>()
+
+function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
+  const liveDpr = window.devicePixelRatio || 1
+  if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) return
+  if (dprResyncPending.has(canvas)) return
+  dprResyncPending.add(canvas)
+  requestAnimationFrame(() => {
+    dprResyncPending.delete(canvas)
+    window.dispatchEvent(new Event('resize'))
+  })
+}
+
 /**
- * Fortune sizes the worksheet backing store as ceil(cssWidth × DPR) device
- * pixels but leaves the CSS box at the integer cssWidth. At fractional DPR
- * (Windows 125% / 134% / 150% display scaling) the texture is then squeezed
- * into a slightly smaller box and every glyph is bilinearly resampled — the
- * sheet looks softly blurred, and whether it shows depends on how close
- * cssWidth × DPR lands to an integer (why it appears "sometimes" and a later
- * relayout seems to fix it). Snap the CSS box to exactly backing ÷ DPR so
- * texels map 1:1 onto device pixels at any panel width.
- *
- * 增强 1：高精度浮点对齐（保留 4 位小数）。
- *   Fortune 原生用 Math.round 取整 CSS 像素，当 backing/dpr 不是整数
- *   时（常见于 125%/150% 缩放），0.1–0.5px 的误差就会让整个 canvas
- *   被浏览器做 bilinear 降采样，文字发虚。提到 4 位小数精度后，
- *   canvas.style.width 与 backing/dpr 完全一致，texel 与屏幕像素
- *   一一对应。
- *
- * 增强 2：canvas 图像渲染模式显式声明。
- *   对 1K（DPR≈1）显示器尤其重要：当用户放大或侧栏动画导致 canvas
- *   落在亚像素位置时，optimize-contrast 让浏览器用最近邻 + 锐利
- *   边缘而不是柔和模糊。
+ * Chromium/Edge WebView2 on Windows disables DirectWrite ClearType LCD subpixel
+ * antialiasing for transparent (alpha: true) 2D canvases. Forcing { alpha: false }
+ * on the very first getContext('2d') call unlocks full 3x horizontal subpixel
+ * resolution and proper light-on-dark gamma tuning — critical on 1K displays in
+ * dark mode where grayscale AA looks soft and low-resolution.
  */
+function installOpaqueWorksheetCanvasContext() {
+  if (typeof HTMLCanvasElement === 'undefined') return
+  const proto = HTMLCanvasElement.prototype as unknown as Record<PropertyKey, unknown>
+  if (proto[GET_CONTEXT_PATCH_FLAG]) return
+  const originalGetContext = HTMLCanvasElement.prototype.getContext
+  if (typeof originalGetContext !== 'function') return
+
+  HTMLCanvasElement.prototype.getContext = function patchedWorksheetGetContext(
+    this: HTMLCanvasElement,
+    contextId: string,
+    options?: unknown,
+  ) {
+    if (contextId === '2d' && isWorksheetCanvas(this)) {
+      const nextOptions = options && typeof options === 'object'
+        ? { ...(options as CanvasRenderingContext2DSettings), alpha: false }
+        : { alpha: false }
+      return originalGetContext.call(this, contextId, nextOptions)
+    }
+    return originalGetContext.call(this, contextId, options)
+  } as typeof HTMLCanvasElement.prototype.getContext
+
+  proto[GET_CONTEXT_PATCH_FLAG] = true
+}
+
+function withOpaqueWorksheetDraw(
+  context: PatchedRenderContext,
+  darkMode: boolean,
+  draw: () => unknown,
+) {
+  const hadOwnClearRect = Object.prototype.hasOwnProperty.call(context, 'clearRect')
+  const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
+  const originalClearRect = context.clearRect
+  const originalFillText = context.fillText
+  const nativeFillRect = CanvasRenderingContext2D.prototype.fillRect
+  const baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
+
+  // On an opaque ({ alpha: false }) canvas, clearRect paints opaque black.
+  // Fill with the active worksheet surface so light-mode gutters stay white.
+  context.clearRect = function opaqueWorksheetClearRect(x, y, width, height) {
+    const previousFillStyle = context.fillStyle
+    context.fillStyle = baseFill
+    try {
+      nativeFillRect.call(context, x, y, width, height)
+    } finally {
+      context.fillStyle = previousFillStyle
+    }
+  }
+
+  // Snap unrotated text baselines to exact physical device pixels so horizontal
+  // stems never split 50/50 across two pixel rows on 1K / fractional-DPR screens.
+  context.fillText = function snappedWorksheetFillText(text, x, y, maxWidth) {
+    let drawX = x
+    let drawY = y
+    if (typeof context.getTransform === 'function') {
+      const m = context.getTransform()
+      if (m.b === 0 && m.c === 0 && m.d > 0 && m.a > 0) {
+        drawY = (Math.round(y * m.d + m.f) - m.f) / m.d
+        if (!context[ACTIVE_INLINE_TEXT]) {
+          drawX = (Math.round(x * m.a + m.e) - m.e) / m.a
+        }
+      }
+    }
+    if (maxWidth === undefined) originalFillText.call(context, text, drawX, drawY)
+    else originalFillText.call(context, text, drawX, drawY, maxWidth)
+  }
+
+  try {
+    return draw()
+  } finally {
+    if (hadOwnClearRect) context.clearRect = originalClearRect
+    else delete (context as unknown as { clearRect?: CanvasRenderingContext2D['clearRect'] }).clearRect
+    if (hadOwnFillText) context.fillText = originalFillText
+    else delete (context as unknown as { fillText?: CanvasRenderingContext2D['fillText'] }).fillText
+  }
+}
+
 function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement) {
   if (canvas.width === 0 || canvas.height === 0) return
   const dpr = window.devicePixelRatio || 1
@@ -405,21 +489,40 @@ function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement) {
   const height = `${Math.round(cssH * 10000) / 10000}px`
   if (canvas.style.width !== width) canvas.style.width = width
   if (canvas.style.height !== height) canvas.style.height = height
-  // 位置也必须整像素吸附：即使 CSS 尺寸精确，left/top 落在半像素仍会让整屏
-  // 被双线性重采样发糊。仅在 Fortune 用 style 定位时取整，不破坏正常布局。
-  if (canvas.style.left && !Number.isNaN(Number.parseFloat(canvas.style.left))) {
-    canvas.style.left = `${Math.round(Number.parseFloat(canvas.style.left))}px`
+
+  // Snap canvas screen origin to exact integer device pixels so fractional DPR
+  // (125% / 150%) never forces compositor bilinear resampling over ClearType glyphs.
+  const container = canvas.parentElement
+  if (container && canvas.offsetParent === container) {
+    const rect = container.getBoundingClientRect()
+    const originX = rect.left + container.clientLeft
+    const originY = rect.top + container.clientTop
+    const dx = (Math.round(originX * dpr) - originX * dpr) / dpr
+    const dy = (Math.round(originY * dpr) - originY * dpr) / dpr
+    const left = Math.abs(dx) < 0.0005 ? '0px' : `${Math.round(dx * 10000) / 10000}px`
+    const top = Math.abs(dy) < 0.0005 ? '0px' : `${Math.round(dy * 10000) / 10000}px`
+    if (canvas.style.left !== left) canvas.style.left = left
+    if (canvas.style.top !== top) canvas.style.top = top
+    const overlay = container.querySelector<HTMLElement>(':scope > .fortune-sheet-overlay')
+    if (overlay) {
+      if (overlay.style.left !== left) overlay.style.left = left
+      if (overlay.style.top !== top) overlay.style.top = top
+    }
+  } else {
+    if (canvas.style.left && !Number.isNaN(Number.parseFloat(canvas.style.left))) {
+      canvas.style.left = `${Math.round(Number.parseFloat(canvas.style.left))}px`
+    }
+    if (canvas.style.top && !Number.isNaN(Number.parseFloat(canvas.style.top))) {
+      canvas.style.top = `${Math.round(Number.parseFloat(canvas.style.top))}px`
+    }
   }
-  if (canvas.style.top && !Number.isNaN(Number.parseFloat(canvas.style.top))) {
-    canvas.style.top = `${Math.round(Number.parseFloat(canvas.style.top))}px`
-  }
-  // 锐利的图像重采样：在任何非整数缩放或亚像素定位时，优先保持边缘清晰。
   if (canvas.style.imageRendering !== 'auto') {
     canvas.style.imageRendering = 'auto'
   }
 }
 
 function installNativeDarkCanvasRendering() {
+  installOpaqueWorksheetCanvasContext()
   const prototype = Canvas.prototype as unknown as Record<PropertyKey, unknown>
   if (prototype[PATCH_FLAG]) return
 
@@ -433,26 +536,31 @@ function installNativeDarkCanvasRendering() {
     ) {
       const canvas = this.canvasElement
       const worksheetCanvas = isWorksheetCanvas(canvas)
+      const sheetCtx = this.sheetCtx as unknown as FortuneLiveContextLike | undefined
       if (worksheetCanvas) {
-        // Fortune re-applies its integer CSS size on every container resize
-        // (updateContextWithCanvas), so re-snap on every draw.
+        scheduleCanvasDprResync(canvas, sheetCtx?.devicePixelRatio)
         snapCanvasCssSizeToBacking(canvas)
       }
 
       try {
-        if (!worksheetCanvas || !isDarkMode()) {
+        if (!worksheetCanvas) {
           return original.apply(this, args)
         }
 
-        const context = canvas.getContext('2d')
+        const context = canvas.getContext('2d') as PatchedRenderContext | null
         if (!context) return original.apply(this, args)
-        if (methodName === 'drawMain') {
-          return withDarkWorksheetBase(context, () => original.apply(this, args))
-        }
-        if (methodName === 'drawRowHeader' || methodName === 'drawColumnHeader') {
-          return withDarkWorksheetHeader(context, () => original.apply(this, args))
-        }
-        return original.apply(this, args)
+        const darkMode = isDarkMode()
+
+        return withOpaqueWorksheetDraw(context, darkMode, () => {
+          if (!darkMode) return original.apply(this, args)
+          if (methodName === 'drawMain') {
+            return withDarkWorksheetBase(context, () => original.apply(this, args))
+          }
+          if (methodName === 'drawRowHeader' || methodName === 'drawColumnHeader') {
+            return withDarkWorksheetHeader(context, () => original.apply(this, args))
+          }
+          return original.apply(this, args)
+        })
       } finally {
         if (worksheetCanvas) {
           syncResizeGuideLineWithCanvas(
@@ -504,21 +612,29 @@ function installNativeDarkCanvasRendering() {
       this: Canvas,
       ...args: unknown[]
     ) {
-      const context = args[1] as CanvasRenderingContext2D | undefined
+      const textInfo = args[0] as { values?: Array<{ inline?: boolean }> } | undefined
+      const context = args[1] as PatchedRenderContext | undefined
       const stack = (this as PatchedCanvas)[ACTIVE_CELL_PAINT]
       const state = stack?.[stack.length - 1]
-      if (!context || !state?.useDarkDefaultText) {
-        return originalCellTextRender.apply(this, args)
-      }
+      const hasInlineRuns = Array.isArray(textInfo?.values)
+        && textInfo.values.some((word) => word?.inline === true)
 
-      const previousFillStyle = context.fillStyle
-      if (isDefaultCanvasTextColor(previousFillStyle)) {
-        context.fillStyle = DARK_WORKSHEET_TEXT
+      const previousInline = context?.[ACTIVE_INLINE_TEXT]
+      if (context && hasInlineRuns) context[ACTIVE_INLINE_TEXT] = true
+
+      const shouldOverrideColor = Boolean(context && state?.useDarkDefaultText)
+      const previousFillStyle = shouldOverrideColor ? context!.fillStyle : undefined
+      if (shouldOverrideColor && isDefaultCanvasTextColor(previousFillStyle!)) {
+        context!.fillStyle = DARK_WORKSHEET_TEXT
       }
       try {
         return originalCellTextRender.apply(this, args)
       } finally {
-        context.fillStyle = previousFillStyle
+        if (shouldOverrideColor) context!.fillStyle = previousFillStyle!
+        if (context && hasInlineRuns) {
+          if (previousInline === undefined) delete context[ACTIVE_INLINE_TEXT]
+          else context[ACTIVE_INLINE_TEXT] = previousInline
+        }
       }
     }
   }
@@ -687,6 +803,29 @@ function polyfillFortuneLocaleGaps() {
     const localeData = locale({ lang } as unknown as Context) as unknown as Record<string, unknown>
     fillMissingLocaleKeys(localeData, english)
   }
+}
+
+export function resolveFortuneCellFontStack(
+  fontFamily: string | number | null | undefined,
+  lang?: string,
+): string {
+  const localeData = locale({ lang: lang || 'zh' } as unknown as Context)
+  const fontarray = localeData?.fontarray ?? []
+  let resolved: string | undefined
+
+  if (fontFamily === null || fontFamily === undefined || fontFamily === '') {
+    resolved = fontarray[0] || DEFAULT_OFFICE_FONT_FAMILY
+  } else if (typeof fontFamily === 'number' || /^\d+$/.test(String(fontFamily).trim())) {
+    const index = Number.parseInt(String(fontFamily), 10)
+    resolved = fontarray[index] || fontarray[0] || DEFAULT_OFFICE_FONT_FAMILY
+  } else {
+    resolved = String(fontFamily).replace(/["']/g, '').trim()
+      || fontarray[0]
+      || DEFAULT_OFFICE_FONT_FAMILY
+  }
+
+  const quoted = /\s/.test(resolved) ? `"${resolved}"` : resolved
+  return `${quoted}, ${FORTUNE_FALLBACK_FONT_STACK}`
 }
 
 export function configureFortuneRendering(fontFaces?: readonly SystemFontFace[]) {

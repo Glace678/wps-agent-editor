@@ -10,61 +10,11 @@
      omitted: a paint-contained ancestor clips position:fixed descendants such as
      the modal overlay/dialog, cutting off its mask and buttons. */
   contain: layout size;
-  /* IMPORTANT: no transform / will-change in the steady state. A permanently
-     promoted layer skips Chromium's device-pixel snapping, so at fractional
-     DPR the worksheet canvas lands on sub-pixel offsets and every glyph is
-     bilinearly resampled (blurry until the next layout luckily re-aligns).
-     GPU promotion is applied only while a panel animation is running, via the
-     data-animating / panel-animating rules below. */
-}
-
-/* 🔴 动画期间超激进的渲染冻结 */
-[data-animating="true"] .excel-editor-shell,
-.panel-animating .excel-editor-shell {
-  /* 强制使用合成层渲染，完全禁止重排重绘 */
-  contain: strict !important;
-  will-change: transform !important;
-  transform: translateZ(0) scale(1) !important;
-  backface-visibility: hidden !important;
-  perspective: 1000px !important;
-  /* 禁止任何可能触发重排的样式变化 */
-  width: auto !important;
-  height: 100% !important;
-}
-
-/* 动画期间冻结 Canvas 渲染 */
-[data-animating="true"] .excel-editor-shell canvas,
-.panel-animating .excel-editor-shell canvas {
-  will-change: transform !important;
-  transform: translateZ(0) !important;
-  backface-visibility: hidden !important;
-  /* Canvas 特殊优化：忽略大小变化，只做位图拉伸 */
-  image-rendering: -webkit-optimize-contrast !important;
-  image-rendering: crisp-edges !important;
-}
-
-/* Word 编辑器动画优化 */
-[data-animating="true"] .word-editor-panel,
-.panel-animating .word-editor-panel {
-  contain: strict !important;
-  will-change: transform !important;
-  transform: translateZ(0) !important;
-}
-
-/* Text 编辑器动画优化 */
-[data-animating="true"] [data-notepad-editor],
-.panel-animating [data-notepad-editor] {
-  contain: strict !important;
-  will-change: transform !important;
-  transform: translateZ(0) !important;
-}
-
-/* PDF 查看器动画优化 */
-[data-animating="true"] .PdfViewer,
-.panel-animating .PdfViewer {
-  contain: strict !important;
-  will-change: transform !important;
-  transform: translateZ(0) !important;
+  /* IMPORTANT: no transform / will-change / perspective promotion — neither
+     in steady state nor during sidebar collapse/expand animations. Promoting
+     and tearing down GPU layers on WebView2 causes a visible screen flash
+     (100-250ms) and breaks fractional-DPR ClearType pixel snapping. Excel now
+     repaints synchronously per frame via syncViewportSize + useLayoutEffect. */
 }
 
 .excel-editor-shell > .fortune-container,
@@ -126,6 +76,43 @@
 .excel-editor-shell .fortune-sheet-container,
 .excel-editor-shell .luckysheet-scrollbar {
   contain: layout size;
+}
+
+.excel-editor-shell .fortune-sheet-container {
+  position: relative;
+}
+
+/* Match the live cell editor box geometry, vertical alignment, and font stack
+   to Canvas cellRender so double-clicking a cell edits strictly in-place
+   without lifting the glyphs upward or switching fonts. */
+.excel-editor-shell .luckysheet-input-box-inner {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  padding: 0 2px;
+  font-family: 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, 'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei', sans-serif;
+  font-size: 11pt;
+  line-height: 1.05;
+  overflow: visible;
+}
+
+.excel-editor-shell .luckysheet-cell-input {
+  height: auto !important;
+  min-height: 0;
+  line-height: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  font-style: inherit;
+  text-align: inherit;
+}
+
+.excel-editor-shell .luckysheet-cell-input[data-excel-zoom-one='true'] {
+  transform: none !important;
+}
+
+.dark .excel-editor-shell .luckysheet-cell-selected-focus {
+  background: transparent;
 }
 
 .dark .excel-editor-shell {
@@ -1942,4 +1929,35 @@
 .excel-editor-shell .fortune-change-size-line,
 .excel-editor-shell .fortune-freeze-drag-line {
   box-sizing: content-box;
+}
+
+/* Fill the top Excel toolbar cleanly across the full editor width:
+   prevent flex compression during item width measurement, use compact Office
+   button/combo/divider spacing (matching Word's toolbar density) so maximum
+   icons fit, and distribute any sub-button remainder evenly across the bar
+   whenever overflowing ("...") so no awkward gap ever forms before "...". */
+.excel-editor-shell .fortune-toolbar {
+  padding: 5px 6px 3px 6px;
+}
+
+.excel-editor-shell .fortune-toolbar > * {
+  flex-shrink: 0;
+}
+
+.excel-editor-shell .fortune-toolbar .fortune-toolbar-button,
+.excel-editor-shell .fortune-toolbar .fortune-toolbar-combo {
+  margin: 2px 1px;
+  padding: 2px;
+}
+
+.excel-editor-shell .fortune-toolbar .fortune-toolbar-divider {
+  margin: 0 3px;
+}
+
+.excel-editor-shell .fortune-toolbar:has(.fortune-toolbar-more-button) {
+  justify-content: space-between;
+}
+
+.excel-editor-shell .fortune-toolbar-more-container {
+  margin-right: 6px;
 }

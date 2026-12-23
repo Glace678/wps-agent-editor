@@ -208,45 +208,20 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     }
   }, [])
 
-  const freezeCenterPanel = useCallback(() => {
-    if (!centerPanelRef.current) return
-    // 冻结中心面板的渲染，动画期间不触发 Canvas 重排
-    centerPanelRef.current.style.willChange = 'transform'
-    centerPanelRef.current.style.transform = 'translateZ(0)'
-    centerPanelRef.current.style.backfaceVisibility = 'hidden'
-    centerPanelRef.current.style.contain = 'strict'
-    centerPanelRef.current.style.pointerEvents = 'none'
-    centerPanelRef.current.style.transition = 'none'
-  }, [])
-
-  const unfreezeCenterPanel = useCallback(() => {
-    if (!centerPanelRef.current) return
-    // 解冻中心面板。必须把冻结期写入的 transform/will-change 全部清掉：
-    // 任何残留的 transform 都会让该层跳过 Chromium 的设备像素对齐，
-    // 在分数 DPR（如 125%/134% 缩放）下整个 Excel 画布被重采样成模糊文字。
-    centerPanelRef.current.style.willChange = 'auto'
-    centerPanelRef.current.style.contain = 'layout paint size'
-    centerPanelRef.current.style.pointerEvents = ''
-    centerPanelRef.current.style.transform = ''
-    centerPanelRef.current.style.backfaceVisibility = ''
-    centerPanelRef.current.style.transition = ''
-  }, [])
-
-  // 开始一个动画：冻结中心面板并累加活动计数。
+  // 活动动画计数：左右面板可能并行动画，用于标记 data-animating 语义态。
+  // 不再对中心面板强加 translateZ(0)/will-change/contain:strict GPU 层提升与降级：
+  // Windows WebView2 在合成层创建/销毁瞬间会触发整屏闪烁（100-250ms）并破坏分数 DPR 像素对齐。
   const beginAnimation = useCallback(() => {
     activeAnimationsRef.current += 1
-    freezeCenterPanel()
     setIsAnimating(true)
-  }, [freezeCenterPanel])
+  }, [])
 
-  // 结束一个动画：递减计数，仅当没有任何活动动画时才解冻中心面板。
   const endAnimation = useCallback(() => {
     activeAnimationsRef.current = Math.max(0, activeAnimationsRef.current - 1)
     if (activeAnimationsRef.current === 0) {
       setIsAnimating(false)
-      requestAnimationFrame(() => unfreezeCenterPanel())
     }
-  }, [unfreezeCenterPanel])
+  }, [])
 
   // 调度某一侧的动画：若该侧已有未完成的定时器，先结束它（避免计数泄漏），
   // 再启动新动画并在结束时递减计数。
@@ -683,7 +658,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     <div ref={containerRef} className="flex min-h-0 flex-1 overflow-hidden">
       <section
         ref={leftPanelRef}
-        className="relative flex min-h-0 shrink-0 flex-col overflow-hidden border-r bg-sidebar transition-[width] duration-120 ease-out motion-reduce:transition-none will-change-[width]"
+        className="relative flex min-h-0 shrink-0 flex-col overflow-hidden border-r bg-sidebar transition-[width] [transition-duration:120ms] ease-out motion-reduce:transition-none"
         style={{
           width: `var(--panel-drag-width, ${effectiveLeft}px)`,
           transitionDuration: isLeftCollapsing
@@ -697,7 +672,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
       >
         <div
           data-panel-content
-          className={`h-full transition-opacity duration-120 ease-out ${
+          className={`h-full transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.left
               ? 'pointer-events-none opacity-0'
               : 'pointer-events-auto opacity-100'
@@ -711,7 +686,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         </div>
         <div
           data-panel-collapsed-rail
-          className={`absolute inset-0 transition-opacity duration-120 ease-out ${
+          className={`absolute inset-0 transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.left
               ? 'pointer-events-auto opacity-100'
               : 'pointer-events-none opacity-0'
@@ -747,13 +722,11 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
 
       <section
         ref={centerPanelRef}
-        className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${isAnimating ? 'panel-animating' : ''}`}
-        // 稳态下不做 transform/合成层提升：永久提升的层不参与设备像素对齐，
-        // 分数 DPR 下会把 Excel 画布重采样成模糊文字。动画期间由
-        // freezeCenterPanel / panel-animating 规则临时提升。
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        // 稳态与侧栏展开/收起期间均不做 transform/合成层切换：
+        // 临时提升/降级 GPU 合成层既会引起 WebView2 闪屏，又会让分数 DPR 下画布失焦。
         style={{
-          contain: isAnimating ? 'strict' : 'layout paint size',
-          willChange: isAnimating ? 'transform' : 'auto',
+          contain: 'layout paint size',
         }}
         data-panel="document-editor"
         data-animating={isAnimating || undefined}
@@ -782,7 +755,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
 
       <section
         ref={rightPanelRef}
-        className="relative flex min-h-0 shrink-0 flex-col overflow-hidden border-l bg-sidebar transition-[width] duration-120 ease-out motion-reduce:transition-none will-change-[width]"
+        className="relative flex min-h-0 shrink-0 flex-col overflow-hidden border-l bg-sidebar transition-[width] [transition-duration:120ms] ease-out motion-reduce:transition-none"
         style={{
           width: `var(--panel-drag-width, ${effectiveRight}px)`,
           transitionDuration: isRightCollapsing
@@ -796,7 +769,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
       >
         <div
           data-panel-content
-          className={`h-full transition-opacity duration-120 ease-out ${
+          className={`h-full transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.right
               ? 'pointer-events-none opacity-0'
               : 'pointer-events-auto opacity-100'
@@ -810,7 +783,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         </div>
         <div
           data-panel-collapsed-rail
-          className={`absolute inset-0 transition-opacity duration-120 ease-out ${
+          className={`absolute inset-0 transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.right
               ? 'pointer-events-auto opacity-100'
               : 'pointer-events-none opacity-0'
