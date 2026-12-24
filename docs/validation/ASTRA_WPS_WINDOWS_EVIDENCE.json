@@ -1,5 +1,5 @@
 {
-  "checkedUtc": "2026-12-24T07:31:46+00:00",
+  "checkedUtc": "2026-12-24T07:35:19+00:00",
   "featureCommit": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
   "tree": "3110f939abc29deb100ea7a76a0936af1bf6e456",
   "windowsHost": "Windows 11 x64; real Edge + labeled host fixtures; native Tauri tests use real IPC",
@@ -278,6 +278,38 @@
       "exit": 0
     },
     {
+      "n": 19,
+      "label": "clippy",
+      "argv": [
+        "D:\\AstraTools\\rust\\cargo\\bin\\cargo.exe",
+        "clippy",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "start": "2026-12-24T07:30:45+00:00",
+      "end": "2026-12-24T07:32:43+00:00",
+      "elapsed": 117.94,
+      "exit": 0
+    },
+    {
+      "n": 20,
+      "label": "rust-tests",
+      "argv": [
+        "D:\\AstraTools\\rust\\cargo\\bin\\cargo.exe",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml"
+      ],
+      "start": "2026-12-24T07:32:43+00:00",
+      "end": "2026-12-24T07:33:06+00:00",
+      "elapsed": 22.5,
+      "exit": 0
+    },
+    {
       "n": 21,
       "label": "e2e",
       "argv": [
@@ -294,12 +326,9 @@
       "exit": 0
     }
   ],
-  "passed": 19,
+  "passed": 21,
   "nonzero": [],
-  "notYetRecorded": [
-    19,
-    20
-  ],
+  "notYetRecorded": [],
   "browserRuntimeSignals": [
     {
       "test": "hides the cache readout when no provider measured caching",
@@ -925,7 +954,304 @@
       }
     ]
   },
-  "sameCommitNativeAndMatrix": null,
+  "sameCommitNativeAndMatrix": {
+    "featureCommit": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "tree": "3110f939abc29deb100ea7a76a0936af1bf6e456",
+    "ordinaryQaExeSha256": "6e107a14dc04473ad21fcce25b4853df40d2db3aa0bbc27cfc8bdfb45b32f203",
+    "trackedTreeClean": true,
+    "structureSingleInvocation": 41,
+    "matrix": [
+      {
+        "n": 1,
+        "label": "engine-patches",
+        "exit": 0,
+        "elapsed": 0.78
+      },
+      {
+        "n": 2,
+        "label": "version",
+        "exit": 0,
+        "elapsed": 0.09
+      },
+      {
+        "n": 3,
+        "label": "sensitive",
+        "exit": 0,
+        "elapsed": 2.89
+      },
+      {
+        "n": 4,
+        "label": "release-contract",
+        "exit": 0,
+        "elapsed": 9.75
+      },
+      {
+        "n": 5,
+        "label": "audit-full",
+        "exit": 0,
+        "elapsed": 2.23
+      },
+      {
+        "n": 6,
+        "label": "audit-production",
+        "exit": 0,
+        "elapsed": 2.08
+      },
+      {
+        "n": 7,
+        "label": "associations",
+        "exit": 0,
+        "elapsed": 0.14
+      },
+      {
+        "n": 8,
+        "label": "i18n",
+        "exit": 0,
+        "elapsed": 7.7
+      },
+      {
+        "n": 9,
+        "label": "providers",
+        "exit": 0,
+        "elapsed": 26.5
+      },
+      {
+        "n": 10,
+        "label": "generated",
+        "exit": 0,
+        "elapsed": 69.12
+      },
+      {
+        "n": 11,
+        "label": "wiring",
+        "exit": 0,
+        "elapsed": 0.91
+      },
+      {
+        "n": 12,
+        "label": "typecheck",
+        "exit": 0,
+        "elapsed": 20.14
+      },
+      {
+        "n": 13,
+        "label": "structural",
+        "exit": 0,
+        "elapsed": 21.78
+      },
+      {
+        "n": 14,
+        "label": "web-canaries",
+        "exit": 0,
+        "elapsed": 197.72
+      },
+      {
+        "n": 15,
+        "label": "sidecar",
+        "exit": 0,
+        "elapsed": 0.73
+      },
+      {
+        "n": 16,
+        "label": "build",
+        "exit": 0,
+        "elapsed": 253.3
+      },
+      {
+        "n": 17,
+        "label": "bundle-inputs",
+        "exit": 0,
+        "elapsed": 2.48
+      },
+      {
+        "n": 18,
+        "label": "fmt",
+        "exit": 0,
+        "elapsed": 11.12
+      },
+      {
+        "n": 19,
+        "label": "clippy",
+        "exit": 0,
+        "elapsed": 117.94
+      },
+      {
+        "n": 20,
+        "label": "rust-tests",
+        "exit": 0,
+        "elapsed": 22.5
+      },
+      {
+        "n": 21,
+        "label": "e2e",
+        "exit": 0,
+        "elapsed": 182.39
+      }
+    ],
+    "nativeWrapperExit": 0,
+    "nativeInteractionExit": 0,
+    "nativeSteps": [
+      {
+        "name": "01-workspace",
+        "ok": true,
+        "ms": 845
+      },
+      {
+        "name": "02-native-text-save",
+        "ok": true,
+        "ms": 2001
+      },
+      {
+        "name": "03-native-presentation-navigation",
+        "ok": true,
+        "ms": 2791
+      },
+      {
+        "name": "04-native-presentation-edit-save",
+        "ok": true,
+        "ms": 1503
+      },
+      {
+        "name": "06-native-markdown",
+        "ok": true,
+        "ms": 1653
+      },
+      {
+        "name": "07-native-code-run",
+        "ok": true,
+        "ms": 8191
+      },
+      {
+        "name": "08-native-code-debug",
+        "ok": true,
+        "ms": 972
+      },
+      {
+        "name": "09-native-word",
+        "ok": true,
+        "ms": 7384
+      },
+      {
+        "name": "09b-native-word-save",
+        "ok": true,
+        "ms": 1237
+      },
+      {
+        "name": "10-native-excel",
+        "ok": true,
+        "ms": 2795
+      },
+      {
+        "name": "10b-native-excel-edit-save",
+        "ok": true,
+        "ms": 756
+      },
+      {
+        "name": "11-native-pdf",
+        "ok": true,
+        "ms": 2266
+      },
+      {
+        "name": "11b-native-pdf-text",
+        "ok": true,
+        "ms": 121
+      },
+      {
+        "name": "11c-native-pdf-edit-save",
+        "ok": true,
+        "ms": 822
+      },
+      {
+        "name": "12-native-menus",
+        "ok": true,
+        "ms": 429
+      }
+    ],
+    "nativeDiagnostics": [],
+    "screenshots": [
+      {
+        "name": "01-workspace.png",
+        "bytes": 70633,
+        "sha256": "ab5994bbaf252d16e83923fe6fb489b5bc50afcf94a189beaf42606e6843c86b"
+      },
+      {
+        "name": "02-native-text-save.png",
+        "bytes": 66416,
+        "sha256": "acf51ddc82f616deb7e5064fe7399e6cc986958cf86fa2195850615ca3be3140"
+      },
+      {
+        "name": "03-native-presentation-navigation.png",
+        "bytes": 89683,
+        "sha256": "398868375ee15ecde7394e0836525a4209116b0b699976c7f7f47a333e72caf6"
+      },
+      {
+        "name": "04-native-presentation-edit-save.png",
+        "bytes": 84661,
+        "sha256": "1a3fbc6dd1d663a9d4c8a4ce8e4e559ab3a0ffd249451e56aad902115a9cd0c6"
+      },
+      {
+        "name": "06-native-markdown.png",
+        "bytes": 73024,
+        "sha256": "ea1d36743f9f6202f90501dc48e9717a05627bb2d7a2bbe00770c7c45975be86"
+      },
+      {
+        "name": "07-native-code-run.png",
+        "bytes": 97200,
+        "sha256": "60b966667552708e81ee0373b67e531d4c0a3bdc343cd0006f9334c297743e90"
+      },
+      {
+        "name": "08-native-code-debug.png",
+        "bytes": 95230,
+        "sha256": "caf6dcfad31509157c7dd14f166e88be4e0e01d4ee779ea209a2192dc791fed1"
+      },
+      {
+        "name": "08a-native-debug-paused.png",
+        "bytes": 103258,
+        "sha256": "efdaa35b37db6ad5589618803a6cfa7cb51f99316e159f6ecfce9cae64fead9e"
+      },
+      {
+        "name": "09-native-word.png",
+        "bytes": 103359,
+        "sha256": "139886974b11eabee7f6ffa239ec3f23aeac5cfea34c52a2dc35b640dafba499"
+      },
+      {
+        "name": "09b-native-word-save.png",
+        "bytes": 101633,
+        "sha256": "116343dcbeca90b9fd8750c43163bb0ddd092b77aa27f94c50c0ce25c63e886c"
+      },
+      {
+        "name": "10-native-excel.png",
+        "bytes": 103245,
+        "sha256": "b4a673ea2dbc276ef48a664166abbb3e276c5ec4f59481193296bdedff909086"
+      },
+      {
+        "name": "10b-native-excel-edit-save.png",
+        "bytes": 97768,
+        "sha256": "6d3fb17bf21bf39f6d3bcc0d9ce1f2cb5eb838b5f812c5af48f6f2ed0613eac3"
+      },
+      {
+        "name": "11-native-pdf.png",
+        "bytes": 87964,
+        "sha256": "0077ebe6404445af16dc523893c4e530285387843a1711e4f93f939affebf93b"
+      },
+      {
+        "name": "11b-native-pdf-text.png",
+        "bytes": 87964,
+        "sha256": "0077ebe6404445af16dc523893c4e530285387843a1711e4f93f939affebf93b"
+      },
+      {
+        "name": "11c-native-pdf-edit-save.png",
+        "bytes": 79985,
+        "sha256": "15ec91ec6b35743c9ae4b7ed7ba4bf604a76beaf77edb39b81a5faab0251fbd6"
+      },
+      {
+        "name": "12-native-menus.png",
+        "bytes": 79669,
+        "sha256": "32000200856258fe19f307dfbb3d19bc023015d7105f29ae735815ede2402c3e"
+      }
+    ],
+    "evidenceBoundary": "x64 Windows QA identity, real Tauri/WebView2, isolated seven synthetic files, no mock desktop bridge/ResizeObserver wrapper, no external model or signed production release"
+  },
   "localeErrorKeys": {
     "ar": {
       "registry": 114,
@@ -990,5 +1316,632 @@
     "note": "Source review is not compilation, packaging, signing or physical-device coverage."
   },
   "officialSixPlatformArtifacts": "not verified by this Windows checkpoint; feature push is not the PR workflow",
-  "releaseOrMerge": "not performed"
+  "releaseOrMerge": "not performed",
+  "priorCheckpoint": {
+    "sha": "da0cd72222157b1c70824f9ff2f9d4fca0bde4a4",
+    "checkedUtc": "2026-12-24T07:31:46+00:00",
+    "passed": 19,
+    "notYetRecorded": [
+      19,
+      20
+    ]
+  },
+  "supplementalNative": {
+    "featureCommit": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "tree": "3110f939abc29deb100ea7a76a0936af1bf6e456",
+    "sameOrdinaryQaExeSha256": "6e107a14dc04473ad21fcce25b4853df40d2db3aa0bbc27cfc8bdfb45b32f203",
+    "animatedSyntheticPptxSha256": "718b7ac305205f7090751fc810999eeb9f98d39a16f6cdf71989522bac0b8d14",
+    "shellProgram": "Windows cmd builtin arithmetic; no external program, network or filesystem command",
+    "profile": "same previously isolated native WebView profile after the canonical 15-step protocol",
+    "wrapperExit": 0,
+    "interactionExit": 0,
+    "steps": [
+      {
+        "name": "01-workspace",
+        "ok": true,
+        "ms": 7621
+      },
+      {
+        "name": "02-native-agent-collapse-and-restore",
+        "ok": true,
+        "ms": 2897
+      },
+      {
+        "name": "03-native-terminal-first-command",
+        "ok": true,
+        "ms": 462
+      },
+      {
+        "name": "04-native-terminal-second-session-isolated",
+        "ok": true,
+        "ms": 353
+      },
+      {
+        "name": "05-native-terminal-close-and-restore",
+        "ok": true,
+        "ms": 449
+      },
+      {
+        "name": "06-native-file-tree-rapid-switch",
+        "ok": true,
+        "ms": 1218
+      },
+      {
+        "name": "07-native-slideshow-real-click-animation",
+        "ok": true,
+        "ms": 1721
+      }
+    ],
+    "diagnostics": [],
+    "screenshots": [
+      {
+        "name": "01-workspace.png",
+        "bytes": 70633,
+        "sha256": "ab5994bbaf252d16e83923fe6fb489b5bc50afcf94a189beaf42606e6843c86b"
+      },
+      {
+        "name": "02-native-agent-collapse-and-restore.png",
+        "bytes": 57006,
+        "sha256": "28a60fd1ded917d50a8c8ac182956316e461836009daccee7df7a92e07e5d5c7"
+      },
+      {
+        "name": "03-native-terminal-first-command.png",
+        "bytes": 81565,
+        "sha256": "b59105f4cdcf11014d6cedce30fee7f37b67feae90f943a9ee88b8897a390636"
+      },
+      {
+        "name": "04-native-terminal-second-session-isolated.png",
+        "bytes": 82619,
+        "sha256": "5597ef67a7650b76decc473a7fd8d6d0e96fc5ff3fccd43bc25cfa3f29371508"
+      },
+      {
+        "name": "05-native-terminal-close-and-restore.png",
+        "bytes": 61975,
+        "sha256": "60f0fe19a6c74392ca2c6908a8fcca2acce798188f68a2d9f09e8cc019d791f6"
+      },
+      {
+        "name": "06-native-file-tree-rapid-switch.png",
+        "bytes": 63347,
+        "sha256": "9c05ff29d40dc83022eab19a7f7791896815d5c62dd32396f6cf1ea609ca6271"
+      },
+      {
+        "name": "07-native-slideshow-real-click-animation.png",
+        "bytes": 89024,
+        "sha256": "2340e0c855bb329638a9597ea2a44952a1ae1ec78ac75c1c3aa31262fb22c2da"
+      }
+    ],
+    "testHarnessContext": "Before this independent pinned run, a draft terminal probe incorrectly assumed Node on the PTY PATH; both sessions reported command not found. Another candidate run stopped before terminal input on a capture timeout. Neither is counted as a terminal pass."
+  },
+  "browserSignalsByGate": {
+    "14": [
+      {
+        "test": "keeps a terminal exited if its shell exits before startup is acknowledged",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "kills a session again when close wins a pending terminal start",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "routes ANSI, Unicode, input, resize, exit, and four tabs by exact session id",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      }
+    ],
+    "21": [
+      {
+        "test": "hides the cache readout when no provider measured caching",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "renders the collaboration transcript and the aggregated cache readout",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "root-agent dropdown supports full keyboard navigation",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "sends the selected directed mode from the collaboration dialog to Tauri",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "sends the selected parallel mode from the collaboration dialog to Tauri",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "a cold editor switch unmounts Word before the spreadsheet engine is loaded",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Excel circular picker reconnects to rerendered Fortune controls",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Word color picker installs palette, custom wheel, and reset behavior",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Word color picker works inside the editor",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "dark mode DPR=1.5: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "dark mode DPR=1: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "dark mode DPR=1.25: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "light mode DPR=1: opaque ClearType canvas keeps white gutters and matches custom font in editor",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "PDF editing preserves colors, formats float font size, samples colored background, deletes embedded images, and renders crisply",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "places the PDF insertion caret at the clicked glyph on a monospace line",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "body text keeps its 2.5pt size and baseline inside a ruled editing box",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "body text keeps its 9pt size and baseline inside a ruled editing box",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "MuPDF worker edits, journals, saves, and reopens WAE annotations",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "MuPDF worker erases a body line when the replacement text is empty",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "MuPDF worker replaces body text via redaction and restores it through undo",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "PDF body text selects the line once then allows character editing with the mouse",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "PDF editor edits a whole multiline paragraph without changing neighboring text",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "PDF editor edits original body text in place and saves it",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "PDF editor portals its menus and persists edits through Ctrl+S",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "keeps a terminal exited if its shell exits before startup is acknowledged",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "kills a session again when close wins a pending terminal start",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "routes ANSI, Unicode, input, resize, exit, and four tabs by exact session id",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "excel toolbar reflows in both directions before sidebar mouseup",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "excel toolbar repacks dynamically when cell font width changes and omits orphan overflow dividers",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "right agent sidebar collapse/expand syncs Excel live without GPU-layer flash or post-collapse lag",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "word toolbar reflows in both directions before sidebar mouseup",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Control+S saves the actual XLSX after accepting an external reload",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "dispatches every visible application menu action",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "does not rename or delete a recent file still open in a background tab",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "keeps a dirty tab open if its close-save fails and closes after a successful retry",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "keeps newer Notepad edits dirty when a previous save finishes",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "keeps the first XLSX paste dirty even before Fortune baseline settlement",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "keyboard save reports a disk failure and retries the same dirty draft",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "opens, edits, and saves a granted text startup file through typed commands",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "opens every application menu in every supported language",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "protects an unsaved draft when switching to another document tab",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "records custom shortcuts and rejects conflicting assignments",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "restores persisted folders and all document tabs through granted session paths",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Save all preserves typing during the write and clears the tab only after a matching save",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "shows one tooltip and usable color/style controls for the Excel border combo",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "starts with the typed desktop bridge and renders the workspace",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "streamed chat follows the bottom without stealing a reader’s place or draft",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "switches language and theme without loading an editor eagerly",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "clicking text in a multipage split table causes zero vertical wobble and no page thrash",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "native ctrl-wheel reaches the Word app on supporting platforms",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      },
+      {
+        "test": "Word zoom across the two-page threshold is seamless (no page rebuild, paired spreads, cover + anchor)",
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        }
+      }
+    ]
+  },
+  "initialWebBundle": {
+    "mainGzipBytes": 358163,
+    "candidateGzipBytes": 350184,
+    "savedBytes": 7979,
+    "sameToolingOwnBaseline": true,
+    "note": "initial JS/CSS contract; not all lazy chunks or installed footprint"
+  },
+  "windowsRustHarnessResults": [
+    {
+      "result": "ok",
+      "passed": 259,
+      "failed": 0
+    },
+    {
+      "result": "ok",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "result": "ok",
+      "passed": 0,
+      "failed": 0
+    }
+  ],
+  "browserRunnerSummaries": {
+    "14": [
+      "21/21 web canaries passed"
+    ],
+    "21": [
+      "51 passed (3.0m)"
+    ]
+  },
+  "curatedLocalArchive": {
+    "filename": "ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip",
+    "entries": 24,
+    "bytes": 1820652,
+    "sha256": "9e6c3fc9c0bae5c8960d59317a51c21722b54db5b274bb2932eb887dd1351d9d",
+    "privateLocation": "D:\\Temp\\WpsAstra-v2\\ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip",
+    "contains": "manifest plus hash-verified synthetic native window PNG only"
+  }
 }

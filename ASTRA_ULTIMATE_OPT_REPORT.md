@@ -374,3 +374,69 @@ Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全�
 固定该 SHA 的原生二进制复测仍在排队或执行；不以预提交 15/15 代替。
 
 以上为本机证据。未据此宣称官方 GitHub 六平台工件、签名发行、六台实体机或默认分支的验收。
+
+## C14：固定 Windows 候选的合并验收账本
+
+这次只更新文档。被测试的代码固定为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2（tree 3110f939abc29deb100ea7a76a0936af1bf6e456），完整命令、开始/结束时间与原始返回码见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
+
+原始门禁已退出 0：**21/21**；退出非零：无；未收到原始退出记录：无。新增测试不代替原要求，失败不撤销。
+
+|编号|实际入口|退出码|秒|
+|---:|---|---:|---:|
+|1|engine-patches|0|0.78|
+|2|version|0|0.09|
+|3|sensitive|0|2.89|
+|4|release-contract|0|9.75|
+|5|audit-full|0|2.23|
+|6|audit-production|0|2.08|
+|7|associations|0|0.14|
+|8|i18n|0|7.7|
+|9|providers|0|26.5|
+|10|generated|0|69.12|
+|11|wiring|0|0.91|
+|12|typecheck|0|20.14|
+|13|structural|0|21.78|
+|14|web-canaries|0|197.72|
+|15|sidecar|0|0.73|
+|16|build|0|253.3|
+|17|bundle-inputs|0|2.48|
+|18|fmt|0|11.12|
+|19|clippy|0|117.94|
+|20|rust-tests|0|22.5|
+|21|e2e|0|182.39|
+
+初载 JS/CSS gzip：main 358,163 B → 候选 350,184 B，减少 7,979 B（2.23%）。不把该数字当所有懒加载资源大小或常驻内存。
+
+41 个结构检查在同一条命令中完成；九语种 889 键对齐，114 个 Rust 错误码逐语种对应；full 与 production 审计均为 0 个未豁免的 high/critical 项，不是所有级别都没有问题。
+
+独立原生办公程序：15/15，严格退出码 0，记录的诊断 0 条。
+- 01-workspace：通过
+- 02-native-text-save：通过
+- 03-native-presentation-navigation：通过
+- 04-native-presentation-edit-save：通过
+- 06-native-markdown：通过
+- 07-native-code-run：通过
+- 08-native-code-debug：通过
+- 09-native-word：通过
+- 09b-native-word-save：通过
+- 10-native-excel：通过
+- 10b-native-excel-edit-save：通过
+- 11-native-pdf：通过
+- 11b-native-pdf-text：通过
+- 11c-native-pdf-edit-save：通过
+- 12-native-menus：通过
+
+追加真实桌面交互（右栏、两个独立 cmd、文件树快速切换、PPTX 点击动画）：7/7，严格退出码 0，记录的诊断 0 条。
+- 01-workspace：通过
+- 02-native-agent-collapse-and-restore：通过
+- 03-native-terminal-first-command：通过
+- 04-native-terminal-second-session-isolated：通过
+- 05-native-terminal-close-and-restore：通过
+- 06-native-file-tree-rapid-switch：通过
+- 07-native-slideshow-real-click-animation：通过
+
+追加终端用 Windows cmd 内置算术验证，不调用外部模型。早期探针误假设 Node 位于隔离终端 PATH，返回“命令不存在”；另一轮未进入终端即截屏超时。两次均未计为终端通过。
+
+用户云电脑上的截图包：D:\Temp\WpsAstra-v2\ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip；SHA-256 9e6c3fc9c0bae5c8960d59317a51c21722b54db5b274bb2932eb887dd1351d9d。仅含有授权的合成文档窗口截图及结果清单，不包含环境变量、shell 历史或个人数据。
+
+Windows x64 真桌面与 Edge 测试桥分别列账。本地验证不代表原生 macOS/Linux/Windows ARM 实机、六平台 hosted PR 构建、签名发行或实际调用第三方模型。未更改 main、未创建 PR 或发行标签。
