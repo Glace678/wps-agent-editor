@@ -3,7 +3,7 @@ import { findTableRegions, removeTableFromSource, replaceMarkdownBodyRegion, str
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { enableEditablePreviewRegions, focusAdjacentTableCell, focusMarkdownBodyRegion } from './text-editor/preview-dom'
 import { clearTableRowSelection, insertTableRowAfter, markTableRowInsertTarget, markTableSelected } from './text-editor/table'
-import type { SelectionRange, TableDragCandidate } from './TextEditor'
+import type { SelectionRange, TableDragCandidate } from './text-editor/selection-types'
 
 interface NotepadTableKeyboardOptions {
   previewRef: React.RefObject<HTMLElement>

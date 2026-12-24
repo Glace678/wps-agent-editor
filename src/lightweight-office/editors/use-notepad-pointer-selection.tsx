@@ -1,7 +1,7 @@
 import { useCallback, type MouseEvent as ReactMouseEvent } from 'react'
 import { focusMarkdownBodyRegion, focusPlainTextBodyRegion } from './text-editor/preview-dom'
 import { clearTableRowSelection, markTableRowInsertTarget, markTableRowRangeSelected, markTableSelected, tableRowAtPoint } from './text-editor/table'
-import type { TableDragCandidate } from './TextEditor'
+import type { TableDragCandidate } from './text-editor/selection-types'
 
 interface NotepadPointerSelectionOptions {
   handleLinkCtrlClick: (event: ReactMouseEvent<HTMLElement>) => void

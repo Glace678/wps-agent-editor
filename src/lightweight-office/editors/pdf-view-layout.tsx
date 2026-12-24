@@ -1,5 +1,8 @@
 
-import type { PdfNormalizedRect, PdfRotation } from '../pdf/mupdf-protocol'
+import type { PdfNormalizedRect, PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
+import { pdfViewSize } from '../pdf/pdf-coordinates'
+import { clampZoom } from '../pdf/pdf-viewer-utils'
+import type { PdfFitMode, PdfPageLayout } from '../components/PdfToolbar'
 
 const MAX_PAGE_CSS_WIDTH = 896
 
@@ -9,6 +12,20 @@ export const PAGE_GAP = 16
 
 export function basePageWidth(clientWidth: number): number {
   return Math.max(64, Math.min(MAX_PAGE_CSS_WIDTH, clientWidth - CONTAINER_H_PADDING))
+}
+
+/** Use both viewport axes and the particular active page, not the last selected fit button. */
+export function pdfFitZoom(
+  mode: PdfFitMode, layout: PdfPageLayout, rotation: PdfRotation,
+  page: PdfPageInfo | undefined, clientWidth: number, clientHeight: number,
+): number | null {
+  if (mode === 'custom' || !page) return null
+  const insideWidth = clientWidth - CONTAINER_H_PADDING, insideHeight = clientHeight - CONTAINER_H_PADDING
+  if (insideWidth <= 40 || insideHeight <= 40) return null
+  const base = basePageWidth(clientWidth), view = pdfViewSize(page, rotation)
+  const perPage = layout === 'two' ? (insideWidth - PAGE_GAP) / 2 : insideWidth
+  const width = perPage / base
+  return clampZoom(mode === 'width' ? width : Math.min(width, insideHeight * view.width / (base * view.height)))
 }
 
 export function isPdfTextInVisibleBand(

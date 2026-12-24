@@ -1,6 +1,7 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
+import { PresentationInlineField, usePresentationInlineField } from './PresentationInlineField'
 import { desktopApi } from '@/platform'
-import { buildTextIndex, PptxViewer, type TextIndexEntry } from '@aiden0z/pptx-renderer'
+import { PptxViewer } from '@aiden0z/pptx-renderer'
 import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type WheelEvent as ReactWheelEvent } from 'react'
@@ -12,8 +13,8 @@ import { PresentationFileSession } from '../utils/presentation-file-session'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
-import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
-import { buildPresentationOutline, mainSlideElement, parseOutlineSlides } from '../utils/presentation-outline'
+import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
+import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { PresentationToolbarTooltip } from './presentation-controls'
 import { usePresentationSlides } from './use-presentation-slides'
@@ -39,12 +40,6 @@ interface WheelNavigationGesture {
   direction: -1 | 0 | 1
   armed: boolean
   idleTimer: number | null
-}
-
-interface InlineTextEdit {
-  slideIndex: number
-  entry: TextIndexEntry
-  text: string
 }
 
 export function PresentationViewer({
@@ -86,11 +81,6 @@ export function PresentationViewer({
   const [editDialogMode, setEditDialogMode] = useState<PresentationEditDialogMode | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editBody, setEditBody] = useState('')
-  const [inlineEdit, setInlineEdit] = useState<InlineTextEdit | null>(null)
-  const [inlineEditText, setInlineEditText] = useState('')
-  const inlineEditRef = useRef<InlineTextEdit | null>(null)
-  const inlineEditTextRef = useRef('')
-  const suppressStageClickFocusRef = useRef(false)
   const thumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
   const preferredThumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
 
@@ -277,100 +267,9 @@ export function PresentationViewer({
     [zoom, setClampedZoom],
   )
 
-  const currentSlideTextEntries = useMemo(() => {
-    const data = viewer?.presentationData
-    const slide = data?.slides[currentSlide]
-    if (!data || !slide) return []
-    const excludedNodeIds = new Set(
-      slide.nodes
-        .filter((node) => NON_EDITABLE_PLACEHOLDER_TYPES.has(node.placeholder?.type ?? ''))
-        .map((node) => node.id),
-    )
-    try {
-      return buildTextIndex(data, {
-        includeShapes: true,
-        includeTables: false,
-        includeGroups: false,
-      }).filter((entry) => (
-        entry.slideIndex === currentSlide
-        && entry.textKind === 'shape'
-        && entry.nodeType === 'shape'
-        && !excludedNodeIds.has(entry.nodeId)
-      ))
-    } catch (error) {
-      console.warn('[PresentationViewer] Unable to build editable text index:', error)
-      return []
-    }
-  }, [currentSlide, viewer])
-
-  const commitInlineEdit = useCallback(() => {
-    const edit = inlineEditRef.current
-    const pendingText = inlineEditTextRef.current
-    inlineEditRef.current = null
-    inlineEditTextRef.current = ''
-    setInlineEdit(null)
-    setInlineEditText('')
-    if (!edit || editBusy || loading) return
-    // Use the raw text the user typed; trimming would silently drop meaningful
-    // leading/trailing spaces.
-    const text = pendingText
-    if (text === edit.entry.text) return
-    void executeEditOperation({
-      type: 'updateNodeText',
-      slideIndex: edit.slideIndex,
-      nodeId: edit.entry.nodeId,
-      text,
-    })
-  }, [editBusy, executeEditOperation, loading])
-
-  const onSlideHostMouseDown = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
-    if (isPresenting || loading || editBusy) return
-    const host = slideHostRef.current
-    const slideEl = host ? mainSlideElement(host) : null
-    const activeViewer = viewerRef.current
-    if (!slideEl || !activeViewer) return
-    const rect = slideEl.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return
-    const target = event.target instanceof HTMLElement ? event.target : null
-    if (target?.closest('[data-presentation-inline-edit]')) return
-
-    const scaleX = rect.width / activeViewer.slideWidth
-    const scaleY = rect.height / activeViewer.slideHeight
-    const x = (event.clientX - rect.left) / scaleX
-    const y = (event.clientY - rect.top) / scaleY
-
-    const hit = currentSlideTextEntries.find((entry) => (
-      x >= entry.bounds.x
-      && x <= entry.bounds.x + entry.bounds.w
-      && y >= entry.bounds.y
-      && y <= entry.bounds.y + entry.bounds.h
-    ))
-    if (!hit) {
-      inlineEditRef.current = null
-      inlineEditTextRef.current = ''
-      setInlineEdit(null)
-      setInlineEditText('')
-      return
-    }
-
-    if (inlineEditRef.current && inlineEditRef.current.entry.nodeId !== hit.nodeId) {
-      commitInlineEdit()
-    }
-    event.preventDefault()
-    suppressStageClickFocusRef.current = true
-    const nextEdit: InlineTextEdit = { slideIndex: currentSlide, entry: hit, text: hit.text }
-    inlineEditRef.current = nextEdit
-    inlineEditTextRef.current = hit.text
-    setInlineEditText(hit.text)
-    setInlineEdit(nextEdit)
-  }, [commitInlineEdit, currentSlide, currentSlideTextEntries, editBusy, isPresenting, loading])
-
-  useEffect(() => {
-    inlineEditRef.current = null
-    inlineEditTextRef.current = ''
-    setInlineEdit(null)
-    setInlineEditText('')
-  }, [currentSlide, file])
+  const inline = usePresentationInlineField({
+    viewer, viewerRef, slideHostRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
+  })
 
   const addSlide = useCallback(() => {
     void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
@@ -580,8 +479,8 @@ export function PresentationViewer({
     // The click that opened the inline edit box targets the slide content
     // (rendered before the box exists), so its focus-stealing behaviour must
     // not blur the just-mounted textarea and close the box immediately.
-    if (suppressStageClickFocusRef.current) {
-      suppressStageClickFocusRef.current = false
+    if (inline.suppressStageClickFocusRef.current) {
+      inline.suppressStageClickFocusRef.current = false
       return
     }
     const target = event.target instanceof HTMLElement ? event.target : null
@@ -597,24 +496,6 @@ export function PresentationViewer({
     width: thumbnailPaneWidth,
     '--presentation-thumbnail-scale': String(estimatedThumbnailScale(thumbnailPaneWidth)),
   } as CSSProperties
-  const inlineEditMetrics = inlineEdit && inlineEdit.slideIndex === currentSlide && !isPresenting
-    ? (() => {
-        const host = slideHostRef.current
-        const slideEl = host ? mainSlideElement(host) : null
-        const data = viewer?.presentationData
-        if (!slideEl || !data || data.width <= 0 || data.height <= 0) return null
-        const rect = slideEl.getBoundingClientRect()
-        if (rect.width <= 0 || rect.height <= 0) return null
-        const scaleX = rect.width / data.width
-        const scaleY = rect.height / data.height
-        return {
-          left: inlineEdit.entry.bounds.x * scaleX,
-          top: inlineEdit.entry.bounds.y * scaleY,
-          width: Math.max(1, inlineEdit.entry.bounds.w * scaleX),
-          height: Math.max(1, inlineEdit.entry.bounds.h * scaleY),
-        }
-      })()
-    : null
 
   return (
     <TooltipProvider delayDuration={450}>
@@ -847,43 +728,9 @@ export function PresentationViewer({
               className="presentation-slide-host relative shrink-0 overflow-hidden bg-white shadow-[0_4px_22px_rgba(0,0,0,0.24)]"
               style={{ width: slideSize.width, height: slideSize.height }}
               data-testid="presentation-slide-host"
-              onMouseDown={onSlideHostMouseDown}
+              onMouseDown={inline.onSlideHostMouseDown}
             >
-              {inlineEditMetrics ? (
-                <div
-                  className="presentation-inline-edit"
-                  data-testid="presentation-inline-edit"
-                  style={inlineEditMetrics}
-                >
-                  <textarea
-                    autoFocus
-                    aria-label={t('presentationViewer.editSlideText')}
-                    value={inlineEditText}
-                    spellCheck={false}
-                    onChange={(event) => {
-                      inlineEditTextRef.current = event.target.value
-                      setInlineEditText(event.target.value)
-                    }}
-                    onBlur={commitInlineEdit}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') {
-                        event.preventDefault()
-                        inlineEditRef.current = null
-                        inlineEditTextRef.current = ''
-                        setInlineEdit(null)
-                        setInlineEditText('')
-                        return
-                      }
-                      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-                        event.preventDefault()
-                        commitInlineEdit()
-                        return
-                      }
-                      event.stopPropagation()
-                    }}
-                  />
-                </div>
-              ) : null}
+              <PresentationInlineField field={inline} />
             </div>
           </div>
 

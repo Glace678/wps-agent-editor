@@ -399,6 +399,12 @@ test('opens, edits, and saves a granted text startup file through typed commands
   await expect(editor).toBeVisible()
   await expect(editor).toHaveValue('typed desktop bridge\n')
   await editor.fill('changed through Tauri')
+  const print = page.locator('pre.notepad-print-document')
+  await expect(print).toHaveText('')
+  await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')))
+  await expect(print).toHaveText('changed through Tauri')
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+  await expect(print).toHaveText('')
   await editor.press(process.platform === 'darwin' ? 'Meta+s' : 'Control+s')
 
   await expect.poll(() => page.evaluate(() => (
@@ -800,7 +806,6 @@ test('keeps the first XLSX paste dirty even before Fortune baseline settlement',
   await page.evaluate(() => Reflect.get(window, '__WAE_RELEASE_EXCEL_TIMERS__')())
   await expect(dirtyButtons).toHaveCount(1)
 })
-
 
 test('Control+S saves the actual XLSX after accepting an external reload', async ({ page }) => {
   await page.goto('/?session=excel')

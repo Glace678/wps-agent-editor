@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session.ts'
 import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target.ts'
 import { PresentationMotionController } from '../src/lightweight-office/editors/presentation-animation.ts'
+import { editableTextOnSlide } from '../src/lightweight-office/utils/presentation-editable-index.ts'
+import { bindNotepadPrintSnapshot } from '../src/lightweight-office/editors/text-editor/NotepadPrintSnapshot.tsx'
+import { pdfFitZoom } from '../src/lightweight-office/editors/pdf-view-layout.tsx'
+import { makeSlideshow } from '../tests/e2e/support/minimal-slideshow.ts'
+import { buildPresentationOutline } from '../src/lightweight-office/utils/presentation-outline.ts'
 import { mock } from 'node:test'
 import { JSDOM } from 'jsdom'
 import ExcelJS from 'exceljs'
@@ -637,6 +642,54 @@ function repeatedSlidePreparationKeepsClickProgress() {
     dom.window.close()
   }
 }
+async function editHitsLeaveOffscreenSlidesLazy() {
+  const dom = new JSDOM('<main/>')
+  const names=['DOMParser','XMLSerializer','HTMLElement','Element','Node']
+  const prior = new Map(names.map(n=>[n,Object.getOwnPropertyDescriptor(globalThis,n)]))
+  try {
+    for (const name of names) Object.defineProperty(globalThis,name,{configurable:true,value:dom.window[name]})
+    const {parseZip,buildPresentation,buildTextIndex} = await import('@aiden0z/pptx-renderer')
+    const bytes = Uint8Array.from(await makeSlideshow(80))
+    const archive = await parseZip(bytes.buffer)
+    const full=buildPresentation(archive,{lazySlides:true}), current=buildPresentation(archive,{lazySlides:true})
+    const count=p=>p.slides.filter(slide=>slide.nodesMaterialized).length
+    assert.equal(count(current),0)
+    const fullStart=performance.now()
+    const expected=buildTextIndex(full,{includeShapes:true,includeTables:false,includeGroups:false}).filter(row=>row.slideIndex===63)
+    const fullMs=performance.now()-fullStart, limitedStart=performance.now()
+    const observed=editableTextOnSlide(current,63), limitedMs=performance.now()-limitedStart
+    assert.deepEqual(observed,expected)
+    assert.ok(observed.some(row=>row.text==='Page 64 body' && row.nodePath.startsWith('slides/63/')))
+    assert.equal(count(full),80);assert.equal(count(current),1)
+    console.log('80-slide real OOXML hit-test: '+count(full)+' -> '+count(current)+' parsed slides; same rows and bounds; whole/single index ms '+fullMs.toFixed(2)+'/'+limitedMs.toFixed(2))
+    const outline=buildPresentationOutline(current)
+    assert.equal(outline.length,80);assert.equal(outline[63].title,'Page 64 body')
+  } finally {
+    for (const [k,desc] of prior){if(desc) Object.defineProperty(globalThis,k,desc);else delete globalThis[k]}
+    dom.window.close()
+  }
+}
+function printingAndFittingReadOnlyTheLiveSurface() {
+  const dom = new JSDOM('<pre></pre>'), el=dom.window.document.querySelector('pre')
+  try {
+    let draft='a', reads=0
+    const dispose=bindNotepadPrintSnapshot(dom.window,el,()=>{reads++;return draft})
+    draft='x'.repeat(120000)+'\r\nlatest'
+    assert.equal(el.textContent,'');assert.equal(reads,0)
+    dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(el.textContent,draft)
+    dom.window.dispatchEvent(new dom.window.Event('afterprint'));assert.equal(el.textContent,'');assert.equal(reads,1)
+    dispose();dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(reads,1)
+  } finally { dom.window.close() }
+  const portrait={index:0,width:600,height:1000}, landscape={index:1,width:1000,height:600}
+  const fit=(page,height,rotation=0,mode='page',layout='single')=>pdfFitZoom(mode,layout,rotation,page,900,height)
+  assert.ok(fit(portrait,400)<fit(portrait,700));assert.ok(fit(portrait,700)<fit(landscape,700))
+  assert.equal(fit(portrait,700,90),fit(landscape,700))
+  assert.equal(fit(portrait,400,0,'width'),fit(portrait,800,0,'width'))
+  assert.ok(fit(portrait,800,0,'width','two')<fit(portrait,800,0,'width'))
+  assert.equal(fit(portrait,10),null)
+}
+await editHitsLeaveOffscreenSlidesLazy()
+printingAndFittingReadOnlyTheLiveSurface()
 repeatedSlidePreparationKeepsClickProgress()
 await pdfConflictAndCopyStayInTheirOriginalDocument()
 await presentationWritesUseOneOrderedDocumentGeneration()

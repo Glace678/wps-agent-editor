@@ -1,0 +1,19 @@
+export interface SelectionRange {
+  start: number
+  end: number
+}
+
+export interface TableDragCandidate {
+  table: HTMLTableElement
+  row: HTMLTableRowElement | null
+  startCell: HTMLTableCellElement | null
+  startRow: HTMLTableRowElement | null
+  currentRow: HTMLTableRowElement | null
+  startX: number
+  startY: number
+  selected: boolean
+}
+
+export interface PendingTableInsertion {
+  tableIndex: number
+}

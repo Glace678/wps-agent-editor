@@ -1,7 +1,9 @@
 import { desktopApi } from '@/platform'
+import type { SelectionRange } from './text-editor/selection-types'
+import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
+import { NotepadPrintSnapshot } from './text-editor/NotepadPrintSnapshot'
 import { errorMessage } from '@/platform/app-error'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import DOMPurify from 'dompurify'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName } from '@/lib/path'
@@ -20,14 +22,13 @@ import { MarkdownViewModeSelect } from './text-editor/MarkdownViewModeSelect'
 import { NotepadCommandBar } from './NotepadCommandBar'
 import { NotepadSettingsPage } from './NotepadSettingsPage'
 import { applyLineEnding, countLines, decodeTextFile, encodingLabel, getCursorPosition, getLineOffset, lineEndingLabel, type LineEnding, type TextEncoding } from './text-editor-utils'
-import { findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
+import { findTableRegions, insertHtmlTableAtSelection, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, stripTableRegions } from './notepad-tables'
 import { isSafeNotepadLink } from './text-editor/escape'
 import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
 import { fontStretchValue } from './text-editor/format'
-import { renderNotepadMarkdown, serializeMarkdownBodyRegion } from './text-editor/markdown'
-import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
+import { serializeMarkdownBodyRegion } from './text-editor/markdown'
+import { elementForNode, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
-import { markTableSelected } from './text-editor/table'
 import { NOTEPAD_FONT_POINT_TO_PIXEL } from './text-editor/zoom'
 import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
 import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
@@ -55,25 +56,7 @@ interface TextEditorProps {
   onShellCloseTab?: () => void
 }
 
-export interface SelectionRange {
-  start: number
-  end: number
-}
-
-export interface TableDragCandidate {
-  table: HTMLTableElement
-  row: HTMLTableRowElement | null
-  startCell: HTMLTableCellElement | null
-  startRow: HTMLTableRowElement | null
-  currentRow: HTMLTableRowElement | null
-  startX: number
-  startY: number
-  selected: boolean
-}
-
-interface PendingTableInsertion {
-  tableIndex: number
-}
+export type { SelectionRange, TableDragCandidate } from './text-editor/selection-types'
 
 interface TextTab {
   id: string
@@ -110,27 +93,12 @@ export function TextEditor({
 }: TextEditorProps) {
   const { language, t } = useTranslation()
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const previewRef = useRef<HTMLElement>(null)
+  const previewState = useNotepadPreviewRefs()
+  const { previewRef, lastPreviewShellRef, livePreviewSourceRef, pendingPlainFormatRef, keepPlainFormattedRef,
+    tableDragCandidateRef, selectedTableRef, previewSelectionRef, pendingTableInsertionRef } = previewState
   const editorViewportRef = useRef<HTMLDivElement>(null)
-  /** Non-table shell of last painted source — skip full DOM rebuild when only cells change. */
-  const lastPreviewShellRef = useRef<string | null>(null)
-  /** Exact source already represented by a live contentEditable DOM mutation. */
-  const livePreviewSourceRef = useRef<string | null>(null)
-  /**
-   * Inline format requested from the syntax view on a plain document. Plain
-   * text has no `~~`/`**` syntax to insert, so the click is deferred to the
-   * formatted preview, where execCommand draws a real strike-through line.
-   */
-  const pendingPlainFormatRef = useRef<{ command: string; start: number; end: number } | null>(null)
-  /** Keep a plain document in the formatted view for a formatting session; the
-   * table-only auto-recovery stays off until the user leaves the view. */
-  const keepPlainFormattedRef = useRef(false)
   const tableHistoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rowInsertTargetRef = useRef<HTMLTableRowElement | null>(null)
-  const tableDragCandidateRef = useRef<TableDragCandidate | null>(null)
-  const selectedTableRef = useRef<HTMLTableElement | null>(null)
-  const previewSelectionRef = useRef<Range | null>(null)
-  const pendingTableInsertionRef = useRef<PendingTableInsertion | null>(null)
   const textRef = useRef('')
   const savedTextRef = useRef('')
   const currentPathRef = useRef<string | null>(filePath)
@@ -1340,157 +1308,15 @@ export function TextEditor({
     }
   }
 
-  const formattedHtml = useMemo(
-    () => documentType === 'plain'
-      ? DOMPurify.sanitize(renderPlainTextTableDocument(text))
-      : renderNotepadMarkdown(text),
-    [documentType, text],
-  )
-
-  const revealPendingTableInsertion = useCallback((root: HTMLElement) => {
-    const pending = pendingTableInsertionRef.current
-    if (!pending) return
-
-    const newTable = root.querySelector<HTMLTableElement>('table[data-notepad-new-table="true"]')
-    const tables = root.querySelectorAll<HTMLTableElement>('table')
-    const table = tables[pending.tableIndex] ?? newTable ?? tables[tables.length - 1]
-    if (!table) return
-
-    pendingTableInsertionRef.current = null
-    table.removeAttribute('data-notepad-new-table')
-
-    const focusAndCenterTable = () => {
-      if (!table.isConnected) return
-
-      // Scroll the inserted table into the center of the viewport
-      table.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' })
-
-      const firstCell = table.querySelector<HTMLTableCellElement>('td, th')
-      if (firstCell) {
-        firstCell.focus({ preventScroll: true })
-        const selection = window.getSelection()
-        if (selection) {
-          const range = document.createRange()
-          range.selectNodeContents(firstCell)
-          range.collapse(true)
-          selection.removeAllRanges()
-          selection.addRange(range)
-          previewSelectionRef.current = range.cloneRange()
-        }
-      }
-    }
-
-    focusAndCenterTable()
-    requestAnimationFrame(focusAndCenterTable)
-    setTimeout(focusAndCenterTable, 30)
-  }, [])
-
-  // End a formatted table-editing session when its final table is deleted (plain text files only).
-  // A deliberate formatting session (inline format clicked from the syntax view)
-  // stays in the formatted view until the user switches back manually.
-  useEffect(() => {
-    if (documentType === 'markdown') return
-    if (!shouldRecoverSyntaxEditMode(text, markdownView, documentType)) return
-    if (keepPlainFormattedRef.current) return
-    livePreviewSourceRef.current = null
-    lastPreviewShellRef.current = null
-    setMarkdownView('syntax')
-    requestAnimationFrame(() => {
-      const editor = textareaRef.current
-      if (!editor) return
-      editor.focus()
-      const caret = selectionRef.current
-      const start = Math.min(caret.start, textRef.current.length)
-      const end = Math.min(caret.end, textRef.current.length)
-      editor.setSelectionRange(start, end)
-    })
-  }, [documentType, text, markdownView])
-
-  /** Apply an inline format deferred from the syntax view once the preview is painted. */
-  const applyPendingPlainFormat = useCallback((root: HTMLElement) => {
-    const pending = pendingPlainFormatRef.current
-    pendingPlainFormatRef.current = null
-    if (!pending) return
-    const range = locatePreviewRangeByOffsets(root, pending.start, pending.end)
-    if (!range) return
-    const selection = window.getSelection()
-    if (!selection) return
-    root.focus({ preventScroll: true })
-    selection.removeAllRanges()
-    selection.addRange(range)
-    previewSelectionRef.current = range.cloneRange()
-    formatFormattedPreview(pending.command)
-  }, [formatFormattedPreview])
-
-  useLayoutEffect(() => {
-    if (markdownView !== 'formatted') {
-      keepPlainFormattedRef.current = false
-      markTableSelected(selectedTableRef.current, null)
-      selectedTableRef.current = null
-      tableDragCandidateRef.current = null
-      livePreviewSourceRef.current = null
-      lastPreviewShellRef.current = null
-      return
-    }
-    // No tables left: the recovery effect will return plain text sessions to syntax.
-    if (
-      documentType !== 'markdown'
-      && !keepPlainFormattedRef.current
-      && shouldRecoverSyntaxEditMode(text, 'formatted', documentType)
-    ) {
-      livePreviewSourceRef.current = null
-      lastPreviewShellRef.current = null
-      return
-    }
-    const root = previewRef.current
-    if (!root) {
-      livePreviewSourceRef.current = null
-      return
-    }
-
-    const shell = stripTableRegions(text)
-    const domTableHtmls = Array.from(root.querySelectorAll('table')).map((table) =>
-      serializeTableElement(table as HTMLTableElement),
-    )
-    const liveDomAlreadyMatches = livePreviewSourceRef.current === text
-      && domTableHtmls.length === findTableRegions(text).length
-    livePreviewSourceRef.current = null
-    if (liveDomAlreadyMatches) {
-      lastPreviewShellRef.current = shell
-      enableEditablePreviewRegions(root, activeSpellCheck)
-      revealPendingTableInsertion(root)
-      return
-    }
-
-    // Skip rebuild only when non-table body is unchanged AND source table cells
-    // still match the live DOM (live typing). Undo/redo changes cells without
-    // touching the shell — must rebuild so the preview is not stale.
-    if (shouldSkipPreviewTableRebuild(text, domTableHtmls, lastPreviewShellRef.current)) {
-      enableEditablePreviewRegions(root, activeSpellCheck)
-      revealPendingTableInsertion(root)
-      return
-    }
-
-    const prevScrollTop = root.scrollTop
-    lastPreviewShellRef.current = shell
-    markTableSelected(selectedTableRef.current, null)
-    selectedTableRef.current = null
-    tableDragCandidateRef.current = null
-    root.innerHTML = formattedHtml
-    enableEditablePreviewRegions(root, activeSpellCheck)
-    if (pendingTableInsertionRef.current) {
-      revealPendingTableInsertion(root)
-    } else {
-      root.scrollTop = prevScrollTop
-    }
-    applyPendingPlainFormat(root)
-  }, [activeSpellCheck, applyPendingPlainFormat, documentType, formattedHtml, markdownView, revealPendingTableInsertion, text])
+  useNotepadPreviewProjection({
+    preview: previewState, textareaRef, textRef, selectionRef, documentType, markdownView, setMarkdownView,
+    text, activeSpellCheck, formatFormattedPreview,
+  })
 
   const cursor = useMemo(
     () => getCursorPosition(text, selection.start),
     [selection.start, text],
   )
-  const printText = useMemo(() => applyLineEnding(text, lineEnding), [lineEnding, text])
 
   if (error) {
     return (
@@ -1732,7 +1558,7 @@ export function TextEditor({
         </div>
       )}
 
-      <pre className="notepad-print-document" aria-hidden="true">{printText}</pre>
+      <NotepadPrintSnapshot textRef={textRef} lineEndingRef={lineEndingRef} />
       <div className="notepad-print-header" aria-hidden="true">{expandPrintTemplate(pageSetup.header, displayName)}</div>
       <div className="notepad-print-footer" aria-hidden="true">{expandPrintTemplate(pageSetup.footer, displayName)}</div>
       <style>{`@page { size: ${printSize}; margin: ${printMargins}; }`}</style>

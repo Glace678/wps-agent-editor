@@ -223,6 +223,25 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
   await expect(page.locator('[data-pdf-page-image]')).toHaveCount(1, { timeout: 10_000 })
 })
 
+test('PDF fit to page follows a height-only window resize without changing document zoom', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installMock(page, await buildFidelityTestPdf())
+  await page.setViewportSize({width: 1360, height: 820})
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] > img')).toBeVisible({timeout: 30_000})
+  await page.getByTestId('pdf-fit-page').click()
+  const box = () => page.locator('[data-page-num="1"]').first().evaluate(el => ({height:el.getBoundingClientRect().height, width:el.getBoundingClientRect().width}))
+  const initial = await box()
+  await page.setViewportSize({width: 1360, height: 450})
+  await expect.poll(async () => (await box()).height).toBeLessThan(initial.height - 60)
+  const short = await box()
+  expect(short.height).toBeLessThan(450)
+  await page.setViewportSize({width: 1360, height: 820})
+  await expect.poll(async () => Math.abs((await box()).height - initial.height)).toBeLessThanOrEqual(2)
+  await page.getByTestId('pdf-fit-page').click()
+  await expect(page.getByTestId('pdf-fit-page')).toHaveAttribute('aria-pressed','false')
+})
+
 test('a delayed image read cannot insert a first PDF’s image into the next document', async ({ page }) => {
   await installMock(page, await buildFidelityTestPdf(), true)
   await page.addInitScript(() => {

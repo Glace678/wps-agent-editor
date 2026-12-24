@@ -1,6 +1,7 @@
 import {
   buildTextIndex,
   type PresentationData,
+  type TextIndexEntry,
 } from '@aiden0z/pptx-renderer'
 import type { PresentationSlideText } from '@/types/presentation'
 import { MAX_OUTLINE_SLIDES } from './presentation-viewer-constants'
@@ -45,7 +46,12 @@ export function buildPresentationOutline(presentation: PresentationData | null):
   if (!presentation) return []
 
   try {
-    const textIndex = buildTextIndex(presentation)
+    const bySlide = new Map<number, TextIndexEntry[]>()
+    for (const entry of buildTextIndex(presentation)) {
+      const bucket = bySlide.get(entry.slideIndex)
+      if (bucket) bucket.push(entry)
+      else bySlide.set(entry.slideIndex, [entry])
+    }
 
     return presentation.slides.map((slide, slideIndex) => {
       const slidePathPrefix = `slides/${slideIndex}/nodes/`
@@ -59,10 +65,9 @@ export function buildPresentationOutline(presentation: PresentationData | null):
           .filter((node) => ['dt', 'ftr', 'sldNum'].includes(node.placeholder?.type ?? ''))
           .map((node) => node.id),
       )
-      const entries = textIndex
+      const entries = (bySlide.get(slideIndex) ?? [])
         .filter((entry) => (
-          entry.slideIndex === slideIndex
-          && entry.nodePath.startsWith(slidePathPrefix)
+          entry.nodePath.startsWith(slidePathPrefix)
           && !excludedNodeIds.has(entry.nodeId)
         ))
         .map((entry) => ({ ...entry, text: normalizeOutlineText(entry.text) }))

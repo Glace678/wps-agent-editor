@@ -1,22 +1,22 @@
 import { placeCaretAtPoint } from '../pdf/pdf-caret'
+import { usePdfViewport } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
-import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
-import { PdfToolbar, type PdfEditTool, type PdfFitMode, type PdfPageLayout } from '../components/PdfToolbar'
+import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
-import { canonicalLayerStyle, clampZoom, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES } from '../pdf/pdf-viewer-utils'
+import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan } from '../pdf/mupdf-protocol'
-import { CONTAINER_H_PADDING, PAGE_GAP, basePageWidth, isPdfTextInVisibleBand } from './pdf-view-layout'
+import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
@@ -71,17 +71,12 @@ export function PdfViewer({
   onRegisterSave,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
-  const { zoom, zoomIn, zoomOut, zoomReset, setZoomPercent } = useDocumentZoom()
 
   const [pages, setPages] = useState<PdfPageInfo[]>([])
   const [annotations, setAnnotations] = useState<PdfUiAnnotation[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [containerWidth, setContainerWidth] = useState(0)
   const [rotation, setRotation] = useState<PdfRotation>(0)
-  const [layout, setLayout] = useState<PdfPageLayout>('single')
-  const [fitMode, setFitMode] = useState<PdfFitMode>('custom')
-  const [fitZoom, setFitZoom] = useState<number | null>(null)
   const [currentPage, setCurrentPage] = useState(1)
   const [renderTargets, setRenderTargets] = useState<number[]>([])
   // Repaint-only tick: bumped when the ref-held rendered-page map mutates
@@ -159,11 +154,6 @@ export function PdfViewer({
   const [workerWarning, setWorkerWarning] = useState(false)
   const currentPageRef = useRef(1)
   const rotationRef = useRef<PdfRotation>(0)
-  const layoutRef = useRef<PdfPageLayout>('single')
-  const fitModeRef = useRef<PdfFitMode>('custom')
-  const fitZoomRef = useRef<number | null>(null)
-  // 进入适合模式前的原始缩放，二次点击时恢复。
-  const preFitZoomRef = useRef<number | null>(null)
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve())
   const dragStateRef = useRef<DragState | null>(null)
   // Detach for any in-flight annotation drag so a mid-drag unmount (tab switch)
@@ -228,9 +218,6 @@ export function PdfViewer({
   annotationsRef.current = annotations
   currentPageRef.current = currentPage
   rotationRef.current = rotation
-  layoutRef.current = layout
-  fitModeRef.current = fitMode
-  fitZoomRef.current = fitZoom
   editModeRef.current = editMode
   currentToolRef.current = currentTool
   selectedAnnotIdRef.current = selectedAnnotId
@@ -408,17 +395,6 @@ export function PdfViewer({
     },
   })
 
-  useEffect(() => {
-    const element = scrollRef.current
-    if (!element) return
-    const update = () => setContainerWidth(element.clientWidth)
-    update()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-
   // Cancel any in-flight annotation drag on unmount so document-level pointer
   // listeners are not left attached to a torn-down component.
   useEffect(() => () => {
@@ -426,91 +402,9 @@ export function PdfViewer({
     dragDetachRef.current = null
   }, [])
 
-  const effectiveZoom = fitMode !== 'custom' && fitZoom != null ? fitZoom : clampZoom(zoom)
-  const displayWidth = Math.max(64, Math.round(basePageWidth(containerWidth) * effectiveZoom))
-  const displayPercent = Math.round(effectiveZoom * 100)
-
-  const applyFit = useCallback((mode: 'page' | 'width') => {
-    const element = scrollRef.current
-    const page = pagesRef.current[currentPageRef.current - 1] ?? pagesRef.current[0]
-    if (!element || !page) return
-    const view = pdfViewSize(page, rotationRef.current)
-    const innerWidth = element.clientWidth - CONTAINER_H_PADDING
-    const innerHeight = element.clientHeight - CONTAINER_H_PADDING
-    const baseWidth = basePageWidth(element.clientWidth)
-    if (innerWidth <= 40 || innerHeight <= 40 || baseWidth <= 0) return
-    const perPageWidth = layoutRef.current === 'two' ? (innerWidth - PAGE_GAP) / 2 : innerWidth
-    let next = perPageWidth / baseWidth
-    if (mode === 'page') {
-      next = Math.min(next, innerHeight / (baseWidth * (view.height / view.width)))
-    }
-    next = clampZoom(next)
-    fitZoomRef.current = next
-    setFitZoom(next)
-  }, [])
-
-  // 仅在容器/布局真正变化且已处于适合模式时重算，避免切换 fitMode 时
-  // 同一轮被重复计算导致的跳动与横向滚动条闪现。
-  useEffect(() => {
-    if (fitMode !== 'custom') applyFit(fitMode)
-  }, [applyFit, containerWidth, layout, rotation])
-
-  const exitFitMode = useCallback(() => {
-    if (fitModeRef.current === 'custom') return
-    fitModeRef.current = 'custom'
-    fitZoomRef.current = null
-    setFitMode('custom')
-    setFitZoom(null)
-    // 恢复进入适合模式之前的原始缩放
-    const original = preFitZoomRef.current
-    preFitZoomRef.current = null
-    if (original != null) setZoomPercent(Math.round(original * 100))
-  }, [setZoomPercent])
-
-  const zoomInPdf = useCallback(() => {
-    exitFitMode()
-    zoomIn()
-  }, [exitFitMode, zoomIn])
-  const zoomOutPdf = useCallback(() => {
-    exitFitMode()
-    zoomOut()
-  }, [exitFitMode, zoomOut])
-  const zoomResetPdf = useCallback(() => {
-    exitFitMode()
-    zoomReset()
-  }, [exitFitMode, zoomReset])
-
-  const toggleFit = useCallback((mode: 'page' | 'width') => {
-    if (fitModeRef.current === mode) {
-      exitFitMode()
-      return
-    }
-    // 记录当前实际缩放作为还原点（仅首次进入适合模式时记录）
-    if (fitModeRef.current === 'custom') {
-      preFitZoomRef.current = clampZoom(zoom)
-    }
-    fitModeRef.current = mode
-    setFitMode(mode)
-    applyFit(mode)
-  }, [applyFit, exitFitMode, zoom])
-
-  const setLayoutMode = useCallback((mode: PdfPageLayout) => {
-    layoutRef.current = mode
-    setLayout(mode)
-  }, [])
-
-  const goToPage = useCallback((value: number) => {
-    const element = scrollRef.current
-    const total = pagesRef.current.length
-    if (!element || total === 0) return
-    const pageNumber = Math.min(Math.max(Math.round(value) || 1, 1), total)
-    const page = element.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
-    if (!page) return
-    const top = page.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
-    element.scrollTo({ top: Math.max(0, top - PAGE_GAP) })
-    currentPageRef.current = pageNumber
-    setCurrentPage(pageNumber)
-  }, [])
+  const { layout, setLayoutMode, fitMode, displayWidth, displayPercent, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf, goToPage } = usePdfViewport({
+    scrollRef, pages, currentPage, currentPageRef, setCurrentPage, rotation,
+  })
 
   usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setRenderTargets, displayWidth,
