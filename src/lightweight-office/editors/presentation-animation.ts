@@ -144,6 +144,7 @@ const ANIMATION_CLASSES = [
   'presentation-animation-target--entrance',
   'presentation-animation-target--emphasis',
   'presentation-animation-target--exit',
+  'presentation-animation-target--already-exited',
 ]
 
 function allElements(documentNode: Document): Element[] {
@@ -304,6 +305,63 @@ export function runNextPresentationAnimation(runtime: PresentationAnimationRunti
     target.classList.add(`presentation-animation-target--${action.kind}`)
   }
   return true
+}
+
+/** Restore completed steps on a replacement DOM slide without replaying its entrance animation. */
+function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: number): void {
+  if (!runtime.slideElement) return
+  runtime.nextStep = Math.min(count, runtime.steps.length)
+  for (const step of runtime.steps.slice(0, runtime.nextStep)) {
+    for (const action of step.actions) {
+      const target = runtime.slideElement.querySelector<HTMLElement>(
+        `[data-presentation-node-id="${CSS.escape(action.nodeId)}"]`,
+      )
+      if (!target) continue
+      target.classList.remove(...ANIMATION_CLASSES)
+      if (action.kind === 'exit') target.classList.add('presentation-animation-target--already-exited')
+    }
+  }
+}
+
+/** Fullscreen notifications and renderer repaint may both prepare one physical slide. */
+export class PresentationMotionController {
+  private viewer: PptxViewer | null = null
+  private runtime: PresentationAnimationRuntime | null = null
+  private active = false
+  private source: string | undefined
+  private children: Element[] = []
+
+  prepare(viewer: PptxViewer, index: number, element: HTMLElement | null, active: boolean, source?: string, repainted = false) {
+    const xml = source || viewer.presentationData?.slides[index]?.sourceXml
+    const old = this.runtime
+    const sameSlide = old && this.viewer === viewer && old.slideIndex === index && this.active === active
+    if (sameSlide && !element) return
+    if (sameSlide && old.slideElement === element && this.source === xml) {
+      if (!repainted || (element && element.childElementCount === this.children.length
+        && this.children.every((child, position) => element.children[position] === child))) return
+    }
+    const completed = sameSlide && active ? old.nextStep : 0
+    clearPresentationAnimations(old)
+    this.runtime = preparePresentationAnimations(viewer, index, element, active, xml)
+    if (completed) restoreCompletedSteps(this.runtime, completed)
+    this.children = element ? Array.from(element.children) : []
+    this.viewer = viewer
+    this.source = xml
+    this.active = active
+  }
+
+  advance(): boolean {
+    return this.runtime !== null && runNextPresentationAnimation(this.runtime)
+  }
+
+  clear(): void {
+    clearPresentationAnimations(this.runtime)
+    this.viewer = null
+    this.children = []
+    this.runtime = null
+    this.source = undefined
+    this.active = false
+  }
 }
 
 export function clearPresentationAnimations(runtime: PresentationAnimationRuntime | null): void {

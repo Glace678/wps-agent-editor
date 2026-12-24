@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react'
+import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { readNumberSetting } from './text-editor/settings'
 import { applyNotepadTextZoom, clampNotepadZoom, NOTEPAD_WHEEL_ZOOM_IDLE_MS, NOTEPAD_ZOOM_STEP, restoreNotepadZoomAnchor, type NotepadZoomAnchor } from './text-editor/zoom'
@@ -10,9 +11,20 @@ type ZoomTargets = {
   zoomStatusRef: RefObject<HTMLSpanElement | null>
   notepadFontSizeRef: MutableRefObject<number>
   wordWrapRef: MutableRefObject<boolean>
+  editorViewportRef: RefObject<HTMLDivElement | null>
+  activeTabId: string
+  loading: boolean
+  markdownView: 'formatted' | 'syntax'
+  settingsOpen: boolean
+  settingsOpenRef: MutableRefObject<boolean>
+  wordWrap: boolean
+  fontSize: number
 }
 
-export function useNotepadZoom({ textareaRef, previewRef, editorRootRef, zoomStatusRef, notepadFontSizeRef, wordWrapRef }: ZoomTargets) {
+export function useNotepadZoom({
+  textareaRef, previewRef, editorRootRef, zoomStatusRef, notepadFontSizeRef, wordWrapRef,
+  editorViewportRef, activeTabId, loading, markdownView, settingsOpen, settingsOpenRef, wordWrap, fontSize,
+}: ZoomTargets) {
   const [zoomPercent, setZoomPercent] = useState(() =>
     clampNotepadZoom(readNumberSetting('notepad-zoom', 100)),
   )
@@ -166,18 +178,95 @@ export function useNotepadZoom({ textareaRef, previewRef, editorRootRef, zoomSta
     [zoomIn, zoomOut, zoomReset],
   )
 
-  return {
-    zoom,
-    zoomPercent,
-    liveZoomPercentRef,
-    appliedZoomPercentRef,
-    wheelZoomGestureRef,
-    updateZoomIndicator,
-    applyLiveZoom,
-    commitWheelZoom,
-    cancelZoomGesture,
-    zoomIn,
-    zoomOut,
-    zoomReset,
-  }
+  useEffect(() => {
+    localStorage.setItem('notepad-zoom', String(zoomPercent))
+  }, [zoomPercent])
+
+  useLayoutEffect(() => {
+    applyNotepadTextZoom(editorRootRef.current, fontSize, zoomPercent)
+    appliedZoomPercentRef.current = zoomPercent
+    liveZoomPercentRef.current = zoomPercent
+    updateZoomIndicator(zoomPercent)
+  }, [fontSize, updateZoomIndicator, zoomPercent])
+
+  useLayoutEffect(() => {
+    const viewport = editorViewportRef.current
+    if (!viewport) return
+
+    const syncViewportWidth = () => {
+      const width = viewport.getBoundingClientRect().width
+      if (width > 0) {
+        const nextWidth = `${Math.round(width * 100) / 100}px`
+        if (viewport.style.getPropertyValue('--notepad-content-width') !== nextWidth) {
+          viewport.style.setProperty('--notepad-content-width', nextWidth)
+        }
+      }
+
+      // Wrapped text must always start at the viewport's inline origin. A
+      // stale scrollLeft after a resize/zoom is what produces a blank column.
+      if (wordWrap) {
+        if (textareaRef.current) textareaRef.current.scrollLeft = 0
+        if (previewRef.current) previewRef.current.scrollLeft = 0
+      }
+    }
+
+    const resizeObserver = new ResizeObserver(syncViewportWidth)
+    resizeObserver.observe(viewport)
+    syncViewportWidth()
+    return () => resizeObserver.disconnect()
+  }, [loading, markdownView, wordWrap])
+
+  useEffect(() => {
+    const root = editorRootRef.current
+    if (!root) return
+
+    const flushWheelZoom = () => {
+      const gesture = wheelZoomGestureRef.current
+      gesture.frame = null
+      const { steps, remainder } = consumeWheelZoomSteps(gesture.accumulatedDelta)
+      gesture.accumulatedDelta = remainder
+      if (steps === 0) return
+      applyLiveZoom(
+        liveZoomPercentRef.current - steps * NOTEPAD_ZOOM_STEP,
+        gesture.clientX,
+        gesture.clientY,
+      )
+    }
+
+    const handleWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
+      event.preventDefault()
+      if (settingsOpenRef.current) return
+      event.stopPropagation()
+
+      const gesture = wheelZoomGestureRef.current
+      const direction = Math.sign(delta) as -1 | 1
+      if (gesture.direction !== 0 && gesture.direction !== direction) {
+        gesture.accumulatedDelta = 0
+      }
+      gesture.direction = direction
+      gesture.accumulatedDelta += delta
+      gesture.clientX = event.clientX
+      gesture.clientY = event.clientY
+
+      if (gesture.frame === null) {
+        gesture.frame = requestAnimationFrame(flushWheelZoom)
+      }
+      if (gesture.idleTimer !== null) clearTimeout(gesture.idleTimer)
+      gesture.idleTimer = setTimeout(commitWheelZoom, NOTEPAD_WHEEL_ZOOM_IDLE_MS)
+    }
+    root.addEventListener('wheel', handleWheel, { passive: false })
+    return () => {
+      root.removeEventListener('wheel', handleWheel)
+      cancelZoomGesture()
+    }
+  }, [applyLiveZoom, cancelZoomGesture, commitWheelZoom, loading])
+
+  useLayoutEffect(() => {
+    commitWheelZoom()
+  }, [activeTabId, commitWheelZoom, markdownView, settingsOpen])
+
+  return { zoom, zoomPercent, zoomIn, zoomOut, zoomReset }
 }

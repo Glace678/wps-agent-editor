@@ -1,6 +1,5 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
 import { desktopApi } from '@/platform'
-import { AppError } from '@/platform/app-error'
 import { buildTextIndex, PptxViewer, type TextIndexEntry } from '@aiden0z/pptx-renderer'
 import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -9,12 +8,11 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
-import { useEditorStore } from '@/stores/editor.store'
-import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { saveFileBuffer } from '../utils/file-io'
+import { PresentationFileSession } from '../utils/presentation-file-session'
+import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
-import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, copyBinaryData, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth, resolvePresentationSavePath } from '../utils/presentation-viewer-constants'
+import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, mainSlideElement, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { PresentationToolbarTooltip } from './presentation-controls'
@@ -57,17 +55,11 @@ export function PresentationViewer({
   onRegisterSave,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
-  const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
+  const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
   const rootRef = useRef<HTMLDivElement>(null)
   const thumbnailPaneRef = useRef<HTMLElement>(null)
   const stageRef = useRef<HTMLElement>(null)
   const controlsTimerRef = useRef<number | null>(null)
-  const presentationBufferRef = useRef<ArrayBuffer | null>(null)
-  const presentationBufferFileRef = useRef('')
-  // Serializes edits and saves so a save always snapshots the buffer after any
-  // in-flight edit, and an edit can't overwrite a buffer being saved.
-  const mutationChainRef = useRef<Promise<unknown>>(Promise.resolve())
-  const savePathRef = useRef(resolvePresentationSavePath(filePath))
   const isPresentingRef = useRef(false)
   const thumbnailResizeCleanupRef = useRef<(() => void) | null>(null)
   const wheelNavigationRef = useRef<WheelNavigationGesture>({
@@ -91,8 +83,6 @@ export function PresentationViewer({
   const [thumbnailPaneWidth, setThumbnailPaneWidth] = useState(readStoredThumbnailPaneWidth)
   const [isPresenting, setIsPresenting] = useState(false)
   const [controlsVisible, setControlsVisible] = useState(true)
-  const [editBusy, setEditBusy] = useState(false)
-  const [editError, setEditError] = useState('')
   const [editDialogMode, setEditDialogMode] = useState<PresentationEditDialogMode | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editBody, setEditBody] = useState('')
@@ -105,43 +95,22 @@ export function PresentationViewer({
   const preferredThumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
 
   useEffect(() => {
-    presentationBufferRef.current = null
-    presentationBufferFileRef.current = filePath
-    savePathRef.current = resolvePresentationSavePath(filePath)
+    file.open()
     setEditDialogMode(null)
-    setEditError('')
-  }, [filePath])
+    return () => file.close()
+  }, [file])
 
   const {
     slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
   } = usePresentationSlides({
-    filePath, contentRevision, retryToken, onReady, isPresentingRef, presentationBufferRef, presentationBufferFileRef,
+    file, contentRevision, retryToken, onReady, isPresentingRef,
   })
 
-  useEffect(() => {
-    onRegisterSave?.(async () => {
-      // Wait for any in-flight edit to settle so we never save a stale buffer.
-      await mutationChainRef.current.catch(() => {})
-      const buffer = presentationBufferRef.current
-      if (!buffer) return
-      const targetFile = presentationBufferFileRef.current
-      let target = savePathRef.current
-      if (!desktopApi.files.getGrantId(target)) {
-        const defaultName = target.split(/[/\\]/).pop() || 'presentation.pptx'
-        const selected = await desktopApi.files.selectSaveFile(defaultName)
-        if (!selected) return
-        target = selected.path
-        savePathRef.current = target
-      }
-      await saveFileBuffer(target, buffer)
-      // Ignore the save if the user switched presentations while it was in flight.
-      if (presentationBufferFileRef.current !== targetFile) return
-      if (target !== filePath) setCurrentFile(target)
-      onSaveSuccess?.()
-    })
-    return () => onRegisterSave?.(null)
-  }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile])
+  const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
+  const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
+    file, adoptEditedSlide, contentChanged, onDirty, onSaveSuccess, onRegisterSave,
+  })
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
     const rootWidth = rootRef.current?.clientWidth ?? 0
@@ -308,66 +277,6 @@ export function PresentationViewer({
     [zoom, setClampedZoom],
   )
 
-  const describeEditError = useCallback((error: unknown) => {
-    const appError = AppError.from(error)
-    // wps_10 A3: classify by the machine-readable code only. The old English
-    // internal-constant substring matching broke whenever the message text or
-    // IPC serialization changed; every one of these failures has carried a
-    // structured code since the error-registry unification.
-    const code = appError.code
-    if (code === 'presentation-cannot-delete-only-slide') {
-      return t('presentationViewer.cannotDeleteOnlySlide')
-    }
-    if (code === 'dependency-missing') {
-      return t('presentationViewer.editorUnavailable')
-    }
-    if (code.startsWith('presentation-reuse')) {
-      return t('presentationViewer.reuseFailed')
-    }
-    // wps_10 D2: for any other code the raw backend message (absolute paths,
-    // LibreOffice stderr fragments, …) must not be interpolated into the UI;
-    // it stays in the diagnostic console and the user sees a generic failure.
-    console.warn('[PresentationViewer] edit operation failed:', code, appError.message)
-    return t('presentationViewer.editFailedGeneric')
-  }, [t])
-
-  const executeEditOperation = useCallback(async (
-    operation: PresentationEditOperation,
-  ): Promise<PresentationEditResult | null> => {
-    const buffer = presentationBufferRef.current
-    if (!buffer) return null
-    const targetFile = presentationBufferFileRef.current
-    setEditBusy(true)
-    setEditError('')
-    const run = (async () => {
-      const result = await desktopApi.documents.editPresentation({
-        data: new Uint8Array(buffer),
-        operation,
-      })
-      // Drop the result if the user switched to another presentation mid-edit,
-      // so it can't overwrite the newly loaded document's buffer.
-      if (presentationBufferFileRef.current !== targetFile) return null
-      if (result.data) {
-        presentationBufferRef.current = copyBinaryData(result.data)
-        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
-        setContentRevision((revision) => revision + 1)
-        onDirty?.()
-      }
-      return result
-    })()
-    mutationChainRef.current = run.catch(() => {})
-    try {
-      return await run
-    } catch (error) {
-      if (presentationBufferFileRef.current !== targetFile) return null
-      console.error('[PresentationViewer] Presentation edit failed:', error)
-      setEditError(describeEditError(error))
-      return null
-    } finally {
-      setEditBusy(false)
-    }
-  }, [adoptEditedSlide, describeEditError, onDirty])
-
   const currentSlideTextEntries = useMemo(() => {
     const data = viewer?.presentationData
     const slide = data?.slides[currentSlide]
@@ -461,7 +370,7 @@ export function PresentationViewer({
     inlineEditTextRef.current = ''
     setInlineEdit(null)
     setInlineEditText('')
-  }, [currentSlide])
+  }, [currentSlide, file])
 
   const addSlide = useCallback(() => {
     void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
@@ -1001,7 +910,7 @@ export function PresentationViewer({
                   type="button"
                   className="presentation-command-button mt-1"
                   onClick={() => {
-                    presentationBufferRef.current = null
+                    file.bytes = null
                     setRetryToken((value) => value + 1)
                   }}
                 >

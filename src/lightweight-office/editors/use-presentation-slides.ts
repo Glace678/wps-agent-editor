@@ -5,10 +5,10 @@ import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
 import { DEFAULT_ASPECT_RATIO, clamp } from '../utils/presentation-viewer-constants'
 import { mainSlideElement } from '../utils/presentation-outline'
+import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
 import {
-  clearPresentationAnimations, extractPresentationSlideXml, getPresentationTransition,
-  preparePresentationAnimations, runNextPresentationAnimation, type PresentationAnimationRuntime,
+  extractPresentationSlideXml, getPresentationTransition, PresentationMotionController,
   type PresentationTransition,
 } from './presentation-animation'
 
@@ -16,25 +16,24 @@ type LoadError = 'legacy' | 'document' | null
 type SlideDirection = 'next' | 'previous'
 
 interface SlideDocument {
-  filePath: string
+  file: PresentationFileSession
   contentRevision: number
   retryToken: number
   onReady?: () => void
   isPresentingRef: MutableRefObject<boolean>
-  presentationBufferRef: MutableRefObject<ArrayBuffer | null>
-  presentationBufferFileRef: MutableRefObject<string>
 }
 
 /** Own the live renderer, navigation and animation metadata for exactly one document generation. */
 export function usePresentationSlides({
-  filePath, contentRevision, retryToken, onReady, isPresentingRef, presentationBufferRef, presentationBufferFileRef,
+  file, contentRevision, retryToken, onReady, isPresentingRef,
 }: SlideDocument) {
+  const filePath = file.path
   const slideHostRef = useRef<HTMLDivElement>(null)
   const viewerRef = useRef<PptxViewer | null>(null)
   const animationFrameRef = useRef<number | null>(null)
   const presentationSlideXmlRef = useRef<string[]>([])
   const desiredSlideIndexRef = useRef(0)
-  const animationRuntimeRef = useRef<PresentationAnimationRuntime | null>(null)
+  const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<LoadError>(null)
@@ -51,16 +50,16 @@ export function usePresentationSlides({
     activeViewer: PptxViewer,
     slideIndex: number,
     active = isPresentingRef.current,
+    repainted = false,
   ) => {
-    clearPresentationAnimations(animationRuntimeRef.current)
-    animationRuntimeRef.current = preparePresentationAnimations(
+    motion.prepare(
       activeViewer,
       slideIndex,
       mainSlideElement(slideHostRef.current),
       active,
-      presentationSlideXmlRef.current[slideIndex],
+      presentationSlideXmlRef.current[slideIndex], repainted,
     )
-  }, [isPresentingRef])
+  }, [isPresentingRef, motion])
 
   const animateSlide = useCallback((
     direction: SlideDirection,
@@ -87,6 +86,7 @@ export function usePresentationSlides({
     const next = Math.max(0, Math.min(index, activeViewer.slideCount - 1))
     if (next === previous) return
     await activeViewer.goToSlide(next)
+    if (viewerRef.current !== activeViewer) return
     desiredSlideIndexRef.current = next
     setCurrentSlide(next)
     prepareSlideRuntime(activeViewer, next)
@@ -126,7 +126,7 @@ export function usePresentationSlides({
         queueMicrotask(() => {
           if (cancelled || viewerRef.current !== nextViewer) return
           if (mainSlideElement(host) !== element) return
-          prepareSlideRuntime(nextViewer, index)
+          prepareSlideRuntime(nextViewer, index, isPresentingRef.current, true)
         })
       },
       onSlideError: (_index, error) => {
@@ -140,15 +140,9 @@ export function usePresentationSlides({
 
     void (async () => {
       try {
-        let buffer = presentationBufferFileRef.current === filePath
-          ? presentationBufferRef.current
-          : null
-        if (!buffer) {
-          buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes, path) => {
-            presentationBufferRef.current = bytes
-            presentationBufferFileRef.current = path
-          })
-        }
+        const buffer = file.bytes ?? await prepareCurrentPresentation(filePath, abortController.signal, (bytes) => {
+          file.bytes = bytes
+        })
         if (!buffer || cancelled) return
         await nextViewer.open(buffer, {
           renderMode: 'slide',
@@ -222,12 +216,11 @@ export function usePresentationSlides({
       if (animationSourceFrame !== null) cancelAnimationFrame(animationSourceFrame)
       abortController.abort()
       nextViewer.destroy()
-      clearPresentationAnimations(animationRuntimeRef.current)
-      animationRuntimeRef.current = null
+      motion.clear()
       if (viewerRef.current === nextViewer) viewerRef.current = null
       documentBridge.clear()
     }
-  }, [contentRevision, filePath, onReady, prepareSlideRuntime, presentationBufferFileRef, presentationBufferRef, retryToken])
+  }, [contentRevision, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
 
   useEffect(() => () => {
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
@@ -240,10 +233,9 @@ export function usePresentationSlides({
   }, [])
 
   const advancePresentation = useCallback(() => {
-    const runtime = animationRuntimeRef.current
-    if (runtime && runNextPresentationAnimation(runtime)) return
+    if (motion.advance()) return
     void goToSlide(currentSlide + 1)
-  }, [currentSlide, goToSlide])
+  }, [currentSlide, goToSlide, motion])
 
   return {
     slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,

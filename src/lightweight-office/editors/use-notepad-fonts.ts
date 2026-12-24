@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { LanguageCode } from '@/lib/i18n'
 import { createFallbackSystemFontFaces, getSystemFontFamilyNames, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { notepadFaceValue, preferredNotepadFace, type NotepadFace } from './text-editor/font-choice'
@@ -21,15 +21,16 @@ function persistFace(face: NotepadFace) {
   localStorage.setItem('notepad-font-face-name', face.faceName)
 }
 
-export function useNotepadFonts(language: LanguageCode, liveSize: MutableRefObject<number>) {
+export function useNotepadFonts(language: LanguageCode) {
   const [fontFamily, setFamily] = useState(() => localStorage.getItem('notepad-font-family') || 'Consolas')
   const [face, setFace] = useState(readFace)
-  const [fontSize, setSize] = useState(() => liveSize.current)
-  const [fontSizeInput, setSizeInput] = useState(() => String(liveSize.current))
+  const [fontSize, setSize] = useState(() => readNumberSetting('notepad-font-size', 11))
+  const notepadFontSizeRef = useRef(fontSize)
+  const [fontSizeInput, setSizeInput] = useState(() => String(fontSize))
   const [systemFontFaces, setFaces] = useState(() => createFallbackSystemFontFaces(language))
   const latest = useRef({ family: fontFamily, face })
   latest.current = { family: fontFamily, face }
-  liveSize.current = fontSize
+  notepadFontSizeRef.current = fontSize
 
   useEffect(() => {
     let active = true
@@ -80,7 +81,7 @@ export function useNotepadFonts(language: LanguageCode, liveSize: MutableRefObje
     localStorage.setItem('notepad-font-size', String(size))
   }
   return {
-    fontFamily, fontSize, fontSizeInput, fontFaceName: face.faceName, fontWeight: face.weight,
+    fontFamily, fontSize, notepadFontSizeRef, fontSizeInput, fontFaceName: face.faceName, fontWeight: face.weight,
     fontStyle: face.style, fontStretch: face.stretch, fontFamilies, systemFontFaces, selectedFontFaces,
     onFontFamilyChange, onFontFaceChange, onFontSizeChange,
   }

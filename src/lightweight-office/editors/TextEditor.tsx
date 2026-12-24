@@ -6,7 +6,6 @@ import { useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
-import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { readFileBuffer } from '../utils/file-io'
@@ -28,9 +27,8 @@ import { fontStretchValue } from './text-editor/format'
 import { renderNotepadMarkdown, serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
-import { readNumberSetting } from './text-editor/settings'
 import { markTableSelected } from './text-editor/table'
-import { applyNotepadTextZoom, NOTEPAD_FONT_POINT_TO_PIXEL, NOTEPAD_WHEEL_ZOOM_IDLE_MS, NOTEPAD_ZOOM_STEP } from './text-editor/zoom'
+import { NOTEPAD_FONT_POINT_TO_PIXEL } from './text-editor/zoom'
 import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
 import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 import { useNotepadZoom } from './use-notepad-zoom'
@@ -39,6 +37,7 @@ import { useNotepadFind } from './use-notepad-find'
 import { initialNotepadHistory, NotepadHistory, type NotepadHistorySnapshot } from './text-editor/history'
 import { useNotepadFonts } from './use-notepad-fonts'
 import { useNotepadPreferences } from './use-notepad-preferences'
+import { useNotepadRecent } from './use-notepad-recent'
 import { resolveNotepadTableCaret } from './text-editor/table-caret'
 
 interface TextEditorProps {
@@ -153,7 +152,6 @@ export function TextEditor({
 
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const setIsDirty = useEditorStore((state) => state.setIsDirty)
-  const notepadFontSizeRef = useRef(readNumberSetting('notepad-font-size', 11))
 
   const [text, setText] = useState('')
   const [displayName, setDisplayName] = useState(() => baseName(filePath))
@@ -168,7 +166,6 @@ export function TextEditor({
   const [settingsInitialSection, setSettingsInitialSection] = useState<
     'theme' | 'font' | 'startup' | 'spelling' | undefined
   >(undefined)
-  const [recentFiles, setRecentFiles] = useState<Array<{ path: string; name: string }>>([])
   const [selection, setSelection] = useState<SelectionRange>({ start: 0, end: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
@@ -181,24 +178,11 @@ export function TextEditor({
 
   const { statusBar, toggleStatusBar, allowsSpellCheck, settings: preferences } = useNotepadPreferences()
   const { formattingEnabled, recentFilesEnabled, openFileBehavior, wordWrap, autoCorrect } = preferences
-  const font = useNotepadFonts(language, notepadFontSizeRef)
-  const { fontFamily, fontSize, fontStyle, fontWeight, fontStretch } = font
+  const { recentFiles, rememberSavedFile } = useNotepadRecent(filePath, recentFilesEnabled)
+  const font = useNotepadFonts(language)
+  const { fontFamily, fontSize, notepadFontSizeRef, fontStyle, fontWeight, fontStretch } = font
   const wordWrapRef = useRef(wordWrap)
   wordWrapRef.current = wordWrap
-  const {
-    zoom,
-    zoomPercent,
-    liveZoomPercentRef,
-    appliedZoomPercentRef,
-    wheelZoomGestureRef,
-    updateZoomIndicator,
-    applyLiveZoom,
-    commitWheelZoom,
-    cancelZoomGesture,
-    zoomIn,
-    zoomOut,
-    zoomReset,
-  } = useNotepadZoom({ textareaRef, previewRef, editorRootRef, zoomStatusRef, notepadFontSizeRef, wordWrapRef })
 
   const [goToOpen, setGoToOpen] = useState(false)
   const [goToLine, setGoToLine] = useState('1')
@@ -207,6 +191,10 @@ export function TextEditor({
   const [linkUrl, setLinkUrl] = useState('')
   const [pageSetupOpen, setPageSetupOpen] = useState(false)
   const { settingsOpen, setSettingsOpen, settingsOpenRef, settingsPageRef, closeSettings } = useNotepadSettingsOverlay()
+  const { zoom, zoomPercent, zoomIn, zoomOut, zoomReset } = useNotepadZoom({
+    textareaRef, previewRef, editorRootRef, editorViewportRef, zoomStatusRef, notepadFontSizeRef, wordWrapRef,
+    activeTabId, loading, markdownView, settingsOpen, settingsOpenRef, wordWrap, fontSize,
+  })
   const [saveAsOpen, setSaveAsOpen] = useState(false)
   const [saveAsEncoding, setSaveAsEncoding] = useState<TextEncoding>('utf-8')
   const [saveAsLineEnding, setSaveAsLineEnding] = useState<LineEnding>('crlf')
@@ -498,9 +486,7 @@ export function TextEditor({
           if (target !== filePath) setCurrentFile(target, name)
         }
         // Recent-file bookkeeping is independent of the durable write.
-        void desktopApi.files.open(target)
-          .then((opened) => setRecentFiles(opened.recent))
-          .catch((error) => console.warn('[TextEditor] recent-file update failed:', error))
+        rememberSavedFile(target)
         return !dirty
       }
 
@@ -508,7 +494,7 @@ export function TextEditor({
       saveChainRef.current = result
       return result
     },
-    [filePath, onDirty, onSaveSuccess, replaceTabs, setCurrentFile, setIsDirty],
+    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, setCurrentFile, setIsDirty],
   )
 
   const saveAllDocuments = useCallback(async () => {
@@ -595,104 +581,6 @@ export function TextEditor({
       }
     })
   }, [onRegisterSave, saveDocument, t])
-
-  useEffect(() => {
-    if (!recentFilesEnabled) {
-      setRecentFiles([])
-      return
-    }
-    void desktopApi.files.getRecent().then((files) => setRecentFiles(files))
-  }, [filePath, recentFilesEnabled])
-
-  useEffect(() => {
-    localStorage.setItem('notepad-zoom', String(zoomPercent))
-  }, [zoomPercent])
-
-  useLayoutEffect(() => {
-    applyNotepadTextZoom(editorRootRef.current, fontSize, zoomPercent)
-    appliedZoomPercentRef.current = zoomPercent
-    liveZoomPercentRef.current = zoomPercent
-    updateZoomIndicator(zoomPercent)
-  }, [fontSize, updateZoomIndicator, zoomPercent])
-
-  useLayoutEffect(() => {
-    const viewport = editorViewportRef.current
-    if (!viewport) return
-
-    const syncViewportWidth = () => {
-      const width = viewport.getBoundingClientRect().width
-      if (width > 0) {
-        const nextWidth = `${Math.round(width * 100) / 100}px`
-        if (viewport.style.getPropertyValue('--notepad-content-width') !== nextWidth) {
-          viewport.style.setProperty('--notepad-content-width', nextWidth)
-        }
-      }
-
-      // Wrapped text must always start at the viewport's inline origin. A
-      // stale scrollLeft after a resize/zoom is what produces a blank column.
-      if (wordWrap) {
-        if (textareaRef.current) textareaRef.current.scrollLeft = 0
-        if (previewRef.current) previewRef.current.scrollLeft = 0
-      }
-    }
-
-    const resizeObserver = new ResizeObserver(syncViewportWidth)
-    resizeObserver.observe(viewport)
-    syncViewportWidth()
-    return () => resizeObserver.disconnect()
-  }, [loading, markdownView, wordWrap])
-
-  useEffect(() => {
-    const root = editorRootRef.current
-    if (!root) return
-
-    const flushWheelZoom = () => {
-      const gesture = wheelZoomGestureRef.current
-      gesture.frame = null
-      const { steps, remainder } = consumeWheelZoomSteps(gesture.accumulatedDelta)
-      gesture.accumulatedDelta = remainder
-      if (steps === 0) return
-      applyLiveZoom(
-        liveZoomPercentRef.current - steps * NOTEPAD_ZOOM_STEP,
-        gesture.clientX,
-        gesture.clientY,
-      )
-    }
-
-    const handleWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey)) return
-      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
-      if (delta === 0) return
-      event.preventDefault()
-      if (settingsOpenRef.current) return
-      event.stopPropagation()
-
-      const gesture = wheelZoomGestureRef.current
-      const direction = Math.sign(delta) as -1 | 1
-      if (gesture.direction !== 0 && gesture.direction !== direction) {
-        gesture.accumulatedDelta = 0
-      }
-      gesture.direction = direction
-      gesture.accumulatedDelta += delta
-      gesture.clientX = event.clientX
-      gesture.clientY = event.clientY
-
-      if (gesture.frame === null) {
-        gesture.frame = requestAnimationFrame(flushWheelZoom)
-      }
-      if (gesture.idleTimer !== null) clearTimeout(gesture.idleTimer)
-      gesture.idleTimer = setTimeout(commitWheelZoom, NOTEPAD_WHEEL_ZOOM_IDLE_MS)
-    }
-    root.addEventListener('wheel', handleWheel, { passive: false })
-    return () => {
-      root.removeEventListener('wheel', handleWheel)
-      cancelZoomGesture()
-    }
-  }, [applyLiveZoom, cancelZoomGesture, commitWheelZoom, loading])
-
-  useLayoutEffect(() => {
-    commitWheelZoom()
-  }, [activeTabId, commitWheelZoom, markdownView, settingsOpen])
 
   const currentSelection = useCallback((): SelectionRange => {
     const editor = textareaRef.current

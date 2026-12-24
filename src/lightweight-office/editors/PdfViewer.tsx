@@ -1,12 +1,11 @@
 import { placeCaretAtPoint } from '../pdf/pdf-caret'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { desktopApi } from '@/platform'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
-import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
+import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfToolbar, type PdfEditTool, type PdfFitMode, type PdfPageLayout } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
@@ -14,7 +13,7 @@ import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
-import { canonicalLayerStyle, clampZoom, editedPdfName, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, samePath } from '../pdf/pdf-viewer-utils'
+import { canonicalLayerStyle, clampZoom, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan } from '../pdf/mupdf-protocol'
 import { CONTAINER_H_PADDING, PAGE_GAP, basePageWidth, isPdfTextInVisibleBand } from './pdf-view-layout'
@@ -24,6 +23,7 @@ import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession } from './use-pdf-document-session'
+import { usePdfSave } from './use-pdf-save'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage } from '../pdf/pdf-image-import'
@@ -71,7 +71,6 @@ export function PdfViewer({
   onRegisterSave,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
-  const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const { zoom, zoomIn, zoomOut, zoomReset, setZoomPercent } = useDocumentZoom()
 
   const [pages, setPages] = useState<PdfPageInfo[]>([])
@@ -102,7 +101,6 @@ export function PdfViewer({
   const [devicePixelRatio, setDevicePixelRatio] = useState(() => window.devicePixelRatio || 1)
   const [canAnnotate, setCanAnnotate] = useState(false)
   const [hasSignatures, setHasSignatures] = useState(false)
-  const [saving, setSaving] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
 
   const [editMode, setEditMode] = useState(false)
@@ -157,7 +155,6 @@ export function PdfViewer({
   const dirtyRef = useRef(false)
   const queuedEditsRef = useRef(0)
   const editEpochRef = useRef(0)
-  const saveInProgressRef = useRef(false)
 
   const [workerWarning, setWorkerWarning] = useState(false)
   const currentPageRef = useRef(1)
@@ -331,7 +328,7 @@ export function PdfViewer({
       .then((faces) => {
         if (!cancelled) setSystemFontFaces(faces)
       })
-      .catch(() => {})
+      .catch(cause => { if (!cancelled) console.warn('[PdfViewer] System font catalogue unavailable:', cause) })
     return () => { cancelled = true }
   }, [language])
 
@@ -630,7 +627,9 @@ export function PdfViewer({
       }
     }
     const next = mutationQueueRef.current.then(run, run)
-    mutationQueueRef.current = next.catch(() => {})
+    mutationQueueRef.current = next.catch(cause => {
+      if (clientRef.current === client) console.error('[PdfViewer] Mutation callback failed:', description, cause)
+    })
   }, [applyMutationResult, setSelectedAnnotationId, showOperationError, syncTextEditState])
 
   const upsertText = useCallback(async (
@@ -1295,94 +1294,12 @@ export function PdfViewer({
   const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
   usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateBy, focusPageInput, zoomInPdf, zoomOutPdf, zoomResetPdf })
 
-  const saveDocument = useCallback(async () => {
-    const client = clientRef.current
-    if (!client || saveInProgressRef.current) {
-      throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
-    }
-    saveInProgressRef.current = true
-    setSaving(true)
-    try {
-      // 保存前丢弃所有未输入内容的新文本框，并收尾正在编辑的框
-      discardFreshAnnotations()
-      blurActiveTextEditor()
-      await mutationQueueRef.current
-      if (clientRef.current !== client) {
-        throw new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
-      }
-      if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-      if (!dirtyRef.current) return
-      let targetPath = filePath
-      let saveAs = hasSignatures
-      if (hasSignatures) window.alert(pdfMessage(language, 'signed'))
-
-      if (!saveAs && baselineRef.current) {
-        const latest = await desktopApi.files.stat(filePath)
-        const baseline = baselineRef.current
-        if (latest.size !== baseline.size || latest.modifiedAt !== baseline.modifiedAt) {
-          const reload = window.confirm(pdfMessage(language, 'conflict'))
-          if (reload) {
-            dirtyRef.current = false
-            onSaveSuccess()
-            setReloadToken((value) => value + 1)
-            return
-          }
-          saveAs = true
-        }
-      }
-
-      if (saveAs) {
-        const selected = await desktopApi.files.selectSaveFile(editedPdfName(filePath))
-        if (!selected) throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
-        targetPath = selected.path
-      }
-
-      if (clientRef.current !== client) throw new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
-      const epoch = editEpochRef.current
-      const result = await client.save()
-      await desktopApi.documents.saveBinary(targetPath, new Uint8Array(result.data))
-      if (clientRef.current !== client) return
-      const sameTarget = samePath(targetPath, filePath)
-      if (sameTarget) {
-        const stat = await desktopApi.files.stat(filePath)
-        if (clientRef.current !== client) return
-        baselineRef.current = stat
-      }
-      // Only confirm the snapshot that was actually persisted. A newly typed
-      // inline edit may not have blurred (and therefore queued) yet.
-      if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
-      dirtyRef.current = false
-      onSaveSuccess()
-      if (sameTarget) {
-        setReloadToken((value) => value + 1)
-      } else {
-        void desktopApi.files.open(targetPath)
-        setCurrentFile(targetPath, targetPath.split(/[/\\]/).pop() || targetPath)
-      }
-    } catch (error) {
-      if (!(error instanceof MuPdfClientError && error.code === 'save-cancelled')) {
-        window.alert(errorMessage(error))
-      }
-      throw error
-    } finally {
-      saveInProgressRef.current = false
-      setSaving(false)
-    }
-  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, hasSignatures, hasUncommittedText, language, onSaveSuccess, setCurrentFile])
-
-  useEffect(() => {
-    onRegisterSave(saveDocument)
-    return () => onRegisterSave(null)
-  }, [onRegisterSave, saveDocument])
-
-  // The document save already reports failures in the UI. A keyboard handler must not leave
-  // an unhandled rejection, while cancellation and concurrent saves are expected outcomes.
-  const saveInlineText = useCallback(() => {
-    void saveDocument().catch((cause: unknown) => {
-      if (cause instanceof MuPdfClientError && ['save-cancelled', 'save-unavailable'].includes(cause.code)) return
-      console.warn('[PdfViewer] Inline save did not complete:', cause)
-    })
-  }, [saveDocument])
+  const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
+  const { saving, saveInlineText } = usePdfSave({
+    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
+    mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, requestReload,
+    onSaveSuccess, onRegisterSave,
+  })
 
   // 透明文字层的字体与 PDF 内嵌字体不同：按行实测自然宽并 scaleX 拉齐 bbox，
   // 让划选高亮/光标尽量贴合底图文字

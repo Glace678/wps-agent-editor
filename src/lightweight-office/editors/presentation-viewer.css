@@ -203,6 +203,11 @@
   animation: presentation-object-emphasis 420ms ease-in-out both;
 }
 
+.presentation-animation-target--already-exited {
+  visibility: hidden !important;
+  pointer-events: none;
+}
+
 .presentation-animation-target--exit {
   animation: presentation-object-exit 320ms ease-in both;
   pointer-events: none;

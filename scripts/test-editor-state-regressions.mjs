@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session.ts'
+import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target.ts'
+import { PresentationMotionController } from '../src/lightweight-office/editors/presentation-animation.ts'
 import { mock } from 'node:test'
 import { JSDOM } from 'jsdom'
 import ExcelJS from 'exceljs'
@@ -539,6 +542,104 @@ function notepadUndoSnapshotsShareNoMutableEdits() {
   assert.equal(model.canUndo, false)
   assert.equal(model.canRedo, false)
 }
+async function presentationWritesUseOneOrderedDocumentGeneration() {
+  const f = new PresentationFileSession('sample.pptx')
+  f.open(); f.bytes = Uint8Array.of(0).buffer
+  let releaseEdit, releaseDisk, startFirst, startSave
+  const waiting = new Promise(done => { startFirst = done }), saving = new Promise(done => { startSave = done })
+  const edits = [], writes = [], events = []
+  const add = async ({ data }) => {
+    const n = new Uint8Array(data)[0]; edits.push(n)
+    if (n === 0) { startFirst(); await new Promise(r => { releaseEdit = r }) }
+    return { data: Uint8Array.of(n + 1), slideCount: 1, currentSlideIndex: 0 }
+  }
+  const op = { type: 'add', afterSlideIndex: 0 }
+  const change = () => events.push('dirty')
+  const busy = state => events.push('busy:' + state)
+  const target = async path => path
+  const first = f.edit(op, add, change, busy)
+  await waiting
+  const second = f.edit(op, add, change, busy)
+  const save = f.save(target, async (path, b) => {
+    writes.push([path, new Uint8Array(b)[0]]); startSave(); await new Promise(r => { releaseDisk = r })
+  }, () => events.push('saved'))
+  const third = f.edit(op, add, change, busy)
+  assert.deepEqual(edits, [0])
+  releaseEdit(); await saving
+  assert.deepEqual(edits, [0, 1]); assert.deepEqual(writes, [['sample.pptx', 2]])
+  releaseDisk(); await Promise.all([first, second, save, third])
+  assert.deepEqual(edits, [0, 1, 2]); assert.equal(new Uint8Array(f.bytes)[0],3)
+  assert.deepEqual(events.filter(x => x==='dirty' || x==='saved'), ['dirty','dirty','saved','dirty'])
+  assert.equal(events.filter(x => x==='busy:false').length,1)
+  await assert.rejects(f.edit(op, async () => { throw Error('conversion error') }, change, busy), /conversion error/)
+  assert.equal(await f.save(target, async (_, b) => assert.equal(new Uint8Array(b)[0], 3), () => {}), 'sample.pptx')
+  let releaseDialog, dialogStarted
+  const dialog = new Promise(resolve => { dialogStarted = resolve })
+  const late = f.save(async () => { dialogStarted(); return new Promise(r => { releaseDialog = r }) }, async () => assert.fail('stale dialog wrote a file'), () => assert.fail('stale dialog cleared dirty'))
+  await dialog; f.close(); f.open(); f.bytes = Uint8Array.of(9).buffer
+  releaseDialog('wrong.pptx'); assert.equal(await late, null)
+  let releaseResult, started
+  const dispatched = new Promise(resolve => { started=resolve })
+  const obsolete = f.edit(op, async () => { started(); return new Promise(r => { releaseResult = r }) }, () => assert.fail('an older opening replaced this document'), () => {})
+  await dispatched; f.close(); f.open(); f.bytes=Uint8Array.of(8).buffer
+  releaseResult({data: Uint8Array.of(0), slideCount:1, currentSlideIndex:0})
+  assert.equal(await obsolete, null);assert.equal(new Uint8Array(f.bytes)[0], 8)
+  f.close()
+}
+async function pdfConflictAndCopyStayInTheirOriginalDocument() {
+  let current = true, released, confirms = 0, chooses = 0
+  const file = { size: 32, modifiedAt: 12 }
+  const options = { path: 'a.pdf', baseline: file, signed: false, current: () => current,
+    stat: () => new Promise(done => { released = done }), warnSigned: () => {},
+    confirmReload: () => { confirms++; return true }, chooseCopy: async () => { chooses++; return 'copy.pdf' } }
+  const stale = resolvePdfSaveTarget(options)
+  current = false; released({size:33,modifiedAt:13})
+  assert.deepEqual(await stale, {action:'stale'})
+  assert.equal(confirms,0); assert.equal(chooses,0)
+  current = true
+  const direct=resolvePdfSaveTarget(options);released(file);assert.deepEqual(await direct,{action:'write',path:'a.pdf'})
+  const reload=resolvePdfSaveTarget(options);released({...file,size:50});assert.deepEqual(await reload,{action:'reload'})
+  let releasePicker
+  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>new Promise(r=>{releasePicker=r})})
+  current=false;releasePicker('outdated.pdf');assert.deepEqual(await lateDialog,{action:'stale'})
+  current=true
+  assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true}), {action:'write',path:'copy.pdf'})
+  assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true,chooseCopy:async()=>null}), {action:'cancelled'})
+}
+function repeatedSlidePreparationKeepsClickProgress() {
+  const dom = new JSDOM('<main><div></div></main>')
+  const globals = ['DOMParser','HTMLElement','CSS']
+  const previous = new Map(globals.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
+  try {
+    for(const name of globals) Object.defineProperty(globalThis,name,{configurable:true,value:name==='CSS'?{escape:String}:dom.window[name]})
+    const main=dom.window.document.querySelector('main')
+    const xml='<sld><cTn nodeType="clickEffect" presetClass="entr"><spTgt spid="3"/></cTn><cTn nodeType="clickEffect" presetClass="exit"><spTgt spid="3"/></cTn></sld>'
+    const viewer={presentationData:{slides:[{nodes:[{id:3}],sourceXml:xml}]}}
+    const motion=new PresentationMotionController()
+    const prepare=(element=main, repaint=false, active=true)=>motion.prepare(viewer,0,element,active,xml,repaint)
+    prepare();assert.ok(main.firstChild.classList.contains('presentation-animation-target--pending'))
+    assert.equal(motion.advance(), true)
+    const entered=main.firstChild.className
+    prepare();prepare(main,true)
+    assert.equal(main.firstChild.className, entered)
+    const redrawn=dom.window.document.createElement('div')
+    main.replaceChildren(redrawn);prepare(main,true)
+    assert.equal(redrawn.classList.contains('presentation-animation-target--pending'),false)
+    assert.equal(motion.advance(),true);assert.ok(redrawn.classList.contains('presentation-animation-target--exit'))
+    const last=dom.window.document.createElement('div');main.replaceChildren(last);prepare(main,true)
+    assert.ok(last.classList.contains('presentation-animation-target--already-exited'))
+    assert.equal(motion.advance(),false)
+    prepare(main,false,false);prepare()
+    assert.ok(last.classList.contains('presentation-animation-target--pending'));assert.equal(motion.advance(),true)
+    motion.clear();assert.equal(motion.advance(), false)
+  } finally {
+    for(const [name,desc] of previous){if(desc)Object.defineProperty(globalThis,name,desc);else delete globalThis[name]}
+    dom.window.close()
+  }
+}
+repeatedSlidePreparationKeepsClickProgress()
+await pdfConflictAndCopyStayInTheirOriginalDocument()
+await presentationWritesUseOneOrderedDocumentGeneration()
 notepadUndoSnapshotsShareNoMutableEdits()
 await imageReadsBelongToTheSelectedPdf()
 rotatedTextBandAndNotepadFace()
