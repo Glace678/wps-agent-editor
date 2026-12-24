@@ -264,6 +264,8 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
   page.on('pageerror', (error) => errors.push(error))
   const wb = new ExcelJS.Workbook()
   const ws = wb.addWorksheet('Fonts')
+  ws.getColumn(1).width = 23
+  ws.getColumn(2).width = 16
   ws.getCell('A1').value = 'Wide'
   ws.getCell('A1').font = { name: 'Times New Roman', size: 11 }
   ws.getCell('B1').value = 'Narrow'
@@ -310,7 +312,10 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
   await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0).toBeGreaterThan(15)
   // Establish the real A1 font, not an intermediate default-font mount.
   const family = page.locator('.fortune-toolbar .fortune-toolbar-combo-text')
+  const address = page.locator('.fortune-name-box')
+  await expect(address).toHaveText('A1')
   await page.locator('.fortune-cell-area').click({ position: { x: 22, y: 12 } })
+  await expect(address).toHaveText('A1')
   await expect(family.filter({ hasText: /^Times New Roman$/ })).toBeVisible()
   await page.evaluate(async () => {
     await document.fonts.ready
@@ -328,8 +333,17 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
     throw new Error('The wide-font A1 toolbar did not settle')
   })
   const wideFontSnap = await toolbarSnapshot(page, 'excel')
-  // Move selection to B1 (Segoe UI — ~60px narrower than Times New Roman)
-  await page.locator('.fortune-cell-area').click({ position: { x: 110, y: 12 } })
+  // Use A1’s live grid headers. For this deliberately wide first column the
+  // old fixed x=110 is still inside A1, not B1, even at the same viewport.
+  const [column, row, area] = await Promise.all([
+    page.locator('.fortune-col-header-selected').first().boundingBox(),
+    page.locator('.fortune-row-header-selected').first().boundingBox(),
+    page.locator('.fortune-cell-area').boundingBox(),
+  ])
+  if (!column || !row || !area) throw new Error('The selected cell has no live grid geometry')
+  expect(area.x + 110).toBeLessThan(column.x + column.width)
+  await page.mouse.click(column.x + column.width + 8, row.y + row.height / 2)
+  await expect(address).toHaveText('B1')
   await expect(family.filter({ hasText: /^Segoe UI$/ })).toBeVisible()
   await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0)
     .toBeGreaterThan(wideFontSnap!.count)

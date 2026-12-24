@@ -197,10 +197,12 @@
 .presentation-animation-target--entrance {
   visibility: visible !important;
   animation: presentation-object-entrance 360ms ease-out both;
+  animation-delay: var(--presentation-object-resume-delay, 0ms);
 }
 
 .presentation-animation-target--emphasis {
   animation: presentation-object-emphasis 420ms ease-in-out both;
+  animation-delay: var(--presentation-object-resume-delay, 0ms);
 }
 
 .presentation-animation-target--already-exited {
@@ -210,6 +212,7 @@
 
 .presentation-animation-target--exit {
   animation: presentation-object-exit 320ms ease-in both;
+  animation-delay: var(--presentation-object-resume-delay, 0ms);
   pointer-events: none;
 }
 

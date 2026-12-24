@@ -230,7 +230,10 @@ export function parsePresentationSlideMotion(sourceXml?: string): PresentationSl
 function clearAnimationClasses(slideElement: HTMLElement | null): void {
   if (!slideElement) return
   const targets = slideElement.querySelectorAll<HTMLElement>('[data-presentation-node-id]')
-  for (const target of targets) target.classList.remove(...ANIMATION_CLASSES)
+  for (const target of targets) {
+    target.classList.remove(...ANIMATION_CLASSES)
+    target.style.removeProperty('--presentation-object-resume-delay')
+  }
 }
 
 function annotateSlideNodes(viewer: PptxViewer, slideIndex: number, slideElement: HTMLElement): void {
@@ -301,6 +304,7 @@ export function runNextPresentationAnimation(runtime: PresentationAnimationRunti
     )
     if (!target) continue
     target.classList.remove(...ANIMATION_CLASSES)
+    target.style.removeProperty('--presentation-object-resume-delay')
     void target.offsetWidth
     target.classList.add(`presentation-animation-target--${action.kind}`)
   }
@@ -323,6 +327,20 @@ function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: num
   }
 }
 
+interface ActiveObjectMotion { kind: PresentationAnimationKind; started: number; duration: number }
+
+function animationTarget(runtime: PresentationAnimationRuntime, id: string): HTMLElement | undefined {
+  return runtime.slideElement?.querySelector<HTMLElement>(`[data-presentation-node-id="${CSS.escape(id)}"]`) ?? undefined
+}
+
+/** Use the actual CSS duration, including user motion overrides; no second table of durations. */
+function animationDurationMs(target: HTMLElement): number {
+  const value = target.ownerDocument.defaultView?.getComputedStyle(target).animationDuration ?? ''
+  const duration = Number.parseFloat(value)
+  if (!Number.isFinite(duration)) return 0
+  return value.endsWith('ms') ? duration : duration * 1000
+}
+
 /** Fullscreen notifications and renderer repaint may both prepare one physical slide. */
 export class PresentationMotionController {
   private viewer: PptxViewer | null = null
@@ -330,6 +348,22 @@ export class PresentationMotionController {
   private active = false
   private source: string | undefined
   private children: Element[] = []
+  private running = new Map<string, ActiveObjectMotion>()
+
+  constructor(private readonly clock: () => number = () => performance.now()) {}
+
+  private restoreRunning(runtime: PresentationAnimationRuntime) {
+    const now = this.clock()
+    for (const [id, motion] of this.running) {
+      const elapsed = Math.max(0, now - motion.started)
+      if (elapsed >= motion.duration) { this.running.delete(id); continue }
+      const target = animationTarget(runtime, id)
+      if (!target) continue
+      target.classList.remove(...ANIMATION_CLASSES)
+      target.style.setProperty('--presentation-object-resume-delay', `${-elapsed}ms`)
+      target.classList.add(`presentation-animation-target--${motion.kind}`)
+    }
+  }
 
   prepare(viewer: PptxViewer, index: number, element: HTMLElement | null, active: boolean, source?: string, repainted = false) {
     const xml = source || viewer.presentationData?.slides[index]?.sourceXml
@@ -343,7 +377,12 @@ export class PresentationMotionController {
     const completed = sameSlide && active ? old.nextStep : 0
     clearPresentationAnimations(old)
     this.runtime = preparePresentationAnimations(viewer, index, element, active, xml)
-    if (completed) restoreCompletedSteps(this.runtime, completed)
+    if (completed) {
+      restoreCompletedSteps(this.runtime, completed)
+      this.restoreRunning(this.runtime)
+    } else {
+      this.running.clear()
+    }
     this.children = element ? Array.from(element.children) : []
     this.viewer = viewer
     this.source = xml
@@ -351,12 +390,24 @@ export class PresentationMotionController {
   }
 
   advance(): boolean {
-    return this.runtime !== null && runNextPresentationAnimation(this.runtime)
+    const runtime = this.runtime
+    if (!runtime) return false
+    const step = runtime.steps[runtime.nextStep]
+    if (!step || !runNextPresentationAnimation(runtime)) return false
+    const started = this.clock()
+    for (const action of step.actions) {
+      const target = animationTarget(runtime, action.nodeId)
+      const duration = target ? animationDurationMs(target) : 0
+      if (duration > 0) this.running.set(action.nodeId, { kind: action.kind, started, duration })
+      else this.running.delete(action.nodeId)
+    }
+    return true
   }
 
   clear(): void {
     clearPresentationAnimations(this.runtime)
     this.viewer = null
+    this.running.clear()
     this.children = []
     this.runtime = null
     this.source = undefined

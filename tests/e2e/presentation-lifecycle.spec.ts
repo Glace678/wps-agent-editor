@@ -33,8 +33,23 @@ test('a late fullscreen notification keeps the consumed slide animation and the 
   const body = id('presentation-slide-host').locator('[data-presentation-node-id="3"]')
   await expect(body).toContainText('Animated first body')
   await expect(body).toHaveClass(/presentation-animation-target--pending/)
+  // Observe the actual browser animation when it starts. Polling a class on a
+  // later replacement node cannot establish whether the original frame ran.
+  const entrances: string[] = []
+  await page.exposeFunction('recordFixtureSlideEntrance', (name: string) => entrances.push(name))
+  await id('presentation-slide-host').evaluate(host => {
+    const record = Reflect.get(window, 'recordFixtureSlideEntrance')
+    host.addEventListener('animationstart', event => {
+      if (!(event instanceof AnimationEvent)) return
+      const target = event.target
+      if (event.animationName !== 'presentation-object-entrance' || !(target instanceof HTMLElement)) return
+      if (target.dataset.presentationNodeId === '3' && target.classList.contains('presentation-animation-target--entrance')) {
+        record(event.animationName)
+      }
+    }, true)
+  })
   await page.keyboard.press('ArrowRight')
-  await expect(body).toHaveClass(/presentation-animation-target--entrance/)
+  await expect.poll(() => entrances.includes('presentation-object-entrance')).toBe(true)
   await expect(id('presentation-page-input')).toHaveValue('1')
   // The browser can deliver this after its fullscreen promise and a user's first input.
   await page.evaluate(()=>document.dispatchEvent(new Event('fullscreenchange')))

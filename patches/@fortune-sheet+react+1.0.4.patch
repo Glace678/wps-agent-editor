@@ -1,8 +1,34 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..20e62e6 100644
+index c4486a2..c21bffb 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
-@@ -3955,7 +3955,8 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3488,17 +3488,20 @@
+       insertRowColOp: insertRowColOp
+     });
+   }, [context, rightclick.rowOverLimit, setContext, showAlert]);
+-  useEffect(function () {
++  useLayoutEffect(function () {
++    var sheetId = context.currentSheetId;
+     setContext(function (draftCtx) {
++      if (draftCtx.currentSheetId !== sheetId) return;
+       var _currentSheet$luckysh;
+       var sheetIndex = getSheetIndex(draftCtx, draftCtx.currentSheetId);
+       if (sheetIndex === undefined || sheetIndex === null) return;
+       var currentSheet = draftCtx.luckysheetfile[sheetIndex];
+       if (!((_currentSheet$luckysh = currentSheet.luckysheet_select_save) === null || _currentSheet$luckysh === void 0 ? void 0 : _currentSheet$luckysh.length)) {
+-        api.setSelection(draftCtx, [{
+-          row: [0],
+-          column: [0]
+-        }], {});
++        // Preserve a click or a merged A1 already resolved for the active sheet.
++        // A one-slot endpoint array produces a visible A1:NaN and no range highlight.
++        var initialRange = draftCtx.luckysheet_select_save;
++        if (!initialRange || !initialRange.length) initialRange = [{ row: [0, 0], column: [0, 0] }];
++        api.setSelection(draftCtx, initialRange, {});
+       }
+     });
+   }, [context.currentSheetId, setContext]);
+@@ -3955,7 +3958,8 @@
  
  var Sheet = function Sheet(_ref) {
    var _context$config, _context$config2, _context$config3;
@@ -12,7 +38,7 @@ index c4486a2..20e62e6 100644
    var data = sheet.data;
    var containerRef = useRef(null);
    var placeholderRef = useRef(null);
-@@ -3964,22 +3965,46 @@ var Sheet = function Sheet(_ref) {
+@@ -3964,22 +3968,46 @@
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -68,7 +94,7 @@ index c4486a2..20e62e6 100644
    useEffect(function () {
      if (!data) return;
      setContext(function (draftCtx) {
-@@ -3994,7 +4019,7 @@ var Sheet = function Sheet(_ref) {
+@@ -3994,7 +4022,7 @@
    useEffect(function () {
      initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -77,7 +103,7 @@ index c4486a2..20e62e6 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4132,7 +4157,7 @@ var Button = function Button(_ref) {
+@@ -4132,7 +4160,7 @@
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React.createElement("div", {
@@ -86,7 +112,7 @@ index c4486a2..20e62e6 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5527,7 +5552,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5527,7 +5555,8 @@
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -96,7 +122,7 @@ index c4486a2..20e62e6 100644
    var _useContext = useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5537,14 +5563,12 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5537,14 +5566,12 @@
      handleRedo = _useContext.handleRedo;
    var contextRef = useRef(context);
    var containerRef = useRef(null);
@@ -113,7 +139,7 @@ index c4486a2..20e62e6 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5572,7 +5596,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5572,7 +5599,7 @@
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = locale(context).format;
@@ -122,7 +148,7 @@ index c4486a2..20e62e6 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = useState("#000000"),
-@@ -5610,41 +5634,92 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5610,41 +5637,92 @@
      if (_.isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -225,6 +251,8 @@ index c4486a2..20e62e6 100644
          }
 -        break;
        }
+-    }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
@@ -236,13 +264,12 @@ index c4486a2..20e62e6 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6661,9 +6736,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6661,9 +6739,7 @@
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -253,7 +280,7 @@ index c4486a2..20e62e6 100644
        }
      }
    })) : null));
-@@ -10834,6 +10907,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10834,6 +10910,11 @@
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -265,7 +292,7 @@ index c4486a2..20e62e6 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11249,7 +11327,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11330,12 @@
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -279,7 +306,7 @@ index c4486a2..20e62e6 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11362,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11365,11 @@
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -294,10 +321,36 @@ index c4486a2..20e62e6 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..62b5b3f 100644
+index e404551..9220c79 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
-@@ -3966,7 +3966,8 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3499,17 +3499,20 @@
+       insertRowColOp: insertRowColOp
+     });
+   }, [context, rightclick.rowOverLimit, setContext, showAlert]);
+-  React.useEffect(function () {
++  React.useLayoutEffect(function () {
++    var sheetId = context.currentSheetId;
+     setContext(function (draftCtx) {
++      if (draftCtx.currentSheetId !== sheetId) return;
+       var _currentSheet$luckysh;
+       var sheetIndex = core.getSheetIndex(draftCtx, draftCtx.currentSheetId);
+       if (sheetIndex === undefined || sheetIndex === null) return;
+       var currentSheet = draftCtx.luckysheetfile[sheetIndex];
+       if (!((_currentSheet$luckysh = currentSheet.luckysheet_select_save) === null || _currentSheet$luckysh === void 0 ? void 0 : _currentSheet$luckysh.length)) {
+-        core.api.setSelection(draftCtx, [{
+-          row: [0],
+-          column: [0]
+-        }], {});
++        // Preserve a click or a merged A1 already resolved for the active sheet.
++        // A one-slot endpoint array produces a visible A1:NaN and no range highlight.
++        var initialRange = draftCtx.luckysheet_select_save;
++        if (!initialRange || !initialRange.length) initialRange = [{ row: [0, 0], column: [0, 0] }];
++        core.api.setSelection(draftCtx, initialRange, {});
+       }
+     });
+   }, [context.currentSheetId, setContext]);
+@@ -3966,7 +3969,8 @@
  
  var Sheet = function Sheet(_ref) {
    var _context$config, _context$config2, _context$config3;
@@ -307,7 +360,7 @@ index e404551..62b5b3f 100644
    var data = sheet.data;
    var containerRef = React.useRef(null);
    var placeholderRef = React.useRef(null);
-@@ -3975,22 +3976,46 @@ var Sheet = function Sheet(_ref) {
+@@ -3975,22 +3979,46 @@
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -363,7 +416,7 @@ index e404551..62b5b3f 100644
    React.useEffect(function () {
      if (!data) return;
      setContext(function (draftCtx) {
-@@ -4005,7 +4030,7 @@ var Sheet = function Sheet(_ref) {
+@@ -4005,7 +4033,7 @@
    React.useEffect(function () {
      core.initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -372,7 +425,7 @@ index e404551..62b5b3f 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4143,7 +4168,7 @@ var Button = function Button(_ref) {
+@@ -4143,7 +4171,7 @@
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React__default['default'].createElement("div", {
@@ -381,7 +434,7 @@ index e404551..62b5b3f 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5538,7 +5563,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5538,7 +5566,8 @@
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -391,7 +444,7 @@ index e404551..62b5b3f 100644
    var _useContext = React.useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5548,14 +5574,12 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5548,14 +5577,12 @@
      handleRedo = _useContext.handleRedo;
    var contextRef = React.useRef(context);
    var containerRef = React.useRef(null);
@@ -408,7 +461,7 @@ index e404551..62b5b3f 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5583,7 +5607,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5583,7 +5610,7 @@
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = core.locale(context).format;
@@ -417,7 +470,7 @@ index e404551..62b5b3f 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = React.useState("#000000"),
-@@ -5621,41 +5645,92 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5621,41 +5648,92 @@
      if (___default['default'].isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -520,6 +573,8 @@ index e404551..62b5b3f 100644
          }
 -        break;
        }
+-    }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
@@ -531,13 +586,12 @@ index e404551..62b5b3f 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6672,9 +6747,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6672,9 +6750,7 @@
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -548,7 +602,7 @@ index e404551..62b5b3f 100644
        }
      }
    })) : null));
-@@ -10845,6 +10918,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10845,6 +10921,11 @@
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -560,7 +614,7 @@ index e404551..62b5b3f 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11260,7 +11338,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11341,12 @@
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -574,7 +628,7 @@ index e404551..62b5b3f 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11373,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11376,11 @@
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

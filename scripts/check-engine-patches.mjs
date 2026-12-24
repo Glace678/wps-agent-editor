@@ -86,7 +86,8 @@ for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneDist, file)
   const content = existsSync(target) ? readText(target) : ''
   check(
-    content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button'),
+    content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button')
+      && content.includes('api.setSelection(draftCtx, initialRange, {})'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

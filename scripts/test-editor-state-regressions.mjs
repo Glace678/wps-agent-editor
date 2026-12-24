@@ -612,7 +612,7 @@ async function pdfConflictAndCopyStayInTheirOriginalDocument() {
   assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true,chooseCopy:async()=>null}), {action:'cancelled'})
 }
 function repeatedSlidePreparationKeepsClickProgress() {
-  const dom = new JSDOM('<main><div></div></main>')
+  const dom = new JSDOM('<style>.presentation-animation-target--entrance{animation-duration:360ms}.presentation-animation-target--exit{animation-duration:.32s}</style><main><div></div></main>')
   const globals = ['DOMParser','HTMLElement','CSS']
   const previous = new Map(globals.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]))
   try {
@@ -620,7 +620,8 @@ function repeatedSlidePreparationKeepsClickProgress() {
     const main=dom.window.document.querySelector('main')
     const xml='<sld><cTn nodeType="clickEffect" presetClass="entr"><spTgt spid="3"/></cTn><cTn nodeType="clickEffect" presetClass="exit"><spTgt spid="3"/></cTn></sld>'
     const viewer={presentationData:{slides:[{nodes:[{id:3}],sourceXml:xml}]}}
-    const motion=new PresentationMotionController()
+    let now=1000
+    const motion=new PresentationMotionController(()=>now)
     const prepare=(element=main, repaint=false, active=true)=>motion.prepare(viewer,0,element,active,xml,repaint)
     prepare();assert.ok(main.firstChild.classList.contains('presentation-animation-target--pending'))
     assert.equal(motion.advance(), true)
@@ -628,10 +629,19 @@ function repeatedSlidePreparationKeepsClickProgress() {
     prepare();prepare(main,true)
     assert.equal(main.firstChild.className, entered)
     const redrawn=dom.window.document.createElement('div')
+    now+=140
     main.replaceChildren(redrawn);prepare(main,true)
     assert.equal(redrawn.classList.contains('presentation-animation-target--pending'),false)
-    assert.equal(motion.advance(),true);assert.ok(redrawn.classList.contains('presentation-animation-target--exit'))
-    const last=dom.window.document.createElement('div');main.replaceChildren(last);prepare(main,true)
+    assert.ok(redrawn.classList.contains('presentation-animation-target--entrance'), 'active entrance remains visible through a renderer replacement')
+    assert.equal(redrawn.style.getPropertyValue('--presentation-object-resume-delay'),'-140ms')
+    const finishedEntrance=dom.window.document.createElement('div')
+    now+=250;main.replaceChildren(finishedEntrance);prepare(main,true)
+    assert.equal(finishedEntrance.className,'','finished motion must not replay')
+    assert.equal(finishedEntrance.style.getPropertyValue('--presentation-object-resume-delay'),'')
+    assert.equal(motion.advance(),true);assert.ok(finishedEntrance.classList.contains('presentation-animation-target--exit'))
+    now+=80;const activeExit=dom.window.document.createElement('div');main.replaceChildren(activeExit);prepare(main,true)
+    assert.ok(activeExit.classList.contains('presentation-animation-target--exit'));assert.equal(activeExit.style.getPropertyValue('--presentation-object-resume-delay'),'-80ms')
+    now+=400;const last=dom.window.document.createElement('div');main.replaceChildren(last);prepare(main,true)
     assert.ok(last.classList.contains('presentation-animation-target--already-exited'))
     assert.equal(motion.advance(),false)
     prepare(main,false,false);prepare()
