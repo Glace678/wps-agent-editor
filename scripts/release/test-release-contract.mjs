@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -7,6 +7,8 @@ import {
   releaseArtifactSpec,
   supportedReleaseTargets,
 } from './release-smoke-lib.mjs'
+
+import { verifyBundleProvenance } from '../lib/web-bundle-provenance.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const temporaryRoot = await mkdtemp(join(tmpdir(), 'wae-release-contract-'))
@@ -328,6 +330,31 @@ try {
   assert.match(securityDoc, /Components fetched at install time/)
   assert.match(securityDoc, /downloadBootstrapper/)
   assert.match(releaseConfig, /https:\/\/timestamp\.sectigo\.com/)
+
+  // Use a real PR-shaped graph: the baseline is reachable only via parent 2.
+  // An independently rooted commit with the same tree and date must not pass.
+  const graph = join(temporaryRoot, 'two parent history')
+  await mkdir(graph)
+  const git = (args, input) => execFileSync('git', args, {
+    cwd: graph, input, encoding: 'utf8', env: {
+      ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_COMMITTER_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+      GIT_AUTHOR_DATE: '2026-02-03T12:00:00Z', GIT_COMMITTER_DATE: '2026-02-03T12:00:00Z',
+    },
+  }).trim()
+  git(['init', '--quiet'])
+  const tree = git(['hash-object', '-w', '-t', 'tree', '--stdin'], '')
+  const commit = (label, ...parents) => git(['commit-tree', tree,
+    ...parents.flatMap((parent) => ['-p', parent]), '-m', label])
+  const rootA = commit('first root')
+  const rootB = commit('second root')
+  const unrelated = commit('object exists; not a parent')
+  const merge = commit('PR merge', rootA, rootB)
+  git(['update-ref', 'HEAD', merge])
+  await verifyBundleProvenance(graph, rootB, '2026-02-03')
+  await verifyBundleProvenance(graph, rootA.slice(0, 12), '2026-02-03')
+  await assert.rejects(verifyBundleProvenance(graph, unrelated, '2026-02-03'), /is not an ancestor/)
+  await assert.rejects(verifyBundleProvenance(graph, rootB, '2026-02-04'), /does not match the commit date/)
 
   console.log('Release contract tests passed')
 } finally {

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { verifyBundleProvenance } from './lib/web-bundle-provenance.mjs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import {
@@ -48,24 +48,9 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(baseline.recordedAt ?? '')) {
   fail('baseline.recordedAt must be a YYYY-MM-DD date; regenerate with scripts/update-web-bundle-baseline.mjs')
 }
 try {
-  const commitDate = execFileSync(
-    'git',
-    ['show', '-s', '--format=%cI', baseline.commitSha],
-    { cwd: projectRoot, encoding: 'utf8' },
-  ).trim().slice(0, 10)
-  if (commitDate !== baseline.recordedAt) {
-    fail(`baseline.recordedAt (${baseline.recordedAt}) does not match the commit date of `
-      + `${baseline.commitSha} (${commitDate}); regenerate with scripts/update-web-bundle-baseline.mjs`)
-  }
-  execFileSync(
-    'git',
-    ['merge-base', '--is-ancestor', baseline.commitSha, 'HEAD'],
-    { cwd: projectRoot, stdio: 'ignore' },
-  )
+  await verifyBundleProvenance(projectRoot, baseline.commitSha, baseline.recordedAt)
 } catch (error) {
-  fail(`baseline commit ${baseline.commitSha} is not an ancestor of HEAD; `
-    + 'regenerate with scripts/update-web-bundle-baseline.mjs '
-    + `(${error?.message?.split('\n')[0] ?? error})`)
+  fail((error?.message ?? String(error)) + '; check checkout history before regenerating a baseline')
 }
 
 // Runtime type validation of the contract before we traverse it, so malformed

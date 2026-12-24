@@ -3477,5 +3477,63 @@
     "bytes": 1926967,
     "sha256": "67a3d93cab25f85ce21abcd217a4ad68f0334f70d853e33bef17a7dc0f6f932b",
     "privateLocation": "D:\\Temp\\WpsAstra-v2\\ASTRA_WPS_C12_WINDOWS_AND_MEMORY.zip"
+  },
+  "officialDraftPrValidation": {
+    "pr": 3,
+    "url": "https://github.com/Glace678/wps-agent-editor/pull/3",
+    "stateAtThisCheckpoint": "verify failed prior to packaging on previous heads; feature keeps full provenance check, awaiting new hosted run",
+    "previousHostedFailures": [
+      {
+        "runId": 51539778269,
+        "jobId": 159285636688,
+        "number": 40,
+        "head": "5b78831f1320aeddb4d7638f48ce3d189ac04b82",
+        "jobConclusion": "failure",
+        "step": "Run npm run build:web",
+        "diagnostic": "Error: [web-bundle] baseline commit 8234cb9c22dea4d6a248f8c8fa3b88832a706e83 is not an ancestor of HEAD; regenerate with scripts/update-web-bundle-baseline.mjs (Command failed: git merge-base --is-ancestor 8234cb9c22dea4d6a248f8c8fa3b88832a706e83 HEAD)",
+        "testMergeShort": "dea644e",
+        "artifactCount": 0,
+        "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51539778269"
+      },
+      {
+        "runId": 51541672134,
+        "jobId": 159291855493,
+        "number": 42,
+        "head": "240d2078e7335a4ef3e2df54e7a6ecb9b036791c",
+        "jobConclusion": "failure",
+        "step": "Run npm run build:web",
+        "diagnostic": "Error: [web-bundle] baseline commit 8234cb9c22dea4d6a248f8c8fa3b88832a706e83 is not an ancestor of HEAD; regenerate with scripts/update-web-bundle-baseline.mjs (Command failed: git merge-base --is-ancestor 8234cb9c22dea4d6a248f8c8fa3b88832a706e83 HEAD)",
+        "testMergeShort": "1c4da70",
+        "artifactCount": 0,
+        "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51541672134"
+      }
+    ],
+    "matchedHistoricalSyntheticMerge": "dea644e2bbb784fccef155f38e455ddb850114e1",
+    "fullParentTraversal": true,
+    "unrelatedObjectExcluded": true,
+    "relativeGateOnlyFiles": [
+      "scripts/check-web-bundle-contract.mjs",
+      "scripts/lib/web-bundle-provenance.mjs",
+      "scripts/release/test-release-contract.mjs"
+    ],
+    "localFeatureGateResults": [
+      {
+        "name": "release-contract",
+        "exit": 0
+      },
+      {
+        "name": "test-wiring",
+        "exit": 0
+      },
+      {
+        "name": "sensitive",
+        "exit": 0
+      },
+      {
+        "name": "bundle-entry",
+        "exit": 0
+      }
+    ],
+    "recordedAtUtc": "2026-12-24T08:10:17+00:00"
   }
 }

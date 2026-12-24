@@ -5,7 +5,7 @@
 .github/workflows/unsigned-prerelease.yml | 9164
 .gitignore | 805
 ARCHITECTURE.md | 5793
-ASTRA_ULTIMATE_OPT_REPORT.md | 55301
+ASTRA_ULTIMATE_OPT_REPORT.md | 56957
 LICENSE | 34523
 LOCAL_CREDENTIALS.md | 1521
 README.md | 67091
@@ -34,7 +34,7 @@ ai-model-comparison-website/src/main.tsx | 240
 ai-model-comparison-website/src/utils/cn.ts | 175
 ai-model-comparison-website/tsconfig.json | 712
 ai-model-comparison-website/vite.config.ts | 705
-docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 99528
+docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 101853
 opencode-interrupted-thinking.txt | 70395
 package.json | 7664
 patches/@aiden0z+pptx-renderer+1.2.4.patch | 252920
@@ -49,7 +49,7 @@ scripts/check-provider-order.ts | 2126
 scripts/check-provider-search.ts | 12161
 scripts/check-sensitive-data.mjs | 3750
 scripts/check-version.mjs | 2339
-scripts/check-web-bundle-contract.mjs | 4221
+scripts/check-web-bundle-contract.mjs | 6514
 scripts/clear-vite-cache.mjs | 3698
 scripts/generate-command-contract.mjs | 4056
 scripts/generate-provider-catalog.ts | 880
@@ -58,8 +58,9 @@ scripts/lib/feature-contract-source.mjs | 1590
 scripts/lib/generated-type-tree.mjs | 1327
 scripts/lib/load-verifier-entry.mjs | 578
 scripts/lib/tsx-web-register.mjs | 246
+scripts/lib/web-bundle-provenance.mjs | 1974
 scripts/prepare-esbuild-sidecar.mjs | 12579
-scripts/release/test-release-contract.mjs | 17179
+scripts/release/test-release-contract.mjs | 18692
 scripts/run-structural-tests.mjs | 4721
 scripts/start-vite-dev.mjs | 6924
 scripts/store-github-credential.ps1 | 1195
