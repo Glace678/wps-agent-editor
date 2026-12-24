@@ -513,6 +513,126 @@ pub(super) fn escape_xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+impl AgentRuntime {
+    pub(super) async fn attachment_context(
+        &self,
+        owner: &str,
+        conversation_id: &str,
+        message: &ChatMessage,
+        files: &FileServices,
+        maximum_chars: usize,
+    ) -> AppResult<String> {
+        let attachments = message.attachments.as_deref().unwrap_or(&[]);
+        if attachments.is_empty() || maximum_chars == 0 {
+            return Ok(String::new());
+        }
+        if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(AppError::new(
+                codes::TOO_MANY_ATTACHMENTS,
+                format!("A message may contain at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments"),
+            ));
+        }
+
+        // Validate every opaque grant even when rendered content is cached. This
+        // prevents a revoked/cross-window grant from becoming a cache oracle.
+        for attachment in attachments {
+            let path = files.access.resolve(
+                owner,
+                &attachment.path,
+                &attachment.grant_id,
+                false,
+                Some(false),
+            )?;
+            ensure_file_can_be_opened(&path)?;
+        }
+
+        // The effective render budget is part of the cache key so a small-budget
+        // render cannot be reused (and starve) a later larger-budget request.
+        let signature = attachment_signature(owner, message, maximum_chars);
+        {
+            let mut cache = self.attachment_cache.lock();
+            if let Some(session) = cache.get_mut(conversation_id) {
+                session.touched_at = unix_millis();
+                if let Some(entry) = session.messages.get_mut(&signature) {
+                    entry.used_at = unix_millis();
+                    return Ok(truncate_chars(&entry.text, maximum_chars));
+                }
+            }
+        }
+
+        let mut rendered = Vec::new();
+        let mut used = 0usize;
+        for attachment in attachments {
+            let remaining = maximum_chars.saturating_sub(used);
+            if remaining < 128 {
+                break;
+            }
+            let value = render_attachment(owner, attachment, files, remaining).await?;
+            used = used.saturating_add(value.chars().count());
+            rendered.push(value);
+        }
+        let context = if rendered.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[User-selected local attachments]\n{}",
+                rendered.join("\n\n")
+            )
+        };
+
+        // Cache only while this single conversation stays within its per-session
+        // entry count and byte budgets. A conversation that keeps producing new
+        // signatures must not grow the process memory without bound.
+        let entry_bytes = signature.len() + context.len();
+        if entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+            let mut cache = self.attachment_cache.lock();
+            if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS && !cache.contains_key(conversation_id)
+            {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, session)| session.touched_at)
+                    .map(|(id, _)| id.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            let session = cache.entry(conversation_id.to_owned()).or_default();
+            session.touched_at = unix_millis();
+            if let Some(previous) = session.messages.remove(&signature) {
+                session.session_bytes = session
+                    .session_bytes
+                    .saturating_sub(previous.text.len() + signature.len());
+            }
+            session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
+            session.messages.insert(
+                signature.clone(),
+                CachedAttachment {
+                    text: context.clone(),
+                    used_at: unix_millis(),
+                },
+            );
+            while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
+                || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+            {
+                let Some(oldest_key) = session
+                    .messages
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.used_at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = session.messages.remove(&oldest_key) {
+                    session.session_bytes = session
+                        .session_bytes
+                        .saturating_sub(removed.text.len() + oldest_key.len());
+                }
+            }
+        }
+        Ok(truncate_chars(&context, maximum_chars))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,250 @@
+use super::*;
+
+pub async fn run_agent_chat(
+    context: AgentExecutionContext<'_>,
+    input: AgentChatInput<'_>,
+) -> AppResult<AgentTaskResult> {
+    let AgentExecutionContext {
+        runtime,
+        provider_store,
+        files,
+        window,
+        run_id,
+        cancellation,
+    } = context;
+    let AgentChatInput {
+        agent,
+        messages,
+        conversation_id,
+        allow_document_tools,
+        delegation,
+    } = input;
+    let messages = portable_chat_context(messages);
+    validate_agent(agent)?;
+    validate_messages(&messages)?;
+    // Unique per invocation: a peer can be delegated to more than once, and the
+    // UI merges stream frames by operation id, so streams must not be shared
+    // across separate invocations of the same agent.
+    let invocation_token = Uuid::new_v4().simple().to_string();
+    let invocation_token = &invocation_token[..8];
+    // Agents already at the depth limit execute as leaves: the delegation tool
+    // is neither advertised nor accepted for them.
+    let delegation_protocol = match &delegation {
+        Some(capability) if capability.chain.len() < MAX_DELEGATION_DEPTH => Some(
+            delegation_protocol_text(capability.peers, &agent.id, capability.chain.len()),
+        ),
+        _ => None,
+    };
+    let mut provider_messages = build_provider_messages(
+        runtime,
+        files,
+        window.label(),
+        agent,
+        messages,
+        &conversation_id,
+        delegation_protocol.as_deref(),
+    )
+    .await?;
+    if !allow_document_tools {
+        provider_messages.insert(
+            1,
+            ProviderMessage {
+                role: "system".to_owned(),
+                content:
+                    "This is a synthesis pass. Return prose only and do not emit any tool block."
+                        .to_owned(),
+            },
+        );
+    }
+
+    runtime.emit_event(
+        window,
+        &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
+    )?;
+
+    let mut executed_tools = Vec::new();
+    let mut total_usage = AgentCacheUsage::default();
+    let mut response_text = String::new();
+    for round in 0..=MAX_TOOL_ROUNDS {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+        let stream_operation_id = format!("stream:{}:{invocation_token}:{round}", agent.id);
+        let emit_delta = |delta: &str| {
+            let mut event = AgentCollaborationEvent::new(run_id, "agent-stream").for_agent(agent);
+            event.operation_id = Some(stream_operation_id.clone());
+            event.content = Some(delta.to_owned());
+            runtime.emit_event(window, &event)
+        };
+        let response = provider::complete_streaming(
+            provider_store,
+            agent,
+            &provider_messages,
+            &conversation_id,
+            cancellation,
+            Some(&emit_delta),
+        )
+        .await?;
+        total_usage.add_assign(&response.usage);
+        response_text = response.text;
+
+        let mut message_event =
+            AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
+        // wps_06 E1: tie the message to this invocation+round, like the stream
+        // frames, so two concurrent delegations to the same peer cannot have
+        // their messages collapse onto one event in the UI.
+        message_event.operation_id =
+            Some(format!("message:{}:{invocation_token}:{round}", agent.id));
+        message_event.content = Some(response_text.clone());
+        message_event.cache_usage = Some(response.usage);
+        runtime.emit_event(window, &message_event)?;
+
+        let calls = parse_tool_calls(&response_text)?;
+        if calls.is_empty() {
+            break;
+        }
+        if !allow_document_tools {
+            return Err(AppError::new(
+                codes::TOOLS_DISABLED,
+                "Document tools are disabled during final synthesis",
+            ));
+        }
+        if round == MAX_TOOL_ROUNDS {
+            // C2: another error here discarded the answer that was already
+            // streamed to the user and marked the whole message failed.
+            // Deliver the prose of the final round with a limit notice.
+            let prose = strip_tool_blocks(&response_text).trim().to_owned();
+            response_text =
+                format!("{prose}\n\n(Reached the tool-round limit of {MAX_TOOL_ROUNDS} rounds.)");
+            let mut limited =
+                AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
+            limited.operation_id = Some(format!("message:{}:{invocation_token}:limit", agent.id));
+            limited.content = Some(response_text.clone());
+            runtime.emit_event(window, &limited)?;
+            let result = AgentTaskResult::from_agent(
+                agent,
+                invocation_token.to_owned(),
+                response_text.clone(),
+                executed_tools,
+                total_usage.clone(),
+            );
+            let mut complete =
+                AgentCollaborationEvent::new(run_id, "agent-complete").for_agent(agent);
+            complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
+            complete.content = Some(response_text);
+            complete.cache_usage = Some(total_usage);
+            runtime.emit_event(window, &complete)?;
+            return Ok(result);
+        }
+        if calls.len() > MAX_TOOLS_PER_ROUND
+            || executed_tools.len().saturating_add(calls.len()) > MAX_EXECUTED_TOOLS
+        {
+            return Err(AppError::new(
+                codes::TOOL_CALL_LIMIT,
+                "Agent emitted too many document tool calls",
+            ));
+        }
+
+        let mut tool_results = Vec::with_capacity(calls.len());
+        for call in calls {
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
+            }
+            ensure_json_size(
+                &Value::Object(call.args.clone()),
+                MAX_TOOL_ARGUMENT_CHARS,
+                "Tool arguments",
+            )?;
+            let result = if is_document_tool(&call.tool) {
+                runtime
+                    .execute_document_tool(window, run_id, agent, &call, cancellation)
+                    .await?
+            } else if call.tool == "delegate_task" {
+                match delegation.as_ref() {
+                    Some(capability) => {
+                        execute_delegation(
+                            AgentExecutionContext {
+                                runtime,
+                                provider_store,
+                                files,
+                                window,
+                                run_id,
+                                cancellation,
+                            },
+                            agent,
+                            &call,
+                            capability,
+                        )
+                        .await?
+                    }
+                    None => json!({
+                        "success": false,
+                        "error": "delegate_task is not available outside a multi-agent collaboration",
+                    }),
+                }
+            } else {
+                json!({
+                    "success": false,
+                    "error": format!("Unsupported tool: {}", call.tool)
+                })
+            };
+            // Encode >2^53 integers as strings before the result is emitted over
+            // IPC, stored, or echoed to the model (wps_03 D10).
+            let result = stringify_unsafe_ints(result);
+            let mut tool_event =
+                AgentCollaborationEvent::new(run_id, "agent-tool").for_agent(agent);
+            tool_event.tool = Some(call.tool.clone());
+            // wps_03 D10: sanitize args at the IPC choke point as well, so
+            // integers above the JS safe range survive as strings in the UI.
+            // The same safe copy rides along in the command result.
+            let safe_args = stringify_unsafe_ints(Value::Object(call.args.clone()))
+                .as_object()
+                .expect("stringify_unsafe_ints preserves object shape")
+                .clone();
+            tool_event.args = Some(safe_args.clone());
+            tool_event.result = Some(result.clone());
+            runtime.emit_event(window, &tool_event)?;
+            if is_document_tool(&call.tool) {
+                executed_tools.push(ExecutedToolCall {
+                    tool: call.tool.clone(),
+                    args: safe_args,
+                    result: result.clone(),
+                });
+            }
+            tool_results.push(json!({
+                "tool": call.tool,
+                "args": call.args,
+                "result": result
+            }));
+        }
+        let tool_context = truncate_chars(
+            &serde_json::to_string(&tool_results)?,
+            MAX_TOOL_ARGUMENT_CHARS,
+        );
+        provider_messages.push(ProviderMessage {
+            role: "assistant".to_owned(),
+            content: response_text.clone(),
+        });
+        provider_messages.push(ProviderMessage {
+            role: "user".to_owned(),
+            content: format!(
+                "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
+            ),
+        });
+    }
+
+    let result = AgentTaskResult::from_agent(
+        agent,
+        invocation_token.to_owned(),
+        response_text.clone(),
+        executed_tools,
+        total_usage.clone(),
+    );
+    let mut complete = AgentCollaborationEvent::new(run_id, "agent-complete").for_agent(agent);
+    // wps_06 E1: invocation-level identity for the completion event too.
+    complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
+    complete.content = Some(response_text);
+    complete.cache_usage = Some(total_usage);
+    runtime.emit_event(window, &complete)?;
+    Ok(result)
+}

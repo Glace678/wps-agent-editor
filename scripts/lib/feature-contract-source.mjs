@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 // Orphan files, tests and unrelated implementations cannot satisfy its assertions.
 const members = {
   'LightweightDocumentEditor.tsx': /^(document-shortcuts)$/,
-  'PresentationViewer.tsx': /^(presentation-controls)$/,
+  'PresentationViewer.tsx': /^(presentation-controls|use-presentation-)/,
   'ExcelEditor.tsx': /^use-excel-/,
   'PdfViewer.tsx': /^(use-pdf-|pdf-view-layout)/,
   'TextEditor.tsx': /^use-notepad-/,

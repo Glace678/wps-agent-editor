@@ -11,6 +11,14 @@ import {
 const root = resolve(import.meta.dirname, '../..')
 const temporaryRoot = await mkdtemp(join(tmpdir(), 'wae-release-contract-'))
 
+function assertRendererHistory(workflow) {
+  const jobs = workflow.replace(/\r\n/g, '\n').split(/^  [\w-]+:\s*$/m)
+  for (const job of jobs.filter((job) => /npm run build:web/.test(job))) {
+    const checkout = job.match(/- uses: actions\/checkout@[^\n]+(?:\n +with:\n(?: {10}[^\n]+\n)+)?/)?.[0]
+    assert.match(checkout ?? '', /fetch-depth: 0/, 'renderer provenance needs reachable commit history')
+  }
+}
+
 function runScript(script, args, environment = {}, expectFailure = false, baseDirectory = 'scripts/release') {
   const result = spawnSync(process.execPath, [join(root, baseDirectory, script), ...args], {
     cwd: root,
@@ -250,13 +258,17 @@ try {
   const signedWorkflow = await readFile(join(root, '.github/workflows/release.yml'), 'utf8')
   const stagingWorkflow = await readFile(join(root, '.github/workflows/staging-smoke.yml'), 'utf8')
   const unsignedWorkflow = await readFile(join(root, '.github/workflows/unsigned-prerelease.yml'), 'utf8')
-  for (const workflow of [ciWorkflow, signedWorkflow, unsignedWorkflow]) {
-    const jobs = workflow.split(/^  [\w-]+:\s*$/m)
-    for (const job of jobs.filter((job) => /npm run build:web/.test(job))) {
-      const checkout = job.match(/- uses: actions\/checkout@[^\n]+(?:\n +with:\n(?: {10}[^\n]+\n)+)?/)?.[0]
-      assert.match(checkout ?? '', /fetch-depth: 0/, 'renderer provenance needs reachable commit history')
-    }
+  const historyContract = [
+    '  build:', '      - uses: actions/checkout@pinned', '        with:',
+    '          fetch-depth: 0', '      - run: npm run build:web', '',
+  ]
+  for (const ending of ['\n', '\r\n']) {
+    const fixture = historyContract.join(ending)
+    assertRendererHistory(fixture)
+    assert.throws(() => assertRendererHistory(fixture.replace('fetch-depth: 0', 'fetch-depth: 1')),
+      /renderer provenance needs reachable commit history/)
   }
+  for (const workflow of [ciWorkflow, signedWorkflow, unsignedWorkflow]) assertRendererHistory(workflow)
   const installBrowser = ciWorkflow.indexOf('npx playwright install --with-deps chromium')
   assert.ok(installBrowser >= 0 && installBrowser < ciWorkflow.indexOf('npm run test:web-canaries'),
     'browser must be installed before the canaries that use it')

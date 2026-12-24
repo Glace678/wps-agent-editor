@@ -191,6 +191,59 @@ function tableInsertion() {
   }
 }
 
+// Count actual reads of committed historical messages, not renders of the parent list.
+async function unchangedChatHistoryStaysCold() {
+  const dom = new JSDOM('<div id="messages"></div>', { url: 'http://localhost/' })
+  const globals = { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true }
+  const originals = Object.entries(globals).map(([key, value]) => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, descriptor]
+  })
+  // Node has no Vite asset loader; supply only its file URL. No icon or IPC is invoked here.
+  const require = (await import('node:module')).createRequire(import.meta.url)
+  const previousSvg = require.extensions['.svg']
+  require.extensions['.svg'] = (module, filename) => { module.exports = filename }
+  let root
+  try {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { AgentMessageList } = await import('../src/components/agent/AgentMessageList.tsx')
+    const host = document.querySelector('#messages')
+    root = createRoot(host)
+    let priorReads = 0
+    const history = Array.from({ length: 160 }, (_, n) => ({
+      id: String(n), role: 'assistant', get content() { priorReads++; return 'prior ' + n },
+    }))
+    const render = async (tail, rows = history, agentName = 'A') => {
+      const messages = [...rows, { id: 'stable-stream', role: 'assistant', content: tail }]
+      await act(() => root.render(createElement(AgentMessageList, { messages, agentName, agentColor: '#456789' })))
+    }
+    await render('0')
+    assert.ok(priorReads >= history.length, 'initial render should visit history')
+    const lastBubble = host.lastElementChild
+    priorReads = 0
+    for (let n = 1; n <= 8; n++) await render('delta ' + n)
+    console.log('160 historical messages, 8 stream deltas: ' + priorReads + ' historical content reads')
+    assert.equal(priorReads, 0, 'stream deltas must leave completed immutable rows alone')
+    assert.equal(host.lastElementChild, lastBubble, 'stream node identity changed')
+    assert.equal(lastBubble.querySelector('p').textContent, 'delta 8')
+    await render('done', [{ ...history[0], content: 'edited history' }, ...history.slice(1)])
+    assert.equal(host.firstElementChild.querySelector('p').textContent, 'edited history')
+    await render('done', history, 'Renamed')
+    assert.ok(host.firstElementChild.textContent.includes('Renamed'), 'config change must update old bubbles')
+  } finally {
+    if (previousSvg) require.extensions['.svg'] = previousSvg
+    else delete require.extensions['.svg']
+    if (root) { const { act } = await import('react'); await act(() => root.unmount()) }
+    for (const [key, old] of originals) {
+      if (old) Object.defineProperty(globalThis, key, old)
+      else delete globalThis[key]
+    }
+    dom.window.close()
+  }
+}
+
 inputColorsAndPaths()
 await workbook()
 imageHeadersAndLayout()
@@ -198,4 +251,5 @@ await latePdfWrites()
 scopedStreams()
 await documentSwitches()
 tableInsertion()
+await unchangedChatHistoryStaysCold()
 console.log('Editor state, persistence and lifecycle regressions passed')

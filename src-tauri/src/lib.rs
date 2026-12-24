@@ -1,5 +1,9 @@
 #[cfg(all(test, windows, target_env = "gnu"))]
-#[link(name = "wae_unit_resources", kind = "static", modifiers = "+whole-archive")]
+#[link(
+    name = "wae_unit_resources",
+    kind = "static",
+    modifiers = "+whole-archive"
+)]
 extern "C" {}
 
 pub mod agents;

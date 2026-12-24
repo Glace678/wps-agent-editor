@@ -49,6 +49,57 @@ pub(super) fn truncate_chars(value: &str, maximum: usize) -> String {
     }
 }
 
+/// Drain the bounded per-run outbound queue onto the window's IPC Channel.
+///
+/// Consecutive `agent-stream` frames already queued for the same agent and
+/// operation are merged into one IPC message. The merge uses `try_recv` only,
+/// so it never adds latency waiting for a future delta. The task exits when
+/// the run finishes (every sender drops → `Disconnected`) or when the webview
+/// is gone (`Channel::send` fails) (wps_02 D-6).
+pub(super) fn spawn_event_forwarder(
+    events: Channel<AgentCollaborationEvent>,
+    mut receiver: mpsc::Receiver<AgentCollaborationEvent>,
+) {
+    tokio::spawn(async move {
+        while let Some(first) = receiver.recv().await {
+            let mut current = first;
+            while current.event_type == "agent-stream" {
+                match receiver.try_recv() {
+                    Ok(next)
+                        if next.event_type == "agent-stream"
+                            && next.agent_id == current.agent_id
+                            && next.operation_id == current.operation_id =>
+                    {
+                        if let Some(content) = next.content {
+                            current
+                                .content
+                                .get_or_insert_with(String::new)
+                                .push_str(&content);
+                        }
+                    }
+                    Ok(next) => {
+                        // A frame that cannot join the current batch: flush the
+                        // batch and continue with this frame (it may itself be
+                        // the start of a new stream batch).
+                        if events.send(current).is_err() {
+                            return;
+                        }
+                        current = next;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        let _ = events.send(current);
+                        return;
+                    }
+                }
+            }
+            if events.send(current).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

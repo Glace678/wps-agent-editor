@@ -1,0 +1,150 @@
+# WPS Agent Editor v2：工程修复与验收记录
+
+**C8 工程检查点，非最终放行。** 复核基线为 main 的 9479c46；只在 feat/astra-v2-ultimate-opt 持续工作。原任务书列 29 个编号；09、21 各含两个独立根因，以下列全 31 行。历史同名台账的通过项不是本轮的实测；文中列明版本、测试覆盖和未验证项。
+
+## Sprint 1：按原编号核对
+
+|原号|模块（相对 src 或 src-tauri/src）|根因|本分支处置|回归/范围|
+|---|---|---|---|---|
+|01|files/atomic.rs|提前退出遗留安全描述符|由 Drop 统一释放，restore 不再拥有唯一释放点|Windows 原生库测试；未量化长时内核堆|
+|02|process/runner.rs|候选路径与准许根的 Win32 前缀不一致|比较前规范化两端|Windows 原生路径测试|
+|03|process/terminal.rs|磁盘中的非法进程组不应传给系统|仅接纳明确且大于 1 的可信组号|orphan_marker_accepts_only_specific_positive_groups；不发送危险信号|
+|04|process/terminal.rs|已停止 PTY 的退出状态无人收回|终止后交回异步回收路径，不阻塞主线程|原生进程套件；Unix 和 Windows 语义区分|
+|05|commands/files.rs|重命名新文件名未经过打开策略|改名前校验目的名，被拒时保留原文件|rename_policy_preserves_original_while_rejecting_a_blocked_name|
+|06|files/operations.rs|打开目录后无人等待工具子进程|复用命名回收器等待已启动的进程|原生编译和子进程测试，不等同于每种桌面文件管理器实操|
+|07|window_guard.rs|空窗口集合会永久置位 quit|无窗口即返回，不启动退出协商|empty_window_set_does_not_arm_quit|
+|08|state.rs|隔离主文件后再次启动遗漏完好备份|主文件不存在也尝试恢复有效备份|missing_primary_recovers_the_remaining_backup|
+|09a|agents/store.rs|保存和删除对空格处理不一致|删除使用规范化 ID 查找并落盘|AgentStore 单测／持久化路径|
+|09b|documents/converter.rs|脚本内插的字体/文件版本路径不稳|以安全参数传入版本查询，保留 Unicode 原值|Windows converter 原生测试；非真实 Office 安装穷举|
+|10|editors/ExcelEditor.tsx|重载的清理使当前保存回调失效|保存能力与同一文档代次重注册|Excel 保存／reload 套件及后续浏览器门禁|
+|11|editors/WordEditor.tsx|前一文件的初始化与视口计时回调越界|清理初始化计时器及视口快照任务|Word 切页、视口与缩放套件|
+|12|components/WordViewStatusBar.tsx|同一个动画帧漏掉最后的拖动值|每帧读取最新待应用缩放值|Word 缩放浏览器回归|
+|13|components/ExcelCircularColorPicker.tsx|工具栏返回 RGB 时仅解析十六进制|颜色选择器复用颜色解析入口|test-editor-state-regressions：RGB 三通道|
+|14|utils/xlsx-convert.ts|只有样式、批注或富文本的格子被当空|使用持久化单元判断并往返保存|ExcelJS 真实工作簿反读|
+|15|utils/excel-color.ts|八位色和透明零 Alpha 被误判|按支持的分量与透明度解析|test-editor-state-regressions：8 位、透明、非法输入|
+|16|utils/excel-dirty.ts|同时存在新矩阵与旧 celldata 时选错或读到 null|以活动矩阵为准，忽略稀疏空洞|dirty-fingerprint 与真实工作簿|
+|17|pdf/mupdf-client.ts|一次超时重置队列时遗漏其他待定写操作|所有受影响的在途 mutation 记录为结果待定|latePdfWrites：受控顺序、反序回包|
+|18|pdf/pdf-image-header.ts|RST／填充和高位尺寸解析错误|按段边界读 JPEG；PNG 读无符号尺寸|imageHeadersAndLayout 合成图像头|
+|19|pdf/pdf-text-paragraphs.ts|居中及右对齐文本被当作首行左缩进|对齐和布局分开推断|段落几何回归与 PDF 浏览器用例|
+|20|editors/text-editor/FindBar.tsx|匹配计数绝对定位脱离输入容器|计数与输入共用 relative 容器|记事本组件／布局回归|
+|21a|editors/notepad-tables.ts|运行时表索引泄入保存文件|输出时只删内部元数据，保留作者属性及段落|tableInsertion：实时 DOM 序列化后再读|
+|21b|editors/text-editor/table.ts|跨行跨列在插入边界重复计数|按占用网格及段组边界计算插入行|tableInsertion：thead／tbody、colSpan、rowSpan|
+|22|editors/CodeEditor.tsx|连续光标与卸载留下迟到定时器|保留 timer，在再次移动及卸载时撤销|编辑状态和生命周期契约|
+|23|stores/agent.store.ts|同 run 的多流键、兜底与清理混淆|按运行的多流标识完成及清理；不碰其它 run|scopedStreams：双流、并行 run、取消|
+|24|platform/app-error.ts|Error 被一般对象分支提前处理|保留 Error 的 cause，同时识别结构化代码|test-editor-state-regressions：tagged、plain Error|
+|25|agent/document-bridge.ts|失败误吞用户编辑，换档残留修订及定时任务|只认可成功回声，换档重置，并校验坐标|documentSwitches 和 agent-document-bridge|
+|26|components/agent/AgentSidebar.tsx|纯附件历史丢失及快速重复运行|保留附件元数据；运行中和空任务提前返回|attachment_only_history_survives_restart_without_grant_or_contents|
+|27|components/agent/AgentMessageList.tsx|缺少文本时工具标签判断会抛异常|将缺省正文归一化后渲染；附件可独立存在|历史／流式回归，C8 再检内容与 DOM 身份|
+|28|App.tsx、file-manager/FileManager.tsx|盘符根被截断；取消防抖滞留搜索态|共用跨平台父路径；清理只影响当前搜索代次|parentDirectory：盘符、UNC、POSIX；文件列表测试|
+|29|layout/panel/TerminalView.tsx|新会话的 ref 与迟到 RAF 状态脱节|同步发布会话列表，已关闭会话不再刷 UI|Terminal 浏览器生命周期用例；命令仅在合成测试中运行|
+
+## Sprint 2：9 个历史提交、38 组对账
+
+历史基线为 audit/astra-reliability-20261205 的 343821f。以下“故障及处理”取自当时的对账文件，作为来源可追溯标识；列出的验证为测试定位，不表示今天运行了每种操作系统。现分支是逐文件融合，不是把旧树覆盖到新的 main。
+
+历史顺序：
+
+- 157c05f 修复原生文档、文件事务、更新恢复与流式进程生命周期
+- 9bea038 绑定文档与运行身份，保护多标签未保存内容和后台事件
+- dec67e8 守住表格往返保真及记事本、演示文稿的异步边界
+- 0646346 修复 PDF 资源生命周期、迟到编辑、批注往返和语言提示
+- d54b477 更新四项审计依赖，修复跨平台 CI、工具入口与引擎缓存
+- da34a09 以真实加密 PDF 验证解锁状态与原有编辑保留
+- 7d45cf9 保留表格初始化期间首笔编辑的未保存状态
+- 522efb1 每次生成独立的 PDF 回归样本口令
+- 343821f 记录 38 组修复、21 道门禁与跨平台验证边界
+
+|历史编号|主题|历史定位（行号非本轮）|融合目标|历史回归定位和限制|
+|---|---|---|---|---|
+|F01 P0|历史恢复|`src-tauri/src/files/history.rs:153,192,302`。|显式恢复按内容去重；从同一快照句柄限量读完、确认字节长度后才覆盖现文档。|src-tauri/src/files/history.rs:371,400；同大小同时间不同内容、过大备份保持原件。|
+|F02 P1|原子保存|`src-tauri/src/files/atomic.rs:9,32,125`。|固定短前缀＋UUID；创建成功才接管清理，失败时先关闭文件；Unix 在刷新和替换前设置权限。|同文件 :301,335,346；实际 245 字节文件名、替换失败清理、Unix 权限。|
+|F03 P1|Windows 替换|`src-tauri/src/files/atomic.rs:144,170,227,286`。|仅对 Win32 32/33 做有界重试；每次复查父路径；DACL 按所有权释放。|同文件 :318；纯逻辑白名单和上限实跑，Windows GNU 类型检查；未宣称 Win32 实机抢锁。|
+|D01 P0|PPTX 保留未知内容|`src-tauri/src/documents/presentation.rs:1083,2158`。|按真实命名空间解析关系，按字节位置只替换目标节点，保留周边 XML。|同文件 :3395，非标准前缀与扩展夹具在旧代码失败、修复后通过。|
+|D02 P1|PPTX 复制备注|`src-tauri/src/documents/presentation.rs:1799,1900,1968`。|克隆备注部件与关系，更新幻灯片回链；母版、媒体和不相关部件维持原引用。|同文件 :3320，比较压缩包部件和新旧两组关系，旧红新绿。|
+|U01 P1|更新健康超时|`src-tauri/src/update_health.rs:796,802,828`。|确认、重绑和声明直接校验持久状态的期限，超限不再推进事务。|同文件 :4393；在截止前、正好截止、之后分别穿过入口。|
+|U02 P0|回滚被二次中断|`src-tauri/src/update_health.rs:1179`。|只有替换并校验成功才清理；恢复可从目标已移开的中间态继续。|同文件 :4217,4232；注入普通 I/O 失败后确认旧材料在、第二次可恢复。|
+|U03 P1|更新状态判别|`src-tauri/src/update_health.rs:1886,1911,2055`。|只隔离可证实损坏的原字节，保留旧包；I/O 或未知新版本不移动文件。|同文件 :4563,4602；分别校验隔离件、原状态与备份。|
+|N01 P1|流式协议|`src-tauri/src/providers/sse_limits.rs:15,27,55`；`src-tauri/src/agents/provider.rs:507,552,592,659`。|流量限额按字节，跨分片处理 CR、LF、CRLF 与多行，EOF 分发尾帧；连接、读头和流内空闲分别限时。|sse_limits.rs:129–184 的可执行测试；provider.rs:1314 新增尾 delta/用量单测（全 crate 未跑至此）。|
+|N02 P1|进程输出边界|`src-tauri/src/process/mod.rs:10,45`；`src-tauri/src/process/debugger.rs:563,1096,1405`；`src-tauri/src/process/runner.rs:405`。|流式解码保留残余至下块/EOF；明确 Python 输出编码；按剩余预算＋一个探测字节读 inspector。|process/mod.rs 中 output_utf8_tests；debugger.rs:1549；抽取的真实函数测试通过。|
+|N03 P1|PTY 提前退出|`src-tauri/src/process/terminal.rs:620,729`；`src/components/layout/panel/TerminalView.tsx`。|识别挂断/错误状态，按精确会话 ID 合并启动结果、不覆盖既有退出。|terminal.rs:729；tests/e2e/terminal.spec.ts:238,367,392（3 条浏览器用例）。|
+|N04 P1|调试会话串线|`src/stores/debug.store.ts:116,135,215`；`src/lightweight-office/editors/CodeEditor.tsx:393–444`；`src/components/layout/panel/DebugConsoleView.tsx`。|启动先占用新 sessionId；事件、清理和 stop 的返回值核对归属，只收敛匹配会话。|scripts/test-desktop-channel-contract.ts:113–173；过期事件、异步结束、已停止情况。|
+|N05 P1|聊天增量与结束|`src/stores/agent.store.ts:86,138,245`；`src/components/agent/AgentSidebar.tsx:238,324`。|追加 delta 而非按内容去重；按 runId 收敛所有相关消息，隔离其他运行与历史轨迹。|scripts/test-desktop-channel-contract.ts:146；相同字面增量、多个子调用和无关 run。|
+|B01 P0|跨文档 Agent 命令|`src/components/agent/AgentSidebar.tsx:145,278`；`src/lightweight-office/agent/document-bridge.ts:214–288`；`src/lightweight-office/agent/useAgentBridge.ts:18`。|运行即绑定文件、版本与代次，排队前后验证，过期返回冲突；回复不依赖旧渲染订阅存活。|scripts/test-agent-document-bridge.ts:179–223（A/B、切换、冲突、过期命令）；现有 84 IPC 名称契约。|
+|B02 P1|Word 实时读取与替换|`src/components/agent/AgentSidebar.tsx:145–220`；`src/lightweight-office/agent/document-bridge.ts:529–548,571–583`。|优先实时文档状态，采用字面替换回调/引擎 text transaction，保留用户给出的字符。|scripts/test-agent-document-bridge.ts:5,179；对比内存正文和含 `$` 替换结果。|
+|S01 P0|未保存内容|`src/lightweight-office/LightweightDocumentEditor.tsx:452–592,616–687`；`src/stores/editor.store.ts:16–64`。|动作前同步查询对应文档，保存后复核 ID 和 dirty；仅已保存或明确放弃才继续。对话框保存期间不可重复提交。|scripts/test-file-session-persistence.ts:64–86；tests/e2e/web-canary.spec.ts:357,381。|
+|S02 P1|最近文件后台标签|`src/components/file-manager/RecentFiles.tsx:43–47,144–193`。|把所有打开/等待恢复的标签纳入保护，确认时重新判断，避免弹窗打开后状态又变。|tests/e2e/web-canary.spec.ts:340；实测后台标签操作未调用文件变更命令。|
+|S03 P1|列表和订阅迟到|`src/components/file-manager/FileManager.tsx:58–63,183–187`；`src/platform/subscription.ts:22–33`。|请求世代校验，晚注册立即取消；只在活动组件处理事件。|scripts/test-desktop-channel-contract.ts；scripts/test-file-session-persistence.ts；后者是会话契约，未测所有文件管理 UI 排序。|
+|X01 P0|损坏表格被另存|`src/lightweight-office/utils/xlsx-convert.ts:42,645,1423`；`src/lightweight-office/editors/ExcelEditor.tsx:249,277`。|仅显式 CSV 使用文本解析；不支持或解析失败不能序列化；预算累计 2,000,000 个稠密视图单元。|scripts/test-excel-features-roundtrip.ts:299–374；普通文本冒充工作簿、CSV 分隔、总表区上限。|
+|X02 P1|跨时区日期|`src/lightweight-office/utils/xlsx-convert.ts:356,1386,1456`。|统一 Excel 序列与 UTC 分量，不经本地夏令时归一化；保存时保留数值日期。|scripts/test-excel-features-roundtrip.ts:299；在 America/Los_Angeles、Asia/Shanghai 对真实工作簿往返。|
+|X03 P1|公式、错误与链接|`src/lightweight-office/utils/xlsx-convert.ts:341–399,1402,1488,2088`。|按 ExcelJS 单元格类型区分公式、缓存、错误和文本；重建内部和 HTTP(S) 超链接。|scripts/test-excel-features-roundtrip.ts:176,299；从真正 XLSX 字节反读单元格和关系。|
+|X04 P1|表格布局丢失|`src/lightweight-office/utils/xlsx-convert.ts:799,819,2018`。|双向转成 Fortune 配置与真实工作表视图，保存时回写行列元数据。|scripts/test-excel-features-roundtrip.ts:299；解开导出工作簿验证隐藏和冻结。|
+|X05 P1|工作簿脏状态与保存|`src/lightweight-office/utils/excel-dirty.ts:179,217`；`src/lightweight-office/editors/ExcelEditor.tsx:277–350,1673–1710`。|对持久字段比较、按文档代次数组串行保存，返回时重新取样；选择/滚动仍不造成假脏。|scripts/test-excel-dirty-fingerprint.mjs:115–131、scripts/test-excel-features-roundtrip.ts；初始化另见 X06。|
+|X06 P1|首次编辑被吞|`src/lightweight-office/editors/ExcelEditor.tsx:140,1691,1727,1831`。|仅在该窗口监听引擎真实内容及行列 op；初始化/选择不标脏，用户操作即时置脏。基线定时器不再清空该标记，稳定后拆除监听。|tests/e2e/web-canary.spec.ts:624：控制基线回调先不执行，检查选择＝干净、实际粘贴＝脏、放行定时器后仍脏。|
+|T01 P1|记事本保存竞态|`src/lightweight-office/editors/TextEditor.tsx:819,993`。|写入绑定内容修订、目标和当前文档；以写盘为准，只清除已确认写入那一版。|tests/e2e/web-canary.spec.ts:401；IPC 延迟回包前再输入，新版仍脏。|
+|D03 P1|演示预处理乱序|`src/lightweight-office/editors/PresentationViewer.tsx:626`；`src/lightweight-office/utils/file-io.ts:84`。|以请求代次和目标接受结果，旧请求直接废弃，不覆盖新准备结果。|scripts/test-presentation-prepare-race.ts:12,40；受控 Promise 的跨路径及同路径逆序完成。|
+|P01 P1|MuPDF 所有权|`src/lightweight-office/pdf/worker/handles.ts:1`；`src/lightweight-office/pdf/mupdf.worker.ts:181,264,364,509,809,928`。|按逆序管理有所有权的对象；兄弟和嵌套对象分别释放；每个字形的 Font 回调直接释放，不用 O(n²) 扫描。PNG 返回的是 JS 字节，不当作 WASM 对象。|scripts/test-pdf-worker-lifecycle.ts:234,271；构造/读取失败、释放顺序及真 WASM 渲染。没有宣称任意长期负载零泄漏。|
+|P02 P1|普通/加密文档状态|`src/lightweight-office/pdf/mupdf.worker.ts:1037–1082`。|先问初始密码要求；正确认证后把会话授权仅绑定到该文档，之后不重新解释库的初始标志。新文档成功才交接所有权。|scripts/test-pdf-worker-lifecycle.ts:271 起；合法自制 AES-256 PDF：锁定/错密/正确密码/渲染；空输入换档失败后原 journal 可撤销、重做、保存、重开。|
+|P03 P0|原文尾部被误删|`src/lightweight-office/pdf/mupdf.worker.ts:887,928`。|保留可见渲染，但不为不完整的行建立正文编辑目标；不执行部分文本对应整行清除。|scripts/test-pdf-worker-lifecycle.ts:271 起，真 WASM 对 4,200 字符与普通邻行；整行可提取但只邻行可编辑。tests/e2e/pdf-worker.spec.ts:522,676,942 覆盖正常替换。|
+|P04 P1|PDF 返回类型|`src/lightweight-office/pdf/mupdf-client.ts:85–118`；`src/lightweight-office/pdf/mupdf-protocol.ts:219–279`。|按文档/请求 ID、操作特有形状及 PDF/PNG 魔数核验；失败不交给文件写入。|scripts/test-pdf-worker-lifecycle.ts:85；错文档、非 PDF、非 PNG、错误操作，另有真 PNG/PDF 对照。|
+|P05 P1|PDF 超时与脏状态|`src/lightweight-office/pdf/mupdf-client.ts:169,234–265`；`src/lightweight-office/editors/PdfViewer.tsx:253,384–526,918`。|保留每个已发请求的归属，依次接回迟到修改；恢复后能保存同一 journal。界面只对干净文档考虑重开，写盘完成核对代次。|scripts/test-pdf-worker-lifecycle.ts:147；读超时＋两条写入乱序应答、恢复后可保存；tests/e2e/pdf-worker.spec.ts:344。|
+|P06 P2|PDF 资源上限|`src/lightweight-office/pdf/mupdf-client.ts:289–305`；`src/lightweight-office/pdf/mupdf.worker.ts:800–811`。|24 页 LRU，打开时失效，拒绝旧 Promise 污染；渲染采用请求尺寸与像素、单边预算的最小缩放。|scripts/test-pdf-worker-lifecycle.ts:198,271；页淘汰与切文档、真实 PNG 尺寸。超长页静态预算不当作整机性能测量。|
+|P07 P1|PDF 批注对齐|`src/lightweight-office/pdf/mupdf.worker.ts:181–254,509`。|从自有元数据读回对齐字段，未知旧值使用兼容默认值；不改第三方批注。|scripts/test-pdf-worker-lifecycle.ts:271；tests/e2e/pdf-worker.spec.ts:153；右对齐→保存→重开并再次取值。|
+|L01 P2|九语错误|`src-tauri/src/error.rs:32,61,445`；`src/lightweight-office/pdf/pdf-messages.ts:33,63,157`；`scripts/check-i18n.ts`。|Rust 统一码表、TS 联合和九组人类可读消息；PDF 11 个通知分语言选择，支持区域语言及后备。|npm run check:i18n；scripts/test-pdf-worker-lifecycle.ts:261；另有 Rust 错误码验证。|
+|C01 P1|依赖告警|`package-lock.json:3858,4036,7537,7755`。|只升级锁定的 cross-spawn、dompurify、vite、ws，保留引擎补丁和既有例外。|node scripts/check-npm-audit.mjs --mode full/production；原 4/2，修后 0/0；发布契约复跑。|
+|C02 P1|CI 顺序与历史|`.github/workflows/ci.yml:16,53,92`；`.github/workflows/release.yml`；`.github/workflows/unsigned-prerelease.yml`。|先安装浏览器再跑金丝雀；需要基线祖先的检出取全历史。保留基线和原检查。|scripts/release/test-release-contract.mjs；本地 21 个金丝雀步骤，未以本地通过代替远端矩阵。|
+|C03 P2|开发缓存|`scripts/clear-vite-cache.mjs:1–61`。|按排序后的补丁内容、锁文件计算指纹，原子写标记；无变化复用，--force 保留强制清除。|scripts/test-engine-cache.mjs；首次、命中、补丁或锁变更及强制刷新 9 条断言；无虚构秒数。|
+|C04 P1|验证器不可移植|`scripts/lib/tsx-web-register.mjs:1`；`scripts/lib/load-verifier-entry.mjs:5`；`scripts/verify-collaboration-transcript.mjs`；`scripts/verify-i18n-keys.mjs`。|改成进程内注册 TS loader 与 esbuild 正式 API；按相同别名载入原验证入口，不跳过断言。|npm run test:web-canaries；协作 21 个 golden / 95 个断言，以及九语验证均执行。|
+
+C2 50bd4a1 合并源码／门禁。按文件分类复核审计范围 90 个文件，17 个重叠文件按主线的新实现手工融合。C2 Linux Rust 250/250；多项后续新增回归见下一节。WPS 9 语言键对齐、Excel ClearType／工具栏、Word 晃动和 PDF 原位编辑继续保留主线引擎补丁，不以旧审计分支的历史包体或执行记录冒充本分支。
+
+## Sprint 3：跨模块发现
+
+|问题|修复／回归|
+|---|---|
+|XLSX 图片锚点往返|C3 feca180：按工作表/图片锚点还原几何；ExcelJS 真 ZIP 往返／结构套件。|
+|Word/PPTX 稀疏 ID、未知 OOXML 部件|C4 fd46960：独立分配未占用的图形 ID，保存未知关系、媒体和扩展；原生 fixture 比较未编辑部件与修订部件。|
+|Windows 路径版本资源／换行|C6 暴露两个 Windows 专属失败；C7 修正，GNU Windows 原生库 257/257。Windows common-controls manifest 对单测产物而非仅发行程序生效。|
+|Excel 溢出菜单重排中关闭／Agent 侧栏夹具缺当前配置|C5 全套 Edge 45/47，C7 两项定向复跑 2/2；后者是夹具缺失，不冒充产品 Bug。|
+|流式输出无谓刷新整段历史|C8：缓存稳定消息行并保留对改历史、Agent 名称及当前流的响应。Windows JSDOM 挂载 160 条已完成消息，连续 8 次尾部变更：3840→0 旧内容读取，活动 DOM 身份不变。此数不是物理内存或浏览器帧率。|
+|跨平台发布契约的换行|Windows CRLF 使 workflow checkout 的 fetch-depth 被截断。按逻辑行处理，新增 LF/CRLF 正反两组样例，缺 history 仍拒绝。|
+
+## Sprint 4：模块边界和量化
+
+|实际入口|main 物理行|C7|当前树|
+|---|---|---|---|
+|src/lightweight-office/editors/TextEditor.tsx|3097|2703|2520|
+|src/lightweight-office/editors/PdfViewer.tsx|2545|2261|2234|
+|src/lightweight-office/utils/xlsx-convert.ts|2002|202|202|
+|src/lightweight-office/editors/PresentationViewer.tsx|1828|1582|1492|
+|src/lightweight-office/editors/ExcelEditor.tsx|1805|483|483|
+|src/lightweight-office/pdf/mupdf.worker.ts|1453|243|243|
+|src/lightweight-office/editors/CodeEditor.tsx|1135|921|921|
+|src/lightweight-office/LightweightDocumentEditor.tsx|984|799|799|
+|src-tauri/src/update_health.rs|4533|1394|965|
+|src-tauri/src/documents/presentation.rs|3548|1036|796|
+|src-tauri/src/documents/converter.rs|2002|799|799|
+|src-tauri/src/documents/word.rs|1971|728|728|
+|src-tauri/src/agents/runtime.rs|1723|1280|421|
+|src-tauri/src/agents/provider.rs|1591|315|315|
+|src-tauri/src/process/debugger.rs|1570|393|393|
+|src-tauri/src/agents/conversations.rs|1085|618|618|
+
+Web 初始加载 gzip：同环境 main 358,163 B，C2 360,330 B，C3 348,993 B（比 main 少 9,170 B，2.56%）；待新版本构建复计。九语种 889 键对齐，RTL 根与 body 方向同步；当前提供者图标门禁覆盖 180 个，检索门禁 179 个／5,485 模型。未测低内存实体机器的峰值，未将构建进程内存当应用工作集。
+
+跨平台：Windows 更新/进程/事务、Unix 与 macOS 的 cfg 分支已在模块拆分中隔离；原始门禁 Linux/Windows 两端的事实分列；源码检查不等同于 macOS、Linux ARM64 或 Windows ARM64 打包与运行。
+
+## Sprint 5：验收口径和待项
+
+Windows 11 Edge 159 浏览器使用真实浏览器和合成编辑器输入，桌面 IPC 在浏览器套件中由测试桥提供；C3 E2E 46/46、Web canary 21/21，C5 E2E 45/47、canary 21/21，C7 两项定向复跑 2/2。不能把不同提交的结果拼成同一提交全绿。
+
+Windows C7 原生程序 core smoke 退出 0、4,366ms，真实 App 的原子文件、WAE1、Word/Excel 原字节、PPTX OOXML 编辑和 loopback Agent SSE（Hel→lo）六项通过；不是 native GUI 全功能或已签名安装包。C8 Windows Rust 全量测试 257/257（另含 0 个 binary/doc harness 测试）。
+
+当前锁文件 Vite 6.4.6；C8 npm audit full/production 均为 0 个**未豁免 high/critical**，现有两项例外本次均未匹配。此结果不等于所有等级或所有软件不存在问题。宿主六平台打包要求 PR；本分支不自动触发，未开 PR/合并，未获得 six-platform GitHub Actions 结果。
+
+C8 是可复核的持续工程检查点。最终 21 命令、桌面交互截图、最终 gzip/内存和跨平台矩阵必须以同一实际候选的实跑结果补录；没有证据的条目保持待验，不填绿灯。
+
+## C8 在 Windows 的补充证据
+
+- 同一工作树的发布契约修复后退出 0，验证 LF/CRLF 以及实际浅克隆应被拒；初次 Windows 运行的错误记录保留。TypeScript 两个配置均通过。
+- check:generated 发现 Windows 在有效输出目录已被开发服务监听时，即使 59 个文件逻辑内容完全相同，仍强制重命名目录并报 EPERM。本次完整执行 Rust 绑定导出后按全部输出的相对路径和文本比对；除 CRLF/LF 外不得有任何字符不同。若一致，不触碰正在使用的目录；内容/索引/文件集不一致仍走发布。目的目录存在并不构成通过。5 个正反断言与真实 check:generated 复跑通过；没有更改 DTO 快照。
+- 新模块和新测试已登记；C8 一开始的 40 项旧结构脚本全绿，新脚本另有定向实跑。首次加入时遇到的 Rust 工具组件缺失已补；全量格式化检查退出 0。Clippy、41 项整批、最终浏览器和构建结果待在同一最终提交对账。
