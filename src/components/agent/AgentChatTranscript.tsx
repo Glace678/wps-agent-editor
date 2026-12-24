@@ -23,39 +23,32 @@ export function AgentChatTranscript({ agentId, agentName, agentRole, agentColor,
   const { t } = useTranslation()
   const messages = useAgentStore((state) => agentId ? state.messages[agentId] ?? emptyMessages : emptyMessages)
   const areaRef = useRef<HTMLDivElement>(null)
-  const viewportRef = useRef<HTMLElement | null>(null)
-  const followRef = useRef(true)
-  const scrollFrame = useRef<number | null>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
     const viewport = areaRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]')
-    if (!viewport) return
-    viewportRef.current = viewport
-    followRef.current = true
-    const onScroll = () => {
-      followRef.current = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= bottomMarginPx
-    }
-    viewport.addEventListener('scroll', onScroll, { passive: true })
-    return () => {
-      viewport.removeEventListener('scroll', onScroll)
-      if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current)
-      scrollFrame.current = null
-      viewportRef.current = null
-    }
-  }, [agentId])
+    const content = contentRef.current
+    if (!viewport || !content) return
 
-  useLayoutEffect(() => {
-    if (!followRef.current || scrollFrame.current !== null) return
-    scrollFrame.current = requestAnimationFrame(() => {
-      scrollFrame.current = null
-      const viewport = viewportRef.current
-      if (viewport && followRef.current) viewport.scrollTop = viewport.scrollHeight
+    let previousEnd = viewport.scrollHeight - viewport.clientHeight
+    viewport.scrollTop = previousEnd
+    const observer = new ResizeObserver(() => {
+      const end = viewport.scrollHeight - viewport.clientHeight
+      if (end === previousEnd) return
+
+      // Compare against the previous layout: the next token can arrive before a scroll event.
+      const wasAtEnd = previousEnd - viewport.scrollTop <= bottomMarginPx
+      previousEnd = end
+      if (wasAtEnd) viewport.scrollTop = end
     })
-  }, [agentId, messages, isRunning])
+    observer.observe(content)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [agentId])
 
   return (
     <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2">
-      <div className="space-y-4 py-2">
+      <div ref={contentRef} className="space-y-4 py-2">
         {/* Empty State Welcome Card with Starter Prompts */}
         {messages.length === 0 && (
           <AgentWelcomeCard

@@ -5560,5 +5560,24 @@
       }
     },
     "scope": "Do not combine artifact sets from different runs. ARM capacity cancellation has no run steps, no renderer and no product result."
+  },
+  "c22ChatScrollProductChange": {
+    "sourceBase": "1b7a8479f9873f65d37d9e03243a08ed13f16778",
+    "officialRegression": {
+      "runId": 51556733094,
+      "verifyJobId": 159341674939,
+      "outcome": "50 first attempt and 1 flaky; gap 780 vs <=1 at final assertion."
+    },
+    "infrastructureAttempt": {
+      "source": "C21 before product edits",
+      "casesRun": 0,
+      "outcome": "Original workspace webServer startup exceeded its existing 120s timeout before any test. Kept original log; no assertion relaxed."
+    },
+    "productSourceSha256": "c09b9d4985e68cfdb6377152b7275e62922206a9748259dcea7cd139d240b511",
+    "beforeFailureMatched": false,
+    "beforeGapValues": [],
+    "pending": true,
+    "checkpoint": "2026-12-24T10:02:06+00:00",
+    "state": "Timed feature-branch source backup, not final acceptance. Full and targeted checks continue; preceding CI artifacts remain historical."
   }
 }

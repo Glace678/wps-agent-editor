@@ -5,7 +5,7 @@
 .github/workflows/unsigned-prerelease.yml | 9164
 .gitignore | 805
 ARCHITECTURE.md | 5793
-ASTRA_ULTIMATE_OPT_REPORT.md | 62968
+ASTRA_ULTIMATE_OPT_REPORT.md | 63854
 LICENSE | 34523
 LOCAL_CREDENTIALS.md | 1521
 README.md | 67091
@@ -34,7 +34,7 @@ ai-model-comparison-website/src/main.tsx | 240
 ai-model-comparison-website/src/utils/cn.ts | 175
 ai-model-comparison-website/tsconfig.json | 712
 ai-model-comparison-website/vite.config.ts | 705
-docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 167027
+docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 167937
 opencode-interrupted-thinking.txt | 70395
 package.json | 7664
 patches/@aiden0z+pptx-renderer+1.2.4.patch | 252920
@@ -549,7 +549,7 @@ src/assets/provider-logos/zhipuai.png | 10484
 src/components/ErrorBoundary.tsx | 2668
 src/components/agent/AgentChat.tsx | 16278
 src/components/agent/AgentChatHistory.tsx | 12139
-src/components/agent/AgentChatTranscript.tsx | 3561
+src/components/agent/AgentChatTranscript.tsx | 3282
 src/components/agent/AgentConfigDialog.tsx | 9540
 src/components/agent/AgentList.tsx | 12276
 src/components/agent/AgentMessageList.tsx | 4864
@@ -844,7 +844,7 @@ tests/e2e/support/browser-acceptance.ts | 2700
 tests/e2e/support/minimal-docx.ts | 2326
 tests/e2e/terminal.spec.ts | 18372
 tests/e2e/toolbar-responsive.spec.ts | 20914
-tests/e2e/web-canary.spec.ts | 37940
+tests/e2e/web-canary.spec.ts | 38346
 tests/e2e/word-click-stability.spec.ts | 8514
 tests/e2e/word-zoom-seamless.spec.ts | 30021
 tsconfig.json | 79

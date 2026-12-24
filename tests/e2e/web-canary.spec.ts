@@ -276,9 +276,17 @@ test('streamed chat follows the bottom without stealing a reader’s place or dr
   expect(await viewport.evaluate((el) => el.scrollTop)).toBeCloseTo(before, 0)
   await expect(composer).toBeFocused()
   await expect(composer).toHaveValue('draft kept while reading')
-  await viewport.evaluate((el) => { el.scrollTop = el.scrollHeight })
-  await expect.poll(gap).toBeLessThanOrEqual(1)
-  await append(' ' + 'second synthetic answer '.repeat(40))
+  // The next token can render before the browser dispatches the scroll event.
+  const gapBeforeToken = await viewport.evaluate(async (el, url) => {
+    const { useAgentStore }: typeof import('../../src/stores/agent.store') = await import(url)
+    el.scrollTop = el.scrollHeight
+    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop
+    useAgentStore.getState().appendAssistantStream(
+      'scroll-fixture', 'stream', 'test-run', ' ' + 'second synthetic answer '.repeat(40),
+    )
+    return remaining
+  }, moduleUrl)
+  expect(gapBeforeToken).toBeLessThanOrEqual(1)
   await expect(viewport.getByText(/second synthetic answer/).first()).toBeAttached()
   await expect.poll(gap).toBeLessThanOrEqual(1)
 })
