@@ -874,7 +874,7 @@ tests/e2e/support/browser-acceptance.ts | 2700
 tests/e2e/support/minimal-docx.ts | 2326
 tests/e2e/support/minimal-slideshow.ts | 4014
 tests/e2e/terminal.spec.ts | 18372
-tests/e2e/toolbar-responsive.spec.ts | 21630
+tests/e2e/toolbar-responsive.spec.ts | 22593
 tests/e2e/web-canary.spec.ts | 38687
 tests/e2e/word-click-stability.spec.ts | 13484
 tests/e2e/word-zoom-seamless.spec.ts | 30021

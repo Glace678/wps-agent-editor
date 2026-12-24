@@ -4,12 +4,15 @@ import { createMinimalPagedDocx } from './support/minimal-docx'
 import { e2eTestTimeout } from './support/timeouts'
 
 type EditorKind = 'excel' | 'word'
+const TOOLBAR_A1_FONT = 'Segoe UI'
 
 async function installDesktopMock(page: Page, kind: EditorKind): Promise<void> {
   const bytes = kind === 'excel'
     ? await (async () => {
         const workbook = new ExcelJS.Workbook()
-        workbook.addWorksheet('Toolbar').getCell('A1').value = 'Toolbar test'
+        const cell = workbook.addWorksheet('Toolbar').getCell('A1')
+        cell.value = 'Toolbar test'
+        cell.font = { name: TOOLBAR_A1_FONT, size: 11 }
         return new Uint8Array(await workbook.xlsx.writeBuffer())
       })()
     : await createMinimalPagedDocx()
@@ -118,6 +121,29 @@ async function toolbarSnapshot(page: Page, kind: EditorKind) {
   }, kind)
 }
 
+// A measured comparison starts after the same document and font are on screen.
+async function waitForToolbarGeometry(page: Page, kind: EditorKind): Promise<void> {
+  await page.evaluate(async (kind) => {
+    await document.fonts.ready
+    const selector = kind === 'excel' ? '.fortune-toolbar' : '.superdoc-toolbar'
+    const item = kind === 'excel' ? '.fortune-toolbar-item' : ':scope > .button-group > .sd-toolbar-item-ctn'
+    let previous = ''
+    let identical = 0
+    for (let frame = 0; frame < 120; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      const row = document.querySelector<HTMLElement>(selector)
+      if (!row) continue
+      const buttons = Array.from(row.querySelectorAll<HTMLElement>(item))
+      if (!row.clientWidth || !buttons.length) continue
+      const signature = [row.clientWidth, ...buttons.map((button) => button.getBoundingClientRect().width)].join(',')
+      identical = signature === previous ? identical + 1 : 0
+      if (identical === 3) return
+      previous = signature
+    }
+    throw new Error('The selected document toolbar did not settle')
+  }, kind)
+}
+
 async function excelLiveSyncSnapshot(page: Page) {
   return page.evaluate(() => {
     const container = document.querySelector<HTMLElement>('.fortune-sheet-container')
@@ -156,7 +182,12 @@ for (const kind of ['excel', 'word'] as const) {
     await page.goto('/')
     await page.locator(kind === 'excel' ? '.fortune-toolbar' : '.superdoc-toolbar').waitFor()
     await expect.poll(async () => (await toolbarSnapshot(page, kind))?.count ?? 0).toBeGreaterThan(10)
-    await page.waitForTimeout(300)
+    if (kind === 'excel') {
+      await expect(page.locator('.fortune-name-box')).toHaveText('A1')
+      const font = page.locator('.fortune-toolbar .fortune-toolbar-combo-text').filter({ hasText: /^Segoe UI$/ })
+      await expect(font).toBeVisible()
+    }
+    await waitForToolbarGeometry(page, kind)
 
     const before = await toolbarSnapshot(page, kind)
     expect(before).not.toBeNull()
@@ -165,7 +196,8 @@ for (const kind of ['excel', 'word'] as const) {
       : null
     const handle = await page.getByRole('separator').last().boundingBox()
     expect(handle).not.toBeNull()
-    await page.mouse.move(handle!.x + handle!.width / 2, handle!.y + 200)
+    const startX = handle!.x + handle!.width / 2
+    await page.mouse.move(startX, handle!.y + 200)
     await page.mouse.down()
 
     // Deliberately hold the primary button down throughout these assertions.
@@ -204,9 +236,11 @@ for (const kind of ['excel', 'word'] as const) {
     expect(narrowest!.lastRight).toBeLessThanOrEqual(narrowest!.rowRight + 1)
     expect(narrowest!.overlaps).toBe(false)
 
-    await page.mouse.move(handle!.x, handle!.y + 200, { steps: 15 })
-    await expect.poll(async () => (await toolbarSnapshot(page, kind))?.count ?? 0)
-      .toBe(before!.count)
+    await page.mouse.move(startX, handle!.y + 200, { steps: 15 })
+    await expect.poll(async () => {
+      const live = await toolbarSnapshot(page, kind)
+      return live && [live.width, live.count]
+    }).toEqual([before!.width, before!.count])
     const restored = await toolbarSnapshot(page, kind)
     expect(restored!.overlaps).toBe(false)
     await page.mouse.up()
@@ -317,21 +351,7 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
   await page.locator('.fortune-cell-area').click({ position: { x: 22, y: 12 } })
   await expect(address).toHaveText('A1')
   await expect(family.filter({ hasText: /^Times New Roman$/ })).toBeVisible()
-  await page.evaluate(async () => {
-    await document.fonts.ready
-    const bar = document.querySelector<HTMLElement>('.fortune-toolbar')!
-    let previous = ''
-    let identical = 0
-    for (let frame = 0; frame < 120; frame++) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-      const buttons = Array.from(bar.querySelectorAll<HTMLElement>('.fortune-toolbar-item'))
-      const signature = buttons.map((button) => Math.round(button.getBoundingClientRect().width)).join(',')
-      identical = signature === previous ? identical + 1 : 0
-      if (identical === 3) return
-      previous = signature
-    }
-    throw new Error('The wide-font A1 toolbar did not settle')
-  })
+  await waitForToolbarGeometry(page, 'excel')
   const wideFontSnap = await toolbarSnapshot(page, 'excel')
   // Use A1’s live grid headers. For this deliberately wide first column the
   // old fixed x=110 is still inside A1, not B1, even at the same viewport.
