@@ -1,30 +1,29 @@
-# WPS Agent Editor v2：工程修复与验收记录
+# WPS Agent Editor v2：修复与实测验收报告
 
-<!-- fixed-product-progress:start -->
-## 当前增量 C24（2026-12-24 10:55 UTC，非最终验收）
+**冻结产品：[630bec93e344](https://github.com/Glace678/wps-agent-editor/commit/630bec93e344f4ad216958cf911011d1ab4d8bf5)；基线：[9479c463c9e8](https://github.com/Glace678/wps-agent-editor/commit/9479c463c9e86970d7f3b6293fc8fa0d3604f48d)。** 特性分支 `feat/astra-v2-ultimate-opt`；产品树 `ed36f8ae4601c2720943cd5168194c2ccba1828b`。本报告和截图在随后单独提交，未合并、未改写 `main`，未签名或发布。
 
-固定产品 [C22 62c561834fc8](https://github.com/Glace678/wps-agent-editor/commit/62c561834fc86316832c62ff73fd9173b24f4ae5) 未变。以下是此时能从原始记录复核的数量；历史产品成绩不作补数。
+Windows 11 x64 同一版本原任务 21/21 条命令退出 0。真实 Edge **57/57**，无重试；57 份严格诊断中浏览器异常、控制台 error、HTTP 错误与失败请求四项全零。普通 Windows Tauri/WebView2：主流程 **16/16**、独立补测 **7/7**，Excel/PPT 缺陷另测 **2/2**；生产渲染器的纯附件发送/重开 **3/3**。三种证据不同，不相加冒充全平台实机。
 
-- Windows：原任务命令 14/21 已退出 0；固定候选的专项流式聊天複测通过 12/12，12 份独立零错误记录。原生主验 0/16、补充 0/7，生产附件 UI 0/3（合成 IPC）；同机新旧内存试次 0/6。
-- 同一 [CI #48](https://github.com/Glace678/wps-agent-editor/actions/runs/51561751911)：Ubuntu verify success；截至 2026-12-24T10:38:55.292Z，工件 API 6/6，日志与 API 文件名、大小及 SHA-256 完整匹配 6/6。均为未签名 PR 包，不是实体六机启动或正式发布。
+[Draft PR #3](https://github.com/Glace678/wps-agent-editor/pull/3) · [GitHub Actions #60：verify 与 6 个打包作业](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796) · [Windows、内存和工件机器可读证据](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json) · [实机截图目录](docs/validation/astra-windows/)。
 
-<!-- fixed-product-progress:end -->
+**关闭 Word 的资源生命周期。** 从 C30 的 A/B 发现回退后进行了三轮单独诊断。定位并处理四类持有：本实例的 Pinia 待注册项、排版器注册在 Window 的滚动/缩放监听、列表编号委托对最后一个编辑器的闭包，以及 Pinia 活动指针和 store 对 Vue app 的引用。沿用上游 disposePinia 的五个清理动作，只清理当前文档自己创建的实例；编号重启仍把原文档与参数交给同一函数。
 
-## 2026-12-24 10:27 UTC：C23 增量核对（不是最终验收）
+同一普通 Tauri 宿主及同尺寸 WebView2 使用真实 Word→TXT 三轮。C31 每轮卸载后 DOM 节点 [1080, 1631, 2182]、监听 [546, 673, 800]，三棵工具栏脱离页面后仍被持有。冻结产品的 DOM 与监听分别为 [529, 529, 529]、[419, 419, 419]；检测到的脱离工具栏为 0。专用测试固定宿主、只更换直接从分支构建且校验过的生产渲染器，独立原生验收与整组私有内存另列。不能据此声称全部 JS 对象或整机内存都下降。 这组定向 GC 诊断取自 C33 的同一运行时代码；C34 只改 Excel 永久测试及索引。57 项及在用内存 A/B 在 C34 另外重跑。
 
-当前产品 [C22 62c561834fc8](https://github.com/Glace678/wps-agent-editor/commit/62c561834fc86316832c62ff73fd9173b24f4ae5) 修复的是读取历史消息后回到底部与下一次流式输出的时序冲突。旧代码 [#47](https://github.com/Glace678/wps-agent-editor/actions/runs/51556733094) 实测离底 780 px，被不接受重试的门禁正确拦下。
+历史 C30 与 main 的同机私有提交中位数：Word 216.27→231.54 MiB（+7.06%）、Word→Excel 232.33→251.11 MiB（+8.08%）。不能把 C30 的数字直接当作本次，再次完整六轮实测见 Sprint 4。诊断中强制垃圾回收只用来测已卸载对象是否可释放，不用于五个使用场景的内存 A/B。
 
-- 当前产品的 [CI #48](https://github.com/Glace678/wps-agent-editor/actions/runs/51561751911)：Ubuntu verify success；工件 API 当前有 1/6 个未签名测试包，收集/上传日志和 API 的大小、SHA-256 已匹配 2/6。只记录这个时间点的结果。
-- Windows TypeScript 进程退出码 0。Windows Edge 同一浏览器事件内回到末尾并接收 token 的 12 次独立回归尚未全部有回执。 同一固定提交的原 21 条 Windows 命令，此时已拿到退出 0 的回执 0/21；原生窗口、附件、内存和最终整体验收另有独立门禁，不据此提前通过。
-- 历史 [C19 / #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595) 已核对同一 run 的六个包，macOS ARM64 在无 runner 的初次撤销后只重跑该作业。它既不是当前 C22 的构建，也不是六平台实机启动。分支未合并，未发布。
+**冻结代码与严格验证。** 运行时源代码最后一笔是 [76434a8fd8d3](https://github.com/Glace678/wps-agent-editor/commit/76434a8fd8d332b6538e07200e2f878b6d78d3c3)；本报告绑定 [630bec93e344](https://github.com/Glace678/wps-agent-editor/commit/630bec93e344f4ad216958cf911011d1ab4d8bf5)，只改一份永久 Excel 回归及索引。旧用例用固定 300ms 当作加载完毕，且把边界拖回分隔条左沿，距离真实按下点 3px。旧 [CI #59](https://github.com/Glace678/wps-agent-editor/actions/runs/51606194548) 在 Chromium 得到 25→27 个可见控件，56 项首跑成功、1 项重试才过；严格门禁拒收，没有六包。
 
-**C8 工程检查点，非最终放行。** 复核基线为 main 的 9479c46；只在 feat/astra-v2-ultimate-opt 持续工作。原任务书列 29 个编号；09、21 各含两个独立根因，以下列全 31 行。历史同名台账的通过项不是本轮的实测；文中列明版本、测试覆盖和未验证项。
+同机 12 次真实视口对照发现，在 868px 工具栏，旧基线仍是 Times New Roman（122.48px，27 项），即便精确回到同一宽度，A1 的实际 Segoe UI（71.75px）已就绪，显示 28 项。现用真正 XLSX 明写 A1 字体，在 A1、字体和控件几何都实测就绪后记基线，回到真实按下点，鼠标仍按住时要求宽度和项目数同时完全相等；保留两段收缩、左右两侧、重叠/空白和动态换字体断言。直接 3 项和独立重复 9 项全绿，无重试；之后在此 SHA 严格整跑。
 
-**历史状态（C17）**：[Draft PR #3](https://github.com/Glace678/wps-agent-editor/pull/3) 已打开，未合并、未签名、未发行。前两次 Ubuntu verify 均在打包前报告同一 Git 祖先证明失败；旧章节中「未建 PR」是当时状态，而非当前状态。C12 的 Windows 21/21、Edge 51/51、真实 Tauri 交互和 C16 内存 A/B 见后文，不能替代当前六平台构建。
+## 结论边界
 
-**历史状态（C18）**：C17 的严格诊断在 [CI #43](https://github.com/Glace678/wps-agent-editor/actions/runs/51542781185) 证明运行器检出实际上是 shallow，即使 checkout 配置写了全历史。C18 已按固定测试提交补取缺失历史；六平台包是否通过，等待新 run 的独立结果。仍仅为草稿 PR，不改 main，不发布。
+**显式遗留：打开 Word 的在用内存。** 相比同机主线，本次五个场景中四项中位数下降，打开 Word 的宿主＋专用 WebView2 当前私有提交仍从 219.58 升至 230.52 MiB（+4.98%）；三组配对两正一负，不能下结论说全部场景或低内存实体设备都更省。专项已确认三次关闭后脱离的工具栏从 3 变 0；它回答的是对象生命周期，不等于把打开时的工作负载内存全部找回。没有证据把剩余 10.94 MiB 归到某个未释放对象。
 
-**历史 hosted 状态（C19）**：[CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 已跑通 Ubuntu verify，但 2 条 Chromium 用例依赖重试，且 macOS ARM 与 Intel 的 renderer 打包都因 Node 构建堆不足失败。C19 收紧实测、修复受影响构建预算，等新一轮 CI；此前不能宣布六平台已过。
+
+- 浏览器实操使用真实 Edge 和独立生成的文档、明确标记的本地 IPC 夹具。另一套 Windows 原生套件未注入桌面命令桥，实际执行 Tauri、WebView2、PTY、文件读写及 Office 文档独立反读。它们都不是在线商业模型、签名安装包、实体六机运行或穷尽世界上所有 Office 文件的证明。
+- 六平台证据是同一 GitHub PR 运行产生的六个未签名测试包。合并、发布、RC 标签、真实 macOS/ARM Windows 交互均未执行。公网模型计费、真实第三方账户、实体低配笔记本功耗、本地打印机出纸均未测试。
+- 所有内存场景一并列出。此处的“内存”是 Windows 同时刻专属进程组的私有提交字节，不是 RSS、全系统工作集、GPU 内存或进程各自的生命周期峰值之和。
 
 ## Sprint 1：按原编号核对
 
@@ -186,357 +185,159 @@ C2 50bd4a1 合并源码／门禁。按文件分类复核审计范围 90 个文�
 |流式输出无谓刷新整段历史|C8：缓存稳定消息行并保留对改历史、Agent 名称及当前流的响应。Windows JSDOM 挂载 160 条已完成消息，连续 8 次尾部变更：3840→0 旧内容读取，活动 DOM 身份不变。此数不是物理内存或浏览器帧率。|
 |跨平台发布契约的换行|Windows CRLF 使 workflow checkout 的 fetch-depth 被截断。按逻辑行处理，新增 LF/CRLF 正反两组样例，缺 history 仍拒绝。|
 
-## Sprint 4：模块边界和量化
-
-|实际入口|main 物理行|C7|当前树|
-|---|---|---|---|
-|src/lightweight-office/editors/TextEditor.tsx|3097|2703|2520|
-|src/lightweight-office/editors/PdfViewer.tsx|2545|2261|2234|
-|src/lightweight-office/utils/xlsx-convert.ts|2002|202|202|
-|src/lightweight-office/editors/PresentationViewer.tsx|1828|1582|1492|
-|src/lightweight-office/editors/ExcelEditor.tsx|1805|483|483|
-|src/lightweight-office/pdf/mupdf.worker.ts|1453|243|243|
-|src/lightweight-office/editors/CodeEditor.tsx|1135|921|921|
-|src/lightweight-office/LightweightDocumentEditor.tsx|984|799|799|
-|src-tauri/src/update_health.rs|4533|1394|965|
-|src-tauri/src/documents/presentation.rs|3548|1036|796|
-|src-tauri/src/documents/converter.rs|2002|799|799|
-|src-tauri/src/documents/word.rs|1971|728|728|
-|src-tauri/src/agents/runtime.rs|1723|1280|421|
-|src-tauri/src/agents/provider.rs|1591|315|315|
-|src-tauri/src/process/debugger.rs|1570|393|393|
-|src-tauri/src/agents/conversations.rs|1085|618|618|
-
-Web 初始加载 gzip：同环境 main 358,163 B，C2 360,330 B，C3 348,993 B（比 main 少 9,170 B，2.56%）；待新版本构建复计。九语种 889 键对齐，RTL 根与 body 方向同步；当前提供者图标门禁覆盖 180 个，检索门禁 179 个／5,485 模型。未测低内存实体机器的峰值，未将构建进程内存当应用工作集。
-
-跨平台：Windows 更新/进程/事务、Unix 与 macOS 的 cfg 分支已在模块拆分中隔离；原始门禁 Linux/Windows 两端的事实分列；源码检查不等同于 macOS、Linux ARM64 或 Windows ARM64 打包与运行。
-
-## Sprint 5：验收口径和待项
-
-Windows 11 Edge 159 浏览器使用真实浏览器和合成编辑器输入，桌面 IPC 在浏览器套件中由测试桥提供；C3 E2E 46/46、Web canary 21/21，C5 E2E 45/47、canary 21/21，C7 两项定向复跑 2/2。不能把不同提交的结果拼成同一提交全绿。
-
-Windows C7 原生程序 core smoke 退出 0、4,366ms，真实 App 的原子文件、WAE1、Word/Excel 原字节、PPTX OOXML 编辑和 loopback Agent SSE（Hel→lo）六项通过；不是 native GUI 全功能或已签名安装包。C8 Windows Rust 全量测试 257/257（另含 0 个 binary/doc harness 测试）。
-
-当前锁文件 Vite 6.4.6；C8 npm audit full/production 均为 0 个**未豁免 high/critical**，现有两项例外本次均未匹配。此结果不等于所有等级或所有软件不存在问题。宿主六平台打包要求 PR；本分支不自动触发，未开 PR/合并，未获得 six-platform GitHub Actions 结果。
-
-C8 是可复核的持续工程检查点。最终 21 命令、桌面交互截图、最终 gzip/内存和跨平台矩阵必须以同一实际候选的实跑结果补录；没有证据的条目保持待验，不填绿灯。
-
-## C8 在 Windows 的补充证据
-
-- 同一工作树的发布契约修复后退出 0，验证 LF/CRLF 以及实际浅克隆应被拒；初次 Windows 运行的错误记录保留。TypeScript 两个配置均通过。
-- check:generated 发现 Windows 在有效输出目录已被开发服务监听时，即使 59 个文件逻辑内容完全相同，仍强制重命名目录并报 EPERM。本次完整执行 Rust 绑定导出后按全部输出的相对路径和文本比对；除 CRLF/LF 外不得有任何字符不同。若一致，不触碰正在使用的目录；内容/索引/文件集不一致仍走发布。目的目录存在并不构成通过。5 个正反断言与真实 check:generated 复跑通过；没有更改 DTO 快照。
-- 新模块和新测试已登记；C8 一开始的 40 项旧结构脚本全绿，新脚本另有定向实跑。首次加入时遇到的 Rust 工具组件缺失已补；全量格式化检查退出 0。Clippy、41 项整批、最终浏览器和构建结果待在同一最终提交对账。
-
-## C9：真实桌面故障与修复（非终版）
-
-- C8 的普通 Windows Tauri/WebView2 窗口打开测试 TXT 后，界面显示已编辑，但 Ctrl+S 不能落盘，宿主明确返回只读。源码确认：明确打开文档的有效写票被同一路径的被动最近文件票覆盖。C9 区分宿主已经签发的“明确打开/另存为/重命名结果”与被动浏览票，保留原 Rust 路径权限、窗口所有权约束和只读列表，未创建新权限。相同 Windows 入口下，文本编辑后从真实磁盘读回；在第二张幻灯片编辑后重新读取 ZIP 内 slide2.xml；Markdown 修改后从磁盘读回并切换表格视图。测试仅使用独立配置和七个合成文件，未读写个人文件。QA 二进制使用 C8 相同原生代码，C9 变更在前端；仅 QA 标识及专用回环调试端口不同于生产配置。
-- C8 到 C9：PDF 字体不再跨已替换的 Worker 共享安装状态，ACK 后或失败后不再留存原始字体。Windows Node 22 的真实 React hook、模拟字体读取/Worker ACK、8 × 2 MiB、每版 3 次：C8 强制 GC 后仍有 8 个源数组（16,777,216 B），C9 为 0 个（0 B）。不是应用工作集／物理机峰值。并发读取、可独立转移的缓冲区、失败重试、旧 Worker ACK、内置字体均有针对性断言。
-- Playwright 每例生成 runtime-signals.json，统计 pageerror、console error、HTTP 4xx/5xx、requestfailed；任何未处理脚本错误须失败，三个普通工作区流程四项必须全零。启用门禁后 3/3 确实暴露 /favicon.ico 的 404；重用现有应用图标后同一组三项 3/3、四项计数全零。负向场景有意触发的错误单独保存，不能计作“全应用零错误”。
-- 命令清单生成器在输出等价的 Windows CRLF 工作树重复执行也曾重写文件、失去 mtime：C8 固定时间戳回归失败，C9 相同用例通过，故意改坏数据仍拒绝。9 语种菜单、键盘操作及水平方向交互保留。
-- 六种 CI 目标三元组均用 rustc 1.92.0 的真实 cfg 输出核对过（各带/不带 test 共 12 个组合），检查进程模块选择及共同函数签名；不是六平台编译、安装和实机验证。尚无 GitHub 的六平台构建结果。
-- 在初始包体历史数值之外，C8 同机 gzip 为 349,442 B，比 main 的 358,163 B 少 8,721 B（2.44%）。
-
-### 用户要求的 21 条命令逐条账本
-
-下面是 C8 已有的对应证据；C9 及终版须对最终候选重新执行，不能挪用旧证据。日志名指 Windows 测试证据目录，非线上 Actions。
-
-|#|原始命令|C8 已观察结果|证据日志|
-|---:|---|---|---|
-|1|`npm run check:engine-patches`|通过|c8-engines.log|
-|2|`node scripts/check-version.mjs`|通过|c8-version.log|
-|3|`npm run check:sensitive`|通过|c8-sensitive.log|
-|4|`node scripts/release/test-release-contract.mjs`|通过（CRLF 修复后）|c8-verified-release-contract.log|
-|5|`node scripts/check-npm-audit.mjs --mode full`|0 个未豁免 high / critical|c8-full-audit.log|
-|6|`node scripts/check-npm-audit.mjs --mode production`|0 个未豁免 high / critical|c8-production-audit.log|
-|7|`node scripts/release/verify-bundle-associations.mjs --platform windows --hooks src-tauri/windows/installer-hooks.nsh`|通过|c8-associations.log|
-|8|`npm run check:i18n`|9 语种 × 889 键|c8-i18n.log|
-|9|`npm run check:providers`|通过|c8-providers.log|
-|10|`npm run check:generated`|通过；59 个输出文件逐项一致|c8-verified-generated.log|
-|11|`npm run check:test-scripts`|通过|c8-complete-wired.log|
-|12|`npm run typecheck`|通过|c8-verified-typecheck.log|
-|13|`npm run test:structural`|旧 40 个整批通过；新增生成树回归另行执行，非同次 41 个|c8-final-structural.log|
-|14|`npm run test:web-canaries`|固定 C8 21/21|win-c8-canaries.log|
-|15|`npm run prepare:sidecar`|通过|c8-final-sidecar.log|
-|16|`npm run build`|通过；起始 gzip 349,442 B|c8-final-build.log|
-|17|`node scripts/release/check-bundle-inputs.mjs`|通过|c8-final-bundle-inputs.log|
-|18|`cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`|通过|c8-final-fmt.log|
-|19|`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`|通过，-D warnings|c8-final-clippy.log|
-|20|`cargo test --manifest-path src-tauri/Cargo.toml`|Windows GNU 257/257|c8-final-test.log|
-|21|`WAE_E2E_TEST_TIMEOUT_MS=120000 WAE_E2E_STEP_TIMEOUT_MS=45000 WAE_PERF_BUDGET_FACTOR=3 npm run test:e2e`|固定 C8 47/47，Edge + 仿真桌面桥|win-c8-all-e2e.log|
-
-C9 实机当前可逐图复核的已通过步骤：01-workspace、02-native-text-save、03-native-presentation-navigation、04-native-presentation-edit-save、06-native-markdown。截图与 JSON 来自 native-evidence-c9-explicit；未完成或未通过之项未列为成功。后续候选须继续全量验收。
-
-## C10：原生脚本启动、PDF 光标与文档写入（迭代检查点）
-
-- **原生代码运行/调试**：C9 同一小型自有 JS、相同 Node，普通盘符参数 + 两种工作目录皆输出 42/退出 0；把同一文件作为 Windows verbatim 盘符参数时，两种工作目录皆因 EISDIR/退出 1。真实 Tauri “运行”输出复现相同错误，调试控制台亦有相同堆栈。现在文件授权仍以原生实际文件校验，只在交给子程序、调试 URL/事件时使用已授权路径的无歧义表示。中文+空格路径覆盖精确指回同一文件与断点文件名一致，不扩大对其他路径的访问。
-- **文本保存**：真实桌面 C9 的 11 项中 9 项通过，包括打开 Word、Excel 与 PDF；代码运行与调试两项未通过，并观察到一次 ResizeObserver 通知。C10 菜单/快捷键保存失败会保留原稿并显示实际 IO 错误，不再留未处理 Promise；模拟首写失败后再次 Ctrl+S，真实 Edge 4 个相关场景全部通过（含关闭时失败重试及保存途中继续输入）。关闭最后一个文档标签后只恢复之前的浏览票；没有浏览票则清除。后端仍强制校验，删除与重命名仍清除旧记录。
-- **PDF 原位点击**：C9 同一合成等宽 PDF 行在 20% 位置误差 34.9625 CSS px，字符宽 7.609375 px，容许值 5.8046875 px。旧实现将零宽、但有准确左坐标的折叠 Range 错当作框左边。C10 使用浏览器原生插入点命中，旧 WebView 的备选路径复用一个 Range、保留有效坐标；20%/48%/73% 三处均通过各自“半个字符宽+2px”门禁，原来对字色、行距、删图/撤销、超采样的用例亦通过（Edge 2/2）。
-- **长文档批量替换**：普通 ASCII/区分大小写的查找不再为每个 UTF-16 单位生成偏移表；需要 Unicode 变长转换的非 ASCII 路径仍保留。全部替换用一次拼接代替每次命中重建全文。覆盖美元符号字面替换、CRLF、emoji、U+0130、空查询、不重叠命中及无命中。
-- **Windows GNU 打包准备**：固定 C9 的全新 npm ci 成功，初跑生成文件和 Clippy 被缺少 GNU 后缀的 esbuild 阻断。C10 明确区分 Rust 目标后缀与实际 Windows x64 的 Go esbuild，不运行跨架构程序，保留 MSVC/正式六平台默认及校验；这不是第七个发行包或任何线上 Actions 结果。
-
-Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全一致；7 轮交替顺序，查找+替换中位耗时 98.075 → 1.982 ms。测量为 Node 内生产查找与替换算法，不是整窗渲染延迟。
-
-|C10 核对项|本次有据结果|
-|---|---|
-|Rust 原生脚本参数回归|通过|
-|Rust 原生断点文件匹配|通过|
-|Tauri 测试标识普通应用新构建|通过|
-|生成树及本机目标选择|通过|
-|GNU sidecar 本机实跑及版本比对|通过|
-|Windows 原生 01-workspace|通过|
-|Windows 原生 02-native-text-save|未通过；详见 native-evidence-c10/native-interactions.json 与 PNG|
-|Windows 原生 03-native-presentation-navigation|通过|
-|Windows 原生 04-native-presentation-edit-save|通过|
-|Windows 原生 06-native-markdown|通过|
-|Windows 原生 07-native-code-run|通过|
-|Windows 原生 08-native-code-debug|通过|
-|Windows 原生 09-native-word|通过|
-|Windows 原生 09b-native-word-save|通过|
-|Windows 原生 10-native-excel|通过|
-|Windows 原生 11-native-pdf|通过|
-|Windows 原生 11b-native-pdf-text|通过|
-|Windows 原生 12-native-menus|通过|
-
-原生阶段记录的诊断条目数（包括观察器告警）：1。未完成的步骤不在通过数内；这是隔离 QA 程序、七份合成文件，不是签名生产发行包或跨平台证明。
-
-固定 C9 (ebd259d) 原始 21 项门禁至此已记录 exit 0 编号：1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18；非零原始记录：[(10, 101), (14, 1), (19, 101), (20, 101)]。其余尚未记录，修正环境后的重跑独立保存。未建 PR、未合并 main，未据此宣称六平台打包/实机完成。
-
-## C11：保存全部并发写入与浏览器预览边界（迭代检查点）
-
-- **Notepad 写入：** C10 的真实 Edge 通过 Ctrl+Alt+S 写第一版，等待模拟磁盘时继续编辑；首写结束后再次保存全部，旧实现没有把新版交给写入端。原用例一红，普通 Ctrl+S 对照一绿。C11 用同一条按标签身份串行的写入路径处理当前、后台、具名与未命名文档；只有实际写过的文本才更新保存基线，不再保存后强制切回先前标签。模拟两次延迟回执的同一组 2/2 通过；这是 Edge + 明确模拟写入端，不冒称真实磁盘。
-- **纯浏览器预览：** C9 的两个颜色对话框交互本身可操作，但未提供 Tauri 时，真实 Edge 每条产生 4 个未处理异常与 60 条 console.error。C11 不为浏览器伪造文件、模型或事件。仅在有真实/测试桌面宿主时才注册原生事件、持久化会话并请求 Agent 清单；若真实宿主返回错误仍留下诊断。
-- **固定 C9（ebd259d）门禁：** 21 条原命令同一 Git 树原跑 16 项退出 0。原生生成/Clippy/Rust 三项在补齐精确 GNU esbuild 前置后的独立复跑退出 0，保留原始非零日志。独立结构整跑 41/41，但 web-canaries 内复跑时一项结构脚本超时；Edge 45/47，失败为上述两个无宿主颜色用例。这不是 C9 全绿。
-- **固定 C10（6dc2f89）追验：** C10 候选原生 12/13 的 TXT 首开 5 秒未就绪；单项在完全相同 5 秒阈值下分别 1.166s / 3.301s，操作真实 TXT、Ctrl+S 后独立回读磁盘，两次都通过，无异常。单项复测不与原套件拼成 13/13。
-
-- Windows Node 22 的渲染器与工具 TypeScript 编译退出 0。
-- 严格 Edge 对照；纯网页与有桌面 bridge 的工作区：当前日志显示 4 项通过；本条不替代 21 门禁或原生结果。
-- 固定 C10 一次结构全套：当前日志显示 41 项通过；本条不替代 21 门禁或原生结果。
-- 固定 6dc2f89、树 75249f6168、本机 QA exe SHA256 5a23479189da9e5ca2feb108f43f3b8b1f526e3b5e9834826163375ee976bcac；原生 13/13，另有 1 条完整记录，不删除异常。
-
-未创建 PR，未改动 main；跨平台的 GitHub Actions 工件、签名、实际设备分别记账。
-
-## C12：原生冷切换、真实落盘、全页面诊断（候选检查点）
-
-**首次切换 Word → Excel。** 固定 C10 独立 QA EXE 的 SHA256 为 5a23479189da9e5ca2feb108f43f3b8b1f526e3b5e9834826163375ee976bcac；结构一次 41/41，13 项原生操作完成，但有一条 ResizeObserver 错误，严格探针退出 2。C11 连续真实编辑并保存 Word、再切 Excel，4 对操作完成，首对仍有同一诊断。定向采集发现旧 Word 工具栏、页尺和编辑面板在加载另一个引擎时收到 0×0 几何。确定性的真实 Edge 回归暂停 Excel 的冷加载：旧 Word DOM 在 5 秒后仍有 1 个实例（应为 0）；按编辑器类型隔离 React Suspense 生命周期后，同一断言通过，且实际表格可见。没有修改 ClearType、Word 缩放策略或过滤观察器错误。
-
-**PDF 生命周期。** 当前 worker、几何代次、页请求三者共同拥有渲染结果；同一规则适用于失败和成功。已销毁 worker 的迟到拒绝不再误删新页请求或发假警报，现役请求的错误仍上报。React 真实挂载测试分别使旧、新请求失败，验证两种行为。PDF 测试夹具按真实协议返回会话列表；此前 9 个用例均有夹具诊断。9 个编辑、撤销、重开及字体基线场景本次 9/9，全部四类浏览器信号为零。
-
-**浏览器证据。** 此前 Excel 4 个明暗/DPR 用例已在真实页面完成像素断言，却只监测了另一个默认空页的诊断。现通过 Playwright 自身的被测页面设定对应 DPR/尺寸，不改像素阈值；暗色 1/1.25/1.5 和浅色 1 共 4/4，实际表格页每项 pageerror、console.error、失败请求、HTTP 错误均为 0。全套用例一律执行四项零容忍门禁，模拟保存失败仍须由界面正常处理。
-
-**记事本。** 从主组件提取格式化命令、标题/清单前缀和选区所有权处理；另一个文档的选区不能被空预览误格式化。修正复选清单改标题意外保留方括号标记、格式化后恢复外部选区；链接继续检查允许协议，以 DOM 属性和文本生成。新增标题别名与 1–6 级、复选标记、跨文档选区和特殊文字链接往返测试。主文件从基线 3097 行到当前 2366 行，不声称已成为小文件。
-
-**真实 Windows 候选，不是签名生产发行或多平台实机。** 以下不注入桌面 IPC、不替换 ResizeObserver，只用 QA 程序、七份合成文件。十五步完成、严格探针退出 0。Word、PPTX、TXT、Markdown 均从磁盘核查；Excel A1 经独立 ExcelJS 重新读盘确认 NativeSheet42，PDF 经独立 MuPDF 重新打开最终磁盘文件查得 Native PDF written 42。旧固定 C10 与当前候选不拼作一次运行。
-
-|原生步骤|实际用时（ms）|
-|---|---:|
-|01-workspace|321|
-|02-native-text-save|2513|
-|03-native-presentation-navigation|3260|
-|04-native-presentation-edit-save|760|
-|06-native-markdown|807|
-|07-native-code-run|7199|
-|08-native-code-debug|744|
-|09-native-word|12586|
-|09b-native-word-save|1256|
-|10-native-excel|2766|
-|10b-native-excel-edit-save|739|
-|11-native-pdf|1701|
-|11b-native-pdf-text|98|
-|11c-native-pdf-edit-save|1753|
-|12-native-menus|374|
-
-**错误本地化与平台条件。** 用 TypeScript AST 精确读取每个 errors 对象（不以全文查词替代），将 Rust 114 个错误码与 ar/de/en/es/fr/ja/pt/ru/zh-CN 逐一比对：1,026 个非空翻译，缺失、重复、多余均 0。真实 Edge 九语言菜单验证阿语文档方向 RTL、其他八个语言 LTR。
-
-更新模块逐处登记 Windows/Unix/macOS/Linux 条件（包含测试）共 121 个位置。三系统的 query_process_identity(pid: u32) → AppResult<ProcessIdentity> 和 terminate_process_tree_if_same(expected: &ProcessIdentity) → AppResult<()> 签名一致。下表为源级核对，不等同于在所有六个目标编译或实机运行。
-
-|源码模块|条件位置|核对重点|
-|---|---:|---|
-|src-tauri/src/update_health.rs|36|平台模块/导入、Windows 句柄及互斥查询入口|
-|src-tauri/src/update_health/guardian.rs|7|脱离终端与平台识别|
-|src-tauri/src/update_health/linux_processes.rs|15|pidfd 与旧内核路径|
-|src-tauri/src/update_health/macos_processes.rs|6|原生进程身份和子树查询|
-|src-tauri/src/update_health/payload_files.rs|10|权限及符号链接元数据|
-|src-tauri/src/update_health/platform_metadata.rs|7|Windows 安装登记与其他平台|
-|src-tauri/src/update_health/process_identity.rs|4|系统身份与引导 ID|
-|src-tauri/src/update_health/rollback.rs|2|按系统选择恢复入口|
-|src-tauri/src/update_health/storage_lock.rs|15|平台文件打开/锁与权限|
-|src-tauri/src/update_health/tests.rs|9|Windows 专属进程夹具|
-|src-tauri/src/update_health/windows_processes.rs|10|句柄、创建时间、进程退出|
-
-云电脑的 Rust std 仅安装 x86_64-pc-windows-gnu；不因此声称 Windows ARM、macOS 双架构或 Linux ARM 的官方 CI、签名或设备验收。待这次提交固定后，另行登记原始 21 项门禁，不以先前或局部测试替代。
-
-## C13：固定候选的逐命令实证
-
-这一节只绑定实际运行过的 Git 提交 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2（tree 3110f939abc29deb100ea7a76a0936af1bf6e456），不把前一版、预提交测试或不同操作系统的结果并成一次验收。逐步时间、退出码、截图哈希和独立诊断见 [Windows 验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
-
-原始 21 项中当前明确退出 0：19/21；非零编号：无；未收到正式退出记录：[19, 20]。
-
-|原始序号|门禁|退出码|实耗（秒）|
-|---:|---|---:|---:|
-|1|engine-patches|0|0.78|
-|2|version|0|0.09|
-|3|sensitive|0|2.89|
-|4|release-contract|0|9.75|
-|5|audit-full|0|2.23|
-|6|audit-production|0|2.08|
-|7|associations|0|0.14|
-|8|i18n|0|7.7|
-|9|providers|0|26.5|
-|10|generated|0|69.12|
-|11|wiring|0|0.91|
-|12|typecheck|0|20.14|
-|13|structural|0|21.78|
-|14|web-canaries|0|197.72|
-|15|sidecar|0|0.73|
-|16|build|0|253.3|
-|17|bundle-inputs|0|2.48|
-|18|fmt|0|11.12|
-|21|e2e|0|182.39|
-
-已留存 51 条浏览器单测诊断记录；各项普通交互的真实页面错误、控制台错误、失败请求、HTTP 错误均按独立计数表列示。
-
-固定该 SHA 的原生二进制复测仍在排队或执行；不以预提交 15/15 代替。
-
-以上为本机证据。未据此宣称官方 GitHub 六平台工件、签名发行、六台实体机或默认分支的验收。
-
-## C14：固定 Windows 候选的合并验收账本
-
-这次只更新文档。被测试的代码固定为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2（tree 3110f939abc29deb100ea7a76a0936af1bf6e456），完整命令、开始/结束时间与原始返回码见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
-
-原始门禁已退出 0：**21/21**；退出非零：无；未收到原始退出记录：无。新增测试不代替原要求，失败不撤销。
-
-|编号|实际入口|退出码|秒|
-|---:|---|---:|---:|
-|1|engine-patches|0|0.78|
-|2|version|0|0.09|
-|3|sensitive|0|2.89|
-|4|release-contract|0|9.75|
-|5|audit-full|0|2.23|
-|6|audit-production|0|2.08|
-|7|associations|0|0.14|
-|8|i18n|0|7.7|
-|9|providers|0|26.5|
-|10|generated|0|69.12|
-|11|wiring|0|0.91|
-|12|typecheck|0|20.14|
-|13|structural|0|21.78|
-|14|web-canaries|0|197.72|
-|15|sidecar|0|0.73|
-|16|build|0|253.3|
-|17|bundle-inputs|0|2.48|
-|18|fmt|0|11.12|
-|19|clippy|0|117.94|
-|20|rust-tests|0|22.5|
-|21|e2e|0|182.39|
-
-初载 JS/CSS gzip：main 358,163 B → 候选 350,184 B，减少 7,979 B（2.23%）。不把该数字当所有懒加载资源大小或常驻内存。
-
-41 个结构检查在同一条命令中完成；九语种 889 键对齐，114 个 Rust 错误码逐语种对应；full 与 production 审计均为 0 个未豁免的 high/critical 项，不是所有级别都没有问题。
-
-独立原生办公程序：15/15，严格退出码 0，记录的诊断 0 条。
-- 01-workspace：通过
-- 02-native-text-save：通过
-- 03-native-presentation-navigation：通过
-- 04-native-presentation-edit-save：通过
-- 06-native-markdown：通过
-- 07-native-code-run：通过
-- 08-native-code-debug：通过
-- 09-native-word：通过
-- 09b-native-word-save：通过
-- 10-native-excel：通过
-- 10b-native-excel-edit-save：通过
-- 11-native-pdf：通过
-- 11b-native-pdf-text：通过
-- 11c-native-pdf-edit-save：通过
-- 12-native-menus：通过
-
-追加真实桌面交互（右栏、两个独立 cmd、文件树快速切换、PPTX 点击动画）：7/7，严格退出码 0，记录的诊断 0 条。
-- 01-workspace：通过
-- 02-native-agent-collapse-and-restore：通过
-- 03-native-terminal-first-command：通过
-- 04-native-terminal-second-session-isolated：通过
-- 05-native-terminal-close-and-restore：通过
-- 06-native-file-tree-rapid-switch：通过
-- 07-native-slideshow-real-click-animation：通过
-
-追加终端用 Windows cmd 内置算术验证，不调用外部模型。早期探针误假设 Node 位于隔离终端 PATH，返回“命令不存在”；另一轮未进入终端即截屏超时。两次均未计为终端通过。
-
-用户云电脑上的截图包：D:\Temp\WpsAstra-v2\ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip；SHA-256 9e6c3fc9c0bae5c8960d59317a51c21722b54db5b274bb2932eb887dd1351d9d。仅含有授权的合成文档窗口截图及结果清单，不包含环境变量、shell 历史或个人数据。
-
-Windows x64 真桌面与 Edge 测试桥分别列账。本地验证不代表原生 macOS/Linux/Windows ARM 实机、六平台 hosted PR 构建、签名发行或实际调用第三方模型。未更改 main、未创建 PR 或发行标签。
-
-## C15：整进程组内存对照进度与附件复开
-
-测试源码仍为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2；默认分支 9479c463c9e86970d7f3b6293fc8fa0d3604f48d 仅作只读 detached 对照。详细结果见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
-
-同日在此 Windows 机器分别从原锁与对应补丁重建，真实初载 gzip：main 358,159 B → C12 350,184 B，减少 7,975 B（2.23%）。C14 所引较早 main 样本为 358,163 B；此处以同日重建为准。
-
-仅附件 UI：真实 Edge 打开生产构建，经可见的代理下拉框选择本地夹具代理，正文留空、选择附件、发送、刷新后从历史恢复；3/3，运行诊断 0 条。独立本地 fixture 保存 2 次、恢复 1 次；临时 grant 只随当次调用，不写历史。首轮遗漏选择代理未找到输入框，未计为通过。本项没有访问外部模型；Rust 的独立重启回归是另一条证据。
-
-同机 A/B 尚在准备或执行，未拿到全部成对窗口数据，不报告整机内存改善。主程序、补丁及 Rust 依赖均取各自提交，不能以 C12 库冒充 main。已完成可比重放 1/6；基线准备：01-main-exact-npm-ci=0, 02-main-prepare-sidecar=0, 03-main-release-renderer=0, 04-main-isolated-ordinary-qa-bin=101, 05-main-link-auxiliary-cdylib-only=0。 当前独立原生构建记录了 370 条 crate 编译进度，最后一项 which v8.0.6。
-
-## C16：整进程组内存对照与附件复开
-
-测试源码仍为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2；默认分支 9479c463c9e86970d7f3b6293fc8fa0d3604f48d 仅作只读 detached 对照。详细结果见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
-
-同日在此 Windows 机器分别从原锁与对应补丁重建，真实初载 gzip：main 358,159 B → C12 350,184 B，减少 7,975 B（2.23%）。C14 所引较早 main 样本为 358,163 B；此处以同日重建为准。
-
-原版 main 在 Tauri 辅助 DLL 的 GNU 链接步骤失败（导出序号 197727）。仅对该辅助 DLL 使用和候选相同的禁止隐式导出参数；没有改变 main 跟踪源码、最终 EXE 的链接参数或运行配置。初始失败及补充构建日志均保留。
-
-同一 Windows x64 机器、同一 Edg/159.0.4402.78 与视口，分别从两个 Git 树以相同编译设置构建原生 QA 宿主及对应生产渲染资源。每组 3 次独立启动；固定打开 TXT → Word → Excel → PDF。每个时点 UI 就绪静置 2 秒，再每秒取样，共 5 次。仅合计该 Tauri 宿主和核实了专属 profile 的 WebView2 后代当时的私有提交字节。这里不是 RSS、JS heap、系统整机用量或不同时间的峰值相加。
-
-|就绪时点|main 中位 MiB|C12 中位 MiB|候选变化|
+### 后续由真实集成或负对照查出的缺陷
+
+|问题|根因与改法|独立观察|
+|---|---|---|
+|Windows 文本保存与文档写授权|被动文件树浏览记录覆盖了明确打开获得的可写票。区分两种来源，沿用原宿主授权与所有权检查。|普通 Tauri 中 TXT、Markdown、Word、Excel、PPTX、PDF 的落盘结果；Excel/PDF 是独立解析器反读。|
+|保存全部时产生新输入|一次进行中的保存不能清理用户在写入之后键入的草稿。保存只确认相同版本，文件/另存为/关闭均按打开代次处理。|Edge 故意悬挂写入后继续输入；下方整套和六编辑器原生步骤。|
+|流式输出遇用户手动滚动|区别主动浏览历史、滚动布局与恢复底部读写；不重画历史消息和输入草稿。|160 条消息、8 个流片段专项历史结果 3840→0 次旧内容读取；最终真实浏览器持续检查回底和草稿，原生另有一步。不是 RSS。|
+|Run/Debug 与终端|Windows 命令启动、生命周期、暂停继续及临时会话清理按真实可执行入口处理；终端与 Agent 隔离。|原生 JS 真运行/调试、两个独立 Windows PTY 会话执行内建算式（42 和 84），关闭/恢复。不是远程命令或私人文件。|
+|PDF 字体/WASM 与迟到图像|释放不再需要的字体原数组；图像读取、异步更换文件、保存对话框与工作器的回执与发起的文档绑定。|C26 负对照：旧文件回执在新文件把图像数 1 误变 2，修复后保持 1，仍能正常撤销。该历史专项与最终 57 项分列。|
+|PPT 保存和全屏光标|编辑/编辑/保存基于上一轮确认的字节依序执行，处理失败和文件更换；重复 fullscreen 通知不重置已消费的点击。|C27 负对照同两次右键，旧版停第 1 页，修复翻至第 2 页；冻结产品也进行实际原生放映。|
+|PPT 进行中动画在重绘时消失|旧版仅还原“已消费”这件事，没还原仍在播放的画面。现在沿用 CSS 实际时长与原启动时间恢复剩余部分，已完成的动画不重放。|旧版在 360ms 入场中的第 140ms 更换 DOM 即丢失动画；同一测试现为 −140ms 入场／−80ms 出场。真实 Edge 另验证可信按键触发实际 CSS animationstart。|
+|记事本、PDF 与 PPT 编辑表面|打印仅在 beforeprint 生成快照、afterprint 释放；不在源码打字时预渲染整份文档。PDF 根据可用高宽与当前页适配。PPT 文本框内的点击不再重置未保存草稿。|旧版三个负对照：打印副本一直驻留、窗口变矮页面仍 636px、草稿回退原文；下一版同三项连同保真/保存共 8/8，冻结产品正式整跑。|
+|Excel 响应式工具栏的错误测试坐标|硬编码 x=110 在宽首列仍是 A1，无法证明已点到 B1。实际鼠标遵循渲染中的行列边界，并从公式栏地址框同时确认 A1、B1。|宽首列、两种字体、更窄/更宽工具栏、无孤立分隔；与 PPT 两项在普通 Edge 先 2/2，再独立重复 5 轮 10/10，无重试。旧版真实首开也确实会显示 A1:NaN，产品故障单列如下。|
+|Excel 首开出现 A1:NaN，行列高亮消失或首击被覆盖|真实窗口有 84 行×60 列有效几何，但 Fortune 把初始范围写成行列都只有起点，迟到的初始化还能覆盖用户已点选的范围。修复两个分发模块：默认使用完整的双端点，并保留所属工作表已有选择。早先“补几何”的无效试验已撤掉。|原例宽列旧版 5 次全败。改后 5 轮真实鼠标检验、6 次另开受控窗口均无 NaN，B1 和字体恢复；从 pristine 重新施打补丁，ESM/CJS 哈希分别吻合。|
+|构建与工程契约|保留基线历史证明。修复 Windows CRLF 与 Git 真实浅克隆、macOS V8 构建堆额和固定输入登记；没有降低包体/签名/祖先约束。|最终 GitHub 同一运行六个打包作业和 API/上传日志匹配；故意缺历史时发布契约仍拒绝。|
+
+## Sprint 4：16 个入口、性能、九种语言
+
+同一 Git 对象读取的物理行数，含空行。拆分不等于删功能；仍大的入口如实保留原数。这里没有额外自定“每文件 450 行”的过关口径。
+
+|入口|main|冻结产品|减少行数|
 |---|---:|---:|---:|
-|TXT 稳态|141.56|138.59|-2.09%|
-|Word 已就绪|214.90|211.52|-1.57%|
-|从 Word 切 Excel|232.58|240.89|+3.57%|
-|PDF 文字层就绪|309.92|311.89|+0.63%|
+|src/lightweight-office/editors/TextEditor.tsx|3,097|1,659|1,438|
+|src/lightweight-office/editors/PdfViewer.tsx|2,545|1,516|1,029|
+|src/lightweight-office/utils/xlsx-convert.ts|2,002|202|1,800|
+|src/lightweight-office/editors/PresentationViewer.tsx|1,828|790|1,038|
+|src/lightweight-office/editors/ExcelEditor.tsx|1,805|483|1,322|
+|src/lightweight-office/pdf/mupdf.worker.ts|1,453|243|1,210|
+|src/lightweight-office/editors/CodeEditor.tsx|1,135|923|212|
+|src/lightweight-office/LightweightDocumentEditor.tsx|984|808|176|
+|src-tauri/src/update_health.rs|4,533|965|3,568|
+|src-tauri/src/documents/presentation.rs|3,548|796|2,752|
+|src-tauri/src/documents/converter.rs|2,002|799|1,203|
+|src-tauri/src/documents/word.rs|1,971|728|1,243|
+|src-tauri/src/agents/runtime.rs|1,723|420|1,303|
+|src-tauri/src/agents/provider.rs|1,591|315|1,276|
+|src-tauri/src/process/debugger.rs|1,570|407|1,163|
+|src-tauri/src/agents/conversations.rs|1,085|618|467|
 
-正数表示候选占用更高，负数表示更低；三对重放不外推所有设备，更不把早期字体数组 16 MiB→0 当作整进程内存。完整局部样本、散列和截图均可复查。
+**体积与热点。** 同机分别生产构建和重算：main 初始 gzip 358,159 B，冻结产品 350,160 B，减少 7,999 B（2.23%）。保留原门禁；不是完整安装包大小。真实 80 页 OOXML 夹具，当前页可编辑节点索引从物化 80 页变成 1 页，节点文本、路径和坐标等价。一次同夹具索引 264.93→6.36ms，不泛化为整机速度或 RSS。
 
-本机综合包：D:\Temp\WpsAstra-v2\ASTRA_WPS_C12_WINDOWS_AND_MEMORY.zip，SHA-256 67a3d93cab25f85ce21abcd217a4ad68f0334f70d853e33bef17a7dc0f6f932b。本节不代表 hosted 六平台构建、签名发布或六台实体机实测。
+**Windows 应用私有内存。** main 与冻结版本各启动三次，以 main/候选/候选/main/main/候选配对，同机同 WebView2、同源合成文件和窗口；各场景字体就绪并稳定 2 秒后，每次同时测 5 个进程组样本，中位数再跨三次取中位数。同盘核对两个版本各自的生产资源。
 
-## C17：PR 全历史的严格祖先证明
+|场景|main MiB|冻结产品 MiB|变化|
+|---|---:|---:|---:|
+|打开小 TXT|142.94|137.36|-3.91%|
+|打开 Word|219.58|230.52|+4.98%|
+|Word 后切 Excel|239.64|236.80|-1.18%|
+|打开 PDF|276.16|272.62|-1.28%|
+|大 TXT 输入后（8,192 个换行）|326.64|323.55|-0.95%|
 
-首次 [CI #40](https://github.com/Glace678/wps-agent-editor/actions/runs/51539778269) 的完整深度检出确为 PR 的双亲合并测试对象；另一独立运行复现同一报错，两个运行均没有产物。GitHub 提交比较和独立全量检出分别证明，原始大小基线 8234cb9 确实可从该合并对象到达。Windows 使用同一 Git 主版本未复现旧命令误判，不能称已复现 runner 的内部原因。
+每次原始中位数、配对差、进程类别和采样范围见 JSON。下降只适用于表中对应情形；上升或随机波动不隐藏，不据三次样本声称所有设备更省内存。
 
-门禁现直接流式遍历精确 HEAD 的父提交图，排除 commit-graph 索引对这个证明的影响；只接受遍历中确实出现的完整基线 SHA，同时仍须校验原提交日期、初始 gzip 数字、实际输出文件、懒加载布局及原有大小限额。测试创建真实双亲合并：第二父链祖先通过；存在于仓中但与 HEAD 无关的同树孤立提交及错误日期都拒绝。未更新或放宽基线，未改 CI 触发器/权限，未改变产品源码。
+**本地化、生成类型与跨平台。** 9 个语种（ar/de/en/es/fr/ja/pt/ru/zh-CN），每种 889 个键；AppError 映射与阿语 RTL 保有结构/界面检查。图标目录 180 个提供方；检索实测 179 个、5,485 个模型、9 个语言。类型与命令注册生成核对零差；Windows、Unix 与 macOS 更新/恢复/文件/进程的 cfg 构建覆盖详见下方各 runner。本次另以冻结源码逐一核实六组三元组各带/不带 test 的 cfg，区别于同一时点在六台真机操作。
 
-特性分支本机实际通过 release 合同、脚本登记、敏感内容检查、原始 npm run check:web-bundle。本节仅记录修复提交前的实证；是否消除 hosted 失败、是否生成六平台工件须按后续独立 run 判定。
+**具名 Zustand 整仓订阅核对。** 统计 Git 中生产 TypeScript/TSX 直接无参数调用，不把选择器、getState 或别名误算为零参数调用。main 291 个文件，冻结版本 360 个文件。
 
-## C18：恢复 PR 检出的真实父历史；Excel 额外归因
+|Hook|main 直接整仓调用|冻结产品|
+|---|---:|---:|
+|`useAgentStore`|1|0|
+|`useDebugStore`|0|0|
+|`useFileSessionStore`|0|0|
+|`useFileStore`|2|0|
+|`usePanelStore`|0|0|
 
-GitHub 的合并检出 8396639 在大小门禁时明确为 shallow。CI 现先核对 GitHub 指定 SHA，只在必要时从已知公开仓库读取其缺失父历史，再检查 HEAD 完全未变，要求原基线日期和实际祖先证明都通过。保留 fetch-depth:0、persist-credentials:false、原始阈值、verify 与六个平台的所有步骤。测试用本机 file 协议建立真实 depth-one 合并克隆，单独获取的基线对象虽然存在仍先被拒；补全后同一 HEAD 通过；错误 HEAD 直接拒绝。全历史正常本机可离线验证。
+**Rust 条件编译交叉核对。** 下表的普通与 test 两套来自冻结代码，用同一个 rustc 读取目标 cfg 并核对对应恢复模块的进程身份/清理签名，以及 6 个生产文件中的条件分派。它是源码与编译器契约；真正的各平台打包记录另见同一 GitHub 运行。
 
-Excel 的原定实验（C16，三对）仍是切换早期 +3.57%。另有两项分开的补充诊断，不能拿来替换原数据：
-- 每版本额外两次原生启动，每轮连续从 Word 切 Excel 五回。各次仅 1 个已连接工作簿与 1 张同尺寸画布，没有残留已连接 Word 编辑根；末次单独诊断 GC 后 JS heap：main 37.21/37.24 MiB，候选 37.06/37.04 MiB。
-- 再开四个全新专属原生进程组，按 WebView2 服务分别读取私有提交，不强制 GC。切 Excel 后额外等待约 20 秒，main 215.17/211.19 MiB，候选 214.36/209.89 MiB。两边 GPU 约 22.6 MiB，浏览器实际接收的 JS 解码字节少 28,407。短时进程数据有方差，这既不支持“所有状态全面降低”，也不证明普遍零泄漏。
+|目标三元组|系统标记|生效模块|普通 / test|
+|---|---|---|---|
+|`x86_64-pc-windows-msvc`|`target_os="windows"`|`windows_processes.rs`|已复核 / 已复核|
+|`aarch64-pc-windows-msvc`|`target_os="windows"`|`windows_processes.rs`|已复核 / 已复核|
+|`x86_64-apple-darwin`|`target_os="macos"`|`macos_processes.rs`|已复核 / 已复核|
+|`aarch64-apple-darwin`|`target_os="macos"`|`macos_processes.rs`|已复核 / 已复核|
+|`x86_64-unknown-linux-gnu`|`target_os="linux"`|`linux_processes.rs`|已复核 / 已复核|
+|`aarch64-unknown-linux-gnu`|`target_os="linux"`|`linux_processes.rs`|已复核 / 已复核|
 
-原始六次主测与两项补充均独立存档；两种来源通过不同的原始数值核验。C18 不改产品源文件，并未提前宣布 GitHub 打包已过。
+生产分派清单（含对应源码 Git blob 与具体行号的 JSON 已附）：
+- `src-tauri/src/update_health.rs`：38 条条件编译标记。
+- `src-tauri/src/update_health/guardian.rs`：7 条条件编译标记。
+- `src-tauri/src/update_health/payload_files.rs`：10 条条件编译标记。
+- `src-tauri/src/update_health/storage_lock.rs`：15 条条件编译标记。
+- `src-tauri/src/files/atomic.rs`：15 条条件编译标记。
+- `src-tauri/src/process/terminal.rs`：20 条条件编译标记。
 
-## C19：处理真实 PR 的构建堆错误和两个重试才过的测试
+内存 A/B 的三次 main 启动分别记录到 1, 1, 1 条已知主线 ResizeObserver 诊断；三次冻结版本分别为 0, 0, 0。没有过滤任何冻结版本的诊断；main 的对照数据不是本版本的通过记录。
 
-C18 在 Windows 通过无凭据公网真实复现和修复 depth-one PR 合并检出，Ubuntu verify 在同一 4081b858 合并 SHA 也记录 shallow 从 true 变回 false。原始大小门禁测得 350,175 B；21/21 web canaries、Rust 256/256。51 条 Chromium 中 49 条首次成功，2 条重试才成功。Mac ARM 在 Vite transform 的 2,044 MB 左右遇到 Node 堆上限，随后 Intel macOS 在同一步报 ineffective mark-compacts near heap limit，两者均 exit 134。不是 DMG、签名或浅克隆错误。
+**基线构建说明。** main 的安装依赖和生产渲染器是在同一台云电脑上按固定 main 提交实际生成，本次重新算双方 bundle 与摘要；没有把早先的读数当成本次内存样本。main 仅为生成 GNU 原生 QA 的附属 cdylib 需要与候选等效的导出设置（原始尝试退出 101、辅助链接复跑退出 0），没有改 main 的跟踪源码、宿主可执行文件或其依赖的链接选项。比较的是同一台机器的两个普通 QA 宿主，不是两台不同设备或签名发布包。
 
-- 仅两个有实证 OOM 的 macOS 架构的两处 Vite 调用（独立 renderer，及 Tauri beforeBuildCommand 的嵌套 renderer）使用有界 4,096 MiB old-space。该公开仓 [标准 macOS runner 标称 M1 7 GB、Intel 14 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)；在真实作业中另记总量/空闲/实际 V8 堆限。其余目标、安装后的应用、产物大小门限均不变。
-- Excel 字体用例先实点 A1 并目视确认对应字体和宽度已稳定，再选择 B1 验证其真实字体。工具栏必须比 A1 多装按钮，分隔符、留白、菜单持续打开等原断言保持。右侧栏的 240 ms 视觉帧追踪现在从页面收到可信点击时开始，不把 Playwright 等待按钮可操作的时间算入动画；原有位移、防 GPU 闪烁和对齐阈值未放宽。
-- Windows 真实 Edge、2 个 worker、禁止重试；两个曾抖动的场景分别重复 6 遍，12/12 通过。发布合同与 TypeScript 同步通过。官方 CI 新设置会把重试才过视为失败，不能用重试掩盖后续抖动。完整本地 C12 与 C18 hosted 结果仍依各自 SHA 分开列账。
+## Sprint 5：原任务 21 条命令、Windows 交互与六平台
 
-## C20：固定 C19 的 Windows 严格整跑与 hosted 进度（非终版）
+固定产品的每一条退出码均来自该次执行。安装准备独立：Windows 使用先前在同一台机器、完全相同 lockfile 的真实 npm ci 静态依赖副本；校验物理清单、关键文件哈希；对 Fortune 的两个分发文件回到 pristine，再施加当前产品补丁并核验哈希，最后重新执行 npm ls。没有复用旧 Vite 缓存/构建结果，也未把独立准备误报为“本 SHA 新跑了 npm ci”。CI 自行全新安装。
 
-从干净的独立 C19 检出完整结构一次 41/41，真实 Windows Edge 用 2 个 worker、禁重试一次运行全套，51/51 首次成功。每例原始信号与 Playwright 的附件副本逐字节比对：51 个独立用例，页面错误、console.error、失败请求、HTTP 错误均为零。原有产品、本机 C12 的其他门禁和这次收紧后的 C19 不混计。
+|#|实际命令（省略绝对工具目录）|退出码|耗时 s|
+|---:|---|---:|---:|
+|1|`cmd /d /c npm.cmd run check:engine-patches`|0|1.00|
+|2|`node.exe scripts/check-version.mjs`|0|0.22|
+|3|`cmd /d /c npm.cmd run check:sensitive`|0|2.91|
+|4|`node.exe scripts/release/test-release-contract.mjs`|0|25.81|
+|5|`node.exe scripts/check-npm-audit.mjs --mode full`|0|2.92|
+|6|`node.exe scripts/check-npm-audit.mjs --mode production`|0|1.70|
+|7|`node.exe scripts/release/verify-bundle-associations.mjs --platform windows --hooks src-tauri/windows/installer-hooks.nsh`|0|0.19|
+|8|`cmd /d /c npm.cmd run check:i18n`|0|8.81|
+|9|`cmd /d /c npm.cmd run check:providers`|0|27.88|
+|10|`cmd /d /c npm.cmd run check:generated`|0|125.20|
+|11|`cmd /d /c npm.cmd run check:test-scripts`|0|0.76|
+|12|`cmd /d /c npm.cmd run typecheck`|0|21.61|
+|13|`cmd /d /c npm.cmd run test:structural`|0|33.05|
+|14|`cmd /d /c npm.cmd run test:web-canaries`|0|114.61|
+|15|`cmd /d /c npm.cmd run prepare:sidecar`|0|0.75|
+|16|`cmd /d /c npm.cmd run build`|0|144.81|
+|17|`node.exe scripts/release/check-bundle-inputs.mjs`|0|2.75|
+|18|`cargo.exe fmt --manifest-path src-tauri/Cargo.toml --all -- --check`|0|10.06|
+|19|`cargo.exe clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`|0|70.70|
+|20|`cargo.exe test --manifest-path src-tauri/Cargo.toml`|0|22.66|
+|21|`cmd /d /c npm.cmd run test:e2e`|0|125.91|
 
-[C18 的 CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 记录 4 个当时实际上传的工件；[C19 的 CI #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595) 当时已有 0 个，其他作业仍按实际状态记录。两次 run 和各产物 SHA 不互相替代，尚不能只因已有部分包就宣布六平台完成。
+完整结构 41 项在**一次**调用完成；Web Canary 21/21；Rust Windows GNU 库 259 项通过、0 项忽略；Clippy 用 -D warnings；full、production 两类 npm audit 均以仓库登记的未豁免 high/critical 口径审查，并非声称所有低严重度结果均为零。Playwright 57 项、零重试；严格捕获相互独立的四类诊断，逐例数值在 JSON。
 
-## C21：已产生的包和 macOS ARM 调度事实（非终版）
+|实际入口|证据|
+|---|---|
+|Win11 Edge × 六编辑器、侧栏/设置、拖拽、文件、字体、语言|57 个独立用例，测试同时回读截图/运行信号；网络诊断记录 HTTP 4xx/5xx 和 requestfailed，区别于页面 JavaScript/console。不是逐一枚举无穷的菜单组合。|
+|普通 Tauri 主流程|01-workspace, 02-native-text-save, 03-native-presentation-navigation, 04-native-presentation-edit-save, 06-native-markdown, 07-native-code-run, 08-native-code-debug, 09-native-word, 09b-native-word-save, 10-native-excel, 10b-native-excel-edit-save, 11-native-pdf, 11b-native-pdf-text, 11c-native-pdf-edit-save, 12-native-menus, 16-stream-resume-at-end-with-draft。|
+|同一原生 EXE 独立补测|01-workspace, 02-native-agent-collapse-and-restore, 03-native-terminal-first-command, 04-native-terminal-second-session-isolated, 05-native-terminal-close-and-restore, 06-native-file-tree-rapid-switch, 07-native-slideshow-real-click-animation。|
+|仅附件消息|生产构建真实 Edge 选择受控本地代理 → 正文为空时选附件和发送 → 刷新重开历史；持久化 2 次，恢复 1 次，无临时 grant 落盘。无真实外部 Provider 调用。|
 
-- [GitHub #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595)，固定 PR head a224e1434aff58876eb5e7aaceffa5210929cde8：此时上传 4 个可见包，其中 4 个已二次核对打包日志里的文件名、上传 ZIP 的 SHA-256、字节数和 Actions 工件 ID；未宣称下载验签或多平台真机启动。
-- [GitHub #46](https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138)，固定 PR head 0adb17d41d86797b72dd77a1807593abc9ac2580：此时上传 4 个可见包，其中 4 个已二次核对打包日志里的文件名、上传 ZIP 的 SHA-256、字节数和 Actions 工件 ID；未宣称下载验签或多平台真机启动。
+**最终缺陷的原生实操（独立 2/2）。** 同一冻结 EXE 与专用 WebView2，无模拟桌面桥。① 打开实际 XLSX 时 A1 的行/列双端点都是 [0,0]，同时显示有效选框和行列头；第一次真实鼠标即点击 B1，750ms 后行仍为 [0,0]、列为 [1,1]，未出现 NaN 或迟到回到 A1。② 实际 PPT 全屏，真实方向键启动入场；测试专用 WebView 视口从 1332×1052 调整为 1159×933，真实渲染器更换节点，替换节点继续播放的 CSS 延迟为 -128.7ms（负值为已经播放的时间）。总计仅一次从零播放；下一次方向键由第 1 页进第 2 页。这里没有修改动画时长或产品 DOM，也不是切换实体显示器模式。
+独立核对：用应用“视图→全屏”，Win32 自身窗口从有边框切为无边框，客户区与显示器均为 1332×1052，HTML Fullscreen 也为真，重绘后仍为原生全屏，退出后恢复。早先 C30 的两次未通过专项取证留在其历史记录；不计入本 SHA。
 
-#45 的 macOS ARM64 从 09:03:50 到 09:18:51 UTC 没有获得可执行的 hosted runner（ID=0、步骤列表为空）。GitHub 官方注释明确写明容量不足。该作业取消，不是成功，也没有足以断言产品失败的执行结果。各次矩阵相互独立；保留本期数据，不拼接它们凑出六个包。
 
-## C22：流式聊天滚动竞争的源码备份（验收仍在进行）
+**可复查的页面操作样例。** 以下名称来自此次 57 份实测记录；中文列仅为索引，同一测试不重复计入总数。记事本源码/打印快照、PPT 草稿保留、Markdown 与代码断点另见前文负对照和原生图集。
 
-[C21 #47](https://github.com/Glace678/wps-agent-editor/actions/runs/51556733094) 首轮离底 780px（要求 ≤1px）；其余 50 项首次通过，这项重试才过，严格门禁判为失败。现已改生产组件：用变动前的底部距离判断是否跟随内容尺寸变化，而不是等待异步 scroll 回调。回归将滚到底与收到下一 token 放进同一浏览器任务；原 1px、草稿、焦点及不抢阅读位置的断言都保留。
+|页面或用户动作|本次真实 Edge 用例|
+|---|---|
+|Word：跨页表格点击 / 缩放|`clicking text in a multipage split table causes zero vertical wobble and no page thrash`；`Word zoom across the two-page threshold is seamless (no page rebuild, paired spreads, cover + anchor)`|
+|Excel：首笔粘贴 / 重载保存|`keeps the first XLSX paste dirty even before Fortune baseline settlement`；`Control+S saves the actual XLSX after accepting an external reload`|
+|Excel：实际 A1/B1 指针 / 侧栏|`excel toolbar repacks dynamically when cell font width changes and omits orphan overflow dividers`；`right agent sidebar collapse/expand syncs Excel live without GPU-layer flash or post-collapse lag`|
+|PDF：高度适配 / 原位编辑|`PDF fit to page follows a height-only window resize without changing document zoom`；`PDF editor edits original body text in place and saves it`|
+|PPT：点击/翻页/动画|`a late fullscreen notification keeps the consumed slide animation and the next key advances`|
+|程序菜单 / 语言 RTL|`opens every application menu in every supported language`；`dispatches every visible application menu action`|
+|多标签 / Agent 草稿|`protects an unsaved draft when switching to another document tab`；`streamed chat follows the bottom without stealing a reader’s place or draft`|
+|终端：四会话 / 早退出|`routes ANSI, Unicode, input, resize, exit, and four tabs by exact session id`；`keeps a terminal exited if its shell exits before startup is acknowledged`|
 
-首轮 Windows 冷启动超时发生在用例运行前（0 项），未算作产品通过或失败。正在独立物理 QA 目录预先启动同一 Vite，仍用真实 Edge、禁重试跑前后对照。此刻尚未收到 Windows TypeScript 通过凭据。未把前一产品的已绿矩阵、原生桌面或不含此修复的安装包计到 C22。
+[同次 GitHub Linux verify 原始作业](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159517704118)：严格 Chromium 57/57，无 flaky；Rust 测试 256 项，0 失败/忽略；审计、类型、Canary 和 Clippy 的实际步骤在 JSON。它独立于前述 Windows Edge，也不是实体 ARM 设备实测。
+
+未经签名的六个 GitHub 测试包均对应冻结分支头 [630bec93e344](https://github.com/Glace678/wps-agent-editor/commit/630bec93e344f4ad216958cf911011d1ab4d8bf5)；PR 测试合并树是 [abd3e29c9aff](https://github.com/Glace678/wps-agent-editor/commit/abd3e29c9aff28140f027e033295741dc7bbd0b1)，不是改动 main。每一行核对同一次运行的上传日志、ID、大小和 SHA-256 与工件 API；表中到期时间见 GitHub。
+
+|工件|字节|到期 UTC|SHA-256|构建日志|
+|---|---:|---|---|---|
+|[unsigned-pr-linux-aarch64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17780481792)|95,979,523|2026-12-31T15:30:54Z|`f24c753dab206cbfcac015938d71557b80a955f1d1850a1918fd539967552f90`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131042)|
+|[unsigned-pr-linux-x86_64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17779222697)|98,246,496|2026-12-31T15:26:24Z|`e2d69c7db80ba90ebd225bf08baf138ae2803977931f845cb31c26fa5f968a5b`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131171)|
+|[unsigned-pr-macos-aarch64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17781860154)|20,015,264|2026-12-31T15:43:44Z|`a32f5d7fa1f7d400d452fabf750c4bd2d6438fd158a09173d970486e5c44dd9b`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131066)|
+|[unsigned-pr-macos-x86_64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17781738183)|20,462,595|2026-12-31T15:54:47Z|`fd8f01dfcc5607e6fc144c25652271c6bba490b6c0c43eee4f36edc562d5afa3`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131091)|
+|[unsigned-pr-windows-aarch64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17780407205)|17,661,626|2026-12-31T15:31:55Z|`6e261cfad1d2750a934da1556e340640822bd8a9a39f2964b14267e977792522`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131103)|
+|[unsigned-pr-windows-x86_64](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/artifacts/17780181750)|18,473,474|2026-12-31T15:31:15Z|`b07287c11144efb15dd88a31e4372228c9da6e48ef95e2c93e3c1a3d55232491`|[日志](https://github.com/Glace678/wps-agent-editor/actions/runs/51609424796/job/159524131094)|
+
+失败历史保留：C27 [CI #53](https://github.com/Glace678/wps-agent-editor/actions/runs/51578875362) 的两个场景仅重试才过，严格检查当时失败，未生成六个包；没有用先前 C22 六包或局部专项测试替代上表。本轮未创建发布、标签或合并。
