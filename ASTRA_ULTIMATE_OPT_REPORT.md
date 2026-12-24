@@ -1,5 +1,15 @@
 # WPS Agent Editor v2：工程修复与验收记录
 
+<!-- fixed-product-progress:start -->
+## 当前增量 C24（2026-12-24 10:55 UTC，非最终验收）
+
+固定产品 [C22 62c561834fc8](https://github.com/Glace678/wps-agent-editor/commit/62c561834fc86316832c62ff73fd9173b24f4ae5) 未变。以下是此时能从原始记录复核的数量；历史产品成绩不作补数。
+
+- Windows：原任务命令 14/21 已退出 0；固定候选的专项流式聊天複测通过 12/12，12 份独立零错误记录。原生主验 0/16、补充 0/7，生产附件 UI 0/3（合成 IPC）；同机新旧内存试次 0/6。
+- 同一 [CI #48](https://github.com/Glace678/wps-agent-editor/actions/runs/51561751911)：Ubuntu verify success；截至 2026-12-24T10:38:55.292Z，工件 API 6/6，日志与 API 文件名、大小及 SHA-256 完整匹配 6/6。均为未签名 PR 包，不是实体六机启动或正式发布。
+
+<!-- fixed-product-progress:end -->
+
 ## 2026-12-24 10:27 UTC：C23 增量核对（不是最终验收）
 
 当前产品 [C22 62c561834fc8](https://github.com/Glace678/wps-agent-editor/commit/62c561834fc86316832c62ff73fd9173b24f4ae5) 修复的是读取历史消息后回到底部与下一次流式输出的时序冲突。旧代码 [#47](https://github.com/Glace678/wps-agent-editor/actions/runs/51556733094) 实测离底 780 px，被不接受重试的门禁正确拦下。
