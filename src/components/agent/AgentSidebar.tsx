@@ -1,6 +1,6 @@
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useEditorStore } from '@/stores/editor.store'
-import { desktopApi } from '@/platform'
+import { desktopApi, isTauriAvailable } from '@/platform'
 import { lazy, Suspense, useEffect, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Key, PanelRightClose, Users } from 'lucide-react'
@@ -109,14 +109,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [upsertConversationSummary])
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     let cancelled = false
     void desktopApi.agents.list().then((list) => {
       if (!cancelled) setAgents(list.map((agent) => localizeAgentDefaults(agent, language)))
+    }).catch((error: unknown) => {
+      if (!cancelled) console.error('[AgentSidebar] Failed to load agents:', error)
     })
     return () => { cancelled = true }
   }, [language, setAgents])
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     let cancelled = false
     void refreshConversations().catch((error) => {
       if (!cancelled) console.error('[AgentSidebar] Failed to load conversations:', error)
@@ -131,6 +135,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [handleImportCodex, refreshConversations])
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     let cancelled = false
     void desktopApi.providers.list().then((list) => {
       if (!cancelled) setProviders(list)

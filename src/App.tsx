@@ -1,5 +1,5 @@
 import { parentDirectory } from '@/lib/path'
-import { desktopApi } from '@/platform'
+import { desktopApi, isTauriAvailable } from '@/platform'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
 import { useEffect, useState } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
@@ -63,6 +63,7 @@ export default function App() {
   useNativeCloseGuard()
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     // A pending update is healthy only after the renderer mounted and completed
     // a native IPC round trip. Failure leaves the independent guardian armed.
     void desktopApi.app.markStartupHealthy().catch((error: unknown) => {
@@ -71,6 +72,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     void desktopApi.app.takeRecoveryNotices()
       .then(setRecoveryNotices)
       .catch((error) => console.error('[state-recovery] Failed to read recovery notices', error))
@@ -82,6 +84,7 @@ export default function App() {
   }, [language])
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     let pending: FileSessionState | null = null
     let saving = false
     let scheduled = false
@@ -118,6 +121,13 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable()) {
+      // Browser preview can render the workspace, but it has no native files,
+      // startup queue, or persisted desktop session to restore.
+      const session = useFileSessionStore.getState()
+      if (!session.hydrated) session.hydrate(selectFileSession(session))
+      return
+    }
     let disposed = false
     let unlisten: (() => void) | undefined
 

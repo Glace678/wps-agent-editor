@@ -1,4 +1,4 @@
-import { desktopApi } from '@/platform'
+import { desktopApi, isTauriAvailable } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
@@ -520,7 +520,11 @@ export function LightweightDocumentEditor() {
     }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
-    void desktopApi.documents.setCurrentFile(currentFile)
+    if (isTauriAvailable()) {
+      void desktopApi.documents.setCurrentFile(currentFile).catch((error: unknown) => {
+        console.error('[document] Failed to sync the active file with the desktop host', error)
+      })
+    }
   }, [currentFile, setEditorReady, setIsDirty])
 
   // Shared Office shortcut dispatch for all document kinds

@@ -6,6 +6,8 @@ import {
 export { expect, type Page }
 
 const strictWorkspaceFlows = new Set([
+  'Excel circular picker reconnects to rerendered Fortune controls',
+  'Word color picker installs palette, custom wheel, and reset behavior',
   'starts with the typed desktop bridge and renders the workspace',
   'switches language and theme without loading an editor eagerly',
   'opens every application menu in every supported language',
@@ -51,7 +53,7 @@ export const test = base.extend<{ runtimeSignals: Totals }>({
       await mkdir(info.outputDir, { recursive: true })
       await writeFile(path, JSON.stringify({ test: info.title, strict, totals, sample }, null, 2))
       await info.attach('runtime-signals', { path, contentType: 'application/json' })
-      // The three ordinary workspace journeys deliberately induce no errors.
+      // Ordinary desktop and web-preview journeys deliberately induce no errors.
       // Other scenarios may intentionally reject a save/IPC operation: keep
       // those records intact for diagnosis, but never allow a renderer crash.
       expect(totals.pageError, JSON.stringify(sample)).toBe(0)

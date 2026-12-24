@@ -31,6 +31,7 @@ async function installDesktopMock(
     let savedWorkbookBytes: number[] = []
     let startupDrained = false
     let saveAttempts = 0
+    let completedTextWrites = 0
     const invokedCommands: string[] = []
     const invokedMenuActions: string[] = []
     // D1: commands not whitelisted by this mock are recorded so tests can
@@ -164,6 +165,7 @@ async function installDesktopMock(
             Object.assign(window, { __WAE_RELEASE_TEXT_SAVE__: resolve })
           })
         }
+        Object.assign(window, { __WAE_COMPLETED_TEXT_WRITES__: ++completedTextWrites })
         return { success: true }
       }
       unknownCommands.push(command)
@@ -405,6 +407,30 @@ test('opens, edits, and saves a granted text startup file through typed commands
   expect(saveCall.text).toBe('changed through Tauri')
   expect(typeof saveCall.encoding).toBe('string')
   expect(saveCall.encoding.length).toBeGreaterThan(0)
+})
+
+test('Save all preserves typing during the write and clears the tab only after a matching save', async ({ page }) => {
+  await page.goto('/?startup=text&holdTextSave')
+  const editor = page.getByTestId('text-editor-input')
+  const dirty = page.getByTestId('shell-document-tab-bar').locator('button[title^="Unsaved"]')
+  const shortcut = process.platform === 'darwin' ? 'Meta+Alt+s' : 'Control+Alt+s'
+  const releaseWrite = async (expected: number) => {
+    await page.evaluate(() => Reflect.get(window, '__WAE_RELEASE_TEXT_SAVE__')())
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_COMPLETED_TEXT_WRITES__'))).toBe(expected)
+    // Let the host response and the component commit land before interacting again.
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  }
+  await editor.fill('first visible snapshot')
+  await editor.press(shortcut)
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__')?.text)).toBe('first visible snapshot')
+  await editor.fill('newer typing must still be dirty')
+  await releaseWrite(1)
+  await expect(editor).toHaveValue('newer typing must still be dirty')
+  await expect(dirty).toHaveCount(1)
+  await editor.press(shortcut)
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_SAVE_TEXT_CALL__')?.text)).toBe('newer typing must still be dirty')
+  await releaseWrite(2)
+  await expect(dirty).toHaveCount(0)
 })
 
 test('keyboard save reports a disk failure and retries the same dirty draft', async ({ page }) => {

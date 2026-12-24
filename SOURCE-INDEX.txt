@@ -5,7 +5,7 @@
 .github/workflows/unsigned-prerelease.yml | 9164
 .gitignore | 805
 ARCHITECTURE.md | 5793
-ASTRA_ULTIMATE_OPT_REPORT.md | 39976
+ASTRA_ULTIMATE_OPT_REPORT.md | 42250
 LICENSE | 34523
 LOCAL_CREDENTIALS.md | 1521
 README.md | 67091
@@ -347,7 +347,7 @@ src-tauri/src/updater_smoke.rs | 23966
 src-tauri/src/window_guard.rs | 5364
 src-tauri/tauri.conf.json | 9681
 src-tauri/windows/installer-hooks.nsh | 631
-src/App.tsx | 13442
+src/App.tsx | 13888
 src/assets/file-icons/README.md | 272
 src/assets/file-icons/csv.svg | 1962
 src/assets/file-icons/default.svg | 168
@@ -553,7 +553,7 @@ src/components/agent/AgentMessageList.tsx | 4864
 src/components/agent/AgentModelPicker.tsx | 11662
 src/components/agent/AgentProviderPicker.tsx | 10092
 src/components/agent/AgentReasoningPicker.tsx | 6963
-src/components/agent/AgentSidebar.tsx | 23193
+src/components/agent/AgentSidebar.tsx | 23438
 src/components/agent/CollaborationChat.tsx | 13452
 src/components/agent/CollaborationConfigDialog.tsx | 25130
 src/components/agent/ProviderLogo.tsx | 1962
@@ -638,8 +638,9 @@ src/lib/provider-order.ts | 2021
 src/lib/provider-search-aliases.ts | 39642
 src/lib/provider-search.ts | 16065
 src/lib/theme.ts | 1227
+src/lib/use-native-close-guard.ts | 3149
 src/lib/utils.ts | 1086
-src/lightweight-office/LightweightDocumentEditor.tsx | 28819
+src/lightweight-office/LightweightDocumentEditor.tsx | 29008
 src/lightweight-office/README.md | 1136
 src/lightweight-office/agent/document-bridge.ts | 23314
 src/lightweight-office/agent/live-operation-queue.ts | 985
@@ -663,7 +664,7 @@ src/lightweight-office/editors/NotepadSettingsPage.tsx | 27391
 src/lightweight-office/editors/PdfViewer.tsx | 98833
 src/lightweight-office/editors/PresentationEditDialog.tsx | 4730
 src/lightweight-office/editors/PresentationViewer.tsx | 60483
-src/lightweight-office/editors/TextEditor.tsx | 100964
+src/lightweight-office/editors/TextEditor.tsx | 98953
 src/lightweight-office/editors/WordEditor.tsx | 35832
 src/lightweight-office/editors/code-debug.css | 1379
 src/lightweight-office/editors/notepad-commandbar-layout.ts | 692
@@ -754,7 +755,7 @@ src/platform/generated-command-names.ts | 2291
 src/platform/grants.ts | 1557
 src/platform/index.ts | 463
 src/platform/provider-contract.ts | 2000
-src/platform/subscription.ts | 1253
+src/platform/subscription.ts | 1454
 src/platform/transport.ts | 2792
 src/renderer/index.html | 378
 src/renderer/main.tsx | 892
@@ -835,11 +836,11 @@ tests/e2e/color-pickers.spec.ts | 17071
 tests/e2e/excel-clarity-and-edit-alignment.spec.ts | 14833
 tests/e2e/pdf-editing-fidelity.spec.ts | 13431
 tests/e2e/pdf-worker.spec.ts | 58053
-tests/e2e/support/browser-acceptance.ts | 3148
+tests/e2e/support/browser-acceptance.ts | 3295
 tests/e2e/support/minimal-docx.ts | 2326
 tests/e2e/terminal.spec.ts | 18372
 tests/e2e/toolbar-responsive.spec.ts | 19463
-tests/e2e/web-canary.spec.ts | 36314
+tests/e2e/web-canary.spec.ts | 37940
 tests/e2e/word-click-stability.spec.ts | 8514
 tests/e2e/word-zoom-seamless.spec.ts | 30021
 tsconfig.json | 79

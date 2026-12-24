@@ -16,6 +16,9 @@ export function subscribeDesktopEvent<T>(
   channel: string,
   callback: (payload: T) => void,
 ): () => void {
+  // The web preview has no native events. A real desktop registration failure
+  // still goes through the logged rejection path below.
+  if (desktopTransport.runtime === 'web') return () => undefined
   let disposed = false
   let unlisten: (() => void) | undefined
 

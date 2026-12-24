@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { desktopApi } from '@/platform'
+import { desktopApi, isTauriAvailable } from '@/platform'
 import { runCloseGuard } from './close-guard'
 
 // Native shell event names; must match the constants in
@@ -23,6 +23,7 @@ export function useNativeCloseGuard(): void {
   const flowRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
+    if (!isTauriAvailable()) return
     let disposed = false
     const unlistenList: Array<() => void> = []
 

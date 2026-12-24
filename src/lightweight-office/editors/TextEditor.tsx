@@ -567,115 +567,82 @@ export function TextEditor({
   }, [displayName])
 
   const saveDocument = useCallback(
-    async (
+    (
       saveAs: boolean,
       options?: { encoding: TextEncoding; lineEnding: LineEnding },
+      tabId = activeTabIdRef.current,
     ): Promise<boolean> => {
       const runSave = async (): Promise<boolean> => {
-        const snapshotTabId = activeTabIdRef.current
-        const originalPath = currentPathRef.current
-        let target = originalPath
+        const requested = tabsRef.current.find((tab) => tab.id === tabId)
+        if (!requested) return false
+        let target = requested.path
         if (saveAs || !target) {
-          const defaultName = /\.[^./\\]+$/.test(displayName) ? displayName : `${displayName}.txt`
+          const name = requested.name
+          const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
           target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
         }
-        if (!target || activeTabIdRef.current !== snapshotTabId || currentPathRef.current !== originalPath) {
-          return false
-        }
+        const current = tabsRef.current.find((tab) => tab.id === tabId)
+        if (!target || !current || current.path !== requested.path) return false
 
-        // Snapshot the tab identity and text we are about to write. After the
-        // disk write resolves we re-check these: if the user kept editing (or
-        // switched tabs) while the save was in flight, we must NOT report the
-        // document as clean.
-        const value = textRef.current
-        const targetLineEnding = options?.lineEnding ?? lineEndingRef.current
-        const targetEncoding = options?.encoding ?? encodingRef.current
-        const diskText = applyLineEnding(value, targetLineEnding)
-        await desktopApi.documents.saveText(target, diskText, targetEncoding)
+        // The queue serializes disk writes, not typing or tab navigation.
+        // Remember only what was actually written, even for background tabs.
+        const active = activeTabIdRef.current === tabId
+        const value = active ? textRef.current : current.text
+        const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
+        const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
+        await desktopApi.documents.saveText(target, applyLineEnding(value, targetLineEnding), targetEncoding)
 
-        const sameTab = activeTabIdRef.current === snapshotTabId && currentPathRef.current === originalPath
-        const unchanged = sameTab && textRef.current === value
+        const latest = tabsRef.current.find((tab) => tab.id === tabId)
+        if (!latest || latest.path !== requested.path) return false
+        const stillActive = activeTabIdRef.current === tabId
+        const dirty = (stillActive ? textRef.current : latest.text) !== value
+        const name = baseName(target)
+        replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+          ? { ...tab, path: target, name, savedText: value, encoding: targetEncoding, lineEnding: targetLineEnding, dirty }
+          : tab))
+        if (!stillActive) return !dirty
 
-        // The disk now holds `value`. Advance the saved baseline, but only touch
-        // the refs belonging to the tab we actually saved. When the user kept
-        // editing during the in-flight save, those edits must stay dirty.
-        if (sameTab) {
-          savedTextRef.current = value
-          currentPathRef.current = target
-          dirtyRef.current = !unchanged
-          setIsDirty(!unchanged)
-          encodingRef.current = targetEncoding
-          lineEndingRef.current = targetLineEnding
-          setEncoding(targetEncoding)
-          setLineEnding(targetLineEnding)
-          documentBridge.setPlainText(textRef.current, target)
-        }
-
-        const nextName = baseName(target)
-        if (sameTab) {
-          displayNameRef.current = nextName
-          setDisplayName(nextName)
-          setDocumentType(nextName.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain')
-        }
-        // Update the saved tab by its snapshotted id (not the active tab), so a
-        // tab switch during the save cannot mark a different tab clean.
-        replaceTabs(tabsRef.current.map((tab) => {
-          if (tab.id !== snapshotTabId) return tab
-          const tabText = sameTab ? textRef.current : tab.text
-          return {
-            ...tab, path: target, name: nextName, savedText: value,
-            encoding: targetEncoding, lineEnding: targetLineEnding, dirty: tabText !== value,
-          }
-        }))
-        if (unchanged) {
-          onSaveSuccess()
-          if (target !== filePath) setCurrentFile(target, nextName)
-        } else if (sameTab) {
+        savedTextRef.current = value
+        currentPathRef.current = target
+        displayNameRef.current = name
+        dirtyRef.current = dirty
+        encodingRef.current = targetEncoding
+        lineEndingRef.current = targetLineEnding
+        setDisplayName(name)
+        setIsDirty(dirty)
+        setEncoding(targetEncoding)
+        setLineEnding(targetLineEnding)
+        setDocumentType(/\.(?:md|markdown)$/i.test(name) ? 'markdown' : 'plain')
+        documentBridge.setPlainText(textRef.current, target)
+        if (dirty) {
           onDirty()
+        } else {
+          onSaveSuccess()
+          if (target !== filePath) setCurrentFile(target, name)
         }
-        // Recent-file bookkeeping can lag or fail independently of a
-        // durable save; don't let it clear newer edits or block tab closing.
+        // Recent-file bookkeeping is independent of the durable write.
         void desktopApi.files.open(target)
           .then((opened) => setRecentFiles(opened.recent))
           .catch((error) => console.warn('[TextEditor] recent-file update failed:', error))
-        return unchanged
+        return !dirty
       }
 
-      // Serialize overlapping saves: a second save always waits for the first
-      // disk write to settle before snapshotting and writing again.
-      const result = saveChainRef.current.then(() => runSave())
-      saveChainRef.current = result.catch(() => undefined)
+      const result = saveChainRef.current.then(runSave, runSave)
+      saveChainRef.current = result
       return result
     },
-    [displayName, filePath, onDirty, onSaveSuccess, replaceTabs, setCurrentFile, setIsDirty],
+    [filePath, onDirty, onSaveSuccess, replaceTabs, setCurrentFile, setIsDirty],
   )
 
   const saveAllDocuments = useCallback(async () => {
     commitCurrentTab()
-    const originalId = activeTabIdRef.current
-    for (const tab of [...tabsRef.current]) {
-      if (!tab.dirty) continue
-      if (tab.path) {
-        const diskText = applyLineEnding(tab.text, tab.lineEnding)
-        await desktopApi.documents.saveText(tab.path, diskText, tab.encoding)
-        replaceTabs(tabsRef.current.map((candidate) => candidate.id === tab.id
-          ? { ...candidate, savedText: candidate.text, dirty: false }
-          : candidate))
-        continue
-      }
-      activeTabIdRef.current = tab.id
-      setActiveTabId(tab.id)
-      restoreTab(tab)
-      if (!await saveDocument(false)) break
-      commitCurrentTab()
+    // Save by identity without borrowing focus or restoring a stale tab.
+    const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
+    for (const tab of dirtyTabs) {
+      const saved = await saveDocument(false, undefined, tab.id)
+      if (!saved && !tab.path) break
     }
-    const original = tabsRef.current.find((tab) => tab.id === originalId)
-    if (original) {
-      activeTabIdRef.current = original.id
-      setActiveTabId(original.id)
-      restoreTab(original)
-    }
-  }, [commitCurrentTab, replaceTabs, restoreTab, saveDocument])
+  }, [commitCurrentTab, saveDocument])
 
   useEffect(() => {
     if (tabsRef.current.length > 0 && currentPathRef.current === filePath) {
@@ -1058,31 +1025,11 @@ export function TextEditor({
 
   const handleDialogSave = useCallback(async () => {
     if (!savePromptTab) return
-    const tabToClose = savePromptTab
-    if (tabToClose.id === activeTabIdRef.current) {
-      const ok = await saveDocument(false)
-      if (ok) {
-        performCloseTab(tabToClose.id)
-        setSavePromptTab(null)
-      }
-    } else {
-      if (tabToClose.path) {
-        const diskText = applyLineEnding(tabToClose.text, tabToClose.lineEnding)
-        await desktopApi.documents.saveText(tabToClose.path, diskText, tabToClose.encoding)
-        performCloseTab(tabToClose.id)
-        setSavePromptTab(null)
-      } else {
-        activeTabIdRef.current = tabToClose.id
-        setActiveTabId(tabToClose.id)
-        restoreTab(tabToClose)
-        const ok = await saveDocument(false)
-        if (ok) {
-          performCloseTab(tabToClose.id)
-          setSavePromptTab(null)
-        }
-      }
-    }
-  }, [performCloseTab, restoreTab, saveDocument, savePromptTab])
+    const saved = await saveDocument(false, undefined, savePromptTab.id)
+    if (!saved) return
+    performCloseTab(savePromptTab.id)
+    setSavePromptTab(null)
+  }, [performCloseTab, saveDocument, savePromptTab])
 
   const handleDialogDontSave = useCallback(() => {
     if (savePromptTab) {
