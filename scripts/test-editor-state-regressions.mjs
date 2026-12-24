@@ -18,6 +18,10 @@ import { documentBridge } from '../src/lightweight-office/agent/document-bridge.
 import { insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
 import { findTableRegions, serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
 import { matchPdfBodyFont } from '../src/lightweight-office/pdf/pdf-body-font.ts'
+import { NotepadHistory, initialNotepadHistory } from '../src/lightweight-office/editors/text-editor/history.ts'
+import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import.ts'
+import { isPdfTextInVisibleBand } from '../src/lightweight-office/editors/pdf-view-layout.tsx'
+import { notepadFaceValue, preferredNotepadFace } from '../src/lightweight-office/editors/text-editor/font-choice.ts'
 import { resolveNotepadTableCaret } from '../src/lightweight-office/editors/text-editor/table-caret.ts'
 
 function originalTextRangesAndReplaceAll() {
@@ -476,6 +480,68 @@ function previewTableCaretOwnership() {
   }
 }
 
+async function imageReadsBelongToTheSelectedPdf() {
+  const bytes = Uint8Array.of(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,32)
+  const target = { pageIndex: 2, width: 600, height: 800, rotation: 90 }
+  let active = true, release
+  const pending = { size: bytes.length, type: 'image/png', arrayBuffer: () => new Promise(resolve => { release = resolve }) }
+  const obsolete = preparePdfImage(pending, 'en', target, () => active)
+  active = false
+  release(bytes.buffer)
+  assert.equal(await obsolete, null)
+  const current = await preparePdfImage(new File([bytes], 'size.png', { type: 'image/png' }), 'en', target, () => true)
+  assert.equal(current.record.pageIndex, 2)
+  assert.equal(current.record.mimeType, 'image/png')
+  assert.deepEqual(new Uint8Array(current.data), bytes)
+  await assert.rejects(preparePdfImage(new File([bytes], 'wrong.jpg', { type: 'image/jpeg' }), 'en', target, () => true))
+}
+
+function rotatedTextBandAndNotepadFace() {
+  const rect = { x: 0.9, y: 0.2, width: 0.04, height: 0.06 }, band = { top: 100, height: 1000 }
+  const seen = (rotation, top, bottom, overscan = 0) => isPdfTextInVisibleBand(rect, rotation, band, { top, bottom }, overscan)
+  assert.equal(seen(0, 290, 305), true)
+  assert.equal(seen(90, 290, 305), false)
+  assert.equal(seen(90, 995, 1015), true)
+  assert.equal(seen(180, 845, 875), true)
+  assert.equal(seen(270, 165, 175), true)
+  assert.equal(seen(90, 970, 980, 25), true)
+  assert.equal(isPdfTextInVisibleBand(rect, 0, undefined, { top: 9999, bottom: 10000 }, 0), true)
+  const normal = { faceName: '常规|100%', weight: 400, style: 'normal', stretch: 5 }
+  const bold = { ...normal, weight: 700 }
+  assert.equal(notepadFaceValue(normal), '400|normal|5|' + encodeURIComponent(normal.faceName))
+  assert.equal(preferredNotepadFace([bold, normal]), normal)
+  assert.equal(preferredNotepadFace([bold, normal], bold), bold)
+}
+function notepadUndoSnapshotsShareNoMutableEdits() {
+  const model = new NotepadHistory(15, 600)
+  model.reset('base')
+  model.record('first', 1, 2, 1000)
+  const parked = model.snapshot
+  model.record('second', 2, 3, 1030)
+  assert.equal(parked.entries[1].text, 'first')
+  assert.deepEqual(model.current, { text: 'second', start: 1, end: 2, at: 1000 })
+  assert.equal(model.snapshot.entries[0], parked.entries[0])
+  model.record('third', 2, 4, 2000)
+  assert.equal(model.move(-1).text, 'second')
+  model.record('branch', 1, 1, 3000)
+  assert.equal(model.canRedo, false)
+  assert.equal(model.snapshot.characters, model.snapshot.entries.reduce((n, e) => n + e.text.length, 0))
+  model.restore(parked)
+  assert.equal(model.current.text, 'first')
+  assert.equal(model.move(-1).text, 'base')
+  assert.equal(model.move(-1), undefined)
+  assert.equal(model.move(1).text, 'first')
+  const huge = '字'.repeat(20)
+  model.record(huge, 1, 1, 4000)
+  assert.equal(model.snapshot.entries.length, 1)
+  assert.equal(model.snapshot.characters, 20)
+  model.restore(initialNotepadHistory('new'))
+  assert.equal(model.canUndo, false)
+  assert.equal(model.canRedo, false)
+}
+notepadUndoSnapshotsShareNoMutableEdits()
+await imageReadsBelongToTheSelectedPdf()
+rotatedTextBandAndNotepadFace()
 bodyFontMatching()
 previewTableCaretOwnership()
 originalTextRangesAndReplaceAll()

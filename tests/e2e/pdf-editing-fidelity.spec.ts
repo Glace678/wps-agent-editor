@@ -87,8 +87,8 @@ async function buildFidelityTestPdf(): Promise<number[]> {
   return Array.from(finalBuf.asUint8Array())
 }
 
-async function installMock(page: Page, pdfBytes: number[]): Promise<void> {
-  await page.addInitScript((bytes: number[]) => {
+async function installMock(page: Page, pdfBytes: number[], secondDocument = false): Promise<void> {
+  await page.addInitScript(({ bytes, secondDocument }) => {
     let currentPdf = Uint8Array.from(bytes)
     const invoke = async (command: string): Promise<unknown> => {
       if (command === 'plugin:event|listen') return 1
@@ -97,7 +97,9 @@ async function installMock(page: Page, pdfBytes: number[]): Promise<void> {
       if (command === 'files_session_load') {
         return {
           mainDirectory: null, currentDirectory: null, recentDirectories: [],
-          openFiles: [{ path: '/mock/fidelity.pdf', grantId: 'pdf-grant' }],
+          openFiles: secondDocument
+            ? [{ path: '/mock/fidelity.pdf', grantId: 'pdf-grant' }, { path: '/mock/second.pdf', grantId: 'second-pdf-grant' }]
+            : [{ path: '/mock/fidelity.pdf', grantId: 'pdf-grant' }],
           activeFile: '/mock/fidelity.pdf',
         }
       }
@@ -116,7 +118,7 @@ async function installMock(page: Page, pdfBytes: number[]): Promise<void> {
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, pdfBytes)
+  }, { bytes: pdfBytes, secondDocument })
 }
 
 test('PDF editing preserves colors, formats float font size, samples colored background, deletes embedded images, and renders crisply', async ({ page }) => {
@@ -219,6 +221,53 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
   await expect(page.locator('[data-pdf-page-image]')).toHaveCount(0, { timeout: 10_000 })
   await page.getByTestId('pdf-edit-undo').click()
   await expect(page.locator('[data-pdf-page-image]')).toHaveCount(1, { timeout: 10_000 })
+})
+
+test('a delayed image read cannot insert a first PDF’s image into the next document', async ({ page }) => {
+  await installMock(page, await buildFidelityTestPdf(), true)
+  await page.addInitScript(() => {
+    const read = File.prototype.arrayBuffer
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === 'held-first.png') {
+        await new Promise<void>(resolve => Reflect.set(window, '__WPS_RELEASE_IMAGE_READ__', resolve))
+        const bytes = await read.call(this)
+        Reflect.set(window, '__WPS_IMAGE_READ_FINISHED__', true)
+        return bytes
+      }
+      return read.call(this)
+    }
+  })
+  await page.goto('/')
+  const pageImage = page.locator('[data-page-num="1"] > img')
+  await expect(pageImage).toBeVisible()
+  const firstBitmap = await pageImage.getAttribute('src')
+  await page.getByTestId('pdf-edit-mode').click()
+  const chooseImage = async (name: string, width: number) => {
+    const choosing = page.waitForEvent('filechooser')
+    await page.getByTestId('pdf-tool-image').click()
+    await (await choosing).setFiles({ name, mimeType: 'image/png', buffer: Buffer.from(makeSolidPng(width, 24)) })
+  }
+  await chooseImage('held-first.png', 32)
+  await expect.poll(() => page.evaluate(() => typeof Reflect.get(window, '__WPS_RELEASE_IMAGE_READ__'))).toBe('function')
+  const tab = page.getByTestId('shell-document-tab-bar').getByRole('tab').filter({ hasText: 'second.pdf' })
+  await tab.click()
+  await expect(tab).toHaveAttribute('aria-selected', 'true')
+  await expect(pageImage).toBeVisible()
+  await expect(pageImage).not.toHaveAttribute('src', firstBitmap ?? '')
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.evaluate(() => {
+    const release = Reflect.get(window, '__WPS_RELEASE_IMAGE_READ__')
+    if (typeof release !== 'function') throw new Error('The held PDF image read was not registered')
+    release()
+  })
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WPS_IMAGE_READ_FINISHED__'))).toBe(true)
+  await chooseImage('second-document.png', 256)
+  await expect.poll(() => page.locator('[data-annot-id]').evaluateAll(nodes => nodes.some(node =>
+    node instanceof HTMLElement && Number.parseFloat(node.style.width) > 12))).toBe(true)
+  // The current-worker mutation is a positive control. A leaked old mutation would leave two annotations.
+  await expect(page.locator('[data-annot-id] > img')).toHaveCount(1)
+  await page.getByTestId('pdf-edit-undo').click()
+  await expect(page.locator('[data-annot-id] > img')).toHaveCount(0)
 })
 
 test('places the PDF insertion caret at the clicked glyph on a monospace line', async ({ page }, testInfo) => {

@@ -6,12 +6,10 @@ import { useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
-import { getThemePreference, setThemePreference, type ThemePreference } from '@/lib/theme'
 import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { readFileBuffer } from '../utils/file-io'
-import { createFallbackSystemFontFaces, getSystemFontFamilyNames, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
@@ -26,11 +24,11 @@ import { applyLineEnding, countLines, decodeTextFile, encodingLabel, getCursorPo
 import { findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
 import { isSafeNotepadLink } from './text-editor/escape'
 import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
-import { fontStretchValue, spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
+import { fontStretchValue } from './text-editor/format'
 import { renderNotepadMarkdown, serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
-import { readBooleanSetting, readNumberSetting } from './text-editor/settings'
+import { readNumberSetting } from './text-editor/settings'
 import { markTableSelected } from './text-editor/table'
 import { applyNotepadTextZoom, NOTEPAD_FONT_POINT_TO_PIXEL, NOTEPAD_WHEEL_ZOOM_IDLE_MS, NOTEPAD_ZOOM_STEP } from './text-editor/zoom'
 import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
@@ -38,6 +36,9 @@ import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 import { useNotepadZoom } from './use-notepad-zoom'
 import { useNotepadSettingsOverlay } from './use-notepad-settings-overlay'
 import { useNotepadFind } from './use-notepad-find'
+import { initialNotepadHistory, NotepadHistory, type NotepadHistorySnapshot } from './text-editor/history'
+import { useNotepadFonts } from './use-notepad-fonts'
+import { useNotepadPreferences } from './use-notepad-preferences'
 import { resolveNotepadTableCaret } from './text-editor/table-caret'
 
 interface TextEditorProps {
@@ -75,12 +76,6 @@ interface PendingTableInsertion {
   tableIndex: number
 }
 
-interface HistoryEntry extends SelectionRange {
-  text: string
-  /** Wall-clock time (ms) the entry was created; used to coalesce typing. */
-  at: number
-}
-
 interface TextTab {
   id: string
   path: string | null
@@ -90,8 +85,7 @@ interface TextTab {
   encoding: TextEncoding
   lineEnding: LineEnding
   selection: SelectionRange
-  history: HistoryEntry[]
-  historyIndex: number
+  history: NotepadHistorySnapshot
   dirty: boolean
 }
 
@@ -99,15 +93,6 @@ interface TextTab {
 const BING_SEARCH_URL = 'https://www.bing.com/search?q='
 
 const OFFICE_HELP_URL = 'https://support.microsoft.com/office'
-
-// Notepad undo history limits (F7):
-// - consecutive edits within this window merge into one undo step instead of
-// one full-text snapshot per keystroke;
-// - combined retained text is capped by a character budget so a 50 MiB log
-// cannot be copied hundreds of times in memory.
-const HISTORY_COALESCE_MS = 600
-
-const HISTORY_CHAR_BUDGET = 20_000_000
 
 function createTabId(): string {
   return `notepad-tab-${crypto.randomUUID()}`
@@ -153,8 +138,7 @@ export function TextEditor({
   const encodingRef = useRef<TextEncoding>('utf-8')
   const lineEndingRef = useRef<LineEnding>('crlf')
   const selectionRef = useRef<SelectionRange>({ start: 0, end: 0 })
-  const historyRef = useRef<HistoryEntry[]>([])
-  const historyIndexRef = useRef(-1)
+  const [history] = useState(() => new NotepadHistory())
   const readyOnceRef = useRef(false)
   const editorRootRef = useRef<HTMLDivElement>(null)
   const zoomStatusRef = useRef<HTMLSpanElement>(null)
@@ -164,7 +148,8 @@ export function TextEditor({
   // disk write to settle before snapshotting and writing again.
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const tabsRef = useRef<TextTab[]>([])
-  const activeTabIdRef = useRef(createTabId())
+  const [activeTabId, setActiveTabId] = useState(createTabId)
+  const activeTabIdRef = useRef(activeTabId)
 
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const setIsDirty = useEditorStore((state) => state.setIsDirty)
@@ -189,14 +174,15 @@ export function TextEditor({
   const [error, setError] = useState(false)
   const [saveIssue, setSaveIssue] = useState<{ document: string; message: string } | null>(null)
   const [tabs, setTabs] = useState<TextTab[]>([])
-  const [activeTabId, setActiveTabId] = useState(activeTabIdRef.current)
+
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
   const [savePromptTab, setSavePromptTab] = useState<TextTab | null>(null)
 
-  const [wordWrap, setWordWrap] = useState(() =>
-    readBooleanSetting('notepad-word-wrap', true),
-  )
+  const { statusBar, toggleStatusBar, allowsSpellCheck, settings: preferences } = useNotepadPreferences()
+  const { formattingEnabled, recentFilesEnabled, openFileBehavior, wordWrap, autoCorrect } = preferences
+  const font = useNotepadFonts(language, notepadFontSizeRef)
+  const { fontFamily, fontSize, fontStyle, fontWeight, fontStretch } = font
   const wordWrapRef = useRef(wordWrap)
   wordWrapRef.current = wordWrap
   const {
@@ -213,61 +199,6 @@ export function TextEditor({
     zoomOut,
     zoomReset,
   } = useNotepadZoom({ textareaRef, previewRef, editorRootRef, zoomStatusRef, notepadFontSizeRef, wordWrapRef })
-  const [statusBar, setStatusBar] = useState(() =>
-    readBooleanSetting('notepad-status-bar', true),
-  )
-  const [formattingEnabled, setFormattingEnabled] = useState(() =>
-    readBooleanSetting('notepad-formatting-enabled', true),
-  )
-  const [spellCheck, setSpellCheck] = useState(() =>
-    readBooleanSetting('notepad-spell-check', true),
-  )
-  const [autoCorrect, setAutoCorrect] = useState(() =>
-    readBooleanSetting('notepad-auto-correct', true),
-  )
-  const [recentFilesEnabled, setRecentFilesEnabled] = useState(() =>
-    readBooleanSetting('notepad-recent-files', true),
-  )
-  const [themePreference, setThemePreferenceState] = useState<ThemePreference>(getThemePreference)
-  const [openFileBehavior, setOpenFileBehavior] = useState<'tab' | 'window'>(() =>
-    localStorage.getItem('notepad-open-files-in') === 'window' ? 'window' : 'tab',
-  )
-  const [startupBehavior, setStartupBehavior] = useState<'restore' | 'new'>(() =>
-    localStorage.getItem('notepad-startup-behavior') === 'new' ? 'new' : 'restore',
-  )
-  const [fontFamily, setFontFamily] = useState(
-    // Windows Notepad's default editor face is Consolas at 11 pt.  Keep the
-    // UI chrome on Segoe UI (the root container) and apply this only to text.
-    () => localStorage.getItem('notepad-font-family') || 'Consolas',
-  )
-  const [fontSize, setFontSize] = useState(() => notepadFontSizeRef.current)
-  notepadFontSizeRef.current = fontSize
-  const [fontSizeInput, setFontSizeInput] = useState(() =>
-    String(readNumberSetting('notepad-font-size', 11)),
-  )
-  const [fontWeight, setFontWeight] = useState(() =>
-    readNumberSetting('notepad-font-weight', 400),
-  )
-  const [fontStyle, setFontStyle] = useState<SystemFontFace['style']>(() => {
-    const value = localStorage.getItem('notepad-font-style')
-    return value === 'italic' || value === 'oblique' ? value : 'normal'
-  })
-  const [fontStretch, setFontStretch] = useState(() =>
-    readNumberSetting('notepad-font-stretch', 5),
-  )
-  const [fontFaceName, setFontFaceName] = useState(
-    () => localStorage.getItem('notepad-font-face-name') || 'Regular',
-  )
-  const [systemFontFaces, setSystemFontFaces] = useState<SystemFontFace[]>(
-    () => createFallbackSystemFontFaces(language),
-  )
-  const [spellCheckFormats, setSpellCheckFormats] = useState<Record<SpellCheckFormat, boolean>>(() => ({
-    txt: readBooleanSetting('notepad-spell-check-txt', true),
-    markdown: readBooleanSetting('notepad-spell-check-markdown', true),
-    subtitles: readBooleanSetting('notepad-spell-check-subtitles', true),
-    lrc: readBooleanSetting('notepad-spell-check-lrc', true),
-    lic: readBooleanSetting('notepad-spell-check-lic', true),
-  }))
 
   const [goToOpen, setGoToOpen] = useState(false)
   const [goToLine, setGoToLine] = useState('1')
@@ -327,35 +258,12 @@ export function TextEditor({
     localizedDefaultsRef.current = next
   }, [language, t])
 
-  const fontFamilies = useMemo(() => {
-    return getSystemFontFamilyNames(systemFontFaces)
-  }, [systemFontFaces])
-  const selectedFontFaces = useMemo(() => {
-    const faces = systemFontFaces.filter((face) => face.familyName === fontFamily)
-    if (faces.length > 0) return faces
-    return [{
-      fontId: '',
-      familyName: fontFamily,
-      displayName: fontFamily,
-      faceName: fontFaceName,
-      faceIndex: 0,
-      weight: fontWeight,
-      style: fontStyle,
-      stretch: fontStretch,
-      embedding: 'unknown' as const,
-      subsetAllowed: false,
-      outlineEmbeddingAllowed: false,
-    }]
-  }, [fontFaceName, fontFamily, fontStretch, fontStyle, fontWeight, systemFontFaces])
-  const activeSpellCheckFormat = spellCheckFormatForName(displayName)
-  const activeSpellCheck = spellCheck
-    && activeSpellCheckFormat !== null
-    && spellCheckFormats[activeSpellCheckFormat]
+  const activeSpellCheck = allowsSpellCheck(displayName)
 
   const syncHistoryState = useCallback(() => {
-    setCanUndo(historyIndexRef.current > 0)
-    setCanRedo(historyIndexRef.current < historyRef.current.length - 1)
-  }, [])
+    setCanUndo(history.canUndo)
+    setCanRedo(history.canRedo)
+  }, [history])
 
   const replaceTabs = useCallback((next: TextTab[]) => {
     tabsRef.current = next
@@ -374,8 +282,7 @@ export function TextEditor({
       encoding: encodingRef.current,
       lineEnding: lineEndingRef.current,
       selection: { ...selectionRef.current },
-      history: historyRef.current.map((entry) => ({ ...entry })),
-      historyIndex: historyIndexRef.current,
+      history: history.snapshot,
       dirty: dirtyRef.current,
     }
   }, [])
@@ -402,8 +309,7 @@ export function TextEditor({
       encoding: nextEncoding,
       lineEnding: nextEnding,
       selection: { start: 0, end: 0 },
-      history: [{ text: value, start: 0, end: 0, at: 0 }],
-      historyIndex: 0,
+      history: initialNotepadHistory(value),
       dirty: false,
     }
     const exists = tabsRef.current.some((candidate) => candidate.id === tab.id)
@@ -448,8 +354,7 @@ export function TextEditor({
     encodingRef.current = tab.encoding
     lineEndingRef.current = tab.lineEnding
     selectionRef.current = { ...tab.selection }
-    historyRef.current = tab.history.map((entry) => ({ ...entry }))
-    historyIndexRef.current = tab.historyIndex
+    history.restore(tab.history)
     previewSelectionRef.current = null
     pendingTableInsertionRef.current = null
     pendingPlainFormatRef.current = null
@@ -478,28 +383,7 @@ export function TextEditor({
       setSelection({ start, end })
 
       if (recordHistory) {
-        const nextHistory = historyRef.current.slice(0, historyIndexRef.current + 1)
-        const now = Date.now()
-        const lastIndex = nextHistory.length - 1
-        if (
-          lastIndex >= 0
-          && now - nextHistory[lastIndex].at <= HISTORY_COALESCE_MS
-        ) {
-          // Continuous-typing burst: replace the last snapshot in place.
-          // Its caret (captured at the start of the burst) is preserved so
-          // undo lands there.
-          nextHistory[lastIndex].text = value
-        } else {
-          nextHistory.push({ text: value, start, end, at: now })
-        }
-        // Bound retained characters; drop oldest snapshots (never the last
-        // one, which is the live document).
-        let retainedChars = nextHistory.reduce((sum, entry) => sum + entry.text.length, 0)
-        while (retainedChars > HISTORY_CHAR_BUDGET && nextHistory.length > 1) {
-          retainedChars -= nextHistory.shift()?.text.length ?? 0
-        }
-        historyRef.current = nextHistory
-        historyIndexRef.current = nextHistory.length - 1
+        history.record(value, start, end)
         syncHistoryState()
       }
 
@@ -525,8 +409,7 @@ export function TextEditor({
       encodingRef.current = nextEncoding
       lineEndingRef.current = nextEnding
       selectionRef.current = { start: 0, end: 0 }
-      historyRef.current = [{ text: value, start: 0, end: 0, at: 0 }]
-      historyIndexRef.current = 0
+      history.reset(value)
       previewSelectionRef.current = null
       pendingTableInsertionRef.current = null
       pendingPlainFormatRef.current = null
@@ -714,43 +597,6 @@ export function TextEditor({
   }, [onRegisterSave, saveDocument, t])
 
   useEffect(() => {
-    localStorage.setItem('notepad-word-wrap', String(wordWrap))
-  }, [wordWrap])
-
-  useEffect(() => {
-    void loadSystemFontFaces(language).then((fonts) => {
-      if (fonts.length === 0) return
-      setSystemFontFaces(fonts)
-      const familyFaces = fonts.filter((face) => face.familyName === fontFamily)
-      if (
-        familyFaces.length === 0
-        || familyFaces.some((face) =>
-          face.weight === fontWeight
-          && face.style === fontStyle
-          && face.stretch === fontStretch
-          && face.faceName === fontFaceName,
-        )
-      ) return
-      const next = familyFaces.find((face) =>
-        face.weight === 400 && face.style === 'normal' && face.stretch === 5,
-      )
-        || familyFaces[0]
-      setFontWeight(next.weight)
-      setFontStyle(next.style)
-      setFontStretch(next.stretch)
-      setFontFaceName(next.faceName)
-      localStorage.setItem('notepad-font-weight', String(next.weight))
-      localStorage.setItem('notepad-font-style', next.style)
-      localStorage.setItem('notepad-font-stretch', String(next.stretch))
-      localStorage.setItem('notepad-font-face-name', next.faceName)
-    }).catch(() => {})
-  }, [language])
-
-  useEffect(() => {
-    localStorage.setItem('notepad-status-bar', String(statusBar))
-  }, [statusBar])
-
-  useEffect(() => {
     if (!recentFilesEnabled) {
       setRecentFiles([])
       return
@@ -904,26 +750,17 @@ export function TextEditor({
     )
   }
 
-  const undo = useCallback(() => {
-    if (historyIndexRef.current <= 0) return
-    historyIndexRef.current -= 1
-    const entry = historyRef.current[historyIndexRef.current]
-    // Force formatted preview rebuild so table cells match restored source.
+  const visitHistory = useCallback((direction: -1 | 1) => {
+    const entry = history.move(direction)
+    if (!entry) return
+    // Repaint a formatted table from restored source rather than its previously live DOM.
     lastPreviewShellRef.current = null
     applyText(entry.text, entry.start, entry.end, false)
     syncHistoryState()
     focusSelection(entry.start, entry.end)
-  }, [applyText, focusSelection, syncHistoryState])
-
-  const redo = useCallback(() => {
-    if (historyIndexRef.current >= historyRef.current.length - 1) return
-    historyIndexRef.current += 1
-    const entry = historyRef.current[historyIndexRef.current]
-    lastPreviewShellRef.current = null
-    applyText(entry.text, entry.start, entry.end, false)
-    syncHistoryState()
-    focusSelection(entry.start, entry.end)
-  }, [applyText, focusSelection, syncHistoryState])
+  }, [applyText, focusSelection, history, syncHistoryState])
+  const undo = useCallback(() => visitHistory(-1), [visitHistory])
+  const redo = useCallback(() => visitHistory(1), [visitHistory])
 
   const newDocument = useCallback(() => {
     commitCurrentTab()
@@ -1314,7 +1151,7 @@ export function TextEditor({
   const commitTableHistory = useCallback(() => {
     if (tableHistoryTimerRef.current) clearTimeout(tableHistoryTimerRef.current)
     tableHistoryTimerRef.current = null
-    const last = historyRef.current[historyIndexRef.current]
+    const last = history.current
     if (last && last.text === textRef.current) return
     const caret = selectionRef.current
     lastPreviewShellRef.current = stripTableRegions(textRef.current)
@@ -1876,8 +1713,8 @@ export function TextEditor({
           setSettingsInitialSection('font')
           setSettingsOpen(true)
         }}
-        onToggleWrap={() => setWordWrap((value) => !value)}
-        onToggleStatusBar={() => setStatusBar((value) => !value)}
+        onToggleWrap={preferences.onWordWrapChange}
+        onToggleStatusBar={toggleStatusBar}
         onZoomIn={zoomIn}
         onZoomOut={zoomOut}
         onZoomReset={zoomReset}
@@ -2090,103 +1927,8 @@ export function TextEditor({
           initialSection={settingsInitialSection}
           pageRef={settingsPageRef}
           onClose={closeSettings}
-          themePreference={themePreference}
-          onThemePreferenceChange={(preference) => {
-            setThemePreferenceState(preference)
-            setThemePreference(preference)
-          }}
-          fontFamily={fontFamily}
-          fontFamilies={fontFamilies}
-          systemFontFaces={systemFontFaces}
-          selectedFontFaces={selectedFontFaces}
-          fontFaceName={fontFaceName}
-          fontWeight={fontWeight}
-          fontStyle={fontStyle}
-          fontStretch={fontStretch}
-          fontSize={fontSize}
-          fontSizeInput={fontSizeInput}
-          onFontFamilyChange={(family) => {
-            const faces = systemFontFaces.filter((face) => face.familyName === family)
-            const nextFace = faces.find((face) => face.weight === 400 && face.style === 'normal' && face.stretch === 5) || faces[0]
-            setFontFamily(family)
-            localStorage.setItem('notepad-font-family', family)
-            if (!nextFace) return
-            setFontWeight(nextFace.weight)
-            setFontStyle(nextFace.style)
-            setFontStretch(nextFace.stretch)
-            setFontFaceName(nextFace.faceName)
-            localStorage.setItem('notepad-font-weight', String(nextFace.weight))
-            localStorage.setItem('notepad-font-style', nextFace.style)
-            localStorage.setItem('notepad-font-stretch', String(nextFace.stretch))
-            localStorage.setItem('notepad-font-face-name', nextFace.faceName)
-          }}
-          onFontFaceChange={(value) => {
-            const [weightValue, styleValue, stretchValue, faceNameValue] = value.split('|')
-            const faceName = decodeURIComponent(faceNameValue)
-            setFontWeight(Number(weightValue))
-            setFontStyle(styleValue as SystemFontFace['style'])
-            setFontStretch(Number(stretchValue))
-            setFontFaceName(faceName)
-            localStorage.setItem('notepad-font-weight', weightValue)
-            localStorage.setItem('notepad-font-style', styleValue)
-            localStorage.setItem('notepad-font-stretch', stretchValue)
-            localStorage.setItem('notepad-font-face-name', faceName)
-          }}
-          onFontSizeChange={(value) => {
-            setFontSizeInput(value)
-            const size = Number(value)
-            if (!Number.isFinite(size) || size < 8 || size > 72) return
-            setFontSize(size)
-            localStorage.setItem('notepad-font-size', String(size))
-          }}
-          wordWrap={wordWrap}
-          formattingEnabled={formattingEnabled}
-          onWordWrapChange={() => setWordWrap((value) => !value)}
-          onFormattingChange={() => {
-            setFormattingEnabled((value) => {
-              localStorage.setItem('notepad-formatting-enabled', String(!value))
-              return !value
-            })
-          }}
-          openFileBehavior={openFileBehavior}
-          onOpenFileBehaviorChange={(behavior) => {
-            setOpenFileBehavior(behavior)
-            localStorage.setItem('notepad-open-files-in', behavior)
-          }}
-          startupBehavior={startupBehavior}
-          onStartupBehaviorChange={(behavior) => {
-            setStartupBehavior(behavior)
-            localStorage.setItem('notepad-startup-behavior', behavior)
-          }}
-          recentFilesEnabled={recentFilesEnabled}
-          onRecentFilesChange={() => {
-            setRecentFilesEnabled((value) => {
-              localStorage.setItem('notepad-recent-files', String(!value))
-              return !value
-            })
-          }}
-          spellCheck={spellCheck}
-          onSpellCheckChange={() => {
-            setSpellCheck((value) => {
-              localStorage.setItem('notepad-spell-check', String(!value))
-              return !value
-            })
-          }}
-          spellCheckFormats={spellCheckFormats}
-          onSpellCheckFormatChange={(format) => {
-            setSpellCheckFormats((value) => {
-              const checked = !value[format]
-              localStorage.setItem(`notepad-spell-check-${format}`, String(checked))
-              return { ...value, [format]: checked }
-            })
-          }}
-          autoCorrect={autoCorrect}
-          onAutoCorrectChange={() => {
-            setAutoCorrect((value) => {
-              localStorage.setItem('notepad-auto-correct', String(!value))
-              return !value
-            })
-          }}
+          {...font}
+          {...preferences}
         />
       )}
       {savePromptTab && (

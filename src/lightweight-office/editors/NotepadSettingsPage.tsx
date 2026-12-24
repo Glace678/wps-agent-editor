@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
+import { notepadFaceValue as fontFaceValue } from './text-editor/font-choice'
 import type { ThemePreference } from '@/lib/theme'
 import type { SystemFontFace } from '../utils/system-fonts'
 
@@ -129,10 +130,6 @@ const spellCheckFormats: Array<{ key: SpellCheckFormat; label: string }> = [
   { key: 'lrc', label: '.lrc' },
   { key: 'lic', label: '.lic' },
 ]
-
-function fontFaceValue(face: Pick<SystemFontFace, 'faceName' | 'weight' | 'style' | 'stretch'>): string {
-  return `${face.weight}|${face.style}|${face.stretch}|${encodeURIComponent(face.faceName)}`
-}
 
 function fontStretchValue(stretch: number): string {
   return [

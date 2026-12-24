@@ -17,8 +17,10 @@ import './presentation-viewer.css'
 import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, copyBinaryData, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth, resolvePresentationSavePath } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, mainSlideElement, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
-import { PresentationToolbarTooltip, SlideOutlineItem, SlideThumbnail } from './presentation-controls'
+import { PresentationToolbarTooltip } from './presentation-controls'
 import { usePresentationSlides } from './use-presentation-slides'
+import { usePresentationStageLayout } from './use-presentation-stage-layout'
+import { PresentationSlideNavigator, type SidebarView } from './PresentationSlideNavigator'
 import { PresentationSlideshowControls, PresentationZoomControls } from './PresentationToolbarPlayback'
 
 interface PresentationViewerProps {
@@ -28,13 +30,6 @@ interface PresentationViewerProps {
   onSaveSuccess?: () => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
 }
-
-interface ViewportSize {
-  width: number
-  height: number
-}
-
-type SidebarView = 'outline' | 'slides'
 
 interface PresentationOutlineSlide {
   title: string
@@ -84,7 +79,7 @@ export function PresentationViewer({
 
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
-  const [viewportSize, setViewportSize] = useState<ViewportSize>({ width: 0, height: 0 })
+
   const [zoom, setZoom] = useState(100)
   const [pageInput, setPageInput] = useState('1')
   const [showThumbnails, setShowThumbnails] = useState(true)
@@ -147,33 +142,6 @@ export function PresentationViewer({
     })
     return () => onRegisterSave?.(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile])
-
-  useEffect(() => {
-    const stage = stageRef.current
-    if (!stage) return
-
-    let animationFrame: number | null = null
-    const update = () => {
-      if (animationFrame !== null) return
-      animationFrame = requestAnimationFrame(() => {
-        animationFrame = null
-        const width = stage.clientWidth
-        const height = stage.clientHeight
-        setViewportSize((current) => (
-          current.width === width && current.height === height
-            ? current
-            : { width, height }
-        ))
-      })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(stage)
-    return () => {
-      observer.disconnect()
-      if (animationFrame !== null) cancelAnimationFrame(animationFrame)
-    }
-  }, [])
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
     const rootWidth = rootRef.current?.clientWidth ?? 0
@@ -253,20 +221,9 @@ export function PresentationViewer({
 
   const presentationOutline = outlineCache?.viewer === viewer ? outlineCache.slides : []
 
-  const slideSize = useMemo(() => {
-    const padding = isPresenting ? 24 : 48
-    const availableWidth = Math.max(1, viewportSize.width - padding)
-    const availableHeight = Math.max(1, viewportSize.height - padding)
-    const fitWidth = Math.min(availableWidth, availableHeight * aspectRatio)
-    const fitHeight = fitWidth / aspectRatio
-    const scale = zoom / 100
-    return {
-      fitWidth,
-      fitHeight,
-      width: Math.max(1, Math.round(fitWidth * scale)),
-      height: Math.max(1, Math.round(fitHeight * scale)),
-    }
-  }, [aspectRatio, isPresenting, viewportSize.height, viewportSize.width, zoom])
+  const { slideSize, surfaceWidth, surfaceHeight } = usePresentationStageLayout({
+    stageRef, aspectRatio, isPresenting, zoom,
+  })
 
   useEffect(() => {
     setPageInput(String(currentSlide + 1))
@@ -621,19 +578,6 @@ export function PresentationViewer({
     setThumbnailPaneWidth,
   })
 
-  const onSidebarTabKeyDown = useCallback((event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    let nextView: SidebarView | null = null
-    if (event.key === 'ArrowLeft' || event.key === 'Home') nextView = 'outline'
-    else if (event.key === 'ArrowRight' || event.key === 'End') nextView = 'slides'
-    if (!nextView) return
-
-    event.preventDefault()
-    setSidebarView(nextView)
-    thumbnailPaneRef.current
-      ?.querySelector<HTMLButtonElement>(`[data-testid="presentation-${nextView}-tab"]`)
-      ?.focus()
-  }, [])
-
   useEffect(() => () => {
     thumbnailResizeCleanupRef.current?.()
   }, [])
@@ -739,12 +683,6 @@ export function PresentationViewer({
     advancePresentation()
   }
 
-  const surfaceInset = isPresenting ? 12 : 24
-  // clientWidth is integer-rounded while the flex track may be fractional. Keep
-  // the fitted surface just inside that track so a sub-pixel does not create a
-  // meaningless scrollbar at 100% zoom.
-  const surfaceWidth = Math.max(viewportSize.width - 2, slideSize.width + surfaceInset)
-  const surfaceHeight = Math.max(viewportSize.height - 2, slideSize.height + surfaceInset)
   const thumbnailPaneMaxWidth = getThumbnailPaneMaxWidth()
   const thumbnailPaneStyle = {
     width: thumbnailPaneWidth,
@@ -956,97 +894,11 @@ export function PresentationViewer({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {!isPresenting && showThumbnails ? (
           <>
-            <aside
-              ref={thumbnailPaneRef}
-              className="presentation-thumbnail-pane flex shrink-0 flex-col overflow-hidden bg-[#f5f5f5] dark:bg-[#191b1d]"
-              style={thumbnailPaneStyle}
-              aria-label={t('presentationViewer.thumbnails')}
-              data-testid="presentation-sidebar"
-            >
-              <div
-                className="presentation-sidebar-tabs"
-                role="tablist"
-                aria-label={`${t('presentationViewer.outlineTab')} / ${t('presentationViewer.slidesTab')}`}
-                data-testid="presentation-sidebar-tabs"
-              >
-                <button
-                  type="button"
-                  id="presentation-outline-tab"
-                  className="presentation-sidebar-tab"
-                  role="tab"
-                  aria-selected={sidebarView === 'outline'}
-                  aria-controls="presentation-outline-panel"
-                  tabIndex={sidebarView === 'outline' ? 0 : -1}
-                  data-testid="presentation-outline-tab"
-                  onClick={() => setSidebarView('outline')}
-                  onKeyDown={onSidebarTabKeyDown}
-                >
-                  {t('presentationViewer.outlineTab')}
-                </button>
-                <button
-                  type="button"
-                  id="presentation-slides-tab"
-                  className="presentation-sidebar-tab"
-                  role="tab"
-                  aria-selected={sidebarView === 'slides'}
-                  aria-controls="presentation-slides-panel"
-                  tabIndex={sidebarView === 'slides' ? 0 : -1}
-                  data-testid="presentation-slides-tab"
-                  onClick={() => setSidebarView('slides')}
-                  onKeyDown={onSidebarTabKeyDown}
-                >
-                  {t('presentationViewer.slidesTab')}
-                </button>
-              </div>
-
-              {sidebarView === 'slides' ? (
-                <div
-                  id="presentation-slides-panel"
-                  className="presentation-sidebar-panel py-1"
-                  role="tabpanel"
-                  aria-labelledby="presentation-slides-tab"
-                  data-testid="presentation-thumbnails"
-                >
-                  {viewer
-                    ? Array.from({ length: slideCount }, (_, index) => (
-                        <SlideThumbnail
-                          key={index}
-                          viewer={viewer}
-                          index={index}
-                          active={index === currentSlide}
-                          label={t('presentationViewer.slideLabel', { number: index + 1 })}
-                          aspectRatio={aspectRatio}
-                          onSelect={(next) => void goToSlide(next)}
-                        />
-                      ))
-                    : null}
-                </div>
-              ) : (
-                <div
-                  id="presentation-outline-panel"
-                  className="presentation-sidebar-panel presentation-outline-panel"
-                  role="tabpanel"
-                  aria-labelledby="presentation-outline-tab"
-                  data-testid="presentation-outline"
-                >
-                  {Array.from({ length: slideCount }, (_, index) => {
-                    const slide = presentationOutline[index]
-                    const fallbackTitle = t('presentationViewer.slideLabel', { number: index + 1 })
-                    return (
-                      <SlideOutlineItem
-                        key={index}
-                        index={index}
-                        active={index === currentSlide}
-                        title={slide?.title ?? ''}
-                        body={slide?.body ?? ''}
-                        fallbackTitle={fallbackTitle}
-                        onSelect={(next) => void goToSlide(next)}
-                      />
-                    )
-                  })}
-                </div>
-              )}
-            </aside>
+            <PresentationSlideNavigator
+              thumbnailPaneRef={thumbnailPaneRef} thumbnailPaneStyle={thumbnailPaneStyle}
+              sidebarView={sidebarView} setSidebarView={setSidebarView} presentationOutline={presentationOutline}
+              viewer={viewer} slideCount={slideCount} currentSlide={currentSlide} aspectRatio={aspectRatio} goToSlide={goToSlide}
+            />
             <div
               role="separator"
               aria-orientation="vertical"
