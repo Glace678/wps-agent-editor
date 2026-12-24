@@ -1,5 +1,6 @@
 import { expect, test, type Page } from './support/browser-acceptance'
 import path from 'node:path'
+import ExcelJS from 'exceljs'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 
@@ -41,9 +42,9 @@ const MODELED_COMMANDS = new Set([
   'agents_conversations_import_codex',
 ])
 
-async function installWordDesktopMock(page: Page): Promise<void> {
+async function installWordDesktopMock(page: Page, workbook: number[] | null = null): Promise<void> {
   const bytes = await createMinimalPagedDocx(3)
-  await page.addInitScript(({ fixtureBytes, modeled }) => {
+  await page.addInitScript(({ fixtureBytes, modeled, workbook }) => {
     const callbacks = new Map<number, (payload: unknown) => void>()
     let callbackId = 0
     const invocations: Array<{ command: string; args?: unknown; handled: boolean }> = []
@@ -71,7 +72,7 @@ async function installWordDesktopMock(page: Page): Promise<void> {
             mainDirectory: null,
             currentDirectory: null,
             recentDirectories: [],
-            openFiles: [{ path: '/mock/test.docx', grantId: 'word-grant' }],
+            openFiles: [{ path: '/mock/test.docx', grantId: 'word-grant' }, ...(workbook ? [{ path: '/mock/second.xlsx', grantId: 'sheet-grant' }] : [])],
             activeFile: '/mock/test.docx',
           }
         case 'files_session_save':
@@ -83,6 +84,8 @@ async function installWordDesktopMock(page: Page): Promise<void> {
         case 'providers_list':
         case 'documents_list_fonts': return []
         case 'providers_auth_status': return {}
+        case 'documents_read_file':
+        case 'documents_prepare_spreadsheet': return workbook ? Uint8Array.from(workbook) : null
         case 'documents_prepare_word':
           return encodeWae1({
             convertedFromLegacy: false,
@@ -100,7 +103,7 @@ async function installWordDesktopMock(page: Page): Promise<void> {
             size: fixtureBytes.length,
             modifiedAt: 1_788_825_600_000,
             createdAt: 1_788_825_600_000,
-            extension: 'docx',
+            extension: workbook && JSON.stringify(args).includes('second.xlsx') ? 'xlsx' : 'docx',
           }
         case 'agents_conversations_list':
         case 'agents_conversations_import_codex': return []
@@ -134,8 +137,37 @@ async function installWordDesktopMock(page: Page): Promise<void> {
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, { fixtureBytes: Array.from(bytes), modeled: [...MODELED_COMMANDS] })
+  }, { fixtureBytes: Array.from(bytes), modeled: [...MODELED_COMMANDS, ...(workbook ? ['documents_read_file', 'documents_prepare_spreadsheet'] : [])], workbook })
 }
+
+test('a cold editor switch unmounts Word before the spreadsheet engine is loaded', async ({ page }) => {
+  const workbook = new ExcelJS.Workbook()
+  workbook.addWorksheet('Open after Word').getCell('A1').value = 'independent sheet'
+  await installWordDesktopMock(page, Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())))
+  let releaseChunk!: () => void
+  const waitForChunk = new Promise<void>((resolve) => { releaseChunk = resolve })
+  let requested = false
+  await page.route(/\/editors\/ExcelEditor\.tsx(?:\?|$)/, async (route) => {
+    requested = true
+    await waitForChunk
+    await route.continue()
+  })
+  await page.goto('/')
+  const word = page.locator('.word-editor-panel')
+  await expect(word).toBeVisible()
+  // SuperDoc's editable host lives under document.body, outside its visible page.
+  await expect(page.locator('.ProseMirror[contenteditable="true"]').first()).toBeAttached({ timeout: 30_000 })
+  try {
+    await page.getByTestId('shell-document-tab-bar').getByText('second.xlsx', { exact: true }).click()
+    await expect.poll(() => requested).toBe(true)
+    // A hidden Word tree still has live external ruler and toolbar observers:
+    // wait for real teardown, not visibility:hidden / display:none.
+    await expect(word).toHaveCount(0)
+  } finally {
+    releaseChunk()
+  }
+  await expect(page.getByTestId('excel-editor-shell').locator('canvas').first()).toBeVisible()
+})
 
 test('Excel circular picker reconnects to rerendered Fortune controls', async ({ page }) => {
   await page.goto('/')

@@ -182,178 +182,168 @@ async function waitForWorksheetCanvas(page: Page) {
 
 test.describe('Excel worksheet clarity & in-place cell editor alignment', () => {
   for (const dpr of [1, 1.25, 1.5]) {
-    test(`dark mode DPR=${dpr}: opaque ClearType canvas, pixel snapping, and zero-shift cell editing`, async ({ browser, baseURL }) => {
-      test.setTimeout(e2eTestTimeout(60_000))
-      const context = await browser.newContext({
-        baseURL,
-        viewport: { width: 1280, height: 800 },
-        deviceScaleFactor: dpr,
-      })
-      const page = await context.newPage()
-      await installExcelDesktopMock(page, 'dark')
-      await page.goto('/')
-      await waitForWorksheetCanvas(page)
+    test.describe('DPR ' + dpr, () => {
+      test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: dpr })
+      test(`dark mode DPR=${dpr}: opaque ClearType canvas, pixel snapping, and zero-shift cell editing`, async ({ page }) => {
+        test.setTimeout(e2eTestTimeout(60_000))
+        await installExcelDesktopMock(page, 'dark')
+        await page.goto('/')
+        await waitForWorksheetCanvas(page)
 
-      const canvasInfo = await page.evaluate(() => {
-        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
-        if (!canvas) return null
-        const ctx = canvas.getContext('2d')
-        const rect = canvas.getBoundingClientRect()
-        const dprNow = window.devicePixelRatio || 1
-        return {
-          alpha: ctx?.getContextAttributes?.()?.alpha ?? null,
-          width: canvas.width,
-          height: canvas.height,
-          rectLeftDev: rect.left * dprNow,
-          rectTopDev: rect.top * dprNow,
-          rectWidthDev: rect.width * dprNow,
-          rectHeightDev: rect.height * dprNow,
-          darkClass: document.documentElement.classList.contains('dark'),
-        }
-      })
-
-      expect(canvasInfo).not.toBeNull()
-      expect(canvasInfo!.darkClass).toBe(true)
-      expect(canvasInfo!.alpha).toBe(false)
-      expect(Math.abs(canvasInfo!.rectWidthDev - canvasInfo!.width)).toBeLessThan(0.25)
-      expect(Math.abs(canvasInfo!.rectHeightDev - canvasInfo!.height)).toBeLessThan(0.25)
-      expect(Math.abs(canvasInfo!.rectLeftDev - Math.round(canvasInfo!.rectLeftDev))).toBeLessThan(0.1)
-      expect(Math.abs(canvasInfo!.rectTopDev - Math.round(canvasInfo!.rectTopDev))).toBeLessThan(0.1)
-
-      // Check ClearType subpixel rendering directly on an unselected dark-mode cell (B1 = "46")
-      const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
-      expect(cellArea).not.toBeNull()
-      const b1Clip = { x: cellArea!.x + 110, y: cellArea!.y + 1, width: 85, height: 20 }
-      const b1Png = await page.screenshot({ clip: b1Clip })
-      const b1Metrics = await measureGlyphBoxFromPng(page, b1Png, true, 1)
-      expect(b1Metrics.bottomY).toBeGreaterThan(b1Metrics.topY)
-      if (process.platform === 'win32') {
-        expect(b1Metrics.maxRB).toBeGreaterThan(40)
-        expect(b1Metrics.nonGrayCount).toBeGreaterThan(10)
-      }
-
-      // Verify in-place editing (zero upward lift) on A1 (default row) and A2/B2/C2/D2 (tall row)
-      const cellTargets = [
-        { name: 'A1-default-middle', clickX: 35, clickY: 10 },
-        { name: 'A2-tall-middle', clickX: 35, clickY: 42 },
-        { name: 'B2-tall-top', clickX: 145, clickY: 42 },
-        { name: 'C2-tall-bottom-center', clickX: 265, clickY: 42 },
-        { name: 'D2-tall-middle-right', clickX: 385, clickY: 42 },
-      ]
-
-      for (const target of cellTargets) {
-        await page.mouse.click(cellArea!.x + target.clickX, cellArea!.y + target.clickY)
-        await page.waitForTimeout(150)
-        const selBox = await page.locator('.excel-editor-shell #luckysheet-cell-selected').first().boundingBox()
-        expect(selBox).not.toBeNull()
-        const clip = {
-          x: Math.floor(selBox!.x),
-          y: Math.floor(selBox!.y),
-          width: Math.ceil(selBox!.width),
-          height: Math.ceil(selBox!.height),
-        }
-        const beforePng = await page.screenshot({ clip })
-        const beforeMetrics = await measureGlyphBoxFromPng(page, beforePng, true, Math.ceil(3 * dpr))
-
-        await page.mouse.dblclick(cellArea!.x + target.clickX, cellArea!.y + target.clickY)
-        await page.waitForTimeout(180)
-        const editorStyle = await page.evaluate(() => {
-          const inner = document.querySelector<HTMLElement>('.excel-editor-shell .luckysheet-input-box-inner')
-          const cs = inner ? getComputedStyle(inner) : null
-          return cs ? { display: cs.display, alignItems: cs.alignItems, fontFamily: cs.fontFamily, fontSize: cs.fontSize } : null
+        const canvasInfo = await page.evaluate(() => {
+          const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+          if (!canvas) return null
+          const ctx = canvas.getContext('2d')
+          const rect = canvas.getBoundingClientRect()
+          const dprNow = window.devicePixelRatio || 1
+          return {
+            alpha: ctx?.getContextAttributes?.()?.alpha ?? null,
+            width: canvas.width,
+            height: canvas.height,
+            rectLeftDev: rect.left * dprNow,
+            rectTopDev: rect.top * dprNow,
+            rectWidthDev: rect.width * dprNow,
+            rectHeightDev: rect.height * dprNow,
+            darkClass: document.documentElement.classList.contains('dark'),
+          }
         })
-        expect(editorStyle?.display).toBe('flex')
-        expect(editorStyle?.fontFamily.toLowerCase()).toContain('segoe ui')
 
-        const afterPng = await page.screenshot({ clip })
-        const afterMetrics = await measureGlyphBoxFromPng(page, afterPng, true, Math.ceil(3 * dpr))
+        expect(canvasInfo).not.toBeNull()
+        expect(canvasInfo!.darkClass).toBe(true)
+        expect(canvasInfo!.alpha).toBe(false)
+        expect(Math.abs(canvasInfo!.rectWidthDev - canvasInfo!.width)).toBeLessThan(0.25)
+        expect(Math.abs(canvasInfo!.rectHeightDev - canvasInfo!.height)).toBeLessThan(0.25)
+        expect(Math.abs(canvasInfo!.rectLeftDev - Math.round(canvasInfo!.rectLeftDev))).toBeLessThan(0.1)
+        expect(Math.abs(canvasInfo!.rectTopDev - Math.round(canvasInfo!.rectTopDev))).toBeLessThan(0.1)
 
-        expect(
-          Math.abs(afterMetrics.topY - beforeMetrics.topY),
-          `${target.name} (DPR=${dpr}) topY shifted: before=${beforeMetrics.topY} after=${afterMetrics.topY}`,
-        ).toBeLessThanOrEqual(Math.ceil(1.5 * dpr))
-        expect(
-          Math.abs(afterMetrics.centerY - beforeMetrics.centerY),
-          `${target.name} (DPR=${dpr}) centerY shifted: before=${beforeMetrics.centerY} after=${afterMetrics.centerY}`,
-        ).toBeLessThanOrEqual(Math.ceil(2.5 * dpr))
-        expect(
-          Math.abs(afterMetrics.leftX - beforeMetrics.leftX),
-          `${target.name} (DPR=${dpr}) leftX shifted: before=${beforeMetrics.leftX} after=${afterMetrics.leftX}`,
-        ).toBeLessThanOrEqual(Math.ceil(2 * dpr))
+        // Check ClearType subpixel rendering directly on an unselected dark-mode cell (B1 = "46")
+        const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
+        expect(cellArea).not.toBeNull()
+        const b1Clip = { x: cellArea!.x + 110, y: cellArea!.y + 1, width: 85, height: 20 }
+        const b1Png = await page.screenshot({ clip: b1Clip })
+        const b1Metrics = await measureGlyphBoxFromPng(page, b1Png, true, 1)
+        expect(b1Metrics.bottomY).toBeGreaterThan(b1Metrics.topY)
+        if (process.platform === 'win32') {
+          expect(b1Metrics.maxRB).toBeGreaterThan(40)
+          expect(b1Metrics.nonGrayCount).toBeGreaterThan(10)
+        }
 
-        await page.keyboard.press('Escape')
-        await page.waitForTimeout(100)
-      }
+        // Verify in-place editing (zero upward lift) on A1 (default row) and A2/B2/C2/D2 (tall row)
+        const cellTargets = [
+          { name: 'A1-default-middle', clickX: 35, clickY: 10 },
+          { name: 'A2-tall-middle', clickX: 35, clickY: 42 },
+          { name: 'B2-tall-top', clickX: 145, clickY: 42 },
+          { name: 'C2-tall-bottom-center', clickX: 265, clickY: 42 },
+          { name: 'D2-tall-middle-right', clickX: 385, clickY: 42 },
+        ]
 
-      await context.close()
+        for (const target of cellTargets) {
+          await page.mouse.click(cellArea!.x + target.clickX, cellArea!.y + target.clickY)
+          await page.waitForTimeout(150)
+          const selBox = await page.locator('.excel-editor-shell #luckysheet-cell-selected').first().boundingBox()
+          expect(selBox).not.toBeNull()
+          const clip = {
+            x: Math.floor(selBox!.x),
+            y: Math.floor(selBox!.y),
+            width: Math.ceil(selBox!.width),
+            height: Math.ceil(selBox!.height),
+          }
+          const beforePng = await page.screenshot({ clip })
+          const beforeMetrics = await measureGlyphBoxFromPng(page, beforePng, true, Math.ceil(3 * dpr))
+
+          await page.mouse.dblclick(cellArea!.x + target.clickX, cellArea!.y + target.clickY)
+          await page.waitForTimeout(180)
+          const editorStyle = await page.evaluate(() => {
+            const inner = document.querySelector<HTMLElement>('.excel-editor-shell .luckysheet-input-box-inner')
+            const cs = inner ? getComputedStyle(inner) : null
+            return cs ? { display: cs.display, alignItems: cs.alignItems, fontFamily: cs.fontFamily, fontSize: cs.fontSize } : null
+          })
+          expect(editorStyle?.display).toBe('flex')
+          expect(editorStyle?.fontFamily.toLowerCase()).toContain('segoe ui')
+
+          const afterPng = await page.screenshot({ clip })
+          const afterMetrics = await measureGlyphBoxFromPng(page, afterPng, true, Math.ceil(3 * dpr))
+
+          expect(
+            Math.abs(afterMetrics.topY - beforeMetrics.topY),
+            `${target.name} (DPR=${dpr}) topY shifted: before=${beforeMetrics.topY} after=${afterMetrics.topY}`,
+          ).toBeLessThanOrEqual(Math.ceil(1.5 * dpr))
+          expect(
+            Math.abs(afterMetrics.centerY - beforeMetrics.centerY),
+            `${target.name} (DPR=${dpr}) centerY shifted: before=${beforeMetrics.centerY} after=${afterMetrics.centerY}`,
+          ).toBeLessThanOrEqual(Math.ceil(2.5 * dpr))
+          expect(
+            Math.abs(afterMetrics.leftX - beforeMetrics.leftX),
+            `${target.name} (DPR=${dpr}) leftX shifted: before=${beforeMetrics.leftX} after=${afterMetrics.leftX}`,
+          ).toBeLessThanOrEqual(Math.ceil(2 * dpr))
+
+          await page.keyboard.press('Escape')
+          await page.waitForTimeout(100)
+        }
+      })
     })
   }
 
-  test('light mode DPR=1: opaque ClearType canvas keeps white gutters and matches custom font in editor', async ({ browser, baseURL }) => {
-    test.setTimeout(e2eTestTimeout(60_000))
-    const context = await browser.newContext({
-      baseURL,
-      viewport: { width: 1280, height: 800 },
-      deviceScaleFactor: 1,
-    })
-    const page = await context.newPage()
-    await installExcelDesktopMock(page, 'light')
-    await page.goto('/')
-    await waitForWorksheetCanvas(page)
+  test.describe('light display', () => {
+    test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 })
+    test('light mode DPR=1: opaque ClearType canvas keeps white gutters and matches custom font in editor', async ({ page }) => {
+      test.setTimeout(e2eTestTimeout(60_000))
+      await installExcelDesktopMock(page, 'light')
+      await page.goto('/')
+      await waitForWorksheetCanvas(page)
 
-    const lightCheck = await page.evaluate(() => {
-      const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
-      if (!canvas) return null
-      const ctx = canvas.getContext('2d')!
-      // Sample empty cell area near bottom-right of canvas (must be white, not black!)
-      const sample = ctx.getImageData(
-        Math.max(0, canvas.width - 40),
-        Math.max(0, canvas.height - 40),
-        1,
-        1,
-      ).data
-      return {
-        alpha: ctx.getContextAttributes?.()?.alpha ?? null,
-        darkClass: document.documentElement.classList.contains('dark'),
-        gutterRgb: [sample[0], sample[1], sample[2]],
+      const lightCheck = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+        if (!canvas) return null
+        const ctx = canvas.getContext('2d')!
+        // Sample empty cell area near bottom-right of canvas (must be white, not black!)
+        const sample = ctx.getImageData(
+          Math.max(0, canvas.width - 40),
+          Math.max(0, canvas.height - 40),
+          1,
+          1,
+        ).data
+        return {
+          alpha: ctx.getContextAttributes?.()?.alpha ?? null,
+          darkClass: document.documentElement.classList.contains('dark'),
+          gutterRgb: [sample[0], sample[1], sample[2]],
+        }
+      })
+      expect(lightCheck).not.toBeNull()
+      expect(lightCheck!.darkClass).toBe(false)
+      expect(lightCheck!.alpha).toBe(false)
+      expect(lightCheck!.gutterRgb[0]).toBeGreaterThan(240)
+      expect(lightCheck!.gutterRgb[1]).toBeGreaterThan(240)
+      expect(lightCheck!.gutterRgb[2]).toBeGreaterThan(240)
+
+      // Verify A3 (Consolas 13pt bold) keeps Consolas font and stays in-place on double-click
+      const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
+      expect(cellArea).not.toBeNull()
+      await page.mouse.click(cellArea!.x + 35, cellArea!.y + 84)
+      await page.waitForTimeout(150)
+      const selBox = await page.locator('.excel-editor-shell #luckysheet-cell-selected').first().boundingBox()
+      expect(selBox).not.toBeNull()
+      const clip = {
+        x: Math.floor(selBox!.x),
+        y: Math.floor(selBox!.y),
+        width: Math.ceil(selBox!.width),
+        height: Math.ceil(selBox!.height),
       }
+      const beforeMetrics = await measureGlyphBoxFromPng(page, await page.screenshot({ clip }), false, 3)
+
+      await page.mouse.dblclick(cellArea!.x + 35, cellArea!.y + 84)
+      await page.waitForTimeout(180)
+      const editorStyle = await page.evaluate(() => {
+        const inner = document.querySelector<HTMLElement>('.excel-editor-shell .luckysheet-input-box-inner')
+        const cs = inner ? getComputedStyle(inner) : null
+        return cs ? { fontFamily: cs.fontFamily, fontWeight: cs.fontWeight } : null
+      })
+      expect(editorStyle?.fontFamily.toLowerCase()).toContain('consolas')
+      expect(Number(editorStyle?.fontWeight)).toBeGreaterThanOrEqual(700)
+
+      const afterMetrics = await measureGlyphBoxFromPng(page, await page.screenshot({ clip }), false, 3)
+      expect(Math.abs(afterMetrics.topY - beforeMetrics.topY)).toBeLessThanOrEqual(2)
+      expect(Math.abs(afterMetrics.centerY - beforeMetrics.centerY)).toBeLessThanOrEqual(2)
     })
-    expect(lightCheck).not.toBeNull()
-    expect(lightCheck!.darkClass).toBe(false)
-    expect(lightCheck!.alpha).toBe(false)
-    expect(lightCheck!.gutterRgb[0]).toBeGreaterThan(240)
-    expect(lightCheck!.gutterRgb[1]).toBeGreaterThan(240)
-    expect(lightCheck!.gutterRgb[2]).toBeGreaterThan(240)
-
-    // Verify A3 (Consolas 13pt bold) keeps Consolas font and stays in-place on double-click
-    const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
-    expect(cellArea).not.toBeNull()
-    await page.mouse.click(cellArea!.x + 35, cellArea!.y + 84)
-    await page.waitForTimeout(150)
-    const selBox = await page.locator('.excel-editor-shell #luckysheet-cell-selected').first().boundingBox()
-    expect(selBox).not.toBeNull()
-    const clip = {
-      x: Math.floor(selBox!.x),
-      y: Math.floor(selBox!.y),
-      width: Math.ceil(selBox!.width),
-      height: Math.ceil(selBox!.height),
-    }
-    const beforeMetrics = await measureGlyphBoxFromPng(page, await page.screenshot({ clip }), false, 3)
-
-    await page.mouse.dblclick(cellArea!.x + 35, cellArea!.y + 84)
-    await page.waitForTimeout(180)
-    const editorStyle = await page.evaluate(() => {
-      const inner = document.querySelector<HTMLElement>('.excel-editor-shell .luckysheet-input-box-inner')
-      const cs = inner ? getComputedStyle(inner) : null
-      return cs ? { fontFamily: cs.fontFamily, fontWeight: cs.fontWeight } : null
-    })
-    expect(editorStyle?.fontFamily.toLowerCase()).toContain('consolas')
-    expect(Number(editorStyle?.fontWeight)).toBeGreaterThanOrEqual(700)
-
-    const afterMetrics = await measureGlyphBoxFromPng(page, await page.screenshot({ clip }), false, 3)
-    expect(Math.abs(afterMetrics.topY - beforeMetrics.topY)).toBeLessThanOrEqual(2)
-    expect(Math.abs(afterMetrics.centerY - beforeMetrics.centerY)).toBeLessThanOrEqual(2)
-
-    await context.close()
   })
 })

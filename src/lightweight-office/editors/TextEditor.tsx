@@ -24,7 +24,8 @@ import { NotepadCommandBar } from './NotepadCommandBar'
 import { NotepadSettingsPage } from './NotepadSettingsPage'
 import { applyLineEnding, countLines, decodeTextFile, encodingLabel, findTextMatches, getCursorPosition, getLineOffset, lineEndingLabel, replaceTextMatches, type FindOptions, type LineEnding, type TextEncoding } from './text-editor-utils'
 import { findMarkdownBodyRegions, findPlainTextBodyRegions, findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
-import { escapeNotepadLinkAttribute, escapeNotepadLinkText, isSafeNotepadLink } from './text-editor/escape'
+import { isSafeNotepadLink } from './text-editor/escape'
+import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
 import { fontStretchValue, spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
 import { renderNotepadMarkdown, serializeBodyRegionAtCaret, serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
@@ -1296,142 +1297,39 @@ export function TextEditor({
     const root = previewRef.current
     if (!root) return
 
-    const domSelection = window.getSelection()
-    if (!domSelection || domSelection.rangeCount === 0 || !rangeInsideRoot(root, domSelection.getRangeAt(0))) {
-      if (previewSelectionRef.current && rangeInsideRoot(root, previewSelectionRef.current)) {
-        domSelection?.removeAllRanges()
-        domSelection?.addRange(previewSelectionRef.current.cloneRange())
-      } else {
-        const firstRegion = root.querySelector<HTMLElement>('[data-notepad-markdown-region], [data-notepad-text-region]')
-        if (firstRegion) {
-          firstRegion.focus({ preventScroll: true })
-          const range = document.createRange()
-          range.selectNodeContents(firstRegion)
-          domSelection?.removeAllRanges()
-          domSelection?.addRange(range)
-        }
-      }
-    }
+    previewSelectionRef.current = formatPreview(root, previewSelectionRef.current, command, link, () => {
+      capturePreviewSelection()
 
-    // 记录格式化前的滚动位置与选区锚点，格式化后还原，
-    // 防止 execCommand 导致视口跳动（如 firstRegion.focus 误触发、行重排等）。
-    const restoreScrollTop = root.scrollTop
-    const restoreScrollLeft = root.scrollLeft
-    const restoreSelection = domSelection && domSelection.rangeCount > 0
-      ? domSelection.getRangeAt(0).cloneRange()
-      : (previewSelectionRef.current?.cloneRange() ?? null)
+      const currentSel = window.getSelection()
+      const anchor = currentSel?.anchorNode ? elementForNode(currentSel.anchorNode) : null
+      const cell = anchor?.closest?.('th, td') as HTMLTableCellElement | null
+      const markdownRegion = anchor?.closest?.('[data-notepad-markdown-region]') as HTMLElement | null
+        || root.querySelector<HTMLElement>('[data-notepad-markdown-region]')
 
-    if (command === 'bold') {
-      document.execCommand('bold')
-    } else if (command === 'italic') {
-      document.execCommand('italic')
-    } else if (command === 'strikethrough') {
-      document.execCommand('strikeThrough')
-    } else if (command === 'underline') {
-      document.execCommand('underline')
-    } else if (command === 'heading-1' || command === 'title') {
-      document.execCommand('formatBlock', false, '<h1>')
-    } else if (command === 'heading-2' || command === 'subtitle') {
-      document.execCommand('formatBlock', false, '<h2>')
-    } else if (command === 'heading-3' || command === 'heading') {
-      document.execCommand('formatBlock', false, '<h3>')
-    } else if (command === 'heading-4' || command === 'subheading') {
-      document.execCommand('formatBlock', false, '<h4>')
-    } else if (command === 'heading-5' || command === 'section') {
-      document.execCommand('formatBlock', false, '<h5>')
-    } else if (command === 'heading-6' || command === 'subsection') {
-      document.execCommand('formatBlock', false, '<h6>')
-    } else if (command === 'paragraph') {
-      document.execCommand('formatBlock', false, '<p>')
-    } else if (command === 'bullet-list') {
-      document.execCommand('insertUnorderedList')
-    } else if (command === 'number-list') {
-      document.execCommand('insertOrderedList')
-    } else if (command === 'increase-indent') {
-      document.execCommand('indent')
-    } else if (command === 'decrease-indent') {
-      document.execCommand('outdent')
-    } else if (command === 'clear-format') {
-      document.execCommand('removeFormat')
-    } else if (command === 'link') {
-      const url = link?.url.trim()
-      if (!url) return
-      // F11: defense in depth at the live-DOM insertion site too.
-      if (!isSafeNotepadLink(url)) return
-      const label = link?.text.trim() ?? ''
-      // execCommand targets the focused editable host; after the link dialog
-      // had focus, re-focus the region carrying the restored selection first.
-      const activeSelection = window.getSelection()
-      const activeRange = activeSelection && activeSelection.rangeCount > 0
-        && rangeInsideRoot(root, activeSelection.getRangeAt(0))
-        ? activeSelection.getRangeAt(0)
-        : null
-      const host = activeRange
-        ? elementForNode(activeRange.startContainer)?.closest<HTMLElement>('[contenteditable="true"]') ?? null
-        : null
-      if (host) host.focus({ preventScroll: true })
-      if (activeSelection && activeRange) {
-        activeSelection.removeAllRanges()
-        activeSelection.addRange(activeRange)
-      }
-      const selectedText = activeRange && !activeRange.collapsed ? activeRange.toString() : ''
-      if (selectedText && (!label || label === selectedText)) {
-        document.execCommand('createLink', false, url)
-      } else {
-        const anchorHtml
-          = `<a href="${escapeNotepadLinkAttribute(url)}">${escapeNotepadLinkText(label || selectedText || url)}</a>`
-        document.execCommand('insertHTML', false, anchorHtml)
-      }
-    }
-
-    capturePreviewSelection()
-
-    const currentSel = window.getSelection()
-    const anchor = currentSel?.anchorNode ? elementForNode(currentSel.anchorNode) : null
-    const cell = anchor?.closest?.('th, td') as HTMLTableCellElement | null
-    const markdownRegion = anchor?.closest?.('[data-notepad-markdown-region]') as HTMLElement | null
-      || root.querySelector<HTMLElement>('[data-notepad-markdown-region]')
-
-    if (documentType === 'markdown' && cell && root.contains(cell)) {
-      const table = cell.closest('table') as HTMLTableElement | null
-      if (table) syncMarkdownTableToSource(table)
-    } else if (documentType === 'markdown' && markdownRegion && root.contains(markdownRegion)) {
-      const regionIndex = Number.parseInt(
-        markdownRegion.getAttribute('data-notepad-markdown-region') ?? '0',
-        10,
-      )
-      if (Number.isInteger(regionIndex)) {
-        const next = replaceMarkdownBodyRegion(
-          textRef.current,
-          regionIndex,
-          serializeMarkdownBodyRegion(markdownRegion),
+      if (documentType === 'markdown' && cell && root.contains(cell)) {
+        const table = cell.closest('table') as HTMLTableElement | null
+        if (table) syncMarkdownTableToSource(table)
+      } else if (documentType === 'markdown' && markdownRegion && root.contains(markdownRegion)) {
+        const regionIndex = Number.parseInt(
+          markdownRegion.getAttribute('data-notepad-markdown-region') ?? '0',
+          10,
         )
-        if (next !== textRef.current) {
-          livePreviewSourceRef.current = next
-          lastPreviewShellRef.current = stripTableRegions(next)
-          applyText(next, selectionRef.current.start, selectionRef.current.end, true)
+        if (Number.isInteger(regionIndex)) {
+          const next = replaceMarkdownBodyRegion(
+            textRef.current,
+            regionIndex,
+            serializeMarkdownBodyRegion(markdownRegion),
+          )
+          if (next !== textRef.current) {
+            livePreviewSourceRef.current = next
+            lastPreviewShellRef.current = stripTableRegions(next)
+            applyText(next, selectionRef.current.start, selectionRef.current.end, true)
+          }
         }
+      } else if (documentType === 'plain') {
+        syncPlainPreviewToSource(true)
       }
-    } else if (documentType === 'plain') {
-      syncPlainPreviewToSource(true)
-    }
-
-    // 格式化操作结束后恢复滚动位置与选区锚点，
-    // 避免 execCommand / DOM 变动造成视口跳动或选区丢失。
-    if (restoreSelection && root.contains(restoreSelection.startContainer)) {
-      try {
-        const sel = window.getSelection()
-        if (sel) {
-          sel.removeAllRanges()
-          sel.addRange(restoreSelection)
-        }
-      } catch {
-        /* 选区范围可能因 DOM 变动失效，忽略 */
-      }
-    }
-    root.scrollTop = restoreScrollTop
-    root.scrollLeft = restoreScrollLeft
-    previewSelectionRef.current = restoreSelection
+    })
   }, [
     applyText,
     capturePreviewSelection,
@@ -1447,22 +1345,7 @@ export function TextEditor({
       const nextBreak = textRef.current.indexOf('\n', range.end)
       const lineEnd = nextBreak < 0 ? textRef.current.length : nextBreak
       const lines = textRef.current.slice(lineStart, lineEnd).split('\n')
-      const transformed = lines.map((line, index) => {
-        const plain = line.replace(/^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|- \[[ xX]\]\s+)/, '')
-        if (command === 'heading-1' || command === 'title') return `# ${plain}`
-        if (command === 'heading-2' || command === 'subtitle') return `## ${plain}`
-        if (command === 'heading-3' || command === 'heading') return `### ${plain}`
-        if (command === 'heading-4' || command === 'subheading') return `#### ${plain}`
-        if (command === 'heading-5' || command === 'section') return `##### ${plain}`
-        if (command === 'heading-6' || command === 'subsection') return `###### ${plain}`
-        if (command === 'paragraph') return plain
-        if (command === 'bullet-list') return `- ${plain}`
-        if (command === 'number-list') return `${index + 1}. ${plain}`
-        if (command === 'increase-indent') return `  ${line}`
-        if (command === 'decrease-indent') return line.replace(/^(?: {1,2}|\t)/, '')
-        if (command === 'check-list') return `- [ ] ${plain}`
-        return plain
-      }).join('\n')
+      const transformed = lines.map((line, index) => formatMarkdownLine(command, line, index)).join('\n')
       const next = textRef.current.slice(0, lineStart) + transformed + textRef.current.slice(lineEnd)
       applyText(next, lineStart, lineStart + transformed.length, true)
       focusSelection(lineStart, lineStart + transformed.length)
@@ -1525,8 +1408,7 @@ export function TextEditor({
         const range = currentSelection()
         if (range.start === range.end) return
         const selected = textRef.current.slice(range.start, range.end)
-        const cleared = selected
-          .replace(/^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|- \[[ xX]\]\s+)/gm, '')
+        const cleared = stripMarkdownLinePrefix(selected)
           .replace(/(\*\*|~~|__)(.*?)\1/g, '$2')
           .replace(/([*_])(.*?)\1/g, '$2')
           .replace(/\[([^\]]+)]\([^)]+\)/g, '$1')

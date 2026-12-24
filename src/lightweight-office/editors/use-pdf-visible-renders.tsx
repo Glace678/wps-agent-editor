@@ -114,12 +114,14 @@ export function usePdfVisibleRenders({
         rotation,
         sequence,
       })
+      // The success and failure paths must agree on ownership. In particular
+      // an unmounted worker cannot report an error for the replacement view.
+      const ownsRequest = () => clientRef.current === client
+        && renderEpochRef.current === epoch
+        && inFlightRendersRef.current.get(pageIndex)?.sequence === sequence
       void client.render(pageIndex, requiredWidth, rotation)
         .then((result) => {
-          if (renderEpochRef.current !== epoch || clientRef.current !== client) return
-          // Only the latest request for this page may commit, and only while
-          // the page is still on screen.
-          if (inFlightRendersRef.current.get(pageIndex)?.sequence !== sequence) return
+          if (!ownsRequest()) return
           if (!renderTargetsRef.current.has(pageIndex)) {
             inFlightRendersRef.current.delete(pageIndex)
             return
@@ -137,10 +139,11 @@ export function usePdfVisibleRenders({
           setRenderRevision((value) => value + 1)
         })
         .catch((cause) => {
-          if (inFlightRendersRef.current.get(pageIndex)?.sequence === sequence) {
-            inFlightRendersRef.current.delete(pageIndex)
+          if (!ownsRequest()) return
+          inFlightRendersRef.current.delete(pageIndex)
+          if (renderTargetsRef.current.has(pageIndex)) {
+            console.error('[PdfViewer] page render failed:', pageIndex + 1, cause)
           }
-          console.error('[PdfViewer] page render failed:', pageIndex + 1, cause)
         })
     }
   }, [devicePixelRatio, displayWidth, pages.length, renderDispatchTick, renderTargets, rotation])

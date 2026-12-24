@@ -769,7 +769,9 @@ export function LightweightDocumentEditor() {
             testId="shell-document-tab-bar"
           />
         )}
-        <Fragment key={editorReset}>{renderContent()}</Fragment>
+        {/* Distinct editor engines own distinct DOM and observer lifetimes.
+            Do not hide the previous engine inside a reused, suspended boundary. */}
+        <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
       </div>
       {shortcutSettingsOpen && (
         <ShortcutSettingsModal onClose={() => setShortcutSettingsOpen(false)} />

@@ -454,7 +454,11 @@ export function PdfViewer({
               documentBridge.setPdf(text, filePath)
             }
           })
-          .catch((cause) => console.warn('[PdfViewer] text extraction failed:', cause))
+          .catch((cause) => {
+            if (documentGenerationRef.current === generation && clientRef.current === client) {
+              console.warn('[PdfViewer] text extraction failed:', cause)
+            }
+          })
       }, 750)
     }
 

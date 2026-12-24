@@ -105,7 +105,7 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
         }
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
-      if (command === 'agents_list' || command === 'providers_list' || command === 'documents_list_fonts') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -170,7 +170,7 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
         }
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
-      if (command === 'agents_list' || command === 'providers_list' || command === 'documents_list_fonts') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -533,7 +533,7 @@ test('MuPDF worker replaces body text via redaction and restores it through undo
         return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
-      if (command === 'agents_list' || command === 'providers_list' || command === 'documents_list_fonts') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -687,7 +687,7 @@ test('MuPDF worker erases a body line when the replacement text is empty', async
         return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
-      if (command === 'agents_list' || command === 'providers_list' || command === 'documents_list_fonts') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null

@@ -173,6 +173,45 @@ async function documentSwitches() {
   documentBridge.clear()
 }
 
+async function formattingStaysInsideItsDocument() {
+  const { formatPreview, formatMarkdownLine, headingLevel, stripMarkdownLinePrefix } = await import('../src/lightweight-office/editors/text-editor/preview-format.ts')
+  assert.deepEqual(['heading-1', 'subtitle', 'heading-6', 'anything'].map(headingLevel), [1, 2, 6, 0])
+  assert.equal(formatMarkdownLine('heading-3', '- [ ] one', 0), '### one')
+  assert.equal(formatMarkdownLine('number-list', '- [X] two', 3), '4. two')
+  assert.equal(stripMarkdownLinePrefix('## header\n- [x] done\n4. four'), 'header\ndone\nfour')
+  const dom = new JSDOM('<section id="mine"></section><section id="other" contenteditable="true">other document</section>')
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'Element')
+  Object.defineProperty(globalThis, 'Element', { value: dom.window.Element, configurable: true })
+  try {
+    const doc = dom.window.document, root = doc.getElementById('mine'), selection = doc.getSelection()
+    const other = doc.getElementById('other')
+    const foreign = doc.createRange(); foreign.selectNodeContents(other)
+    selection.addRange(foreign)
+    const native = []
+    doc.execCommand = (cmd, _ui, arg) => { native.push([cmd, arg, selection.toString()]); return true }
+    assert.equal(formatPreview(root, foreign, 'bold', undefined, () => assert.fail('no owned selection')), null)
+    assert.deepEqual(native, [])
+    assert.equal(selection.toString(), 'other document')
+    root.innerHTML = '<p data-notepad-text-region contenteditable="true">my document</p>'
+    let commits = 0
+    const range = formatPreview(root, null, 'section', undefined, () => commits++)
+    assert.deepEqual(native.pop(), ['formatBlock', '<h5>', 'my document'])
+    assert.equal(commits, 1)
+    assert.equal(range.toString(), 'my document')
+    const url = 'https://example.invalid/part?a=1&b=2'
+    formatPreview(root, range, 'link', { url, text: '<literal & label>' }, () => commits++)
+    const [command, markup] = native.pop()
+    const check = doc.createElement('template'); check.innerHTML = markup
+    assert.equal(command, 'insertHTML'); assert.equal(check.content.firstChild.textContent, '<literal & label>')
+    assert.equal(check.content.firstChild.getAttribute('href'), url)
+    assert.equal(other.textContent, 'other document')
+  } finally {
+    if (before) Object.defineProperty(globalThis, 'Element', before)
+    else delete globalThis.Element
+    dom.window.close()
+  }
+}
+
 function tableInsertion() {
   const dom = new JSDOM('<table data-notepad-table-index="4" data-user-id="u"><thead><tr><th colspan="3">h</th></tr></thead><tbody><tr><td rowspan="2" colspan="2">a</td><td>b</td></tr><tr><td>c</td></tr><tr><td>d</td><td>e</td><td>f</td></tr></tbody></table>')
   const names = ['document','HTMLTableSectionElement','HTMLTableRowElement','HTMLTableColElement','HTMLElement','Node']
@@ -297,6 +336,60 @@ async function unchangedChatHistoryStaysCold() {
   }
 }
 
+async function staleRenderCannotDeleteOrBlameTheCurrentPdf() {
+  const { usePdfVisibleRenders } = await import('../src/lightweight-office/editors/use-pdf-visible-renders.tsx')
+  const dom = new JSDOM('<div id="host"></div>', { url: 'http://localhost/' })
+  const env = { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true }
+  const old = Object.entries(env).map(([key, value]) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, previous]
+  })
+  const originalError = console.error, errors = []
+  let root
+  try {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(document.querySelector('#host'))
+    console.error = (...args) => {
+      if (args[0] === '[PdfViewer] page render failed:') errors.push(args[2])
+      else originalError(...args)
+    }
+    const first = Promise.withResolvers(), next = Promise.withResolvers()
+    const ref = (current) => ({ current })
+    const shared = {
+      clientRef: ref({ render: () => first.promise }), pages: [{ index: 0 }], renderTargets: [0],
+      renderTargetsRef: ref(new Set()), prevRenderConfigRef: ref({}), displayWidth: 256, rotation: 0,
+      renderEpochRef: ref(0), inFlightRendersRef: ref(new Map()), renderedPagesRef: ref(new Map()),
+      setRenderRevision() {}, devicePixelRatio: 1, forcedRerenderRef: ref(new Set()), renderSequenceRef: ref(new Map()),
+    }
+    function View({ tick }) { usePdfVisibleRenders({ ...shared, renderDispatchTick: tick }); return null }
+    await act(() => root.render(createElement(View, { tick: 1 })))
+    assert.equal(shared.inFlightRendersRef.current.size, 1)
+    shared.renderEpochRef.current++
+    shared.inFlightRendersRef.current.clear()
+    shared.clientRef.current = { render: () => next.promise }
+    await act(() => root.render(createElement(View, { tick: 2 })))
+    const newSlot = shared.inFlightRendersRef.current.get(0)
+    assert.ok(newSlot)
+    await act(async () => { first.reject(new Error('old worker closed')); await Promise.resolve() })
+    assert.equal(shared.inFlightRendersRef.current.get(0), newSlot)
+    assert.deepEqual(errors, [])
+    const realError = new Error('current bitmap failed')
+    await act(async () => { next.reject(realError); await Promise.resolve() })
+    assert.deepEqual(errors, [realError])
+    assert.equal(shared.inFlightRendersRef.current.size, 0)
+  } finally {
+    console.error = originalError
+    if (root) { const { act } = await import('react'); await act(() => root.unmount()) }
+    for (const [key, desc] of old) {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    dom.window.close()
+  }
+}
+
 async function openedDocumentSurvivesRecentRefresh() {
   const { desktopApi } = await import('../src/platform/desktop.ts')
   const { configureTauriBindings } = await import('../src/platform/transport.ts')
@@ -351,7 +444,9 @@ imageHeadersAndLayout()
 await latePdfWrites()
 scopedStreams()
 await documentSwitches()
+await formattingStaysInsideItsDocument()
 tableInsertion()
 await unchangedChatHistoryStaysCold()
 await fontAcksBelongToTheirWorker()
+await staleRenderCannotDeleteOrBlameTheCurrentPdf()
 console.log('Editor state, persistence and lifecycle regressions passed')

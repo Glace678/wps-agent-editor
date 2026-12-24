@@ -290,3 +290,53 @@ Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全�
 - 固定 6dc2f89、树 75249f6168、本机 QA exe SHA256 5a23479189da9e5ca2feb108f43f3b8b1f526e3b5e9834826163375ee976bcac；原生 13/13，另有 1 条完整记录，不删除异常。
 
 未创建 PR，未改动 main；跨平台的 GitHub Actions 工件、签名、实际设备分别记账。
+
+## C12：原生冷切换、真实落盘、全页面诊断（候选检查点）
+
+**首次切换 Word → Excel。** 固定 C10 独立 QA EXE 的 SHA256 为 5a23479189da9e5ca2feb108f43f3b8b1f526e3b5e9834826163375ee976bcac；结构一次 41/41，13 项原生操作完成，但有一条 ResizeObserver 错误，严格探针退出 2。C11 连续真实编辑并保存 Word、再切 Excel，4 对操作完成，首对仍有同一诊断。定向采集发现旧 Word 工具栏、页尺和编辑面板在加载另一个引擎时收到 0×0 几何。确定性的真实 Edge 回归暂停 Excel 的冷加载：旧 Word DOM 在 5 秒后仍有 1 个实例（应为 0）；按编辑器类型隔离 React Suspense 生命周期后，同一断言通过，且实际表格可见。没有修改 ClearType、Word 缩放策略或过滤观察器错误。
+
+**PDF 生命周期。** 当前 worker、几何代次、页请求三者共同拥有渲染结果；同一规则适用于失败和成功。已销毁 worker 的迟到拒绝不再误删新页请求或发假警报，现役请求的错误仍上报。React 真实挂载测试分别使旧、新请求失败，验证两种行为。PDF 测试夹具按真实协议返回会话列表；此前 9 个用例均有夹具诊断。9 个编辑、撤销、重开及字体基线场景本次 9/9，全部四类浏览器信号为零。
+
+**浏览器证据。** 此前 Excel 4 个明暗/DPR 用例已在真实页面完成像素断言，却只监测了另一个默认空页的诊断。现通过 Playwright 自身的被测页面设定对应 DPR/尺寸，不改像素阈值；暗色 1/1.25/1.5 和浅色 1 共 4/4，实际表格页每项 pageerror、console.error、失败请求、HTTP 错误均为 0。全套用例一律执行四项零容忍门禁，模拟保存失败仍须由界面正常处理。
+
+**记事本。** 从主组件提取格式化命令、标题/清单前缀和选区所有权处理；另一个文档的选区不能被空预览误格式化。修正复选清单改标题意外保留方括号标记、格式化后恢复外部选区；链接继续检查允许协议，以 DOM 属性和文本生成。新增标题别名与 1–6 级、复选标记、跨文档选区和特殊文字链接往返测试。主文件从基线 3097 行到当前 2366 行，不声称已成为小文件。
+
+**真实 Windows 候选，不是签名生产发行或多平台实机。** 以下不注入桌面 IPC、不替换 ResizeObserver，只用 QA 程序、七份合成文件。十五步完成、严格探针退出 0。Word、PPTX、TXT、Markdown 均从磁盘核查；Excel A1 经独立 ExcelJS 重新读盘确认 NativeSheet42，PDF 经独立 MuPDF 重新打开最终磁盘文件查得 Native PDF written 42。旧固定 C10 与当前候选不拼作一次运行。
+
+|原生步骤|实际用时（ms）|
+|---|---:|
+|01-workspace|321|
+|02-native-text-save|2513|
+|03-native-presentation-navigation|3260|
+|04-native-presentation-edit-save|760|
+|06-native-markdown|807|
+|07-native-code-run|7199|
+|08-native-code-debug|744|
+|09-native-word|12586|
+|09b-native-word-save|1256|
+|10-native-excel|2766|
+|10b-native-excel-edit-save|739|
+|11-native-pdf|1701|
+|11b-native-pdf-text|98|
+|11c-native-pdf-edit-save|1753|
+|12-native-menus|374|
+
+**错误本地化与平台条件。** 用 TypeScript AST 精确读取每个 errors 对象（不以全文查词替代），将 Rust 114 个错误码与 ar/de/en/es/fr/ja/pt/ru/zh-CN 逐一比对：1,026 个非空翻译，缺失、重复、多余均 0。真实 Edge 九语言菜单验证阿语文档方向 RTL、其他八个语言 LTR。
+
+更新模块逐处登记 Windows/Unix/macOS/Linux 条件（包含测试）共 121 个位置。三系统的 query_process_identity(pid: u32) → AppResult<ProcessIdentity> 和 terminate_process_tree_if_same(expected: &ProcessIdentity) → AppResult<()> 签名一致。下表为源级核对，不等同于在所有六个目标编译或实机运行。
+
+|源码模块|条件位置|核对重点|
+|---|---:|---|
+|src-tauri/src/update_health.rs|36|平台模块/导入、Windows 句柄及互斥查询入口|
+|src-tauri/src/update_health/guardian.rs|7|脱离终端与平台识别|
+|src-tauri/src/update_health/linux_processes.rs|15|pidfd 与旧内核路径|
+|src-tauri/src/update_health/macos_processes.rs|6|原生进程身份和子树查询|
+|src-tauri/src/update_health/payload_files.rs|10|权限及符号链接元数据|
+|src-tauri/src/update_health/platform_metadata.rs|7|Windows 安装登记与其他平台|
+|src-tauri/src/update_health/process_identity.rs|4|系统身份与引导 ID|
+|src-tauri/src/update_health/rollback.rs|2|按系统选择恢复入口|
+|src-tauri/src/update_health/storage_lock.rs|15|平台文件打开/锁与权限|
+|src-tauri/src/update_health/tests.rs|9|Windows 专属进程夹具|
+|src-tauri/src/update_health/windows_processes.rs|10|句柄、创建时间、进程退出|
+
+云电脑的 Rust std 仅安装 x86_64-pc-windows-gnu；不因此声称 Windows ARM、macOS 双架构或 Linux ARM 的官方 CI、签名或设备验收。待这次提交固定后，另行登记原始 21 项门禁，不以先前或局部测试替代。

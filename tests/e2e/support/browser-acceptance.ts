@@ -5,13 +5,6 @@ import {
 
 export { expect, type Page }
 
-const strictWorkspaceFlows = new Set([
-  'Excel circular picker reconnects to rerendered Fortune controls',
-  'Word color picker installs palette, custom wheel, and reset behavior',
-  'starts with the typed desktop bridge and renders the workspace',
-  'switches language and theme without loading an editor eagerly',
-  'opens every application menu in every supported language',
-])
 type Signal = 'pageError' | 'consoleError' | 'requestFailed' | 'httpError'
 type Totals = Record<Signal, number>
 
@@ -48,16 +41,13 @@ export const test = base.extend<{ runtimeSignals: Totals }>({
       await use(totals)
     } finally {
       page.off('pageerror', onPage).off('console', onConsole).off('requestfailed', onRequest).off('response', onResponse)
-      const strict = strictWorkspaceFlows.has(info.title)
       const path = info.outputPath('runtime-signals.json')
       await mkdir(info.outputDir, { recursive: true })
-      await writeFile(path, JSON.stringify({ test: info.title, strict, totals, sample }, null, 2))
+      await writeFile(path, JSON.stringify({ test: info.title, strict: true, totals, sample }, null, 2))
       await info.attach('runtime-signals', { path, contentType: 'application/json' })
-      // Ordinary desktop and web-preview journeys deliberately induce no errors.
-      // Other scenarios may intentionally reject a save/IPC operation: keep
-      // those records intact for diagnosis, but never allow a renderer crash.
-      expect(totals.pageError, JSON.stringify(sample)).toBe(0)
-      if (strict) expect(totals, JSON.stringify(sample)).toEqual({
+      // A negative test should verify a handled user-facing failure, not
+      // buy a blanket exemption from unexpected browser or transport errors.
+      expect(totals, JSON.stringify(sample)).toEqual({
         pageError: 0, consoleError: 0, requestFailed: 0, httpError: 0,
       })
     }
