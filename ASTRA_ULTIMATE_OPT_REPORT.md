@@ -340,3 +340,37 @@ Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全�
 |src-tauri/src/update_health/windows_processes.rs|10|句柄、创建时间、进程退出|
 
 云电脑的 Rust std 仅安装 x86_64-pc-windows-gnu；不因此声称 Windows ARM、macOS 双架构或 Linux ARM 的官方 CI、签名或设备验收。待这次提交固定后，另行登记原始 21 项门禁，不以先前或局部测试替代。
+
+## C13：固定候选的逐命令实证
+
+这一节只绑定实际运行过的 Git 提交 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2（tree 3110f939abc29deb100ea7a76a0936af1bf6e456），不把前一版、预提交测试或不同操作系统的结果并成一次验收。逐步时间、退出码、截图哈希和独立诊断见 [Windows 验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
+
+原始 21 项中当前明确退出 0：19/21；非零编号：无；未收到正式退出记录：[19, 20]。
+
+|原始序号|门禁|退出码|实耗（秒）|
+|---:|---|---:|---:|
+|1|engine-patches|0|0.78|
+|2|version|0|0.09|
+|3|sensitive|0|2.89|
+|4|release-contract|0|9.75|
+|5|audit-full|0|2.23|
+|6|audit-production|0|2.08|
+|7|associations|0|0.14|
+|8|i18n|0|7.7|
+|9|providers|0|26.5|
+|10|generated|0|69.12|
+|11|wiring|0|0.91|
+|12|typecheck|0|20.14|
+|13|structural|0|21.78|
+|14|web-canaries|0|197.72|
+|15|sidecar|0|0.73|
+|16|build|0|253.3|
+|17|bundle-inputs|0|2.48|
+|18|fmt|0|11.12|
+|21|e2e|0|182.39|
+
+已留存 51 条浏览器单测诊断记录；各项普通交互的真实页面错误、控制台错误、失败请求、HTTP 错误均按独立计数表列示。
+
+固定该 SHA 的原生二进制复测仍在排队或执行；不以预提交 15/15 代替。
+
+以上为本机证据。未据此宣称官方 GitHub 六平台工件、签名发行、六台实体机或默认分支的验收。
