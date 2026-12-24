@@ -39,10 +39,10 @@ opencode-interrupted-thinking.txt | 70395
 package.json | 7664
 patches/@aiden0z+pptx-renderer+1.2.4.patch | 252920
 patches/@fortune-sheet+react+1.0.4.patch | 29505
-patches/superdoc+1.44.0.patch | 3789433
+patches/superdoc+1.44.0.patch | 3790174
 playwright.config.ts | 1514
 postcss.config.js | 86
-scripts/check-engine-patches.mjs | 5075
+scripts/check-engine-patches.mjs | 5225
 scripts/check-i18n.ts | 22680
 scripts/check-provider-logos.mjs | 5524
 scripts/check-provider-model-filter.ts | 1217

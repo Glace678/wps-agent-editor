@@ -89,14 +89,15 @@ for (const name of wordAppChunks) {
   const source = readText(path.join(chunksDir, name))
   check(
     source.includes('getWpsPiniaDescriptor(queue[i])') && source.includes('Do not retain a closed editor')
-      && source.includes('if (activePinia === pinia) setActivePinia(undefined);'),
+      && source.includes('if (activePinia === pinia) setActivePinia(undefined);')
+      && source.includes('disposeWpsOwnedPinia(pinia);') && source.includes('pinia._a = null;'),
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
 }
 const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))
 check(
   standaloneWord.includes('getWpsPiniaDescriptor') && standaloneWord.includes('reset(){this.#e?.dispose(),')
-    && standaloneWord.includes('rDn(UQ)'),
+    && standaloneWord.includes('rDn(UQ)') && standaloneWord.includes('disposeWpsOwnedPinia(n)'),
   'SuperDoc standalone distribution lacks closed-app or painter cleanup',
 )
 
