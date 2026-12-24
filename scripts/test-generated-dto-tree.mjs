@@ -57,3 +57,13 @@ try {
 } finally {
   await rm(temp, { recursive: true, force: true })
 }
+
+
+const { selectSidecarTarget } = await import('./prepare-esbuild-sidecar.mjs')
+const winMsvc = 'x86_64-pc-windows-msvc'
+const winGnu = 'x86_64-pc-windows-gnu'
+assert.equal(selectSidecarTarget(undefined, undefined, '1.92.0-' + winGnu, winMsvc), winGnu)
+assert.equal(selectSidecarTarget(undefined, undefined, 'stable', winMsvc), winMsvc)
+assert.equal(selectSidecarTarget(undefined, winGnu, undefined, winMsvc), winGnu)
+assert.equal(selectSidecarTarget('aarch64-apple-darwin', winGnu, 'stable', winMsvc), 'aarch64-apple-darwin')
+assert.equal(selectSidecarTarget(undefined, undefined, 'stable', 'aarch64-unknown-linux-gnu'), 'aarch64-unknown-linux-gnu')

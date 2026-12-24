@@ -156,6 +156,20 @@ export function findTextMatches(
   options: FindOptions,
 ): TextMatch[] {
   if (!query) return []
+  // No offset map is necessary when the original UTF-16 offsets are unchanged.
+  // Keep the Unicode case-expansion path below for text such as U+0130.
+  if (options.matchCase || /^[\x00-\x7f]*$/.test(text)) {
+    const haystack = options.matchCase ? text : text.toLocaleLowerCase()
+    const needle = options.matchCase ? query : query.toLocaleLowerCase()
+    const matches: TextMatch[] = []
+    let start = haystack.indexOf(needle)
+    while (start >= 0) {
+      const end = start + needle.length
+      matches.push({ start, end })
+      start = haystack.indexOf(needle, end)
+    }
+    return matches
+  }
 
   // When case-folding, toLocaleLowerCase can change the string length
   // (e.g. U+0130 -> two code units), so an index into the folded string does not
@@ -167,14 +181,14 @@ export function findTextMatches(
   while (cursor < text.length) {
     const codePointLength = text.codePointAt(cursor)! > 0xffff ? 2 : 1
     const codePoint = text.slice(cursor, cursor + codePointLength)
-    const folded = options.matchCase ? codePoint : codePoint.toLocaleLowerCase()
+    const folded = codePoint.toLocaleLowerCase()
     for (let unit = 0; unit < folded.length; unit += 1) {
       foldedToOriginal.push(cursor)
       haystack += folded[unit]
     }
     cursor += codePointLength
   }
-  const needle = options.matchCase ? query : query.toLocaleLowerCase()
+  const needle = query.toLocaleLowerCase()
   const matches: TextMatch[] = []
   let from = 0
 
@@ -189,6 +203,17 @@ export function findTextMatches(
   }
 
   return matches
+}
+
+export function replaceTextMatches(text: string, matches: readonly TextMatch[], replacement: string): string {
+  const chunks: string[] = []
+  let cursor = 0
+  for (const { start, end } of matches) {
+    chunks.push(text.slice(cursor, start), replacement)
+    cursor = end
+  }
+  chunks.push(text.slice(cursor))
+  return chunks.join('')
 }
 
 export function countLines(text: string): number {

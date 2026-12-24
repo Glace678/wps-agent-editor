@@ -14,6 +14,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const targets = {
   'i686-pc-windows-msvc': { package: 'win32-ia32', executable: 'esbuild.exe' },
   'x86_64-pc-windows-msvc': { package: 'win32-x64', executable: 'esbuild.exe' },
+  'x86_64-pc-windows-gnu': { package: 'win32-x64', executable: 'esbuild.exe' },
   'aarch64-pc-windows-msvc': { package: 'win32-arm64', executable: 'esbuild.exe' },
   'x86_64-apple-darwin': { package: 'darwin-x64', executable: 'bin/esbuild' },
   'aarch64-apple-darwin': { package: 'darwin-arm64', executable: 'bin/esbuild' },
@@ -34,9 +35,20 @@ function hostTarget() {
   throw new Error(`Unsupported esbuild sidecar host: ${process.platform}-${process.arch}`)
 }
 
+// The esbuild program for native Windows x64 is the same Go binary on both
+// Rust ABIs, but Tauri requires a filename matching its actual target triple.
+export function selectSidecarTarget(requested, cargoTarget, toolchain, host) {
+  if (requested) return requested
+  if (cargoTarget) return cargoTarget
+  if (host === 'x86_64-pc-windows-msvc' && /(?:^|-)x86_64-pc-windows-gnu$/.test(toolchain ?? '')) {
+    return 'x86_64-pc-windows-gnu'
+  }
+  return host
+}
+
 function canExecuteTarget(target) {
   const host = hostTarget()
-  if (target === host) return true
+  if (targets[target]?.package === targets[host]?.package) return true
   // x64 Windows can execute the 32-bit Windows sidecar through WoW64. Other
   // foreign architectures require a native runner (or an emulator), so the
   // package/version checks below are intentionally file-based there.
@@ -183,7 +195,10 @@ async function cpToStableTemp(source, name) {
 }
 
 export async function ensureEsbuildSidecar({ target: requestedTarget, silent = false } = {}) {
-  const target = requestedTarget ?? argument('--target') ?? hostTarget()
+  const target = selectSidecarTarget(
+    requestedTarget ?? argument('--target'), process.env.CARGO_BUILD_TARGET,
+    process.env.RUSTUP_TOOLCHAIN, hostTarget(),
+  )
   const definition = targets[target]
   if (!definition) throw new Error(`Unsupported esbuild sidecar target: ${target}`)
   const version = await packageVersion()

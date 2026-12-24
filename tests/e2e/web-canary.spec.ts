@@ -407,6 +407,24 @@ test('opens, edits, and saves a granted text startup file through typed commands
   expect(saveCall.encoding.length).toBeGreaterThan(0)
 })
 
+test('keyboard save reports a disk failure and retries the same dirty draft', async ({ page }) => {
+  await page.goto('/?startup=text&saveFailure=once')
+  const editor = page.getByTestId('text-editor-input')
+  const save = process.platform === 'darwin' ? 'Meta+s' : 'Control+s'
+  await editor.fill('preserve this draft')
+  await editor.press(save)
+  const issue = page.getByRole('alert').filter({ hasText: 'Simulated disk write failure' })
+  await expect(issue).toBeVisible()
+  await expect(editor).toHaveValue('preserve this draft')
+  expect(await page.evaluate(() => Reflect.has(window, '__WAE_SAVE_TEXT_CALL__'))).toBe(false)
+  await editor.press(save)
+  await expect(issue).toBeHidden()
+  await expect.poll(() => page.evaluate(() => {
+    const call = Reflect.get(window, '__WAE_SAVE_TEXT_CALL__')
+    return call?.text
+  })).toBe('preserve this draft')
+})
+
 test('does not rename or delete a recent file still open in a background tab', async ({ page }) => {
   await page.goto('/?session=text')
   const tabs = page.getByTestId('shell-document-tab-bar')

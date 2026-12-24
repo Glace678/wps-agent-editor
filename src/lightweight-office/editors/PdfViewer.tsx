@@ -1,3 +1,4 @@
+import { placeCaretAtPoint } from '../pdf/pdf-caret'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Trash2 } from 'lucide-react'
@@ -980,39 +981,6 @@ export function PdfViewer({
     syncTextEditState(record)
   }, [setSelectedAnnotationId, syncTextEditState])
 
-  const placeCaretAtPoint = useCallback((element: HTMLElement, clientX: number, clientY?: number) => {
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
-    let bestOffset: { node: Node; offset: number } | null = null
-    let bestDistance = Number.POSITIVE_INFINITY
-    let textNode: Node | null = walker.nextNode()
-    while (textNode) {
-      const length = textNode.textContent?.length ?? 0
-      for (let offset = 0; offset <= length; offset += 1) {
-        const range = document.createRange()
-        range.setStart(textNode, offset)
-        range.collapse(true)
-        const rect = range.getBoundingClientRect()
-        const x = rect.width > 0 ? rect.left : element.getBoundingClientRect().left
-        const dy = clientY != null && rect.height > 0
-          ? Math.abs(rect.top + rect.height / 2 - clientY) * 10
-          : 0
-        const distance = dy + Math.abs(x - clientX)
-        if (distance < bestDistance) {
-          bestDistance = distance
-          bestOffset = { node: textNode, offset }
-        }
-      }
-      textNode = walker.nextNode()
-    }
-    if (!bestOffset) return
-    const selection = window.getSelection()
-    const range = document.createRange()
-    range.setStart(bestOffset.node, bestOffset.offset)
-    range.collapse(true)
-    selection?.removeAllRanges()
-    selection?.addRange(range)
-  }, [])
-
   const enterTextAnnotationEdit = useCallback((
     annotationId: string,
     selectAll: boolean,
@@ -1036,7 +1004,7 @@ export function PdfViewer({
       selection?.removeAllRanges()
       selection?.addRange(range)
     }
-  }, [placeCaretAtPoint])
+  }, [])
 
   /** 点击正文段落：多行共用一个草稿，保留原字号、行距和首行缩进。 */
   const startBodyParagraphEdit = useCallback((

@@ -220,3 +220,43 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
   await page.getByTestId('pdf-edit-undo').click()
   await expect(page.locator('[data-pdf-page-image]')).toHaveCount(1, { timeout: 10_000 })
 })
+
+test('places the PDF insertion caret at the clicked glyph on a monospace line', async ({ page }, testInfo) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installMock(page, await buildFidelityTestPdf())
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+  await page.getByTestId('pdf-edit-mode').click()
+  const paragraph = page.locator('[data-pdf-body-paragraph]').nth(1)
+  const measurements = []
+  for (const fraction of [0.2, 0.48, 0.73]) {
+    await expect(paragraph).toBeVisible()
+    await paragraph.scrollIntoViewIfNeeded()
+    const box = await paragraph.boundingBox()
+    if (!box) throw Error('The rendered code paragraph has no geometry')
+    const x = box.x + box.width * fraction
+    await page.mouse.click(x, box.y + box.height / 2)
+    const draft = page.locator('[data-pdf-body-draft="true"] .pdf-annot-text')
+    await expect(draft).toBeVisible()
+    const measured = await draft.evaluate((element, clickX) => {
+      const selection = element.ownerDocument.getSelection()
+      if (!selection?.rangeCount || !selection.isCollapsed) throw Error('No collapsed insertion caret')
+      const actual = selection.getRangeAt(0)
+      if (!element.contains(actual.startContainer)) throw Error('Insertion caret escaped the edited paragraph')
+      const caret = actual.getBoundingClientRect()
+      const glyph = element.ownerDocument.createRange()
+      const node = actual.startContainer
+      const length = node.textContent?.length ?? 0
+      if (node.nodeType !== Node.TEXT_NODE || length === 0) throw Error('Caret is not on the code text')
+      const offset = Math.min(actual.startOffset, length - 1)
+      glyph.setStart(node, offset)
+      glyph.setEnd(node, offset + 1)
+      return { distance: Math.abs(caret.left - clickX), glyphWidth: glyph.getBoundingClientRect().width }
+    }, x)
+    measurements.push({ fraction, ...measured })
+    expect(measured.distance, JSON.stringify({ fraction, ...measured })).toBeLessThanOrEqual(measured.glyphWidth / 2 + 2)
+    await page.keyboard.press('Escape')
+    await expect(draft).toHaveCount(0)
+  }
+  await testInfo.attach('pdf-caret-positions', { body: JSON.stringify(measurements), contentType: 'application/json' })
+})

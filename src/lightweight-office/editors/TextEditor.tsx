@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import DOMPurify from 'dompurify'
 import { useEditorStore } from '@/stores/editor.store'
@@ -21,7 +22,7 @@ import { FindBar } from './text-editor/FindBar'
 import { MarkdownViewModeSelect } from './text-editor/MarkdownViewModeSelect'
 import { NotepadCommandBar } from './NotepadCommandBar'
 import { NotepadSettingsPage } from './NotepadSettingsPage'
-import { applyLineEnding, countLines, decodeTextFile, encodingLabel, findTextMatches, getCursorPosition, getLineOffset, lineEndingLabel, type FindOptions, type LineEnding, type TextEncoding } from './text-editor-utils'
+import { applyLineEnding, countLines, decodeTextFile, encodingLabel, findTextMatches, getCursorPosition, getLineOffset, lineEndingLabel, replaceTextMatches, type FindOptions, type LineEnding, type TextEncoding } from './text-editor-utils'
 import { findMarkdownBodyRegions, findPlainTextBodyRegions, findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
 import { escapeNotepadLinkAttribute, escapeNotepadLinkText, isSafeNotepadLink } from './text-editor/escape'
 import { fontStretchValue, spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
@@ -184,6 +185,7 @@ export function TextEditor({
   const [selection, setSelection] = useState<SelectionRange>({ start: 0, end: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
+  const [saveIssue, setSaveIssue] = useState<{ document: string; message: string } | null>(null)
   const [tabs, setTabs] = useState<TextTab[]>([])
   const [activeTabId, setActiveTabId] = useState(activeTabIdRef.current)
   const [canUndo, setCanUndo] = useState(false)
@@ -550,6 +552,19 @@ export function TextEditor({
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
   )
+
+  // Menu and keyboard handlers have no awaiting caller. Keep the draft intact
+  // and show the actual localized disk error there; modal saves still reject to
+  // their close guard so a failed write can never dismiss a dirty tab.
+  const userSave = useCallback(async (operation: () => Promise<unknown>) => {
+    const document = displayName
+    setSaveIssue(null)
+    try {
+      await operation()
+    } catch (error) {
+      setSaveIssue({ document, message: errorMessage(error) })
+    }
+  }, [displayName])
 
   const saveDocument = useCallback(
     async (
@@ -1177,11 +1192,7 @@ export function TextEditor({
   const replaceAllMatches = useCallback(() => {
     const matches = findTextMatches(textRef.current, findQuery, findOptions)
     if (!matches.length) return
-    let next = textRef.current
-    for (let index = matches.length - 1; index >= 0; index -= 1) {
-      const match = matches[index]
-      next = next.slice(0, match.start) + replaceText + next.slice(match.end)
-    }
+    const next = replaceTextMatches(textRef.current, matches, replaceText)
     const caret = matches[0].start + replaceText.length
     applyText(next, caret, caret, true)
     focusSelection(caret)
@@ -1801,9 +1812,9 @@ export function TextEditor({
     newWindow: () => { void desktopApi.app.newWindow() },
     newMarkdown: () => newMarkdownDocument(),
     open: () => { void openDocument() },
-    save: () => { void saveDocument(false) },
+    save: () => { void userSave(() => saveDocument(false)) },
     saveAs: () => requestSaveAs(),
-    saveAll: () => { void saveAllDocuments() },
+    saveAll: () => { void userSave(saveAllDocuments) },
     print: () => printDocument(),
     close: () => {
       if (onShellCloseTab) onShellCloseTab()
@@ -1883,6 +1894,7 @@ export function TextEditor({
     replaceSelection,
     requestSaveAs,
     saveAllDocuments,
+    userSave,
     saveDocument,
     switchTabByOffset,
     undo,
@@ -2105,6 +2117,11 @@ export function TextEditor({
       data-zoom={zoom}
       onKeyDown={handleKeyDown}
     >
+      {saveIssue && (
+        <div role="alert" data-testid="text-save-error" className="shrink-0 border-b px-3 py-1 text-sm text-destructive">
+          {saveIssue.document}: {saveIssue.message}
+        </div>
+      )}
       {showTabBar && (
         <DocumentTabBar
           tabs={tabs.map((tab) => ({
@@ -2149,9 +2166,9 @@ export function TextEditor({
         onNewWindow={() => void desktopApi.app.newWindow()}
         onOpen={() => void openDocument()}
         onOpenRecent={(path) => void openRecentDocument(path)}
-        onSave={() => void saveDocument(false)}
+        onSave={() => void userSave(() => saveDocument(false))}
         onSaveAs={requestSaveAs}
-        onSaveAll={() => void saveAllDocuments()}
+        onSaveAll={() => void userSave(saveAllDocuments)}
         onPageSetup={() => setPageSetupOpen(true)}
         onPrint={printDocument}
         onClose={closeDocument}
@@ -2397,7 +2414,7 @@ export function TextEditor({
           onEncodingChange={setSaveAsEncoding}
           onLineEndingChange={setSaveAsLineEnding}
           onClose={() => setSaveAsOpen(false)}
-          onContinue={() => void confirmSaveAs()}
+          onContinue={() => void userSave(confirmSaveAs)}
         />
       )}
 

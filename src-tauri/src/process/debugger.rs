@@ -189,7 +189,10 @@ pub fn start(
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let allowed_breakpoints = validate_breakpoints(&file_path, breakpoints)?;
+    // The trusted handle was resolved before this point. Use its portable
+    // spelling for child argv and debugger URLs, not to authorize other paths.
+    let runtime_path = dunce::simplified(&file_path);
+    let allowed_breakpoints = validate_breakpoints(runtime_path, breakpoints)?;
 
     // Single-session-per-window semantics (product policy; wps_02 D-12): any
     // previous debug session in this window is replaced when a new one starts.
@@ -198,10 +201,20 @@ pub fn start(
     stop_window(window.label());
 
     match extension.as_str() {
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => {
-            start_node(window, events, session_id, file_path, allowed_breakpoints)
-        }
-        "py" | "pyw" => start_python(window, events, session_id, file_path, allowed_breakpoints),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => start_node(
+            window,
+            events,
+            session_id,
+            runtime_path.to_path_buf(),
+            allowed_breakpoints,
+        ),
+        "py" | "pyw" => start_python(
+            window,
+            events,
+            session_id,
+            runtime_path.to_path_buf(),
+            allowed_breakpoints,
+        ),
         _ => Ok(start_failure("unsupported")),
     }
 }
@@ -356,12 +369,13 @@ fn validate_breakpoints(
     }
     let canonical = std::fs::canonicalize(file_path)?;
     let canonical_key = path_key(&canonical);
+    let display_key = path_key(dunce::simplified(&canonical));
     // wps_01 N-8: breakpoint.file is renderer-controlled and not covered by a
     // grant of its own, so it must never be canonicalized — doing so turned it
     // into an arbitrary-path existence/type oracle. Accept it only when its
     // plain string already names the debug file in a form we hold, and emit the
-    // canonical string downstream.
-    let accepted_keys = [path_key(file_path), canonical_key.clone()];
+    // corresponding display string downstream so events match the open editor.
+    let accepted_keys = [path_key(file_path), canonical_key];
     let mut normalized = Vec::new();
     for breakpoint in breakpoints {
         if breakpoint.line == 0 || breakpoint.line > 10_000_000 {
@@ -373,7 +387,7 @@ fn validate_breakpoints(
             ));
         }
         normalized.push(DebugBreakpoint {
-            file: canonical_key.clone(),
+            file: display_key.clone(),
             line: breakpoint.line,
         });
     }

@@ -241,3 +241,38 @@ C8 是可复核的持续工程检查点。最终 21 命令、桌面交互截图�
 |21|`WAE_E2E_TEST_TIMEOUT_MS=120000 WAE_E2E_STEP_TIMEOUT_MS=45000 WAE_PERF_BUDGET_FACTOR=3 npm run test:e2e`|固定 C8 47/47，Edge + 仿真桌面桥|win-c8-all-e2e.log|
 
 C9 实机当前可逐图复核的已通过步骤：01-workspace、02-native-text-save、03-native-presentation-navigation、04-native-presentation-edit-save、06-native-markdown。截图与 JSON 来自 native-evidence-c9-explicit；未完成或未通过之项未列为成功。后续候选须继续全量验收。
+
+## C10：原生脚本启动、PDF 光标与文档写入（迭代检查点）
+
+- **原生代码运行/调试**：C9 同一小型自有 JS、相同 Node，普通盘符参数 + 两种工作目录皆输出 42/退出 0；把同一文件作为 Windows verbatim 盘符参数时，两种工作目录皆因 EISDIR/退出 1。真实 Tauri “运行”输出复现相同错误，调试控制台亦有相同堆栈。现在文件授权仍以原生实际文件校验，只在交给子程序、调试 URL/事件时使用已授权路径的无歧义表示。中文+空格路径覆盖精确指回同一文件与断点文件名一致，不扩大对其他路径的访问。
+- **文本保存**：真实桌面 C9 的 11 项中 9 项通过，包括打开 Word、Excel 与 PDF；代码运行与调试两项未通过，并观察到一次 ResizeObserver 通知。C10 菜单/快捷键保存失败会保留原稿并显示实际 IO 错误，不再留未处理 Promise；模拟首写失败后再次 Ctrl+S，真实 Edge 4 个相关场景全部通过（含关闭时失败重试及保存途中继续输入）。关闭最后一个文档标签后只恢复之前的浏览票；没有浏览票则清除。后端仍强制校验，删除与重命名仍清除旧记录。
+- **PDF 原位点击**：C9 同一合成等宽 PDF 行在 20% 位置误差 34.9625 CSS px，字符宽 7.609375 px，容许值 5.8046875 px。旧实现将零宽、但有准确左坐标的折叠 Range 错当作框左边。C10 使用浏览器原生插入点命中，旧 WebView 的备选路径复用一个 Range、保留有效坐标；20%/48%/73% 三处均通过各自“半个字符宽+2px”门禁，原来对字色、行距、删图/撤销、超采样的用例亦通过（Edge 2/2）。
+- **长文档批量替换**：普通 ASCII/区分大小写的查找不再为每个 UTF-16 单位生成偏移表；需要 Unicode 变长转换的非 ASCII 路径仍保留。全部替换用一次拼接代替每次命中重建全文。覆盖美元符号字面替换、CRLF、emoji、U+0130、空查询、不重叠命中及无命中。
+- **Windows GNU 打包准备**：固定 C9 的全新 npm ci 成功，初跑生成文件和 Clippy 被缺少 GNU 后缀的 esbuild 阻断。C10 明确区分 Rust 目标后缀与实际 Windows x64 的 Go esbuild，不运行跨架构程序，保留 MSVC/正式六平台默认及校验；这不是第七个发行包或任何线上 Actions 结果。
+
+Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全一致；7 轮交替顺序，查找+替换中位耗时 98.075 → 1.982 ms。测量为 Node 内生产查找与替换算法，不是整窗渲染延迟。
+
+|C10 核对项|本次有据结果|
+|---|---|
+|Rust 原生脚本参数回归|通过|
+|Rust 原生断点文件匹配|通过|
+|Tauri 测试标识普通应用新构建|通过|
+|生成树及本机目标选择|通过|
+|GNU sidecar 本机实跑及版本比对|通过|
+|Windows 原生 01-workspace|通过|
+|Windows 原生 02-native-text-save|未通过；详见 native-evidence-c10/native-interactions.json 与 PNG|
+|Windows 原生 03-native-presentation-navigation|通过|
+|Windows 原生 04-native-presentation-edit-save|通过|
+|Windows 原生 06-native-markdown|通过|
+|Windows 原生 07-native-code-run|通过|
+|Windows 原生 08-native-code-debug|通过|
+|Windows 原生 09-native-word|通过|
+|Windows 原生 09b-native-word-save|通过|
+|Windows 原生 10-native-excel|通过|
+|Windows 原生 11-native-pdf|通过|
+|Windows 原生 11b-native-pdf-text|通过|
+|Windows 原生 12-native-menus|通过|
+
+原生阶段记录的诊断条目数（包括观察器告警）：1。未完成的步骤不在通过数内；这是隔离 QA 程序、七份合成文件，不是签名生产发行包或跨平台证明。
+
+固定 C9 (ebd259d) 原始 21 项门禁至此已记录 exit 0 编号：1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18；非零原始记录：[(10, 101), (14, 1), (19, 101), (20, 101)]。其余尚未记录，修正环境后的重跑独立保存。未建 PR、未合并 main，未据此宣称六平台打包/实机完成。

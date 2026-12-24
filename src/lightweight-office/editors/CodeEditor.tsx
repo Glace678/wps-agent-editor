@@ -652,6 +652,7 @@ export function CodeEditor({
                     onClick={() => debugCommand('continue')}
                     disabled={!paused}
                     aria-label={t('codeEditor.continueDebug')}
+                    data-testid="code-debug-continue"
                   >
                     <Play className="h-3.5 w-3.5" />
                   </Button>
@@ -733,6 +734,7 @@ export function CodeEditor({
                     className={debugTooltipClass}
                     onClick={stopDebug}
                     aria-label={t('codeEditor.stopDebug')}
+                    data-testid="code-debug-stop"
                   >
                     <Square className="h-3 w-3 fill-current" />
                   </Button>

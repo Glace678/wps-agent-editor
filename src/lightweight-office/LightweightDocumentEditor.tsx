@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
 import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
@@ -174,6 +175,8 @@ export function LightweightDocumentEditor() {
       draftRevisions.current.delete(tabId)
 
       const remaining = currentTabs.filter((t) => t.id !== tabId)
+      const closedPath = currentTabs[index].path
+      if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) releaseDocumentGrant(closedPath)
       tabsRef.current = remaining
       setTabs(remaining)
 

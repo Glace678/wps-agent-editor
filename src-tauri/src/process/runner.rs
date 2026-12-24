@@ -197,7 +197,9 @@ async fn build_plan(file: &Path, temp: &TempDir) -> AppResult<Option<RunPlan>> {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let source = file.to_string_lossy().into_owned();
+    // Host grants use canonical paths. Some CLIs (including Node) cannot
+    // accept a Windows verbatim drive path as a script argument.
+    let source = crate::files::path_string(file)?;
     let output = temp.path().join(if cfg!(windows) {
         "program.exe"
     } else {
@@ -611,6 +613,21 @@ fn unsupported(started: Instant) -> CodeRunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn granted_javascript_uses_the_runner_compatible_path() -> AppResult<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("工程 42.js");
+        std::fs::write(&source, "console.log(42)")?;
+        let canonical = std::fs::canonicalize(&source)?;
+        let plan = build_plan(&canonical, &directory)
+            .await?
+            .expect("JS run plan");
+        let argument = Path::new(&plan.run[0].args[0]);
+        assert_eq!(argument, dunce::simplified(&canonical));
+        assert_eq!(std::fs::canonicalize(argument)?, canonical);
+        Ok(())
+    }
 
     #[test]
     fn parses_java_package() {

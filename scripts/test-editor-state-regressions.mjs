@@ -6,6 +6,7 @@ import { normalizeExcelToolbarColor } from '../src/lightweight-office/utils/exce
 import { hexToRgb } from '../src/lightweight-office/components/ExcelCircularColorPicker.tsx'
 import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty.ts'
 import { sheetsToXlsxBuffer, sheetsToCsvBuffer } from '../src/lightweight-office/utils/xlsx-convert.ts'
+import { findTextMatches, replaceTextMatches } from '../src/lightweight-office/editors/text-editor-utils.ts'
 import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header.ts'
 import { inferBlockAlign, textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs.ts'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
@@ -16,6 +17,23 @@ import { AppError } from '../src/platform/app-error.ts'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge.ts'
 import { insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
 import { serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
+
+function originalTextRangesAndReplaceAll() {
+  const sensitive = { matchCase: true, wrapAround: true }
+  const insensitive = { ...sensitive, matchCase: false }
+  for (const [text, query, options, expected] of [
+    ['aAaA', 'aa', insensitive, [[0, 2], [2, 4]]],
+    ['aAaA', 'aa', sensitive, []],
+    ['😀İ A', 'i', insensitive, [[2, 3]]],
+    ['😀A😀', '😀', sensitive, [[0, 2], [3, 5]]],
+    ['one.*two.*', '.*', sensitive, [[3, 5], [8, 10]]],
+    ['alpha', '', insensitive, []],
+  ]) assert.deepEqual(findTextMatches(text, query, options).map(({ start, end }) => [start, end]), expected)
+  const raw = 'aA\r\nİ😀 aa'
+  assert.equal(replaceTextMatches(raw, findTextMatches(raw, 'aa', insensitive), '$&'), '$&\r\nİ😀 $&')
+  assert.equal(replaceTextMatches(raw, [], '#'), raw)
+  assert.equal(replaceTextMatches(raw, findTextMatches(raw, 'aa', insensitive), ''), '\r\nİ😀 ')
+}
 
 function inputColorsAndPaths() {
   assert.equal(normalizeExcelToolbarColor('#1a2b3c80'), '#1a2b3c')
@@ -305,6 +323,15 @@ async function openedDocumentSurvivesRecentRefresh() {
     await desktopApi.documents.saveText(path, 'explicit document write')
     assert.deepEqual(writes, ['explicit document write'])
     assert.equal(desktopApi.files.getGrantId(neighbor), 'browse:' + neighbor)
+    const { releaseDocumentGrant } = await import('../src/platform/grants.ts')
+    // A passive echo of the current ticket must not become the close fallback.
+    desktopApi.files.registerGrant({ path, grantId: 'from-explicit-open' })
+    releaseDocumentGrant(path)
+    assert.equal(desktopApi.files.getGrantId(path), 'browse:' + path)
+    await assert.rejects(desktopApi.documents.saveText(path, 'closed tab'), /read-only/)
+    await desktopApi.files.open(path)
+    await desktopApi.documents.saveText(path, 'explicit reopen')
+    assert.deepEqual(writes, ['explicit document write', 'explicit reopen'])
     desktopApi.files.forgetGrant(path)
     assert.equal(desktopApi.files.getGrantId(path), undefined)
     await desktopApi.files.getRecent()
@@ -316,6 +343,7 @@ async function openedDocumentSurvivesRecentRefresh() {
   }
 }
 
+originalTextRangesAndReplaceAll()
 inputColorsAndPaths()
 await openedDocumentSurvivesRecentRefresh()
 await workbook()

@@ -66,6 +66,26 @@ fn node_frame_mapping_is_one_based() {
 }
 
 #[test]
+fn breakpoint_events_name_the_open_editor_file() -> AppResult<()> {
+    let folder = tempfile::tempdir()?;
+    let script = folder.path().join("工程 42.js");
+    std::fs::write(&script, "console.log(42)")?;
+    let canonical = std::fs::canonicalize(&script)?;
+    let runtime = dunce::simplified(&canonical);
+    let displayed = crate::files::path_string(&canonical)?;
+    let allowed = validate_breakpoints(
+        runtime,
+        vec![DebugBreakpoint {
+            file: displayed.clone(),
+            line: 1,
+        }],
+    )?;
+    assert_eq!(allowed[0].file, displayed);
+    assert_eq!(allowed[0].line, 1);
+    Ok(())
+}
+
+#[test]
 fn typescript_debugging_uses_the_transpile_path() {
     assert!(is_node_transpile_extension("ts"));
     assert!(is_node_transpile_extension("tsx"));
