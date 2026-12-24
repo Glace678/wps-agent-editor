@@ -5579,5 +5579,132 @@
     "pending": true,
     "checkpoint": "2026-12-24T10:02:06+00:00",
     "state": "Timed feature-branch source backup, not final acceptance. Full and targeted checks continue; preceding CI artifacts remain historical."
+  },
+  "c23CurrentProductRerun": {
+    "checkedUtc": "2026-12-24T10:27:42+00:00",
+    "product": "62c561834fc86316832c62ff73fd9173b24f4ae5",
+    "candidateTree": "2baa77399acbe798b9d5c3fd8a9c1c1e64612805",
+    "policy": "Product and QA unchanged since C22. No merge, RC or signed release.",
+    "hosted": {
+      "runId": 51561751911,
+      "number": 48,
+      "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51561751911",
+      "head": "62c561834fc86316832c62ff73fd9173b24f4ae5",
+      "status": "in_progress",
+      "conclusion": null
+    },
+    "officialJobs": [
+      {
+        "id": 159358445131,
+        "name": "verify",
+        "status": "completed",
+        "conclusion": "success",
+        "active": []
+      },
+      {
+        "id": 159364992750,
+        "name": "package (macos-15, macos, aarch64, aarch64-apple-darwin, dmg, 11.0, --max-old-space-size=4096)",
+        "status": "in_progress",
+        "conclusion": null,
+        "active": [
+          "Build unsigned test bundle"
+        ]
+      },
+      {
+        "id": 159364992776,
+        "name": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+        "status": "in_progress",
+        "conclusion": null,
+        "active": [
+          "Build unsigned test bundle"
+        ]
+      },
+      {
+        "id": 159364992783,
+        "name": "package (macos-15-intel, macos, x86_64, x86_64-apple-darwin, dmg, 10.15, --max-old-space-size=4096)",
+        "status": "in_progress",
+        "conclusion": null,
+        "active": [
+          "Build unsigned test bundle"
+        ]
+      },
+      {
+        "id": 159364992791,
+        "name": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+        "status": "in_progress",
+        "conclusion": null,
+        "active": [
+          "Build unsigned test bundle"
+        ]
+      },
+      {
+        "id": 159364992870,
+        "name": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+        "status": "in_progress",
+        "conclusion": null,
+        "active": [
+          "Build unsigned test bundle"
+        ]
+      },
+      {
+        "id": 159364992873,
+        "name": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+        "status": "completed",
+        "conclusion": "success",
+        "active": []
+      }
+    ],
+    "publicArtifactCount": 1,
+    "matchingUploadReceipts": 2,
+    "targetedWindows": {
+      "before": {
+        "name": "prewarmed-before",
+        "argv": [
+          "D:\\AstraTools\\nodejs\\node.exe",
+          "node_modules/@playwright/test/cli.js",
+          "test",
+          "tests/e2e/c22-same-task-repro.spec.ts",
+          "-g",
+          "streamed chat follows",
+          "--retries=0",
+          "--reporter=list",
+          "--workers=1",
+          "--repeat-each=2"
+        ],
+        "startedUtc": "2026-12-24T10:04:00+00:00",
+        "seconds": 1054.33,
+        "exit": 1
+      },
+      "beforeFailureMatched": false,
+      "beforeGapValues": [],
+      "after": null,
+      "afterPassed": null,
+      "typecheck": {
+        "name": "isolated-types",
+        "argv": [
+          "cmd",
+          "/d",
+          "/c",
+          "npm.cmd",
+          "run",
+          "typecheck"
+        ],
+        "startedUtc": "2026-12-24T09:57:27+00:00",
+        "seconds": 1086.83,
+        "exit": 0
+      },
+      "pending": true
+    },
+    "zeroErrorBrowserDiagnostics": 0,
+    "fixedWindowsCommandRowsAtSnapshot": [
+      {
+        "n": 0,
+        "name": null,
+        "exit": "timeout",
+        "elapsed": 1201.19
+      }
+    ],
+    "oldC19HostedArchivalCount": 6,
+    "oldRunId": 51548154595
   }
 }

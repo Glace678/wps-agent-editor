@@ -1,12 +1,20 @@
 # WPS Agent Editor v2：工程修复与验收记录
 
+## 2026-12-24 10:27 UTC：C23 增量核对（不是最终验收）
+
+当前产品 [C22 62c561834fc8](https://github.com/Glace678/wps-agent-editor/commit/62c561834fc86316832c62ff73fd9173b24f4ae5) 修复的是读取历史消息后回到底部与下一次流式输出的时序冲突。旧代码 [#47](https://github.com/Glace678/wps-agent-editor/actions/runs/51556733094) 实测离底 780 px，被不接受重试的门禁正确拦下。
+
+- 当前产品的 [CI #48](https://github.com/Glace678/wps-agent-editor/actions/runs/51561751911)：Ubuntu verify success；工件 API 当前有 1/6 个未签名测试包，收集/上传日志和 API 的大小、SHA-256 已匹配 2/6。只记录这个时间点的结果。
+- Windows TypeScript 进程退出码 0。Windows Edge 同一浏览器事件内回到末尾并接收 token 的 12 次独立回归尚未全部有回执。 同一固定提交的原 21 条 Windows 命令，此时已拿到退出 0 的回执 0/21；原生窗口、附件、内存和最终整体验收另有独立门禁，不据此提前通过。
+- 历史 [C19 / #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595) 已核对同一 run 的六个包，macOS ARM64 在无 runner 的初次撤销后只重跑该作业。它既不是当前 C22 的构建，也不是六平台实机启动。分支未合并，未发布。
+
 **C8 工程检查点，非最终放行。** 复核基线为 main 的 9479c46；只在 feat/astra-v2-ultimate-opt 持续工作。原任务书列 29 个编号；09、21 各含两个独立根因，以下列全 31 行。历史同名台账的通过项不是本轮的实测；文中列明版本、测试覆盖和未验证项。
 
 **历史状态（C17）**：[Draft PR #3](https://github.com/Glace678/wps-agent-editor/pull/3) 已打开，未合并、未签名、未发行。前两次 Ubuntu verify 均在打包前报告同一 Git 祖先证明失败；旧章节中「未建 PR」是当时状态，而非当前状态。C12 的 Windows 21/21、Edge 51/51、真实 Tauri 交互和 C16 内存 A/B 见后文，不能替代当前六平台构建。
 
 **历史状态（C18）**：C17 的严格诊断在 [CI #43](https://github.com/Glace678/wps-agent-editor/actions/runs/51542781185) 证明运行器检出实际上是 shallow，即使 checkout 配置写了全历史。C18 已按固定测试提交补取缺失历史；六平台包是否通过，等待新 run 的独立结果。仍仅为草稿 PR，不改 main，不发布。
 
-**当前 hosted 状态（C19）**：[CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 已跑通 Ubuntu verify，但 2 条 Chromium 用例依赖重试，且 macOS ARM 与 Intel 的 renderer 打包都因 Node 构建堆不足失败。C19 收紧实测、修复受影响构建预算，等新一轮 CI；此前不能宣布六平台已过。
+**历史 hosted 状态（C19）**：[CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 已跑通 Ubuntu verify，但 2 条 Chromium 用例依赖重试，且 macOS ARM 与 Intel 的 renderer 打包都因 Node 构建堆不足失败。C19 收紧实测、修复受影响构建预算，等新一轮 CI；此前不能宣布六平台已过。
 
 ## Sprint 1：按原编号核对
 
