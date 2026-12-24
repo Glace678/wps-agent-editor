@@ -216,3 +216,67 @@ test('closing a real Word document releases only its pending Pinia devtools regi
   await expect.poll(() => page.evaluate(() =>
     Reflect.get(window, '__WAE_WORD_QUEUE_STATE__')())).toEqual({ remaining: 0, preservesForeign: true })
 })
+
+test('closing Word disposes viewport listeners owned by the real page painter', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(75_000))
+  await page.addInitScript(() => {
+    // Observe the real painter's registrations, not unrelated resize/scroll handlers.
+    const active = new Map<EventListener, string>()
+    const seen = new Set<string>()
+    window.addEventListener = new Proxy(window.addEventListener, {
+      apply(target, owner, args) {
+        const [event, listener] = args
+        const result = Reflect.apply(target, owner, args)
+        if ((event === 'resize' || event === 'scroll') &&
+            new Error().stack?.includes('bindVirtualizationHandlers')) {
+          seen.add(event)
+          active.set(listener, event)
+        }
+        return result
+      },
+    })
+    window.removeEventListener = new Proxy(window.removeEventListener, {
+      apply(target, owner, args) {
+        const result = Reflect.apply(target, owner, args)
+        if (args[0] === active.get(args[1])) active.delete(args[1])
+        return result
+      },
+    })
+    Reflect.set(window, '__WAE_WORD_VIEWPORT_LISTENERS__', () => ({
+      seen: [...seen].sort(), active: [...active.values()].sort(),
+    }))
+  })
+  await installWordDesktopMock(page)
+  await page.goto('/')
+  await expect(page.locator('.superdoc-page').first()).toBeVisible({ timeout: 45_000 })
+  const listeners = () => page.evaluate(() => Reflect.get(window, '__WAE_WORD_VIEWPORT_LISTENERS__')())
+  const both = ['resize', 'scroll']
+  await expect.poll(listeners).toEqual({ seen: both, active: both })
+  await page.getByTestId('shell-document-tab-bar').getByRole('button', { name: /table-report\.docx/ }).last().click()
+  await expect(page.locator('.word-editor-panel')).toHaveCount(0)
+  await expect.poll(listeners).toEqual({ seen: both, active: [] })
+})
+
+test('a closed document releases the last real Word toolbar', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(75_000))
+  await installWordDesktopMock(page)
+  await page.goto('/')
+  await expect(page.locator('.superdoc-page').first()).toBeVisible({ timeout: 45_000 })
+  const toolbar = page.locator('.superdoc-toolbar').first()
+  await expect(toolbar).toBeAttached()
+  await toolbar.evaluate((element) => {
+    // The test must not itself keep an old editor alive.
+    Reflect.set(window, '__WAE_CLOSED_WORD_TOOLBAR__', new WeakRef(element))
+  })
+  await page.getByTestId('shell-document-tab-bar').getByRole('button', { name: /table-report\.docx/ }).last().click()
+  await expect(page.locator('.word-editor-panel')).toHaveCount(0)
+  const devtools = await page.context().newCDPSession(page)
+  try {
+    await expect.poll(async () => {
+      await devtools.send('HeapProfiler.collectGarbage')
+      return page.evaluate(() => Reflect.get(window, '__WAE_CLOSED_WORD_TOOLBAR__').deref() === undefined)
+    }, { timeout: 8_000 }).toBe(true)
+  } finally {
+    await devtools.detach()
+  }
+})

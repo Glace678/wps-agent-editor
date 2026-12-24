@@ -75,7 +75,9 @@ for (const chunk of layoutChunks) {
   check(
     source.includes('#isSemanticFlowMode')
       && source.includes('assignInitialBlockNodeMetadata')
-      && source.includes('isActiveDragSelection'),
+      && source.includes('isActiveDragSelection')
+      && source.includes('this.#painter?.dispose();')
+      && source.includes('registerSetValueDelegate(listsSetValueWrapper);'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -86,13 +88,16 @@ check(wordAppChunks.length === 2, 'expected both ESM and CommonJS Word lifecycle
 for (const name of wordAppChunks) {
   const source = readText(path.join(chunksDir, name))
   check(
-    source.includes('getWpsPiniaDescriptor(queue[i])') && source.includes('Do not retain a closed editor'),
+    source.includes('getWpsPiniaDescriptor(queue[i])') && source.includes('Do not retain a closed editor')
+      && source.includes('if (activePinia === pinia) setActivePinia(undefined);'),
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
 }
+const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))
 check(
-  readText(path.join(chunksDir, '..', 'superdoc.min.js')).includes('getWpsPiniaDescriptor'),
-  'SuperDoc standalone distribution lacks the closed-app registration cleanup',
+  standaloneWord.includes('getWpsPiniaDescriptor') && standaloneWord.includes('reset(){this.#e?.dispose(),')
+    && standaloneWord.includes('rDn(UQ)'),
+  'SuperDoc standalone distribution lacks closed-app or painter cleanup',
 )
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
