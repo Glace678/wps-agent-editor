@@ -86,8 +86,8 @@ jobs:
         include:
           - { runner: windows-2022, platform: windows, arch: x86_64, target: x86_64-pc-windows-msvc, bundles: nsis }
           - { runner: windows-11-arm, platform: windows, arch: aarch64, target: aarch64-pc-windows-msvc, bundles: nsis }
-          - { runner: macos-15-intel, platform: macos, arch: x86_64, target: x86_64-apple-darwin, bundles: dmg, deployment_target: '10.15' }
-          - { runner: macos-15, platform: macos, arch: aarch64, target: aarch64-apple-darwin, bundles: dmg, deployment_target: '11.0' }
+          - { runner: macos-15-intel, platform: macos, arch: x86_64, target: x86_64-apple-darwin, bundles: dmg, deployment_target: '10.15', renderer_node_options: '--max-old-space-size=4096' }
+          - { runner: macos-15, platform: macos, arch: aarch64, target: aarch64-apple-darwin, bundles: dmg, deployment_target: '11.0', renderer_node_options: '--max-old-space-size=4096' }
           - { runner: ubuntu-22.04, platform: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, bundles: appimage }
           - { runner: ubuntu-22.04-arm, platform: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, bundles: appimage }
     runs-on: ${{ matrix.runner }}
@@ -123,18 +123,24 @@ jobs:
       - name: Hydrate and verify the exact package checkout history
         run: node scripts/release/ensure-web-bundle-history.mjs
       - name: Build and audit renderer
+        env:
+          NODE_OPTIONS: ${{ matrix.renderer_node_options }}
         # shell: bash: the Windows matrix entries default to pwsh, which does not
         # stop on a native-command (npm/node) non-zero exit, so a failed
         # `build:web` would be masked by the later `node ...` step exiting 0.
         shell: bash
         run: |
           set -euo pipefail
+          node -e "if (process.platform === 'darwin') console.log(JSON.stringify({totalBytes:require('node:os').totalmem(),freeBytes:require('node:os').freemem(),v8HeapLimitBytes:require('node:v8').getHeapStatistics().heap_size_limit}))"
           npm run build:web
           node scripts/release/check-bundle-inputs.mjs --target ${{ matrix.target }}
       - name: Generate unsigned bundle config
         shell: bash
         run: node scripts/release/tauri-unsigned-config.mjs "$RUNNER_TEMP/tauri-unsigned.json"
       - name: Build unsigned test bundle
+        # Tauri beforeBuildCommand runs the same Vite build again.
+        env:
+          NODE_OPTIONS: ${{ matrix.renderer_node_options }}
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "${{ runner.temp }}/tauri-unsigned.json"
       - name: Collect and enforce primary package size
         # shell: bash: see the "Build and audit renderer" step — on Windows pwsh

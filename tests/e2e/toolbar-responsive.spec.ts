@@ -308,9 +308,29 @@ test('excel toolbar repacks dynamically when cell font width changes and omits o
   await page.goto('/')
   await page.locator('.fortune-toolbar').waitFor()
   await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0).toBeGreaterThan(15)
+  // Establish the real A1 font, not an intermediate default-font mount.
+  const family = page.locator('.fortune-toolbar .fortune-toolbar-combo-text')
+  await page.locator('.fortune-cell-area').click({ position: { x: 22, y: 12 } })
+  await expect(family.filter({ hasText: /^Times New Roman$/ })).toBeVisible()
+  await page.evaluate(async () => {
+    await document.fonts.ready
+    const bar = document.querySelector<HTMLElement>('.fortune-toolbar')!
+    let previous = ''
+    let identical = 0
+    for (let frame = 0; frame < 120; frame++) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      const buttons = Array.from(bar.querySelectorAll<HTMLElement>('.fortune-toolbar-item'))
+      const signature = buttons.map((button) => Math.round(button.getBoundingClientRect().width)).join(',')
+      identical = signature === previous ? identical + 1 : 0
+      if (identical === 3) return
+      previous = signature
+    }
+    throw new Error('The wide-font A1 toolbar did not settle')
+  })
   const wideFontSnap = await toolbarSnapshot(page, 'excel')
   // Move selection to B1 (Segoe UI — ~60px narrower than Times New Roman)
   await page.locator('.fortune-cell-area').click({ position: { x: 110, y: 12 } })
+  await expect(family.filter({ hasText: /^Segoe UI$/ })).toBeVisible()
   await expect.poll(async () => (await toolbarSnapshot(page, 'excel'))?.count ?? 0)
     .toBeGreaterThan(wideFontSnap!.count)
   const narrowFontLive = await excelLiveSyncSnapshot(page)
@@ -352,45 +372,50 @@ test('right agent sidebar collapse/expand syncs Excel live without GPU-layer fla
   const initial = await excelLiveSyncSnapshot(page)
   expect(initial).not.toBeNull()
 
-  const traceDuring = async (trigger: () => Promise<void>) => {
-    await page.evaluate(() => {
-      ;(window as unknown as { __animSamples?: unknown[] }).__animSamples = []
-      const t0 = performance.now()
-      const tick = () => {
-        const center = document.querySelector<HTMLElement>('[data-panel="document-editor"]')
-        const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
-        const canvas = document.querySelector<HTMLCanvasElement>('canvas.fortune-sheet-canvas')
-        const ct = document.querySelector<HTMLElement>('.fortune-sheet-container')
-        const ov = document.querySelector<HTMLElement>('.fortune-sheet-overlay')
-        const csCenter = center ? getComputedStyle(center) : null
-        const csShell = shell ? getComputedStyle(shell) : null
-        const csCanvas = canvas ? getComputedStyle(canvas) : null
-        ;(window as unknown as { __animSamples: unknown[] }).__animSamples.push({
-          t: Math.round(performance.now() - t0),
-          anim: center?.getAttribute('data-animating') === 'true',
-          promoted: (csCenter?.transform !== 'none')
-            || (csShell?.transform !== 'none')
-            || (csCanvas?.transform !== 'none')
-            || (csShell?.perspective !== 'none')
-            || (csCanvas?.imageRendering === 'crisp-edges'),
-          ctW: Math.round(ct?.clientWidth ?? 0),
-          ovW: Math.round(ov?.clientWidth ?? 0),
-        })
-        if (performance.now() - t0 < 240) requestAnimationFrame(tick)
-      }
-      requestAnimationFrame(tick)
-    })
-    await trigger()
-    await page.waitForTimeout(260)
-    return page.evaluate(() => (
-      (window as unknown as { __animSamples: Array<{ t: number; anim: boolean; promoted: boolean; ctW: number; ovW: number }> }).__animSamples
-    ))
+  type AnimationSample = { t: number; anim: boolean; promoted: boolean; ctW: number; ovW: number }
+  const traceDuring = async (selector: string) => {
+    await page.evaluate((selector) => {
+      // Start the same 240 ms trace at real input, after Playwright actionability waits.
+      const target = window as unknown as { __animSamples: Promise<AnimationSample[]> }
+      target.__animSamples = new Promise<AnimationSample[]>((done) => {
+        const capture = (event: MouseEvent) => {
+          if (!(event.target instanceof Element) || !event.target.closest(selector)) return
+          document.removeEventListener('click', capture, true)
+          const samples: AnimationSample[] = []
+          const t0 = performance.now()
+          const tick = () => {
+            const center = document.querySelector<HTMLElement>('[data-panel="document-editor"]')
+            const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
+            const canvas = document.querySelector<HTMLCanvasElement>('canvas.fortune-sheet-canvas')
+            const ct = document.querySelector<HTMLElement>('.fortune-sheet-container')
+            const ov = document.querySelector<HTMLElement>('.fortune-sheet-overlay')
+            const csCenter = center ? getComputedStyle(center) : null
+            const csShell = shell ? getComputedStyle(shell) : null
+            const csCanvas = canvas ? getComputedStyle(canvas) : null
+            samples.push({
+              t: Math.round(performance.now() - t0),
+              anim: center?.getAttribute('data-animating') === 'true',
+              promoted: (csCenter?.transform !== 'none')
+                || (csShell?.transform !== 'none')
+                || (csCanvas?.transform !== 'none')
+                || (csShell?.perspective !== 'none')
+                || (csCanvas?.imageRendering === 'crisp-edges'),
+              ctW: Math.round(ct?.clientWidth ?? 0),
+              ovW: Math.round(ov?.clientWidth ?? 0),
+            })
+            if (performance.now() - t0 < 240) requestAnimationFrame(tick)
+            else done(samples)
+          }
+          tick()
+        }
+        document.addEventListener('click', capture, true)
+      })
+    }, selector)
+    await page.locator(selector).first().click()
+    return page.evaluate(() => (window as unknown as { __animSamples: Promise<AnimationSample[]> }).__animSamples)
   }
 
-  // Collapse right Agent sidebar: Excel must expand live during animation (never frozen at old width).
-  const collapseSamples = await traceDuring(async () => {
-    await page.locator('[data-panel="agent-assistant"] [data-panel-content] button').first().click()
-  })
+  const collapseSamples = await traceDuring('[data-panel="agent-assistant"] [data-panel-content] button')
   expect(collapseSamples.some((s) => s.promoted)).toBe(false)
   expect(collapseSamples.some((s) => s.ovW > initial!.overlayWidth + 40 && Math.abs(s.ovW - s.ctW) <= 4)).toBe(true)
   const afterCollapse = await excelLiveSyncSnapshot(page)
@@ -398,9 +423,7 @@ test('right agent sidebar collapse/expand syncs Excel live without GPU-layer fla
   expect(Math.abs(afterCollapse!.canvasCssWidth - afterCollapse!.containerWidth)).toBeLessThanOrEqual(2)
 
   // Expand right Agent sidebar: zero GPU-layer promotion flash and live shrink sync.
-  const expandSamples = await traceDuring(async () => {
-    await page.locator('[data-panel="agent-assistant"] [data-panel-collapsed-rail] button').first().click()
-  })
+  const expandSamples = await traceDuring('[data-panel="agent-assistant"] [data-panel-collapsed-rail] button')
   expect(expandSamples.some((s) => s.promoted)).toBe(false)
   expect(expandSamples.some((s) => s.ovW < afterCollapse!.overlayWidth - 40 && Math.abs(s.ovW - s.ctW) <= 4)).toBe(true)
   const afterExpand = await excelLiveSyncSnapshot(page)

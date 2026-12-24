@@ -384,6 +384,16 @@ try {
     assert.ok(job.indexOf('node scripts/release/ensure-web-bundle-history.mjs') < job.indexOf('npm run build:web'))
   }
 
+  const heapRows = ciWorkflow.split('\n').filter((line) => line.includes('renderer_node_options:'))
+  assert.equal(heapRows.length, 2)
+  assert.ok(heapRows.some((row) => /aarch64-apple-darwin.*--max-old-space-size=4096/.test(row)))
+  assert.ok(heapRows.some((row) => /x86_64-apple-darwin.*--max-old-space-size=4096/.test(row)))
+  for (const jobName of ['Build and audit renderer', 'Build unsigned test bundle']) {
+    const offset = ciWorkflow.indexOf('- name: ' + jobName)
+    const block = ciWorkflow.slice(offset).split(/\n +(?:- name:|- uses:)/)[0]
+    assert.ok(offset >= 0 && block.includes('NODE_OPTIONS: ${{ matrix.renderer_node_options }}'))
+  }
+
   console.log('Release contract tests passed')
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true })

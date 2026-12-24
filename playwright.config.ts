@@ -17,6 +17,8 @@ export default defineConfig({
   workers,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
+  // A retry supplies a diagnostic, not a passing release gate.
+  failOnFlakyTests: Boolean(process.env.CI),
   reporter: process.env.CI ? 'github' : 'list',
   use: {
     baseURL,

@@ -3556,6 +3556,77 @@
         "check:test-scripts",
         "check:web-bundle"
       ]
+    },
+    "C18LinuxVerifyAndMacFirstFailure": {
+      "runId": 51544324202,
+      "prHead": "9c5b7ab5cd8db7d1b149880559bfa477ec0ad3d7",
+      "syntheticMerge": "4081b858671ad3837a613c91524316b0c017f230",
+      "verifyJob": 159300624628,
+      "linuxVerifyExit": 0,
+      "realShallowBefore": true,
+      "realShallowAfter": false,
+      "webCanaries": [
+        21,
+        21
+      ],
+      "linuxInitialGzipBytes": 350175,
+      "e2e": {
+        "scheduled": 51,
+        "clean": 49,
+        "passedOnRetryOnly": 2,
+        "flakyNames": [
+          "excel toolbar repacks dynamically when cell font width changes",
+          "right agent sidebar collapse/expand syncs Excel live"
+        ]
+      },
+      "linuxRustTests": [
+        256,
+        256
+      ],
+      "macArmFailedJob": 159306825030,
+      "macFailure": "Vite transform; old heap approximately 2044 MB; Node22 arm64 terminated with exit 134 before unsigned package generation.",
+      "localPublicGitReplay": {
+        "merge": "4081b858671ad3837a613c91524316b0c017f230",
+        "success": true,
+        "stages": [
+          [
+            "initialize",
+            0
+          ],
+          [
+            "fetch-current-PR-merge-at-depth-one",
+            0
+          ],
+          [
+            "checkout-without-branch",
+            0
+          ],
+          [
+            "pin-merge-object",
+            0
+          ],
+          [
+            "check-raw-merge-parents",
+            0
+          ],
+          [
+            "fetch-separate-baseline-object",
+            0
+          ],
+          [
+            "C18-exact-CLI-logic-on-public-merge",
+            0
+          ],
+          [
+            "actual-HEAD-after-hydration",
+            0
+          ],
+          [
+            "original-git-merge-base-after",
+            0
+          ]
+        ]
+      }
     }
   },
   "excelExtendedNativeMemoryDiagnostic": {
@@ -4139,5 +4210,47 @@
     "entries": 15,
     "sha256": "f2cd790b30665b0d811565bf696ff00f9b0a936d5e14ba040c24b0fadf267c10",
     "summarySha256": "54634201d04be00248db7ff33700f05278e3c630d18216b4492383b1fad42db2"
+  },
+  "C19FocusedQa": {
+    "productCodeUnchangedFrom": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "onlyTargetsWithBuildHeapOverride": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin"
+    ],
+    "macIntelIndependentlyFailedJob": 159306825046,
+    "macIntelFailure": "Vite renderer transform: ineffective mark-compacts near heap limit; exit 134",
+    "bothMacReleaseContractExit": 0,
+    "oldSpaceMiB": 4096,
+    "runnerSpecification": "https://docs.github.com/en/actions/reference/runners/github-hosted-runners",
+    "scope": "Build and audit renderer and nested renderer in Tauri beforeBuildCommand; installed application and other architectures unaffected.",
+    "fixtureResults": {
+      "base": "9c5b7ab5cd8db7d1b149880559bfa477ec0ad3d7",
+      "files": [
+        ".github/workflows/ci.yml",
+        "scripts/release/test-release-contract.mjs",
+        "tests/e2e/toolbar-responsive.spec.ts",
+        "playwright.config.ts"
+      ],
+      "logs": [
+        {
+          "name": "release-contract",
+          "exit": 0,
+          "elapsed": 21.31
+        },
+        {
+          "name": "typecheck",
+          "exit": 0,
+          "elapsed": 72.56
+        },
+        {
+          "name": "toolbar-2x6-no-retry",
+          "exit": 0,
+          "elapsed": 215.39
+        }
+      ]
+    },
+    "targetedEdgeCases": 12,
+    "retriesInTargetComparison": 0,
+    "newCIBehavior": "failOnFlakyTests=true so retry successes alone cannot certify official validation."
   }
 }

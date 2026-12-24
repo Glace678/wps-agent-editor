@@ -4,7 +4,9 @@
 
 **历史状态（C17）**：[Draft PR #3](https://github.com/Glace678/wps-agent-editor/pull/3) 已打开，未合并、未签名、未发行。前两次 Ubuntu verify 均在打包前报告同一 Git 祖先证明失败；旧章节中「未建 PR」是当时状态，而非当前状态。C12 的 Windows 21/21、Edge 51/51、真实 Tauri 交互和 C16 内存 A/B 见后文，不能替代当前六平台构建。
 
-**当前 hosted 状态（C18）**：C17 的严格诊断在 [CI #43](https://github.com/Glace678/wps-agent-editor/actions/runs/51542781185) 证明运行器检出实际上是 shallow，即使 checkout 配置写了全历史。C18 已按固定测试提交补取缺失历史；六平台包是否通过，等待新 run 的独立结果。仍仅为草稿 PR，不改 main，不发布。
+**历史状态（C18）**：C17 的严格诊断在 [CI #43](https://github.com/Glace678/wps-agent-editor/actions/runs/51542781185) 证明运行器检出实际上是 shallow，即使 checkout 配置写了全历史。C18 已按固定测试提交补取缺失历史；六平台包是否通过，等待新 run 的独立结果。仍仅为草稿 PR，不改 main，不发布。
+
+**当前 hosted 状态（C19）**：[CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 已跑通 Ubuntu verify，但 2 条 Chromium 用例依赖重试，且 macOS ARM 与 Intel 的 renderer 打包都因 Node 构建堆不足失败。C19 收紧实测、修复受影响构建预算，等新一轮 CI；此前不能宣布六平台已过。
 
 ## Sprint 1：按原编号核对
 
@@ -493,3 +495,11 @@ Excel 的原定实验（C16，三对）仍是切换早期 +3.57%。另有两项�
 - 再开四个全新专属原生进程组，按 WebView2 服务分别读取私有提交，不强制 GC。切 Excel 后额外等待约 20 秒，main 215.17/211.19 MiB，候选 214.36/209.89 MiB。两边 GPU 约 22.6 MiB，浏览器实际接收的 JS 解码字节少 28,407。短时进程数据有方差，这既不支持“所有状态全面降低”，也不证明普遍零泄漏。
 
 原始六次主测与两项补充均独立存档；两种来源通过不同的原始数值核验。C18 不改产品源文件，并未提前宣布 GitHub 打包已过。
+
+## C19：处理真实 PR 的构建堆错误和两个重试才过的测试
+
+C18 在 Windows 通过无凭据公网真实复现和修复 depth-one PR 合并检出，Ubuntu verify 在同一 4081b858 合并 SHA 也记录 shallow 从 true 变回 false。原始大小门禁测得 350,175 B；21/21 web canaries、Rust 256/256。51 条 Chromium 中 49 条首次成功，2 条重试才成功。Mac ARM 在 Vite transform 的 2,044 MB 左右遇到 Node 堆上限，随后 Intel macOS 在同一步报 ineffective mark-compacts near heap limit，两者均 exit 134。不是 DMG、签名或浅克隆错误。
+
+- 仅两个有实证 OOM 的 macOS 架构的两处 Vite 调用（独立 renderer，及 Tauri beforeBuildCommand 的嵌套 renderer）使用有界 4,096 MiB old-space。该公开仓 [标准 macOS runner 标称 M1 7 GB、Intel 14 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)；在真实作业中另记总量/空闲/实际 V8 堆限。其余目标、安装后的应用、产物大小门限均不变。
+- Excel 字体用例先实点 A1 并目视确认对应字体和宽度已稳定，再选择 B1 验证其真实字体。工具栏必须比 A1 多装按钮，分隔符、留白、菜单持续打开等原断言保持。右侧栏的 240 ms 视觉帧追踪现在从页面收到可信点击时开始，不把 Playwright 等待按钮可操作的时间算入动画；原有位移、防 GPU 闪烁和对齐阈值未放宽。
+- Windows 真实 Edge、2 个 worker、禁止重试；两个曾抖动的场景分别重复 6 遍，12/12 通过。发布合同与 TypeScript 同步通过。官方 CI 新设置会把重试才过视为失败，不能用重试掩盖后续抖动。完整本地 C12 与 C18 hosted 结果仍依各自 SHA 分开列账。
