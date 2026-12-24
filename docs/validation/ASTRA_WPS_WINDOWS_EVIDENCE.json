@@ -1943,5 +1943,138 @@
     "sha256": "9e6c3fc9c0bae5c8960d59317a51c21722b54db5b274bb2932eb887dd1351d9d",
     "privateLocation": "D:\\Temp\\WpsAstra-v2\\ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip",
     "contains": "manifest plus hash-verified synthetic native window PNG only"
-  }
+  },
+  "attachmentOnlyProductionRenderer": {
+    "firstFixtureSetup": {
+      "codeCommit": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+      "steps": [
+        {
+          "name": "attachment-only UI input with no message text",
+          "ok": false,
+          "ms": 5833,
+          "error": "Error: expect(locator).toHaveValue(expected) failed\n\nLocator: getByTestId('agent-message-input')\nExpected: \"\"\nTimeout: 5000ms\nError: element(s) not found\n\nCall log:\n  - Expect \"to.have.value\" with timeout 5000ms\n  - waiting for getByTestId('agent-message-input')\n"
+        }
+      ],
+      "signals": [],
+      "commands": {
+        "save": 0,
+        "restore": 0,
+        "chatStub": 0
+      },
+      "boundary": "real Edge production renderer, synthetic local IPC & local QA file, no external provider or credentials; native Rust attachment-only persistence separately tested"
+    },
+    "explicitAgentSelected": {
+      "codeCommit": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+      "steps": [
+        {
+          "name": "attachment-only UI input with no message text",
+          "ok": true,
+          "ms": 1061
+        },
+        {
+          "name": "turn delivery and independent synthetic history writes",
+          "ok": true,
+          "ms": 147
+        },
+        {
+          "name": "reload browser then restore the attachment-only conversation",
+          "ok": true,
+          "ms": 1106
+        }
+      ],
+      "signals": [],
+      "observedFixtureCommands": [
+        "app_i18n_set_language",
+        "app_theme_set",
+        "files_get_home",
+        "plugin:event|listen",
+        "documents_set_current_file",
+        "agents_list",
+        "agents_conversations_list",
+        "agents_conversations_import_codex",
+        "providers_list",
+        "app_startup_healthy",
+        "app_take_recovery_notices",
+        "documents_list_fonts",
+        "files_session_load",
+        "app_take_startup_files",
+        "files_session_save",
+        "files_get_recent",
+        "files_list",
+        "providers_get",
+        "files_select_attachments",
+        "agents_conversations_save",
+        "agents_chat",
+        "agents_conversations_get"
+      ],
+      "commands": {
+        "save": 2,
+        "restore": 1,
+        "chatStub": 1
+      },
+      "boundary": "real Edge production renderer, synthetic local IPC & local QA file, no external provider or credentials; native Rust attachment-only persistence separately tested"
+    },
+    "nativeRustEvidence": "attachment_only_history_survives_restart_without_grant_or_contents, included in the exact candidate Windows cargo test; separate from simulated browser host."
+  },
+  "nativePrivateCommittedMemory": {
+    "state": "not-yet-complete",
+    "preparation": {
+      "checkedUtc": "2026-12-24T07:59:47+00:00",
+      "main": "9479c463c9e86970d7f3b6293fc8fa0d3604f48d",
+      "candidate": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+      "mainBuildSteps": [
+        {
+          "name": "01-main-exact-npm-ci",
+          "startUtc": "2026-12-24T07:35:26+00:00",
+          "status": "complete",
+          "exit": 0,
+          "elapsed": 219.88
+        },
+        {
+          "name": "02-main-prepare-sidecar",
+          "startUtc": "2026-12-24T07:39:06+00:00",
+          "status": "complete",
+          "exit": 0,
+          "elapsed": 0.88
+        },
+        {
+          "name": "03-main-release-renderer",
+          "startUtc": "2026-12-24T07:39:08+00:00",
+          "status": "complete",
+          "exit": 0,
+          "elapsed": 171.28
+        },
+        {
+          "name": "04-main-isolated-ordinary-qa-bin",
+          "startUtc": "2026-12-24T07:41:59+00:00",
+          "status": "complete",
+          "exit": 101,
+          "elapsed": 734.05
+        },
+        {
+          "name": "05-main-link-auxiliary-cdylib-only",
+          "startUtc": "2026-12-24T07:56:27+00:00",
+          "status": "complete",
+          "exit": 0,
+          "elapsed": 102.66
+        }
+      ],
+      "compiledCrateMessages": 370,
+      "lastCompiledCrate": "which v8.0.6",
+      "completedUiRuns": 1,
+      "protocol": "Six independent fresh, identical-times, current host + verified WebView2 private-commit measurements; alternating order; not RSS or a sum of peaks."
+    },
+    "comparison": null
+  },
+  "sameDayInitialWebBundle": {
+    "main": "9479c463c9e86970d7f3b6293fc8fa0d3604f48d",
+    "candidate": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "mainGzipBytes": 358159,
+    "candidateGzipBytes": 350184,
+    "savedBytes": 7975,
+    "percentSaved": 2.227,
+    "earlierRecordedMainSampleBytes": 358163,
+    "boundary": "Same dated Windows machine, exact independent own checkouts, npm lock, corresponding dependency patches and production builds; initial-load contract, not all lazy chunks or private commit."
+  },
+  "updatedSupplementUtc": "2026-12-24T07:59:47+00:00"
 }

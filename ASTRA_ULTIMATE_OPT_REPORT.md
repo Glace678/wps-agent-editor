@@ -440,3 +440,13 @@ Windows v22.20.0、100,890 UTF-16 单位、6,000 处命中、输出内容完全�
 用户云电脑上的截图包：D:\Temp\WpsAstra-v2\ASTRA_WPS_C12_WINDOWS_EVIDENCE.zip；SHA-256 9e6c3fc9c0bae5c8960d59317a51c21722b54db5b274bb2932eb887dd1351d9d。仅含有授权的合成文档窗口截图及结果清单，不包含环境变量、shell 历史或个人数据。
 
 Windows x64 真桌面与 Edge 测试桥分别列账。本地验证不代表原生 macOS/Linux/Windows ARM 实机、六平台 hosted PR 构建、签名发行或实际调用第三方模型。未更改 main、未创建 PR 或发行标签。
+
+## C15：整进程组内存对照进度与附件复开
+
+测试源码仍为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2；默认分支 9479c463c9e86970d7f3b6293fc8fa0d3604f48d 仅作只读 detached 对照。详细结果见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
+
+同日在此 Windows 机器分别从原锁与对应补丁重建，真实初载 gzip：main 358,159 B → C12 350,184 B，减少 7,975 B（2.23%）。C14 所引较早 main 样本为 358,163 B；此处以同日重建为准。
+
+仅附件 UI：真实 Edge 打开生产构建，经可见的代理下拉框选择本地夹具代理，正文留空、选择附件、发送、刷新后从历史恢复；3/3，运行诊断 0 条。独立本地 fixture 保存 2 次、恢复 1 次；临时 grant 只随当次调用，不写历史。首轮遗漏选择代理未找到输入框，未计为通过。本项没有访问外部模型；Rust 的独立重启回归是另一条证据。
+
+同机 A/B 尚在准备或执行，未拿到全部成对窗口数据，不报告整机内存改善。主程序、补丁及 Rust 依赖均取各自提交，不能以 C12 库冒充 main。已完成可比重放 1/6；基线准备：01-main-exact-npm-ci=0, 02-main-prepare-sidecar=0, 03-main-release-renderer=0, 04-main-isolated-ordinary-qa-bin=101, 05-main-link-auxiliary-cdylib-only=0。 当前独立原生构建记录了 370 条 crate 编译进度，最后一项 which v8.0.6。
