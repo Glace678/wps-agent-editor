@@ -3534,6 +3534,610 @@
         "exit": 0
       }
     ],
-    "recordedAtUtc": "2026-12-24T08:10:17+00:00"
+    "recordedAtUtc": "2026-12-24T08:10:17+00:00",
+    "latestCompletedBeforeHydration": {
+      "run": 43,
+      "runId": 51542781185,
+      "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51542781185",
+      "head": "7930d14be8d3c7547a0c1c20681ec0297e9a9467",
+      "mergeCheckout": "8396639d4786eed45d1a00279b843090dd97387e",
+      "fetchDepthInput": 0,
+      "actualShallow": true,
+      "conclusion": "verify failed at original web bundle gate; packages skipped",
+      "artifacts": 0
+    },
+    "hydrationFix": {
+      "scope": "Read-only anonymous fetch of exact checkout SHA only if shallow, no branch/tags/FETCH_HEAD/credentials/size-baseline changes. Exact HEAD and original date+ancestor proof required. Applied before verify and all six pack lanes.",
+      "positiveAndNegativeControls": "True depth-one merge clone with separately present disconnected baseline rejected before fetch. Incorrect expected head refused. After hydration same HEAD and real merge-base restored; ordinary full clone verifies offline.",
+      "localExit0": [
+        "release-contract",
+        "exact-full-history-cli",
+        "check:sensitive",
+        "check:test-scripts",
+        "check:web-bundle"
+      ]
+    }
+  },
+  "excelExtendedNativeMemoryDiagnostic": {
+    "productBaseline": "9479c463c9e86970d7f3b6293fc8fa0d3604f48d",
+    "productCandidate": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "checkedUtc": "2026-12-24T08:16:14+00:00",
+    "scope": "Two independent supplements to the prespecified 3+3 full-workspace measurement. Neither replaces it. Main/candidate/candidate/main order, own freshly isolated native QA process group per run. All fixtures synthetic.",
+    "repeatedSwitches": [
+      {
+        "run": "revisit-main-1",
+        "fiveExcelVisits": 5,
+        "wordRootsAtEachVisit": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "workbooks": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "connectedCanvases": [
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ]
+        ],
+        "postDiagnosticGcJsHeapBytes": 39017832,
+        "postDiagnosticGcDomNodes": 5829,
+        "rendererSignals": [
+          {
+            "kind": "console",
+            "message": "[renderer] uncaught error: ResizeObserver loop completed with undelivered notifications."
+          }
+        ]
+      },
+      {
+        "run": "revisit-candidate-2",
+        "fiveExcelVisits": 5,
+        "wordRootsAtEachVisit": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "workbooks": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "connectedCanvases": [
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ]
+        ],
+        "postDiagnosticGcJsHeapBytes": 38863652,
+        "postDiagnosticGcDomNodes": 5896,
+        "rendererSignals": []
+      },
+      {
+        "run": "revisit-candidate-3",
+        "fiveExcelVisits": 5,
+        "wordRootsAtEachVisit": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "workbooks": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "connectedCanvases": [
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ]
+        ],
+        "postDiagnosticGcJsHeapBytes": 38842804,
+        "postDiagnosticGcDomNodes": 5896,
+        "rendererSignals": []
+      },
+      {
+        "run": "revisit-main-4",
+        "fiveExcelVisits": 5,
+        "wordRootsAtEachVisit": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "workbooks": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "connectedCanvases": [
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ],
+          [
+            [
+              1467,
+              1050,
+              true
+            ]
+          ]
+        ],
+        "postDiagnosticGcJsHeapBytes": 39053224,
+        "postDiagnosticGcDomNodes": 5829,
+        "rendererSignals": [
+          {
+            "kind": "console",
+            "message": "[renderer] uncaught error: ResizeObserver loop completed with undelivered notifications."
+          }
+        ]
+      }
+    ],
+    "processAttribution": [
+      {
+        "run": "process-main-1",
+        "freshProfile": true,
+        "forcedGc": false,
+        "rendererSignals": [
+          {
+            "kind": "console",
+            "message": "[renderer] uncaught error: ResizeObserver loop completed with undelivered notifications."
+          }
+        ],
+        "milestones": {
+          "word": {
+            "groupMedianCurrentPrivateBytes": 234831872,
+            "nativeHostMedianPrivateBytes": 7479296,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 28618752,
+              "crashpad-handler": 2560000,
+              "gpu-process": 23617536,
+              "renderer": 152825856,
+              "utility/network.mojom.NetworkService": 12521472,
+              "utility/storage.mojom.StorageService": 7208960
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 7313354,
+              "scriptRequests": 11,
+              "activeWorkbooks": 0,
+              "canvases": []
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-initial": {
+            "groupMedianCurrentPrivateBytes": 271527936,
+            "nativeHostMedianPrivateBytes": 7503872,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 33853440,
+              "crashpad-handler": 2560000,
+              "gpu-process": 23699456,
+              "renderer": 184082432,
+              "utility/network.mojom.NetworkService": 12619776,
+              "utility/storage.mojom.StorageService": 7208960
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11117401,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-steady": {
+            "groupMedianCurrentPrivateBytes": 225619968,
+            "nativeHostMedianPrivateBytes": 7254016,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34062336,
+              "crashpad-handler": 3387392,
+              "gpu-process": 23736320,
+              "renderer": 137351168,
+              "utility/network.mojom.NetworkService": 12619776,
+              "utility/storage.mojom.StorageService": 7208960
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11117401,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          }
+        }
+      },
+      {
+        "run": "process-candidate-2",
+        "freshProfile": true,
+        "forcedGc": false,
+        "rendererSignals": [],
+        "milestones": {
+          "word": {
+            "groupMedianCurrentPrivateBytes": 234536960,
+            "nativeHostMedianPrivateBytes": 7622656,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 33382400,
+              "crashpad-handler": 2555904,
+              "gpu-process": 23564288,
+              "renderer": 147570688,
+              "utility/network.mojom.NetworkService": 12615680,
+              "utility/storage.mojom.StorageService": 7225344
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 7286661,
+              "scriptRequests": 11,
+              "activeWorkbooks": 0,
+              "canvases": []
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-initial": {
+            "groupMedianCurrentPrivateBytes": 267599872,
+            "nativeHostMedianPrivateBytes": 7671808,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34611200,
+              "crashpad-handler": 2555904,
+              "gpu-process": 23674880,
+              "renderer": 179281920,
+              "utility/network.mojom.NetworkService": 12578816,
+              "utility/storage.mojom.StorageService": 7225344
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11088994,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-steady": {
+            "groupMedianCurrentPrivateBytes": 224772096,
+            "nativeHostMedianPrivateBytes": 7421952,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34877440,
+              "crashpad-handler": 3379200,
+              "gpu-process": 23724032,
+              "renderer": 135565312,
+              "utility/network.mojom.NetworkService": 12578816,
+              "utility/storage.mojom.StorageService": 7225344
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11088994,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          }
+        }
+      },
+      {
+        "run": "process-candidate-3",
+        "freshProfile": true,
+        "forcedGc": false,
+        "rendererSignals": [],
+        "milestones": {
+          "word": {
+            "groupMedianCurrentPrivateBytes": 236789760,
+            "nativeHostMedianPrivateBytes": 6053888,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34115584,
+              "crashpad-handler": 2539520,
+              "gpu-process": 23592960,
+              "renderer": 150634496,
+              "utility/network.mojom.NetworkService": 12640256,
+              "utility/storage.mojom.StorageService": 7213056
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 7286661,
+              "scriptRequests": 11,
+              "activeWorkbooks": 0,
+              "canvases": []
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-initial": {
+            "groupMedianCurrentPrivateBytes": 262684672,
+            "nativeHostMedianPrivateBytes": 6107136,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34304000,
+              "crashpad-handler": 2539520,
+              "gpu-process": 23707648,
+              "renderer": 176218112,
+              "utility/network.mojom.NetworkService": 12595200,
+              "utility/storage.mojom.StorageService": 7213056
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11088994,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-steady": {
+            "groupMedianCurrentPrivateBytes": 220082176,
+            "nativeHostMedianPrivateBytes": 5853184,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34533376,
+              "crashpad-handler": 3383296,
+              "gpu-process": 23785472,
+              "renderer": 132718592,
+              "utility/network.mojom.NetworkService": 12595200,
+              "utility/storage.mojom.StorageService": 7213056
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11088994,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          }
+        }
+      },
+      {
+        "run": "process-main-4",
+        "freshProfile": true,
+        "forcedGc": false,
+        "rendererSignals": [
+          {
+            "kind": "console",
+            "message": "[renderer] uncaught error: ResizeObserver loop completed with undelivered notifications."
+          }
+        ],
+        "milestones": {
+          "word": {
+            "groupMedianCurrentPrivateBytes": 234979328,
+            "nativeHostMedianPrivateBytes": 7020544,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 33861632,
+              "crashpad-handler": 2531328,
+              "gpu-process": 23556096,
+              "renderer": 148332544,
+              "utility/network.mojom.NetworkService": 12472320,
+              "utility/storage.mojom.StorageService": 7204864
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 7313354,
+              "scriptRequests": 11,
+              "activeWorkbooks": 0,
+              "canvases": []
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-initial": {
+            "groupMedianCurrentPrivateBytes": 268070912,
+            "nativeHostMedianPrivateBytes": 7090176,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34041856,
+              "crashpad-handler": 2531328,
+              "gpu-process": 23699456,
+              "renderer": 180887552,
+              "utility/network.mojom.NetworkService": 12615680,
+              "utility/storage.mojom.StorageService": 7204864
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11117401,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          },
+          "excel-steady": {
+            "groupMedianCurrentPrivateBytes": 221446144,
+            "nativeHostMedianPrivateBytes": 6914048,
+            "webViewClassMedianPrivateBytes": {
+              "browser": 34254848,
+              "crashpad-handler": 3362816,
+              "gpu-process": 23736320,
+              "renderer": 133357568,
+              "utility/network.mojom.NetworkService": 12615680,
+              "utility/storage.mojom.StorageService": 7204864
+            },
+            "resourcesAndSurface": {
+              "decodedScripts": 11117401,
+              "scriptRequests": 13,
+              "activeWorkbooks": 1,
+              "canvases": [
+                [
+                  1467,
+                  1050
+                ]
+              ]
+            },
+            "sampleCount": 3,
+            "membershipRetries": 0
+          }
+        }
+      }
+    ],
+    "interpretation": "Primary prespecified Excel +3.57% retained. In the supplementary short-run measurements the direction varies. Five successive visits did not create another visible workbook or retained connected Word surface. The JS heap after diagnostic GC is not the complete process. The late native-group snapshot stayed close; this does not prove absence of leaks in all use."
+  },
+  "excelExtendedNativeMemoryArchive": {
+    "archive": "ASTRA_WPS_EXCEL_DIAGNOSTICS.zip",
+    "bytes": 15037,
+    "entries": 15,
+    "sha256": "f2cd790b30665b0d811565bf696ff00f9b0a936d5e14ba040c24b0fadf267c10",
+    "summarySha256": "54634201d04be00248db7ff33700f05278e3c630d18216b4492383b1fad42db2"
   }
 }

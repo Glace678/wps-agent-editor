@@ -9,6 +9,8 @@ import {
 } from './release-smoke-lib.mjs'
 
 import { verifyBundleProvenance } from '../lib/web-bundle-provenance.mjs'
+import { pathToFileURL } from 'node:url'
+import { ensureWebBundleHistory } from './ensure-web-bundle-history.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const temporaryRoot = await mkdtemp(join(tmpdir(), 'wae-release-contract-'))
@@ -355,6 +357,32 @@ try {
   await verifyBundleProvenance(graph, rootA.slice(0, 12), '2026-02-03')
   await assert.rejects(verifyBundleProvenance(graph, unrelated, '2026-02-03'), /is not an ancestor/)
   await assert.rejects(verifyBundleProvenance(graph, rootB, '2026-02-04'), /does not match the commit date/)
+
+  // Real shallow checkout: the recorded object exists separately, but the
+  // merge's parent link is missing. A detached proof must reject before fetch.
+  const mirror = join(temporaryRoot, 'full source.git')
+  const shallow = join(temporaryRoot, 'shallow PR')
+  git(['update-ref', 'refs/heads/bundle-baseline-fixture', rootB])
+  git(['clone', '--bare', '--quiet', graph, mirror])
+  const mirrorUrl = pathToFileURL(mirror).href
+  git(['clone', '--quiet', '--depth=1', '--no-tags', mirrorUrl, shallow])
+  const here = (...args) => execFileSync('git', args, { cwd: shallow, encoding: 'utf8' }).trim()
+  here('fetch', '--quiet', '--depth=1', '--no-tags', mirrorUrl, 'refs/heads/bundle-baseline-fixture')
+  assert.equal(here('rev-parse', '--is-shallow-repository'), 'true')
+  assert.equal(here('rev-parse', 'HEAD'), merge)
+  assert.equal(here('cat-file', '-t', rootB), 'commit')
+  await assert.rejects(verifyBundleProvenance(shallow, rootB, '2026-02-03'), /shallow: true/)
+  const baseline = { commitSha: rootB, recordedAt: '2026-02-03' }
+  await assert.rejects(ensureWebBundleHistory({ cwd: shallow, expectedHead: rootA, remote: mirrorUrl, baseline }), /other than the expected/)
+  const restored = await ensureWebBundleHistory({ cwd: shallow, expectedHead: merge, remote: mirrorUrl, baseline })
+  assert.equal(restored.wasShallow, true)
+  assert.equal(here('rev-parse', 'HEAD'), merge)
+  assert.equal(here('merge-base', rootB, 'HEAD'), rootB)
+  await ensureWebBundleHistory({ cwd: graph, expectedHead: merge, remote: 'unreadable-on-purpose', baseline })
+  for (const job of ciWorkflow.replace(/\r\n/g, '\n').split(/^  [\w-]+:\s*$/m).filter((job) => /npm run build:web/.test(job))) {
+    assert.ok(job.indexOf('node scripts/release/ensure-web-bundle-history.mjs') >= 0)
+    assert.ok(job.indexOf('node scripts/release/ensure-web-bundle-history.mjs') < job.indexOf('npm run build:web'))
+  }
 
   console.log('Release contract tests passed')
 } finally {

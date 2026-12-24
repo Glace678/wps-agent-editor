@@ -59,6 +59,8 @@ jobs:
           WAE_PERF_BUDGET_FACTOR: '3'
       - run: npm run check:generated
       - run: npm run typecheck
+      - name: Hydrate and verify the exact PR checkout history
+        run: node scripts/release/ensure-web-bundle-history.mjs
       - run: npm run build:web
       - run: node scripts/release/check-bundle-inputs.mjs
       # C5: CI runners are slower than dev machines — widen whole-test and
@@ -118,6 +120,8 @@ jobs:
       - run: npm ci
       - run: npm run check:engine-patches
       - run: npm run prepare:sidecar -- --target ${{ matrix.target }}
+      - name: Hydrate and verify the exact package checkout history
+        run: node scripts/release/ensure-web-bundle-history.mjs
       - name: Build and audit renderer
         # shell: bash: the Windows matrix entries default to pwsh, which does not
         # stop on a native-command (npm/node) non-zero exit, so a failed

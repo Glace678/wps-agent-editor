@@ -1,11 +1,11 @@
 .claude/settings.local.json | 29856
-.github/workflows/ci.yml | 6710
+.github/workflows/ci.yml | 6969
 .github/workflows/release.yml | 15511
 .github/workflows/staging-smoke.yml | 9940
 .github/workflows/unsigned-prerelease.yml | 9164
 .gitignore | 805
 ARCHITECTURE.md | 5793
-ASTRA_ULTIMATE_OPT_REPORT.md | 56957
+ASTRA_ULTIMATE_OPT_REPORT.md | 58921
 LICENSE | 34523
 LOCAL_CREDENTIALS.md | 1521
 README.md | 67091
@@ -34,7 +34,7 @@ ai-model-comparison-website/src/main.tsx | 240
 ai-model-comparison-website/src/utils/cn.ts | 175
 ai-model-comparison-website/tsconfig.json | 712
 ai-model-comparison-website/vite.config.ts | 705
-docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 101853
+docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json | 119501
 opencode-interrupted-thinking.txt | 70395
 package.json | 7664
 patches/@aiden0z+pptx-renderer+1.2.4.patch | 252920
@@ -60,7 +60,8 @@ scripts/lib/load-verifier-entry.mjs | 578
 scripts/lib/tsx-web-register.mjs | 246
 scripts/lib/web-bundle-provenance.mjs | 1974
 scripts/prepare-esbuild-sidecar.mjs | 12579
-scripts/release/test-release-contract.mjs | 18692
+scripts/release/ensure-web-bundle-history.mjs | 2485
+scripts/release/test-release-contract.mjs | 20696
 scripts/run-structural-tests.mjs | 4721
 scripts/start-vite-dev.mjs | 6924
 scripts/store-github-credential.ps1 | 1195
