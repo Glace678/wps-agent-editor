@@ -4252,5 +4252,936 @@
     "targetedEdgeCases": 12,
     "retriesInTargetComparison": 0,
     "newCIBehavior": "failOnFlakyTests=true so retry successes alone cannot certify official validation."
+  },
+  "newGateExactWindowsReplay": {
+    "exactGitHead": "a224e1434aff58876eb5e7aaceffa5210929cde8",
+    "cleanAtStart": true,
+    "productIdenticalTo": "9cfafb3cfb1bb1afb87f5f0d0401d872201712d2",
+    "dependencySet": "Separate npm ci in this exact C19 checkout from its own pinned package-lock and patches; actual MuPDF WASM resolves under this physical root. No filesystem allow-list exemptions.",
+    "commands": [
+      {
+        "name": "structural",
+        "argv": [
+          "cmd",
+          "/d",
+          "/c",
+          "npm.cmd",
+          "run",
+          "test:structural"
+        ],
+        "startedUtc": "2026-12-24T08:43:38+00:00",
+        "elapsed": 88.56,
+        "exit": 0
+      },
+      {
+        "name": "e2e",
+        "argv": [
+          "node",
+          "node_modules/@playwright/test/cli.js",
+          "test",
+          "--workers=2",
+          "--retries=0",
+          "--reporter=list"
+        ],
+        "startedUtc": "2026-12-24T08:46:32+00:00",
+        "elapsed": 269.2,
+        "exit": 1
+      },
+      {
+        "name": "npm-ci",
+        "argv": [
+          "cmd",
+          "/d",
+          "/c",
+          "npm.cmd",
+          "ci",
+          "--prefer-offline",
+          "--no-audit",
+          "--fund=false"
+        ],
+        "startedUtc": "2026-12-24T08:51:51+00:00",
+        "elapsed": 421.88,
+        "exit": 0
+      },
+      {
+        "name": "e2e",
+        "argv": [
+          "node",
+          "node_modules/@playwright/test/cli.js",
+          "test",
+          "--workers=2",
+          "--retries=0",
+          "--reporter=list"
+        ],
+        "startedUtc": "2026-12-24T08:58:53+00:00",
+        "elapsed": 110.69,
+        "exit": 0
+      }
+    ],
+    "structuralPassed": 41,
+    "priorReceiptParserNote": "The original controller expected a different summary string. It did not start E2E. The full first structural invocation exited 0 with 41 distinct PASS lines and its actual summary; it was not repeated or substituted.",
+    "rejectedEnvironmentAttempt": {
+      "windowsEdge": true,
+      "passed": 40,
+      "failed": 11,
+      "reason": "Temporary node_modules junction pointed outside pinned checkout. Vite returned 403 for MuPDF WASM on all 11 PDF failures. Strict filesystem guard left enabled, raw data retained, no per-case retries used. Reinstall pinned lock physically in exact worktree to rerun all 51 in a single invocation.",
+      "diagnostics": [
+        {
+          "test": "PDF editing preserves colors, formats float font size, samples colored background, deletes embedded images, and renders crisply",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "places the PDF insertion caret at the clicked glyph on a monospace line",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "body text keeps its 2.5pt size and baseline inside a ruled editing box",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "body text keeps its 9pt size and baseline inside a ruled editing box",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "MuPDF worker edits, journals, saves, and reopens WAE annotations",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 4,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "MuPDF worker erases a body line when the replacement text is empty",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 4,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "MuPDF worker replaces body text via redaction and restores it through undo",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 4,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "PDF body text selects the line once then allows character editing with the mouse",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "PDF editor edits a whole multiline paragraph without changing neighboring text",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "PDF editor edits original body text in place and saves it",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        },
+        {
+          "test": "PDF editor portals its menus and persists edits through Ctrl+S",
+          "counts": {
+            "pageError": 1,
+            "consoleError": 5,
+            "requestFailed": 0,
+            "httpError": 3
+          },
+          "forbiddenLocalWasm": true
+        }
+      ]
+    },
+    "edgePassedFirstAttempt": 51,
+    "workers": 2,
+    "retries": 0,
+    "signals": [
+      {
+        "test": "hides the cache readout when no provider measured caching",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "renders the collaboration transcript and the aggregated cache readout",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "root-agent dropdown supports full keyboard navigation",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "sends the selected directed mode from the collaboration dialog to Tauri",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "sends the selected parallel mode from the collaboration dialog to Tauri",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "a cold editor switch unmounts Word before the spreadsheet engine is loaded",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Excel circular picker reconnects to rerendered Fortune controls",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Word color picker installs palette, custom wheel, and reset behavior",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Word color picker works inside the editor",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "dark mode DPR=1.5: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "dark mode DPR=1: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "dark mode DPR=1.25: opaque ClearType canvas, pixel snapping, and zero-shift cell editing",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "light mode DPR=1: opaque ClearType canvas keeps white gutters and matches custom font in editor",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "PDF editing preserves colors, formats float font size, samples colored background, deletes embedded images, and renders crisply",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "places the PDF insertion caret at the clicked glyph on a monospace line",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "body text keeps its 2.5pt size and baseline inside a ruled editing box",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "body text keeps its 9pt size and baseline inside a ruled editing box",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "MuPDF worker edits, journals, saves, and reopens WAE annotations",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "MuPDF worker erases a body line when the replacement text is empty",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "MuPDF worker replaces body text via redaction and restores it through undo",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "PDF body text selects the line once then allows character editing with the mouse",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "PDF editor edits a whole multiline paragraph without changing neighboring text",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "PDF editor edits original body text in place and saves it",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "PDF editor portals its menus and persists edits through Ctrl+S",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "keeps a terminal exited if its shell exits before startup is acknowledged",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "kills a session again when close wins a pending terminal start",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "routes ANSI, Unicode, input, resize, exit, and four tabs by exact session id",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "excel toolbar reflows in both directions before sidebar mouseup",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "excel toolbar repacks dynamically when cell font width changes and omits orphan overflow dividers",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "right agent sidebar collapse/expand syncs Excel live without GPU-layer flash or post-collapse lag",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "word toolbar reflows in both directions before sidebar mouseup",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Control+S saves the actual XLSX after accepting an external reload",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "dispatches every visible application menu action",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "does not rename or delete a recent file still open in a background tab",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "keeps a dirty tab open if its close-save fails and closes after a successful retry",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "keeps newer Notepad edits dirty when a previous save finishes",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "keeps the first XLSX paste dirty even before Fortune baseline settlement",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "keyboard save reports a disk failure and retries the same dirty draft",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "opens, edits, and saves a granted text startup file through typed commands",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "opens every application menu in every supported language",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "protects an unsaved draft when switching to another document tab",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "records custom shortcuts and rejects conflicting assignments",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "restores persisted folders and all document tabs through granted session paths",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Save all preserves typing during the write and clears the tab only after a matching save",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "shows one tooltip and usable color/style controls for the Excel border combo",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "starts with the typed desktop bridge and renders the workspace",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "streamed chat follows the bottom without stealing a reader’s place or draft",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "switches language and theme without loading an editor eagerly",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "clicking text in a multipage split table causes zero vertical wobble and no page thrash",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "native ctrl-wheel reaches the Word app on supporting platforms",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      },
+      {
+        "test": "Word zoom across the two-page threshold is seamless (no page rebuild, paired spreads, cover + anchor)",
+        "strict": true,
+        "totals": {
+          "pageError": 0,
+          "consoleError": 0,
+          "requestFailed": 0,
+          "httpError": 0
+        },
+        "sample": []
+      }
+    ],
+    "attachmentCopiesChecked": 51,
+    "caseSourceRule": "51 in a single clean independently installed checkout per-case no-retry run; canonical raw byte-equal to attachment. Prior invalid cross-worktree run retained explicitly.",
+    "cleanTrackedTreeAtEnd": true,
+    "finishedUtc": "2026-12-24T09:00:44+00:00"
+  },
+  "interimC20Github": {
+    "recordedUtc": "2026-12-24T09:08:27+00:00",
+    "oldCandidate": {
+      "workflow": "CI",
+      "event": "pull_request",
+      "runNumber": 44,
+      "head": "9c5b7ab5cd8db7d1b149880559bfa477ec0ad3d7",
+      "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202",
+      "status": "completed",
+      "conclusion": "failure",
+      "checkedUtc": "2026-12-24T09:06:46.768Z",
+      "jobs": [
+        {
+          "id": 159300624628,
+          "name": "verify",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        },
+        {
+          "id": 159306824979,
+          "name": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        },
+        {
+          "id": 159306825002,
+          "name": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        },
+        {
+          "id": 159306825030,
+          "name": "package (macos-15, macos, aarch64, aarch64-apple-darwin, dmg, 11.0)",
+          "status": "completed",
+          "conclusion": "failure",
+          "activeSteps": [
+            "Build and audit renderer"
+          ]
+        },
+        {
+          "id": 159306825046,
+          "name": "package (macos-15-intel, macos, x86_64, x86_64-apple-darwin, dmg, 10.15)",
+          "status": "completed",
+          "conclusion": "failure",
+          "activeSteps": [
+            "Build and audit renderer"
+          ]
+        },
+        {
+          "id": 159306825072,
+          "name": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        },
+        {
+          "id": 159306825169,
+          "name": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        }
+      ],
+      "artifacts": [
+        {
+          "id": 17752363185,
+          "name": "unsigned-pr-windows-aarch64",
+          "bytes": 17658297,
+          "expired": false,
+          "expiresAt": "2026-12-31T08:43:48Z",
+          "digest": "sha256:764741df37def4391bc8e62f1f59a4e7ba23095d628816d24544a1b9a9a35f0c",
+          "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202/artifacts/17752363185"
+        },
+        {
+          "id": 17752231330,
+          "name": "unsigned-pr-linux-aarch64",
+          "bytes": 96003431,
+          "expired": false,
+          "expiresAt": "2026-12-31T08:41:41Z",
+          "digest": "sha256:56c856e154cfb84f30bd5fbe75842c84bee60d719289306316b9087ffa07c402",
+          "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202/artifacts/17752231330"
+        },
+        {
+          "id": 17751638993,
+          "name": "unsigned-pr-windows-x86_64",
+          "bytes": 18484089,
+          "expired": false,
+          "expiresAt": "2026-12-31T08:45:39Z",
+          "digest": "sha256:94083be274c054cc173f33c07af75265caa11265ee12fcfdd9d6ff7dfbbbc7e4",
+          "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202/artifacts/17751638993"
+        },
+        {
+          "id": 17751133233,
+          "name": "unsigned-pr-linux-x86_64",
+          "bytes": 98264984,
+          "expired": false,
+          "expiresAt": "2026-12-31T08:40:56Z",
+          "digest": "sha256:eca8230440873e166e43c6c9598f994fc20c5b13e0891e2f0b119bd2e2cb58be",
+          "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202/artifacts/17751133233"
+        }
+      ]
+    },
+    "currentCandidate": {
+      "workflow": "CI",
+      "event": "pull_request",
+      "runNumber": 45,
+      "head": "a224e1434aff58876eb5e7aaceffa5210929cde8",
+      "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595",
+      "status": "queued",
+      "conclusion": null,
+      "checkedUtc": "2026-12-24T09:07:47.804Z",
+      "jobs": [
+        {
+          "id": 159313308646,
+          "name": "verify",
+          "status": "completed",
+          "conclusion": "success",
+          "activeSteps": []
+        },
+        {
+          "id": 159324375354,
+          "name": "package (macos-15-intel, macos, x86_64, x86_64-apple-darwin, dmg, 10.15, --max-old-space-size=4096)",
+          "status": "queued",
+          "conclusion": null
+        },
+        {
+          "id": 159324375426,
+          "name": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+          "status": "in_progress",
+          "conclusion": null,
+          "activeSteps": [
+            "Build unsigned test bundle"
+          ]
+        },
+        {
+          "id": 159324375434,
+          "name": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+          "status": "in_progress",
+          "conclusion": null,
+          "activeSteps": [
+            "Build unsigned test bundle"
+          ]
+        },
+        {
+          "id": 159324375480,
+          "name": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+          "status": "in_progress",
+          "conclusion": null,
+          "activeSteps": [
+            "Build unsigned test bundle"
+          ]
+        },
+        {
+          "id": 159324375490,
+          "name": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+          "status": "in_progress",
+          "conclusion": null,
+          "activeSteps": [
+            "Build unsigned test bundle"
+          ]
+        },
+        {
+          "id": 159324375497,
+          "name": "package (macos-15, macos, aarch64, aarch64-apple-darwin, dmg, 11.0, --max-old-space-size=4096)",
+          "status": "queued",
+          "conclusion": null
+        }
+      ],
+      "artifacts": []
+    },
+    "note": "Independent exact heads. Do not reuse an artifact from one run as an artifact of the other."
   }
 }

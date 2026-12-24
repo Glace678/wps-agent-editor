@@ -503,3 +503,9 @@ C18 在 Windows 通过无凭据公网真实复现和修复 depth-one PR 合并�
 - 仅两个有实证 OOM 的 macOS 架构的两处 Vite 调用（独立 renderer，及 Tauri beforeBuildCommand 的嵌套 renderer）使用有界 4,096 MiB old-space。该公开仓 [标准 macOS runner 标称 M1 7 GB、Intel 14 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)；在真实作业中另记总量/空闲/实际 V8 堆限。其余目标、安装后的应用、产物大小门限均不变。
 - Excel 字体用例先实点 A1 并目视确认对应字体和宽度已稳定，再选择 B1 验证其真实字体。工具栏必须比 A1 多装按钮，分隔符、留白、菜单持续打开等原断言保持。右侧栏的 240 ms 视觉帧追踪现在从页面收到可信点击时开始，不把 Playwright 等待按钮可操作的时间算入动画；原有位移、防 GPU 闪烁和对齐阈值未放宽。
 - Windows 真实 Edge、2 个 worker、禁止重试；两个曾抖动的场景分别重复 6 遍，12/12 通过。发布合同与 TypeScript 同步通过。官方 CI 新设置会把重试才过视为失败，不能用重试掩盖后续抖动。完整本地 C12 与 C18 hosted 结果仍依各自 SHA 分开列账。
+
+## C20：固定 C19 的 Windows 严格整跑与 hosted 进度（非终版）
+
+从干净的独立 C19 检出完整结构一次 41/41，真实 Windows Edge 用 2 个 worker、禁重试一次运行全套，51/51 首次成功。每例原始信号与 Playwright 的附件副本逐字节比对：51 个独立用例，页面错误、console.error、失败请求、HTTP 错误均为零。原有产品、本机 C12 的其他门禁和这次收紧后的 C19 不混计。
+
+[C18 的 CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 记录 4 个当时实际上传的工件；[C19 的 CI #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595) 当时已有 0 个，其他作业仍按实际状态记录。两次 run 和各产物 SHA 不互相替代，尚不能只因已有部分包就宣布六平台完成。
