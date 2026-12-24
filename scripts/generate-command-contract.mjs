@@ -78,14 +78,17 @@ async function writeAtomic(filePath, content) {
   await rename(tmp, filePath)
 }
 
-if (write) {
+let existing
+try {
+  existing = (await readFile(outputPath, 'utf8')).replaceAll('\r\n', '\n')
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+if (existing === generated) {
+  console.log('Desktop command contract passed (' + registered.length + ' commands)')
+} else if (write) {
   await writeAtomic(outputPath, generated)
-  console.log(`Generated ${registered.length} desktop command names`)
+  console.log('Generated ' + registered.length + ' desktop command names')
 } else {
-  // Normalize CRLF so Windows checkouts with core.autocrlf=true still compare equal.
-  const existing = (await readFile(outputPath, 'utf8').catch(() => '')).replace(/\r\n/g, '\n')
-  if (existing !== generated) {
-    throw new Error('Desktop command manifest is stale; run npm run generate:commands')
-  }
-  console.log(`Desktop command contract passed (${registered.length} commands)`)
+  throw new Error('Desktop command manifest is stale; run npm run generate:commands')
 }

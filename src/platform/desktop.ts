@@ -46,6 +46,7 @@ import {
   forgetFileGrant,
   getFileGrantId,
   registerFileGrant,
+  type GrantUse,
 } from './grants'
 import { subscribeDesktopEvent } from './subscription'
 import { desktopTransport } from './transport'
@@ -80,7 +81,7 @@ function accessArgs(path: string): { path: string; grantId: string } {
   return { path, grantId }
 }
 
-function grantedPath(value: unknown, capability: string): GrantedPath {
+function grantedPath(value: unknown, capability: string, use: GrantUse = 'browse'): GrantedPath {
   if (isRecord(value) && typeof value.path === 'string') {
     const grantId = typeof value.grantId === 'string' ? value.grantId : undefined
     if (!grantId) {
@@ -91,7 +92,7 @@ function grantedPath(value: unknown, capability: string): GrantedPath {
       })
     }
     const grant: GrantedPath = { path: value.path, grantId }
-    registerFileGrant(grant)
+    registerFileGrant(grant, use)
     return grant
   }
   throw new AppError({
@@ -101,8 +102,8 @@ function grantedPath(value: unknown, capability: string): GrantedPath {
   })
 }
 
-function optionalGrantedPath(value: unknown, capability: string): GrantedPath | null {
-  return value === null || value === undefined ? null : grantedPath(value, capability)
+function optionalGrantedPath(value: unknown, capability: string, use: GrantUse = 'browse'): GrantedPath | null {
+  return value === null || value === undefined ? null : grantedPath(value, capability, use)
 }
 
 function grantedItems<T extends GrantedPath>(value: unknown, capability: string): T[] {
@@ -112,8 +113,8 @@ function grantedItems<T extends GrantedPath>(value: unknown, capability: string)
   return value.map((entry) => ({ ...entry as T, ...grantedPath(entry, capability) }))
 }
 
-function openedFile(value: unknown, capability: string): OpenedFile {
-  const grant = grantedPath(value, capability)
+function openedFile(value: unknown, capability: string, use: GrantUse = 'browse'): OpenedFile {
+  const grant = grantedPath(value, capability, use)
   const recent = isRecord(value) && Array.isArray(value.recent) ? value.recent : []
   return {
     ...grant,
@@ -123,7 +124,7 @@ function openedFile(value: unknown, capability: string): OpenedFile {
 
 function fileMutationResult(value: FileMutationResult, capability: string): FileMutationResult {
   if (value.path !== undefined || value.grantId !== undefined) {
-    grantedPath(value, capability)
+    grantedPath(value, capability, 'document')
   }
   if (value.recent !== undefined) {
     value.recent = grantedItems(value.recent, `${capability}.recent`)
@@ -223,7 +224,7 @@ const files: FilesApi = {
       DESKTOP_COMMANDS.files.open,
       accessArgs(filePath),
     )
-    return openedFile(value, 'files.open')
+    return openedFile(value, 'files.open', 'document')
   },
   async openExternal(filePath) {
     const value = await invokeDesktop<unknown>(
@@ -295,7 +296,7 @@ const files: FilesApi = {
       DESKTOP_COMMANDS.files.selectSaveFile,
       defaultName ? { defaultName } : undefined,
     )
-    return optionalGrantedPath(value, 'files.selectSaveFile')
+    return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
   },
   async stat(filePath) {
     const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.files.stat, accessArgs(filePath))

@@ -97,6 +97,60 @@
 
 C2 50bd4a1 合并源码／门禁。按文件分类复核审计范围 90 个文件，17 个重叠文件按主线的新实现手工融合。C2 Linux Rust 250/250；多项后续新增回归见下一节。WPS 9 语言键对齐、Excel ClearType／工具栏、Word 晃动和 PDF 原位编辑继续保留主线引擎补丁，不以旧审计分支的历史包体或执行记录冒充本分支。
 
+### 文件层的三方核对
+
+以 c666a2c8 为共同祖先，比对 audit 收尾、main、C1、C2 的 Git blob；同一文件只算一次。只比对 Git 树元数据，不检查任何个人配置内容。恢复后的复算与历史文字中的“手工处理”是不同口径：31 个路径在 main 相对共同祖先也改变。区别“源文件内容完全相同”和“在新实现中保留同样行为”。
+
+|C2 文件状态|个数|
+|---|---:|
+|C2 与历史补丁 blob 一致|53|
+|C2 按较新接口融合|24|
+|主线与历史本已相同|4|
+|保留较新主线内容|6|
+|沿用已在 C1 整合的版本|3|
+|总计|90|
+
+|历史组|本轮具体文件决定（按历史定位映射）|
+|---|---|
+|F01|① src-tauri/src/files/history.rs：C2 与历史补丁 blob 一致|
+|F02|① src-tauri/src/files/atomic.rs：C2 与历史补丁 blob 一致|
+|F03|① src-tauri/src/files/atomic.rs：C2 与历史补丁 blob 一致|
+|D01|① src-tauri/src/documents/presentation.rs：C2 与历史补丁 blob 一致|
+|D02|① src-tauri/src/documents/presentation.rs：C2 与历史补丁 blob 一致|
+|U01|① src-tauri/src/update_health.rs：C2 按较新接口融合|
+|U02|① src-tauri/src/update_health.rs：C2 按较新接口融合|
+|U03|① src-tauri/src/update_health.rs：C2 按较新接口融合|
+|N01|① src-tauri/src/agents/provider.rs：C2 与历史补丁 blob 一致；① src-tauri/src/providers/sse_limits.rs：C2 与历史补丁 blob 一致|
+|N02|① src-tauri/src/process/debugger.rs：C2 与历史补丁 blob 一致；① src-tauri/src/process/mod.rs：C2 与历史补丁 blob 一致；① src-tauri/src/process/runner.rs：沿用已在 C1 整合的版本|
+|N03|① src-tauri/src/process/terminal.rs：C2 按较新接口融合；① src/components/layout/panel/TerminalView.tsx：C2 按较新接口融合|
+|N04|① src/components/layout/panel/DebugConsoleView.tsx：C2 与历史补丁 blob 一致；① src/lightweight-office/editors/CodeEditor.tsx：C2 按较新接口融合；① src/stores/debug.store.ts：C2 与历史补丁 blob 一致|
+|N05|① src/components/agent/AgentSidebar.tsx：C2 按较新接口融合；① src/stores/agent.store.ts：C2 按较新接口融合|
+|B01|① src/components/agent/AgentSidebar.tsx：C2 按较新接口融合；① src/lightweight-office/agent/document-bridge.ts：C2 按较新接口融合；① src/lightweight-office/agent/useAgentBridge.ts：C2 与历史补丁 blob 一致|
+|B02|① src/components/agent/AgentSidebar.tsx：C2 按较新接口融合；① src/lightweight-office/agent/document-bridge.ts：C2 按较新接口融合|
+|S01|① src/lightweight-office/LightweightDocumentEditor.tsx：C2 与历史补丁 blob 一致；① src/stores/editor.store.ts：C2 与历史补丁 blob 一致|
+|S02|① src/components/file-manager/RecentFiles.tsx：C2 与历史补丁 blob 一致|
+|S03|① src/components/file-manager/FileManager.tsx：C2 按较新接口融合；① src/platform/subscription.ts：C2 与历史补丁 blob 一致|
+|X01|① src/lightweight-office/editors/ExcelEditor.tsx：C2 按较新接口融合；① src/lightweight-office/utils/xlsx-convert.ts：C2 按较新接口融合|
+|X02|① src/lightweight-office/utils/xlsx-convert.ts：C2 按较新接口融合|
+|X03|① src/lightweight-office/utils/xlsx-convert.ts：C2 按较新接口融合|
+|X04|① src/lightweight-office/utils/xlsx-convert.ts：C2 按较新接口融合|
+|X05|① src/lightweight-office/editors/ExcelEditor.tsx：C2 按较新接口融合；① src/lightweight-office/utils/excel-dirty.ts：C2 按较新接口融合|
+|X06|① src/lightweight-office/editors/ExcelEditor.tsx：C2 按较新接口融合|
+|T01|① src/lightweight-office/editors/TextEditor.tsx：C2 与历史补丁 blob 一致|
+|D03|① src/lightweight-office/editors/PresentationViewer.tsx：C2 与历史补丁 blob 一致；① src/lightweight-office/utils/file-io.ts：C2 与历史补丁 blob 一致|
+|P01|① src/lightweight-office/pdf/mupdf.worker.ts：C2 按较新接口融合；① src/lightweight-office/pdf/worker/handles.ts：C2 与历史补丁 blob 一致|
+|P02|① src/lightweight-office/pdf/mupdf.worker.ts：C2 按较新接口融合|
+|P03|① src/lightweight-office/pdf/mupdf.worker.ts：C2 按较新接口融合|
+|P04|① src/lightweight-office/pdf/mupdf-client.ts：C2 按较新接口融合；① src/lightweight-office/pdf/mupdf-protocol.ts：C2 按较新接口融合|
+|P05|① src/lightweight-office/editors/PdfViewer.tsx：C2 按较新接口融合；① src/lightweight-office/pdf/mupdf-client.ts：C2 按较新接口融合|
+|P06|① src/lightweight-office/pdf/mupdf-client.ts：C2 按较新接口融合；① src/lightweight-office/pdf/mupdf.worker.ts：C2 按较新接口融合|
+|P07|① src/lightweight-office/pdf/mupdf.worker.ts：C2 按较新接口融合|
+|L01|① scripts/check-i18n.ts：C2 与历史补丁 blob 一致；① src-tauri/src/error.rs：C2 与历史补丁 blob 一致；① src/lightweight-office/pdf/pdf-messages.ts：C2 与历史补丁 blob 一致|
+|C01|① package-lock.json：保留较新主线内容|
+|C02|① .github/workflows/ci.yml：C2 按较新接口融合；① .github/workflows/release.yml：C2 与历史补丁 blob 一致；① .github/workflows/unsigned-prerelease.yml：C2 与历史补丁 blob 一致|
+|C03|① scripts/clear-vite-cache.mjs：C2 按较新接口融合|
+|C04|① scripts/lib/load-verifier-entry.mjs：C2 与历史补丁 blob 一致；① scripts/lib/tsx-web-register.mjs：C2 与历史补丁 blob 一致；① scripts/verify-collaboration-transcript.mjs：C2 与历史补丁 blob 一致；① scripts/verify-i18n-keys.mjs：C2 与历史补丁 blob 一致|
+
 ## Sprint 3：跨模块发现
 
 |问题|修复／回归|
@@ -148,3 +202,42 @@ C8 是可复核的持续工程检查点。最终 21 命令、桌面交互截图�
 - 同一工作树的发布契约修复后退出 0，验证 LF/CRLF 以及实际浅克隆应被拒；初次 Windows 运行的错误记录保留。TypeScript 两个配置均通过。
 - check:generated 发现 Windows 在有效输出目录已被开发服务监听时，即使 59 个文件逻辑内容完全相同，仍强制重命名目录并报 EPERM。本次完整执行 Rust 绑定导出后按全部输出的相对路径和文本比对；除 CRLF/LF 外不得有任何字符不同。若一致，不触碰正在使用的目录；内容/索引/文件集不一致仍走发布。目的目录存在并不构成通过。5 个正反断言与真实 check:generated 复跑通过；没有更改 DTO 快照。
 - 新模块和新测试已登记；C8 一开始的 40 项旧结构脚本全绿，新脚本另有定向实跑。首次加入时遇到的 Rust 工具组件缺失已补；全量格式化检查退出 0。Clippy、41 项整批、最终浏览器和构建结果待在同一最终提交对账。
+
+## C9：真实桌面故障与修复（非终版）
+
+- C8 的普通 Windows Tauri/WebView2 窗口打开测试 TXT 后，界面显示已编辑，但 Ctrl+S 不能落盘，宿主明确返回只读。源码确认：明确打开文档的有效写票被同一路径的被动最近文件票覆盖。C9 区分宿主已经签发的“明确打开/另存为/重命名结果”与被动浏览票，保留原 Rust 路径权限、窗口所有权约束和只读列表，未创建新权限。相同 Windows 入口下，文本编辑后从真实磁盘读回；在第二张幻灯片编辑后重新读取 ZIP 内 slide2.xml；Markdown 修改后从磁盘读回并切换表格视图。测试仅使用独立配置和七个合成文件，未读写个人文件。QA 二进制使用 C8 相同原生代码，C9 变更在前端；仅 QA 标识及专用回环调试端口不同于生产配置。
+- C8 到 C9：PDF 字体不再跨已替换的 Worker 共享安装状态，ACK 后或失败后不再留存原始字体。Windows Node 22 的真实 React hook、模拟字体读取/Worker ACK、8 × 2 MiB、每版 3 次：C8 强制 GC 后仍有 8 个源数组（16,777,216 B），C9 为 0 个（0 B）。不是应用工作集／物理机峰值。并发读取、可独立转移的缓冲区、失败重试、旧 Worker ACK、内置字体均有针对性断言。
+- Playwright 每例生成 runtime-signals.json，统计 pageerror、console error、HTTP 4xx/5xx、requestfailed；任何未处理脚本错误须失败，三个普通工作区流程四项必须全零。启用门禁后 3/3 确实暴露 /favicon.ico 的 404；重用现有应用图标后同一组三项 3/3、四项计数全零。负向场景有意触发的错误单独保存，不能计作“全应用零错误”。
+- 命令清单生成器在输出等价的 Windows CRLF 工作树重复执行也曾重写文件、失去 mtime：C8 固定时间戳回归失败，C9 相同用例通过，故意改坏数据仍拒绝。9 语种菜单、键盘操作及水平方向交互保留。
+- 六种 CI 目标三元组均用 rustc 1.92.0 的真实 cfg 输出核对过（各带/不带 test 共 12 个组合），检查进程模块选择及共同函数签名；不是六平台编译、安装和实机验证。尚无 GitHub 的六平台构建结果。
+- 在初始包体历史数值之外，C8 同机 gzip 为 349,442 B，比 main 的 358,163 B 少 8,721 B（2.44%）。
+
+### 用户要求的 21 条命令逐条账本
+
+下面是 C8 已有的对应证据；C9 及终版须对最终候选重新执行，不能挪用旧证据。日志名指 Windows 测试证据目录，非线上 Actions。
+
+|#|原始命令|C8 已观察结果|证据日志|
+|---:|---|---|---|
+|1|`npm run check:engine-patches`|通过|c8-engines.log|
+|2|`node scripts/check-version.mjs`|通过|c8-version.log|
+|3|`npm run check:sensitive`|通过|c8-sensitive.log|
+|4|`node scripts/release/test-release-contract.mjs`|通过（CRLF 修复后）|c8-verified-release-contract.log|
+|5|`node scripts/check-npm-audit.mjs --mode full`|0 个未豁免 high / critical|c8-full-audit.log|
+|6|`node scripts/check-npm-audit.mjs --mode production`|0 个未豁免 high / critical|c8-production-audit.log|
+|7|`node scripts/release/verify-bundle-associations.mjs --platform windows --hooks src-tauri/windows/installer-hooks.nsh`|通过|c8-associations.log|
+|8|`npm run check:i18n`|9 语种 × 889 键|c8-i18n.log|
+|9|`npm run check:providers`|通过|c8-providers.log|
+|10|`npm run check:generated`|通过；59 个输出文件逐项一致|c8-verified-generated.log|
+|11|`npm run check:test-scripts`|通过|c8-complete-wired.log|
+|12|`npm run typecheck`|通过|c8-verified-typecheck.log|
+|13|`npm run test:structural`|旧 40 个整批通过；新增生成树回归另行执行，非同次 41 个|c8-final-structural.log|
+|14|`npm run test:web-canaries`|固定 C8 21/21|win-c8-canaries.log|
+|15|`npm run prepare:sidecar`|通过|c8-final-sidecar.log|
+|16|`npm run build`|通过；起始 gzip 349,442 B|c8-final-build.log|
+|17|`node scripts/release/check-bundle-inputs.mjs`|通过|c8-final-bundle-inputs.log|
+|18|`cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`|通过|c8-final-fmt.log|
+|19|`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`|通过，-D warnings|c8-final-clippy.log|
+|20|`cargo test --manifest-path src-tauri/Cargo.toml`|Windows GNU 257/257|c8-final-test.log|
+|21|`WAE_E2E_TEST_TIMEOUT_MS=120000 WAE_E2E_STEP_TIMEOUT_MS=45000 WAE_PERF_BUDGET_FACTOR=3 npm run test:e2e`|固定 C8 47/47，Edge + 仿真桌面桥|win-c8-all-e2e.log|
+
+C9 实机当前可逐图复核的已通过步骤：01-workspace、02-native-text-save、03-native-presentation-navigation、04-native-presentation-edit-save、06-native-markdown。截图与 JSON 来自 native-evidence-c9-explicit；未完成或未通过之项未列为成功。后续候选须继续全量验收。

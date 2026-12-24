@@ -191,6 +191,41 @@ function tableInsertion() {
   }
 }
 
+async function fontAcksBelongToTheirWorker() {
+  const { createWorkerFontTransfer } = await import('../src/lightweight-office/pdf/worker-font-transfer.ts')
+  let reads = 0
+  const transfer = createWorkerFontTransfer(async () => { reads++; return Uint8Array.from([11, 22, 33]) })
+  const a = {}, b = {}
+  const sent = Promise.withResolvers(), ack = Promise.withResolvers()
+  const first = transfer(a, 'local-font', async bytes => {
+    assert.deepEqual([...new Uint8Array(bytes)], [11, 22, 33])
+    sent.resolve()
+    return ack.promise
+  })
+  await sent.promise
+  // A's last acknowledgment arrives after B exists. It cannot mark B as installed.
+  ack.resolve('old file saved')
+  assert.equal(await first, 'old file saved')
+  assert.equal(await transfer(b, 'local-font', async bytes => bytes.byteLength), 3)
+  assert.equal(await transfer(a, 'local-font', async bytes => bytes), undefined)
+  assert.equal(await transfer(b, 'local-font', async bytes => bytes), undefined)
+  assert.equal(reads, 2)
+
+  const c = {}, buffers = []
+  const concurrent = Array.from({ length: 2 }, () => transfer(c, 'new-font', async bytes => {
+    buffers.push(bytes)
+    return structuredClone(bytes, { transfer: [bytes] }).byteLength
+  }))
+  assert.deepEqual(await Promise.all(concurrent), [3, 3])
+  assert.notEqual(buffers[0], buffers[1])
+  assert.equal(reads, 3, 'one host read, two independently transferable buffers')
+  await assert.rejects(transfer(c, 'retry-font', async () => { throw new Error('not installed') }), /not installed/)
+  assert.equal(await transfer(c, 'retry-font', async bytes => bytes.byteLength), 3)
+  assert.equal(reads, 5, 'failed application did not retain the source bytes')
+  assert.equal(await transfer(c, 'builtin:helvetica', async bytes => bytes), undefined)
+  assert.equal(reads, 5, 'built-in font does not read the OS font')
+}
+
 // Count actual reads of committed historical messages, not renders of the parent list.
 async function unchangedChatHistoryStaysCold() {
   const dom = new JSDOM('<div id="messages"></div>', { url: 'http://localhost/' })
@@ -244,7 +279,45 @@ async function unchangedChatHistoryStaysCold() {
   }
 }
 
+async function openedDocumentSurvivesRecentRefresh() {
+  const { desktopApi } = await import('../src/platform/desktop.ts')
+  const { configureTauriBindings } = await import('../src/platform/transport.ts')
+  const path = '/test-only/opened.txt'
+  const neighbor = '/test-only/neighbor.txt'
+  const listing = (path) => ({ path, grantId: 'browse:' + path, name: 'fixture', openedAt: 0 })
+  const writes = []
+  configureTauriBindings({ invoke: async (command, args) => {
+    if (command === 'files_get_recent' || command === 'files_list') return [listing(path), listing(neighbor)]
+    if (command === 'files_open') return { path, grantId: 'from-explicit-open', recent: [listing(path)] }
+    if (command === 'documents_save_text') {
+      if (args.grantId !== 'from-explicit-open' || args.path !== path) throw new Error('The grant is read-only')
+      writes.push(args.text)
+      return { success: true }
+    }
+    throw Error('Unexpected command ' + command)
+  } })
+  try {
+    await desktopApi.files.getRecent()
+    await assert.rejects(desktopApi.documents.saveText(neighbor, 'not allowed'), /read-only/)
+    await desktopApi.files.open(path)
+    await desktopApi.files.getRecent()
+    await desktopApi.files.list(neighbor)
+    await desktopApi.documents.saveText(path, 'explicit document write')
+    assert.deepEqual(writes, ['explicit document write'])
+    assert.equal(desktopApi.files.getGrantId(neighbor), 'browse:' + neighbor)
+    desktopApi.files.forgetGrant(path)
+    assert.equal(desktopApi.files.getGrantId(path), undefined)
+    await desktopApi.files.getRecent()
+    await assert.rejects(desktopApi.documents.saveText(path, 'only recent now'), /read-only/)
+  } finally {
+    desktopApi.files.forgetGrant(path)
+    desktopApi.files.forgetGrant(neighbor)
+    configureTauriBindings(undefined)
+  }
+}
+
 inputColorsAndPaths()
+await openedDocumentSurvivesRecentRefresh()
 await workbook()
 imageHeadersAndLayout()
 await latePdfWrites()
@@ -252,4 +325,5 @@ scopedStreams()
 await documentSwitches()
 tableInsertion()
 await unchangedChatHistoryStaysCold()
+await fontAcksBelongToTheirWorker()
 console.log('Editor state, persistence and lifecycle regressions passed')

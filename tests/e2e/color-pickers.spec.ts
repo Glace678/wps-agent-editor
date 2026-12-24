@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import path from 'node:path'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'

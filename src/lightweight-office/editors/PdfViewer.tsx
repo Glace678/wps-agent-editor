@@ -245,7 +245,7 @@ export function PdfViewer({
     () => [...PDF_BASE_FONTS, ...systemFontFaces.filter(isPdfEmbeddableFont)],
     [systemFontFaces],
   )
-  const { selectFontFace, fontTransfer, loadedWorkerFontsRef, fontBytesRef } = usePdfWorkerFonts(eligibleFontFaces)
+  const { selectFontFace, withWorkerFont } = usePdfWorkerFonts(eligibleFontFaces)
 
   const syncTextEditState = useCallback((record: PdfTextAnnotationRecord) => {
     const bold = record.font.weight >= 700
@@ -355,8 +355,6 @@ export function PdfViewer({
     const client = new MuPdfWorkerClient(crypto.randomUUID())
     clientRef.current?.dispose()
     clientRef.current = client
-    loadedWorkerFontsRef.current.clear()
-    fontBytesRef.current.clear()
     pendingTextEditRef.current.clear()
     freshTextAnnotationsRef.current.clear()
     bodyDraftsRef.current.clear()
@@ -730,13 +728,8 @@ export function PdfViewer({
     client: MuPdfWorkerClient,
     record: PdfTextAnnotationRecord,
   ): Promise<PdfMutationResult> => {
-    const data = await fontTransfer(record.font)
-    const result = await client.upsertText(record, data)
-    if (!record.font.fontId.startsWith('builtin:')) {
-      loadedWorkerFontsRef.current.add(record.font.fontId)
-    }
-    return result
-  }, [fontTransfer])
+    return withWorkerFont(client, record.font.fontId, data => client.upsertText(record, data))
+  }, [withWorkerFont])
 
   const commitText = useCallback((record: PdfTextAnnotationRecord) => {
     const client = clientRef.current
@@ -857,13 +850,11 @@ export function PdfViewer({
       client,
       async () => {
         try {
-          const data = await fontTransfer(record.font)
-          const result = await client.replaceBodyText(pageIndex, draft.redactionRect, record, data, draft.redactionRects)
-          if (!record.font.fontId.startsWith('builtin:')) {
-            loadedWorkerFontsRef.current.add(record.font.fontId)
-          }
-          return result
+          return await withWorkerFont(client, record.font.fontId, data =>
+            client.replaceBodyText(pageIndex, draft.redactionRect, record, data, draft.redactionRects))
         } catch (cause) {
+          // A reopened document owns a different annotation set, even if its ids match.
+          if (clientRef.current !== client) throw cause
           // 提交失败：移除仅存在于本地的草稿注释，避免页面残留无法提交的孤儿框
           const reverted = annotationsRef.current.filter((item) => item.id !== record.id)
           annotationsRef.current = reverted
@@ -877,7 +868,7 @@ export function PdfViewer({
       refreshPage,
     )
     return true
-  }, [fontTransfer, queueMutation, setSelectedAnnotationId])
+  }, [withWorkerFont, queueMutation, setSelectedAnnotationId])
 
   /**
    * 清理所有「新建但从未输入」的文本框（点击别处/退出编辑/保存时调用）。

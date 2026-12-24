@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
 import { normalizePdfUnicodeText } from '../../src/lightweight-office/pdf/pdf-text-normalize'

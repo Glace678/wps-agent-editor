@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 import { assertPerfBudgets, perfBudget } from './support/perf'

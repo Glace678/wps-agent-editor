@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import ExcelJS from 'exceljs'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { e2eTestTimeout } from './support/timeouts'

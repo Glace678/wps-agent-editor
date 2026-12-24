@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import type { AgentRunTaskRequest } from '../../src/types/generated/AgentRunTaskRequest'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 

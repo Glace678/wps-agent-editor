@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page } from './support/browser-acceptance'
 import path from 'node:path'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 import { e2eStepTimeout, e2eTestTimeout } from './support/timeouts'
