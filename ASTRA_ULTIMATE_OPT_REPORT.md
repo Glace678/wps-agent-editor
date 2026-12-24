@@ -450,3 +450,24 @@ Windows x64 真桌面与 Edge 测试桥分别列账。本地验证不代表原�
 仅附件 UI：真实 Edge 打开生产构建，经可见的代理下拉框选择本地夹具代理，正文留空、选择附件、发送、刷新后从历史恢复；3/3，运行诊断 0 条。独立本地 fixture 保存 2 次、恢复 1 次；临时 grant 只随当次调用，不写历史。首轮遗漏选择代理未找到输入框，未计为通过。本项没有访问外部模型；Rust 的独立重启回归是另一条证据。
 
 同机 A/B 尚在准备或执行，未拿到全部成对窗口数据，不报告整机内存改善。主程序、补丁及 Rust 依赖均取各自提交，不能以 C12 库冒充 main。已完成可比重放 1/6；基线准备：01-main-exact-npm-ci=0, 02-main-prepare-sidecar=0, 03-main-release-renderer=0, 04-main-isolated-ordinary-qa-bin=101, 05-main-link-auxiliary-cdylib-only=0。 当前独立原生构建记录了 370 条 crate 编译进度，最后一项 which v8.0.6。
+
+## C16：整进程组内存对照与附件复开
+
+测试源码仍为 9cfafb3cfb1bb1afb87f5f0d0401d872201712d2；默认分支 9479c463c9e86970d7f3b6293fc8fa0d3604f48d 仅作只读 detached 对照。详细结果见 [机器可读验收记录](docs/validation/ASTRA_WPS_WINDOWS_EVIDENCE.json)。
+
+同日在此 Windows 机器分别从原锁与对应补丁重建，真实初载 gzip：main 358,159 B → C12 350,184 B，减少 7,975 B（2.23%）。C14 所引较早 main 样本为 358,163 B；此处以同日重建为准。
+
+原版 main 在 Tauri 辅助 DLL 的 GNU 链接步骤失败（导出序号 197727）。仅对该辅助 DLL 使用和候选相同的禁止隐式导出参数；没有改变 main 跟踪源码、最终 EXE 的链接参数或运行配置。初始失败及补充构建日志均保留。
+
+同一 Windows x64 机器、同一 Edg/159.0.4402.78 与视口，分别从两个 Git 树以相同编译设置构建原生 QA 宿主及对应生产渲染资源。每组 3 次独立启动；固定打开 TXT → Word → Excel → PDF。每个时点 UI 就绪静置 2 秒，再每秒取样，共 5 次。仅合计该 Tauri 宿主和核实了专属 profile 的 WebView2 后代当时的私有提交字节。这里不是 RSS、JS heap、系统整机用量或不同时间的峰值相加。
+
+|就绪时点|main 中位 MiB|C12 中位 MiB|候选变化|
+|---|---:|---:|---:|
+|TXT 稳态|141.56|138.59|-2.09%|
+|Word 已就绪|214.90|211.52|-1.57%|
+|从 Word 切 Excel|232.58|240.89|+3.57%|
+|PDF 文字层就绪|309.92|311.89|+0.63%|
+
+正数表示候选占用更高，负数表示更低；三对重放不外推所有设备，更不把早期字体数组 16 MiB→0 当作整进程内存。完整局部样本、散列和截图均可复查。
+
+本机综合包：D:\Temp\WpsAstra-v2\ASTRA_WPS_C12_WINDOWS_AND_MEMORY.zip，SHA-256 67a3d93cab25f85ce21abcd217a4ad68f0334f70d853e33bef17a7dc0f6f932b。本节不代表 hosted 六平台构建、签名发布或六台实体机实测。
