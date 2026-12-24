@@ -182,3 +182,37 @@ test('clicking text in a multipage split table causes zero vertical wobble and n
     expect(selRectCount).toBeGreaterThan(0)
   }
 })
+
+test('closing a real Word document releases only its pending Pinia devtools registrations', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(75_000))
+  await installWordDesktopMock(page)
+  await page.goto('/')
+  await expect(page.locator('.superdoc-page').first()).toBeVisible({ timeout: 45_000 })
+  await expect(page.locator('.superdoc-toolbar').first()).toBeAttached()
+
+  const realRegistrations = await page.evaluate(() => {
+    type Descriptor = { id: string; app: object }
+    type Entry = { pluginDescriptor: Descriptor } | [Descriptor, () => void]
+    const queue: Entry[] = Reflect.get(window, '__VUE_DEVTOOLS_PLUGINS__')
+    if (!Array.isArray(queue)) throw new Error('Real Vue devtools queue not installed')
+    const descriptor = (entry: Entry) => Array.isArray(entry) ? entry[0] : entry.pluginDescriptor
+    const live = queue.map(descriptor).filter((item) => item?.id === 'dev.esm.pinia')
+    const owners = new Set(live.map((item) => item.app))
+    if (owners.size !== 1) throw new Error('Expected one real Word app')
+    const owner = live[0].app
+    // Both Vue queue shapes occur in the wild. A separate live app must survive.
+    const foreign: Entry = { pluginDescriptor: { id: 'dev.esm.pinia', app: {} } }
+    const unrelated: Entry = [{ id: 'test.unrelated', app: {} }, () => undefined]
+    queue.push([{ id: 'dev.esm.pinia', app: owner }, () => undefined], foreign, unrelated)
+    Reflect.set(window, '__WAE_WORD_QUEUE_STATE__', () => ({
+      remaining: queue.filter((entry) => descriptor(entry)?.app === owner).length,
+      preservesForeign: queue.includes(foreign) && queue.includes(unrelated),
+    }))
+    return live.length
+  })
+  expect(realRegistrations).toBeGreaterThan(0)
+  await page.getByTestId('shell-document-tab-bar').getByRole('button', { name: /table-report\.docx/ }).last().click()
+  await expect(page.locator('.word-editor-panel')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() =>
+    Reflect.get(window, '__WAE_WORD_QUEUE_STATE__')())).toEqual({ remaining: 0, preservesForeign: true })
+})

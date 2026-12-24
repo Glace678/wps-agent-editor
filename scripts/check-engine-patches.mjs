@@ -81,6 +81,20 @@ for (const chunk of layoutChunks) {
   )
 }
 
+const wordAppChunks = readdirSync(chunksDir).filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name))
+check(wordAppChunks.length === 2, 'expected both ESM and CommonJS Word lifecycle chunks')
+for (const name of wordAppChunks) {
+  const source = readText(path.join(chunksDir, name))
+  check(
+    source.includes('getWpsPiniaDescriptor(queue[i])') && source.includes('Do not retain a closed editor'),
+    'SuperDoc closed-app devtools queue cleanup missing from ' + name,
+  )
+}
+check(
+  readText(path.join(chunksDir, '..', 'superdoc.min.js')).includes('getWpsPiniaDescriptor'),
+  'SuperDoc standalone distribution lacks the closed-app registration cleanup',
+)
+
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneDist, file)
