@@ -5183,5 +5183,382 @@
       "artifacts": []
     },
     "note": "Independent exact heads. Do not reuse an artifact from one run as an artifact of the other."
+  },
+  "hostedCapacityCheckpoint": {
+    "atUtc": "2026-12-24T09:33:50+00:00",
+    "candidates": {
+      "51548154595": {
+        "workflow": "CI",
+        "event": "pull_request",
+        "runNumber": 45,
+        "head": "a224e1434aff58876eb5e7aaceffa5210929cde8",
+        "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595",
+        "status": "in_progress",
+        "conclusion": null,
+        "checkedUtc": "2026-12-24T09:33:32.126Z",
+        "jobs": [
+          {
+            "id": 159313308646,
+            "name": "verify",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159324375354,
+            "name": "package (macos-15-intel, macos, x86_64, x86_64-apple-darwin, dmg, 10.15, --max-old-space-size=4096)",
+            "status": "in_progress",
+            "conclusion": null,
+            "activeSteps": [
+              "Build unsigned test bundle"
+            ]
+          },
+          {
+            "id": 159324375426,
+            "name": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159324375434,
+            "name": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159324375480,
+            "name": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159324375490,
+            "name": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159324375497,
+            "name": "package (macos-15, macos, aarch64, aarch64-apple-darwin, dmg, 11.0, --max-old-space-size=4096)",
+            "status": "completed",
+            "conclusion": "cancelled",
+            "activeSteps": []
+          }
+        ],
+        "artifacts": [
+          {
+            "id": 17755240997,
+            "name": "unsigned-pr-windows-aarch64",
+            "bytes": 17657266,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:17:32Z",
+            "digest": "sha256:5508bc4a610990cb360b1074dbc56c631d8cd7d864cbeb0e8c957d04a86fd220",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17755240997"
+          },
+          {
+            "id": 17754806310,
+            "name": "unsigned-pr-linux-aarch64",
+            "bytes": 96003421,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:11:08Z",
+            "digest": "sha256:b771fcf715457b0a1c702a578ab7a9d3432857c574ca8b6e7f8edbb11268e41a",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17754806310"
+          },
+          {
+            "id": 17754716836,
+            "name": "unsigned-pr-windows-x86_64",
+            "bytes": 18484019,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:17:13Z",
+            "digest": "sha256:33d1d69e815d9bf0911aef07d655278ae8de8da62ba70bd2518c4f096f3f36d5",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17754716836"
+          },
+          {
+            "id": 17753868145,
+            "name": "unsigned-pr-linux-x86_64",
+            "bytes": 98265004,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:14:51Z",
+            "digest": "sha256:6c4a792eac35fb19176daa8a2be7191d74beebe2509fe2ad23db774fef1c75c2",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17753868145"
+          }
+        ]
+      },
+      "51552328138": {
+        "workflow": "CI",
+        "event": "pull_request",
+        "runNumber": 46,
+        "head": "0adb17d41d86797b72dd77a1807593abc9ac2580",
+        "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138",
+        "status": "queued",
+        "conclusion": null,
+        "checkedUtc": "2026-12-24T09:33:32.177Z",
+        "jobs": [
+          {
+            "id": 159327152254,
+            "name": "verify",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159332741272,
+            "name": "package (macos-15, macos, aarch64, aarch64-apple-darwin, dmg, 11.0, --max-old-space-size=4096)",
+            "status": "queued",
+            "conclusion": null,
+            "activeSteps": []
+          },
+          {
+            "id": 159332741289,
+            "name": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159332741378,
+            "name": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159332741451,
+            "name": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          },
+          {
+            "id": 159332741462,
+            "name": "package (macos-15-intel, macos, x86_64, x86_64-apple-darwin, dmg, 10.15, --max-old-space-size=4096)",
+            "status": "in_progress",
+            "conclusion": null,
+            "activeSteps": [
+              "Build unsigned test bundle"
+            ]
+          },
+          {
+            "id": 159332741482,
+            "name": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+            "status": "completed",
+            "conclusion": "success",
+            "activeSteps": []
+          }
+        ],
+        "artifacts": [
+          {
+            "id": 17756195008,
+            "name": "unsigned-pr-linux-aarch64",
+            "bytes": 96003417,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:29:26Z",
+            "digest": "sha256:34365e085da79671924d618fdd32a38717d6dd1ffc574c45afd41b862ebe1a0b",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17756195008"
+          },
+          {
+            "id": 17755852481,
+            "name": "unsigned-pr-windows-aarch64",
+            "bytes": 17654576,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:31:23Z",
+            "digest": "sha256:521d5750b23af17e8f2f010bb552cf25afefd169f2fdbd0786a1d942dced02b7",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17755852481"
+          },
+          {
+            "id": 17755209225,
+            "name": "unsigned-pr-linux-x86_64",
+            "bytes": 98264993,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:30:01Z",
+            "digest": "sha256:c4f641839b5c5af56fc86c898262697d72b721182a2f5725d1f9a105fdcfda4f",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17755209225"
+          },
+          {
+            "id": 17754158996,
+            "name": "unsigned-pr-windows-x86_64",
+            "bytes": 18484932,
+            "expired": false,
+            "expiresAt": "2026-12-31T09:28:53Z",
+            "digest": "sha256:16638e5b0ddac3223d4be193e1e8b8737e472a3850266f4164fbb07d65c12dd1",
+            "url": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17754158996"
+          }
+        ]
+      }
+    },
+    "providerCancellation": {
+      "job": {
+        "id": 159324375497,
+        "run_id": 51548154595,
+        "status": "completed",
+        "conclusion": "cancelled",
+        "started_at": "2026-12-24T09:03:50Z",
+        "completed_at": "2026-12-24T09:18:51Z",
+        "runner_id": 0,
+        "runner_name": "",
+        "labels": [
+          "macos-15"
+        ],
+        "steps": [],
+        "check_run_url": "https://api.github.com/repos/Glace678/wps-agent-editor/check-runs/159324375497"
+      },
+      "check": {
+        "id": 159324375497,
+        "status": "completed",
+        "conclusion": "cancelled",
+        "started_at": "2026-12-24T09:03:50Z",
+        "completed_at": "2026-12-24T09:18:51Z",
+        "output": {
+          "title": null,
+          "summary": null,
+          "text": null,
+          "annotations_count": 2,
+          "annotations_url": "https://api.github.com/repos/Glace678/wps-agent-editor/check-runs/159324375497/annotations"
+        }
+      },
+      "annotations": [
+        {
+          "annotation_level": "failure",
+          "title": "",
+          "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        },
+        {
+          "annotation_level": "notice",
+          "title": "",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ]
+    },
+    "collectedPackageProof": {
+      "51548154595": {
+        "entries": {
+          "159324375434": {
+            "jobId": 159324375434,
+            "jobName": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+            "bundleCollected": "linux-aarch64.AppImage",
+            "archiveArtifactId": 17754806310,
+            "artifactName": "unsigned-pr-linux-aarch64",
+            "zipBytes": 96003421,
+            "uploadLogSha256": "b771fcf715457b0a1c702a578ab7a9d3432857c574ca8b6e7f8edbb11268e41a",
+            "artifactApiDigest": "sha256:b771fcf715457b0a1c702a578ab7a9d3432857c574ca8b6e7f8edbb11268e41a",
+            "expiresAt": "2026-12-31T09:11:08Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17754806310"
+          },
+          "159324375426": {
+            "jobId": 159324375426,
+            "jobName": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+            "bundleCollected": "linux-x86_64.AppImage",
+            "archiveArtifactId": 17753868145,
+            "artifactName": "unsigned-pr-linux-x86_64",
+            "zipBytes": 98265004,
+            "uploadLogSha256": "6c4a792eac35fb19176daa8a2be7191d74beebe2509fe2ad23db774fef1c75c2",
+            "artifactApiDigest": "sha256:6c4a792eac35fb19176daa8a2be7191d74beebe2509fe2ad23db774fef1c75c2",
+            "expiresAt": "2026-12-31T09:14:51Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17753868145"
+          },
+          "159324375480": {
+            "jobId": 159324375480,
+            "jobName": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+            "bundleCollected": "windows-x86_64-setup.exe",
+            "archiveArtifactId": 17754716836,
+            "artifactName": "unsigned-pr-windows-x86_64",
+            "zipBytes": 18484019,
+            "uploadLogSha256": "33d1d69e815d9bf0911aef07d655278ae8de8da62ba70bd2518c4f096f3f36d5",
+            "artifactApiDigest": "sha256:33d1d69e815d9bf0911aef07d655278ae8de8da62ba70bd2518c4f096f3f36d5",
+            "expiresAt": "2026-12-31T09:17:13Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17754716836"
+          },
+          "159324375490": {
+            "jobId": 159324375490,
+            "jobName": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+            "bundleCollected": "windows-aarch64-setup.exe",
+            "archiveArtifactId": 17755240997,
+            "artifactName": "unsigned-pr-windows-aarch64",
+            "zipBytes": 17657266,
+            "uploadLogSha256": "5508bc4a610990cb360b1074dbc56c631d8cd7d864cbeb0e8c957d04a86fd220",
+            "artifactApiDigest": "sha256:5508bc4a610990cb360b1074dbc56c631d8cd7d864cbeb0e8c957d04a86fd220",
+            "expiresAt": "2026-12-31T09:17:32Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595/artifacts/17755240997"
+          }
+        },
+        "verify": {
+          "id": 159313308646,
+          "results": [
+            "21/21 web canaries passed",
+            "Web bundle contract passed: 350175 gzip bytes (baseline 1754170, limit 1929587)",
+            "  51 passed (1.7m)",
+            "test result: ok. 256 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s"
+          ]
+        },
+        "scope": "Successfully collected filename and upload-log digest matched Actions artifact ID, size and API digest. No binary download or signing claimed."
+      },
+      "51552328138": {
+        "entries": {
+          "159332741289": {
+            "jobId": 159332741289,
+            "jobName": "package (windows-2022, windows, x86_64, x86_64-pc-windows-msvc, nsis)",
+            "bundleCollected": "windows-x86_64-setup.exe",
+            "archiveArtifactId": 17754158996,
+            "artifactName": "unsigned-pr-windows-x86_64",
+            "zipBytes": 18484932,
+            "uploadLogSha256": "16638e5b0ddac3223d4be193e1e8b8737e472a3850266f4164fbb07d65c12dd1",
+            "artifactApiDigest": "sha256:16638e5b0ddac3223d4be193e1e8b8737e472a3850266f4164fbb07d65c12dd1",
+            "expiresAt": "2026-12-31T09:28:53Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17754158996"
+          },
+          "159332741482": {
+            "jobId": 159332741482,
+            "jobName": "package (ubuntu-22.04-arm, linux, aarch64, aarch64-unknown-linux-gnu, appimage)",
+            "bundleCollected": "linux-aarch64.AppImage",
+            "archiveArtifactId": 17756195008,
+            "artifactName": "unsigned-pr-linux-aarch64",
+            "zipBytes": 96003417,
+            "uploadLogSha256": "34365e085da79671924d618fdd32a38717d6dd1ffc574c45afd41b862ebe1a0b",
+            "artifactApiDigest": "sha256:34365e085da79671924d618fdd32a38717d6dd1ffc574c45afd41b862ebe1a0b",
+            "expiresAt": "2026-12-31T09:29:26Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17756195008"
+          },
+          "159332741378": {
+            "jobId": 159332741378,
+            "jobName": "package (ubuntu-22.04, linux, x86_64, x86_64-unknown-linux-gnu, appimage)",
+            "bundleCollected": "linux-x86_64.AppImage",
+            "archiveArtifactId": 17755209225,
+            "artifactName": "unsigned-pr-linux-x86_64",
+            "zipBytes": 98264993,
+            "uploadLogSha256": "c4f641839b5c5af56fc86c898262697d72b721182a2f5725d1f9a105fdcfda4f",
+            "artifactApiDigest": "sha256:c4f641839b5c5af56fc86c898262697d72b721182a2f5725d1f9a105fdcfda4f",
+            "expiresAt": "2026-12-31T09:30:01Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17755209225"
+          },
+          "159332741451": {
+            "jobId": 159332741451,
+            "jobName": "package (windows-11-arm, windows, aarch64, aarch64-pc-windows-msvc, nsis)",
+            "bundleCollected": "windows-aarch64-setup.exe",
+            "archiveArtifactId": 17755852481,
+            "artifactName": "unsigned-pr-windows-aarch64",
+            "zipBytes": 17654576,
+            "uploadLogSha256": "521d5750b23af17e8f2f010bb552cf25afefd169f2fdbd0786a1d942dced02b7",
+            "artifactApiDigest": "sha256:521d5750b23af17e8f2f010bb552cf25afefd169f2fdbd0786a1d942dced02b7",
+            "expiresAt": "2026-12-31T09:31:23Z",
+            "artifactUrl": "https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138/artifacts/17755852481"
+          }
+        },
+        "verify": {
+          "id": 159327152254,
+          "results": [
+            "21/21 web canaries passed",
+            "Web bundle contract passed: 350175 gzip bytes (baseline 1754170, limit 1929587)",
+            "  51 passed (1.5m)",
+            "test result: ok. 256 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s"
+          ]
+        },
+        "scope": "Successfully collected filename and upload-log digest matched Actions artifact ID, size and API digest. No binary download or signing claimed."
+      }
+    },
+    "scope": "Do not combine artifact sets from different runs. ARM capacity cancellation has no run steps, no renderer and no product result."
   }
 }

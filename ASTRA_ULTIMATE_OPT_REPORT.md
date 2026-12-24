@@ -509,3 +509,10 @@ C18 在 Windows 通过无凭据公网真实复现和修复 depth-one PR 合并�
 从干净的独立 C19 检出完整结构一次 41/41，真实 Windows Edge 用 2 个 worker、禁重试一次运行全套，51/51 首次成功。每例原始信号与 Playwright 的附件副本逐字节比对：51 个独立用例，页面错误、console.error、失败请求、HTTP 错误均为零。原有产品、本机 C12 的其他门禁和这次收紧后的 C19 不混计。
 
 [C18 的 CI #44](https://github.com/Glace678/wps-agent-editor/actions/runs/51544324202) 记录 4 个当时实际上传的工件；[C19 的 CI #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595) 当时已有 0 个，其他作业仍按实际状态记录。两次 run 和各产物 SHA 不互相替代，尚不能只因已有部分包就宣布六平台完成。
+
+## C21：已产生的包和 macOS ARM 调度事实（非终版）
+
+- [GitHub #45](https://github.com/Glace678/wps-agent-editor/actions/runs/51548154595)，固定 PR head a224e1434aff58876eb5e7aaceffa5210929cde8：此时上传 4 个可见包，其中 4 个已二次核对打包日志里的文件名、上传 ZIP 的 SHA-256、字节数和 Actions 工件 ID；未宣称下载验签或多平台真机启动。
+- [GitHub #46](https://github.com/Glace678/wps-agent-editor/actions/runs/51552328138)，固定 PR head 0adb17d41d86797b72dd77a1807593abc9ac2580：此时上传 4 个可见包，其中 4 个已二次核对打包日志里的文件名、上传 ZIP 的 SHA-256、字节数和 Actions 工件 ID；未宣称下载验签或多平台真机启动。
+
+#45 的 macOS ARM64 从 09:03:50 到 09:18:51 UTC 没有获得可执行的 hosted runner（ID=0、步骤列表为空）。GitHub 官方注释明确写明容量不足。该作业取消，不是成功，也没有足以断言产品失败的执行结果。各次矩阵相互独立；保留本期数据，不拼接它们凑出六个包。
