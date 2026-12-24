@@ -1005,13 +1005,22 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await pdfPage.screenshot({ path: testInfo.outputPath('paragraph-editing.png') })
 
   // Select across the original line break, then replace that partial selection.
-  const points = await editor.evaluate((element, offsets) => offsets.map((offset) => {
-    const range = document.createRange()
-    range.setStart(element.firstChild!, offset)
-    range.setEnd(element.firstChild!, offset + 1)
-    const rect = range.getBoundingClientRect()
-    return { x: rect.left + rect.width * 0.15, y: rect.top + rect.height / 2 }
-  }), [originalText.indexOf('line.'), originalText.indexOf('Second') + 'Second'.length])
+  // An element screenshot can scroll the tall PDF under the fixed app chrome.
+  // Recenter the actual editor, then verify both glyphs receive real pointer input.
+  const points = await editor.evaluate(async (element, offsets) => {
+    element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    return offsets.map((offset) => {
+      const range = document.createRange()
+      range.setStart(element.firstChild!, offset)
+      range.setEnd(element.firstChild!, offset + 1)
+      const rect = range.getBoundingClientRect()
+      const x = rect.left + rect.width * 0.15
+      const y = rect.top + rect.height / 2
+      return { x, y, editorReceivesPointer: element.contains(document.elementFromPoint(x, y)) }
+    })
+  }, [originalText.indexOf('line.'), originalText.indexOf('Second') + 'Second'.length])
+  expect(points.map((point) => point.editorReceivesPointer)).toEqual([true, true])
   await page.mouse.move(points[0].x, points[0].y)
   await page.mouse.down()
   await page.mouse.move(points[1].x, points[1].y, { steps: 5 })

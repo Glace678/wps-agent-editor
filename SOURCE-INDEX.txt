@@ -868,7 +868,7 @@ tests/e2e/collaboration.spec.ts | 20109
 tests/e2e/color-pickers.spec.ts | 18921
 tests/e2e/excel-clarity-and-edit-alignment.spec.ts | 14912
 tests/e2e/pdf-editing-fidelity.spec.ts | 17321
-tests/e2e/pdf-worker.spec.ts | 58089
+tests/e2e/pdf-worker.spec.ts | 58673
 tests/e2e/presentation-lifecycle.spec.ts | 4625
 tests/e2e/support/browser-acceptance.ts | 2700
 tests/e2e/support/minimal-docx.ts | 2326
