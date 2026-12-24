@@ -22,12 +22,12 @@ import { FindBar } from './text-editor/FindBar'
 import { MarkdownViewModeSelect } from './text-editor/MarkdownViewModeSelect'
 import { NotepadCommandBar } from './NotepadCommandBar'
 import { NotepadSettingsPage } from './NotepadSettingsPage'
-import { applyLineEnding, countLines, decodeTextFile, encodingLabel, findTextMatches, getCursorPosition, getLineOffset, lineEndingLabel, replaceTextMatches, type FindOptions, type LineEnding, type TextEncoding } from './text-editor-utils'
-import { findMarkdownBodyRegions, findPlainTextBodyRegions, findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
+import { applyLineEnding, countLines, decodeTextFile, encodingLabel, getCursorPosition, getLineOffset, lineEndingLabel, type LineEnding, type TextEncoding } from './text-editor-utils'
+import { findTableRegions, insertHtmlTableAtSelection, renderPlainTextTableDocument, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
 import { isSafeNotepadLink } from './text-editor/escape'
 import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
 import { fontStretchValue, spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
-import { renderNotepadMarkdown, serializeBodyRegionAtCaret, serializeMarkdownBodyRegion } from './text-editor/markdown'
+import { renderNotepadMarkdown, serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { elementForNode, enableEditablePreviewRegions, locatePreviewRangeByOffsets, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
 import { readBooleanSetting, readNumberSetting } from './text-editor/settings'
@@ -37,6 +37,8 @@ import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
 import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 import { useNotepadZoom } from './use-notepad-zoom'
 import { useNotepadSettingsOverlay } from './use-notepad-settings-overlay'
+import { useNotepadFind } from './use-notepad-find'
+import { resolveNotepadTableCaret } from './text-editor/table-caret'
 
 interface TextEditorProps {
   filePath: string
@@ -145,7 +147,6 @@ export function TextEditor({
   const selectedTableRef = useRef<HTMLTableElement | null>(null)
   const previewSelectionRef = useRef<Range | null>(null)
   const pendingTableInsertionRef = useRef<PendingTableInsertion | null>(null)
-  const findInputRef = useRef<HTMLInputElement>(null)
   const textRef = useRef('')
   const savedTextRef = useRef('')
   const currentPathRef = useRef<string | null>(filePath)
@@ -268,14 +269,6 @@ export function TextEditor({
     lic: readBooleanSetting('notepad-spell-check-lic', true),
   }))
 
-  const [findOpen, setFindOpen] = useState(false)
-  const [replaceMode, setReplaceMode] = useState(false)
-  const [findQuery, setFindQuery] = useState('')
-  const [replaceText, setReplaceText] = useState('')
-  const [findOptions, setFindOptions] = useState<FindOptions>({
-    matchCase: false,
-    wrapAround: true,
-  })
   const [goToOpen, setGoToOpen] = useState(false)
   const [goToLine, setGoToLine] = useState('1')
   const [linkDialogOpen, setLinkDialogOpen] = useState(false)
@@ -721,14 +714,6 @@ export function TextEditor({
   }, [onRegisterSave, saveDocument, t])
 
   useEffect(() => {
-    if (!findOpen) return
-    requestAnimationFrame(() => {
-      findInputRef.current?.focus()
-      findInputRef.current?.select()
-    })
-  }, [findOpen, replaceMode])
-
-  useEffect(() => {
     localStorage.setItem('notepad-word-wrap', String(wordWrap))
   }, [wordWrap])
 
@@ -899,12 +884,16 @@ export function TextEditor({
       const next =
         textRef.current.slice(0, range.start) + replacement + textRef.current.slice(range.end)
       const start = range.start
-      const end = selectReplacement ? start + replacement.length : start + replacement.length
+      const end = start + replacement.length
       applyText(next, selectReplacement ? start : end, end, true)
       focusSelection(selectReplacement ? start : end, end)
     },
     [applyText, currentSelection, focusSelection],
   )
+
+  const { findOpen, replaceMode, openFind, closeFind, navigateFind, replaceCurrentMatch, setFindOpen, findBarProps } = useNotepadFind({
+    text, selection, textRef, textareaRef, currentSelection, focusSelection, replaceSelection, applyText,
+  })
 
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     applyText(
@@ -1087,65 +1076,6 @@ export function TextEditor({
     }
   }, [replaceSelection])
 
-  const openFind = useCallback((replace: boolean) => {
-    const range = currentSelection()
-    const selected = textRef.current.slice(range.start, range.end)
-    if (selected && !selected.includes('\n')) setFindQuery(selected)
-    setReplaceMode(replace)
-    setFindOpen(true)
-  }, [currentSelection])
-
-  const closeFind = useCallback(() => {
-    setFindOpen(false)
-    requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [])
-
-  const navigateFind = useCallback(
-    (direction: 1 | -1) => {
-      const matches = findTextMatches(textRef.current, findQuery, findOptions)
-      if (!matches.length) {
-        findInputRef.current?.focus()
-        return
-      }
-
-      const range = currentSelection()
-      let match
-      if (direction === 1) {
-        const from = range.end > range.start ? range.end : range.start
-        match = matches.find((candidate) => candidate.start >= from)
-          || (findOptions.wrapAround ? matches[0] : undefined)
-      } else {
-        match = [...matches].reverse().find((candidate) => candidate.end <= range.start)
-          || (findOptions.wrapAround ? matches[matches.length - 1] : undefined)
-      }
-      if (!match) return
-      focusSelection(match.start, match.end)
-    },
-    [currentSelection, findOptions, findQuery, focusSelection],
-  )
-
-  const replaceCurrentMatch = useCallback(() => {
-    if (!findQuery) return
-    const range = currentSelection()
-    const selected = textRef.current.slice(range.start, range.end)
-    const selectedMatches = findTextMatches(selected, findQuery, findOptions)
-    if (selectedMatches.length === 1 && selectedMatches[0].start === 0 && selectedMatches[0].end === selected.length) {
-      replaceSelection(replaceText)
-      navigateFind(1)
-      return
-    }
-    navigateFind(1)
-  }, [currentSelection, findOptions, findQuery, navigateFind, replaceSelection, replaceText])
-
-  const replaceAllMatches = useCallback(() => {
-    const matches = findTextMatches(textRef.current, findQuery, findOptions)
-    if (!matches.length) return
-    const next = replaceTextMatches(textRef.current, matches, replaceText)
-    const caret = matches[0].start + replaceText.length
-    applyText(next, caret, caret, true)
-    focusSelection(caret)
-  }, [applyText, findOptions, findQuery, focusSelection, replaceText])
-
   const wrapInline = useCallback(
     (before: string, after = before) => {
       const range = currentSelection()
@@ -1161,79 +1091,10 @@ export function TextEditor({
   )
 
   const insertTable = useCallback((rows: number, columns: number) => {
-    // Formatted view has no textarea selection. Resolve its live DOM caret back
-    // to the corresponding source region before inserting the table block.
-    let source = textRef.current
-    let range = currentSelection()
-    const root = previewRef.current
-
-    if (markdownView === 'formatted' && root) {
-      const domSelection = window.getSelection()
-      const liveRange = domSelection && domSelection.rangeCount > 0
-        ? domSelection.getRangeAt(0)
-        : null
-      const previewRange = liveRange && rangeInsideRoot(root, liveRange)
-        ? liveRange.cloneRange()
-        : previewSelectionRef.current?.cloneRange() ?? null
-
-      if (previewRange && rangeInsideRoot(root, previewRange)) {
-        const anchor = elementForNode(previewRange.startContainer)
-        const table = anchor?.closest('table') as HTMLTableElement | null
-        if (table && root.contains(table)) {
-          const rawIndex = table.getAttribute('data-notepad-table-index')
-          const tableIndex = rawIndex !== null
-            ? Number.parseInt(rawIndex, 10)
-            : Array.from(root.querySelectorAll('table')).indexOf(table)
-          const tableRegion = findTableRegions(source)[tableIndex]
-          if (tableRegion) range = { start: tableRegion.end, end: tableRegion.end }
-        } else {
-          const bodyRegion = anchor?.closest(
-            '[data-notepad-text-region], [data-notepad-markdown-region]',
-          ) as HTMLElement | null
-          if (bodyRegion && root.contains(bodyRegion)) {
-            const attribute = documentType === 'markdown'
-              ? 'data-notepad-markdown-region'
-              : 'data-notepad-text-region'
-            const regionIndex = Number.parseInt(bodyRegion.getAttribute(attribute) ?? '', 10)
-            const sourceRegions = documentType === 'markdown'
-              ? findMarkdownBodyRegions(source)
-              : findPlainTextBodyRegions(source)
-            const sourceRegion = sourceRegions[regionIndex]
-            const serialized = serializeBodyRegionAtCaret(
-              bodyRegion,
-              previewRange,
-              documentType,
-            )
-
-            if (sourceRegion && serialized) {
-              const currentBody = source.slice(sourceRegion.start, sourceRegion.end)
-              let nextBody = serialized.source
-              let bodyOffset = serialized.offset
-
-              if (documentType === 'markdown' && /\S/.test(currentBody)) {
-                const leading = currentBody.match(/^\s*/)?.[0] ?? ''
-                const trailing = currentBody.match(/\s*$/)?.[0] ?? ''
-                nextBody = leading + serialized.source + trailing
-                bodyOffset += leading.length
-              } else if (
-                documentType === 'markdown'
-                && !/\S/.test(currentBody)
-                && serialized.source.length === 0
-              ) {
-                nextBody = currentBody
-                bodyOffset = regionIndex === 0 ? currentBody.length : 0
-              }
-
-              source = source.slice(0, sourceRegion.start)
-                + nextBody
-                + source.slice(sourceRegion.end)
-              const sourceOffset = sourceRegion.start + bodyOffset
-              range = { start: sourceOffset, end: sourceOffset }
-            }
-          }
-        }
-      }
-    }
+    const { source, range } = resolveNotepadTableCaret(
+      textRef.current, currentSelection(), markdownView === 'formatted' ? previewRef.current : null,
+      previewSelectionRef.current, documentType,
+    )
 
     const insertion = insertHtmlTableAtSelection(
       source,
@@ -1904,16 +1765,6 @@ export function TextEditor({
     () => getCursorPosition(text, selection.start),
     [selection.start, text],
   )
-  const matches = useMemo(
-    () => findOpen ? findTextMatches(text, findQuery, findOptions) : [],
-    [findOpen, findOptions, findQuery, text],
-  )
-  const activeMatch = useMemo(
-    () => matches.findIndex(
-      (match) => match.start === selection.start && match.end === selection.end,
-    ),
-    [matches, selection.end, selection.start],
-  )
   const printText = useMemo(() => applyLineEnding(text, lineEnding), [lineEnding, text])
 
   if (error) {
@@ -2041,7 +1892,7 @@ export function TextEditor({
 
       {findOpen && (
         <FindBar
-          inputRef={findInputRef}
+          {...findBarProps}
           labels={{
             closeReplaceOptions: t('notepad.closeReplaceOptions'),
             openReplaceOptions: t('notepad.openReplaceOptions'),
@@ -2058,20 +1909,6 @@ export function TextEditor({
             replace: t('notepad.replace'),
             replaceAll: t('notepad.replaceAll'),
           }}
-          query={findQuery}
-          replaceMode={replaceMode}
-          replaceText={replaceText}
-          options={findOptions}
-          matchCount={matches.length}
-          activeMatch={activeMatch}
-          onQueryChange={setFindQuery}
-          onReplaceTextChange={setReplaceText}
-          onToggleReplaceMode={() => setReplaceMode((value) => !value)}
-          onOptionsChange={setFindOptions}
-          onNavigate={navigateFind}
-          onReplace={replaceCurrentMatch}
-          onReplaceAll={replaceAllMatches}
-          onClose={closeFind}
         />
       )}
 

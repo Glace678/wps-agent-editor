@@ -1,0 +1,106 @@
+import { cn } from '@/lib/utils'
+import { renderLineSpansHtml } from '../pdf/pdf-inline-edit-dom'
+import { hasHeterogeneousSpans, measureSpaceWidthPt, pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
+import { PDF_TEXT_WRAP_TOLERANCE } from '../pdf/pdf-text-paragraphs'
+import type { PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
+
+interface AnnotationTextProps {
+  annotation: PdfTextAnnotationRecord
+  fontScale: number
+  editMode: boolean
+  draftBackground?: string
+  onInput: (id: string) => void
+  onSave: () => void
+  onFinish: (record: PdfTextAnnotationRecord, node: HTMLElement, next: EventTarget | null, cancelled: boolean) => void
+}
+
+/** Own the editable DOM node: keep it stable across selection, style changes and save shortcuts. */
+export function PdfAnnotationText({ annotation, fontScale, editMode, draftBackground, onInput, onSave, onFinish }: AnnotationTextProps) {
+  const richSpans = hasHeterogeneousSpans(annotation)
+  return (
+    <div
+      className="h-full w-full overflow-hidden"
+      style={draftBackground ? { backgroundColor: draftBackground } : undefined}
+      data-pdf-text-viewport
+    >
+      <div
+        key={richSpans ? 'rich' : 'plain'}
+        className={cn(
+          'pdf-annot-text h-full w-full outline-none',
+          '[&_div]:indent-0 [&_p]:indent-0',
+          annotation.baseline === undefined || annotation.paragraph
+            ? 'whitespace-pre-wrap break-words' : 'whitespace-pre',
+        )}
+        dir="auto"
+        suppressContentEditableWarning
+        style={{
+          width: annotation.paragraph
+            ? `calc(100% + ${PDF_TEXT_WRAP_TOLERANCE * fontScale}px)`
+            : undefined,
+          color: annotation.color,
+          fontFamily: pdfTextFontFamily(annotation),
+          fontSize: `${annotation.fontSize * fontScale}px`,
+          fontStyle: annotation.font.style === 'normal' ? 'normal' : 'italic',
+          fontWeight: annotation.font.weight,
+          letterSpacing: annotation.letterSpacingPt
+            ? `${annotation.letterSpacingPt * fontScale}px`
+            : undefined,
+          lineHeight: annotation.lineHeight ? `${annotation.lineHeight * fontScale}px` : 1.2,
+          textIndent: `${(annotation.firstLineIndent ?? 0) * fontScale}px`,
+          transform: `translateY(${pdfTextBaselineShift(annotation, fontScale)}px)`,
+          textDecoration: annotation.underline ? 'underline' : 'none',
+          userSelect: editMode ? 'text' : 'none',
+        }}
+        onInput={(event) => {
+          // 用户一旦改过内容就不再算“新建未输入”，失焦时按实际内容提交/删除
+          if (event.currentTarget.innerText !== annotation.text) {
+            onInput(annotation.id)
+          }
+        }}
+        onKeyDown={(event) => {
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
+            && event.key.toLowerCase() === 's') {
+            event.preventDefault()
+            event.stopPropagation()
+            // 全局快捷键会忽略可编辑元素；在这里提交正在编辑的整段并保存。
+            onSave()
+            return
+          }
+          if (event.key === 'Enter' && !event.shiftKey) {
+            // 回车 = 在光标处新建一行，不提交、不清空已有内容。
+            event.preventDefault()
+            document.execCommand('insertLineBreak')
+            return
+          }
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            // Esc = 明确取消：草稿丢弃，空框立即删除，不等失焦目标判断
+            event.currentTarget.dataset.cancelEdit = '1'
+            event.currentTarget.blur()
+          }
+        }}
+        onBlur={(event) => {
+          const cancel = event.currentTarget.dataset.cancelEdit === '1'
+          delete event.currentTarget.dataset.cancelEdit
+          onFinish(
+            annotation,
+            event.currentTarget,
+            event.relatedTarget,
+            cancel,
+          )
+        }}
+        {...(richSpans
+          ? {
+              dangerouslySetInnerHTML: {
+                __html: renderLineSpansHtml(
+                  annotation,
+                  fontScale,
+                  measureSpaceWidthPt(annotation),
+                ),
+              },
+            }
+          : { children: annotation.text })}
+      />
+    </div>
+  )
+}

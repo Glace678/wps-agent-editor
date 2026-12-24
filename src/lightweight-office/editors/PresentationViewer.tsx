@@ -1,8 +1,8 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
-import { buildTextIndex, PptxViewer, RECOMMENDED_ZIP_LIMITS, type TextIndexEntry } from '@aiden0z/pptx-renderer'
-import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, Minimize2, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Play, Plus, Presentation, RefreshCw, Scan, Trash2, ZoomIn, ZoomOut } from 'lucide-react'
+import { buildTextIndex, PptxViewer, type TextIndexEntry } from '@aiden0z/pptx-renderer'
+import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type WheelEvent as ReactWheelEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -11,16 +11,15 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { documentBridge } from '../agent/document-bridge'
-import { getExtension, prepareCurrentPresentation, saveFileBuffer } from '../utils/file-io'
+import { saveFileBuffer } from '../utils/file-io'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
-import { clearPresentationAnimations, extractPresentationSlideXml, getPresentationTransition, preparePresentationAnimations, runNextPresentationAnimation, type PresentationAnimationRuntime, type PresentationTransition } from './presentation-animation'
 import './presentation-viewer.css'
-import { DEFAULT_ASPECT_RATIO, DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, copyBinaryData, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth, resolvePresentationSavePath } from '../utils/presentation-viewer-constants'
+import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, NON_EDITABLE_PLACEHOLDER_TYPES, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, copyBinaryData, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth, resolvePresentationSavePath } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, mainSlideElement, parseOutlineSlides } from '../utils/presentation-outline'
-import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { PresentationToolbarTooltip, SlideOutlineItem, SlideThumbnail } from './presentation-controls'
+import { usePresentationSlides } from './use-presentation-slides'
+import { PresentationSlideshowControls, PresentationZoomControls } from './PresentationToolbarPlayback'
 
 interface PresentationViewerProps {
   filePath: string
@@ -34,10 +33,6 @@ interface ViewportSize {
   width: number
   height: number
 }
-
-type LoadError = 'legacy' | 'document' | null
-
-type SlideDirection = 'next' | 'previous'
 
 type SidebarView = 'outline' | 'slides'
 
@@ -71,20 +66,14 @@ export function PresentationViewer({
   const rootRef = useRef<HTMLDivElement>(null)
   const thumbnailPaneRef = useRef<HTMLElement>(null)
   const stageRef = useRef<HTMLElement>(null)
-  const slideHostRef = useRef<HTMLDivElement>(null)
-  const viewerRef = useRef<PptxViewer | null>(null)
   const controlsTimerRef = useRef<number | null>(null)
-  const animationFrameRef = useRef<number | null>(null)
   const presentationBufferRef = useRef<ArrayBuffer | null>(null)
-  const presentationSlideXmlRef = useRef<string[]>([])
   const presentationBufferFileRef = useRef('')
   // Serializes edits and saves so a save always snapshots the buffer after any
   // in-flight edit, and an edit can't overwrite a buffer being saved.
   const mutationChainRef = useRef<Promise<unknown>>(Promise.resolve())
-  const desiredSlideIndexRef = useRef(0)
   const savePathRef = useRef(resolvePresentationSavePath(filePath))
   const isPresentingRef = useRef(false)
-  const animationRuntimeRef = useRef<PresentationAnimationRuntime | null>(null)
   const thumbnailResizeCleanupRef = useRef<(() => void) | null>(null)
   const wheelNavigationRef = useRef<WheelNavigationGesture>({
     accumulatedDelta: 0,
@@ -93,14 +82,8 @@ export function PresentationViewer({
     idleTimer: null,
   })
 
-  const [viewer, setViewer] = useState<PptxViewer | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<LoadError>(null)
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
-  const [slideCount, setSlideCount] = useState(0)
-  const [currentSlide, setCurrentSlide] = useState(0)
-  const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO)
   const [viewportSize, setViewportSize] = useState<ViewportSize>({ width: 0, height: 0 })
   const [zoom, setZoom] = useState(100)
   const [pageInput, setPageInput] = useState('1')
@@ -128,13 +111,18 @@ export function PresentationViewer({
 
   useEffect(() => {
     presentationBufferRef.current = null
-    presentationSlideXmlRef.current = []
     presentationBufferFileRef.current = filePath
-    desiredSlideIndexRef.current = 0
     savePathRef.current = resolvePresentationSavePath(filePath)
     setEditDialogMode(null)
     setEditError('')
   }, [filePath])
+
+  const {
+    slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
+    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
+  } = usePresentationSlides({
+    filePath, contentRevision, retryToken, onReady, isPresentingRef, presentationBufferRef, presentationBufferFileRef,
+  })
 
   useEffect(() => {
     onRegisterSave?.(async () => {
@@ -280,189 +268,6 @@ export function PresentationViewer({
     }
   }, [aspectRatio, isPresenting, viewportSize.height, viewportSize.width, zoom])
 
-  const prepareSlideRuntime = useCallback((
-    activeViewer: PptxViewer,
-    slideIndex: number,
-    active = isPresentingRef.current,
-  ) => {
-    clearPresentationAnimations(animationRuntimeRef.current)
-    animationRuntimeRef.current = preparePresentationAnimations(
-      activeViewer,
-      slideIndex,
-      mainSlideElement(slideHostRef.current),
-      active,
-      presentationSlideXmlRef.current[slideIndex],
-    )
-  }, [])
-
-  const animateSlide = useCallback((
-    direction: SlideDirection,
-    transition: PresentationTransition,
-  ) => {
-    const host = slideHostRef.current
-    if (!host) return
-    host.dataset.slideDirection = direction
-    host.dataset.slideTransition = transition.kind
-    host.style.setProperty('--presentation-slide-transition-ms', `${transition.durationMs}ms`)
-    host.classList.remove('presentation-slide-host--changing')
-    void host.offsetWidth
-    host.classList.add('presentation-slide-host--changing')
-    if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
-    animationFrameRef.current = requestAnimationFrame(() => {
-      animationFrameRef.current = null
-    })
-  }, [])
-
-  const goToSlide = useCallback(async (index: number) => {
-    const activeViewer = viewerRef.current
-    if (!activeViewer || activeViewer.slideCount === 0) return
-    const previous = activeViewer.currentSlideIndex
-    const next = Math.max(0, Math.min(index, activeViewer.slideCount - 1))
-    if (next === previous) return
-    await activeViewer.goToSlide(next)
-    desiredSlideIndexRef.current = next
-    setCurrentSlide(next)
-    prepareSlideRuntime(activeViewer, next)
-    animateSlide(
-      next > previous ? 'next' : 'previous',
-      getPresentationTransition(activeViewer, next, presentationSlideXmlRef.current[next]),
-    )
-  }, [animateSlide, prepareSlideRuntime])
-
-  useEffect(() => {
-    const host = slideHostRef.current
-    if (!host) return
-
-    let cancelled = false
-    let animationSourceFrame: number | null = null
-    const abortController = new AbortController()
-    documentBridge.clear()
-    viewerRef.current?.destroy()
-    viewerRef.current = null
-    setViewer(null)
-    setLoading(true)
-    setLoadError(null)
-    setSlideCount(0)
-
-    let nextViewer: PptxViewer
-    nextViewer = new PptxViewer(host, {
-      fitMode: 'contain',
-      zoomPercent: 100,
-      zipLimits: RECOMMENDED_ZIP_LIMITS,
-      lazyMedia: true,
-      lazySlides: true,
-      pdfjs: false,
-      onSlideChange: (index) => {
-        if (!cancelled) setCurrentSlide(index)
-      },
-      onSlideRendered: (index, element) => {
-        normalizeRenderedPresentationSpaces(element)
-        queueMicrotask(() => {
-          if (cancelled || viewerRef.current !== nextViewer) return
-          if (mainSlideElement(host) !== element) return
-          prepareSlideRuntime(nextViewer, index)
-        })
-      },
-      onSlideError: (_index, error) => {
-        console.error('[PresentationViewer] Slide render failed:', error)
-      },
-      onNodeError: (nodeId, error) => {
-        console.warn(`[PresentationViewer] Node ${nodeId} render failed:`, error)
-      },
-    })
-    viewerRef.current = nextViewer
-
-    void (async () => {
-      try {
-        let buffer = presentationBufferFileRef.current === filePath
-          ? presentationBufferRef.current
-          : null
-        if (!buffer) {
-          buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes, path) => {
-            presentationBufferRef.current = bytes
-            presentationBufferFileRef.current = path
-          })
-        }
-        if (!buffer || cancelled) return
-        await nextViewer.open(buffer, {
-          renderMode: 'slide',
-          signal: abortController.signal,
-          lazyMedia: true,
-          lazySlides: true,
-        })
-        if (cancelled) return
-
-        const count = nextViewer.slideCount
-        if (count === 0) throw new Error('The presentation contains no slides')
-        presentationSlideXmlRef.current = nextViewer.presentationData?.slides.map(
-          (slide) => slide.sourceXml ?? '',
-        ) ?? []
-        const desiredSlide = clamp(desiredSlideIndexRef.current, 0, count - 1)
-        if (desiredSlide !== nextViewer.currentSlideIndex) {
-          await nextViewer.goToSlide(desiredSlide)
-          if (cancelled) return
-        }
-        desiredSlideIndexRef.current = desiredSlide
-        setSlideCount(count)
-        setCurrentSlide(desiredSlide)
-        setAspectRatio(
-          nextViewer.slideWidth > 0 && nextViewer.slideHeight > 0
-            ? nextViewer.slideWidth / nextViewer.slideHeight
-            : DEFAULT_ASPECT_RATIO,
-        )
-        prepareSlideRuntime(nextViewer, desiredSlide)
-        setViewer(nextViewer)
-        setLoading(false)
-        onReady?.()
-
-        const missingSourceIndex = presentationSlideXmlRef.current.findIndex((source) => !source)
-        if (missingSourceIndex >= 0) {
-          const openedBuffer = buffer
-          animationSourceFrame = requestAnimationFrame(() => {
-            animationSourceFrame = null
-            void extractPresentationSlideXml(openedBuffer, [missingSourceIndex])
-              .then((sources) => {
-                if (cancelled || viewerRef.current !== nextViewer) return
-                const source = sources[missingSourceIndex]
-                if (!source) return
-                presentationSlideXmlRef.current[missingSourceIndex] = source
-                if (nextViewer.currentSlideIndex === missingSourceIndex) {
-                  prepareSlideRuntime(nextViewer, missingSourceIndex)
-                }
-              })
-              .catch((error) => {
-                console.warn('[PresentationViewer] Unable to read slide animation metadata:', error)
-              })
-          })
-        }
-      } catch (error) {
-        if (cancelled || (error instanceof DOMException && error.name === 'AbortError')) return
-        // wps_10 A3: classify by structured code only; the raw message stays
-        // in the diagnostic console, never in the error UI.
-        const appError = AppError.from(error)
-        console.error('[PresentationViewer] Unable to open presentation:', appError.code, appError.message)
-        setLoadError(
-          ['ppt', 'odp'].includes(getExtension(filePath))
-            && appError.code === 'dependency-missing'
-            ? 'legacy'
-            : 'document',
-        )
-        setLoading(false)
-      }
-    })()
-
-    return () => {
-      cancelled = true
-      if (animationSourceFrame !== null) cancelAnimationFrame(animationSourceFrame)
-      abortController.abort()
-      nextViewer.destroy()
-      clearPresentationAnimations(animationRuntimeRef.current)
-      animationRuntimeRef.current = null
-      if (viewerRef.current === nextViewer) viewerRef.current = null
-      documentBridge.clear()
-    }
-  }, [contentRevision, filePath, onReady, prepareSlideRuntime, retryToken])
-
   useEffect(() => {
     setPageInput(String(currentSlide + 1))
   }, [currentSlide])
@@ -546,12 +351,6 @@ export function PresentationViewer({
     [zoom, setClampedZoom],
   )
 
-  const advancePresentation = useCallback(() => {
-    const runtime = animationRuntimeRef.current
-    if (runtime && runNextPresentationAnimation(runtime)) return
-    void goToSlide(currentSlide + 1)
-  }, [currentSlide, goToSlide])
-
   const describeEditError = useCallback((error: unknown) => {
     const appError = AppError.from(error)
     // wps_10 A3: classify by the machine-readable code only. The old English
@@ -593,9 +392,7 @@ export function PresentationViewer({
       if (presentationBufferFileRef.current !== targetFile) return null
       if (result.data) {
         presentationBufferRef.current = copyBinaryData(result.data)
-        desiredSlideIndexRef.current = result.currentSlideIndex
-        setSlideCount(result.slideCount)
-        setCurrentSlide(result.currentSlideIndex)
+        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
         setContentRevision((revision) => revision + 1)
         onDirty?.()
       }
@@ -612,7 +409,7 @@ export function PresentationViewer({
     } finally {
       setEditBusy(false)
     }
-  }, [describeEditError, onDirty])
+  }, [adoptEditedSlide, describeEditError, onDirty])
 
   const currentSlideTextEntries = useMemo(() => {
     const data = viewer?.presentationData
@@ -903,7 +700,6 @@ export function PresentationViewer({
 
   useEffect(() => {
     return () => {
-      if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
       if (wheelNavigationRef.current.idleTimer !== null) {
         window.clearTimeout(wheelNavigationRef.current.idleTimer)
       }
@@ -1141,120 +937,14 @@ export function PresentationViewer({
         </PresentationToolbarTooltip>
 
         {!isPresenting ? (
-          <div className="presentation-zoom-controls contents">
-            <div className="presentation-toolbar-separator" />
-            <PresentationToolbarTooltip label={t('menu.zoomOut')}>
-              <button
-                type="button"
-                className="presentation-icon-button"
-                disabled={zoom <= MIN_ZOOM}
-                aria-label={t('menu.zoomOut')}
-                data-testid="presentation-zoom-out"
-                onClick={() => setClampedZoom(zoom - ZOOM_STEP)}
-              >
-                <ZoomOut />
-              </button>
-            </PresentationToolbarTooltip>
-            <PresentationToolbarTooltip label={t('presentationViewer.fitSlide')}>
-              <button
-                type="button"
-                className="presentation-zoom-value"
-                aria-label={t('presentationViewer.fitSlide')}
-                data-testid="presentation-zoom-value"
-                onClick={() => setZoom(100)}
-              >
-                {zoom}%
-              </button>
-            </PresentationToolbarTooltip>
-            <PresentationToolbarTooltip label={t('menu.zoomIn')}>
-              <button
-                type="button"
-                className="presentation-icon-button"
-                disabled={zoom >= MAX_ZOOM}
-                aria-label={t('menu.zoomIn')}
-                data-testid="presentation-zoom-in"
-                onClick={() => setClampedZoom(zoom + ZOOM_STEP)}
-              >
-                <ZoomIn />
-              </button>
-            </PresentationToolbarTooltip>
-            <PresentationToolbarTooltip label={t('presentationViewer.fitSlide')}>
-              <button
-                type="button"
-                className="presentation-icon-button"
-                aria-label={t('presentationViewer.fitSlide')}
-                data-testid="presentation-fit-slide"
-                onClick={() => setZoom(100)}
-              >
-                <Scan />
-              </button>
-            </PresentationToolbarTooltip>
-          </div>
+          <PresentationZoomControls zoom={zoom} onZoom={setClampedZoom} onFit={() => setZoom(100)} />
         ) : null}
 
         <div className="flex-1" />
-        {isPresenting ? (
-          <PresentationToolbarTooltip label={t('presentationViewer.exitSlideshow')}>
-            <button
-              type="button"
-              className="presentation-icon-button"
-              aria-label={t('presentationViewer.exitSlideshow')}
-              data-testid="presentation-exit-slideshow"
-              onClick={() => void stopPresentation()}
-            >
-              <Minimize2 />
-            </button>
-          </PresentationToolbarTooltip>
-        ) : (
-          <div className="presentation-split-command presentation-slideshow-button">
-            <button
-              type="button"
-              className="presentation-command-button presentation-split-command-main"
-              disabled={loading || slideCount === 0}
-              aria-label={t('presentationViewer.startSlideshow')}
-              data-testid="presentation-start-slideshow"
-              onClick={() => void startPresentation(false)}
-            >
-              <Play className="h-4 w-4 fill-current" />
-              <span>{t('presentationViewer.slideshow')}</span>
-            </button>
-            <DropdownMenu.Root modal={false}>
-              <DropdownMenu.Trigger asChild>
-                <button
-                  type="button"
-                  className="presentation-split-command-arrow"
-                  disabled={loading || slideCount === 0}
-                  aria-label={t('presentationViewer.slideshowOptions')}
-                  data-testid="presentation-slideshow-menu"
-                >
-                  <ChevronDown />
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content sideOffset={4} align="end" className={presentationMenuContentClass}>
-                  <DropdownMenu.Item
-                    className={presentationMenuItemClass}
-                    data-testid="presentation-start-from-beginning"
-                    onSelect={() => void startPresentation(true)}
-                  >
-                    <Play className="h-4 w-4 fill-current" />
-                    <span className="flex-1">{t('presentationViewer.startFromBeginning')}</span>
-                    <span className="text-[11px] text-muted-foreground">F5</span>
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    className={presentationMenuItemClass}
-                    data-testid="presentation-start-from-current"
-                    onSelect={() => void startPresentation(false)}
-                  >
-                    <Play className="h-4 w-4" />
-                    <span className="flex-1">{t('presentationViewer.startFromCurrent')}</span>
-                    <span className="text-[11px] text-muted-foreground">Shift+F5</span>
-                  </DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          </div>
-        )}
+        <PresentationSlideshowControls
+          isPresenting={isPresenting} disabled={loading || slideCount === 0}
+          onStart={startPresentation} onStop={stopPresentation}
+        />
       </div>
 
       {editError && !editDialogMode ? (

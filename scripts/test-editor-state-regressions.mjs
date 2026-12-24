@@ -16,7 +16,9 @@ import { useAgentStore } from '../src/stores/agent.store.ts'
 import { AppError } from '../src/platform/app-error.ts'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge.ts'
 import { insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
-import { serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
+import { findTableRegions, serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
+import { matchPdfBodyFont } from '../src/lightweight-office/pdf/pdf-body-font.ts'
+import { resolveNotepadTableCaret } from '../src/lightweight-office/editors/text-editor/table-caret.ts'
 
 function originalTextRangesAndReplaceAll() {
   const sensitive = { matchCase: true, wrapAround: true }
@@ -436,6 +438,46 @@ async function openedDocumentSurvivesRecentRefresh() {
   }
 }
 
+function bodyFontMatching() {
+  const face = (familyName, weight = 400, style = 'normal') => ({ familyName, displayName: familyName, weight, style })
+  const normal = face('Consolas'), italic = face('Consolas', 400, 'italic'), simsun = face('SimSun')
+  const first = face('DengXian'), duplicate = { ...first }
+  const fonts = [normal, italic, simsun, first, duplicate]
+  assert.equal(matchPdfBodyFont(fonts, { text: '汉', fontFamily: 'Consolas', fontItalic: true }), italic)
+  assert.equal(matchPdfBodyFont(fonts, { text: '汉', fontMono: true }), normal)
+  assert.equal(matchPdfBodyFont(fonts, { text: '汉' }), first)
+  assert.equal(matchPdfBodyFont([simsun], { text: '汉' }), simsun)
+  assert.ok(matchPdfBodyFont([], { text: 'Latin' }).fontId)
+}
+
+function previewTableCaretOwnership() {
+  const fallback = { start: 2, end: 4 }
+  const source = 'old\n\n<table><tr><td>one</td></tr></table>\n\nafter'
+  assert.deepEqual(resolveNotepadTableCaret(source, fallback, null, null, 'plain'), { source, range: fallback })
+  const dom = new JSDOM('<main><table data-notepad-table-index="0"><tr><td>one</td></tr></table></main><aside>outside</aside>')
+  const names = ['window', 'document', 'Node', 'Element', 'HTMLElement']
+  const saved = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]))
+  try {
+    for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: dom.window[name] })
+    const root = document.querySelector('main'), foreign = document.createRange(), remembered = document.createRange()
+    foreign.selectNodeContents(document.querySelector('aside'))
+    remembered.selectNodeContents(root.querySelector('td'))
+    window.getSelection().addRange(foreign)
+    assert.deepEqual(resolveNotepadTableCaret(source, fallback, root, foreign, 'plain'), { source, range: fallback })
+    const end = findTableRegions(source)[0].end
+    assert.deepEqual(resolveNotepadTableCaret(source, fallback, root, remembered, 'plain'), { source, range: { start: end, end } })
+    assert.equal(window.getSelection().toString(), 'outside')
+  } finally {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor)
+      else delete globalThis[name]
+    }
+    dom.window.close()
+  }
+}
+
+bodyFontMatching()
+previewTableCaretOwnership()
 originalTextRangesAndReplaceAll()
 inputColorsAndPaths()
 await openedDocumentSurvivesRecentRefresh()

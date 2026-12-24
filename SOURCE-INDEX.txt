@@ -74,7 +74,7 @@ scripts/test-desktop-channel-contract.ts | 8484
 scripts/test-document-tab-displacement.ts | 2153
 scripts/test-document-tab-reorder.mjs | 2788
 scripts/test-document-zoom-wheel.ts | 897
-scripts/test-editor-state-regressions.mjs | 24047
+scripts/test-editor-state-regressions.mjs | 26598
 scripts/test-engine-cache.mjs | 1304
 scripts/test-excel-dark-color-preservation.mjs | 5072
 scripts/test-excel-dirty-fingerprint.mjs | 4797
@@ -664,10 +664,13 @@ src/lightweight-office/editors/CodeEditor.tsx | 39332
 src/lightweight-office/editors/ExcelEditor.tsx | 20053
 src/lightweight-office/editors/NotepadCommandBar.tsx | 38926
 src/lightweight-office/editors/NotepadSettingsPage.tsx | 27391
-src/lightweight-office/editors/PdfViewer.tsx | 98971
+src/lightweight-office/editors/PdfAnnotationText.tsx | 4358
+src/lightweight-office/editors/PdfPageTextLayers.tsx | 5523
+src/lightweight-office/editors/PdfViewer.tsx | 85626
 src/lightweight-office/editors/PresentationEditDialog.tsx | 4730
-src/lightweight-office/editors/PresentationViewer.tsx | 60483
-src/lightweight-office/editors/TextEditor.tsx | 93255
+src/lightweight-office/editors/PresentationToolbarPlayback.tsx | 4967
+src/lightweight-office/editors/PresentationViewer.tsx | 47639
+src/lightweight-office/editors/TextEditor.tsx | 86569
 src/lightweight-office/editors/WordEditor.tsx | 35832
 src/lightweight-office/editors/code-debug.css | 1379
 src/lightweight-office/editors/notepad-commandbar-layout.ts | 692
@@ -680,6 +683,7 @@ src/lightweight-office/editors/presentation-viewer.css | 18072
 src/lightweight-office/editors/text-editor-utils.ts | 7330
 src/lightweight-office/editors/text-editor/FindBar.tsx | 6696
 src/lightweight-office/editors/text-editor/preview-format.ts | 4197
+src/lightweight-office/editors/text-editor/table-caret.ts | 2964
 src/lightweight-office/editors/text-editor/table.ts | 4785
 src/lightweight-office/editors/use-code-breakpoint-decorations.tsx | 1782
 src/lightweight-office/editors/use-excel-font-pickers.tsx | 23486
@@ -687,6 +691,7 @@ src/lightweight-office/editors/use-excel-input-style.tsx | 5224
 src/lightweight-office/editors/use-excel-toolbar-colors.tsx | 7917
 src/lightweight-office/editors/use-excel-viewport-layout.tsx | 20211
 src/lightweight-office/editors/use-monaco-document.tsx | 11591
+src/lightweight-office/editors/use-notepad-find.ts | 4626
 src/lightweight-office/editors/use-notepad-pointer-selection.tsx | 7506
 src/lightweight-office/editors/use-notepad-settings-overlay.ts | 1864
 src/lightweight-office/editors/use-notepad-table-keyboard.tsx | 8239
@@ -695,6 +700,7 @@ src/lightweight-office/editors/use-pdf-annotation-drag.tsx | 7046
 src/lightweight-office/editors/use-pdf-page-visibility.tsx | 2958
 src/lightweight-office/editors/use-pdf-visible-renders.tsx | 6507
 src/lightweight-office/editors/use-pdf-worker-fonts.ts | 1269
+src/lightweight-office/editors/use-presentation-slides.ts | 9957
 src/lightweight-office/editors/use-presentation-thumbnail-resize.ts | 5088
 src/lightweight-office/fortune-sheet-theme.css | 64869
 src/lightweight-office/index.ts | 181
@@ -707,6 +713,7 @@ src/lightweight-office/pdf/mupdf-engine.ts | 1781
 src/lightweight-office/pdf/mupdf-geometry.ts | 2045
 src/lightweight-office/pdf/mupdf-protocol.ts | 9519
 src/lightweight-office/pdf/mupdf.worker.ts | 8425
+src/lightweight-office/pdf/pdf-body-font.ts | 1990
 src/lightweight-office/pdf/pdf-caret.ts | 1762
 src/lightweight-office/pdf/pdf-coordinates.ts | 2291
 src/lightweight-office/pdf/pdf-image-header.ts | 4697
