@@ -854,6 +854,7 @@ export const ja = {
     'agent-unavailable': 'エージェントは利用できません。',
     cancelled: '操作は取り消されました。',
     'conversation-corrupt': '会話データが破損しています。',
+    'conversion-failed': '文書の変換に失敗しました。',
     'document-processing-limit': '文書が処理上限を超えました。',
     'document-request-expired': '文書リクエストが期限切れです。',
     'run-already-active': '実行はすでに進行中です。',

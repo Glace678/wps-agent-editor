@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { renderLineSpansHtml } from '../pdf/pdf-inline-edit-dom'
 import { hasHeterogeneousSpans, measureSpaceWidthPt, pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
@@ -9,22 +10,52 @@ interface AnnotationTextProps {
   fontScale: number
   editMode: boolean
   draftBackground?: string
+  boxPaddingPx?: number
   onInput: (id: string) => void
   onSave: () => void
-  onFinish: (record: PdfTextAnnotationRecord, node: HTMLElement, next: EventTarget | null, cancelled: boolean) => void
+  onFinish: (record: PdfTextAnnotationRecord, node: HTMLElement, next: EventTarget | null, cancelled: boolean) => boolean | void
 }
 
 /** Own the editable DOM node: keep it stable across selection, style changes and save shortcuts. */
-export function PdfAnnotationText({ annotation, fontScale, editMode, draftBackground, onInput, onSave, onFinish }: AnnotationTextProps) {
+export function PdfAnnotationText({
+  annotation,
+  fontScale,
+  editMode,
+  draftBackground,
+  boxPaddingPx,
+  onInput,
+  onSave,
+  onFinish,
+}: AnnotationTextProps) {
+  const textRef = useRef<HTMLDivElement>(null)
+  const [syncTick, setSyncTick] = useState(0)
   const richSpans = hasHeterogeneousSpans(annotation)
+
+  useLayoutEffect(() => {
+    const node = textRef.current
+    if (!node || node.isContentEditable) return
+    if (richSpans) {
+      node.innerHTML = renderLineSpansHtml(
+        annotation,
+        fontScale,
+        measureSpaceWidthPt(annotation),
+      )
+    } else {
+      node.textContent = annotation.text
+    }
+  }, [annotation, fontScale, richSpans, syncTick])
+
   return (
     <div
       className="h-full w-full overflow-hidden"
-      style={draftBackground ? { backgroundColor: draftBackground } : undefined}
+      style={{
+        backgroundColor: draftBackground,
+        padding: boxPaddingPx ? `${boxPaddingPx}px` : undefined,
+      }}
       data-pdf-text-viewport
     >
       <div
-        key={richSpans ? 'rich' : 'plain'}
+        ref={textRef}
         className={cn(
           'pdf-annot-text h-full w-full outline-none',
           '[&_div]:indent-0 [&_p]:indent-0',
@@ -38,6 +69,7 @@ export function PdfAnnotationText({ annotation, fontScale, editMode, draftBackgr
             ? `calc(100% + ${PDF_TEXT_WRAP_TOLERANCE * fontScale}px)`
             : undefined,
           color: annotation.color,
+          textAlign: annotation.align ?? 'left',
           fontFamily: pdfTextFontFamily(annotation),
           fontSize: `${annotation.fontSize * fontScale}px`,
           fontStyle: annotation.font.style === 'normal' ? 'normal' : 'italic',
@@ -82,24 +114,14 @@ export function PdfAnnotationText({ annotation, fontScale, editMode, draftBackgr
         onBlur={(event) => {
           const cancel = event.currentTarget.dataset.cancelEdit === '1'
           delete event.currentTarget.dataset.cancelEdit
-          onFinish(
+          const committed = onFinish(
             annotation,
             event.currentTarget,
             event.relatedTarget,
             cancel,
           )
+          if (cancel || !committed) setSyncTick((value) => value + 1)
         }}
-        {...(richSpans
-          ? {
-              dangerouslySetInnerHTML: {
-                __html: renderLineSpansHtml(
-                  annotation,
-                  fontScale,
-                  measureSpaceWidthPt(annotation),
-                ),
-              },
-            }
-          : { children: annotation.text })}
       />
     </div>
   )

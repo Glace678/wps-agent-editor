@@ -47,6 +47,7 @@ interface WordAlternateViewProps {
   mode: Exclude<WordViewMode, 'page'>
   snapshot: WordViewSnapshot
   zoom: number
+  onOutlineSelect?: (item: WordOutlineItem) => void
 }
 
 interface WordViewStatusBarProps {
@@ -154,7 +155,7 @@ function ControlTooltip({ label, children }: { label: string; children: ReactNod
   )
 }
 
-export function WordAlternateView({ mode, snapshot, zoom }: WordAlternateViewProps) {
+export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: WordAlternateViewProps) {
   const { t } = useTranslation()
   const style = { '--word-alternate-zoom': String(zoom) } as CSSProperties
 
@@ -190,14 +191,22 @@ export function WordAlternateView({ mode, snapshot, zoom }: WordAlternateViewPro
             snapshot.outline.map((item, index) => (
               <div
                 key={`${item.nodeId}:${index}`}
-                className="word-outline-item"
+                className={`word-outline-item${onOutlineSelect ? ' word-outline-item--interactive' : ''}`}
                 data-outline-level={item.level}
                 role="treeitem"
+                tabIndex={onOutlineSelect ? 0 : undefined}
                 aria-level={item.level}
                 style={{
                   paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
                   fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
                 }}
+                onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
+                onKeyDown={onOutlineSelect ? (event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    onOutlineSelect(item)
+                  }
+                } : undefined}
               >
                 <span className="word-outline-marker" aria-hidden="true" />
                 <span>{item.text}</span>
@@ -230,6 +239,7 @@ export function WordViewStatusBar({
   const { percent, setZoomPercent } = useDocumentZoom()
   const radioName = useId()
   const menuRef = useRef<HTMLDivElement>(null)
+  const customInputRef = useRef<HTMLInputElement>(null)
   const expectedPercentRef = useRef<number | null>(null)
   const applyFitRef = useRef<(choice: FitZoomChoice) => void>(() => {})
   const sliderFrameRef = useRef<number | null>(null)
@@ -277,7 +287,29 @@ export function WordViewStatusBar({
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenuOpen(false)
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setMenuOpen(false)
+        return
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      if (event.target instanceof HTMLInputElement && event.target.type === 'number') return
+      const key = event.key.toLowerCase()
+      if (key === 'p') {
+        event.preventDefault()
+        applyFitRef.current('page-width')
+      } else if (key === 't') {
+        event.preventDefault()
+        applyFitRef.current('text-width')
+      } else if (key === 'w') {
+        event.preventDefault()
+        applyFitRef.current('whole-page')
+      } else if (key === 'e') {
+        event.preventDefault()
+        setZoomChoice('custom')
+        customInputRef.current?.focus()
+        customInputRef.current?.select()
+      }
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown, true)
@@ -442,6 +474,7 @@ export function WordViewStatusBar({
                   <span>{t('wordLayout.percentage')} (E):</span>
                   <span className="word-zoom-number-field">
                     <input
+                      ref={customInputRef}
                       type="number"
                       min={MIN_ZOOM_PERCENT}
                       max={MAX_ZOOM_PERCENT}

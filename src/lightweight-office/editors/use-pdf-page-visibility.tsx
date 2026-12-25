@@ -10,13 +10,14 @@ interface PdfPageVisibilityOptions {
   setTextViewport: React.Dispatch<React.SetStateAction<{ top: number; bottom: number; }>>
   setRenderTargets: React.Dispatch<React.SetStateAction<number[]>>
   displayWidth: number
+  viewportHeight: number
   layout: string
   rotation: number
 }
 
 export function usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setRenderTargets, displayWidth,
-    layout, rotation
+    viewportHeight, layout, rotation
 }: PdfPageVisibilityOptions) {
   useEffect(() => {
     const element = scrollRef.current
@@ -68,5 +69,5 @@ export function usePdfPageVisibility({
       element.removeEventListener('scroll', schedule)
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [displayWidth, layout, pages.length, rotation])
+  }, [displayWidth, layout, pages.length, rotation, viewportHeight])
 }

@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
@@ -11,7 +11,8 @@ import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.stor
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
-import { configureFortuneRendering, getFortuneLiveContext } from '../utils/fortune-rendering'
+import { configureFortuneRendering } from '../utils/fortune-rendering'
+import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
 import { createFallbackSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
@@ -35,6 +36,31 @@ interface ExcelEditorProps {
 
 const DIRTY_CHECK_SETTLE_MS = 120
 
+const INITIAL_CONTENT_ROOT_PATHS = new Set([
+  'data',
+  'config',
+  'name',
+  'order',
+  'hide',
+  'frozen',
+  'hyperlink',
+  'images',
+  'chart',
+  'filter',
+  'filter_select',
+  'dataVerification',
+  'luckysheet_conditionformat_save',
+  'calcChain',
+  'pivotTable',
+])
+
+const INITIAL_CONTENT_OPS = new Set([
+  'insertRowCol',
+  'deleteRowCol',
+  'addSheet',
+  'deleteSheet',
+])
+
 // --- color logic moved to utils/excel-color.ts ---
 export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave }: ExcelEditorProps) {
   const { language, t } = useTranslation()
@@ -50,6 +76,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
+  const mountedWorkbookRef = useRef(false)
+  const hasLoadedFontsOnceRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   /** Ignore Fortune churn until the workbook has settled after open. */
@@ -127,18 +155,24 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // Word and Notepad already use this shared, cached system-font provider.
     // Configure Fortune before mounting its toolbar so Excel receives the
     // exact same family inventory rather than its built-in short list.
-    setFontLibraryReady(false)
+    // Only gate mounting on the initial cold load; subsequent UI language
+    // changes must update the catalog without unmounting the live workbook.
+    if (!hasLoadedFontsOnceRef.current) {
+      setFontLibraryReady(false)
+    }
     setFontFaces(fallbackFonts)
     configureFortuneRendering(fallbackFonts)
     void loadSystemFontFaces(language)
-      .then((fontFaces) => {
+      .then((loadedFaces) => {
         if (cancelled) return
-        configureFortuneRendering(fontFaces)
-        setFontFaces(fontFaces)
+        hasLoadedFontsOnceRef.current = true
+        configureFortuneRendering(loadedFaces)
+        setFontFaces(loadedFaces)
         setFontLibraryReady(true)
       })
       .catch(() => {
         if (cancelled) return
+        hasLoadedFontsOnceRef.current = true
         configureFortuneRendering(fallbackFonts)
         setFontFaces(fallbackFonts)
         setFontLibraryReady(true)
@@ -156,6 +190,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     setError(false)
     workbookRef.current = null
     readyRef.current = false
+    mountedWorkbookRef.current = false
     suppressDirtyRef.current = true
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
@@ -215,7 +250,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
         const decision = await checkSaveConflict({
-          filePath,
+          filePath: savePathRef.current,
           baseline: baselineStatRef.current,
           stat: (path) => desktopApi.files.stat(path),
           confirm: (message) => window.confirm(message),
@@ -248,10 +283,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         await saveFileBuffer(target, buffer)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         savePathRef.current = target
-        if (target === filePath) {
+        try {
           const stat = await desktopApi.files.stat(target)
           if (!isCurrent()) throw new Error(t('errors.cancelled'))
-          baselineStatRef.current = stat
+          if (stat.exists) baselineStatRef.current = stat
+        } catch (statError) {
+          if (!isCurrent()) throw statError
+          // A transient post-save stat failure must not reject a completed write.
         }
         baselineFingerprintRef.current = writtenFingerprint
         const latest = workbookRef.current?.getAllSheets()
@@ -340,11 +378,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
     if (!suppressDirtyRef.current || dirtyReportedRef.current) return
-    // Fortune uses noHistory for workbook hydration. Regular keyboard/paste
-    // transactions report actual sheet-data patches, not selection alone.
+    // Fortune uses noHistory for workbook hydration. Regular keyboard/paste/
+    // toolbar transactions report real content patches, not selection alone.
     if (!operations.some(({ id, path, op }) =>
-      (Boolean(id) && path[0] === 'data')
-      || op === 'insertRowCol' || op === 'deleteRowCol',
+      (Boolean(id) && path.length > 0 && INITIAL_CONTENT_ROOT_PATHS.has(String(path[0])))
+      || INITIAL_CONTENT_OPS.has(op),
     )) return
 
     // The engine emits operations inside its state updater. Keep the close
@@ -359,9 +397,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
-    if (!api || readyRef.current) return
+    if (!api) {
+      mountedWorkbookRef.current = false
+      return
+    }
+    if (!mountedWorkbookRef.current) {
+      mountedWorkbookRef.current = true
+      documentBridge.setExcel(api, filePath)
+    }
+    if (readyRef.current) return
     readyRef.current = true
-    documentBridge.setExcel(api, filePath)
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
     // (Single rAF was too short �?click/selection still looked "dirty".)
     cancelBaselineSettle()
@@ -409,10 +454,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         return
       }
       try {
-        const newDpr = window.devicePixelRatio || 1
-        const liveCtx = getFortuneLiveContext(shellRef.current)
-        if (liveCtx) liveCtx.devicePixelRatio = newDpr
-        window.dispatchEvent(new Event('resize'))
+        // Never mutate Immer-frozen liveCtx directly; force a viewport resync
+        // so Sheet updates draftCtx.devicePixelRatio and rebuilds the canvas.
+        if (api.syncViewportSize) api.syncViewportSize(true)
+        else window.dispatchEvent(new Event('resize'))
       } catch {
         /* 内部结构变化时安全兜底 */
       }
@@ -439,6 +484,28 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => stop?.()
   }, [startDprWatcher])
 
+  // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
+  // initSheetData populates `data` from `celldata`, so live sheets must be
+  // projected back to `celldata` with `data: undefined` before remounting.
+  const workbookData = useMemo(() => {
+    if (!sheets) return null
+    if (!readyRef.current) return sheets
+    const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
+    if (!liveSheets?.length) return sheets
+    return liveSheets.map((sheet) => {
+      const rest: Sheet = { ...sheet, celldata: authoredCells(sheet) }
+      delete rest.data
+      const sel = rest.luckysheet_select_save
+      const hasValidFocus = Array.isArray(sel)
+        && sel.length > 0
+        && sel.every((entry) => entry && entry.row_focus != null && entry.column_focus != null)
+      if (!hasValidFocus) delete rest.luckysheet_select_save
+      return rest
+    })
+  // Only re-snapshot when loaded sheets or workbookLanguage trigger a mount.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sheets, workbookLanguage])
+
   if (error) {
     return (
       <div className="flex flex-1 items-center justify-center p-6 text-sm text-destructive">
@@ -447,7 +514,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     )
   }
 
-  if (!sheets || !fontLibraryReady) {
+  if (!workbookData || !fontLibraryReady) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
         <WaitingText
@@ -470,9 +537,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       data-testid="excel-editor-shell"
     >
       <Workbook
-        key={`${filePath}:${workbookLanguage}`}
+        key={`${filePath}:${reloadToken}:${workbookLanguage}`}
         ref={handleWorkbookRef}
-        data={sheets}
+        data={workbookData}
         onChange={handleChange}
         onOp={watchInitialEdits ? handleInitialOperations : undefined}
         lang={workbookLanguage}

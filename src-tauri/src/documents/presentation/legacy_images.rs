@@ -59,7 +59,11 @@ pub(super) fn allocate_normalized_media_path(
             format!("{stem}_wae{index}.png")
         };
         let candidate = parent.join(name).to_string_lossy().replace('\\', "/");
-        if !package.contains(&candidate) && !allocated.contains(&candidate) {
+        if !package.contains_ignore_ascii_case(&candidate)
+            && !allocated
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(&candidate))
+        {
             return Ok(candidate);
         }
     }

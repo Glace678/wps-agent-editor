@@ -81,6 +81,10 @@ export function textParagraphs(
     const last = group[group.length - 1]
     const x = Math.min(...group.map((line) => line.x))
     const y = Math.min(...group.map((line) => line.y))
+    // When a MuPDF block splits into independent columns/paragraphs (e.g. a label
+    // column and a numeric table cell on the same baseline), infer each group's
+    // alignment independently rather than forcing the multi-column block's 'left'.
+    const groupAlign = groups.length > 1 ? inferBlockAlign(group, pageWidth) : align
     return {
       ...first,
       x,
@@ -97,8 +101,8 @@ export function textParagraphs(
       lineHeight: group.length > 1
         ? ((last.y - first.y) * pageHeight + (last.baseline ?? 0) - (first.baseline ?? 0)) / (group.length - 1)
         : undefined,
-      firstLineIndent: align === 'left' ? (first.x - x) * pageWidth : 0,
-      align,
+      firstLineIndent: groupAlign === 'left' ? (first.x - x) * pageWidth : 0,
+      align: groupAlign,
       lines: group,
     }
   })

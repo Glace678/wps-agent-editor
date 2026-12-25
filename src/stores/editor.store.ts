@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { baseName } from '@/lib/path'
+import { baseName, isSamePath, pathKey } from '@/lib/path'
 
 interface EditorState {
   currentFile: string | null
@@ -18,15 +18,16 @@ const dirtyProbes = new Map<string, () => boolean>()
 
 /** Detect work not yet reported by an editor's asynchronous dirty callback. */
 export function registerDocumentDirtyProbe(path: string, probe: () => boolean): () => void {
-  dirtyProbes.set(path, probe)
+  const key = pathKey(path)
+  dirtyProbes.set(key, probe)
   return () => {
-    if (dirtyProbes.get(path) === probe) dirtyProbes.delete(path)
+    if (dirtyProbes.get(key) === probe) dirtyProbes.delete(key)
   }
 }
 
 export function hasUnreportedDraft(path: string): boolean {
   try {
-    return dirtyProbes.get(path)?.() ?? false
+    return dirtyProbes.get(pathKey(path))?.() ?? false
   } catch (error) {
     console.warn('[document-navigation] Could not verify whether the document is clean', error)
     return true
@@ -55,7 +56,9 @@ export const useEditorStore = create<EditorState>((set) => ({
   // mixed slash styles consistently with the rest of the frontend).
   setCurrentFile: (path, name) => {
     const open = () => commitDocumentNavigation(path, name)
-    if (useEditorStore.getState().currentFile !== path && navigationGuard?.(path, open)) return
+    const current = useEditorStore.getState().currentFile
+    const same = current === path || (current !== null && path !== null && isSamePath(current, path))
+    if (!same && navigationGuard?.(path, open)) return
     open()
   },
   setEditorReady: (v) => set({ editorReady: v }),

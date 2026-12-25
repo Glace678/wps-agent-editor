@@ -1,7 +1,51 @@
 import { useEffect } from 'react'
-import { dispatchOfficeShortcut, initChordOverridesFromStorage } from './registry'
+import { resolveActionFromEvent } from './match'
+import {
+  dispatchOfficeShortcut,
+  getActiveShortcutContext,
+  getChordOverrides,
+  initChordOverridesFromStorage,
+} from './registry'
+import type { OfficeActionId } from './types'
 
 let storageInitialized = false
+
+/**
+ * Editing/formatting actions that must belong to the focused native input,
+ * textarea, or contentEditable outside the document editor surface (e.g.
+ * Agent Chat, FindBar, File Search, Debug Console, modal dialogs).
+ */
+const NATIVE_INPUT_ACTIONS = new Set<OfficeActionId>([
+  'undo',
+  'redo',
+  'cut',
+  'copy',
+  'paste',
+  'pasteTextOnly',
+  'delete',
+  'selectAll',
+  'bold',
+  'italic',
+  'underline',
+  'strikethrough',
+  'hyperlink',
+  'clearFormat',
+  'alignLeft',
+  'alignCenter',
+  'alignRight',
+  'alignJustify',
+  'increaseFont',
+  'decreaseFont',
+  'timeDate',
+])
+
+function isEditableElement(target: EventTarget | null): target is HTMLElement {
+  if (!(target instanceof HTMLElement)) return false
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+    return true
+  }
+  return target.isContentEditable
+}
 
 /**
  * Window-level listener that routes key events through the shared Office
@@ -26,6 +70,9 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
       if (target instanceof Element && target.closest('[data-code-editor-root]')) {
         return
       }
+      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
+        return
+      }
 
       // Never touch keys while an IME composition is active (keyCode 229 is the
       // legacy signal on platforms that predate event.isComposing): otherwise
@@ -37,6 +84,19 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
       // Ignore pure modifier presses
       if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') {
         return
+      }
+
+      // Do not hijack native editing/formatting chords from non-editor inputs
+      // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
+      if (isEditableElement(target) && !target.closest('[data-notepad-surface]')) {
+        const resolved = resolveActionFromEvent(event, {
+          context: getActiveShortcutContext(),
+          chordOverrides: getChordOverrides(),
+          filterByContext: true,
+        })
+        if (resolved && NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+          return
+        }
       }
 
       const result = dispatchOfficeShortcut(event)

@@ -74,14 +74,20 @@ export function readImageHeaderDimensions(
       return { width, height }
     }
     if (fourcc === 'VP8L') {
-      if (bytes.length < 25) return null
+      if (bytes.length < 25 || bytes[20] !== 0x2f) return null
       const b1 = bytes[21], b2 = bytes[22], b3 = bytes[23], b4 = bytes[24]
       const width = 1 + (((b2 & 0x3f) << 8) | b1)
       const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6))
       return { width, height }
     }
     if (fourcc === 'VP8 ') {
-      if (bytes.length < 30) return null
+      if (
+        bytes.length < 30
+        || (bytes[20] & 1) !== 0
+        || bytes[23] !== 0x9d
+        || bytes[24] !== 0x01
+        || bytes[25] !== 0x2a
+      ) return null
       const width = bytes[26] | ((bytes[27] & 0x3f) << 8)
       const height = bytes[28] | ((bytes[29] & 0x3f) << 8)
       return { width, height }

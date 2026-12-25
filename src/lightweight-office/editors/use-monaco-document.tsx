@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import * as monaco from 'monaco-editor'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
+import { pathKey } from '@/lib/path'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
 import { documentBridge } from '../agent/document-bridge'
@@ -10,7 +11,19 @@ import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { configureMonaco } from '../utils/code-monaco-setup'
 import type { CodeCommand } from './CodeEditor'
 
+const MAX_VIEW_STATES = 64
 const viewStates = new Map<string, monaco.editor.ICodeEditorViewState>()
+
+function rememberViewState(filePath: string, state: monaco.editor.ICodeEditorViewState): void {
+  const key = pathKey(filePath)
+  viewStates.delete(key)
+  viewStates.set(key, state)
+  while (viewStates.size > MAX_VIEW_STATES) {
+    const oldest = viewStates.keys().next().value
+    if (oldest === undefined) break
+    viewStates.delete(oldest)
+  }
+}
 
 interface MonacoDocumentOptions {
   editorHostRef: React.RefObject<HTMLDivElement>
@@ -32,7 +45,8 @@ interface MonacoDocumentOptions {
   onShellCloseTabRef: React.MutableRefObject<(() => void) | undefined>
   executeCommandRef: React.MutableRefObject<(command: CodeCommand) => Promise<void>>
   toggleDebugRef: React.MutableRefObject<() => void>
-  stopDebugRef: React.MutableRefObject<() => void>
+  stopDebugRef: React.MutableRefObject<() => Promise<void>>
+  restartDebugRef: React.MutableRefObject<() => Promise<void>>
   debugCommandRef: React.MutableRefObject<(command: DebugCommand) => void>
   onReadyRef: React.MutableRefObject<() => void>
   changeFontSize: (delta: number) => void
@@ -42,7 +56,7 @@ export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
-    stopDebugRef, debugCommandRef, onReadyRef, changeFontSize
+    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
 }: MonacoDocumentOptions) {
   useEffect(() => {
     configureMonaco()
@@ -134,7 +148,7 @@ export function useMonacoDocument({
         }, filePath)
         decorationsRef.current = editor.createDecorationsCollection([])
         disposables.push(installFixedVerticalScrollbar(editor, host))
-        const savedViewState = viewStates.get(filePath)
+        const savedViewState = viewStates.get(pathKey(filePath))
         if (savedViewState) editor.restoreViewState(savedViewState)
 
         disposables.push(
@@ -160,7 +174,11 @@ export function useMonacoDocument({
           }),
         )
 
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => { void saveCurrentRef.current() })
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+          void saveCurrentRef.current().catch((error: unknown) => {
+            console.error('[CodeEditor] Save failed:', error)
+          })
+        })
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Tab, () => onShellNextTabRef.current?.())
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Tab, () => onShellPreviousTabRef.current?.())
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => onShellCloseTabRef.current?.())
@@ -175,13 +193,12 @@ export function useMonacoDocument({
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F2, () => { void executeCommandRef.current('change-all') })
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyR, () => { void executeCommandRef.current('refactor') })
         editor.addCommand(monaco.KeyCode.F5, () => { toggleDebugRef.current() })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F5, () => { stopDebugRef.current() })
+        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F5, () => { void stopDebugRef.current() })
         editor.addCommand(monaco.KeyCode.F10, () => { debugCommandRef.current('step-over') })
         editor.addCommand(monaco.KeyCode.F11, () => { debugCommandRef.current('step-into') })
         editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F11, () => { debugCommandRef.current('step-out') })
         editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F5, () => {
-          stopDebugRef.current()
-          setTimeout(() => void toggleDebugRef.current(), 60)
+          void restartDebugRef.current()
         })
 
         setLoadState('ready')
@@ -216,7 +233,7 @@ export function useMonacoDocument({
       host.removeEventListener('wheel', onWheel, { capture: true })
       if (editor) {
         const viewState = editor.saveViewState()
-        if (viewState) viewStates.set(filePath, viewState)
+        if (viewState) rememberViewState(filePath, viewState)
       }
       disposables.forEach((disposable) => disposable.dispose())
       editor?.dispose()

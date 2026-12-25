@@ -1,7 +1,7 @@
 import ExcelJS from 'exceljs'
 import type { DataValidation } from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
-import { indexToColumnLetters, parseCellAddress } from './xlsx-coordinates'
+import { indexToColumnLetters, parseCellAddress, validCellCoord } from './xlsx-coordinates'
 
 /* ---- Data validation ------------------------------------------------ */
 const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
@@ -20,7 +20,7 @@ function dvFormulaText(value: unknown): string {
   let text = String(value ?? '')
   if (text.startsWith('=')) text = text.slice(1)
   if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    text = text.slice(1, -1)
+    text = text.slice(1, -1).replace(/""/g, '"')
   }
   return text
 }
@@ -94,12 +94,15 @@ export function collectFortuneDataVerification(
   const result: Record<string, Record<string, unknown>> = {}
   for (const [address, dv] of Object.entries(model)) {
     if (!dv) continue
-    const range = parseCellAddress(address)
     const entry = toFortuneDataVerificationEntry(dv)
-    if (!range || !entry) continue
-    for (let r = range.r1; r <= range.r2; r += 1) {
-      for (let c = range.c1; c <= range.c2; c += 1) {
-        result[`${r}_${c}`] = entry
+    if (!entry) continue
+    for (const part of address.split(/\s+/)) {
+      const range = parseCellAddress(part)
+      if (!range) continue
+      for (let r = range.r1; r <= range.r2; r += 1) {
+        for (let c = range.c1; c <= range.c2; c += 1) {
+          result[`${r}_${c}`] = { ...entry }
+        }
       }
     }
   }
@@ -118,13 +121,30 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   lessThanOrEqualTo: 'lessThanOrEqual',
 }
 
+const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
+
 function dropdownListFormula(value1: string): string {
-  // A cell-range reference (`A1:A5`, `$A$1`) passes through; a literal
-  // comma list needs quoting as an Excel list formula.
-  if (/^[A-Za-z$][A-Za-z0-9$]*\d+(?::[A-Za-z$][A-Za-z0-9$]*\d+)?$/.test(value1.trim())) {
-    return value1.trim()
+  const trimmed = value1.trim()
+  // Pass through explicit Excel cell/range references (ranges with `:`,
+  // cross-sheet references with `!`, or `$`-anchored cell refs) while quoting
+  // literal list items like `"Item1"` or `"Q1"` instead of mistaking them for refs.
+  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
+  if ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
+    && DROPDOWN_RANGE_REF_RE.test(stripped)) {
+    return stripped
   }
   return `"${value1.replace(/"/g, '""')}"`
+}
+
+function buildNumericDvFormulae(
+  operator: DataValidation['operator'],
+  value1: string,
+  value2: string,
+): string[] {
+  if (operator === 'between' || operator === 'notBetween') {
+    return [value1, value2]
+  }
+  return value2 ? [value1, value2] : [value1]
 }
 
 /** One Fortune dataVerification entry → an ExcelJS DataValidation. */
@@ -140,6 +160,7 @@ function toExcelDataValidation(
     showInputMessage: entry.hintShow === true,
     prompt: typeof entry.hintText === 'string' ? entry.hintText : undefined,
   }
+  const operator = FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between'
   switch (entry.type) {
     case 'dropdown':
       if (!value1) return null
@@ -148,29 +169,30 @@ function toExcelDataValidation(
       return {
         ...base,
         type: 'whole',
-        operator: FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between',
-        formulae: [value1, value2],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
       }
     case 'number':
+    case 'number_decimal':
       return {
         ...base,
         type: 'decimal',
-        operator: FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between',
-        formulae: [value1, value2],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
       }
     case 'text_length':
       return {
         ...base,
         type: 'textLength',
-        operator: FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between',
-        formulae: [value1, value2],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
       }
     case 'date':
       return {
         ...base,
         type: 'date',
-        operator: FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between',
-        formulae: [value1, value2],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
       }
     default:
       return null
@@ -192,7 +214,7 @@ export function applyFortuneDataValidations(
     const [rText, cText] = key.split('_')
     const r = Number(rText)
     const c = Number(cText)
-    if (!Number.isInteger(r) || !Number.isInteger(c)) continue
+    if (!validCellCoord(r, c)) continue
     const validation = toExcelDataValidation(
       entry as Record<string, unknown> | undefined,
     )

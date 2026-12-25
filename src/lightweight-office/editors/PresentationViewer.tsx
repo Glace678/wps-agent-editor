@@ -16,6 +16,7 @@ import './presentation-viewer.css'
 import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
+import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import { PresentationToolbarTooltip } from './presentation-controls'
 import { usePresentationSlides } from './use-presentation-slides'
 import { usePresentationStageLayout } from './use-presentation-stage-layout'
@@ -98,8 +99,9 @@ export function PresentationViewer({
   })
 
   const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
+  const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
   const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
-    file, adoptEditedSlide, contentChanged, onDirty, onSaveSuccess, onRegisterSave,
+    file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
   })
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
@@ -123,7 +125,11 @@ export function PresentationViewer({
     thumbnailPaneWidthRef.current = nextWidth
     preferredThumbnailPaneWidthRef.current = nextWidth
     setThumbnailPaneWidth(nextWidth)
-    window.localStorage.setItem(THUMBNAIL_PANE_STORAGE_KEY, String(Math.round(nextWidth)))
+    try {
+      window.localStorage.setItem(THUMBNAIL_PANE_STORAGE_KEY, String(Math.round(nextWidth)))
+    } catch {
+      /* ignore storage quota / access errors */
+    }
   }, [getThumbnailPaneMaxWidth])
 
   useEffect(() => {
@@ -270,6 +276,21 @@ export function PresentationViewer({
   const inline = usePresentationInlineField({
     viewer, viewerRef, slideHostRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
   })
+
+  useEffect(() => {
+    beforeSaveRef.current = async () => {
+      const committed = await inline.commit()
+      if (!committed) throw new Error('Failed to apply inline slide edit before saving')
+    }
+    return () => {
+      beforeSaveRef.current = null
+    }
+  }, [inline.commit])
+
+  useEffect(
+    () => registerDocumentDirtyProbe(filePath, inline.hasDraft),
+    [filePath, inline.hasDraft],
+  )
 
   const addSlide = useCallback(() => {
     void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
@@ -724,12 +745,15 @@ export function PresentationViewer({
             style={{ width: surfaceWidth, height: surfaceHeight }}
           >
             <div
-              ref={slideHostRef}
-              className="presentation-slide-host relative shrink-0 overflow-hidden bg-white shadow-[0_4px_22px_rgba(0,0,0,0.24)]"
+              className="relative shrink-0"
               style={{ width: slideSize.width, height: slideSize.height }}
-              data-testid="presentation-slide-host"
-              onMouseDown={inline.onSlideHostMouseDown}
             >
+              <div
+                ref={slideHostRef}
+                className="presentation-slide-host relative h-full w-full overflow-hidden bg-white shadow-[0_4px_22px_rgba(0,0,0,0.24)]"
+                data-testid="presentation-slide-host"
+                onMouseDown={inline.onSlideHostMouseDown}
+              />
               <PresentationInlineField field={inline} />
             </div>
           </div>

@@ -82,7 +82,11 @@ export function usePresentationThumbnailResize({
       setThumbnailPaneWidth(finalWidth)
       if (commit) {
         preferredThumbnailPaneWidthRef.current = finalWidth
-        window.localStorage.setItem(THUMBNAIL_PANE_STORAGE_KEY, String(Math.round(finalWidth)))
+        try {
+          window.localStorage.setItem(THUMBNAIL_PANE_STORAGE_KEY, String(Math.round(finalWidth)))
+        } catch {
+          /* ignore storage quota / access errors so global resize styles still restore */
+        }
       }
 
       root.removeAttribute('data-thumbnail-resizing')

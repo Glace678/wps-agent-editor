@@ -97,13 +97,13 @@ export function WordTablePickerMenu({
 
   return (
     <div
-      className="word-table-picker select-none rounded-lg bg-[#222222] p-3 text-[#eeeeee] shadow-2xl dark:bg-[#222222] dark:text-[#eeeeee]"
+      className="word-table-picker select-none rounded-lg border border-black/15 bg-white p-3 text-[#1f1f1f] shadow-xl dark:border-white/15 dark:bg-[#222222] dark:text-[#eeeeee] dark:shadow-2xl"
       style={{ width: 280 }}
       onPointerDown={(e) => e.stopPropagation()}
     >
       {/* Top Bar: Title */}
       <div className="flex h-7 items-center justify-between gap-2 pb-1.5">
-        <span className="text-[13px] font-medium tracking-wide text-white/95">
+        <span className="text-[13px] font-medium tracking-wide text-black/90 dark:text-white/95">
           {titleText}
         </span>
       </div>
@@ -128,11 +128,8 @@ export function WordTablePickerMenu({
               key={`${row}-${col}`}
               data-row={row}
               data-col={col}
-              className="h-[15px] w-[15px] rounded-[2px] transition-colors duration-75 outline-none"
-              style={{
-                backgroundColor: isSelected ? 'rgba(59, 130, 246, 0.45)' : '#2d2d2d',
-                border: isSelected ? '1px solid #3b82f6' : '1px solid rgba(255, 255, 255, 0.18)',
-              }}
+              data-selected={isSelected ? 'true' : 'false'}
+              className="word-table-picker__cell h-[15px] w-[15px] rounded-[2px] transition-colors duration-75 outline-none"
               onPointerEnter={() => setHovered({ rows: row, cols: col })}
               onClick={() => handleSelect(row, col)}
             />
@@ -141,13 +138,13 @@ export function WordTablePickerMenu({
       </div>
 
       {/* Footer: 更多行列(I) */}
-      <div className="mt-2 border-t border-white/10 pt-2">
+      <div className="mt-2 border-t border-black/10 pt-2 dark:border-white/10">
         <button
           type="button"
-          className="flex h-7 w-full items-center gap-2 rounded px-1.5 text-[12px] text-white/90 outline-none transition-colors hover:bg-white/10 active:bg-blue-600/25 active:text-blue-300"
+          className="flex h-7 w-full items-center gap-2 rounded px-1.5 text-[12px] text-black/85 outline-none transition-colors hover:bg-black/5 active:bg-blue-600/15 active:text-blue-700 dark:text-white/90 dark:hover:bg-white/10 dark:active:bg-blue-600/25 dark:active:text-blue-300"
           onClick={handleOpenDialog}
         >
-          <div className="flex h-4 w-4 items-center justify-center text-blue-400">
+          <div className="flex h-4 w-4 items-center justify-center text-blue-600 dark:text-blue-400">
             <Table2 className="h-3.5 w-3.5" />
           </div>
           <span>{texts.moreRowsCols}</span>
@@ -164,12 +161,14 @@ export interface InstallWordTablePickerOptions {
 }
 
 export function closeSuperdocDropdown(): void {
-  // Dispatch outside pointerdown event or trigger table button click to close SuperDoc's dropdown
-  document.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
-  const tableBtn = document.querySelector<HTMLElement>('.sd-toolbar-button[data-item="btn-table"]')
-  if (tableBtn && tableBtn.getAttribute('data-active') === 'true') {
-    tableBtn.click()
-  }
+  // SuperDoc's ToolbarDropdown outside-click handler requires
+  // `event.target instanceof Element` — dispatching on `document` fails that
+  // check and leaves the dropdown stuck open. Dispatching `pointerdown` on
+  // `document.body` closes the dropdown immediately without triggering
+  // Escape's `focusTrigger()` steal back onto the toolbar button.
+  if (typeof document === 'undefined') return
+  const target = document.body ?? document.documentElement
+  target?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }))
 }
 
 export function installWordTablePicker(options: InstallWordTablePickerOptions): () => void {
@@ -228,6 +227,16 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
     )
   }
 
+  const deferUnmountRoot = (root: Root) => {
+    queueMicrotask(() => {
+      try {
+        root.unmount()
+      } catch {
+        // ignore unmount races
+      }
+    })
+  }
+
   // The grid wrapper only exists inside an open table dropdown. Coalescing the
   // document-wide query avoids a querySelectorAll per ProseMirror mutation.
   const scan = () => {
@@ -235,12 +244,8 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
     // stale state do not linger until full dispose.
     for (const [wrapper, root] of [...activeRoots]) {
       if (!wrapper.isConnected) {
-        try {
-          root.unmount()
-        } catch {
-          // ignore unmount races
-        }
         activeRoots.delete(wrapper)
+        deferUnmountRoot(root)
       }
     }
     document.querySelectorAll<HTMLElement>('.toolbar-table-grid-wrapper').forEach(decorate)
@@ -249,13 +254,8 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
   const disposeObserver = observeDocumentMutations(scan)
   return () => {
     disposeObserver()
-    activeRoots.forEach((root) => {
-      try {
-        root.unmount()
-      } catch {
-        // ignore unmount races
-      }
-    })
+    const roots = [...activeRoots.values()]
     activeRoots.clear()
+    for (const root of roots) deferUnmountRoot(root)
   }
 }

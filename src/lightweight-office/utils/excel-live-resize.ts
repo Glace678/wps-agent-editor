@@ -39,7 +39,7 @@ interface FortuneSheetLike {
 }
 
 export interface FortuneWorkbookApiLike {
-  applyOp(ops: Array<{ op: string; path: Array<string | number>; value: unknown }>): void
+  applyOp(ops: Array<{ op: string; id?: string; path: Array<string | number>; value: unknown }>): void
   getSheet(): FortuneSheetLike | null | undefined
   getColumnWidth(columns: number[]): Record<number, number>
   getRowHeight(rows: number[]): Record<number, number>
@@ -256,9 +256,12 @@ export function attachExcelLiveResize(
       frame = null
       if (!session) return
       const delta = (pendingClient - session.startClient) / session.zoom
+      const laggedDelta = Math.abs(delta) <= PREVIEW_LAG
+        ? 0
+        : delta - Math.sign(delta) * PREVIEW_LAG
       applyLen(Math.max(
         MIN_TRACK_LEN,
-        Math.round(session.originalLen + delta) - PREVIEW_LAG,
+        Math.round(session.originalLen + laggedDelta),
       ))
     })
   }
@@ -303,12 +306,24 @@ export function attachExcelLiveResize(
       // landed within Fortune's < 3px residual threshold (e.g. clamped at
       // MIN_TRACK_LEN = 10 or after a slight pointer recoil before mouseup).
       queueMicrotask(() => {
+        const api = getApi()
         const liveCtx = getFortuneLiveContext(shell)
-        const sheet = getApi()?.getSheet()
-        if (liveCtx?.config && sheet && sheet.config !== liveCtx.config) {
-          sheet.config = {
-            ...(sheet.config ?? {}),
-            ...liveCtx.config,
+        const sheet = api?.getSheet()
+        if (api && liveCtx?.config && sheet?.id && sheet.config !== liveCtx.config) {
+          try {
+            api.applyOp([
+              {
+                op: 'replace',
+                id: sheet.id,
+                path: ['config'],
+                value: {
+                  ...(sheet.config ?? {}),
+                  ...liveCtx.config,
+                },
+              },
+            ])
+          } catch {
+            /* ignore if workbook unmounted */
           }
         }
         const header = shell.querySelector<HTMLElement>(
@@ -356,12 +371,23 @@ export function attachExcelLiveResize(
     if (!header) return
 
     // If a prior drag exited early in handleOverlayMouseUp before syncing
-    // ctx.luckysheetfile[idx].config = ctx.config, reconcile sheet.config first
-    // so getColumnWidth/getRowHeight and originalMap read the true live sizes.
-    if (liveCtx?.config && sheet.config !== liveCtx.config) {
-      sheet.config = {
-        ...(sheet.config ?? {}),
-        ...liveCtx.config,
+    // ctx.luckysheetfile[idx].config = ctx.config, reconcile via applyOp
+    // (never direct assignment on Immer-frozen sheet) before reading sizes.
+    if (liveCtx?.config && sheet.id && sheet.config !== liveCtx.config) {
+      try {
+        api.applyOp([
+          {
+            op: 'replace',
+            id: sheet.id,
+            path: ['config'],
+            value: {
+              ...(sheet.config ?? {}),
+              ...liveCtx.config,
+            },
+          },
+        ])
+      } catch {
+        /* ignore if workbook unmounted */
       }
     }
 

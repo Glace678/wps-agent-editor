@@ -117,6 +117,7 @@ test('freeze, sheet visibility, conditional formats and note text are document c
     { frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } } },
     { hide: 1 },
     { luckysheet_conditionformat_save: [{ type: 'default' }] },
+    { filter_select: { row: [0, 3], column: [0, 2] } },
   ]) {
     const before = [baseSheet]
     const after = [{ ...baseSheet, ...change }]

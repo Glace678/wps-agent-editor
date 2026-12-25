@@ -266,11 +266,15 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
 /// application menu, and the native macOS menu.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
-    let window_count = app.webview_windows().len();
-    if !state.window_guard.lock().arm_quit(window_count) {
+    let windows = app.webview_windows();
+    let Some(generation) = state
+        .window_guard
+        .lock()
+        .arm_quit(windows.keys().cloned())
+    else {
         return Ok(success());
-    }
-    for window in app.webview_windows().values() {
+    };
+    for window in windows.values() {
         let _ = window.emit(QUIT_REQUESTED_EVENT, ());
     }
 
@@ -281,8 +285,14 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let force = state.window_guard.lock().quit_completely_unanswered();
+        let force = state
+            .window_guard
+            .lock()
+            .quit_completely_unanswered(generation);
         if force {
+            for label in handle.webview_windows().keys() {
+                state.revoke_window(label);
+            }
             handle.exit(0);
         }
     });
@@ -291,10 +301,14 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
 
 #[tauri::command]
 pub fn app_quit_confirmed(
+    window: WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    if state.window_guard.lock().confirm_quit() {
+    if state.window_guard.lock().confirm_quit(window.label()) {
+        for label in app.webview_windows().keys() {
+            state.revoke_window(label);
+        }
         app.exit(0);
     }
     Ok(success())

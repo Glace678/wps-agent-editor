@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type MutableRefObject } from 'react'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
 import { saveFileBuffer } from '../utils/file-io'
@@ -11,6 +12,7 @@ interface Actions {
   file: PresentationFileSession
   adoptEditedSlide: (index: number, count: number) => void
   contentChanged: () => void
+  beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
   onSaveSuccess?: () => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
@@ -23,7 +25,7 @@ async function selectSaveTarget(path: string): Promise<string | null> {
 }
 
 export function usePresentationFileActions({
-  file, adoptEditedSlide, contentChanged, onDirty, onSaveSuccess, onRegisterSave,
+  file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
 }: Actions) {
   const { t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
@@ -37,13 +39,14 @@ export function usePresentationFileActions({
 
   useEffect(() => {
     onRegisterSave?.(async () => {
+      await beforeSaveRef?.current?.()
       await file.save(selectSaveTarget, saveFileBuffer, (target) => {
-        if (target !== file.path) setCurrentFile(target)
         onSaveSuccess?.()
+        if (!isSamePath(target, file.path)) setCurrentFile(target)
       })
     })
     return () => onRegisterSave?.(null)
-  }, [file, onRegisterSave, onSaveSuccess, setCurrentFile])
+  }, [beforeSaveRef, file, onRegisterSave, onSaveSuccess, setCurrentFile])
 
   const describeEditError = useCallback((error: unknown) => {
     const { code, message } = AppError.from(error)

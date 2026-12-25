@@ -70,6 +70,8 @@ test('settings panel uses catalog not a hard-coded chord list', () => {
 test('global shortcut dispatcher yields while a shortcut is being recorded', () => {
   const src = read('src/lib/office-shortcuts/useGlobalOfficeShortcutListener.ts')
   assert.match(src, /closest\('\[data-shortcut-recorder\]'\)/)
+  assert.match(src, /\[data-testid="terminal-view"\]/)
+  assert.match(src, /data-notepad-surface/)
 })
 
 test('Tauri menu aligns core accelerators with Office defaults', () => {

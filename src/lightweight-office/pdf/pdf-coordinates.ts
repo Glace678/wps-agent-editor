@@ -92,3 +92,26 @@ export function pdfViewToCanonicalRect(
       return rect
   }
 }
+
+const ROTATE_EDGE_CW: Record<'n' | 'e' | 's' | 'w', 'n' | 'e' | 's' | 'w'> = {
+  n: 'e',
+  e: 's',
+  s: 'w',
+  w: 'n',
+}
+
+/** Map a canonical resize handle corner (`nw`, `e`, ...) to view-space directions under page rotation. */
+export function rotateResizeCorner(corner: string, rotation: PdfRotation): string {
+  const steps = ((rotation / 90) % 4 + 4) % 4
+  if (steps === 0) return corner
+  let vertical = ''
+  let horizontal = ''
+  for (const ch of corner) {
+    if (ch !== 'n' && ch !== 'e' && ch !== 's' && ch !== 'w') continue
+    let dir: 'n' | 'e' | 's' | 'w' = ch
+    for (let i = 0; i < steps; i += 1) dir = ROTATE_EDGE_CW[dir]
+    if (dir === 'n' || dir === 's') vertical = dir
+    else horizontal = dir
+  }
+  return `${vertical}${horizontal}`
+}

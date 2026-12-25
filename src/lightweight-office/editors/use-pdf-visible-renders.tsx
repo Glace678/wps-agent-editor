@@ -8,7 +8,14 @@ interface PdfVisibleRendersOptions {
   pages: PdfPageInfo[]
   renderTargets: number[]
   renderTargetsRef: React.MutableRefObject<Set<number>>
-  prevRenderConfigRef: React.MutableRefObject<{ displayWidth: number; rotation: PdfRotation; pagesLength: number; targetsKey: string; }>
+  prevRenderConfigRef: React.MutableRefObject<{
+    client?: MuPdfWorkerClient | null
+    devicePixelRatio?: number
+    displayWidth: number
+    rotation: PdfRotation
+    pagesLength: number
+    targetsKey: string
+  }>
   displayWidth: number
   rotation: PdfRotation
   renderEpochRef: React.MutableRefObject<number>
@@ -28,7 +35,18 @@ export function usePdfVisibleRenders({
 }: PdfVisibleRendersOptions) {
   useEffect(() => {
     const client = clientRef.current
-    if (!client || pages.length === 0) return
+    if (!client || pages.length === 0) {
+      inFlightRendersRef.current.clear()
+      prevRenderConfigRef.current = {
+        client: null,
+        devicePixelRatio: 0,
+        displayWidth: 0,
+        rotation: 0,
+        pagesLength: 0,
+        targetsKey: '',
+      }
+      return
+    }
     const targets = new Set(renderTargets)
     // Live target set consulted when renders resolve; the closure `targets`
     // above is stale by then (F8).
@@ -41,10 +59,14 @@ export function usePdfVisibleRenders({
     const targetsKey = renderTargets.join(',')
     const previousConfig = prevRenderConfigRef.current
     const configChanged =
-      previousConfig.displayWidth !== displayWidth
+      previousConfig.client !== client
+      || previousConfig.devicePixelRatio !== devicePixelRatio
+      || previousConfig.displayWidth !== displayWidth
       || previousConfig.rotation !== rotation
       || previousConfig.pagesLength !== pages.length
     prevRenderConfigRef.current = {
+      client,
+      devicePixelRatio,
       displayWidth,
       rotation,
       pagesLength: pages.length,

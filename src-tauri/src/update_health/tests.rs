@@ -761,3 +761,24 @@ fn linux_boot_identity_is_strict_and_part_of_process_identity() {
     );
     assert_ne!(first, second);
 }
+
+#[test]
+fn clean_terminal_transaction_clears_rollback_failed_state() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+    state.stage = HealthStage::RollbackFailed;
+    state.rollback_reason = Some("startup-health-failed".to_owned());
+    state.error = Some("simulated rollback error".to_owned());
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    fs::create_dir_all(state.backup_path.parent().unwrap()).unwrap();
+    fs::write(&state.backup_path, b"old").unwrap();
+    fs::write(&state.guardian_path, b"guardian").unwrap();
+    persist(&paths, &state);
+
+    clean_terminal_transaction(&paths).unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!state.backup_path.exists());
+    assert!(!state.guardian_path.exists());
+}

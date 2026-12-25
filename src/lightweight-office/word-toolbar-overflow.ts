@@ -36,6 +36,7 @@ export interface SuperToolbarLike {
 const VISUAL_ORDER = [
   'undo',
   'redo',
+  'search',
   'acceptTrackedChangeBySelection',
   'rejectTrackedChangeOnSelection',
   'zoom',
@@ -178,6 +179,10 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
   const repartition = (force = false): boolean => {
     const available = toolbar.getAvailableWidth?.() ?? 0
     if (!available || orderedItems.length === 0) return false
+    const widthHost = toolbar.toolbarContainer ?? toolbarRow()?.parentElement
+    if (widthHost) {
+      widthHost.style.setProperty('--word-toolbar-width', `${Math.max(180, Math.floor(available - 16))}px`)
+    }
 
     const orderedNames = new Set(orderedItems.map(itemName))
     const widths = orderedItems.map((item) => (

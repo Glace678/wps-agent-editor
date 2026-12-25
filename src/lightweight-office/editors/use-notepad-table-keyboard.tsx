@@ -2,7 +2,7 @@ import { useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { findTableRegions, removeTableFromSource, replaceMarkdownBodyRegion, stripTableRegions } from './notepad-tables'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { enableEditablePreviewRegions, focusAdjacentTableCell, focusMarkdownBodyRegion } from './text-editor/preview-dom'
-import { clearTableRowSelection, insertTableRowAfter, markTableRowInsertTarget, markTableSelected } from './text-editor/table'
+import { clearTableRowSelection, getDirectRows, insertTableRowAfter, markTableRowInsertTarget, markTableSelected } from './text-editor/table'
 import type { SelectionRange, TableDragCandidate } from './text-editor/selection-types'
 
 interface NotepadTableKeyboardOptions {
@@ -57,7 +57,7 @@ export function useNotepadTableKeyboard({
           : Array.from(root.querySelectorAll('table')).indexOf(selectedTable)
         if (tableIndex < 0) return
 
-        const allRows = Array.from(selectedTable.querySelectorAll<HTMLTableRowElement>('tr'))
+        const allRows = getDirectRows(selectedTable)
         const selectedRows = allRows.filter((row) =>
           row.getAttribute('data-notepad-row-selected') === 'true',
         )

@@ -214,6 +214,19 @@ async function verifyDocumentTargetAcrossTabChanges(): Promise<void> {
     documentBridge.execute({ action: 'insertText', runId: 'target-b', text: ' change' }),
     /AGENT_RUN_CANCELLED/,
   )
+
+  // Equivalent Windows paths with different slash/case styles must preserve document identity.
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true })
+    documentBridge.setPlainText('v1', 'C:\\Workspace\\Doc.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 0)
+    documentBridge.setPlainText('v2', 'c:/workspace/doc.txt', 'user')
+    assert.equal(documentBridge.getState().revision, 1)
+  } finally {
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+  }
   documentBridge.clear()
 }
 

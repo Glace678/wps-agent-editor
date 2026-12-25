@@ -292,3 +292,38 @@ fn drawing_ids_respect_other_parts_and_sparse_maximum_without_changing_relations
         untouched
     );
 }
+
+#[test]
+fn numeric_ids_empty_and_singleton_ranges() {
+    use crate::documents::ids::NumericIds;
+
+    let mut inverted = NumericIds::new(10, 5);
+    assert_eq!(inverted.allocate(), None);
+
+    let mut singleton = NumericIds::new(5, 5);
+    assert_eq!(singleton.allocate(), Some(5));
+    assert_eq!(singleton.allocate(), None);
+}
+
+#[test]
+fn skips_tables_with_row_wrappers_or_logical_cell_borders() {
+    let wrapped_rows = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr><w:sdt><w:sdtContent><w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:sdtContent></w:sdt></w:tbl>
+</w:body></w:document>"#,
+    );
+    let wrapped_source = minimal_package(&wrapped_rows, &[]);
+    let wrapped_result = normalize_package(wrapped_source.clone()).unwrap();
+    assert_eq!(wrapped_result.normalized_table_count, 0);
+    assert_eq!(wrapped_result.data, wrapped_source);
+
+    let logical_cell_borders = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:start w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>
+</w:body></w:document>"#,
+    );
+    let logical_source = minimal_package(&logical_cell_borders, &[]);
+    let logical_result = normalize_package(logical_source.clone()).unwrap();
+    assert_eq!(logical_result.normalized_table_count, 0);
+    assert_eq!(logical_result.data, logical_source);
+}

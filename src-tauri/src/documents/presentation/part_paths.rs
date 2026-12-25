@@ -29,7 +29,11 @@ pub(super) fn next_slide_path_excluding(
 ) -> AppResult<String> {
     for index in 1..=MAX_SLIDES.saturating_mul(4) {
         let candidate = format!("ppt/slides/slide{index}.xml");
-        if !package.contains(&candidate) && !reserved.contains(&candidate) {
+        if !package.contains_ignore_ascii_case(&candidate)
+            && !reserved
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(&candidate))
+        {
             return Ok(candidate);
         }
     }
@@ -59,9 +63,11 @@ pub(super) fn next_collision_path(
             .join(format!("{stem}_wae{index}{extension}"))
             .to_string_lossy()
             .replace('\\', "/");
-        if !package.contains(&candidate)
-            && !package.contains(&relationships_part_name(&candidate))
-            && !mapping.values().any(|path| path == &candidate)
+        if !package.contains_ignore_ascii_case(&candidate)
+            && !package.contains_ignore_ascii_case(&relationships_part_name(&candidate))
+            && !mapping
+                .values()
+                .any(|path| path.eq_ignore_ascii_case(&candidate))
         {
             return Ok(candidate);
         }

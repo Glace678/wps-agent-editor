@@ -1,7 +1,36 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
 
+/** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
+function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  if (target.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')) {
+    return true
+  }
+  if (root && root.contains(target)) return false
+  if (target.closest('[role="listbox"][data-testid^="pdf-"]')) return false
+  return isEditableTarget(target)
+}
+
+/** True when an unmodified key (Delete/Backspace/Escape) targets a foreign panel like File Manager or Agent sidebar. */
+function isForeignInteractivePanel(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (!root || !(target instanceof Element)) return false
+  if (root.contains(target)) return false
+  if (target === document.body || target === document.documentElement) return false
+  return Boolean(target.closest('aside, [role="complementary"], [role="dialog"], [role="menu"], [role="menubar"]'))
+}
+
+function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | null): boolean {
+  return Boolean(
+    root
+    && target instanceof Element
+    && root.contains(target)
+    && target.closest('.pdf-annot-text[contenteditable="true"]'),
+  )
+}
+
 interface EditKeys {
+  rootRef: RefObject<HTMLDivElement>
   enabled: () => boolean
   hasSelection: () => boolean
   clearSelection: () => void
@@ -20,11 +49,19 @@ export function usePdfEditShortcuts(actions: EditKeys) {
     function onKeyDown(event: KeyboardEvent) {
       const actions = latest.current
       if (!actions.enabled()) return
+      const root = actions.rootRef.current
+      if (isBlockedShortcutTarget(root, event.target)) return
       const key = event.key.toLowerCase()
       const command = (event.ctrlKey || event.metaKey) && !event.altKey
       const format = command && !event.shiftKey && ['b', 'i', 'u'].includes(key)
       const history = command && (key === 'z' || key === 'y')
-      if (isEditableTarget(event.target) && !format && !history) return
+      const editable = isEditableTarget(event.target)
+      // Inside a live text input / contentEditable, let native text undo/redo handle Ctrl+Z/Y,
+      // and only intercept Ctrl+B/I/U when typing inside a PDF annotation box (never page input).
+      if (editable) {
+        if (!format || !isPdfAnnotationEditor(root, event.target)) return
+      }
+      if (!command && isForeignInteractivePanel(root, event.target)) return
       if (event.key === 'Escape') { actions.clearSelection(); return }
       if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
         event.preventDefault()
@@ -75,6 +112,7 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+      if (isBlockedShortcutTarget(rootRef.current, event.target)) return
       const editable = isEditableTarget(event.target)
       if (event.shiftKey) {
         if (isDigitKey(event, 1) && !editable) {
@@ -114,5 +152,5 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [focusPageInput, rotateBy, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
+  }, [focusPageInput, rootRef, rotateBy, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
 }

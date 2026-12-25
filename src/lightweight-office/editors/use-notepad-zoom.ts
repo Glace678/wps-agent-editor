@@ -179,7 +179,11 @@ export function useNotepadZoom({
   )
 
   useEffect(() => {
-    localStorage.setItem('notepad-zoom', String(zoomPercent))
+    try {
+      localStorage.setItem('notepad-zoom', String(zoomPercent))
+    } catch {
+      /* ignore storage quota / access errors */
+    }
   }, [zoomPercent])
 
   useLayoutEffect(() => {

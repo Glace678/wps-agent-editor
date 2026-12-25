@@ -254,7 +254,11 @@ fn open_linux_tree_process(pid: u32, depth: usize) -> AppResult<Option<LinuxTree
 fn suspend_linux_tree_process(process: &mut LinuxTreeProcess) -> AppResult<()> {
     use std::os::fd::AsRawFd;
     pidfd_send_signal(process.pidfd.as_raw_fd(), libc::SIGSTOP)?;
+    // Mark suspended immediately after SIGSTOP succeeds so any subsequent error
+    // path still resumes the process with SIGCONT instead of leaving it frozen.
+    process.suspended = true;
     if linux_pidfd_exited(&process.pidfd)? {
+        process.suspended = false;
         return Ok(());
     }
     if query_process_identity(process.identity.pid).as_ref().ok() != Some(&process.identity) {
@@ -262,7 +266,6 @@ fn suspend_linux_tree_process(process: &mut LinuxTreeProcess) -> AppResult<()> {
             "Linux process identity changed while freezing the rollback process tree",
         ));
     }
-    process.suspended = true;
     Ok(())
 }
 
@@ -289,13 +292,15 @@ fn linux_pidfd_exited(pidfd: &std::os::fd::OwnedFd) -> AppResult<bool> {
 #[cfg(target_os = "linux")]
 fn wait_for_linux_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> AppResult<()> {
     use std::os::fd::AsRawFd;
-    let milliseconds = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let deadline = Instant::now() + timeout;
     let mut descriptor = libc::pollfd {
         fd: pidfd.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
         let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
         if result > 0 {
             return Ok(());
@@ -309,6 +314,12 @@ fn wait_for_linux_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> AppR
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::new(
+                codes::UPDATE_ROLLBACK_PROCESS_TIMEOUT,
+                "Timed out stopping the unhealthy updated application process tree",
+            ));
         }
     }
 }

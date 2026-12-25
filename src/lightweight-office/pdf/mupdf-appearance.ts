@@ -1,4 +1,4 @@
-import type { PdfFontDescriptor, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { PDF_TEXT_WRAP_TOLERANCE } from './pdf-text-paragraphs'
 import { BUILTIN_PDF_FONTS, MAX_FONT_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
@@ -23,7 +23,10 @@ function loadFont(
   fontData?: ArrayBuffer,
 ): InstanceType<typeof mupdf.Font> {
   const cached = state.fonts.get(descriptor.fontId)
-  if (cached) return cached
+  if (cached) {
+    if (!state.fontDescriptors.has(descriptor.fontId)) state.fontDescriptors.set(descriptor.fontId, descriptor)
+    return cached
+  }
 
   let font: InstanceType<typeof mupdf.Font>
   if (descriptor.fontId.startsWith('builtin:')) {
@@ -42,7 +45,50 @@ function loadFont(
     font = new mupdf.Font(descriptor.familyName, fontData, descriptor.faceIndex)
   }
   state.fonts.set(descriptor.fontId, font)
+  state.fontDescriptors.set(descriptor.fontId, descriptor)
   return font
+}
+
+function resolveStyledBaseFont(
+  state: OpenDocumentState,
+  primary: InstanceType<typeof mupdf.Font>,
+  primaryDescriptor: PdfFontDescriptor,
+  bold: boolean,
+  italic: boolean,
+): InstanceType<typeof mupdf.Font> {
+  const primaryBold = primaryDescriptor.weight >= 700
+  const primaryItalic = primaryDescriptor.style !== 'normal'
+  if (bold === primaryBold && italic === primaryItalic) return primary
+  if (primaryDescriptor.fontId.startsWith('builtin:Helvetica')) {
+    const name = bold && italic
+      ? 'Helvetica-BoldOblique'
+      : bold
+        ? 'Helvetica-Bold'
+        : italic
+          ? 'Helvetica-Oblique'
+          : 'Helvetica'
+    return loadFont(state, {
+      fontId: `builtin:${name}`,
+      familyName: 'Helvetica',
+      faceIndex: 0,
+      weight: bold ? 700 : 400,
+      style: italic ? 'oblique' : 'normal',
+    })
+  }
+  const familyKey = primaryDescriptor.familyName.trim().toLowerCase()
+  let bestFont: InstanceType<typeof mupdf.Font> | undefined
+  let bestScore = Infinity
+  for (const [fontId, desc] of state.fontDescriptors) {
+    if (desc.familyName.trim().toLowerCase() !== familyKey) continue
+    const candidate = state.fonts.get(fontId)
+    if (!candidate) continue
+    const score = Math.abs(desc.weight - (bold ? 700 : 400)) + (Number((desc.style !== 'normal') !== italic) * 1_000)
+    if (score < bestScore) {
+      bestScore = score
+      bestFont = candidate
+    }
+  }
+  return bestFont ?? primary
 }
 
 function glyphAdvance(font: InstanceType<typeof mupdf.Font>, text: string, fontSize: number): number {
@@ -55,13 +101,23 @@ function glyphAdvance(font: InstanceType<typeof mupdf.Font>, text: string, fontS
 }
 
 function wrapText(
-  font: InstanceType<typeof mupdf.Font>,
+  measureChar: (character: string) => number,
   text: string,
-  fontSize: number,
   maxWidth: number,
   firstLineIndent = 0,
   wrapWords = false,
+  track = 0,
 ): string[] {
+  const measureString = (value: string) => {
+    let width = 0
+    let count = 0
+    for (const ch of value) {
+      width += measureChar(ch)
+      count += 1
+    }
+    if (track !== 0 && count > 1) width += track * (count - 1)
+    return width
+  }
   const lines: string[] = []
   for (const paragraph of text.replaceAll('\r\n', '\n').split('\n')) {
     if (!paragraph) {
@@ -74,9 +130,10 @@ function wrapText(
     // encodeCharacter/advanceGlyph on long paragraphs).
     let lineWidth = 0
     for (const character of paragraph) {
-      const charWidth = glyphAdvance(font, character, fontSize)
+      const charWidth = measureChar(character)
+      const nextDelta = line ? charWidth + track : charWidth
       const availableWidth = Math.max(1, maxWidth - (lines.length === 0 ? firstLineIndent : 0))
-      if (line && lineWidth + charWidth > availableWidth + PDF_TEXT_WRAP_TOLERANCE) {
+      if (line && lineWidth + nextDelta > availableWidth + PDF_TEXT_WRAP_TOLERANCE) {
         const candidate = line + character
         const breakAt = wrapWords ? candidate.lastIndexOf(' ') : -1
         if (breakAt > 0) {
@@ -85,7 +142,7 @@ function wrapText(
           // The new `line` is the trailing word only; each character is
           // re-measured at most once across successive word breaks, so the
           // whole wrap stays linear in the paragraph length.
-          lineWidth = glyphAdvance(font, line, fontSize)
+          lineWidth = measureString(line)
         } else {
           lines.push(line)
           line = character
@@ -93,7 +150,7 @@ function wrapText(
         }
       } else {
         line += character
-        lineWidth += charWidth
+        lineWidth += nextDelta
       }
     }
     lines.push(line)
@@ -107,6 +164,7 @@ export function applyTextAppearance(
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   record: PdfTextAnnotationRecord,
   fontData?: ArrayBuffer,
+  auxFonts?: PdfAuxFontPayload[],
 ): void {
   const bounds = pageBounds(page)
   const rect = denormalizeRect(page, record.rect)
@@ -115,86 +173,186 @@ export function applyTextAppearance(
   const fontSize = Math.min(Math.max(record.fontSize, 0.1), 288)
   const defaultColor = colorComponents(record.color)
   const font = loadFont(state, record.font, fontData)
+  if (auxFonts) {
+    for (const aux of auxFonts) {
+      if (state.fonts.has(aux.descriptor.fontId) || aux.descriptor.fontId.startsWith('builtin:') || (aux.data && aux.data.byteLength > 0)) {
+        try {
+          loadFont(state, aux.descriptor, aux.data)
+        } catch (error) {
+          console.warn('Could not load auxiliary PDF font', aux.descriptor.fontId, error)
+        }
+      }
+    }
+  }
+  const baseBold = record.font.weight >= 700
+  const baseItalic = record.font.style !== 'normal'
   const padding = record.baseline === undefined ? Math.min(4, width / 8, height / 8) : 0
   const lineHeight = record.lineHeight ?? fontSize * 1.2
-  const firstLineIndent = record.firstLineIndent ?? 0
+  const firstLineIndent = record.align === 'right' || record.align === 'center' ? 0 : (record.firstLineIndent ?? 0)
   const isBodySingleLine = record.baseline !== undefined && !record.paragraph
+  const track = record.letterSpacingPt ?? 0
   const logicalParas = record.text.replaceAll('\r\n', '\n').split('\n')
   const rawLines: string[] = []
   const visualSpans: PdfTextSpan[][] = []
   const sliceLineSpans = (para: string, spans: PdfTextSpan[] | undefined, wrapped: string[]) => {
     if (!spans?.length) {
-      wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color }]))
+      wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color, bold: baseBold, italic: baseItalic }]))
       return
     }
-    const charMeta: Array<{ color: string; spaceWidthPt?: number }> = []
+    const charMeta: Array<{ color: string; bold: boolean; italic: boolean; spaceWidthPt?: number }> = []
     for (const sp of spans) {
       const c = sp.color ?? record.color
+      const b = sp.bold ?? baseBold
+      const it = sp.italic ?? baseItalic
       if (sp.spaceWidthPt && sp.text === ' ') {
-        charMeta.push({ color: c, spaceWidthPt: sp.spaceWidthPt })
+        charMeta.push({ color: c, bold: b, italic: it, spaceWidthPt: sp.spaceWidthPt })
       } else {
-        for (const _ of sp.text) charMeta.push({ color: c })
+        for (const _ of sp.text) charMeta.push({ color: c, bold: b, italic: it })
       }
+    }
+    const paraChars = Array.from(para)
+    const findCodePointStart = (lineChars: string[], from: number): number => {
+      if (lineChars.length === 0) return from
+      outer: for (let i = from; i <= paraChars.length - lineChars.length; i += 1) {
+        for (let j = 0; j < lineChars.length; j += 1) {
+          if (paraChars[i + j] !== lineChars[j]) continue outer
+        }
+        return i
+      }
+      return from
     }
     let pos = 0
     for (const line of wrapped) {
-      const idx = para.indexOf(line, pos)
-      const start = idx >= 0 ? idx : pos
+      const lineChars = Array.from(line)
+      const start = findCodePointStart(lineChars, pos)
       const out: PdfTextSpan[] = []
       let ci = start
-      for (const ch of line) {
-        const meta = charMeta[ci] ?? { color: record.color }
+      for (const ch of lineChars) {
+        const meta = charMeta[ci] ?? { color: record.color, bold: baseBold, italic: baseItalic }
         const prev = out[out.length - 1]
-        if (!meta.spaceWidthPt && prev && !prev.spaceWidthPt && prev.color === meta.color) {
+        if (
+          !meta.spaceWidthPt
+          && prev
+          && !prev.spaceWidthPt
+          && prev.color === meta.color
+          && prev.bold === meta.bold
+          && prev.italic === meta.italic
+        ) {
           prev.text += ch
         } else {
-          out.push(meta.spaceWidthPt ? { text: ch, color: meta.color, spaceWidthPt: meta.spaceWidthPt } : { text: ch, color: meta.color })
+          out.push(
+            meta.spaceWidthPt
+              ? { text: ch, color: meta.color, bold: meta.bold, italic: meta.italic, spaceWidthPt: meta.spaceWidthPt }
+              : { text: ch, color: meta.color, bold: meta.bold, italic: meta.italic },
+          )
         }
         ci += 1
       }
-      visualSpans.push(out.length > 0 ? out : [{ text: line, color: record.color }])
+      visualSpans.push(out.length > 0 ? out : [{ text: line, color: record.color, bold: baseBold, italic: baseItalic }])
       pos = ci
     }
+  }
+  const resolveCharFont = (ch: string, bold = baseBold, italic = baseItalic) => {
+    const desired = resolveStyledBaseFont(state, font, record.font, bold, italic)
+    if (desired.encodeCharacter(ch) !== 0) return desired
+    let fallbackAny: InstanceType<typeof mupdf.Font> | undefined
+    for (const [fontId, candidate] of state.fonts) {
+      if (candidate === desired) continue
+      if (candidate.encodeCharacter(ch) === 0) continue
+      const desc = state.fontDescriptors.get(fontId)
+      if (desc && (desc.weight >= 700) === bold && (desc.style !== 'normal') === italic) {
+        return candidate
+      }
+      fallbackAny ??= candidate
+    }
+    return fallbackAny ?? desired
+  }
+  const measureVisualLineWidth = (spans: PdfTextSpan[]): number => {
+    let adv = 0
+    let glyphCount = 0
+    for (const span of spans) {
+      if (!span.text) continue
+      if (span.spaceWidthPt && span.text === ' ') {
+        adv += span.spaceWidthPt
+        glyphCount += 1
+        continue
+      }
+      const spanBold = span.bold ?? baseBold
+      const spanItalic = span.italic ?? baseItalic
+      for (const ch of span.text) {
+        const cf = resolveCharFont(ch, spanBold, spanItalic)
+        adv += glyphAdvance(cf, ch, fontSize)
+        glyphCount += 1
+      }
+    }
+    if (track !== 0 && glyphCount > 1) adv += track * (glyphCount - 1)
+    return adv
   }
   if (isBodySingleLine) {
     logicalParas.forEach((para, idx) => {
       rawLines.push(para)
-      visualSpans.push(record.lineSpans?.[idx]?.length ? record.lineSpans[idx] : [{ text: para, color: record.color }])
+      visualSpans.push(record.lineSpans?.[idx]?.length ? record.lineSpans[idx] : [{ text: para, color: record.color, bold: baseBold, italic: baseItalic }])
     })
-    const neededWidth = rawLines.reduce((max, line, idx) => (
-      Math.max(max, glyphAdvance(font, line, fontSize) + (idx === 0 ? firstLineIndent : 0) + 2)
+    const neededWidth = rawLines.reduce((max, _line, idx) => (
+      Math.max(max, measureVisualLineWidth(visualSpans[idx]) + (idx === 0 ? firstLineIndent : 0) + 2)
     ), width)
-    const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
-    width = Math.min(maxPageWidth, Math.max(width, neededWidth))
-    rect[2] = rect[0] + width
+    if (neededWidth > width) {
+      if (record.align === 'right') {
+        const nextLeft = Math.max(bounds[0] + 2, rect[2] - neededWidth)
+        const nextRight = Math.min(bounds[2] - 2, Math.max(rect[2], nextLeft + neededWidth))
+        rect[0] = nextLeft
+        rect[2] = nextRight
+        width = Math.max(1, rect[2] - rect[0])
+      } else if (record.align === 'center') {
+        const center = (rect[0] + rect[2]) / 2
+        const maxSpan = Math.max(width, bounds[2] - bounds[0] - 4)
+        const targetW = Math.min(maxSpan, neededWidth)
+        let nextLeft = center - targetW / 2
+        let nextRight = center + targetW / 2
+        if (nextLeft < bounds[0] + 2) {
+          nextRight = Math.min(bounds[2] - 2, nextRight + (bounds[0] + 2 - nextLeft))
+          nextLeft = bounds[0] + 2
+        }
+        if (nextRight > bounds[2] - 2) {
+          nextLeft = Math.max(bounds[0] + 2, nextLeft - (nextRight - (bounds[2] - 2)))
+          nextRight = bounds[2] - 2
+        }
+        rect[0] = nextLeft
+        rect[2] = nextRight
+        width = Math.max(1, rect[2] - rect[0])
+      } else {
+        const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
+        width = Math.min(maxPageWidth, Math.max(width, neededWidth))
+        rect[2] = rect[0] + width
+      }
+    }
   } else {
+    const measureWrapChar = (ch: string) => glyphAdvance(resolveCharFont(ch, baseBold, baseItalic), ch, fontSize)
     logicalParas.forEach((para, idx) => {
       const wrapped = wrapText(
-        font,
+        measureWrapChar,
         para,
-        fontSize,
         Math.max(1, width - padding * 2),
         idx === 0 ? firstLineIndent : 0,
         record.paragraph,
+        track,
       )
       wrapped.forEach((line) => rawLines.push(line))
       sliceLineSpans(para, record.lineSpans?.[idx], wrapped)
     })
   }
-  if (record.baseline !== undefined && rawLines.length > 1) {
-    const neededHeight = (record.baseline ?? fontSize) + (rawLines.length - 1) * lineHeight + fontSize * 0.45
-    const maxPageHeight = Math.max(height, bounds[3] - rect[1] - 2)
-    height = Math.min(maxPageHeight, Math.max(height, neededHeight))
-    rect[3] = rect[1] + height
+  if (rawLines.length > 0) {
+    const neededHeight = record.baseline !== undefined
+      ? (rawLines.length > 1 ? record.baseline + (rawLines.length - 1) * lineHeight + fontSize * 0.45 : height)
+      : padding * 2 + fontSize + Math.max(0, rawLines.length - 1) * lineHeight + fontSize * 0.35
+    if (neededHeight > height) {
+      const maxPageHeight = Math.max(height, bounds[3] - rect[1] - 2)
+      height = Math.min(maxPageHeight, neededHeight)
+      rect[3] = rect[1] + height
+    }
   }
   const normalizedRect = normalizeRect(page, rect)
   const storedRecord: PdfTextAnnotationRecord = { ...record, rect: normalizedRect }
-  const fallbackFont = [...state.fonts.values()].find((candidate) => candidate !== font)
-  const resolveCharFont = (ch: string) => (
-    font.encodeCharacter(ch) !== 0 || !fallbackFont || fallbackFont.encodeCharacter(ch) === 0
-      ? font
-      : fallbackFont
-  )
   withPdfHandles((own) => {
     const displayList = own(new mupdf.DisplayList([0, 0, width, height]))
     const device = own(new mupdf.DisplayListDevice(displayList))
@@ -203,18 +361,17 @@ export function applyTextAppearance(
     device.clipPath(clip, false, mupdf.Matrix.identity)
     let baseline = record.baseline ?? padding + fontSize
     for (const [lineIndex, line] of rawLines.entries()) {
-      if (record.baseline === undefined && baseline > height - padding + fontSize * 0.25) break
+      if (lineIndex > 0 && record.baseline === undefined && baseline > height - padding + fontSize * 0.25) break
       const firstLineExtra = lineIndex === 0 ? firstLineIndent : 0
-      const lineAdv = glyphAdvance(font, line, fontSize)
-      let left = record.align === 'right'
-        ? width - padding - lineAdv - firstLineExtra
-        : record.align === 'center'
-          ? padding + (width - padding * 2 - lineAdv) / 2 - firstLineExtra
-          : padding + firstLineExtra
       const spans: PdfTextSpan[] = visualSpans[lineIndex]?.length
         ? visualSpans[lineIndex]
-        : [{ text: line, color: record.color }]
-      const track = record.letterSpacingPt ?? 0
+        : [{ text: line, color: record.color, bold: baseBold, italic: baseItalic }]
+      const lineAdv = measureVisualLineWidth(spans)
+      const left = record.align === 'right'
+        ? width - padding - lineAdv
+        : record.align === 'center'
+          ? padding + (width - padding * 2 - lineAdv) / 2
+          : padding + firstLineExtra
       let cursorX = left
       for (const span of spans) {
         if (!span.text) continue
@@ -223,9 +380,11 @@ export function applyTextAppearance(
           continue
         }
         const spanColor = span.color ? colorComponents(span.color) : defaultColor
+        const spanBold = span.bold ?? baseBold
+        const spanItalic = span.italic ?? baseItalic
         if (track !== 0) {
           for (const ch of span.text) {
-            const cf = resolveCharFont(ch)
+            const cf = resolveCharFont(ch, spanBold, spanItalic)
             const textObj = new mupdf.Text()
             try {
               textObj.showString(cf, [fontSize, 0, 0, -fontSize, cursorX, baseline], ch)
@@ -252,7 +411,7 @@ export function applyTextAppearance(
           seg = ''
         }
         for (const ch of span.text) {
-          const cf = resolveCharFont(ch)
+          const cf = resolveCharFont(ch, spanBold, spanItalic)
           if (cf !== segFont && seg) flushSeg()
           segFont = cf
           seg += ch

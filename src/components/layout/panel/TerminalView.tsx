@@ -76,14 +76,16 @@ export function TerminalView({ active }: { active: boolean }) {
       console.error('[terminal] Failed to terminate PTY session', error)
     })
     disposeRuntime(sessionId)
-    setSessions((current) => {
-      const index = current.findIndex((session) => session.id === sessionId)
-      const next = current.filter((session) => session.id !== sessionId)
-      if (activeSessionIdRef.current === sessionId) {
-        setActiveSessionId(next[Math.min(index, Math.max(0, next.length - 1))]?.id ?? null)
-      }
-      return next
-    })
+    const current = sessionsRef.current
+    const index = current.findIndex((session) => session.id === sessionId)
+    const next = current.filter((session) => session.id !== sessionId)
+    sessionsRef.current = next
+    setSessions(next)
+    if (activeSessionIdRef.current === sessionId) {
+      const nextActive = next[Math.min(Math.max(index, 0), Math.max(0, next.length - 1))]?.id ?? null
+      activeSessionIdRef.current = nextActive
+      setActiveSessionId(nextActive)
+    }
   }, [disposeRuntime])
 
   const createSession = useCallback(() => {

@@ -143,7 +143,17 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
   else if (alignment?.vertical === 'top') style.vt = 1
   else if (alignment?.vertical === 'bottom') style.vt = 2
 
-  if (typeof alignment?.textRotation === 'number') style.rt = alignment.textRotation
+  if (alignment?.wrapText === true) style.tb = '2'
+
+  if (alignment?.textRotation === 'vertical') {
+    style.tr = '3'
+  } else if (typeof alignment?.textRotation === 'number' && alignment.textRotation !== 0) {
+    style.rt = alignment.textRotation
+    if (alignment.textRotation === 90) style.tr = '4'
+    else if (alignment.textRotation === -90) style.tr = '5'
+    else if (alignment.textRotation > 0) style.tr = '1'
+    else style.tr = '2'
+  }
 
   return style
 }
@@ -195,17 +205,55 @@ function resolveFortuneFontFamily(value: Cell['ff']): string | undefined {
   return typeof family === 'string' && family.trim() ? family.trim() : undefined
 }
 
+function toOptionalInt(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!/^-?\d+$/.test(trimmed)) return undefined
+    const parsed = Number.parseInt(trimmed, 10)
+    return Number.isSafeInteger(parsed) ? parsed : undefined
+  }
+  return undefined
+}
+
+function isFortuneFlagOn(value: unknown): boolean {
+  return value === 1 || value === '1' || value === true
+}
+
 function resolveExcelHorizontalAlignment(value: Cell['ht']): ExcelAlignment['horizontal'] | undefined {
-  if (value === 0) return 'center'
-  if (value === 1) return 'left'
-  if (value === 2) return 'right'
+  const code = toOptionalInt(value)
+  if (code === 0) return 'center'
+  if (code === 1) return 'left'
+  if (code === 2) return 'right'
   return undefined
 }
 
 function resolveExcelVerticalAlignment(value: Cell['vt']): ExcelAlignment['vertical'] | undefined {
-  if (value === 0) return 'middle'
-  if (value === 1) return 'top'
-  if (value === 2) return 'bottom'
+  const code = toOptionalInt(value)
+  if (code === 0) return 'middle'
+  if (code === 1) return 'top'
+  if (code === 2) return 'bottom'
+  return undefined
+}
+
+function resolveExcelTextRotation(
+  tr: unknown,
+  rt: unknown,
+): ExcelAlignment['textRotation'] | undefined {
+  const trCode = toOptionalInt(tr)
+  if (trCode === 3) return 'vertical'
+  const rtNum = typeof rt === 'number'
+    ? rt
+    : typeof rt === 'string' && rt.trim() !== ''
+      ? Number(rt)
+      : Number.NaN
+  if (Number.isFinite(rtNum) && rtNum !== 0) {
+    return Math.max(-90, Math.min(90, Math.round(rtNum)))
+  }
+  if (trCode === 1) return 45
+  if (trCode === 2) return -45
+  if (trCode === 4) return 90
+  if (trCode === 5) return -90
   return undefined
 }
 
@@ -216,19 +264,24 @@ export function fortuneStyleToExcelFont(
   const fontName = resolveFortuneFontFamily(style.ff ?? fallback?.ff)
     || DEFAULT_SPREADSHEET_FONT
   const fontColor = fortuneColorToArgb(style.fc ?? fallback?.fc)
-  const requestedSize = style.fs ?? fallback?.fs
-  const fontSize = typeof requestedSize === 'number' && Number.isFinite(requestedSize)
-    ? requestedSize
+  const rawSize: unknown = style.fs ?? fallback?.fs
+  const parsedSize = typeof rawSize === 'number'
+    ? rawSize
+    : typeof rawSize === 'string' && rawSize.trim() !== ''
+      ? Number(rawSize)
+      : Number.NaN
+  const fontSize = Number.isFinite(parsedSize) && parsedSize > 0
+    ? parsedSize
     : DEFAULT_SPREADSHEET_FONT_SIZE
 
   return {
     name: fontName,
     size: fontSize,
     color: fontColor ? { argb: fontColor } : undefined,
-    bold: (style.bl ?? fallback?.bl) === 1,
-    italic: (style.it ?? fallback?.it) === 1,
-    underline: (style.un ?? fallback?.un) === 1 || undefined,
-    strike: (style.cl ?? fallback?.cl) === 1,
+    bold: isFortuneFlagOn(style.bl ?? fallback?.bl),
+    italic: isFortuneFlagOn(style.it ?? fallback?.it),
+    underline: isFortuneFlagOn(style.un ?? fallback?.un) || undefined,
+    strike: isFortuneFlagOn(style.cl ?? fallback?.cl),
   }
 }
 
@@ -249,14 +302,14 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
 
   const horizontal = resolveExcelHorizontalAlignment(cell.ht)
   const vertical = resolveExcelVerticalAlignment(cell.vt)
-  const textRotation = typeof cell.rt === 'number' && Number.isFinite(cell.rt)
-    ? Math.max(-90, Math.min(90, Math.round(cell.rt)))
-    : undefined
+  const wrapText = toOptionalInt(cell.tb) === 2 ? true : undefined
+  const textRotation = resolveExcelTextRotation(cell.tr, cell.rt)
 
-  if (horizontal || vertical || textRotation !== undefined) {
+  if (horizontal || vertical || wrapText || textRotation !== undefined) {
     excelCell.alignment = {
       horizontal,
       vertical,
+      wrapText,
       textRotation,
     }
   }
@@ -270,7 +323,8 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
 /** True when an empty cell carries formatting visible on its blank background. */
 export function hasVisibleExplicitStyle(style: Partial<Cell>): boolean {
   if (style.bl || style.it || style.un || style.cl || style.fc || style.bg) return true
-  if (style.ht !== undefined || style.vt !== undefined || style.rt !== undefined) return true
+  if (style.ht !== undefined || style.vt !== undefined || style.tb !== undefined
+    || style.tr !== undefined || style.rt !== undefined) return true
   if (style.ff !== undefined && style.ff !== DEFAULT_SPREADSHEET_FONT) return true
   if (style.fs !== undefined && style.fs !== DEFAULT_SPREADSHEET_FONT_SIZE) return true
   return false

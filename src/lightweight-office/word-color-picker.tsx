@@ -199,7 +199,7 @@ interface WordColorToolbarItem {
   iconColor?: RefValue<string>
 }
 
-interface WordColorToolbar extends SuperToolbarLike {
+export interface WordColorToolbar extends SuperToolbarLike {
   activeEditor?: Editor | null
   getToolbarItemByName?: (name: string) => WordColorToolbarItem | undefined
   emitCommand?: (payload: { item: WordColorToolbarItem; argument?: string | null }) => void
@@ -339,17 +339,22 @@ export function installWordFontColorPicker({
   }
 
   const disposeMenu = (state: MountedPicker) => {
-    try {
-      state.root.unmount()
-    } catch {
-      // React can already be unmounting while SuperDoc removes a Teleport.
-    }
     if (state.grid.isConnected) state.grid.style.display = state.originalGridDisplay
     state.host.classList.remove('word-font-color-render-host')
     state.renderOption?.classList.remove('word-font-color-render-option')
     state.mount.remove()
     if (state.menu.isConnected) delete state.menu.dataset.wordFontColorMenu
     mounted.delete(state.menu)
+    const rootToUnmount = state.root
+    // Defer root.unmount() off React's active commit/effect stack (e.g. during
+    // live language switch or tab unmount) to avoid React 18 synchronous unmount warnings.
+    queueMicrotask(() => {
+      try {
+        rootToUnmount.unmount()
+      } catch {
+        // React can already be unmounting while SuperDoc removes a Teleport.
+      }
+    })
   }
 
   const syncMountedMenu = (state: MountedPicker): boolean => {

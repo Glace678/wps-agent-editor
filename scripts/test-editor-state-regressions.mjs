@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session.ts'
 import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target.ts'
-import { PresentationMotionController } from '../src/lightweight-office/editors/presentation-animation.ts'
+import { PresentationMotionController, extractPresentationSlideXml } from '../src/lightweight-office/editors/presentation-animation.ts'
 import { editableTextOnSlide } from '../src/lightweight-office/utils/presentation-editable-index.ts'
 import { bindNotepadPrintSnapshot } from '../src/lightweight-office/editors/text-editor/NotepadPrintSnapshot.tsx'
 import { pdfFitZoom } from '../src/lightweight-office/editors/pdf-view-layout.tsx'
@@ -23,7 +23,7 @@ import { parentDirectory } from '../src/lib/path.ts'
 import { useAgentStore } from '../src/stores/agent.store.ts'
 import { AppError } from '../src/platform/app-error.ts'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge.ts'
-import { insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
+import { getDirectRows, insertTableRowAfter } from '../src/lightweight-office/editors/text-editor/table.ts'
 import { findTableRegions, serializeTableElement } from '../src/lightweight-office/editors/notepad-tables.ts'
 import { matchPdfBodyFont } from '../src/lightweight-office/pdf/pdf-body-font.ts'
 import { NotepadHistory, initialNotepadHistory } from '../src/lightweight-office/editors/text-editor/history.ts'
@@ -721,4 +721,33 @@ tableInsertion()
 await unchangedChatHistoryStaysCold()
 await fontAcksBelongToTheirWorker()
 await staleRenderCannotDeleteOrBlameTheCurrentPdf()
+await (async function presentationNamespacePrefixAndDirectTableRows() {
+  const JSZip = (await import('jszip')).default
+  const zip = new JSZip()
+  zip.file('ppt/presentation.xml',
+    '<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" rel:id="rId1"/><p:sldId id="257" rel:id="rId2"/></p:sldIdLst></p:presentation>')
+  zip.file('ppt/_rels/presentation.xml.rels',
+    '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>')
+  zip.file('ppt/slides/slide1.xml', '<p:sld><p:cSld/></p:sld>')
+  zip.file('ppt/slides/slide2.xml', '<p:sld><p:timing/></p:sld>')
+  const buf = await zip.generateAsync({ type: 'arraybuffer' })
+  const dom = new JSDOM('<table><tbody><tr><td>outer<table><tbody><tr><td>inner</td></tr></tbody></table></td></tr></tbody></table>')
+  const prevParser = Object.getOwnPropertyDescriptor(globalThis, 'DOMParser')
+  const prevRow = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTableRowElement')
+  try {
+    Object.defineProperty(globalThis, 'DOMParser', { value: dom.window.DOMParser, configurable: true })
+    Object.defineProperty(globalThis, 'HTMLTableRowElement', { value: dom.window.HTMLTableRowElement, configurable: true })
+    const slides = await extractPresentationSlideXml(buf, [0, 1])
+    assert.equal(slides.length, 2)
+    assert.match(slides[1], /<p:timing/)
+    const outerTable = dom.window.document.querySelector('table')
+    assert.equal(getDirectRows(outerTable).length, 1)
+  } finally {
+    if (prevParser) Object.defineProperty(globalThis, 'DOMParser', prevParser)
+    else delete globalThis.DOMParser
+    if (prevRow) Object.defineProperty(globalThis, 'HTMLTableRowElement', prevRow)
+    else delete globalThis.HTMLTableRowElement
+    dom.window.close()
+  }
+})()
 console.log('Editor state, persistence and lifecycle regressions passed')

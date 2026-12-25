@@ -102,7 +102,12 @@ export function CodeEditor({
   const [inlineInstruction, setInlineInstruction] = useState('')
 
   const debugStatus = useDebugStore((s) => s.status)
-  const fileBreakpoints = useDebugStore((s) => (filePath ? s.breakpoints[filePath] : undefined))
+  const fileBreakpoints = useDebugStore((s) => {
+    if (!filePath) return undefined
+    if (s.breakpoints[filePath]) return s.breakpoints[filePath]
+    const matchedKey = Object.keys(s.breakpoints).find((key) => isSamePath(key, filePath))
+    return matchedKey ? s.breakpoints[matchedKey] : undefined
+  })
   const debugBreakpoints = fileBreakpoints ?? NO_BREAKPOINTS
   const debugCurrentFile = useDebugStore((s) => s.currentFile)
   const debugCurrentLine = useDebugStore((s) => s.currentLine)
@@ -179,14 +184,27 @@ export function CodeEditor({
     // Fail closed: never re-encode and overwrite a file that is not valid UTF-8.
     if (nonUtf8Ref.current) {
       console.warn('[CodeEditor] Refusing to overwrite non-UTF-8 file:', targetPath)
+      setStatus(t('recentFiles.errorOperationFailed'))
+      throw new Error('Cannot save non-UTF-8 file without risking corruption')
+    }
+    const savedValue = model.getValue()
+    try {
+      await desktopApi.documents.saveText(targetPath, savedValue, 'utf-8')
+    } catch (error) {
+      if (!unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
+        setStatus(t('recentFiles.errorOperationFailed'))
+      }
+      throw error
+    }
+    // Only report success if we are still mounted on the same file and no
+    // newer edits arrived while the disk write was in flight.
+    if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
+    if (modelRef.current !== model || model.getValue() !== savedValue) {
+      onDirtyRef.current()
       return
     }
-    await desktopApi.documents.saveText(targetPath, model.getValue(), 'utf-8')
-    // Only report success if we are still mounted on the same file; a save that
-    // spanned a file switch/unmount must not mark the wrong document clean.
-    if (unmountedRef.current || filePathRef.current !== targetPath) return
     onSaveSuccess()
-  }, [onSaveSuccess])
+  }, [onSaveSuccess, t])
 
   useEffect(() => {
     onRegisterSave(saveCurrent)
@@ -390,14 +408,24 @@ export function CodeEditor({
     }
   }, [debuggable, filePath, saveCurrent, t])
 
-  const stopDebug = useCallback(() => {
+  const stopDebug = useCallback(async () => {
     const sessionId = useDebugStore.getState().sessionId
-    if (sessionId) void desktopApi.process.debugStop(sessionId).catch((error) => {
-      console.warn('[CodeEditor] Could not stop debug session', error)
-    })
     useDebugStore.getState().endSession()
     setStatus(t('codeEditor.debugSessionEnded'))
+    if (sessionId) {
+      try {
+        await desktopApi.process.debugStop(sessionId)
+      } catch (error) {
+        console.warn('[CodeEditor] Could not stop debug session', error)
+      }
+    }
   }, [t])
+
+  const restartDebug = useCallback(async () => {
+    await stopDebug()
+    if (unmountedRef.current || !isSamePath(filePathRef.current, filePath)) return
+    await startDebug()
+  }, [filePath, startDebug, stopDebug])
 
   const debugCommand = useCallback((command: DebugCommand) => {
     const sessionId = useDebugStore.getState().sessionId
@@ -481,6 +509,8 @@ export function CodeEditor({
   toggleDebugRef.current = toggleDebug
   const stopDebugRef = useRef(stopDebug)
   stopDebugRef.current = stopDebug
+  const restartDebugRef = useRef(restartDebug)
+  restartDebugRef.current = restartDebug
   const debugCommandRef = useRef(debugCommand)
   debugCommandRef.current = debugCommand
 
@@ -510,11 +540,11 @@ export function CodeEditor({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
-    stopDebugRef, debugCommandRef, onReadyRef, changeFontSize
+    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
   })
 
   useCodeBreakpointDecorations({
-    editorRef, debugBreakpoints, debugCurrentFile, filePath, debugCurrentLine, decorationsRef
+    editorRef, loadState, debugBreakpoints, debugCurrentFile, filePath, debugCurrentLine, decorationsRef
   })
 
   useEffect(() => {
@@ -715,8 +745,7 @@ export function CodeEditor({
                     size="icon"
                     className={debugTooltipClass}
                     onClick={() => {
-                      stopDebug()
-                      setTimeout(() => void startDebug(), 60)
+                      void restartDebug()
                     }}
                     aria-label={t('codeEditor.restartDebug')}
                   >
@@ -732,7 +761,7 @@ export function CodeEditor({
                     variant="ghost"
                     size="icon"
                     className={debugTooltipClass}
-                    onClick={stopDebug}
+                    onClick={() => { void stopDebug() }}
                     aria-label={t('codeEditor.stopDebug')}
                     data-testid="code-debug-stop"
                   >
@@ -793,7 +822,7 @@ export function CodeEditor({
           {agentCursor && (
             <div
               className="pointer-events-none absolute z-20"
-              style={{ left: agentCursor.x, top: agentCursor.y }}
+              style={{ left: agentCursor.x * editorZoom, top: agentCursor.y * editorZoom }}
               data-testid="agent-live-cursor"
             >
               <MousePointer2 className="absolute -left-1 -top-1 h-4 w-4 fill-fuchsia-500 text-fuchsia-700 drop-shadow" />

@@ -1,5 +1,5 @@
 import { useShallow } from 'zustand/react/shallow'
-import { parentDirectory } from '@/lib/path'
+import { isSamePath, parentDirectory } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { useEffect, useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -21,9 +21,7 @@ import { isImageFile } from '@/lightweight-office/utils/file-io'
 const MOUSE_BACK_BUTTON = 3
 
 function sameDirectoryPath(left: string, right: string): boolean {
-  return desktopApi.app.platform === 'win32'
-    ? left.toLowerCase() === right.toLowerCase()
-    : left === right
+  return isSamePath(left, right)
 }
 
 const homeMenuContentClass =

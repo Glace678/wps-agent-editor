@@ -114,7 +114,6 @@ export function textLayerForPage(
     const bounds = pageBounds(page)
     let blockStart = 0
     let active: ActiveTextLine | null = null
-    let blockLineStart = 0
     const finalizeLine = () => {
       if (!active) return
       const line = active
@@ -150,7 +149,6 @@ export function textLayerForPage(
       structuredText.walk({
         beginTextBlock() {
           blockStart = lines.length
-          blockLineStart = lines.length
         },
         beginLine(bbox, wmode, direction) {
           finalizeLine()
@@ -219,10 +217,10 @@ export function textLayerForPage(
         },
         endTextBlock() {
           finalizeLine()
-          const blockLines = lines.slice(blockLineStart)
+          const blockLines = lines.slice(blockStart)
           const blockAlign = inferBlockAlign(blockLines, bounds[2] - bounds[0])
           paragraphs.push(...textParagraphs(
-            lines.slice(blockStart), bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,
+            blockLines, bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,
           ))
         },
         onImageBlock(bbox, _matrix, image) {

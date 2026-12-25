@@ -85,4 +85,29 @@ assert.equal(hasUnreportedDraft(first), false)
 cleanupNewProbe()
 assert.equal(hasUnreportedDraft(second), false)
 
+// Windows-style mixed slashes and case must resolve to the same dirty probe and current file.
+const winSlash = 'C:/Workspace/Notes.txt'
+const winBackslash = 'c:\\workspace\\notes.txt'
+const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+try {
+  Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true })
+  const cleanupWinProbe = registerDocumentDirtyProbe(winBackslash, () => true)
+  assert.equal(hasUnreportedDraft(winSlash), true)
+  cleanupWinProbe()
+  assert.equal(hasUnreportedDraft(winSlash), false)
+
+  useEditorStore.getState().setCurrentFile(winBackslash)
+  let guardCalls = 0
+  const unguard = registerDocumentNavigationGuard(() => {
+    guardCalls += 1
+    return true
+  })
+  useEditorStore.getState().setCurrentFile(winSlash)
+  assert.equal(guardCalls, 0, 'Same Windows path with different case/slashes must not trigger navigation guard')
+  unguard()
+} finally {
+  if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator)
+  else delete (globalThis as Record<string, unknown>).navigator
+}
+
 console.log('PASS  file session hydration, directory history, tab order, and active file, deferred navigation, and draft-probe identity')

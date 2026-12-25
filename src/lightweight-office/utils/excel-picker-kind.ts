@@ -23,11 +23,13 @@ export function getExcelToolbarPickerKindForPicker(
     .join(' ')
     .toLocaleLowerCase()
 
-  // Font color / background color / border / non-list combos must not get a search field.
+  // Font color / background color / border / conditional format / non-list combos must not get a search field.
   if (
     EXCEL_FONT_COLOR_LABEL_RE.test(label)
     || EXCEL_BG_COLOR_LABEL_RE.test(label)
-    || popup.querySelector('.fortune-border-select-option, .fortune-border-select-menu')
+    || /conditional|条件格式|條件格式|condicional|условн/i.test(label)
+    || Boolean(button?.querySelector('use[href="#conditionFormat"], use[*|href="#conditionFormat"]'))
+    || popup.querySelector('.fortune-border-select-option, .fortune-border-select-menu, .condition-format, .condition-format-sub-menu, .condition-format-item')
   ) {
     return null
   }

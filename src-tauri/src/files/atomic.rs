@@ -38,12 +38,32 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(preserved.0.mode() & 0o777);
     }
-    let file = options.open(&temporary_path).map_err(|error| {
-        app_error(
-            codes::IO_ERROR,
-            format!("Failed to create temporary file: {error}"),
-        )
-    })?;
+    let file = {
+        #[cfg(windows)]
+        let open_result = if preserved.is_some() {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const WRITE_DAC: u32 = 0x0004_0000;
+            let mut secured_options = fs::OpenOptions::new();
+            secured_options
+                .create_new(true)
+                .write(true)
+                .access_mode(GENERIC_WRITE | WRITE_DAC);
+            secured_options
+                .open(&temporary_path)
+                .or_else(|_| options.open(&temporary_path))
+        } else {
+            options.open(&temporary_path)
+        };
+        #[cfg(not(windows))]
+        let open_result = options.open(&temporary_path);
+        open_result.map_err(|error| {
+            app_error(
+                codes::IO_ERROR,
+                format!("Failed to create temporary file: {error}"),
+            )
+        })?
+    };
     // Own cleanup only after successful create_new. Drop file handles before
     // removal on errors and before attempting replacement on Windows.
     let mut temporary = RemoveUncommittedFile {
@@ -51,6 +71,10 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
         committed: false,
     };
     let mut file = file;
+    #[cfg(windows)]
+    let applied_before_replace = preserved
+        .as_ref()
+        .is_some_and(|security| security.apply_to_handle(&file, &temporary.path));
     file.write_all(data).map_err(|error| {
         app_error(
             codes::IO_ERROR,
@@ -107,7 +131,9 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
     temporary.committed = true;
     #[cfg(windows)]
     if let Some(preserved) = preserved {
-        preserved.restore(path);
+        if !applied_before_replace {
+            preserved.restore(path);
+        }
     }
     #[cfg(not(windows))]
     if let Err(error) = fs::File::open(&parent_before).and_then(|directory| directory.sync_all()) {
@@ -219,6 +245,7 @@ impl PreservedSecurity {
 #[cfg(windows)]
 struct PreservedSecurity {
     dacl: *mut windows_sys::Win32::Security::ACL,
+    dacl_protected: bool,
     descriptor: *mut core::ffi::c_void,
 }
 
@@ -228,7 +255,7 @@ impl PreservedSecurity {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Security::{
             Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION,
+            GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
         };
 
         let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -252,22 +279,66 @@ impl PreservedSecurity {
             }
             return None;
         }
-        Some(Self { dacl, descriptor })
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        let dacl_protected = unsafe {
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                && (u32::from(control) & u32::from(SE_DACL_PROTECTED)) != 0
+        };
+        Some(Self {
+            dacl,
+            dacl_protected,
+            descriptor,
+        })
+    }
+
+    fn security_info_flags(&self) -> u32 {
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        if self.dacl_protected {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+        }
+    }
+
+    fn apply_to_handle(&self, file: &fs::File, temporary_path: &Path) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as _,
+                SE_FILE_OBJECT,
+                self.security_info_flags(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                self.dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            log::debug!(
+                "Could not pre-apply DACL to temporary file {} (Win32 error {status}); will restore after replace",
+                temporary_path.display()
+            );
+            return false;
+        }
+        true
     }
 
     fn restore(&self, path: &Path) {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::{
-            Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION,
-        };
+        use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
 
         let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let status = unsafe {
             SetNamedSecurityInfoW(
                 target.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                self.security_info_flags(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 self.dacl,
@@ -359,5 +430,49 @@ mod tests {
         write_atomic(&target, b"first").unwrap();
         write_atomic(&target, b"second").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserves_protected_dacl_flag_across_atomic_replace() {
+        use super::PreservedSecurity;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Security::{
+            Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("protected.txt");
+        std::fs::write(&target, b"secret-v1").unwrap();
+
+        let initial = PreservedSecurity::capture(&target).expect("capture initial DACL");
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                initial.dacl,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "setting protected DACL on fixture failed");
+        drop(initial);
+
+        let before = PreservedSecurity::capture(&target).expect("capture protected DACL");
+        assert!(before.dacl_protected, "fixture should have SE_DACL_PROTECTED");
+        drop(before);
+
+        write_atomic(&target, b"secret-v2").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret-v2");
+
+        let after = PreservedSecurity::capture(&target).expect("capture post-replace DACL");
+        assert!(
+            after.dacl_protected,
+            "SE_DACL_PROTECTED must survive atomic replacement on Windows"
+        );
     }
 }

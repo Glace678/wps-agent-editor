@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import { fortuneColorToArgb, normalizeRgb, resolveExcelColor, type ExtendedExcelColor } from './xlsx-cell-formats'
+import { validCellCoord } from './xlsx-coordinates'
 
 /* ------------------------------------------------------------------ *
  * wps_04 F2: borders, images, comments, data validation and
@@ -168,6 +169,44 @@ function materializeRangeBorder(
   entry: FortuneBorderRangeEntry,
   map: Map<string, MutableBorderSides>,
 ): void {
+  const borderType = entry.borderType ?? 'border-all'
+
+  // Handle border-none before checking style: Fortune may emit style 0/undefined
+  // when clearing borders, and clearing must still strip all sides in the range.
+  if (borderType === 'border-none') {
+    for (const selection of entry.range ?? []) {
+      const rows = selection.row
+      const columns = selection.column
+      if (!Array.isArray(rows) || !Array.isArray(columns) || rows.length < 2 || columns.length < 2) {
+        continue
+      }
+      const r1 = Math.min(rows[0], rows[1])
+      const r2 = Math.max(rows[0], rows[1])
+      const c1 = Math.min(columns[0], columns[1])
+      const c2 = Math.max(columns[0], columns[1])
+      if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) continue
+      for (let r = r1; r <= r2; r += 1) {
+        for (let c = c1; c <= c2; c += 1) {
+          map.delete(borderKey(r, c))
+        }
+      }
+      // Also strip touching outer edges from immediate neighbor cells.
+      for (let c = c1; c <= c2; c += 1) {
+        const above = map.get(borderKey(r1 - 1, c))
+        if (above) delete above.b
+        const below = map.get(borderKey(r2 + 1, c))
+        if (below) delete below.t
+      }
+      for (let r = r1; r <= r2; r += 1) {
+        const left = map.get(borderKey(r, c1 - 1))
+        if (left) delete left.r
+        const right = map.get(borderKey(r, c2 + 1))
+        if (right) delete right.l
+      }
+    }
+    return
+  }
+
   const code = Number(entry.style)
   if (!FORTUNE_BORDER_CODE_TO_EXCEL[code]) return
   const color = normalizeRgb(entry.color) ?? '000000'
@@ -183,49 +222,74 @@ function materializeRangeBorder(
     const r2 = Math.max(rows[0], rows[1])
     const c1 = Math.min(columns[0], columns[1])
     const c2 = Math.max(columns[0], columns[1])
+    if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) continue
 
     const setTop = (r: number, c: number) => { borderSides(map, r, c).t = side() }
     const setBottom = (r: number, c: number) => { borderSides(map, r, c).b = side() }
     const setLeft = (r: number, c: number) => { borderSides(map, r, c).l = side() }
     const setRight = (r: number, c: number) => { borderSides(map, r, c).r = side() }
 
-    for (let c = c1; c <= c2; c += 1) {
-      setTop(r1, c)
-      setBottom(r2, c)
-      // Horizontal interior boundaries: b above, t below.
-      for (let r = r1; r < r2; r += 1) {
-        setBottom(r, c)
-        setTop(r + 1, c)
+    const applyHorizontalInside = () => {
+      for (let c = c1; c <= c2; c += 1) {
+        for (let r = r1; r < r2; r += 1) {
+          setBottom(r, c)
+          setTop(r + 1, c)
+        }
       }
     }
-    for (let r = r1; r <= r2; r += 1) {
-      setLeft(r, c1)
-      setRight(r, c2)
-      for (let c = c1; c < c2; c += 1) {
-        setRight(r, c)
-        setLeft(r, c + 1)
+    const applyVerticalInside = () => {
+      for (let r = r1; r <= r2; r += 1) {
+        for (let c = c1; c < c2; c += 1) {
+          setRight(r, c)
+          setLeft(r, c + 1)
+        }
+      }
+    }
+    const applyOuter = () => {
+      for (let c = c1; c <= c2; c += 1) {
+        setTop(r1, c)
+        setBottom(r2, c)
+      }
+      for (let r = r1; r <= r2; r += 1) {
+        setLeft(r, c1)
+        setRight(r, c2)
       }
     }
 
-    // Interior-only and none variants opt out of the outer sides applied
-    // above. Everything else keeps the outer ring.
-    if (entry.borderType === 'border-inside' || entry.borderType === 'border-none') {
-      for (let c = c1; c <= c2; c += 1) {
-        delete borderSides(map, r1, c).t
-        delete borderSides(map, r2, c).b
-      }
-      for (let r = r1; r <= r2; r += 1) {
-        delete borderSides(map, r, c1).l
-        delete borderSides(map, r, c2).r
-      }
-    }
-    if (entry.borderType === 'border-none') {
-      // Remove interior boundaries too, leaving no trace of this entry.
-      for (let r = r1; r <= r2; r += 1) {
-        for (let c = c1; c <= c2; c += 1) {
-          map.delete(borderKey(r, c))
-        }
-      }
+    switch (borderType) {
+      case 'border-top':
+        for (let c = c1; c <= c2; c += 1) setTop(r1, c)
+        break
+      case 'border-bottom':
+        for (let c = c1; c <= c2; c += 1) setBottom(r2, c)
+        break
+      case 'border-left':
+        for (let r = r1; r <= r2; r += 1) setLeft(r, c1)
+        break
+      case 'border-right':
+        for (let r = r1; r <= r2; r += 1) setRight(r, c2)
+        break
+      case 'border-outside':
+        applyOuter()
+        break
+      case 'border-horizontal':
+        applyHorizontalInside()
+        break
+      case 'border-vertical':
+        applyVerticalInside()
+        break
+      case 'border-inside':
+        applyHorizontalInside()
+        applyVerticalInside()
+        break
+      case 'border-all':
+        applyOuter()
+        applyHorizontalInside()
+        applyVerticalInside()
+        break
+      default:
+        // Diagonal/unknown types are not expanded into box borders.
+        break
     }
   }
 }
@@ -240,12 +304,16 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     if (!entry || typeof entry !== 'object') continue
     if ((entry as { rangeType?: string }).rangeType === 'cell') {
       const value = (entry as { value?: FortuneBorderCellValue }).value
-      if (!value) continue
+      if (!value || !validCellCoord(value.row_index, value.col_index)) continue
       const sides = borderSides(map, value.row_index, value.col_index)
       if (value.t) sides.t = value.t
+      else if (value.t === null) delete sides.t
       if (value.b) sides.b = value.b
+      else if (value.b === null) delete sides.b
       if (value.l) sides.l = value.l
+      else if (value.l === null) delete sides.l
       if (value.r) sides.r = value.r
+      else if (value.r === null) delete sides.r
     } else if ((entry as { rangeType?: string }).rangeType === 'range') {
       materializeRangeBorder(entry as FortuneBorderRangeEntry, map)
     }
@@ -255,13 +323,13 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     const [rText, cText] = key.split('_')
     const r = Number(rText)
     const c = Number(cText)
-    if (!Number.isInteger(r) || !Number.isInteger(c)) continue
+    if (!validCellCoord(r, c)) continue
+    const top = fortuneSideToExcel(sides.t)
+    const left = fortuneSideToExcel(sides.l)
+    const bottom = fortuneSideToExcel(sides.b)
+    const right = fortuneSideToExcel(sides.r)
+    if (!top && !left && !bottom && !right) continue
     const excelCell = worksheet.getCell(r + 1, c + 1)
-    excelCell.border = {
-      top: fortuneSideToExcel(sides.t),
-      left: fortuneSideToExcel(sides.l),
-      bottom: fortuneSideToExcel(sides.b),
-      right: fortuneSideToExcel(sides.r),
-    }
+    excelCell.border = { top, left, bottom, right }
   }
 }

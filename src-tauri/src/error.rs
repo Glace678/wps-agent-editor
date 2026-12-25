@@ -77,6 +77,7 @@ pub mod codes {
     pub const SESSION_LIMIT: &str = "session-limit";
 
     // Documents.
+    pub const CONVERSION_FAILED: &str = "conversion-failed";
     pub const FONT_TOO_LARGE: &str = "font-too-large";
     pub const IMAGE_TOO_LARGE: &str = "image-too-large";
     pub const INVALID_BINARY: &str = "invalid-binary";
@@ -201,6 +202,7 @@ pub mod codes {
         SESSION_ALREADY_ACTIVE,
         SESSION_ENDED,
         SESSION_LIMIT,
+        CONVERSION_FAILED,
         FONT_TOO_LARGE,
         IMAGE_TOO_LARGE,
         INVALID_BINARY,

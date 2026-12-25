@@ -22,12 +22,15 @@ import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict
 import { desktopApi } from '@/platform'
 import { getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { createFullWordEditorModules } from '../word-toolbar'
-import { installWordToolbarTooltipLocalization } from '../word-toolbar-i18n'
-import { installWordToolbarOverflowPolicy, type SuperToolbarLike } from '../word-toolbar-overflow'
+import {
+  installWordToolbarTooltipLocalization,
+  syncWordToolbarLanguage,
+} from '../word-toolbar-i18n'
+import { installWordToolbarOverflowPolicy } from '../word-toolbar-overflow'
 import { installWordFontPickerSearch } from '../word-font-search'
 import { installWordFontSizeApplyOnBlur } from '../word-font-size-input'
 import { installWordTablePicker } from '../word-table-picker'
-import { installWordFontColorPicker } from '../word-color-picker'
+import { installWordFontColorPicker, type WordColorToolbar } from '../word-color-picker'
 import { installWordAlignmentPolicy } from '../word-alignment-policy'
 import { WordInsertTableDialog } from '../components/WordInsertTableDialog'
 import {
@@ -42,6 +45,7 @@ import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
   WordViewStatusBar,
+  type WordOutlineItem,
   type WordViewMode,
   type WordViewSnapshot,
 } from '../components/WordViewStatusBar'
@@ -109,6 +113,68 @@ const WORD_FONT_EMPTY_TEXTS: Record<LanguageCode, string> = {
 
 const SUPERDOC_TELEMETRY_DISABLED = { enabled: false }
 
+type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
+  __wordToolbarResizeCleanup?: () => void
+  __wordToolbarOverflowCleanup?: () => void
+  __wordFontColorPickerCleanup?: () => void
+  toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & { config?: { texts?: Record<string, string> } }) | null
+  activeEditor?: Editor | null
+  editor?: Editor | null
+}
+
+function resolveWordEditor(
+  editor: Editor | null,
+  superdoc: SuperDocInstance | null,
+): Editor | null {
+  if (editor) return editor
+  const candidate = superdoc as WordSuperdocWithCleanups | null
+  return candidate?.activeEditor ?? candidate?.editor ?? null
+}
+
+function cleanupWordInstanceHooks(inst: WordSuperdocWithCleanups | null): void {
+  if (!inst) return
+  inst.__wordToolbarResizeCleanup?.()
+  inst.__wordToolbarOverflowCleanup?.()
+  inst.__wordFontColorPickerCleanup?.()
+  delete inst.__wordToolbarResizeCleanup
+  delete inst.__wordToolbarOverflowCleanup
+  delete inst.__wordFontColorPickerCleanup
+}
+
+function isEditableFormControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(target.closest('input, textarea, select, [data-shortcut-recorder]'))
+}
+
+function hasOpenModalDialog(): boolean {
+  return Boolean(globalThis.document.querySelector('[role="dialog"][aria-modal="true"]'))
+}
+
+function isUnrelatedPanelTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(
+    target.closest(
+      '[data-testid="terminal-view"], .xterm, [data-panel="agent-assistant"], [data-panel="file-manager"], [data-code-editor-root], .monaco-editor',
+    ),
+  )
+}
+
+function isWordToolbarControlTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(
+    target.closest(
+      '.superdoc-toolbar, .sd-toolbar-dropdown-menu, .toolbar-dropdown-menu, .sd-font-combobox__listbox, .word-table-picker, .word-font-color-picker, .sd-find-replace, .link-input-ctn, .context-menu',
+    ),
+  )
+}
+
+const NON_EDIT_KEYS = new Set([
+  'Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock',
+  'Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Home', 'End', 'PageUp', 'PageDown', 'Insert',
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+])
+
 // Start fetching & parsing the lazy SuperDoc engine chunk as soon as WordEditor
 // loads so it overlaps with Rust document preparation and font enumeration
 // instead of waiting serially until <SuperDocEditor> mounts.
@@ -130,7 +196,16 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
-  const [document, setDocument] = useState<File | null>(null)
+  const [loadedDocument, setLoadedDocument] = useState<{
+    path: string
+    reloadToken: number
+    file: File
+  } | null>(null)
+  const document = loadedDocument
+    && loadedDocument.path === filePath
+    && loadedDocument.reloadToken === reloadToken
+    ? loadedDocument.file
+    : null
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
@@ -144,17 +219,42 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const modulesLanguageRef = useRef<LanguageCode | null>(
     getCachedSystemFontFaces(language) ? language : null,
   )
+  const languageRef = useRef<LanguageCode>(language)
+  languageRef.current = language
+  const userRef = useRef({ name: t('wordEditor.user'), email: 'user@local' })
+  userRef.current = { name: t('wordEditor.user'), email: 'user@local' }
+  const editorUser = useMemo(
+    () => ({ ...userRef.current }),
+    // Keep user identity stable across UI language switches so @superdoc-dev/react
+    // does not destroy and recreate a live SuperDoc instance (which wipes edits).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filePath, reloadToken],
+  )
   const isInitializedRef = useRef(false)
+  const isReadyRef = useRef(false)
+  const activeLoadKeyRef = useRef<string | null>(null)
   const initGateTimerRef = useRef<number | null>(null)
   const editorRootRef = useRef<HTMLDivElement | null>(null)
   const [agentPointer, setAgentPointer] = useState<{ label: string; left: number; top: number } | null>(null)
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
+  const editorRef = useRef<Editor | null>(null)
   const [viewMode, setViewMode] = useState<WordViewMode>('page')
+  const viewModeRef = useRef<WordViewMode>(viewMode)
+  viewModeRef.current = viewMode
   const [eyeCare, setEyeCare] = useState(false)
   const [viewSnapshot, setViewSnapshot] = useState<WordViewSnapshot>({ html: '', outline: [] })
   const [insertTableDialogOpen, setInsertTableDialogOpen] = useState(false)
 
-  const refreshWordViewSnapshot = useCallback((editor = editorInstance) => {
+  const armDirtyTracking = useCallback(() => {
+    if (!isReadyRef.current || isInitializedRef.current) return
+    if (initGateTimerRef.current !== null) {
+      window.clearTimeout(initGateTimerRef.current)
+      initGateTimerRef.current = null
+    }
+    isInitializedRef.current = true
+  }, [])
+
+  const refreshWordViewSnapshot = useCallback((editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current)) => {
     if (!editor) return
     try {
       const info = editor.doc.info({})
@@ -253,14 +353,28 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
   useEffect(() => {
     const cached = getCachedSystemFontFaces(language)
-    if (cached && modulesLanguageRef.current === language) return
+    if (cached) {
+      setWordFontFaces(cached)
+      setWordEditorModules((prev) => {
+        // Never replace modules while a live SuperDoc instance is mounted:
+        // @superdoc-dev/react destroys & recreates SuperDoc on modules change,
+        // discarding unsaved edits. Live tooltips are synced in-place below.
+        if (prev && instanceRef.current) return prev
+        if (prev && modulesLanguageRef.current === language) return prev
+        modulesLanguageRef.current = language
+        return createFullWordEditorModules(cached, language)
+      })
+      return
+    }
     let cancelled = false
     void loadSystemFontFaces(language).then((fontFaces) => {
-      if (!cancelled) {
+      if (cancelled) return
+      setWordFontFaces(fontFaces)
+      setWordEditorModules((prev) => {
+        if (prev && instanceRef.current) return prev
         modulesLanguageRef.current = language
-        setWordFontFaces(fontFaces)
-        setWordEditorModules(createFullWordEditorModules(fontFaces, language))
-      }
+        return createFullWordEditorModules(fontFaces, language)
+      })
     })
     return () => {
       cancelled = true
@@ -271,6 +385,70 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     () => installWordToolbarTooltipLocalization(language),
     [language],
   )
+
+  // Live-update SuperDoc toolbar tooltips and the 8×8 color picker when UI
+  // language changes without recreating SuperDoc (preserving unsaved edits).
+  useEffect(() => {
+    if (!superdocInstance) return
+    const inst = superdocInstance as WordSuperdocWithCleanups
+    syncWordToolbarLanguage(inst.toolbar, language)
+    inst.__wordFontColorPickerCleanup?.()
+    inst.__wordFontColorPickerCleanup = installWordFontColorPicker({
+      toolbar: inst.toolbar,
+      root: editorRootRef.current,
+      language,
+      getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
+    })
+    return () => {
+      inst.__wordFontColorPickerCleanup?.()
+      delete inst.__wordFontColorPickerCleanup
+    }
+  }, [language, superdocInstance])
+
+  // Arm dirty detection immediately on the first genuine user edit gesture
+  // after onReady (even within the 500ms init-settle window) so early edits
+  // never silently bypass dirty tracking / save prompts.
+  useEffect(() => {
+    if (!superdocInstance) return
+    const root = editorRootRef.current
+    const isEditorDomTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Node)) return false
+      const ed = resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance)
+      const dom = (ed as { view?: { dom?: Node | null } } | null)?.view?.dom ?? null
+      return Boolean((dom && dom.contains(target)) || (root && root.contains(target) && !isEditableFormControl(target)))
+    }
+    const onDirectEdit = (event: Event) => {
+      if (isEditorDomTarget(event.target)) armDirtyTracking()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isEditorDomTarget(event.target)) return
+      if (NON_EDIT_KEYS.has(event.key)) return
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const key = event.key.toLowerCase()
+        if (key === 'c' || key === 'a' || key === 'f' || key === 'p' || key === 's' || key === 'w' || key === 'o' || key === '=' || key === '+' || key === '-' || key === '0') {
+          return
+        }
+      }
+      armDirtyTracking()
+    }
+    const onToolbarAction = (event: Event) => {
+      if (isWordToolbarControlTarget(event.target)) armDirtyTracking()
+    }
+    globalThis.document.addEventListener('beforeinput', onDirectEdit, true)
+    globalThis.document.addEventListener('paste', onDirectEdit, true)
+    globalThis.document.addEventListener('cut', onDirectEdit, true)
+    globalThis.document.addEventListener('drop', onDirectEdit, true)
+    globalThis.document.addEventListener('keydown', onKeyDown, true)
+    globalThis.document.addEventListener('pointerdown', onToolbarAction, true)
+    return () => {
+      globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
+      globalThis.document.removeEventListener('paste', onDirectEdit, true)
+      globalThis.document.removeEventListener('cut', onDirectEdit, true)
+      globalThis.document.removeEventListener('drop', onDirectEdit, true)
+      globalThis.document.removeEventListener('keydown', onKeyDown, true)
+      globalThis.document.removeEventListener('pointerdown', onToolbarAction, true)
+    }
+  }, [armDirtyTracking, superdocInstance])
 
   // 字号框输入后直接点回正文也要生效(SuperDoc 原生只在 Enter/Tab 时提交)
   useEffect(() => installWordFontSizeApplyOnBlur(), [])
@@ -290,7 +468,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     if (!superdocInstance) return
     return installWordTablePicker({
       language,
-      getEditor: () => editorInstance || (superdocInstance as { editor?: Editor })?.editor || null,
+      getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
       onOpenCustomDialog: () => setInsertTableDialogOpen(true),
     })
   }, [editorInstance, language, superdocInstance])
@@ -299,16 +477,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   useEffect(() => {
     if (!superdocInstance) return
     return installWordAlignmentPolicy({
-      getEditor: () => editorInstance || (superdocInstance as { editor?: Editor })?.editor || null,
+      getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
     })
   }, [editorInstance, superdocInstance])
 
   useEffect(() => {
     let cancelled = false
-    setDocument(null)
+    const loadKey = `${filePath}:${reloadToken}`
+    activeLoadKeyRef.current = loadKey
+    setLoadedDocument(null)
     setError(null)
     setErrorDetail('')
+    cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
     instanceRef.current = null
+    editorRef.current = null
     setSuperdocInstance(null)
     setEditorInstance(null)
     setTotalPages(null)
@@ -318,8 +500,16 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // Re-arm the dirty-detection gate so the freshly loaded document's own
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
+    isReadyRef.current = false
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
+    if (modulesLanguageRef.current !== languageRef.current) {
+      const cached = getCachedSystemFontFaces(languageRef.current)
+      if (cached) {
+        modulesLanguageRef.current = languageRef.current
+        setWordEditorModules(createFullWordEditorModules(cached, languageRef.current))
+      }
+    }
 
     async function load() {
       const isLegacy = getExtension(filePath) === 'doc'
@@ -342,11 +532,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           prepared.bytes.byteOffset === 0 && prepared.bytes.byteLength === prepared.bytes.buffer.byteLength
             ? (prepared.bytes.buffer as ArrayBuffer)
             : prepared.bytes.slice().buffer
-        setDocument(
-          new File([filePart], prepared.displayName, {
+        setLoadedDocument({
+          path: filePath,
+          reloadToken,
+          file: new File([filePart], prepared.displayName, {
             type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           }),
-        )
+        })
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
         if (!cancelled) {
@@ -362,24 +554,17 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     load()
     return () => {
       cancelled = true
+      if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
+      isReadyRef.current = false
+      isInitializedRef.current = false
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
       }
       clearViewSnapshotTimer()
-      const inst = instanceRef.current as {
-        __wordToolbarResizeCleanup?: () => void
-        __wordToolbarOverflowCleanup?: () => void
-        __wordFontColorPickerCleanup?: () => void
-      } | null
-      inst?.__wordToolbarResizeCleanup?.()
-      inst?.__wordToolbarOverflowCleanup?.()
-      inst?.__wordFontColorPickerCleanup?.()
-      if (inst) {
-        delete inst.__wordToolbarResizeCleanup
-        delete inst.__wordToolbarOverflowCleanup
-        delete inst.__wordFontColorPickerCleanup
-      }
+      cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      instanceRef.current = null
+      editorRef.current = null
       documentBridge.clear()
     }
   }, [clearViewSnapshotTimer, filePath, reloadToken])
@@ -473,6 +658,17 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
   }, [superdocInstance, zoom, applyZoomWithAnchor])
 
+  // SuperDoc's image/table resize overlays cache getBoundingClientRect() in a Vue
+  // computed without subscribing to zoom, leaving handles floating at stale
+  // pre-zoom coordinates if the user zooms while an overlay is visible.
+  useEffect(() => {
+    const superEditor = editorRootRef.current?.querySelector<HTMLElement>('.super-editor')
+    if (!superEditor) return
+    if (superEditor.querySelector('.superdoc-image-resize-overlay, .superdoc-table-resize-overlay')) {
+      superEditor.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }))
+    }
+  }, [zoom])
+
   // Word 自管 Ctrl+滚轮以鼠标所指位置为焦点无感缩放
   useEffect(() => {
     const root = editorRootRef.current
@@ -536,9 +732,15 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      if (hasOpenModalDialog()) return
+      if (isUnrelatedPanelTarget(e.target)) return
+      const root = editorRootRef.current
+      if (isEditableFormControl(e.target) && !(root && e.target instanceof Node && root.contains(e.target))) {
+        return
+      }
       const isZoomIn = e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd'
       const isZoomOut = e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract'
-      const isZoomReset = e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
+      const isZoomReset = !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
 
       if (isZoomIn) {
         e.preventDefault()
@@ -573,26 +775,34 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
    * 合并、addToHistory 元信息丢失）下 Ctrl+Z 可能无法回退列宽变化。
    *
    * 修复策略：
-   *  1. 在 Word 编辑区域捕获 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z，显式调用
-   *     editor.commands.undo / redo，确保快捷键能驱动真正的 PM 历史。
+   *  1. 在 Word 编辑区域（含挂在 body 上的隐藏 .ProseMirror 宿主与 .word-document-layout）
+   *     捕获 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z，排除工具栏/弹窗输入框及非页面视图，
+   *     显式调用 editor.commands.undo / redo，确保快捷键能驱动真正的 PM 历史。
    *  2. 兜底：如果 editor.commands 上没有 undo（SuperDoc 版本差异），
    *     则用 document.execCommand('undo') 走 contentEditable 原生历史，
    *     保证至少粗粒度的撤销仍然可用。
    */
   useEffect(() => {
-    if (!editorInstance || !superdocInstance) return
+    if (!editorInstance && !superdocInstance) return
 
     const root = editorRootRef.current
     if (!root) return
 
-    const isInsideEditor = (target: EventTarget | null): boolean => {
+    const isInsideWordCanvas = (target: EventTarget | null): boolean => {
       if (!(target instanceof Node)) return false
-      return root.contains(target)
+      if (isEditableFormControl(target)) return false
+      if (isUnrelatedPanelTarget(target)) return false
+      const activeEditor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
+      const editorDom = (activeEditor as { view?: { dom?: Node | null } } | null)?.view?.dom ?? null
+      if (editorDom && editorDom.contains(target)) return true
+      const layout = root.querySelector('.word-document-layout')
+      return Boolean(layout && layout.contains(target))
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
-      if (!isInsideEditor(e.target)) return
+      if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return
+      if (!isInsideWordCanvas(e.target)) return
 
       // Ctrl/Cmd+Shift+Z must be redo; undecorated Z (no shift) is undo.
       const isUndo = (e.key === 'z' || e.key === 'Z') && !e.shiftKey
@@ -601,8 +811,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
       if (!isUndo && !isRedo) return
 
-      const cmds = (editorInstance as { commands?: Record<string, unknown> }).commands
-        ?? (superdocInstance as { editor?: { commands?: Record<string, unknown> } }).editor?.commands
+      const activeEditor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
+      const cmds = (activeEditor as { commands?: Record<string, unknown> } | null)?.commands
 
       if (cmds && typeof cmds === 'object') {
         const cmdName = isUndo ? 'undo' : 'redo'
@@ -625,8 +835,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       globalThis.document.execCommand(isUndo ? 'undo' : 'redo')
     }
 
-    root.addEventListener('keydown', onKeyDown, true)
-    return () => root.removeEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [editorInstance, superdocInstance])
 
   useEffect(() => {
@@ -634,6 +844,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       const instance = instanceRef.current
       if (!instance) return
       const blob = await instance.export({ triggerDownload: false })
+      if (instanceRef.current !== instance) return
 
       // F5: external-modification check runs before any overwrite or save
       // prompt. Reload discards local edits; save-as routes through the file
@@ -645,6 +856,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         confirm: (message) => window.confirm(message),
         conflictMessage: t('appShell.externalSaveConflict'),
       })
+      if (instanceRef.current !== instance) return
       if (decision === 'reload') {
         onSaveSuccess()
         setReloadToken((value) => value + 1)
@@ -656,9 +868,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
         const selected = await desktopApi.files.selectSaveFile(defaultName)
-        if (!selected) return
+        if (instanceRef.current !== instance || !selected) return
         target = selected.path
-        savePathRef.current = target
       } else {
         directWrite = true
       }
@@ -669,20 +880,31 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         const unique = await resolveUniqueWordSavePath(target, async (p) =>
           (await desktopApi.files.stat(p)).exists,
         )
+        if (instanceRef.current !== instance) return
         if (unique !== target) {
           target = unique
-          savePathRef.current = target
         }
       }
-      await saveFileBuffer(target, await blob.arrayBuffer())
+      const bytes = await blob.arrayBuffer()
+      if (instanceRef.current !== instance) return
+      await saveFileBuffer(target, bytes)
+      if (instanceRef.current !== instance) return
+      savePathRef.current = target
       // 从 .doc 打开后保存为 .docx，并切换当前路径
       if (target !== filePath) {
         setCurrentFile(target)
       } else {
-        // Our write becomes the new conflict baseline.
-        baselineStatRef.current = await desktopApi.files.stat(target)
+        // Our write becomes the new conflict baseline. Never fail an already
+        // completed save if the follow-up stat call fails.
+        try {
+          const nextStat = await desktopApi.files.stat(target)
+          if (instanceRef.current === instance) baselineStatRef.current = nextStat
+        } catch (err) {
+          console.warn('[WordEditor] post-save stat failed:', err)
+          if (instanceRef.current === instance) baselineStatRef.current = null
+        }
       }
-      onSaveSuccess()
+      if (instanceRef.current === instance) onSaveSuccess()
     })
     return () => onRegisterSave(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
@@ -731,7 +953,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     >
       <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
         <SuperDocEditor
-          key={`${filePath}:${document.name}:${document.size}`}
+          key={`${filePath}:${reloadToken}:${document.name}:${document.size}`}
           className="min-h-0 flex-1"
           style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}
           contained
@@ -741,50 +963,57 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           telemetry={SUPERDOC_TELEMETRY_DISABLED}
           zoom={zoomConfig}
           onEditorCreate={({ editor }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+            editorRef.current = editor
             setEditorInstance(editor)
           }}
           onPaginationUpdate={(event: { totalPages?: number }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             // 构造期回调不会漏掉 onReady 前后的首轮分页事件。
             if (typeof event?.totalPages === 'number' && event.totalPages > 0) {
               setTotalPages(event.totalPages)
             }
           }}
           onZoomChange={(event: { zoom?: number }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             // SuperDoc 工具栏缩放下拉等内部来源回写全局缩放状态
             if (typeof event?.zoom === 'number') setZoomPercent(event.zoom)
           }}
-          user={{ name: t('wordEditor.user'), email: 'user@local' }}
+          user={editorUser}
           // 完整工具栏；窄宽时剩余按钮经 SuperDoc overflow「⋯」展开
           modules={wordEditorModules}
           onReady={(event) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) {
+              cleanupWordInstanceHooks(event.superdoc as WordSuperdocWithCleanups)
+              return
+            }
+            if (instanceRef.current && instanceRef.current !== event.superdoc) {
+              cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups)
+            }
+            const nextInst = event.superdoc as WordSuperdocWithCleanups
+            cleanupWordInstanceHooks(nextInst)
             instanceRef.current = event.superdoc
+            if (!editorRef.current && nextInst.activeEditor) {
+              editorRef.current = nextInst.activeEditor
+              setEditorInstance(nextInst.activeEditor)
+            }
             setSuperdocInstance(event.superdoc)
             documentBridge.setWord(event.superdoc, savePathRef.current)
+            isReadyRef.current = true
             onReady()
-            // 延迟启用 dirty 检测，避免初始化时的更新触发
+            // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
             if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
             initGateTimerRef.current = window.setTimeout(() => {
               initGateTimerRef.current = null
               isInitializedRef.current = true
             }, 500)
 
-            // 溢出策略：窄容器时保留左侧 UI（撤销/重做、缩放、字体字号、格式），
+            // 溢出策略：窄容器时保留左侧 UI（撤销/重做、搜索、缩放、字体字号、格式），
             // 右端项（格式标记、文档模式等）优先收进「⋯」——覆盖 SuperDoc
             // 内置的「小屏先藏字体字号」降级清单。
-            const toolbar = (event.superdoc as { toolbar?: SuperToolbarLike } | null)?.toolbar
-            ;(event.superdoc as { __wordToolbarOverflowCleanup?: () => void }).__wordToolbarOverflowCleanup =
+            const toolbar = nextInst.toolbar
+            nextInst.__wordToolbarOverflowCleanup =
               installWordToolbarOverflowPolicy(toolbar)
-
-            // SuperDoc 默认颜色网格只有 7 列，且色值与 Excel 不一致。
-            // 将渲染选项替换为 Excel 8×8 调色盘，并沿用 SuperToolbar 的
-            // emitCommand 路径，确保选区、撤销栈和修订模式保持一致。
-            ;(event.superdoc as { __wordFontColorPickerCleanup?: () => void }).__wordFontColorPickerCleanup =
-              installWordFontColorPicker({
-                toolbar,
-                root: editorRootRef.current,
-                language,
-                getEditor: () => editorInstance || (event.superdoc as { editor?: Editor })?.editor || null,
-              })
 
             // SuperDoc overflow 依赖容器宽度；侧栏收起/拖动改变中栏宽度时
             // 强制重算可见按钮与「⋯」菜单（与 Excel 三点溢出一致）。
@@ -818,7 +1047,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               const ro = new ResizeObserver(scheduleNotify)
               ro.observe(root)
               // 挂到 instance 上，组件卸载时在 load effect cleanup 之外再拆
-              ;(event.superdoc as { __wordToolbarResizeCleanup?: () => void }).__wordToolbarResizeCleanup = () => {
+              nextInst.__wordToolbarResizeCleanup = () => {
                 ro.disconnect()
                 if (resizeFrame !== null) cancelAnimationFrame(resizeFrame)
                 for (const timer of timers) clearTimeout(timer)
@@ -827,7 +1056,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             }
           }}
           onEditorUpdate={() => {
-            if (viewMode !== 'page') scheduleViewSnapshotRefresh()
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+            if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
             if (isInitializedRef.current) {
               documentBridge.markUserEdit()
               onDirty()
@@ -839,7 +1069,27 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           }}
         />
         {viewMode !== 'page' && (
-          <WordAlternateView mode={viewMode} snapshot={viewSnapshot} zoom={zoom} />
+          <WordAlternateView
+            mode={viewMode}
+            snapshot={viewSnapshot}
+            zoom={zoom}
+            onOutlineSelect={(item: WordOutlineItem) => {
+              setViewMode('page')
+              const headingText = item.text.trim()
+              if (!headingText) return
+              requestAnimationFrame(() => {
+                const root = editorRootRef.current
+                const scrollEl = findWordScrollContainer(root)
+                const located = locateAgentText(headingText)
+                if (scrollEl && root && located) {
+                  const rootRect = root.getBoundingClientRect()
+                  const scrollRect = scrollEl.getBoundingClientRect()
+                  const targetTop = located.top + rootRect.top - scrollRect.top + scrollEl.scrollTop - 32
+                  scrollEl.scrollTop = Math.max(0, Math.round(targetTop))
+                }
+              })
+            }}
+          />
         )}
       </WordDocumentLayout>
       <WordViewStatusBar
@@ -871,14 +1121,19 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       <WordInsertTableDialog
         open={insertTableDialogOpen}
         onClose={() => setInsertTableDialogOpen(false)}
-        onInsert={(rows, cols) => {
-          const editor = editorInstance || (superdocInstance as { editor?: Editor })?.editor
+        onInsert={(rows, cols, fixedWidthCm) => {
+          const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
           if (editor) {
             try {
+              // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
+              const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
+                ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
+                : undefined
+              const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
               if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
-                ;(editor.commands as Record<string, (args: { rows: number; cols: number }) => boolean>).insertTable({ rows, cols })
-              } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number }) => { run: () => boolean } } }).chain === 'function') {
-                ;(editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number }) => { run: () => boolean } } }).chain().insertTable({ rows, cols }).run()
+                ;(editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload)
+              } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
+                ;(editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run()
               }
             } catch (err) {
               console.warn('[WordEditor] insertTable failed:', err)

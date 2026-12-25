@@ -39,10 +39,14 @@ export function applyCommentsToCelldata(
   celldata: NonNullable<Sheet['celldata']>,
   comments: FortuneCommentEntry[],
 ): void {
+  if (comments.length === 0) return
+  const indexByCoord = new Map<string, number>()
+  for (let i = 0; i < celldata.length; i += 1) {
+    indexByCoord.set(`${celldata[i].r}_${celldata[i].c}`, i)
+  }
   for (const comment of comments) {
-    const index = celldata.findIndex(
-      (entry) => entry.r === comment.r && entry.c === comment.c,
-    )
+    const key = `${comment.r}_${comment.c}`
+    const index = indexByCoord.get(key)
     // Geometry null: Fortune positions the comment box from the cell.
     const ps = {
       left: null,
@@ -52,11 +56,12 @@ export function applyCommentsToCelldata(
       value: comment.value,
       isShow: false,
     }
-    if (index >= 0 && celldata[index].v) {
+    if (index !== undefined && celldata[index].v) {
       celldata[index] = { ...celldata[index], v: { ...celldata[index].v, ps } }
-    } else if (index >= 0) {
+    } else if (index !== undefined) {
       celldata[index] = { ...celldata[index], v: { ps } }
     } else {
+      indexByCoord.set(key, celldata.length)
       celldata.push({ r: comment.r, c: comment.c, v: { ps } })
     }
   }

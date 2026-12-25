@@ -254,7 +254,7 @@ pub(super) fn modify_content_types(
     Ok(writer.into_inner())
 }
 
-fn replace_attribute(
+pub(super) fn replace_attribute(
     event: &BytesStart<'_>,
     target_name: &[u8],
     replacement: &str,

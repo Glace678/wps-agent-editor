@@ -2,7 +2,7 @@
  * Rows that belong directly to this table's own sections, excluding rows inside
  * nested tables, so outer-table selection/cleanup never reaches inner rows.
  */
-function getDirectRows(table: HTMLTableElement): HTMLTableRowElement[] {
+export function getDirectRows(table: HTMLTableElement): HTMLTableRowElement[] {
   const rows: HTMLTableRowElement[] = []
   for (const child of Array.from(table.children)) {
     if (child.tagName !== 'TBODY' && child.tagName !== 'THEAD' && child.tagName !== 'TFOOT') continue

@@ -2,16 +2,18 @@ import ExcelJS from 'exceljs'
 import type { CellIsOperators } from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import { normalizeRgb, resolveExcelColor, type ExtendedExcelColor } from './xlsx-cell-formats'
-import { indexToColumnLetters, parseCellAddress, type CellAddressRange } from './xlsx-coordinates'
+import { indexToColumnLetters, parseCellAddress, validCellCoord, type CellAddressRange } from './xlsx-coordinates'
 
 /* ---- Conditional formatting ----------------------------------------- */
 const CELLIS_OPERATOR_TO_CONDITION: Record<string, string> = {
   greaterThan: 'greaterThan',
   lessThan: 'lessThan',
   equal: 'equal',
-  notEqual: 'equal',
+  notEqual: 'notEqual',
   between: 'between',
-  notBetween: 'between',
+  notBetween: 'notBetween',
+  greaterThanOrEqual: 'greaterThanOrEqual',
+  lessThanOrEqual: 'lessThanOrEqual',
   containsText: 'textContains',
 }
 
@@ -20,16 +22,20 @@ type DxfStyleShape = {
   fill?: { fgColor?: ExtendedExcelColor }
 }
 
-/** dxf style attached to a CF rule → Fortune format colors. */
+/**
+ * dxf style attached to a CF rule → Fortune format colors.
+ * FortuneSheet's live renderer & setConditionRules expect plain string|null
+ * colors (`{ textColor: '#AA0000', cellColor: '#FFC7CE' }`), not `{check,color}`.
+ */
 function toFortuneCfFormat(
   style: DxfStyleShape | undefined,
   themeColors: string[],
-): { textColor: { check: boolean; color: string }; cellColor: { check: boolean; color: string } } {
+): { textColor: string | null; cellColor: string | null } {
   const fontColor = resolveExcelColor(style?.font?.color, themeColors)
   const fillColor = resolveExcelColor(style?.fill?.fgColor, themeColors)
   return {
-    textColor: { check: Boolean(fontColor), color: fontColor ?? '#FF0000' },
-    cellColor: { check: Boolean(fillColor), color: fillColor ?? '#FFC7CE' },
+    textColor: fontColor ?? null,
+    cellColor: fillColor ?? null,
   }
 }
 
@@ -74,11 +80,17 @@ export function collectFortuneConditionalFormats(
         if (r.type === 'containsText') {
           conditionName = 'textContains'
           conditionValue = [String(r.text ?? r.formulae?.[0] ?? '')]
+        } else if (r.type === 'expression') {
+          conditionName = 'formula'
+          conditionValue = (r.formulae ?? []).slice(0, 1).map((value) => String(value))
         } else {
-          conditionName = CELLIS_OPERATOR_TO_CONDITION[r.operator ?? ''] ?? 'greaterThan'
+          const mapped = CELLIS_OPERATOR_TO_CONDITION[r.operator ?? '']
+          if (!mapped) continue
+          conditionName = mapped
           conditionValue = (r.formulae ?? []).slice(0, 2).map((value) => String(value))
         }
         result.push({
+          type: 'default',
           conditionName,
           conditionValue,
           cellrange,
@@ -111,13 +123,16 @@ export function collectFortuneConditionalFormats(
 }
 
 /* ---- Conditional formatting export --------------------------------- */
-const CONDITION_NAME_TO_CELLIS: Record<string, CellIsOperators> = {
+const CONDITION_NAME_TO_CELLIS: Record<string, string> = {
   greaterThan: 'greaterThan',
   lessThan: 'lessThan',
   equal: 'equal',
-  notEqualTo: 'equal',
+  notEqual: 'notEqual',
+  notEqualTo: 'notEqual',
   between: 'between',
-  notBetween: 'between',
+  notBetween: 'notBetween',
+  greaterThanOrEqual: 'greaterThanOrEqual',
+  lessThanOrEqual: 'lessThanOrEqual',
 }
 
 /** One Fortune CF cellrange → an A1-style range string. */
@@ -126,21 +141,31 @@ function cfRangeToRef(range: unknown): string | undefined {
   if (!Array.isArray(r.row) || !Array.isArray(r.column) || r.row.length < 2 || r.column.length < 2) {
     return undefined
   }
-  const r1 = r.row[0]
-  const r2 = r.row[1]
-  const c1 = r.column[0]
-  const c2 = r.column[1]
+  const r1 = Math.min(Number(r.row[0]), Number(r.row[1]))
+  const r2 = Math.max(Number(r.row[0]), Number(r.row[1]))
+  const c1 = Math.min(Number(r.column[0]), Number(r.column[1]))
+  const c2 = Math.max(Number(r.column[0]), Number(r.column[1]))
+  if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) return undefined
   return `${indexToColumnLetters(c1)}${r1 + 1}:${indexToColumnLetters(c2)}${r2 + 1}`
+}
+
+function extractCfColor(value: unknown): string | undefined {
+  if (typeof value === 'string') return normalizeRgb(value)
+  if (value && typeof value === 'object') {
+    const obj = value as { check?: boolean; color?: string }
+    if (obj.check) return normalizeRgb(obj.color)
+  }
+  return undefined
 }
 
 /** Build the dxf style (font/fill colors) attached to a generic rule. */
 function fortuneCfFormatToExcelStyle(format: unknown): Partial<ExcelJS.Style> {
-  const f = format as {
-    textColor?: { check?: boolean; color?: string }
-    cellColor?: { check?: boolean; color?: string }
+  const f = (format && typeof format === 'object' ? format : {}) as {
+    textColor?: unknown
+    cellColor?: unknown
   }
-  const textColor = f.textColor?.check ? normalizeRgb(f.textColor.color) : undefined
-  const cellColor = f.cellColor?.check ? normalizeRgb(f.cellColor.color) : undefined
+  const textColor = extractCfColor(f.textColor)
+  const cellColor = extractCfColor(f.cellColor)
   return {
     font: textColor ? { color: { argb: `FF${textColor}` } } : undefined,
     fill: cellColor
@@ -227,10 +252,19 @@ export function applyFortuneConditionalFormats(
           formulae: [`"${text.replace(/"/g, '""')}"`],
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
+      } else if (conditionName === 'formula') {
+        rule = {
+          type: 'expression',
+          priority,
+          formulae: [String(entry.conditionValue?.[0] ?? '')],
+          style,
+        } as unknown as ExcelJS.ConditionalFormattingRule
       } else {
+        const operator = CONDITION_NAME_TO_CELLIS[conditionName] as CellIsOperators | undefined
+        if (!operator) continue
         rule = {
           type: 'cellIs',
-          operator: CONDITION_NAME_TO_CELLIS[conditionName] ?? 'greaterThan',
+          operator,
           priority,
           formulae: (entry.conditionValue ?? []).map((value: unknown) => String(value)),
           style,

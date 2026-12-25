@@ -1,4 +1,6 @@
 
+import type { PdfFontDescriptor } from './mupdf-protocol'
+
 type MuPdfApi = typeof import('mupdf').default
 
 export interface OpenDocumentState {
@@ -8,6 +10,7 @@ export interface OpenDocumentState {
   authenticated: boolean
   journalEnabled: boolean
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
+  fontDescriptors: Map<string, PdfFontDescriptor>
 }
 
 export interface WorkerResult {

@@ -11,7 +11,7 @@ impl NumericIds {
     pub(super) fn new(first: u32, last: u32) -> Self {
         Self {
             used: HashSet::new(),
-            next: Some(first),
+            next: (first <= last).then_some(first),
             last,
         }
     }

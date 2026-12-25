@@ -4,25 +4,41 @@ import { createFallbackSystemFontFaces, getSystemFontFamilyNames, loadSystemFont
 import { notepadFaceValue, preferredNotepadFace, type NotepadFace } from './text-editor/font-choice'
 import { readNumberSetting } from './text-editor/settings'
 
+function safeGetItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSetItem(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    /* ignore storage quota / access errors */
+  }
+}
+
 function readFace(): NotepadFace {
-  const style = localStorage.getItem('notepad-font-style')
+  const style = safeGetItem('notepad-font-style')
   return {
     weight: readNumberSetting('notepad-font-weight', 400),
     style: style === 'italic' || style === 'oblique' ? style : 'normal',
     stretch: readNumberSetting('notepad-font-stretch', 5),
-    faceName: localStorage.getItem('notepad-font-face-name') || 'Regular',
+    faceName: safeGetItem('notepad-font-face-name') || 'Regular',
   }
 }
 
 function persistFace(face: NotepadFace) {
-  localStorage.setItem('notepad-font-weight', String(face.weight))
-  localStorage.setItem('notepad-font-style', face.style)
-  localStorage.setItem('notepad-font-stretch', String(face.stretch))
-  localStorage.setItem('notepad-font-face-name', face.faceName)
+  safeSetItem('notepad-font-weight', String(face.weight))
+  safeSetItem('notepad-font-style', face.style)
+  safeSetItem('notepad-font-stretch', String(face.stretch))
+  safeSetItem('notepad-font-face-name', face.faceName)
 }
 
 export function useNotepadFonts(language: LanguageCode) {
-  const [fontFamily, setFamily] = useState(() => localStorage.getItem('notepad-font-family') || 'Consolas')
+  const [fontFamily, setFamily] = useState(() => safeGetItem('notepad-font-family') || 'Consolas')
   const [face, setFace] = useState(readFace)
   const [fontSize, setSize] = useState(() => readNumberSetting('notepad-font-size', 11))
   const notepadFontSizeRef = useRef(fontSize)
@@ -60,7 +76,7 @@ export function useNotepadFonts(language: LanguageCode) {
   function onFontFamilyChange(family: string) {
     const next = preferredNotepadFace(systemFontFaces.filter(candidate => candidate.familyName === family))
     setFamily(family)
-    localStorage.setItem('notepad-font-family', family)
+    safeSetItem('notepad-font-family', family)
     latest.current = { family, face: next ?? face }
     if (!next) return
     setFace(next)
@@ -78,7 +94,7 @@ export function useNotepadFonts(language: LanguageCode) {
     const size = Number(value)
     if (!Number.isFinite(size) || size < 8 || size > 72) return
     setSize(size)
-    localStorage.setItem('notepad-font-size', String(size))
+    safeSetItem('notepad-font-size', String(size))
   }
   return {
     fontFamily, fontSize, notepadFontSizeRef, fontSizeInput, fontFaceName: face.faceName, fontWeight: face.weight,

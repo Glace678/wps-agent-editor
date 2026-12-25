@@ -854,6 +854,7 @@ export const ar = {
     'agent-unavailable': 'الوكيل غير متوفر.',
     cancelled: 'تم إلغاء العملية.',
     'conversation-corrupt': 'بيانات المحادثة تالفة.',
+    'conversion-failed': 'فشل تحويل المستند.',
     'document-processing-limit': 'تجاوز المستند حد المعالجة.',
     'document-request-expired': 'انتهت صلاحية طلب المستند.',
     'run-already-active': 'هناك تشغيل نشط بالفعل.',

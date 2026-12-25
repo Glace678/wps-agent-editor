@@ -42,6 +42,18 @@ function read(rel: string) {
     /\.officeagentic-word-caret--typing\s*\{[^}]*opacity:\s*1\s*!important/i,
     'officeagentic-word-caret--typing must stay solid opaque during typing',
   )
+
+  assert.match(
+    css,
+    /\.dark\s+\.word-editor-panel\s+\.ProseMirror\s*\{[^}]*caret-color:\s*#000000\s*!important/i,
+    'Dark mode ProseMirror caret on light paper must stay pure black #000000',
+  )
+
+  assert.match(
+    css,
+    /\.dark\s+\.officeagentic-word-caret[^{]*\{[^}]*background-color:\s*#000000/i,
+    'Dark mode custom Office caret on light paper must stay pure black #000000',
+  )
 }
 
 // 2. 验证 WordCaret 组件实现
@@ -64,6 +76,12 @@ function read(rel: string) {
     component,
     /data-officeagentic-caret-active/i,
     'WordCaret must manage data-officeagentic-caret-active attribute on editor root',
+  )
+
+  assert.match(
+    component,
+    /root\.querySelector\(['"]\.ProseMirror['"]\)/,
+    'WordCaret must short-circuit typing/selection churn when .ProseMirror is absent in paginated mode',
   )
 }
 

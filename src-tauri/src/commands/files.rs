@@ -62,6 +62,24 @@ pub fn files_list(
     operations::list_directory(window.label(), &grant_id, &directory, &state.files.access)
 }
 
+fn resolve_open_target(
+    access: &crate::files::access::AccessRegistry,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+) -> AppResult<std::path::PathBuf> {
+    let (file, writable, source) =
+        access.resolve_with_source(owner, path, grant_id, false, Some(false))?;
+    if source == GrantSource::Attachment && !writable {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Read-only attachment grants cannot be upgraded to editable document grants",
+        ));
+    }
+    ensure_file_can_be_opened(&file)?;
+    Ok(file)
+}
+
 #[tauri::command]
 pub async fn files_open(
     path: String,
@@ -69,19 +87,12 @@ pub async fn files_open(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<OpenedFile> {
-    let (file, _writable) = state.files.access.resolve_with_permissions(
-        window.label(),
-        &path,
-        &grant_id,
-        false,
-        Some(false),
-    )?;
-    ensure_file_can_be_opened(&file)?;
+    let file = resolve_open_target(&state.files.access, window.label(), &path, &grant_id)?;
     // Opening a document in the editor is an explicit user gesture: mint a
     // writable grant scoped to THIS ONE file, even though the directory/child
-    // grant it was browsed through is read-only (wps_01 N-1). The frontend
-    // keys grants by path, so this new id replaces the read-only one for all
-    // later save/rename/delete calls on the file.
+    // grant it was browsed through is read-only (wps_01 N-1). Attachment-only
+    // grants are rejected above so read-only chat attachments cannot be
+    // escalated into writable/deletable document grants.
     let write_grant = state.files.access.grant_existing(
         window.label(),
         &file,
@@ -114,7 +125,7 @@ pub async fn files_open_external(
     ensure_file_can_be_opened(&file)?;
     let mut command = if cfg!(target_os = "windows") {
         let mut command = Command::new("explorer.exe");
-        command.arg(&file);
+        command.arg(dunce::simplified(&file));
         command
     } else if cfg!(target_os = "macos") {
         let mut command = Command::new("open");
@@ -564,12 +575,13 @@ pub async fn files_copy_to_clipboard(
     }
     let display = paths
         .iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| dunce::simplified(path).to_string_lossy().into_owned())
         .collect::<Vec<_>>();
 
     if cfg!(target_os = "windows") {
         let json = serde_json::to_string(&display)?;
-        let status = Command::new("powershell.exe")
+        let mut powershell = Command::new("powershell.exe");
+        powershell
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -579,9 +591,10 @@ pub async fn files_copy_to_clipboard(
             .env("WAE_FILES_JSON", json)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        powershell.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        let status = powershell.status().await;
         if status.is_ok_and(|status| status.success()) {
             return Ok(ClipboardResult {
                 success: true,
@@ -742,7 +755,7 @@ pub async fn files_select_attachments(
             state
                 .files
                 .access
-                .grant_existing(&owner, &path, false, GrantSource::Dialog)
+                .grant_existing(&owner, &path, false, GrantSource::Attachment)
         })
         .collect()
 }
@@ -942,5 +955,42 @@ mod tests {
 
         let error = read_binary_limited(&path).unwrap_err();
         assert_eq!(error.code, "executable-file-blocked");
+    }
+
+    #[test]
+    fn files_open_rejects_readonly_attachment_grant_but_allows_recent_and_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("docs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = crate::files::access::AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let error = resolve_open_target(&access, "main", &attachment.path, &attachment.grant_id)
+            .unwrap_err();
+        assert_eq!(error.code, "access-denied");
+        assert_eq!(
+            access
+                .resolve("main", &attachment.path, &attachment.grant_id, true, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+
+        let recent = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        assert!(resolve_open_target(&access, "main", &recent.path, &recent.grant_id).is_ok());
+
+        let home = access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        let child = access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        assert!(resolve_open_target(&access, "main", &child.path, &child.grant_id).is_ok());
     }
 }

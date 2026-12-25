@@ -111,8 +111,151 @@ const WHEEL_SIZE = 148
 const WHEEL_RADIUS = WHEEL_SIZE / 2 - 4
 const DEFAULT_INITIAL_COLOR = '#7092BE'
 
+interface ColorPickerLabels {
+  region: string
+  reset: string
+  confirm: string
+  hexCode: string
+  colorMode: string
+  red: string
+  redAria: string
+  green: string
+  greenAria: string
+  blue: string
+  blueAria: string
+}
+
+const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
+  'zh-CN': {
+    region: '颜色选择器',
+    reset: '重置颜色',
+    confirm: '确定',
+    hexCode: 'Hex 颜色代码',
+    colorMode: '颜色模式',
+    red: '红色',
+    redAria: '红色通道',
+    green: '绿色',
+    greenAria: '绿色通道',
+    blue: '蓝色',
+    blueAria: '蓝色通道',
+  },
+  en: {
+    region: 'Color Picker',
+    reset: 'Reset color',
+    confirm: 'OK',
+    hexCode: 'Hex color code',
+    colorMode: 'Color mode',
+    red: 'Red',
+    redAria: 'Red channel',
+    green: 'Green',
+    greenAria: 'Green channel',
+    blue: 'Blue',
+    blueAria: 'Blue channel',
+  },
+  ja: {
+    region: 'カラーピッカー',
+    reset: '色をリセット',
+    confirm: '確定',
+    hexCode: 'Hex カラーコード',
+    colorMode: 'カラーモード',
+    red: '赤',
+    redAria: '赤チャンネル',
+    green: '緑',
+    greenAria: '緑チャンネル',
+    blue: '青',
+    blueAria: '青チャンネル',
+  },
+  es: {
+    region: 'Selector de color',
+    reset: 'Restablecer color',
+    confirm: 'Aceptar',
+    hexCode: 'Código de color Hex',
+    colorMode: 'Modo de color',
+    red: 'Rojo',
+    redAria: 'Canal rojo',
+    green: 'Verde',
+    greenAria: 'Canal verde',
+    blue: 'Azul',
+    blueAria: 'Canal azul',
+  },
+  pt: {
+    region: 'Seletor de cores',
+    reset: 'Redefinir cor',
+    confirm: 'OK',
+    hexCode: 'Código de cor Hex',
+    colorMode: 'Modo de cor',
+    red: 'Vermelho',
+    redAria: 'Canal vermelho',
+    green: 'Verde',
+    greenAria: 'Canal verde',
+    blue: 'Azul',
+    blueAria: 'Canal azul',
+  },
+  de: {
+    region: 'Farbwähler',
+    reset: 'Farbe zurücksetzen',
+    confirm: 'OK',
+    hexCode: 'Hex-Farbcode',
+    colorMode: 'Farbmodus',
+    red: 'Rot',
+    redAria: 'Rotkanal',
+    green: 'Grün',
+    greenAria: 'Grünkanal',
+    blue: 'Blau',
+    blueAria: 'Blaukanal',
+  },
+  fr: {
+    region: 'Sélecteur de couleur',
+    reset: 'Réinitialiser',
+    confirm: 'OK',
+    hexCode: 'Code couleur Hex',
+    colorMode: 'Mode de couleur',
+    red: 'Rouge',
+    redAria: 'Canal rouge',
+    green: 'Vert',
+    greenAria: 'Canal vert',
+    blue: 'Bleu',
+    blueAria: 'Canal bleu',
+  },
+  ru: {
+    region: 'Выбор цвета',
+    reset: 'Сбросить цвет',
+    confirm: 'ОК',
+    hexCode: 'Hex-код цвета',
+    colorMode: 'Цветовой режим',
+    red: 'Красный',
+    redAria: 'Красный канал',
+    green: 'Зелёный',
+    greenAria: 'Зелёный канал',
+    blue: 'Синий',
+    blueAria: 'Синий канал',
+  },
+  ar: {
+    region: 'منتقي الألوان',
+    reset: 'إعادة تعيين اللون',
+    confirm: 'موافق',
+    hexCode: 'رمز اللون Hex',
+    colorMode: 'وضع اللون',
+    red: 'أحمر',
+    redAria: 'قناة الأحمر',
+    green: 'أخضر',
+    greenAria: 'قناة الأخضر',
+    blue: 'أزرق',
+    blueAria: 'قناة الأزرق',
+  },
+}
+
+function resolveColorPickerLabels(language?: string): ColorPickerLabels {
+  const raw = language || (typeof document !== 'undefined' ? document.documentElement.lang : '') || 'zh-CN'
+  if (raw in COLOR_PICKER_LABELS) return COLOR_PICKER_LABELS[raw]
+  const base = raw.split('-')[0]
+  if (base === 'zh') return COLOR_PICKER_LABELS['zh-CN']
+  return COLOR_PICKER_LABELS[base] ?? COLOR_PICKER_LABELS.en
+}
+
 export interface ExcelCircularColorPickerProps {
   initialColor?: string
+  language?: string
   onSelectColor?: (color: string) => void
   onConfirm?: (color: string) => void
   onReset?: () => void
@@ -120,10 +263,12 @@ export interface ExcelCircularColorPickerProps {
 
 export function ExcelCircularColorPicker({
   initialColor = DEFAULT_INITIAL_COLOR,
+  language,
   onSelectColor,
   onConfirm,
   onReset,
 }: ExcelCircularColorPickerProps) {
+  const labels = useMemo(() => resolveColorPickerLabels(language), [language])
   const initialRgb = useMemo(() => {
     return hexToRgb(initialColor) || { r: 112, g: 146, b: 190 }
   }, [initialColor])
@@ -379,7 +524,7 @@ export function ExcelCircularColorPicker({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
       role="region"
-      aria-label="颜色选择器"
+      aria-label={labels.region}
     >
       {/* Top action bar with Reset and Confirm buttons */}
       <div className="excel-color-header">
@@ -389,7 +534,7 @@ export function ExcelCircularColorPicker({
           onClick={() => onReset?.()}
           tabIndex={0}
         >
-          重置颜色
+          {labels.reset}
         </button>
         <button
           type="button"
@@ -397,7 +542,7 @@ export function ExcelCircularColorPicker({
           onClick={() => onConfirm?.(currentHex)}
           tabIndex={0}
         >
-          确定
+          {labels.confirm}
         </button>
       </div>
 
@@ -460,13 +605,13 @@ export function ExcelCircularColorPicker({
               value={hexInput}
               onChange={handleHexChange}
               onBlur={handleHexBlur}
-              aria-label="Hex 颜色代码"
+              aria-label={labels.hexCode}
               spellCheck={false}
             />
           </div>
 
           {/* Mode Selector */}
-          <div className="excel-color-mode-select" title="颜色模式">
+          <div className="excel-color-mode-select" title={labels.colorMode}>
             <span>RGB</span>
             <span className="excel-color-chevron">⌵</span>
           </div>
@@ -481,9 +626,9 @@ export function ExcelCircularColorPicker({
               className="excel-color-channel-input"
               value={rgbState.r}
               onChange={(e) => handleChannelChange('r', e.target.value)}
-              aria-label="红色通道"
+              aria-label={labels.redAria}
             />
-            <label htmlFor={redInputId} className="excel-color-channel-label">红色</label>
+            <label htmlFor={redInputId} className="excel-color-channel-label">{labels.red}</label>
           </div>
 
           {/* Green Channel */}
@@ -496,9 +641,9 @@ export function ExcelCircularColorPicker({
               className="excel-color-channel-input"
               value={rgbState.g}
               onChange={(e) => handleChannelChange('g', e.target.value)}
-              aria-label="绿色通道"
+              aria-label={labels.greenAria}
             />
-            <label htmlFor={greenInputId} className="excel-color-channel-label">绿色</label>
+            <label htmlFor={greenInputId} className="excel-color-channel-label">{labels.green}</label>
           </div>
 
           {/* Blue Channel */}
@@ -511,9 +656,9 @@ export function ExcelCircularColorPicker({
               className="excel-color-channel-input"
               value={rgbState.b}
               onChange={(e) => handleChannelChange('b', e.target.value)}
-              aria-label="蓝色通道"
+              aria-label={labels.blueAria}
             />
-            <label htmlFor={blueInputId} className="excel-color-channel-label">蓝色</label>
+            <label htmlFor={blueInputId} className="excel-color-channel-label">{labels.blue}</label>
           </div>
         </div>
       </div>
@@ -559,6 +704,7 @@ export function mountExcelCircularColorPicker(
   container: HTMLElement,
   options?: {
     initialColor?: string
+    language?: string
     onSelectColor?: (color: string) => void
     onConfirm?: (color: string) => void
     onReset?: () => void
@@ -643,6 +789,7 @@ export function mountExcelCircularColorPicker(
   root.render(
     <ExcelCircularColorPicker
       initialColor={initialColor}
+      language={options?.language}
       onSelectColor={handleSelect}
       onConfirm={handleConfirm}
       onReset={handleReset}

@@ -54,7 +54,7 @@ export function useExcelToolbarColors({
         // caret branch is a no-op, so only write the whole cell when nothing changed.
         if (!excelSelectionUsesFontColor(api, command.target, command.color)) {
           applyExcelFontColorToSelection(api, command.target, command.color)
-          scheduleExcelCanvasRefresh()
+          scheduleExcelCanvasRefresh(api)
         }
         const editorStillActive = syncExcelCellEditorFontColor(
           shell,

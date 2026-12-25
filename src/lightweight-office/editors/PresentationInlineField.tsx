@@ -24,6 +24,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   const [text, setText] = useState('')
   const selection = useRef<InlineSelection | null>(null)
   const draft = useRef('')
+  const inFlightCommitRef = useRef<{ file: PresentationFileSession; promise: Promise<boolean> } | null>(null)
   const suppressStageClickFocusRef = useRef(false)
 
   const editable = useMemo(() => {
@@ -48,13 +49,44 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   }, [])
   useEffect(close, [close, currentSlide, file])
 
+  const hasDraft = useCallback(
+    () => Boolean(
+      inFlightCommitRef.current?.file === file
+      || (selection.current && draft.current !== selection.current.entry.text),
+    ),
+    [file],
+  )
+
   const change = (next: string) => { draft.current = next; setText(next) }
-  const commit = useCallback(() => {
-    const item = selection.current, next = draft.current
+  const commit = useCallback(async (): Promise<boolean> => {
+    const inFlight = inFlightCommitRef.current
+    if (inFlight && inFlight.file === file) {
+      return inFlight.promise
+    }
+    const item = selection.current
+    const next = draft.current
+    if (!item || next === item.entry.text) {
+      close()
+      return true
+    }
+    if (editBusy || loading) return false
     close()
-    if (!item || editBusy || loading || next === item.entry.text) return
-    void executeEditOperation({type: 'updateNodeText', slideIndex: item.slideIndex, nodeId: item.entry.nodeId, text: next})
-  }, [close, editBusy, executeEditOperation, loading])
+    let entry: { file: PresentationFileSession; promise: Promise<boolean> }
+    const promise = executeEditOperation({
+      type: 'updateNodeText',
+      slideIndex: item.slideIndex,
+      nodeId: item.entry.nodeId,
+      text: next,
+    }).then((result) => Boolean(result))
+      .finally(() => {
+        if (inFlightCommitRef.current === entry) {
+          inFlightCommitRef.current = null
+        }
+      })
+    entry = { file, promise }
+    inFlightCommitRef.current = entry
+    return promise
+  }, [close, editBusy, executeEditOperation, file, loading])
 
   const onSlideHostMouseDown = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     if (isPresenting || loading || editBusy) return
@@ -66,8 +98,17 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     const x = (event.clientX - rect.left) * current.slideWidth / rect.width
     const y = (event.clientY - rect.top) * current.slideHeight / rect.height
     const hit = editable().find(({bounds: b}) => x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h)
-    if (!hit) { close(); return }
-    if (selection.current && selection.current.entry.nodeId !== hit.nodeId) commit()
+    if (!hit) { void commit(); return }
+    if (selection.current && selection.current.entry.nodeId !== hit.nodeId) {
+      if (draft.current !== selection.current.entry.text) {
+        // Commit the modified shape first instead of opening a second box on top
+        // of an in-flight reload that would silently drop the second edit.
+        event.preventDefault()
+        void commit()
+        return
+      }
+      close()
+    }
     event.preventDefault()
     suppressStageClickFocusRef.current = true
     const item = {slideIndex: currentSlide, entry: hit}
@@ -84,7 +125,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
       metrics = { left:x*sx, top:y*sy, width:Math.max(1,w*sx), height:Math.max(1,h*sy) }
     }
   }
-  return { text, metrics, change, close, commit, onSlideHostMouseDown, suppressStageClickFocusRef }
+  return { text, metrics, change, close, commit, hasDraft, onSlideHostMouseDown, suppressStageClickFocusRef }
 }
 
 export function PresentationInlineField({ field }: { field: ReturnType<typeof usePresentationInlineField> }) {
@@ -93,10 +134,10 @@ export function PresentationInlineField({ field }: { field: ReturnType<typeof us
   return (
     <div className="presentation-inline-edit" data-testid="presentation-inline-edit" data-presentation-inline-edit style={field.metrics}>
       <textarea autoFocus aria-label={t('presentationViewer.editSlideText')} value={field.text} spellCheck={false}
-        onChange={event => field.change(event.target.value)} onBlur={field.commit}
+        onChange={event => field.change(event.target.value)} onBlur={() => void field.commit()}
         onKeyDown={event => {
           if (event.key === 'Escape') { event.preventDefault(); field.close(); return }
-          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); field.commit(); return }
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void field.commit(); return }
           event.stopPropagation()
         }}
       />

@@ -199,6 +199,9 @@ export function installWordFontPickerSearch(
   // another instance's search UI.
   const decorated = new Set<HTMLElement>()
   const scan = () => {
+    for (const popup of decorated) {
+      if (!popup.isConnected) decorated.delete(popup)
+    }
     document.querySelectorAll<HTMLElement>('.sd-font-combobox__listbox').forEach((popup) => {
       decorateFontPicker(popup, options, termsByFamily, decorated)
     })

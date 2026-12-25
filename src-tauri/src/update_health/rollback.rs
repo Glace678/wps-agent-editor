@@ -244,7 +244,10 @@ pub(super) fn clean_terminal_transaction(paths: &HealthPaths) -> AppResult<()> {
     };
     if matches!(
         state.stage,
-        HealthStage::Finalized | HealthStage::Aborted | HealthStage::RolledBack
+        HealthStage::Finalized
+            | HealthStage::Aborted
+            | HealthStage::RolledBack
+            | HealthStage::RollbackFailed
     ) {
         let guardian_secret = read_guardian_secret(paths)?;
         verify_state_auth(&state, &guardian_secret)?;

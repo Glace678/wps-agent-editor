@@ -479,6 +479,7 @@ pub(super) fn attachment_signature(
     owner: &str,
     message: &ChatMessage,
     maximum_chars: usize,
+    file_fingerprints: &[(u64, u128)],
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(owner.as_bytes());
@@ -491,7 +492,7 @@ pub(super) fn attachment_signature(
     // must not be served to a later larger-budget request.
     digest.update([0]);
     digest.update(maximum_chars.to_le_bytes());
-    for attachment in message.attachments.as_deref().unwrap_or(&[]) {
+    for (index, attachment) in message.attachments.as_deref().unwrap_or(&[]).iter().enumerate() {
         digest.update([0]);
         digest.update(attachment.path.as_bytes());
         digest.update([0]);
@@ -500,6 +501,11 @@ pub(super) fn attachment_signature(
         digest.update(attachment.name.as_bytes());
         digest.update([0]);
         digest.update(attachment.source.as_str().as_bytes());
+        if let Some((len, modified_nanos)) = file_fingerprints.get(index) {
+            digest.update([0]);
+            digest.update(len.to_le_bytes());
+            digest.update(modified_nanos.to_le_bytes());
+        }
     }
     hex::encode(digest.finalize())
 }
@@ -534,7 +540,9 @@ impl AgentRuntime {
         }
 
         // Validate every opaque grant even when rendered content is cached. This
-        // prevents a revoked/cross-window grant from becoming a cache oracle.
+        // prevents a revoked/cross-window grant from becoming a cache oracle, and
+        // captures size + mtime so an edited file never serves stale cached text.
+        let mut file_fingerprints = Vec::with_capacity(attachments.len());
         for attachment in attachments {
             let path = files.access.resolve(
                 owner,
@@ -544,11 +552,19 @@ impl AgentRuntime {
                 Some(false),
             )?;
             ensure_file_can_be_opened(&path)?;
+            let metadata = std::fs::metadata(&path)?;
+            let modified_nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            file_fingerprints.push((metadata.len(), modified_nanos));
         }
 
-        // The effective render budget is part of the cache key so a small-budget
-        // render cannot be reused (and starve) a later larger-budget request.
-        let signature = attachment_signature(owner, message, maximum_chars);
+        // The effective render budget and file size/mtime are part of the cache
+        // key so a small-budget or pre-edit render cannot be served later.
+        let signature = attachment_signature(owner, message, maximum_chars, &file_fingerprints);
         {
             let mut cache = self.attachment_cache.lock();
             if let Some(session) = cache.get_mut(conversation_id) {

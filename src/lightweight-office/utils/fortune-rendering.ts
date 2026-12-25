@@ -32,6 +32,8 @@ const LIGHT_WORKSHEET_BACKGROUND = '#ffffff'
 const DARK_WORKSHEET_BACKGROUND = '#000000'
 const DARK_WORKSHEET_TEXT = '#f5f5f5'
 const DARK_WORKSHEET_GRID = '#2a2a2a'
+// WCAG AA contrast against both #000000 dark canvas and #ffffff light-filled cells.
+const DARK_WORKSHEET_BLACK_BORDER = '#767676'
 export const FORTUNE_FALLBACK_FONT_STACK = '"Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif'
 
 type CanvasDrawMethod = (this: Canvas, ...args: unknown[]) => unknown
@@ -43,6 +45,7 @@ type ConditionalFormatMap = Record<string, ConditionalFormatStyle | undefined>
 type CellPaintState = {
   useDarkDefaultBackground: boolean
   useDarkDefaultText: boolean
+  liftInvisibleBlackText: boolean
 }
 type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
@@ -216,6 +219,16 @@ function isFortuneImplicitFontColor(value: unknown) {
   return color === 'rgb(51,51,51)' || color === 'rgba(51,51,51,1)'
 }
 
+function isPureBlackCanvasColor(value: CanvasRenderingContext2D['fillStyle'] | unknown) {
+  if (typeof value !== 'string') return false
+  const color = normalizedCanvasColor(value)
+  return color === '#000'
+    || color === '#000000'
+    || color === 'black'
+    || color === 'rgb(0,0,0)'
+    || color === 'rgba(0,0,0,1)'
+}
+
 function getCellPaintState(
   canvas: Canvas,
   row: number,
@@ -238,6 +251,8 @@ function getCellPaintState(
     useDarkDefaultBackground,
     useDarkDefaultText:
       useDarkDefaultBackground && !hasAuthoredText && !hasConditionalText,
+    liftInvisibleBlackText:
+      useDarkDefaultBackground && !hasConditionalText && isPureBlackCanvasColor(cell?.fc),
   }
 }
 
@@ -282,8 +297,9 @@ function withDarkCellPaint(
   // cellTextRender. Keep their implicit text readable too.
   context.fillText = function darkDefaultCellFillText(text, x, y, maxWidth) {
     const previousFillStyle = context.fillStyle
-    const replaceDefault = state.useDarkDefaultText
-      && isDefaultCanvasTextColor(previousFillStyle)
+    const replaceDefault = (state.useDarkDefaultText
+      && isDefaultCanvasTextColor(previousFillStyle))
+      || (state.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
     if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
     try {
       if (maxWidth === undefined) originalFillText.call(context, text, x, y)
@@ -310,7 +326,9 @@ function withDarkWorksheetBase(
   draw: () => unknown,
 ) {
   const hadOwnFillRect = Object.prototype.hasOwnProperty.call(context, 'fillRect')
+  const hadOwnStroke = Object.prototype.hasOwnProperty.call(context, 'stroke')
   const originalFillRect = context.fillRect
+  const originalStroke = context.stroke
   const previousGridColor = defaultStyle.strokeStyle
   let paintsWorksheetBase = true
 
@@ -330,6 +348,17 @@ function withDarkWorksheetBase(
       context.fillStyle = previousFillStyle
     }
   }
+  context.stroke = function darkWorksheetBorderStroke(path?: Path2D) {
+    const previousStrokeStyle = context.strokeStyle
+    const liftBlackBorder = isPureBlackCanvasColor(previousStrokeStyle)
+    if (liftBlackBorder) context.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
+    try {
+      if (path === undefined) (originalStroke as (this: CanvasRenderingContext2D) => void).call(context)
+      else (originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(context, path)
+    } finally {
+      if (liftBlackBorder) context.strokeStyle = previousStrokeStyle
+    }
+  } as CanvasRenderingContext2D['stroke']
 
   try {
     return draw()
@@ -337,6 +366,8 @@ function withDarkWorksheetBase(
     defaultStyle.strokeStyle = previousGridColor
     if (hadOwnFillRect) context.fillRect = originalFillRect
     else delete (context as unknown as { fillRect?: CanvasRenderingContext2D['fillRect'] }).fillRect
+    if (hadOwnStroke) context.stroke = originalStroke
+    else delete (context as unknown as { stroke?: CanvasRenderingContext2D['stroke'] }).stroke
   }
 }
 
@@ -622,15 +653,21 @@ function installNativeDarkCanvasRendering() {
       const previousInline = context?.[ACTIVE_INLINE_TEXT]
       if (context && hasInlineRuns) context[ACTIVE_INLINE_TEXT] = true
 
-      const shouldOverrideColor = Boolean(context && state?.useDarkDefaultText)
+      const shouldOverrideColor = Boolean(
+        context && (state?.useDarkDefaultText || state?.liftInvisibleBlackText),
+      )
       const previousFillStyle = shouldOverrideColor ? context!.fillStyle : undefined
-      if (shouldOverrideColor && isDefaultCanvasTextColor(previousFillStyle!)) {
+      const replaceFill = shouldOverrideColor && (
+        (state!.useDarkDefaultText && isDefaultCanvasTextColor(previousFillStyle!))
+        || (state!.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle!))
+      )
+      if (replaceFill) {
         context!.fillStyle = DARK_WORKSHEET_TEXT
       }
       try {
         return originalCellTextRender.apply(this, args)
       } finally {
-        if (shouldOverrideColor) context!.fillStyle = previousFillStyle!
+        if (replaceFill) context!.fillStyle = previousFillStyle!
         if (context && hasInlineRuns) {
           if (previousInline === undefined) delete context[ACTIVE_INLINE_TEXT]
           else context[ACTIVE_INLINE_TEXT] = previousInline

@@ -91,13 +91,15 @@ export function useBinaryDocShortcuts(
           const target = selected.path
           // 图片等文件交给系统默认应用打开
           if (isImageFile(target)) {
-            void desktopApi.files.openExternal(target)
+            await desktopApi.files.openExternal(target)
             return
           }
           // 立即切换文件渲染编辑器，最近文件记录后台完�?
-          void desktopApi.files.open(target)
+          await desktopApi.files.open(target)
           setCurrentFile(target)
-        })()
+        })().catch((error: unknown) => {
+          console.error('Failed to open the selected document', error)
+        })
       },
       print: () => {
         window.print()
@@ -129,6 +131,8 @@ const TOP_BOTTOM_BAR_GAP = 8
 
 const SNAP_DISTANCE = 12
 
+const DRAG_THRESHOLD_PX = 4
+
 interface ShortcutPosition { x: number; y: number }
 
 function readStoredPosition(): ShortcutPosition | null {
@@ -147,7 +151,16 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
   const { t } = useTranslation()
   const [position, setPosition] = useState<ShortcutPosition | null>(readStoredPosition)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
-  const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number; moved: boolean } | null>(null)
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    offsetX: number
+    offsetY: number
+    moved: boolean
+    latestPosition: ShortcutPosition | null
+  } | null>(null)
+  const suppressClickRef = useRef(false)
 
   const clampAndSnap = useCallback((x: number, y: number): ShortcutPosition => {
     const button = buttonRef.current
@@ -171,11 +184,15 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     if (event.button !== 0) return
     const button = event.currentTarget
     const rect = button.getBoundingClientRect()
+    suppressClickRef.current = false
     dragRef.current = {
       pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
       offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top,
       moved: false,
+      latestPosition: position,
     }
     button.setPointerCapture(event.pointerId)
   }
@@ -183,6 +200,9 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
   const handlePointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
+    if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD_PX) {
+      return
+    }
     const parent = buttonRef.current?.parentElement
     if (!parent) return
     const parentRect = parent.getBoundingClientRect()
@@ -191,6 +211,7 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
       event.clientY - parentRect.top - drag.offsetY,
     )
     drag.moved = true
+    drag.latestPosition = next
     setPosition(next)
   }
 
@@ -201,8 +222,11 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
       buttonRef.current.releasePointerCapture(event.pointerId)
     }
     dragRef.current = null
-    if (drag.moved && position) {
-      try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(position)) } catch { /* ignore */ }
+    if (drag.moved) {
+      if (event.type === 'pointerup') suppressClickRef.current = true
+      if (drag.latestPosition) {
+        try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(drag.latestPosition)) } catch { /* ignore */ }
+      }
     }
   }
 
@@ -218,7 +242,11 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
               ? { left: position.x, top: position.y, right: 'auto', bottom: 'auto' }
               : { right: 12, bottom: 48 }}
             onClick={(event) => {
-              if (dragRef.current?.moved) { event.preventDefault(); return }
+              if (suppressClickRef.current) {
+                suppressClickRef.current = false
+                event.preventDefault()
+                return
+              }
               onClick()
             }}
             onPointerDown={handlePointerDown}

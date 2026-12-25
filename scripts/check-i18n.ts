@@ -29,7 +29,10 @@ function checkNativeErrorProducers(directory: string): void {
       checkNativeErrorProducers(path)
     } else if (entry.name.endsWith('.rs') && entry.name !== 'tests.rs') {
       const source = readFileSync(path, 'utf8')
-      assert(!/AppError::new\(\s*"[\w-]+"/.test(source), 'Use an error::codes constant in ' + path)
+      assert(
+        !/\b(?:AppError::new|app_error)\(\s*"[\w-]+"/.test(source),
+        'Use an error::codes constant in ' + path,
+      )
     }
   }
 }
@@ -271,7 +274,8 @@ const englishKeys = [...english.keys()].sort()
 // 884 -> 886: wps_05 added menu.pasteHint and bottomPanel.problemsLoadFailed.
 // 886 -> 888: localized provider timeout and agent collaboration errors.
 // 888 -> 889: surface state-recovery notices to the desktop shell.
-assert(englishKeys.length === 889, `Expected 889 translation keys, received ${englishKeys.length}.`)
+// 889 -> 890: register `errors.conversion-failed` in codes::ALL and all 9 locales.
+assert(englishKeys.length === 890, `Expected 890 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

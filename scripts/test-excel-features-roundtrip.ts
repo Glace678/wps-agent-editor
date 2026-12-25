@@ -3,9 +3,11 @@ import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   csvBufferToSheets,
+  sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
 const PNG_1X1_BASE64 =
@@ -52,6 +54,17 @@ function buildSourceWorkbook(): Promise<ExcelJS.Buffer> {
     formulae: [1, 10],
   })
 
+  // Merged cells, autoFilter, data validation, and CF operators.
+  worksheet.mergeCells('F1:H2')
+  worksheet.getCell('F1').value = 'MERGED'
+  worksheet.autoFilter = 'A1:C5'
+  ;(worksheet as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations.add('D1:D2', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"yes,no"'],
+  })
   worksheet.addConditionalFormatting({
     ref: 'C3:C10',
     rules: [{
@@ -67,6 +80,21 @@ function buildSourceWorkbook(): Promise<ExcelJS.Buffer> {
           fgColor: { argb: 'FFFFC7CE' },
         },
       },
+    }],
+  })
+  worksheet.addConditionalFormatting({
+    ref: 'C11:C12',
+    rules: [{
+      type: 'cellIs',
+      operator: 'notEqual',
+      priority: 4,
+      formulae: [0],
+      style: { font: { color: { argb: 'FF112233' } } },
+    } as unknown as ExcelJS.ConditionalFormattingRule, {
+      type: 'expression',
+      priority: 5,
+      formulae: ['C11>10'],
+      style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEFFEE' } } },
     }],
   })
   worksheet.addConditionalFormatting({
@@ -136,31 +164,72 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.match(image.src, /^data:image\/png;base64,/)
   assert.ok(image.width > 0 && image.height > 0)
 
-  // Data validation.
+  // Merged cells: config.merge + v.mc on anchor and covered cells.
+  assert.deepEqual(sheet.config?.merge?.['0_5'], { r: 0, c: 5, rs: 2, cs: 3 })
+  const mergeAnchor = sheet.celldata?.find((cell) => cell.r === 0 && cell.c === 5)
+  assert.deepEqual(mergeAnchor?.v?.mc, { r: 0, c: 5, rs: 2, cs: 3 })
+  const mergeCovered = sheet.celldata?.find((cell) => cell.r === 1 && cell.c === 7)
+  assert.deepEqual(mergeCovered?.v?.mc, { r: 0, c: 5 })
+
+  // AutoFilter imported into filter_select.
+  assert.deepEqual(sheet.filter_select, { row: [0, 4], column: [0, 2] })
+
+  // Data validation (including non-aliased entries across ranges and space-separated multi-range import).
   assert.equal(sheet.dataVerification?.['2_0']?.type, 'dropdown')
   assert.equal(sheet.dataVerification?.['2_0']?.value1, 'x,y,z')
   assert.equal(sheet.dataVerification?.['2_1']?.type, 'number_integer')
   assert.equal(sheet.dataVerification?.['2_1']?.type2, 'between')
   assert.equal(sheet.dataVerification?.['2_1']?.value1, '1')
   assert.equal(sheet.dataVerification?.['2_1']?.value2, '10')
+  assert.equal(sheet.dataVerification?.['0_3']?.value1, 'yes,no')
+  assert.equal(sheet.dataVerification?.['1_3']?.value1, 'yes,no')
+  assert.notEqual(sheet.dataVerification?.['0_3'], sheet.dataVerification?.['1_3'])
 
-  // Conditional formatting.
+  const multiRangeDv = collectFortuneDataVerification({
+    dataValidations: {
+      model: {
+        'D1:D2 F3': { type: 'list', formulae: ['"yes,no"'] },
+      },
+    },
+  } as unknown as ExcelJS.Worksheet)
+  assert.equal(multiRangeDv?.['0_3']?.value1, 'yes,no')
+  assert.equal(multiRangeDv?.['1_3']?.value1, 'yes,no')
+  assert.equal(multiRangeDv?.['2_5']?.value1, 'yes,no')
+  assert.notEqual(multiRangeDv?.['0_3'], multiRangeDv?.['2_5'])
+
+  // Conditional formatting uses Fortune's live schema (`type: 'default'` + plain string/null format).
   const rules = sheet.luckysheet_conditionformat_save
-  assert.ok(rules && rules.length >= 3)
+  assert.ok(rules && rules.length >= 5)
   const generic = rules.find(
     (rule) => (rule as { conditionName?: string }).conditionName === 'greaterThan',
   ) as {
+    type?: string
     conditionValue: string[]
     format: {
-      textColor: { check: boolean; color: string }
-      cellColor: { check: boolean; color: string }
+      textColor: string | null
+      cellColor: string | null
     }
   } | undefined
   assert.ok(generic)
+  assert.equal(generic.type, 'default')
   assert.deepEqual(generic.conditionValue, ['5'])
-  assert.equal(generic.format.textColor.check, true)
-  assert.equal(generic.format.textColor.color, '#AA0000')
-  assert.equal(generic.format.cellColor.color, '#FFC7CE')
+  assert.equal(generic.format.textColor, '#AA0000')
+  assert.equal(generic.format.cellColor, '#FFC7CE')
+
+  const notEqRule = rules.find(
+    (rule) => (rule as { conditionName?: string }).conditionName === 'notEqual',
+  ) as { type?: string; format?: { textColor: string | null; cellColor: string | null } } | undefined
+  assert.ok(notEqRule)
+  assert.equal(notEqRule.type, 'default')
+  assert.equal(notEqRule.format?.textColor, '#112233')
+  assert.equal(notEqRule.format?.cellColor, null)
+
+  const formulaRule = rules.find(
+    (rule) => (rule as { conditionName?: string }).conditionName === 'formula',
+  ) as { type?: string; conditionValue?: string[] } | undefined
+  assert.ok(formulaRule)
+  assert.equal(formulaRule.type, 'default')
+  assert.deepEqual(formulaRule.conditionValue, ['C11>10'])
 
   const gradation = rules.find(
     (rule) => (rule as { type?: string }).type === 'colorGradation',
@@ -206,7 +275,62 @@ async function assertExported(): Promise<void> {
           style: 1,
           range: [{ row: [2, 3], column: [2, 3] }],
         },
+        // Partial border types must NOT bleed into border-all.
+        {
+          rangeType: 'range',
+          borderType: 'border-top',
+          color: '#FF0000',
+          style: 1,
+          range: [{ row: [5, 6], column: [0, 1] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-outside',
+          color: '#0000FF',
+          style: 8,
+          range: [{ row: [8, 9], column: [0, 1] }],
+        },
+        // border-inside must preserve pre-existing outer borders on the range.
+        {
+          rangeType: 'range',
+          borderType: 'border-inside',
+          color: '#00AA00',
+          style: 1,
+          range: [{ row: [8, 9], column: [0, 1] }],
+        },
+        // border-none with missing/0 style must still clear borders.
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          color: '#111111',
+          style: 1,
+          range: [{ row: [11, 11], column: [0, 0] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-none',
+          range: [{ row: [11, 11], column: [0, 0] }],
+        },
+        // Cell-form explicit null clears only that side.
+        {
+          rangeType: 'cell',
+          value: {
+            row_index: 2,
+            col_index: 2,
+            b: null,
+          },
+        },
       ],
+      // Native Fortune UI hideSelected writes `0` (not `1`) for hidden rows/columns;
+      // also exercise hiding a bare empty row (row 12) with no custom height or cell value.
+      rowhidden: { '11': 0 },
+      colhidden: { '8': 0 },
+    },
+    filter_select: { row: [0, 5], column: [0, 3] },
+    frozen: { type: 'row' } as Sheet['frozen'],
+    hyperlink: {
+      '4_0': { linkType: 'webpage', linkAddress: 'https://example.test/inline' },
+      '4_1': { linkType: 'webpage', linkAddress: 'https://example.test/linkonly' },
     },
     celldata: [
       { r: 0, c: 0, v: { v: 'BORDER', m: 'BORDER' } },
@@ -221,6 +345,11 @@ async function assertExported(): Promise<void> {
           value: 'fortune comment',
           isShow: false,
         } },
+      },
+      {
+        r: 4,
+        c: 0,
+        v: { ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'RichLink' }] } },
       },
     ],
     images: [{
@@ -242,15 +371,54 @@ async function assertExported(): Promise<void> {
         prohibitInput: true,
         hintShow: false,
       },
+      '2_1': {
+        type: 'dropdown',
+        type2: 0,
+        value1: 'Q1',
+        value2: '',
+      },
+      '2_2': {
+        type: 'dropdown',
+        type2: 0,
+        value1: 'Sheet2!$A$1:$A$5',
+        value2: '',
+      },
+      '2_3': {
+        type: 'number_decimal',
+        type2: 'moreThanThe',
+        value1: '1.5',
+        value2: '',
+      },
     },
     luckysheet_conditionformat_save: [
       {
+        type: 'default',
         conditionName: 'greaterThan',
         conditionValue: ['9'],
         cellrange: [{ row: [1, 4], column: [1, 2] }],
         format: {
-          textColor: { check: true, color: '#AA0000' },
-          cellColor: { check: true, color: '#FFC7CE' },
+          textColor: '#AA0000',
+          cellColor: '#FFC7CE',
+        },
+      },
+      {
+        type: 'default',
+        conditionName: 'notEqual',
+        conditionValue: ['0'],
+        cellrange: [{ row: [1, 2], column: [4, 4] }],
+        format: {
+          textColor: { check: true, color: '#224466' },
+          cellColor: { check: false, color: '#FFC7CE' },
+        },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['E1>100'],
+        cellrange: [{ row: [3, 4], column: [4, 4] }],
+        format: {
+          textColor: null,
+          cellColor: '#EEFFEE',
         },
       },
       {
@@ -273,12 +441,39 @@ async function assertExported(): Promise<void> {
   assert.equal(a1.border?.bottom?.style, 'double')
   assert.equal(a1.border?.right?.style, 'medium')
 
-  // Range entry materialized per cell with the gray thin line.
+  // Range entry materialized per cell with the gray thin line, and C3 bottom cleared.
   const c3 = worksheet.getCell('C3')
   assert.equal(c3.border?.top?.style, 'thin')
   assert.equal(c3.border?.top?.color?.argb, 'FF808080')
+  assert.equal(c3.border?.bottom, undefined)
   const d4 = worksheet.getCell('D4')
   assert.equal(d4.border?.right?.style, 'thin')
+
+  // Partial border types: border-top only on top edge of A6:B7.
+  assert.equal(worksheet.getCell('A6').border?.top?.style, 'thin')
+  assert.equal(worksheet.getCell('A6').border?.bottom, undefined)
+  // Native Fortune UI hideSelected (`0`) must export hidden rows (including bare empty rows) & columns.
+  assert.equal(worksheet.getRow(12).hidden, true)
+  assert.equal(worksheet.getColumn(9).hidden, true)
+  assert.equal(worksheet.getCell('A6').border?.left, undefined)
+  assert.equal(worksheet.getCell('A7').border?.top, undefined)
+  // border-outside + border-inside keep BOTH outer medium blue and inner thin green.
+  assert.equal(worksheet.getCell('A9').border?.top?.style, 'medium')
+  assert.equal(worksheet.getCell('A9').border?.top?.color?.argb, 'FF0000FF')
+  assert.equal(worksheet.getCell('A9').border?.bottom?.style, 'thin')
+  assert.equal(worksheet.getCell('A9').border?.bottom?.color?.argb, 'FF00AA00')
+  // border-none without style cleared A12 completely.
+  assert.equal(worksheet.getCell('A12').border?.top, undefined)
+  assert.equal(worksheet.getCell('A12').border?.left, undefined)
+
+  // AutoFilter, freeze without range, and inlineStr/link-only hyperlinks.
+  assert.equal(worksheet.autoFilter, 'A1:D6')
+  const frozenNoRange = worksheet.views.find((v) => v.state === 'frozen')
+  assert.ok(frozenNoRange && 'ySplit' in frozenNoRange && 'xSplit' in frozenNoRange)
+  assert.equal(frozenNoRange.ySplit, 1)
+  assert.equal(frozenNoRange.xSplit, 0)
+  assert.deepEqual(worksheet.getCell('A5').value, { text: 'RichLink', hyperlink: 'https://example.test/inline' })
+  assert.deepEqual(worksheet.getCell('B5').value, { text: 'https://example.test/linkonly', hyperlink: 'https://example.test/linkonly' })
 
   // Comment, image and data validation.
   const a2 = worksheet.getCell('A2')
@@ -292,26 +487,59 @@ async function assertExported(): Promise<void> {
     [[180, 39, 40, 20]])
 
   const dvModel = (worksheet as unknown as {
-    dataValidations: { model: Record<string, { type: string; formulae: string[] }> }
+    dataValidations: { model: Record<string, { type: string; operator?: string; formulae: unknown[] }> }
   }).dataValidations.model
   const dv = dvModel.A3
   assert.equal(dv?.type, 'list')
   assert.deepEqual(dv.formulae, ['"a,b,c"'])
+  // Literal single item "Q1" must stay quoted; cross-sheet ref passes through unquoted.
+  assert.deepEqual(dvModel.B3?.formulae, ['"Q1"'])
+  assert.deepEqual(dvModel.C3?.formulae, ['Sheet2!$A$1:$A$5'])
+  // number_decimal exports as decimal; single-operand omits trailing empty formula2.
+  assert.equal(dvModel.D3?.type, 'decimal')
+  assert.equal(dvModel.D3?.operator, 'greaterThan')
+  assert.equal(dvModel.D3?.formulae.length, 1)
 
-  // Conditional formatting.
+  // Conditional formatting (live string format, legacy format, notEqual, expression, dataBar).
   const cfEntries = (worksheet as unknown as {
-    conditionalFormattings: Array<{ ref: string; rules: Array<{ type: string }> }>
+    conditionalFormattings: Array<{
+      ref: string
+      rules: Array<{ type: string; operator?: string; style?: { font?: { color?: { argb?: string } } } }>
+    }>
   }).conditionalFormattings
-  const types = cfEntries.flatMap((cf) => cf.rules.map((rule) => rule.type))
-  assert.ok(types.includes('cellIs'))
-  assert.ok(types.includes('dataBar'))
+  const allRules = cfEntries.flatMap((cf) => cf.rules)
+  const gtRule = allRules.find((rule) => rule.type === 'cellIs' && rule.operator === 'greaterThan')
+  assert.equal(gtRule?.style?.font?.color?.argb, 'FFAA0000')
+  const neRule = allRules.find((rule) => rule.type === 'cellIs' && rule.operator === 'notEqual')
+  assert.equal(neRule?.style?.font?.color?.argb, 'FF224466')
+  assert.ok(allRules.some((rule) => rule.type === 'expression'))
+  assert.ok(allRules.some((rule) => rule.type === 'dataBar'))
 }
 
 async function assertStrictFormatAndCellValues() {
-  const bytes = new TextEncoder().encode('PK Label,value\nWork,42').buffer
+  const bytes = new TextEncoder().encode('PK Label,value\nWork,42\n12" pipe,TRUE\nflag,FALSE').buffer
   await assert.rejects(xlsxBufferToSheets(bytes))
   const csv = csvBufferToSheets(bytes)
   assert.equal(csv[0].celldata?.find(({ r, c }) => r === 1 && c === 1)?.v?.v, 42)
+  assert.equal(csv[0].celldata?.find(({ r, c }) => r === 2 && c === 0)?.v?.v, '12" pipe')
+  assert.equal(csv[0].celldata?.find(({ r, c }) => r === 2 && c === 1)?.v?.v, true)
+  assert.equal(csv[0].celldata?.find(({ r, c }) => r === 3 && c === 1)?.v?.v, false)
+
+  // inlineStr cells without m/v must still serialize to CSV.
+  const richCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
+    name: 'S1',
+    id: 's1',
+    celldata: [{ r: 0, c: 0, v: { ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'Hello ' }, { v: 'CSV' }] } } }],
+  }]))
+  assert.equal(richCsv, 'Hello CSV')
+
+  // Sparse sheet with data at A120 must size from rowCount (120 + 49), not actualRowCount (1).
+  const sparseOk = new ExcelJS.Workbook()
+  sparseOk.addWorksheet('Sparse').getCell('A120').value = 'far down'
+  const [sparseSheet] = await xlsxBufferToSheets(
+    Uint8Array.from(new Uint8Array(await sparseOk.xlsx.writeBuffer())).buffer,
+  )
+  assert.ok((sparseSheet.row ?? 0) >= 169)
 
   // A normal workbook with a single off-screen value can have very few
   // stored cells but still exceed the editor's dense layout budget.
@@ -351,6 +579,10 @@ async function assertStrictFormatAndCellValues() {
     const dateFormula = sheets[0].celldata?.find(({ r, c }) => r === 1 && c === 0)?.v
     assert.equal(dateFormula?.f, '=A1')
     assert.equal(dateFormula?.ct?.t, 'd')
+    // Formula error cells must display the error code, never "[object Object]".
+    const divZeroCell = sheets[0].celldata?.find(({ r, c }) => r === 3 && c === 0)?.v
+    assert.equal(divZeroCell?.v, '#DIV/0!')
+    assert.equal(divZeroCell?.m, '#DIV/0!')
 
     // Saving in another time zone must write the exact same Excel wall time.
     process.env.TZ = 'Asia/Shanghai'

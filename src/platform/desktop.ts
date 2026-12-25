@@ -141,11 +141,11 @@ function sessionState(value: unknown): FileSessionState {
       ? null
       : grantedPath(candidate, capability).path
   )
-  const grantedPaths = (candidate: unknown, capability: string): string[] => {
+  const grantedPaths = (candidate: unknown, capability: string, use: GrantUse = 'browse'): string[] => {
     if (!Array.isArray(candidate)) {
       throw new AppError({ code: 'invalid-response', message: `${capability} returned invalid data` })
     }
-    return candidate.map((entry) => grantedPath(entry, capability).path)
+    return candidate.map((entry) => grantedPath(entry, capability, use).path)
   }
   const activeFile = value.activeFile
   if (activeFile !== null && activeFile !== undefined && typeof activeFile !== 'string') {
@@ -158,7 +158,7 @@ function sessionState(value: unknown): FileSessionState {
       value.recentDirectories,
       'files.loadSession.recentDirectories',
     ),
-    openFiles: grantedPaths(value.openFiles, 'files.loadSession.openFiles'),
+    openFiles: grantedPaths(value.openFiles, 'files.loadSession.openFiles', 'document'),
     activeFile: typeof activeFile === 'string' ? activeFile : null,
   }
 }

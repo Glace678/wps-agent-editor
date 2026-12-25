@@ -54,7 +54,7 @@ pub(super) fn spawn_output_reader(
                         json!({ "event": "error", "messageKey": "debugger.outputLimit" }),
                     );
                     if !session.stopping.swap(true, Ordering::SeqCst) {
-                        reaper::terminate_process_tree_sync(Some(session.pid));
+                        let _ = terminate_child(&session);
                     }
                     break;
                 }
@@ -81,17 +81,13 @@ pub(super) fn spawn_child_monitor(session: Arc<DebugSession>) {
     if let Err(spawn_error) = std::thread::Builder::new()
         .name(format!("debug-monitor-{session_id}"))
         .spawn(move || loop {
-            // See the inspector thread's reap site: stop sibling signaling
-            // before the kernel can recycle the PID (wps_02 D-11).
-            session.stopping.store(true, Ordering::SeqCst);
-            match session.child.lock().try_wait() {
-                Ok(Some(status)) => {
-                    emit_exit_once(&session, status.code());
+            match try_reap_child(&session) {
+                Ok(Some(code)) => {
+                    emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
                 }
                 Ok(None) => {
-                    session.stopping.store(false, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(error) => {
@@ -115,15 +111,14 @@ pub(super) fn spawn_child_monitor(session: Arc<DebugSession>) {
                     &session,
                     json!({ "event": "error", "messageKey": "debugger.sessionExpired" }),
                 );
-                if !session.stopping.swap(true, Ordering::SeqCst) {
-                    reaper::terminate_process_tree_sync(Some(session.pid));
-                    if let Err(error) = session.child.lock().kill() {
-                        log::debug!(
-                            "kill after debug session expiry failed for session {}: {error}",
-                            session.id
-                        );
-                    }
-                }
+                let code = if !session.stopping.swap(true, Ordering::SeqCst) {
+                    terminate_child(&session)
+                } else {
+                    try_reap_child(&session).ok().flatten().flatten()
+                };
+                emit_exit_once(&session, code);
+                remove_session(&session);
+                return;
             }
         })
     {
@@ -208,7 +203,7 @@ pub(super) fn remove_session(session: &DebugSession) {
     let mut active = sessions().lock();
     if active
         .get(&key)
-        .is_some_and(|candidate| candidate.id == session.id)
+        .is_some_and(|candidate| std::ptr::eq(Arc::as_ptr(candidate), session))
     {
         active.remove(&key);
     }

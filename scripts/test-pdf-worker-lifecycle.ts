@@ -1,5 +1,6 @@
 import { PDF_MESSAGES, pdfMessage, type PdfMessageKey } from '../src/lightweight-office/pdf/pdf-messages'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { mock } from 'node:test'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
@@ -12,6 +13,11 @@ import type {
   PdfWorkerResponse,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import { renderLineSpansHtml, rgbCssToHex } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
+import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
+import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
+import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinates'
+import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
@@ -151,10 +157,12 @@ async function readTimeoutKeepsAllPostedEditResults(): Promise<void> {
   try {
     const eventOrder: string[] = []
     let latestDirty = false
-    client.onDegraded(() => eventOrder.push('degraded'))
+    const lateTypes: string[] = []
+    client.onDegraded((fatal) => eventOrder.push(fatal ? 'fatal' : 'degraded'))
     client.onRecovered(() => eventOrder.push('recovered'))
-    client.onLateMutation(({ requestId, result }) => {
+    client.onLateMutation(({ requestId, type, result }) => {
       latestDirty = result.dirty
+      lateTypes.push(type)
       eventOrder.push(requestId)
     })
     const rejected = Promise.all([
@@ -176,7 +184,9 @@ async function readTimeoutKeepsAllPostedEditResults(): Promise<void> {
     assert.equal(client.isDegraded, true)
     worker.reply(moved, pendingResult(true, [{ ...annotation, rect: { ...rect, y: 0.4 } }]))
     assert.deepEqual(eventOrder, ['degraded', inserted.requestId, moved.requestId, 'recovered'])
+    assert.deepEqual(lateTypes, ['upsertText', 'updateGeometry'])
     assert.equal(client.isDegraded, false)
+    assert.equal(client.isFatal, false)
     assert.equal(client.hasUnsettledEdits, false)
     assert.equal(latestDirty, true)
     const save = client.save()
@@ -268,6 +278,111 @@ assert.equal(pdfMessage('pt-BR', 'conflict'), PDF_MESSAGES.pt.conflict)
 assert.equal(pdfMessage('zh-CN', 'conflict'), PDF_MESSAGES.zh.conflict)
 assert.equal(pdfMessage('unsupported', 'conflict'), PDF_MESSAGES.en.conflict)
 
+async function workerCrashAndEscalationAreFatal(): Promise<void> {
+  // 1. Worker error event notifies degraded listeners as fatal and preserves uncertainEdits.
+  const crashClient = new MuPdfWorkerClient('crash-doc')
+  const crashWorker = workerFor(crashClient)
+  try {
+    const flags: boolean[] = []
+    crashClient.onDegraded((fatal) => flags.push(fatal))
+    const pendingEdit = assert.rejects(crashClient.upsertText(annotation), matchesCode('pdf-worker-crashed'))
+    crashWorker.dispatchEvent(new Event('error'))
+    await deadline(pendingEdit, 'worker crash rejection')
+    assert.deepEqual(flags, [true])
+    assert.equal(crashClient.isDegraded, true)
+    assert.equal(crashClient.isFatal, true)
+    assert.equal(crashClient.hasUnsettledEdits, true)
+    await assert.rejects(crashClient.save(), matchesCode('pdf-worker-crashed'))
+  } finally {
+    crashClient.dispose()
+  }
+
+  // 2. A recoverable timeout followed by a corrupted worker message escalates to fatal.
+  const escClient = new MuPdfWorkerClient('escalate-doc')
+  const escWorker = workerFor(escClient)
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const flags: boolean[] = []
+    escClient.onDegraded((fatal) => flags.push(fatal))
+    const timedOut = assert.rejects(escClient.upsertText(annotation), matchesCode('request-timeout'))
+    mock.timers.tick(120_000)
+    await timedOut
+    assert.deepEqual(flags, [false])
+    assert.equal(escClient.isFatal, false)
+    // Reply with an invalid color payload to trigger handleMessageError during recoverable timeout.
+    escWorker.reply(escWorker.requestAt(0), pendingResult(true, [{ ...annotation, color: '"><img src=x onerror=alert(1)>' }]))
+    assert.deepEqual(flags, [false, true])
+    assert.equal(escClient.isFatal, true)
+    assert.equal(escClient.hasUnsettledEdits, true)
+  } finally {
+    escClient.dispose()
+    mock.timers.reset()
+  }
+}
+
+async function xssSanitizationGeometryAndHeaders(): Promise<void> {
+  // P0-1: rgbCssToHex & renderLineSpansHtml never emit raw HTML or attribute breakout even on hostile fallback colors.
+  assert.equal(rgbCssToHex(undefined, '"><img src=x onerror=alert(1)>'), '#000000')
+  assert.equal(rgbCssToHex('javascript:alert(1)', 'not-a-color'), '#000000')
+  assert.equal(rgbCssToHex('rgb(15, 108, 189)', '#000000'), '#0f6cbd')
+  const hostileHtml = renderLineSpansHtml({
+    ...annotation,
+    color: '"><img src=x onerror=alert(1)>',
+    lineSpans: [[{ text: '<b>safe</b>', bold: true }]],
+  })
+  assert.doesNotMatch(hostileHtml, /<img/i)
+  assert.doesNotMatch(hostileHtml, /onerror/i)
+  assert.match(hostileHtml, /color:#000000/)
+  assert.match(hostileHtml, /&lt;b&gt;safe&lt;\/b&gt;/)
+
+  // P1-4: Canonical resize handles map accurately into view directions for all 4 rotations.
+  assert.equal(rotateResizeCorner('e', 0), 'e')
+  assert.equal(rotateResizeCorner('e', 90), 's')
+  assert.equal(rotateResizeCorner('s', 90), 'w')
+  assert.equal(rotateResizeCorner('nw', 90), 'ne')
+  assert.equal(rotateResizeCorner('nw', 180), 'se')
+  assert.equal(rotateResizeCorner('nw', 270), 'sw')
+  assert.equal(rotateResizeCorner('se', 270), 'ne')
+
+  // P2-3: WebP VP8L and VP8 signature validation rejects malformed chunks.
+  const validVp8l = new Uint8Array(25)
+  validVp8l.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c], 0)
+  validVp8l[20] = 0x2f
+  validVp8l[21] = 15 // width = 16
+  validVp8l[22] = 0xc0 // height low bits = 3 -> height = 4
+  assert.deepEqual(readImageHeaderDimensions(validVp8l, 'image/webp'), { width: 16, height: 4 })
+  const badVp8l = validVp8l.slice()
+  badVp8l[20] = 0x00
+  assert.equal(readImageHeaderDimensions(badVp8l, 'image/webp'), null)
+
+  const validVp8 = new Uint8Array(30)
+  validVp8.set([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20], 0)
+  validVp8[20] = 0x00 // keyframe bit 0 = 0
+  validVp8.set([0x9d, 0x01, 0x2a], 23)
+  validVp8[26] = 32; validVp8[27] = 0 // width = 32
+  validVp8[28] = 24; validVp8[29] = 0 // height = 24
+  assert.deepEqual(readImageHeaderDimensions(validVp8, 'image/webp'), { width: 32, height: 24 })
+  const badVp8 = validVp8.slice()
+  badVp8[23] = 0x00
+  assert.equal(readImageHeaderDimensions(badVp8, 'image/webp'), null)
+
+  // P2-2: Tall image aspect ratio is preserved when height clamps to 0.8.
+  const tallPng = new Uint8Array(24)
+  tallPng.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82], 0)
+  const tallView = new DataView(tallPng.buffer)
+  tallView.setUint32(16, 200)
+  tallView.setUint32(20, 2000)
+  const prepared = await preparePdfImage(
+    new File([tallPng], 'tall.png', { type: 'image/png' }),
+    'en',
+    { pageIndex: 0, width: 800, height: 800, rotation: 0 },
+    () => true,
+  )
+  assert.ok(prepared)
+  assert.equal(prepared.record.rect.height, 0.8)
+  assert.ok(Math.abs(prepared.record.rect.width - 0.08) < 1e-6, `expected proportional width 0.08, got ${prepared.record.rect.width}`)
+}
+
 async function productionWorkerRoundTrip(): Promise<void> {
   const module = await import('mupdf')
   const fixturePassword = crypto.randomUUID()
@@ -298,8 +413,10 @@ async function productionWorkerRoundTrip(): Promise<void> {
   )
   const scope = new EventTarget()
   let acknowledgeClose: ((response: PdfWorkerResponse) => void) | undefined
+  let lastTransferCount = 0
   Object.assign(scope, {
     postMessage(response: PdfWorkerResponse, options: { transfer: Transferable[] }) {
+      lastTransferCount = options?.transfer?.length ?? 0
       const reply = structuredClone(response, options)
       if (acknowledgeClose) acknowledgeClose(reply)
       else WorkerPort.latest?.respond(reply)
@@ -374,6 +491,235 @@ async function productionWorkerRoundTrip(): Promise<void> {
     const unlockedPage = await deadline(client.render(0, 150, 0), 'render after authenticating')
     assert.equal(unlockedPage.width, 150)
     assert.equal(unlockedPage.height, 200)
+
+    // P0-1: Malicious WAE payload with XSS color & malformed lineSpans is sanitized on open.
+    const hostilePdf = withPdfHandles((own) => {
+      const pdf = own(new module.PDFDocument())
+      const page = own(pdf.addPage([0, 0, 300, 400], 0, {}, ''))
+      pdf.insertPage(-1, page)
+      const livePage = own(pdf.loadPage(0))
+      const annot = own(livePage.createAnnotation('FreeText'))
+      const id = '11111111-1111-4111-8111-111111111111'
+      annot.setName(`WAE:${id}`)
+      annot.setRect([20, 20, 180, 60])
+      annot.setContents('Safe text')
+      annot.update()
+      const meta = own(pdf.newDictionary())
+      meta.put('Version', own(pdf.newInteger(1)))
+      meta.put('Kind', own(pdf.newName('Text')))
+      meta.put('Payload', own(pdf.newString(JSON.stringify({
+        id,
+        rect: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        color: '"><img src=x onerror=alert(1)>',
+        lineSpans: ['malformed-row'],
+      }))))
+      own(annot.getObject()).put('WAE', meta)
+      // Spoofed well-formed lineSpans whose text disagrees with Contents must also be dropped.
+      const spoofed = own(livePage.createAnnotation('FreeText'))
+      const spoofId = '22222222-2222-4222-8222-222222222222'
+      spoofed.setName(`WAE:${spoofId}`)
+      spoofed.setRect([20, 80, 180, 120])
+      spoofed.setContents('Authentic visible text')
+      spoofed.update()
+      const spoofMeta = own(pdf.newDictionary())
+      spoofMeta.put('Version', own(pdf.newInteger(1)))
+      spoofMeta.put('Kind', own(pdf.newName('Text')))
+      spoofMeta.put('Payload', own(pdf.newString(JSON.stringify({
+        id: spoofId,
+        rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.1 },
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        color: '#111111',
+        lineSpans: [[{ text: 'Spoofed hidden payload', bold: true }]],
+      }))))
+      own(spoofed.getObject()).put('WAE', spoofMeta)
+      return Uint8Array.from(own(pdf.saveToBuffer('')).asUint8Array()).buffer
+    })
+    const openedHostile = await deadline(client.open(hostilePdf), 'open hostile WAE PDF')
+    assert.equal(openedHostile.annotations.length, 2)
+    assert.equal(openedHostile.annotations[0]?.type === 'text' && openedHostile.annotations[0].color, '#000000')
+    assert.equal(openedHostile.annotations[0]?.type === 'text' && openedHostile.annotations[0].lineSpans, undefined)
+    assert.equal(openedHostile.annotations[1]?.type === 'text' && openedHostile.annotations[1].text, 'Authentic visible text')
+    assert.equal(openedHostile.annotations[1]?.type === 'text' && openedHostile.annotations[1].lineSpans, undefined)
+
+    // Phase 3 live QA regression: enlarging font size on a short FreeText box auto-expands height and never emits a blank appearance.
+    await deadline(client.open(makePdf()), 'open blank PDF for short FreeText height growth')
+    const shortBoxId = crypto.randomUUID()
+    const shortCommitted = await deadline(client.upsertText({
+      id: shortBoxId,
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.6, height: 0.035 }, // 14pt tall on 400pt page (< 16pt font + padding)
+      text: 'Visible Expanded Box',
+      font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 16,
+      underline: false,
+      color: '#000000',
+    }), 'commit short FreeText box with 16pt font')
+    assert.ok(shortCommitted.annotations[0]!.rect.height > 0.035, 'expected short FreeText box height to auto-expand for 16pt font')
+    const shortSaved = await deadline(client.save(), 'save expanded short FreeText box')
+    const shortAppearanceText = withPdfHandles((own) => {
+      const doc = own(new module.PDFDocument(new Uint8Array(shortSaved.data)))
+      const page = own(doc.loadPage(0))
+      const annots = page.getAnnotations()
+      try {
+        const list = own(annots[0].toDisplayList())
+        const stext = own(list.toStructuredText({}))
+        return stext.asText()
+      } finally {
+        for (const a of annots) a.destroy()
+      }
+    })
+    assert.ok(shortAppearanceText.includes('Visible Expanded Box'), `expected non-blank appearance, got: ${JSON.stringify(shortAppearanceText)}`)
+
+    // Phase 3 live QA regression: multi-column MuPDF text blocks infer alignment independently per split group.
+    const splitColumns = textParagraphs([
+      { text: '400549: mov %rax,(%rbx)', x: 0.46, y: 0.18, width: 0.22, height: 0.02, fontFamily: 'Courier', fontSize: 13, baseline: 10 },
+      { text: '987.65', x: 0.85, y: 0.18, width: 0.06, height: 0.02, fontFamily: 'Helvetica', fontSize: 14, baseline: 11 },
+    ], 842, 920)
+    assert.equal(splitColumns.length, 2)
+    assert.equal(splitColumns[0]!.align, 'left')
+    assert.equal(splitColumns[1]!.align, 'right')
+
+    // P1-3: Large multi-line styled paragraph (>250 JSON keys previously) survives commit + save + reopen.
+    await deadline(client.open(makePdf()), 'open blank PDF for styled paragraph')
+    const manyLineSpans = Array.from({ length: 15 }, (_, lineIdx) => ([
+      { text: '•', color: '#222222', bold: false, italic: false },
+      { text: ' ', color: '#222222', bold: false, italic: false, spaceWidthPt: 8.5 },
+      { text: `Item ${lineIdx + 1} `, color: '#222222', bold: false, italic: false },
+      { text: 'KEY', color: '#eb1414', bold: true, italic: false },
+    ]))
+    const largeStyledAnnot: PdfTextAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.05, y: 0.05, width: 0.85, height: 0.7 },
+      text: manyLineSpans.map((row) => row.map((s) => s.text).join('')).join('\n'),
+      font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 11,
+      baseline: 11,
+      lineHeight: 15,
+      paragraph: true,
+      lineSpans: manyLineSpans,
+      underline: false,
+      color: '#222222',
+    }
+    const largeCommitted = await deadline(client.upsertText(largeStyledAnnot), 'commit large styled paragraph')
+    assert.equal(largeCommitted.annotations.length, 1, 'large styled paragraph must not exceed WAE key limit')
+    const largeSaved = await deadline(client.save(), 'save large styled paragraph')
+    const largeReopened = await deadline(client.open(largeSaved.data), 'reopen large styled paragraph')
+    assert.equal(largeReopened.annotations.length, 1)
+    assert.equal(largeReopened.annotations[0]?.type === 'text' && largeReopened.annotations[0].lineSpans?.length, 15)
+
+    // P0-4 & P1-2: CJK fallback via auxFonts + astral char span slicing + right-aligned expansion.
+    const cjkFontPath = ['C:/Windows/Fonts/Deng.ttf', 'C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simsun.ttc']
+      .find((candidate) => fs.existsSync(candidate))
+    if (cjkFontPath) {
+      await deadline(client.open(makePdf()), 'open blank PDF for CJK fallback')
+      const cjkBytes = Uint8Array.from(fs.readFileSync(cjkFontPath)).buffer
+      const cjkAnnot: PdfTextAnnotationRecord = {
+        id: crypto.randomUUID(),
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.5, y: 0.15, width: 0.2, height: 0.08 },
+        text: 'Hello 😀 中文测试 RED',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        baseline: 14,
+        align: 'right',
+        lineSpans: [[
+          { text: 'Hello 😀 中文测试 ', color: '#000000' },
+          { text: 'RED', color: '#ff0000', bold: true },
+        ]],
+        underline: false,
+        color: '#000000',
+      }
+      const cjkCommitted = await deadline(
+        client.upsertText(cjkAnnot, undefined, [{
+          descriptor: { fontId: 'sys:cjk-fallback', familyName: 'DengXian', faceIndex: 0, weight: 400, style: 'normal' },
+          data: cjkBytes,
+        }]),
+        'commit CJK fallback annotation',
+      )
+      assert.equal(cjkCommitted.annotations.length, 1)
+      const savedRect = cjkCommitted.annotations[0]!.rect
+      // Right-aligned single-line expansion keeps the right edge anchored (~0.70) while growing leftward.
+      assert.ok(Math.abs((savedRect.x + savedRect.width) - 0.7) < 0.02, `right edge drifted: ${JSON.stringify(savedRect)}`)
+      const cjkSaved = await deadline(client.save(), 'save CJK fallback PDF')
+      // Inspect saved appearance text in MuPDF to verify real CJK glyphs were embedded (not tofu).
+      const appearanceText = withPdfHandles((own) => {
+        const doc = own(new module.PDFDocument(new Uint8Array(cjkSaved.data)))
+        const page = own(doc.loadPage(0))
+        const annots = page.getAnnotations()
+        try {
+          const list = own(annots[0].toDisplayList())
+          const stext = own(list.toStructuredText({}))
+          return stext.asText()
+        } finally {
+          for (const a of annots) a.destroy()
+        }
+      })
+      assert.ok(appearanceText.includes('中文测试'), `expected CJK glyphs in PDF appearance, got: ${JSON.stringify(appearanceText)}`)
+      assert.ok(appearanceText.includes('RED'), `expected trailing span after emoji, got: ${JSON.stringify(appearanceText)}`)
+
+      // P1-2 cross-review: Multi-line CJK free-text box using Latin primary font + CJK auxFonts wraps accurately (does not clip past box width).
+      const wrapCjkAnnot: PdfTextAnnotationRecord = {
+        id: crypto.randomUUID(),
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.4, width: 0.25, height: 0.3 }, // 75pt wide x 120pt tall -> ~4-5 CJK chars per line at 14pt
+        text: '这是一段需要自动换行的中文测试文本',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        underline: false,
+        color: '#000000',
+      }
+      await deadline(
+        client.upsertText(wrapCjkAnnot, undefined, [{
+          descriptor: { fontId: 'sys:cjk-fallback', familyName: 'DengXian', faceIndex: 0, weight: 400, style: 'normal' },
+          data: Uint8Array.from(fs.readFileSync(cjkFontPath)).buffer,
+        }]),
+        'commit multi-line wrapped CJK box',
+      )
+      const wrappedSaved = await deadline(client.save(), 'save wrapped CJK PDF')
+      const wrappedLineCount = withPdfHandles((own) => {
+        const doc = own(new module.PDFDocument(new Uint8Array(wrappedSaved.data)))
+        const page = own(doc.loadPage(0))
+        const annots = page.getAnnotations()
+        try {
+          const target = annots.find((a) => a.getContents().includes('自动换行'))!
+          const list = own(target.toDisplayList())
+          const stext = own(list.toStructuredText({}))
+          return stext.asText().trim().split(/\r?\n/).filter(Boolean).length
+        } finally {
+          for (const a of annots) a.destroy()
+        }
+      })
+      assert.ok(wrappedLineCount >= 3, `expected multi-line CJK wrap (>=3 lines in 75pt box), got ${wrappedLineCount}`)
+    }
+
+    // P2-3: open() transfers image annotation previewPng buffers zero-copy.
+    await deadline(client.open(makePdf()), 'open blank PDF for image transfer')
+    const png1x1 = Uint8Array.from([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+      0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+      0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176,
+      0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ])
+    await deadline(client.createImage({
+      id: crypto.randomUUID(),
+      type: 'image',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    }, png1x1.buffer.slice(0)), 'create image annotation')
+    const imgSaved = await deadline(client.save(), 'save image PDF')
+    lastTransferCount = 0
+    const imgReopened = await deadline(client.open(imgSaved.data), 'reopen image PDF')
+    assert.equal(imgReopened.annotations.length, 1)
+    assert.ok(lastTransferCount >= 1, `expected open() to transfer previewPng buffers, got transfer count ${lastTransferCount}`)
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -401,6 +747,8 @@ async function main(): Promise<void> {
   try {
     await invalidWorkerSaveCannotReachPersistence()
     await readTimeoutKeepsAllPostedEditResults()
+    await workerCrashAndEscalationAreFatal()
+    await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()
     await productionWorkerRoundTrip()

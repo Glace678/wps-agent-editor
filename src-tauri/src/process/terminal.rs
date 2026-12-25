@@ -116,9 +116,22 @@ fn orphan_dir(window: &WebviewWindow) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn orphan_marker_path(window: &WebviewWindow, label: &str, id: &str) -> Option<PathBuf> {
+fn orphan_marker_filename(label: &str, id: &str, pid: Option<u32>, nonce: &str) -> String {
+    let pid_tag = pid.unwrap_or(0);
+    format!("{label}__{id}__{pid_tag}__{nonce}.json")
+}
+
+fn orphan_marker_path(
+    window: &WebviewWindow,
+    label: &str,
+    id: &str,
+    pid: Option<u32>,
+) -> Option<PathBuf> {
     // label/id are restricted to filename-safe characters at validation time.
-    Some(orphan_dir(window)?.join(format!("{label}__{id}.json")))
+    // Include pid + unique nonce so a dying reader thread from an earlier
+    // incarnation with the same session id cannot unlink the new session's marker.
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    Some(orphan_dir(window)?.join(orphan_marker_filename(label, id, pid, &nonce)))
 }
 
 #[cfg(unix)]
@@ -237,6 +250,9 @@ pub fn start(
             "Terminal working directory is not a directory",
         ));
     }
+    // Host grants resolve to Windows verbatim (`\\?\`) paths; cmd.exe rejects
+    // verbatim working directories and falls back to C:\Windows.
+    let cwd = dunce::simplified(&cwd).to_path_buf();
 
     // Open the PTY and spawn the shell before touching the registry. If a
     // concurrent start for the same key wins the race below, the freshly
@@ -300,7 +316,7 @@ pub fn start(
     // master is moved into the session (Unix).
     #[cfg(unix)]
     let reader_fd = pair.master.as_raw_fd().unwrap_or_default();
-    let orphan_marker = orphan_marker_path(&window, &label, &id);
+    let orphan_marker = orphan_marker_path(&window, &label, &id, pid);
     let session = Arc::new(TerminalSession {
         id,
         window_label: label.clone(),
@@ -367,7 +383,7 @@ pub fn start(
         // Thread creation failed (rlimit/thread exhaustion): roll the registered
         // session back so the quota slot is not held until the 8 h reaper and no
         // output-less zombie session remains (wps_02 D-10).
-        sessions().lock().remove(&key(&label, &session.id));
+        remove_session_if_same(&session);
         stop_session(&session);
         log::error!(
             "Failed to start PTY reader thread for session {}: {error}",
@@ -636,9 +652,7 @@ fn spawn_reader(
                 emit_output(&session, &tail);
             }
             let code = terminate_session_child(&session);
-            sessions()
-                .lock()
-                .remove(&key(&session.window_label, &session.id));
+            remove_session_if_same(&session);
             clear_orphan_marker(&session);
             emit_exit(&session, code);
         })?;
@@ -697,6 +711,17 @@ fn ensure_reaper() {
             })
             .expect("failed to start PTY session reaper");
     });
+}
+
+fn remove_session_if_same(session: &Arc<TerminalSession>) {
+    let session_key = key(&session.window_label, &session.id);
+    let mut active = sessions().lock();
+    if active
+        .get(&session_key)
+        .is_some_and(|candidate| Arc::ptr_eq(candidate, session))
+    {
+        active.remove(&session_key);
+    }
 }
 
 fn stop_session(session: &TerminalSession) {
@@ -777,6 +802,15 @@ mod tests {
     #[test]
     fn registry_key_is_window_scoped() {
         assert_ne!(key("main", "default"), key("second", "default"));
+    }
+
+    #[test]
+    fn orphan_marker_filenames_include_pid_and_nonce() {
+        let first = orphan_marker_filename("main", "term-1", Some(100), "aaa");
+        let second = orphan_marker_filename("main", "term-1", Some(100), "bbb");
+        assert_ne!(first, second);
+        assert!(first.ends_with(".json"));
+        assert!(first.contains("__100__aaa"));
     }
 
     #[test]

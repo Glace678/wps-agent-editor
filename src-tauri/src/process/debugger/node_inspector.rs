@@ -24,7 +24,8 @@ pub(super) fn start_node(
         }
         let temp_dir = tempfile::tempdir()?;
         let compiled = temp_dir.path().join("program.cjs");
-        let output = Command::new(&esbuild)
+        let mut esbuild_cmd = Command::new(&esbuild);
+        esbuild_cmd
             .arg(&file_path)
             .arg("--bundle")
             .arg("--platform=node")
@@ -35,7 +36,13 @@ pub(super) fn start_node(
             .current_dir(file_path.parent().unwrap_or_else(|| Path::new(".")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            esbuild_cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let output = esbuild_cmd
             .output()
             .map_err(|error| AppError::new(codes::DEBUG_TRANSPILE_FAILED, error.to_string()))?;
         if !output.status.success() {
@@ -177,6 +184,7 @@ pub(super) fn start_node(
                     "child kill after inspector timeout failed for session {id}: {kill_error}"
                 );
             }
+            let _ = child.wait();
             return Ok(start_failure("failed"));
         }
     };
@@ -188,11 +196,12 @@ pub(super) fn start_node(
             if let Err(kill_error) = child.kill() {
                 log::debug!("child kill after inspector connect failure failed for session {id}: {kill_error}");
             }
+            let _ = child.wait();
             return Err(error);
         }
     };
 
-    let child = Arc::new(Mutex::new(child));
+    let child = Mutex::new(DebugChild::new(child));
     let (sender, receiver) = mpsc::channel();
     let session = Arc::new(DebugSession {
         id: id.clone(),
@@ -262,7 +271,10 @@ fn spawn_node_loop(
                     &session,
                     json!({ "event": "error", "messageKey": "debugger.initFailed" }),
                 );
-                reaper::terminate_process_tree_sync(Some(session.pid));
+                session.stopping.store(true, Ordering::SeqCst);
+                let code = terminate_child(&session);
+                emit_exit_once(&session, code);
+                remove_session(&session);
                 return;
             }
             let file_url = url::Url::from_file_path(&session.inspector_path)
@@ -326,24 +338,18 @@ fn spawn_node_loop(
                         }
                     }
                 }
-                // Quiesce sibling reader threads BEFORE the PID is released
-                // for reuse (wps_02 D-11); restore the flag if the child is
-                // still alive.
-                session.stopping.store(true, Ordering::SeqCst);
-                if let Ok(Some(status)) = session.child.lock().try_wait() {
-                    emit_exit_once(&session, status.code());
+                if let Ok(Some(code)) = try_reap_child(&session) {
+                    emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
                 }
-                session.stopping.store(false, Ordering::SeqCst);
                 if session.started.elapsed() >= MAX_SESSION_AGE {
                     emit_event(
                         &session,
                         json!({ "event": "error", "messageKey": "debugger.sessionExpired" }),
                     );
                     if !session.stopping.swap(true, Ordering::SeqCst) {
-                        reaper::terminate_process_tree_sync(Some(session.pid));
-                        let _ = session.child.lock().kill();
+                        let _ = terminate_child(&session);
                     }
                     break;
                 }
@@ -448,19 +454,11 @@ fn spawn_node_loop(
                     }
                 }
             }
-            if !session.stopping.load(Ordering::SeqCst) {
-                reaper::terminate_process_tree_sync(Some(session.pid));
-                if let Err(error) = session.child.lock().kill() {
-                    log::debug!("child kill after inspector loop end failed for session {}: {error}", session.id);
-                }
-            }
-            let code = session
-                .child
-                .lock()
-                .try_wait()
-                .ok()
-                .flatten()
-                .and_then(|status| status.code());
+            let code = if !session.stopping.swap(true, Ordering::SeqCst) {
+                terminate_child(&session)
+            } else {
+                try_reap_child(&session).ok().flatten().flatten()
+            };
             emit_exit_once(&session, code);
             remove_session(&session);
         })
@@ -470,24 +468,28 @@ fn spawn_node_loop(
     }
 }
 
-fn connect_inspector(url: &str) -> AppResult<WebSocket<TcpStream>> {
+pub(super) fn resolve_local_inspector_addr(url: &str) -> AppResult<std::net::SocketAddr> {
     let parsed = url::Url::parse(url)?;
     if parsed.scheme() != "ws" {
         return Err(AppError::denied("Node Inspector must use a local ws URL"));
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| AppError::invalid("Inspector URL has no host"))?;
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-        return Err(AppError::denied("Node Inspector is not local"));
-    }
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| AppError::invalid("Inspector URL has no port"))?;
-    let address = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| AppError::not_found("Cannot resolve Node Inspector address"))?;
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback() => Ok(std::net::SocketAddr::from((ip, port))),
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback() => Ok(std::net::SocketAddr::from((ip, port))),
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => (host, port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| AppError::not_found("Cannot resolve Node Inspector address")),
+        Some(_) => Err(AppError::denied("Node Inspector is not local")),
+        None => Err(AppError::invalid("Inspector URL has no host")),
+    }
+}
+
+fn connect_inspector(url: &str) -> AppResult<WebSocket<TcpStream>> {
+    let address = resolve_local_inspector_addr(url)?;
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;

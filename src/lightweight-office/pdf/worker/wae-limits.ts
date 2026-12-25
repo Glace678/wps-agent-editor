@@ -1,4 +1,4 @@
-import type { PdfFontDescriptor, PdfNormalizedRect } from '../mupdf-protocol'
+import type { PdfFontDescriptor, PdfNormalizedRect, PdfTextSpan } from '../mupdf-protocol'
 
 export const MAX_PAGE_PIXELS = 16_777_216
 export const MAX_PAGE_SIDE = 16_384
@@ -8,10 +8,12 @@ export const MAX_FONT_BYTES = 32 * 1024 * 1024
 export const MAX_SAVE_BYTES = 100 * 1024 * 1024
 export const WAE_METADATA_VERSION = 1
 // Bound the WAE annotation Payload so a malicious/complex PDF cannot make
-// JSON.parse (or the resulting object walk) consume unbounded memory/time.
+// JSON.parse (or the resulting object walk) consume unbounded memory/time,
+// while still accommodating multi-line styled paragraphs with inline spans.
 export const MAX_WAE_PAYLOAD_CHARS = 64 * 1024
-export const MAX_WAE_PAYLOAD_KEYS = 200
+export const MAX_WAE_PAYLOAD_KEYS = 2_000
 export const MAX_WAE_PAYLOAD_DEPTH = 6
+export const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}$/i
 export const WAE_NAME_PATTERN = /^WAE:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
 export const BUILTIN_PDF_FONTS = new Set([
   'Helvetica',
@@ -31,13 +33,52 @@ export function readPdfObjectString(object: {
   return null
 }
 
+export function sanitizeHexColor(value: unknown, fallback = '#000000'): string {
+  if (typeof value === 'string' && HEX_COLOR_PATTERN.test(value.trim())) {
+    return value.trim().toLowerCase()
+  }
+  return HEX_COLOR_PATTERN.test(fallback) ? fallback.toLowerCase() : '#000000'
+}
+
+export function sanitizeLineSpans(value: unknown): PdfTextSpan[][] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const rows: PdfTextSpan[][] = []
+  for (const row of value) {
+    if (!Array.isArray(row)) return undefined
+    const cleanRow: PdfTextSpan[] = []
+    for (const item of row) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined
+      const raw = item as Record<string, unknown>
+      if (typeof raw.text !== 'string') return undefined
+      const span: PdfTextSpan = { text: raw.text }
+      if (typeof raw.color === 'string' && HEX_COLOR_PATTERN.test(raw.color.trim())) {
+        span.color = raw.color.trim().toLowerCase()
+      }
+      if (typeof raw.bold === 'boolean') span.bold = raw.bold
+      if (typeof raw.italic === 'boolean') span.italic = raw.italic
+      if (typeof raw.fontSize === 'number' && Number.isFinite(raw.fontSize) && raw.fontSize > 0 && raw.fontSize <= 288) {
+        span.fontSize = raw.fontSize
+      }
+      if (typeof raw.fontFamily === 'string') span.fontFamily = raw.fontFamily
+      if (typeof raw.spaceWidthPt === 'number' && Number.isFinite(raw.spaceWidthPt) && raw.spaceWidthPt > 0 && raw.spaceWidthPt <= 1_000) {
+        span.spaceWidthPt = raw.spaceWidthPt
+      }
+      cleanRow.push(span)
+    }
+    rows.push(cleanRow)
+  }
+  return rows
+}
+
 export function validFontDescriptor(value: unknown): value is PdfFontDescriptor {
   if (!value || typeof value !== 'object') return false
   const font = value as Partial<PdfFontDescriptor>
   return typeof font.fontId === 'string'
     && typeof font.familyName === 'string'
     && Number.isInteger(font.faceIndex)
+    && Number(font.faceIndex) >= 0
     && typeof font.weight === 'number'
+    && Number.isFinite(font.weight)
     && (font.style === 'normal' || font.style === 'italic' || font.style === 'oblique')
 }
 

@@ -4,6 +4,7 @@ const EXCEL_TOOLBAR_POPUP_SELECTOR = [
   '.toolbar-item-sub-menu',
   '.condition-format-sub-menu',
   '.fortune-border-select-menu',
+  '.fortune-tooltip',
 ].join(',')
 
 const EXCEL_TOOLBAR_NESTED_POPUP_SELECTOR = [
@@ -266,6 +267,9 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
 
   const fitOpenPopups = () => {
     frame = null
+    for (const popup of touchedPopups.keys()) {
+      if (!popup.isConnected) touchedPopups.delete(popup)
+    }
     shell.querySelectorAll<HTMLElement>(EXCEL_TOOLBAR_POPUP_SELECTOR).forEach((popup) => {
       trackPopup(popup)
       fitExcelToolbarPopupToShell(shell, popup)

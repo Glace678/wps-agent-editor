@@ -160,6 +160,23 @@ fn extension_is_case_insensitive() {
 }
 
 #[test]
+fn conversion_destination_preserves_multi_dot_stems() {
+    let temp = Path::new("/tmp/wae-convert");
+    assert_eq!(
+        conversion_destination(temp, Path::new("Q1.2026.doc"), "docx"),
+        Some(temp.join("Q1.2026.docx"))
+    );
+    assert_eq!(
+        conversion_destination(temp, Path::new("a.b.c.xls"), "xlsx"),
+        Some(temp.join("a.b.c.xlsx"))
+    );
+    assert_eq!(
+        conversion_destination(temp, Path::new("report.ppt"), "pptx"),
+        Some(temp.join("report.pptx"))
+    );
+}
+
+#[test]
 fn ooxml_magic_accepts_normal_and_empty_zip_packages() {
     assert!(looks_like_ooxml(b"PK\x03\x04payload"));
     assert!(looks_like_ooxml(b"PK\x05\x06empty"));

@@ -373,21 +373,37 @@ impl ConversationStore {
         // concurrent saves so a deleted record cannot be revived by an in-flight
         // save reading a stale summary snapshot.
         let _gate = self.write_gate.lock();
-        let mut summaries = self.summaries.write();
-        let original_len = summaries.len();
-        summaries.retain(|summary| summary.id != id);
-        let removed = summaries.len() != original_len;
-        if !removed {
+        let present = self
+            .summaries
+            .read()
+            .iter()
+            .any(|summary| summary.id == id);
+        if !present {
             return Ok(false);
         }
+        // Unlink the conversation file and its `.bak` backup before mutating
+        // in-memory summaries so a filesystem error leaves memory and disk
+        // consistent and deleted history is not retained on disk.
         let path = self.record_path(id);
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        let backup = path.with_file_name(format!("{id}.json.bak"));
+        for target in [&path, &backup] {
+            match fs::remove_file(target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
-        drop(summaries);
-        self.write_index()?;
+        let mut summaries = self.summaries.write();
+        let mut candidate = summaries.clone();
+        candidate.retain(|summary| summary.id != id);
+        atomic_write_json(
+            &self.index_path,
+            &ConversationIndex {
+                version: DATA_SCHEMA_VERSION,
+                conversations: candidate.clone(),
+            },
+        )?;
+        *summaries = candidate;
         Ok(true)
     }
 

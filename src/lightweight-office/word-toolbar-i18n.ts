@@ -786,7 +786,7 @@ const SUPERDOC_CONTEXT_MENU_MAP: Record<string, Record<LanguageCode, string>> = 
     pt: 'Continuar numeração',
     de: 'Nummerierung fortsetzen',
     fr: 'Continuer la numérotation',
-    ru: 'Продолжить numерацию',
+    ru: 'Продолжить нумерацию',
     ar: 'متابعة الترقيم',
   },
   'Decrease indent': {
@@ -998,6 +998,28 @@ const SUPERDOC_CONTEXT_MENU_MAP: Record<string, Record<LanguageCode, string>> = 
     ru: 'Удалить',
     ar: 'إزالة',
   },
+  'None': {
+    'zh-CN': '无颜色',
+    en: 'None',
+    ja: 'なし',
+    es: 'Ninguno',
+    pt: 'Nenhum',
+    de: 'Keine',
+    fr: 'Aucun',
+    ru: 'Нет',
+    ar: 'بلا',
+  },
+  'Custom colors': {
+    'zh-CN': '自定义颜色',
+    en: 'Custom colors',
+    ja: 'カスタムの色',
+    es: 'Colores personalizados',
+    pt: 'Cores personalizadas',
+    de: 'Benutzerdefinierte Farben',
+    fr: 'Couleurs personnalisées',
+    ru: 'Другие цвета',
+    ar: 'ألوان مخصصة',
+  },
 }
 
 const SUPERDOC_LINK_PLACEHOLDER_MAP: Record<string, Record<LanguageCode, string>> = {
@@ -1043,15 +1065,27 @@ const GO_TO_PREFIX_MAP: Record<LanguageCode, string> = {
  * source, not the currently-shown (already translated) text, otherwise switching
  * en->fr->de leaves the menu mixed.
  */
-function resolveLocalizedKey(el: Element, fallback: string): string {
-  const stored = (el as HTMLElement).dataset?.waeI18nKey
-  return stored?.trim() || fallback
+function resolveLocalizedKey(
+  el: Element,
+  fallback: string,
+  map: Record<string, Record<string, string>>,
+  language: LanguageCode,
+): string {
+  const stored = (el as HTMLElement).dataset?.waeI18nKey?.trim()
+  if (stored) {
+    if (fallback && fallback !== stored && fallback !== map[stored]?.[language] && map[fallback]) {
+      return fallback
+    }
+    return stored
+  }
+  return fallback
 }
 
 function rememberLocalizedKey(el: Element, english: string): void {
   const dataset = (el as HTMLElement).dataset
-  if (dataset && !dataset.waeI18nKey && english.trim()) {
-    dataset.waeI18nKey = english.trim()
+  const trimmed = english.trim()
+  if (dataset && trimmed && dataset.waeI18nKey !== trimmed) {
+    dataset.waeI18nKey = trimmed
   }
 }
 
@@ -1061,11 +1095,26 @@ function localizeElementText(
   language: LanguageCode,
 ): void {
   const current = el.textContent?.trim() ?? ''
-  const key = resolveLocalizedKey(el, current)
+  const key = resolveLocalizedKey(el, current, map, language)
   const match = map[key]?.[language]
   if (match) {
-    rememberLocalizedKey(el, current)
-    el.textContent = match
+    rememberLocalizedKey(el, key)
+    if (el.textContent !== match) el.textContent = match
+  }
+}
+
+function localizePlaceholder(
+  input: HTMLInputElement,
+  language: LanguageCode,
+): void {
+  const current = input.getAttribute('placeholder') ?? ''
+  const key = input.dataset?.waeI18nPlaceholder?.trim() || current
+  const match = SUPERDOC_LINK_PLACEHOLDER_MAP[key]?.[language]
+  if (match) {
+    if (input.dataset && !input.dataset.waeI18nPlaceholder && current.trim()) {
+      input.dataset.waeI18nPlaceholder = current.trim()
+    }
+    if (input.placeholder !== match) input.placeholder = match
   }
 }
 
@@ -1081,13 +1130,12 @@ function localizeSuperdocElements(root: ParentNode, language: LanguageCode): voi
   for (const tooltip of tooltipContents) {
     for (const span of tooltip.querySelectorAll('span')) {
       if (disabledTooltipMarkers.has(span.textContent?.trim() ?? '')) {
-        span.textContent = replacement
+        if (span.textContent !== replacement) span.textContent = replacement
       }
     }
   }
 
-  // 2. Context Menu & Popovers
-  if (language === 'en') return
+  // 2. Context Menu, Highlight Color Grid & Popovers (also revert back to 'en' when switching languages)
   const searchHeaderLabels = root instanceof Element && root.matches('.context-menu-search-header-label')
     ? [root as HTMLElement]
     : [...root.querySelectorAll<HTMLElement>('.context-menu-search-header-label')]
@@ -1095,9 +1143,10 @@ function localizeSuperdocElements(root: ParentNode, language: LanguageCode): voi
     localizeElementText(el, SUPERDOC_CONTEXT_MENU_MAP, language)
   }
 
-  const items = root instanceof Element && root.matches('.context-menu-item, .toolbar-table-actions__item, .context-menu-default-content, .toolbar-table-actions__label')
+  const menuSelector = '.context-menu-item, .toolbar-table-actions__item, .context-menu-default-content, .toolbar-table-actions__label, .none-option, .option-grid-ctn__subtitle'
+  const items = root instanceof Element && root.matches(menuSelector)
     ? [root]
-    : [...root.querySelectorAll('.context-menu-item, .toolbar-table-actions__item, .context-menu-default-content, .toolbar-table-actions__label')]
+    : [...root.querySelectorAll(menuSelector)]
   const showTextFilter = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4
   for (const item of items) {
     const walker = globalThis.document?.createTreeWalker?.(item, showTextFilter)
@@ -1106,11 +1155,12 @@ function localizeSuperdocElements(root: ParentNode, language: LanguageCode): voi
     while (node) {
       const text = node.textContent?.trim() ?? ''
       const host = node.parentElement ?? item
-      const key = resolveLocalizedKey(host, text)
+      const key = resolveLocalizedKey(host, text, SUPERDOC_CONTEXT_MENU_MAP, language)
       const match = SUPERDOC_CONTEXT_MENU_MAP[key]?.[language]
       if (match) {
-        rememberLocalizedKey(host, text)
-        node.textContent = node.textContent?.replace(text, match) ?? match
+        rememberLocalizedKey(host, key)
+        const nextText = node.textContent?.replace(text, match) ?? match
+        if (node.textContent !== nextText) node.textContent = nextText
       }
       node = walker.nextNode()
     }
@@ -1125,18 +1175,10 @@ function localizeSuperdocElements(root: ParentNode, language: LanguageCode): voi
     if (title) localizeElementText(title, SUPERDOC_CONTEXT_MENU_MAP, language)
 
     const textInput = popover.querySelector<HTMLInputElement>('input[name="text"]')
-    if (textInput) {
-      const ph = textInput.getAttribute('placeholder') ?? ''
-      const match = SUPERDOC_LINK_PLACEHOLDER_MAP[ph]?.[language]
-      if (match) textInput.placeholder = match
-    }
+    if (textInput) localizePlaceholder(textInput, language)
 
     const urlInput = popover.querySelector<HTMLInputElement>('input[name="link"]')
-    if (urlInput) {
-      const ph = urlInput.getAttribute('placeholder') ?? ''
-      const match = SUPERDOC_LINK_PLACEHOLDER_MAP[ph]?.[language]
-      if (match) urlInput.placeholder = match
-    }
+    if (urlInput) localizePlaceholder(urlInput, language)
 
     const submitBtn = popover.querySelector<HTMLButtonElement>('.sd-submit-btn')
     if (submitBtn) localizeElementText(submitBtn, SUPERDOC_CONTEXT_MENU_MAP, language)
@@ -1146,22 +1188,106 @@ function localizeSuperdocElements(root: ParentNode, language: LanguageCode): voi
       for (const child of Array.from(removeBtn.childNodes)) {
         if (child.nodeType === 3 /* Node.TEXT_NODE */) {
           const text = child.textContent?.trim() ?? ''
-          const key = resolveLocalizedKey(removeBtn, text)
+          const key = resolveLocalizedKey(removeBtn, text, SUPERDOC_CONTEXT_MENU_MAP, language)
           const match = SUPERDOC_CONTEXT_MENU_MAP[key]?.[language]
           if (match) {
-            rememberLocalizedKey(removeBtn, text)
-            child.textContent = ` ${match} `
+            rememberLocalizedKey(removeBtn, key)
+            const nextText = ` ${match} `
+            if (child.textContent !== nextText) child.textContent = nextText
           }
         }
       }
     }
 
     const anchorLink = popover.querySelector<HTMLAnchorElement>('.go-to-anchor a')
-    if (anchorLink && anchorLink.textContent?.startsWith('Go to ')) {
-      const target = anchorLink.textContent.substring(6)
-      const prefix = GO_TO_PREFIX_MAP[language] ?? 'Go to '
-      anchorLink.textContent = `${prefix}${target}`
+    if (anchorLink) {
+      const currentText = anchorLink.textContent ?? ''
+      let target = anchorLink.dataset?.waeI18nAnchorTarget
+      if (currentText.startsWith('Go to ')) {
+        target = currentText.substring(6)
+        if (anchorLink.dataset) anchorLink.dataset.waeI18nAnchorTarget = target
+      }
+      if (target !== undefined) {
+        const prefix = GO_TO_PREFIX_MAP[language] ?? 'Go to '
+        const nextText = `${prefix}${target}`
+        if (anchorLink.textContent !== nextText) anchorLink.textContent = nextText
+      }
     }
+  }
+}
+
+const TOOLBAR_ITEM_NAME_TO_TEXT_KEY: Record<string, WordToolbarTextKey> = {
+  undo: 'undo',
+  redo: 'redo',
+  search: 'search',
+  bold: 'bold',
+  italic: 'italic',
+  underline: 'underline',
+  strike: 'strikethrough',
+  clearFormatting: 'clearFormatting',
+  copyFormat: 'copyFormat',
+  fontFamily: 'fontFamily',
+  fontSize: 'fontSize',
+  color: 'color',
+  highlight: 'highlight',
+  linkedStyles: 'linkedStyles',
+  formatText: 'formatText',
+  textAlign: 'textAlign',
+  list: 'bulletList',
+  numberedlist: 'numberedList',
+  indentleft: 'indentLeft',
+  indentright: 'indentRight',
+  lineHeight: 'lineHeight',
+  link: 'link',
+  image: 'image',
+  table: 'table',
+  tableActions: 'tableActions',
+  ai: 'ai',
+  tableOfContents: 'tableOfContents',
+  directionLtr: 'directionLtr',
+  directionRtl: 'directionRtl',
+  trackChanges: 'trackChanges',
+  ruler: 'ruler',
+  pageBreak: 'pageBreak',
+  formattingMarks: 'formattingMarks',
+  zoom: 'zoom',
+  acceptTrackedChangeBySelection: 'trackChangesAccept',
+  rejectTrackedChangeOnSelection: 'trackChangesReject',
+}
+
+interface LiveToolbarItemLike {
+  name?: { value?: string }
+  tooltip?: { value?: string }
+}
+
+interface LiveSuperToolbarLike {
+  config?: { texts?: Record<string, string> }
+  toolbarItems?: LiveToolbarItemLike[]
+  overflowItems?: LiveToolbarItemLike[]
+}
+
+/**
+ * Update a mounted SuperDoc toolbar's tooltips & config texts in place when the
+ * UI language changes so the editor does not have to be destroyed/recreated.
+ */
+export function syncWordToolbarLanguage(
+  toolbar: LiveSuperToolbarLike | null | undefined,
+  language: LanguageCode,
+): void {
+  if (!toolbar) return
+  const texts = getWordToolbarTexts(language)
+  if (toolbar.config) {
+    toolbar.config.texts = {
+      ...(toolbar.config.texts ?? {}),
+      ...texts,
+    }
+  }
+  const allItems = [...(toolbar.toolbarItems ?? []), ...(toolbar.overflowItems ?? [])]
+  for (const item of allItems) {
+    const name = item?.name?.value
+    if (!name || !item.tooltip || typeof item.tooltip !== 'object') continue
+    const textKey = TOOLBAR_ITEM_NAME_TO_TEXT_KEY[name]
+    if (textKey) item.tooltip.value = texts[textKey]
   }
 }
 
@@ -1181,12 +1307,22 @@ export function installWordToolbarTooltipLocalization(language: LanguageCode): (
   activeI18nObserver?.disconnect()
   const observer = new MutationObserver((records) => {
     for (const record of records) {
-      if (record.type === 'characterData' && record.target instanceof HTMLElement) {
-        localizeSuperdocElements(record.target, language)
+      if (record.type === 'characterData') {
+        const parent = record.target.parentElement
+        if (parent) {
+          const scope =
+            parent.closest(
+              '.sd-tooltip-content, .link-input-ctn, .context-menu, .toolbar-table-actions, .option-grid-ctn, .context-menu-item, .toolbar-table-actions__item, .none-option, .option-grid-ctn__subtitle',
+            ) ?? parent
+          localizeSuperdocElements(scope, language)
+        }
         continue
       }
       for (const node of record.addedNodes) {
-        if (node instanceof Element) localizeSuperdocElements(node, language)
+        if (node instanceof Element) {
+          const scope = node.closest('.sd-tooltip-content, .link-input-ctn') ?? node
+          localizeSuperdocElements(scope, language)
+        }
       }
     }
   })

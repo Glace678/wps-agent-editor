@@ -856,6 +856,7 @@ export const zhCN = {
     'agent-unavailable': '智能体不可用。',
     cancelled: '操作已取消。',
     'conversation-corrupt': '会话数据已损坏。',
+    'conversion-failed': '文档格式转换失败。',
     'document-processing-limit': '文档超出处理限制。',
     'document-request-expired': '文档请求已过期。',
     'run-already-active': '已有运行中的任务。',

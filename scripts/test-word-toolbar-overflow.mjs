@@ -132,6 +132,58 @@ test('WordEditor still mounts full modules from createFullWordEditorModules', ()
   assert.match(wordEditor, /modules=\{wordEditorModules\}/)
 })
 
+test('overflow VISUAL_ORDER includes search so Find & Replace stays in visual order', () => {
+  assert.match(overflowPolicy, /'redo',\s*'search',/)
+})
+
+test('WordEditor syncs toolbar language in place without remounting and passes table columnWidths', () => {
+  assert.match(wordEditor, /syncWordToolbarLanguage/)
+  assert.match(wordEditor, /cleanupWordInstanceHooks/)
+  assert.match(wordEditor, /activeLoadKeyRef/)
+  assert.match(wordEditor, /columnWidths/)
+})
+
+test('btn-zoom fits 100% without ellipsis truncation and table picker closes on an Element target', () => {
+  assert.match(css, /\[data-item='btn-zoom'\]\s+\.sd-button-label\s*\{[\s\S]*?font-size:\s*12px\s*!important/)
+  assert.match(css, /\[data-item='btn-zoom'\]\s+\.sd-dropdown-caret\s*\{[\s\S]*?width:\s*10px\s*!important/)
+  const tablePicker = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/word-table-picker.tsx'),
+    'utf8',
+  )
+  assert.match(tablePicker, /const target = document\.body \?\? document\.documentElement/)
+  assert.match(tablePicker, /target\?\.dispatchEvent\(new MouseEvent\('pointerdown'/)
+  assert.match(tablePicker, /queueMicrotask\(/, 'table picker root unmount must defer off React render stack')
+  const colorPicker = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/word-color-picker.tsx'),
+    'utf8',
+  )
+  assert.match(colorPicker, /queueMicrotask\(/, 'color picker root unmount must defer off React render stack')
+  const tableDialog = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/components/WordInsertTableDialog.tsx'),
+    'utf8',
+  )
+  assert.match(tableDialog, /document\.addEventListener\('keydown',\s*onGlobalKeyDown,\s*true\)/)
+  assert.match(css, /\.overflow-menu_items\s*\{[\s\S]*?left:\s*auto\s*!important[\s\S]*?right:\s*0\s*!important[\s\S]*?transform:\s*none\s*!important/)
+  assert.match(overflowPolicy, /--word-toolbar-width/)
+})
+
+test('SuperDoc history mustPreserveItems uses WeakMap cache (no closed-editor retention) and zoom clears stale resize overlays', () => {
+  const superdocPatch = fs.readFileSync(path.join(root, 'patches/superdoc+1.44.0.patch'), 'utf8')
+  assert.match(superdocPatch, /var cachedPreserveItems = new WeakMap\(\);/)
+  assert.match(superdocPatch, /var _G=new WeakMap;function Q1\(e\)/)
+  const chunksDir = path.join(root, 'node_modules/superdoc/dist/chunks')
+  const converterChunks = fs.readdirSync(chunksDir).filter((n) => /^SuperConverter-.*\.(?:es\.js|cjs)$/.test(n))
+  assert.equal(converterChunks.length, 2, 'expected ESM and CJS SuperConverter chunks')
+  for (const name of converterChunks) {
+    const content = fs.readFileSync(path.join(chunksDir, name), 'utf8')
+    assert.ok(content.includes('var cachedPreserveItems = new WeakMap();'), `${name} missing WeakMap history cache fix`)
+    assert.ok(!content.includes('cachedPreserveItemsPlugins'), `${name} still retains strong cachedPreserveItemsPlugins ref`)
+  }
+  const standalone = fs.readFileSync(path.join(root, 'node_modules/superdoc/dist/superdoc.min.js'), 'utf8')
+  assert.ok(standalone.includes('var _G=new WeakMap;function Q1(e)'), 'superdoc.min.js missing WeakMap history cache fix')
+  assert.match(wordEditor, /superdoc-image-resize-overlay[\s\S]*?new MouseEvent\('mouseleave'/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)

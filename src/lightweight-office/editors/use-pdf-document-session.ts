@@ -4,20 +4,22 @@ import { desktopApi } from '@/platform'
 import type { FileStatInfo } from '@/types/file'
 import { documentBridge } from '../agent/document-bridge'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
-import type { PdfMutationResult, PdfOpenResult } from '../pdf/mupdf-protocol'
+import type { PdfMutationResult, PdfOpenResult, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { pdfMessage } from '../pdf/pdf-messages'
 import { errorMessage, standaloneBuffer } from '../pdf/pdf-viewer-utils'
 import { readFileBytes } from '../utils/file-io'
+
+export type PdfWorkerWarning = 'waiting' | 'fatal' | null
 
 interface DocumentView {
   language: LanguageCode
   reset: () => void
   release: () => void
   ready: (result: PdfOpenResult, stat: FileStatInfo) => void
-  failed: (message: string) => void
+  failed: (message: string, code?: string) => void
   hasEdits: () => boolean
-  warning: (raised: boolean) => void
-  reconcile: (result: PdfMutationResult) => void
+  warning: (state: PdfWorkerWarning) => void
+  reconcile: (result: PdfMutationResult, type: PdfWorkerRequest['type']) => void
   retry: () => void
 }
 
@@ -56,19 +58,24 @@ export function usePdfDocumentSession(
     documentBridge.clear()
     latest.current.reset()
 
-    const stopLate = client.onLateMutation(({ result }) => {
+    const stopLate = client.onLateMutation(({ result, type }) => {
       if (!current()) return
-      latest.current.warning(false)
-      latest.current.reconcile(result)
+      latest.current.reconcile(result, type)
     })
     const stopRecovered = client.onRecovered(() => {
-      if (current()) latest.current.warning(false)
+      if (current()) latest.current.warning(null)
     })
-    const stopDegraded = client.onDegraded(() => {
+    const stopDegraded = client.onDegraded((fatal) => {
       if (!current()) return
       const view = latest.current
-      if (view.hasEdits()) { view.warning(true); return }
-      if (recovery.current.attempts >= 1) { view.failed(pdfMessage(view.language, 'workerDegraded')); return }
+      if (view.hasEdits()) {
+        view.warning(fatal ? 'fatal' : 'waiting')
+        return
+      }
+      if (recovery.current.attempts >= 1) {
+        view.failed(pdfMessage(view.language, 'workerDegraded'), 'worker-degraded')
+        return
+      }
       recovery.current.attempts++
       view.retry()
     })
@@ -86,7 +93,8 @@ export function usePdfDocumentSession(
     }).catch(cause => {
       if (!current()) return
       console.error('[PdfViewer] load error:', cause)
-      latest.current.failed(errorMessage(cause))
+      const code = cause instanceof MuPdfClientError ? cause.code : undefined
+      latest.current.failed(errorMessage(cause), code)
     })
 
     return () => {

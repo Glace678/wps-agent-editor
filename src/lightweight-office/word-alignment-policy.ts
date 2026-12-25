@@ -105,6 +105,12 @@ export function installWordAlignmentPolicy(options: InstallWordAlignmentPolicyOp
   // Alignment state only changes on selection moves, not on every DOM mutation
   // ProseMirror emits while typing. Coalescing keeps one query per frame.
   const scan = () => {
+    for (const [btn, handler] of boundButtons) {
+      if (!btn.isConnected) {
+        btn.removeEventListener('click', handler)
+        boundButtons.delete(btn)
+      }
+    }
     document.querySelectorAll<HTMLElement>('.alignment-buttons').forEach((container) => {
       try {
         updateAlignmentButtons(container)

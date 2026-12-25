@@ -1,5 +1,6 @@
 import type {
   PdfAnnotationRecord,
+  PdfAuxFontPayload,
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfOpenResult,
@@ -23,6 +24,7 @@ interface PendingRequest {
 /** A mutation whose response arrived after its watchdog timeout. */
 export interface LateMutation {
   requestId: string
+  type: PdfWorkerRequest['type']
   result: PdfMutationResult
 }
 
@@ -62,6 +64,7 @@ export class MuPdfWorkerClient {
   // own 120s. Once degraded, further requests fail-fast; the viewer recreates
   // the client and reopens the document instead.
   private degraded = false
+  private fatal = false
   // Mutations that timed out but may still complete in the worker; their late
   // responses are delivered to these listeners for reconciliation (wps_04 F6).
   private readonly lateRequests = new Map<string, Pick<PendingRequest, 'documentId' | 'mutation' | 'type'>>()
@@ -70,7 +73,7 @@ export class MuPdfWorkerClient {
   private readonly recoveredListeners = new Set<() => void>()
   private static readonly MAX_TEXT_LAYER_PAGES = 24
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
-  private readonly degradedListeners = new Set<() => void>()
+  private readonly degradedListeners = new Set<(fatal: boolean) => void>()
 
   constructor(readonly documentId: string) {
     this.worker = new Worker(new URL('./mupdf.worker.ts', import.meta.url), {
@@ -106,7 +109,7 @@ export class MuPdfWorkerClient {
       }
       if (late.mutation && response.ok && isPdfMutationResult(response.result)) {
         for (const listener of this.lateMutationListeners) {
-          listener({ requestId: response.requestId, result: response.result })
+          listener({ requestId: response.requestId, type: late.type, result: response.result })
         }
       }
       if (recovered) for (const listener of this.recoveredListeners) listener()
@@ -125,34 +128,46 @@ export class MuPdfWorkerClient {
     return () => this.lateMutationListeners.delete(listener)
   }
 
-  /** Subscribe to the worker becoming wedged so the viewer can reopen. */
-  onDegraded(listener: () => void): () => void {
+  /** Subscribe to the worker becoming wedged or crashing so the viewer can reopen. */
+  onDegraded(listener: (fatal: boolean) => void): () => void {
     this.degradedListeners.add(listener)
     return () => this.degradedListeners.delete(listener)
   }
 
   private readonly handleWorkerError = (event: ErrorEvent) => {
     this.workerFailed = true
+    this.uncertainEdits ||= this.hasUnsettledEdits
+    this.recoverableTimeout = false
+    const alreadyFatal = this.fatal
+    this.fatal = true
+    this.degraded = true
     const error = new MuPdfClientError(
       'pdf-worker-crashed',
       event.message || 'The PDF worker stopped unexpectedly',
     )
     this.rejectAllPending(error)
+    if (!alreadyFatal) {
+      for (const listener of this.degradedListeners) listener(true)
+    }
   }
 
   private readonly handleMessageError = () => {
     // structured-clone 失败（worker→client 的响应无法反序列化）走 messageerror 而非 error。
-    // wps_09 B-5: treated as degraded — pending requests are rejected and later
-    // requests fail-fast so the viewer can recreate the client, instead of the
-    // previous behavior where only the current batch failed and new requests
-    // kept posting into an unreliable channel.
+    // wps_09 B-5: treated as fatally degraded — pending requests are rejected and later
+    // requests fail-fast so the viewer can recreate the client, instead of waiting
+    // forever for a recovery that cannot happen.
     this.uncertainEdits ||= this.hasUnsettledEdits
     this.recoverableTimeout = false
+    const escalatedToFatal = this.degraded && !this.fatal
+    this.fatal = true
     this.lateRequests.clear()
     this.markDegraded(new MuPdfClientError(
       'message-error',
       'A PDF worker message could not be deserialized',
     ))
+    if (escalatedToFatal) {
+      for (const listener of this.degradedListeners) listener(true)
+    }
   }
 
   get hasUnsettledEdits(): boolean {
@@ -164,9 +179,14 @@ export class MuPdfWorkerClient {
     return () => this.recoveredListeners.delete(listener)
   }
 
-  /** Whether the worker is wedged and the viewer must recreate the client. */
+  /** Whether the worker is wedged or crashed and cannot accept new requests. */
   get isDegraded(): boolean {
-    return this.degraded
+    return this.degraded || this.workerFailed
+  }
+
+  /** Whether the worker failure is unrecoverable (crashed or protocol-corrupted). */
+  get isFatal(): boolean {
+    return this.fatal || this.workerFailed
   }
 
   /**
@@ -189,7 +209,7 @@ export class MuPdfWorkerClient {
     this.pending.clear()
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
-    for (const listener of this.degradedListeners) listener()
+    for (const listener of this.degradedListeners) listener(this.fatal)
   }
 
   private clearTimer(requestId: string): void {
@@ -318,10 +338,17 @@ export class MuPdfWorkerClient {
     annotation: PdfTextAnnotationRecord,
     fontData?: ArrayBuffer,
     redactionRects?: PdfTextAnnotationRecord['rect'][],
+    auxFonts?: PdfAuxFontPayload[],
   ): Promise<PdfMutationResult> {
+    const transfer: Transferable[] = fontData ? [fontData] : []
+    if (auxFonts) {
+      for (const aux of auxFonts) {
+        if (aux.data) transfer.push(aux.data)
+      }
+    }
     return this.request(
-      { type: 'replaceBodyText', pageIndex, redactionRect, redactionRects, annotation, fontData },
-      fontData ? [fontData] : [],
+      { type: 'replaceBodyText', pageIndex, redactionRect, redactionRects, annotation, fontData, auxFonts },
+      transfer,
       true,
     )
   }
@@ -329,10 +356,17 @@ export class MuPdfWorkerClient {
   upsertText(
     annotation: PdfTextAnnotationRecord,
     fontData?: ArrayBuffer,
+    auxFonts?: PdfAuxFontPayload[],
   ): Promise<PdfMutationResult> {
+    const transfer: Transferable[] = fontData ? [fontData] : []
+    if (auxFonts) {
+      for (const aux of auxFonts) {
+        if (aux.data) transfer.push(aux.data)
+      }
+    }
     return this.request(
-      { type: 'upsertText', annotation, fontData },
-      fontData ? [fontData] : [],
+      { type: 'upsertText', annotation, fontData, auxFonts },
+      transfer,
       true,
     )
   }
@@ -342,10 +376,6 @@ export class MuPdfWorkerClient {
     imageData: ArrayBuffer,
   ): Promise<PdfMutationResult> {
     return this.request({ type: 'createImage', annotation, imageData }, [imageData], true)
-  }
-
-  updateImage(annotation: PdfImageAnnotationRecord): Promise<PdfMutationResult> {
-    return this.request({ type: 'updateImage', annotation }, [], true)
   }
 
   updateGeometry(annotation: PdfAnnotationRecord): Promise<PdfMutationResult> {

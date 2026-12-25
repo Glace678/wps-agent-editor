@@ -121,6 +121,23 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
     if rows.is_empty() {
         return None;
     }
+    // Reject tables with row-wrapping containers (content controls, tracked
+    // changes, custom XML): wiping w:tblBorders without materializing those
+    // wrapped rows would strip their borders.
+    const ROW_WRAPPER_ELEMENTS: [&str; 6] = [
+        "w:sdt",
+        "w:ins",
+        "w:del",
+        "w:customXml",
+        "w:moveFrom",
+        "w:moveTo",
+    ];
+    if table.children.iter().any(|node| match node {
+        XmlNode::Element(element) => ROW_WRAPPER_ELEMENTS.iter().any(|name| element.is(name)),
+        XmlNode::Raw(_) => false,
+    }) {
+        return None;
+    }
     let mut row_spans = Vec::with_capacity(rows.len());
     let mut needs_normalization = false;
     for row in rows {
@@ -172,6 +189,11 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
             if let Some(cell_borders) =
                 properties.and_then(|value| value.direct_element("w:tcBorders"))
             {
+                if cell_borders.direct_element("w:start").is_some()
+                    || cell_borders.direct_element("w:end").is_some()
+                {
+                    return None;
+                }
                 for side in CELL_BORDER_SIDES {
                     if cell_borders.direct_elements(&format!("w:{side}")).len() > 1 {
                         return None;

@@ -35,10 +35,15 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
             height: `${line.height * 100}%`,
             fontSize: `${line.height * canonicalHeight}px`,
             lineHeight: 1,
-            transformOrigin: 'left center',
           }}
         >
-          {line.text}
+          <span
+            data-pdf-text-line-content
+            className="inline-block [&::selection]:bg-blue-600/25"
+            style={{ transformOrigin: 'left center' }}
+          >
+            {line.text}
+          </span>
         </div>
       ))}
     </div>

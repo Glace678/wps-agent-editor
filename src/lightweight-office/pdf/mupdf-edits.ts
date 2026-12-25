@@ -1,4 +1,4 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
 import { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 import { destroyObject } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
@@ -64,23 +64,6 @@ export function createImageAnnotation(
   }
 }
 
-export function updateImageAnnotation(
-  state: OpenDocumentState,
-  record: PdfImageAnnotationRecord,
-): void {
-  const located = findEditableAnnotation(state, record.id)
-  if (!located) throw new PdfWorkerError('annotation-not-found', 'The image annotation no longer exists')
-  try {
-    located.annotation.setRect(denormalizeRect(located.page, record.rect))
-    located.annotation.setModificationDate(new Date())
-    located.annotation.update()
-    writeMetadata(state, located.annotation, record)
-  } finally {
-    destroyObject(located.annotation)
-    destroyObject(located.page)
-  }
-}
-
 export function updateAnnotationGeometry(
   state: OpenDocumentState,
   record: PdfAnnotationRecord,
@@ -102,11 +85,12 @@ export function upsertTextAnnotation(
   state: OpenDocumentState,
   record: PdfTextAnnotationRecord,
   fontData?: ArrayBuffer,
+  auxFonts?: PdfAuxFontPayload[],
 ): void {
   const located = findEditableAnnotation(state, record.id)
   if (located) {
     try {
-      applyTextAppearance(state, located.page, located.annotation, record, fontData)
+      applyTextAppearance(state, located.page, located.annotation, record, fontData, auxFonts)
     } finally {
       destroyObject(located.annotation)
       destroyObject(located.page)
@@ -120,7 +104,7 @@ export function upsertTextAnnotation(
     try {
       annotation.setName(`WAE:${record.id}`)
       annotation.setCreationDate(new Date())
-      applyTextAppearance(state, page, annotation, record, fontData)
+      applyTextAppearance(state, page, annotation, record, fontData, auxFonts)
     } finally {
       destroyObject(annotation)
     }
@@ -141,6 +125,7 @@ export function replaceBodyText(
   record: PdfTextAnnotationRecord,
   fontData?: ArrayBuffer,
   redactionRects: PdfNormalizedRect[] = [redactionRect],
+  auxFonts?: PdfAuxFontPayload[],
 ): void {
   // An explicit empty list would create no redactions (erasure skipped) yet still
   // insert the replacement FreeText, leaving the original and new text overlapping.
@@ -187,7 +172,7 @@ export function replaceBodyText(
       try {
         annotation.setName(`WAE:${record.id}`)
         annotation.setCreationDate(new Date())
-        applyTextAppearance(state, page, annotation, record, fontData)
+        applyTextAppearance(state, page, annotation, record, fontData, auxFonts)
       } finally {
         destroyObject(annotation)
       }

@@ -80,6 +80,34 @@ async function main() {
           ct: { fa: '0.00', t: 'n' },
         },
       },
+      {
+        // Toolbar string-coded alignment, wrap text, text rotation, and font flags.
+        r: 2,
+        c: 0,
+        v: {
+          v: 'WRAPPED ROTATED',
+          m: 'WRAPPED ROTATED',
+          ff: 'Segoe UI',
+          fs: '12' as unknown as number,
+          bl: '1' as unknown as number,
+          un: '1' as unknown as number,
+          ht: '0' as unknown as number,
+          vt: '1' as unknown as number,
+          tb: '2',
+          tr: '1',
+        },
+      },
+      {
+        r: 2,
+        c: 1,
+        v: {
+          v: 'VERTICAL',
+          m: 'VERTICAL',
+          ht: '2' as unknown as number,
+          vt: '2' as unknown as number,
+          tr: '3',
+        },
+      },
     ],
   }] satisfies Sheet[]
 
@@ -122,6 +150,20 @@ async function main() {
   assert.equal(b2.numFmt, '0.00')
   assert.equal((b2.fill as ExcelJS.FillPattern | undefined)?.fgColor?.argb, 'FFFFF4F4')
 
+  const a3 = worksheet.getCell('A3')
+  assert.equal(a3.font?.size, 12)
+  assert.equal(a3.font?.bold, true)
+  assert.equal(a3.font?.underline, true)
+  assert.equal(a3.alignment?.horizontal, 'center')
+  assert.equal(a3.alignment?.vertical, 'top')
+  assert.equal(a3.alignment?.wrapText, true)
+  assert.equal(a3.alignment?.textRotation, 45)
+
+  const b3 = worksheet.getCell('B3')
+  assert.equal(b3.alignment?.horizontal, 'right')
+  assert.equal(b3.alignment?.vertical, 'bottom')
+  assert.equal(b3.alignment?.textRotation, 'vertical')
+
   const importedSheets = await xlsxBufferToSheets(buffer)
   assert.equal(importedSheets.length, 1)
 
@@ -156,6 +198,20 @@ async function main() {
   assert.equal(importedB2?.f, '=SUM(1,2)')
   assert.equal(importedB2?.ct?.fa, '0.00')
   assert.equal(importedB2?.bg, '#FFF4F4')
+
+  const importedA3 = findCell(importedSheets[0], 2, 0)
+  assert.equal(importedA3?.ht, 0)
+  assert.equal(importedA3?.vt, 1)
+  assert.equal(importedA3?.tb, '2')
+  assert.equal(importedA3?.tr, '1')
+  assert.equal(importedA3?.rt, 45)
+  assert.equal(importedA3?.bl, 1)
+  assert.equal(importedA3?.un, 1)
+
+  const importedB3 = findCell(importedSheets[0], 2, 1)
+  assert.equal(importedB3?.ht, 2)
+  assert.equal(importedB3?.vt, 2)
+  assert.equal(importedB3?.tr, '3')
 
   console.log('Excel style round-trip passed')
 }

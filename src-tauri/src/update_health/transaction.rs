@@ -24,7 +24,10 @@ impl UpdateHealthTransaction {
             Ok(existing)
                 if !matches!(
                     existing.stage,
-                    HealthStage::Finalized | HealthStage::Aborted | HealthStage::RolledBack
+                    HealthStage::Finalized
+                        | HealthStage::Aborted
+                        | HealthStage::RolledBack
+                        | HealthStage::RollbackFailed
                 ) =>
             {
                 return Err(AppError::new(

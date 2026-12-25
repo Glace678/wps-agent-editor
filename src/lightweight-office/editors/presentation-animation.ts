@@ -33,6 +33,7 @@ export interface PresentationAnimationRuntime {
 
 const MAX_PPTX_INPUT_BYTES = 100 * 1024 * 1024
 const MAX_PPTX_ENTRIES = 10000
+const OFFICE_RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const MAX_PPTX_SLIDES = 1000
 const MAX_SLIDE_XML_BYTES = 5 * 1024 * 1024
 const ZIP_EXTRACT_CONCURRENCY = 6
@@ -113,7 +114,14 @@ export async function extractPresentationSlideXml(
 
   const orderedPaths = allElements(presentationDocument)
     .filter((element) => element.localName === 'sldId')
-    .map((element) => element.getAttribute('r:id') || element.getAttribute('id'))
+    .map((element) => (
+      element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
+      || element.getAttribute('r:id')
+      || Array.from(element.attributes).find(
+        (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
+      )?.value
+      || null
+    ))
     .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
     .filter((target): target is string => Boolean(target))
     .map((target) => normalizeZipPath('ppt', target))

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cp, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
@@ -90,7 +90,7 @@ function parseCString(buf) {
 
 // Extract a gzip tarball into destDir while rejecting path traversal, absolute
 // paths, and any symlink/hardlink members. Only regular files are written.
-async function safeExtractTar(archiveBytes, destDir) {
+export async function safeExtractTar(archiveBytes, destDir) {
   const data = gunzipSync(archiveBytes)
   const root = resolve(destDir)
   let offset = 0
@@ -98,6 +98,7 @@ async function safeExtractTar(archiveBytes, destDir) {
     const header = data.subarray(offset, offset + 512)
     if (header.every((b) => b === 0)) break
     const name = parseCString(header.subarray(0, 100))
+    const mode = parseOctalField(header.subarray(100, 108))
     const size = parseOctalField(header.subarray(124, 136))
     const typeByte = header[156]
     const typeflag = typeByte ? String.fromCharCode(typeByte) : '0'
@@ -125,6 +126,9 @@ async function safeExtractTar(archiveBytes, destDir) {
     } else if (typeflag === '0' || typeflag === '') {
       await mkdir(dirname(target), { recursive: true })
       await writeFile(target, Buffer.from(data.subarray(dataStart, dataEnd)))
+      if (process.platform !== 'win32' && (mode & 0o111) !== 0) {
+        await chmod(target, (mode & 0o777) || 0o755)
+      }
     } else if (typeflag === 'x' || typeflag === 'g') {
       // pax/gnu extended-header metadata; not payload.
     } else {
@@ -225,13 +229,9 @@ export async function ensureEsbuildSidecar({ target: requestedTarget, silent = f
     }
   }
 
-  const downloaded = !existsSync(installed)
-  const source = downloaded
-    ? await downloadPackage(definition.package, version, definition.executable)
-    : installed
   await mkdir(resolve(root, 'src-tauri', 'binaries'), { recursive: true })
-  // Fast path: an already-prepared sidecar of the pinned version is reused,
-  // avoiding the copy on every dev start.
+  // Fast path: reuse an already-prepared sidecar of the pinned version before
+  // triggering any network download or copy.
   if (existsSync(destination) && canExecuteTarget(target)) {
     try {
       const existing = execFileSync(destination, ['--version'], { encoding: 'utf8', windowsHide: true }).trim()
@@ -239,14 +239,21 @@ export async function ensureEsbuildSidecar({ target: requestedTarget, silent = f
         const dstStat = await stat(destination)
         await writeFile(stampFile, `${version}:${dstStat.size}\n`, 'utf8').catch(() => {})
         if (!silent) console.log(`Reusing prepared esbuild ${version} for ${target}`)
-        if (downloaded) await rm(resolve(source, '..'), { recursive: true, force: true })
         return
       }
     } catch {
       // fall through and re-prepare
     }
   }
+
+  const downloaded = !existsSync(installed)
+  const source = downloaded
+    ? await downloadPackage(definition.package, version, definition.executable)
+    : installed
   await cp(source, destination)
+  if (process.platform !== 'win32' && !target.includes('windows')) {
+    await chmod(destination, 0o755)
+  }
   if (downloaded) await rm(resolve(source, '..'), { recursive: true, force: true })
   if (canExecuteTarget(target)) {
     const versionOutput = execFileSync(destination, ['--version'], { encoding: 'utf8', windowsHide: true }).trim()

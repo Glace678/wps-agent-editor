@@ -240,6 +240,9 @@ body .sd-tooltip-arrow {
   position: absolute;
   top: 50%;
   right: 8px;
+  width: 28px !important;
+  min-width: 28px !important;
+  max-width: 28px !important;
   margin: 0 !important;
   transform: translateY(-50%);
 }
@@ -268,14 +271,35 @@ body .sd-tooltip-arrow {
 }
 
 .word-editor-panel .superdoc-toolbar [data-item='btn-zoom'] {
-  padding: 0 4px !important;
+  padding: 0 3px !important;
   justify-content: center !important;
   gap: 2px !important;
 }
 
 .word-editor-panel .superdoc-toolbar [data-item='btn-zoom'] .sd-button-label {
+  flex: 0 1 auto !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
   text-align: center;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.word-editor-panel .superdoc-toolbar [data-item='btn-zoom'] .sd-dropdown-caret {
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 10px !important;
+  flex-shrink: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.word-editor-panel .superdoc-toolbar [data-item='btn-zoom'] .sd-dropdown-caret svg {
+  width: 10px !important;
+  height: 10px !important;
 }
 
 /* 缩放下拉弹层宽度与按钮对齐，并居中选项 */
@@ -298,7 +322,7 @@ body .toolbar-dropdown-menu:has(.toolbar-dropdown-option[data-item='btn-zoom-opt
 }
 
 /* 字体选择栏放大宽度：SuperDoc 默认 116px，放大到 160px，避免中英文字体名称被截断 */
-.word-editor-panel .superdoc-toolbar .sd-toolbar-item-ctn:has([data-item='btn-fontFamily']),
+.word-editor-panel .superdoc-toolbar .sd-toolbar-item-ctn:not(:has(> .overflow-menu)):has([data-item='btn-fontFamily']),
 .word-editor-panel .superdoc-toolbar .sd-font-combobox[data-item='btn-fontFamily'],
 .word-editor-panel .superdoc-toolbar .sd-font-combobox {
   width: 160px !important;
@@ -427,6 +451,26 @@ body .toolbar-table-grid-wrapper {
   box-shadow: none !important;
 }
 
+body .word-table-picker__cell {
+  background-color: #f3f4f6;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+}
+
+body .word-table-picker__cell[data-selected='true'] {
+  background-color: rgba(59, 130, 246, 0.35);
+  border-color: #2563eb;
+}
+
+.dark body .word-table-picker__cell {
+  background-color: #2d2d2d;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.dark body .word-table-picker__cell[data-selected='true'] {
+  background-color: rgba(59, 130, 246, 0.45);
+  border-color: #3b82f6;
+}
+
 /* 字号下拉面板本体也按内容收窄：默认 min-width 80px + 左对齐会让两位数字
  * 显得空旷。面板被 Teleport 到 body，选择器保持全局；用选项上的
  * btn-fontSize-option 标记只命中字号菜单，不影响缩放/行距等其它下拉。 */
@@ -514,10 +558,21 @@ body .toolbar-dropdown-menu:has(.toolbar-dropdown-option[data-item='btn-fontSize
   position: relative;
 }
 
+.word-editor-panel .overflow-menu-trigger,
+.word-editor-panel .overflow-menu-trigger .sd-toolbar-item,
+.word-editor-panel .overflow-menu-trigger .sd-toolbar-button {
+  width: 28px !important;
+  min-width: 28px !important;
+  max-width: 28px !important;
+}
+
 .word-editor-panel .overflow-menu_items {
   z-index: 10050;
+  left: auto !important;
+  right: 0 !important;
+  transform: none !important;
   width: max-content;
-  max-width: 348px;
+  max-width: min(348px, var(--word-toolbar-width, calc(100vw - 24px)));
   max-height: min(70vh, 420px);
   overflow-x: hidden;
   overflow-y: auto;
@@ -1226,11 +1281,11 @@ body .link-input-ctn .go-to-anchor a:hover {
   box-sizing: border-box;
   width: 154px;
   padding: 12px 10px 10px;
-  color: #f1f1f1;
-  background: #303030;
-  border: 1px solid #454545;
+  color: #1f1f1f;
+  background: #ffffff;
+  border: 1px solid #d4d4d4;
   border-radius: 6px;
-  box-shadow: 0 10px 28px rgb(0 0 0 / 48%);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 16%);
   font-size: 13px;
   line-height: 1.25;
   letter-spacing: 0;
@@ -1238,7 +1293,7 @@ body .link-input-ctn .go-to-anchor a:hover {
 
 .word-zoom-popup-title {
   margin-bottom: 7px;
-  color: #d8d8d8;
+  color: #525252;
   font-size: 12px;
   font-weight: 500;
 }
@@ -1259,7 +1314,7 @@ body .link-input-ctn .go-to-anchor a:hover {
 }
 
 .word-zoom-option:hover {
-  background: #414141;
+  background: #f0f0f0;
 }
 
 .word-zoom-option input {
@@ -1272,7 +1327,7 @@ body .link-input-ctn .go-to-anchor a:hover {
 
 .word-zoom-shortcut {
   margin-left: -4px;
-  color: #c9c9c9;
+  color: #6b7280;
 }
 
 .word-zoom-custom-row {
@@ -1281,8 +1336,8 @@ body .link-input-ctn .go-to-anchor a:hover {
   gap: 7px;
   margin-top: 7px;
   padding-top: 10px;
-  color: #d4d4d4;
-  border-top: 1px solid #464646;
+  color: #4b5563;
+  border-top: 1px solid #e5e7eb;
   font-size: 12px;
 }
 
@@ -1292,14 +1347,14 @@ body .link-input-ctn .go-to-anchor a:hover {
   align-items: center;
   width: 88px;
   height: 28px;
-  color: #d7d7d7;
-  background: #3a3a3a;
-  border: 1px solid #505050;
+  color: #1f1f1f;
+  background: #f5f5f5;
+  border: 1px solid #cccccc;
   border-radius: 4px;
 }
 
 .word-zoom-number-field:focus-within {
-  border-color: #6aa7ff;
+  border-color: #2563eb;
 }
 
 .word-zoom-number-field input {
@@ -1308,7 +1363,7 @@ body .link-input-ctn .go-to-anchor a:hover {
   width: 100%;
   height: 26px;
   padding: 0 3px 0 7px;
-  color: #fff;
+  color: #111111;
   background: transparent;
   border: 0;
   outline: 0;
@@ -1471,6 +1526,18 @@ body .link-input-ctn .go-to-anchor a:hover {
   padding-block: 7px;
   border-bottom: 1px solid #e7e7e7;
   line-height: 1.4;
+}
+
+.word-outline-item--interactive {
+  cursor: pointer;
+  border-radius: 4px;
+  padding-inline-end: 8px;
+}
+
+.word-outline-item--interactive:hover,
+.word-outline-item--interactive:focus-visible {
+  background: rgba(37, 99, 235, 0.08);
+  outline: none;
 }
 
 .word-outline-marker {
@@ -1951,9 +2018,37 @@ body .link-input-ctn .go-to-anchor a:hover {
 
 /* 10. 缩放弹出菜单 (.word-zoom-popup) */
 .dark .word-zoom-popup {
+  color: #f1f1f1;
   background-color: #1e1e1e !important;
   border-color: #383838 !important;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65) !important;
+}
+
+.dark .word-zoom-popup-title {
+  color: #d8d8d8;
+}
+
+.dark .word-zoom-shortcut {
+  color: #c9c9c9;
+}
+
+.dark .word-zoom-custom-row {
+  color: #d4d4d4;
+  border-top-color: #464646;
+}
+
+.dark .word-zoom-number-field {
+  color: #d7d7d7;
+  background: #2c2c2c;
+  border-color: #505050;
+}
+
+.dark .word-zoom-number-field:focus-within {
+  border-color: #6aa7ff;
+}
+
+.dark .word-zoom-number-field input {
+  color: #ffffff;
 }
 
 .dark .word-zoom-option:hover {
@@ -1974,8 +2069,9 @@ body .link-input-ctn .go-to-anchor a:hover {
   cursor: text !important;
 }
 
+/* Word 纸张在暗黑模式下仍为浅色纸面（纯白或护眼绿），光标始终保持纯黑高对比度 */
 .dark .word-editor-panel .ProseMirror {
-  caret-color: #ffffff !important;
+  caret-color: #000000 !important;
 }
 
 /* 当自定义 Office Caret 层激活时，隐藏原生浏览器 caret 避免双重光标重影 */
@@ -2001,12 +2097,8 @@ body .link-input-ctn .go-to-anchor a:hover {
   opacity: 1 !important;
 }
 
-/* 暗色模式下光标对比度适配 */
-.dark .officeagentic-word-caret {
-  background-color: #ffffff;
-}
-
-/* 如果暗色模式下页面背景仍为浅色纸张或护眼绿，光标保持纯黑 */
+/* 暗色模式下纸张仍为浅色（白纸或护眼绿），光标保持纯黑确保可见 */
+.dark .officeagentic-word-caret,
 .dark [data-word-eye-care='true'] .officeagentic-word-caret {
   background-color: #000000;
 }

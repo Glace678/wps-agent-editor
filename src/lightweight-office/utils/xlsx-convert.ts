@@ -7,7 +7,7 @@ import { applyFortuneCellStyle, hasVisibleExplicitStyle, parseThemeColors, toFor
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
 import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
 import { applyCommentsToCelldata, applyFortuneCellComment, collectFortuneComments } from './xlsx-comments'
-import { applyFortuneSheetMerges, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
+import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, collectFortuneBorderInfo } from './xlsx-borders'
 import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
 import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
@@ -99,7 +99,9 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             v: cellValue,
             m: cellValue === undefined
               ? undefined
-              : normalizedValue instanceof Date ? String(cellValue) : styledCell.text || String(cellValue),
+              : (normalizedValue instanceof Date || errorValue)
+                ? String(cellValue)
+                : styledCell.text || String(cellValue),
             f: formula,
             ct: richTextRuns
               ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
@@ -119,7 +121,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       ...collectFortuneColumnConfig(styledSheet),
     }
     const merge = collectFortuneMerges(styledSheet)
-    if (merge) config.merge = merge
+    if (merge) {
+      config.merge = merge
+      applyMergesToCelldata(celldata, merge)
+    }
     if (Object.keys(rowlen).length > 0) config.rowlen = rowlen
     if (Object.keys(rowhidden).length > 0) config.rowhidden = rowhidden
     // wps_04 F2: cell borders.
@@ -132,6 +137,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       celldata,
       config: Object.keys(config).length > 0 ? config : undefined,
       frozen: collectFortuneFrozen(styledSheet),
+      filter_select: collectFortuneAutoFilter(styledSheet),
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet, config),
@@ -140,8 +146,8 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       order,
       status: order === 0 ? 1 : 0,
       hide: styledSheet.state === 'hidden' || styledSheet.state === 'veryHidden' ? 1 : 0,
-      row: Math.max(styledSheet.actualRowCount + 49, 84),
-      column: Math.max(styledSheet.actualColumnCount + 9, 60),
+      row: Math.max(styledSheet.rowCount + 49, 84),
+      column: Math.max(styledSheet.columnCount + 9, 60),
     } satisfies Sheet
   })
 }
@@ -168,14 +174,23 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     const cells = authoredCells(sheet)
 
     let wroteContent = false
+    const exportedHyperlinkCoords = new Set<string>()
     for (const entry of cells || []) {
       // Skip malformed coordinates rather than letting exceljs misplace or throw.
       if (!validCellCoord(entry.r, entry.c)) continue
       const excelCell = worksheet.getCell(entry.r + 1, entry.c + 1)
-      const link = sheet.hyperlink?.[entry.r + '_' + entry.c]
+      const coordKey = entry.r + '_' + entry.c
+      const link = sheet.hyperlink?.[coordKey]
       const address = link ? exportHyperlink(link, worksheet.name) : undefined
-      if (address && entry.v?.v !== undefined && !entry.v.f) {
-        excelCell.value = { text: String(entry.v.v), hyperlink: address }
+      if (address && !entry.v?.f) {
+        const inlineText = entry.v?.ct?.t === 'inlineStr' && Array.isArray(entry.v.ct.s)
+          ? entry.v.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
+          : undefined
+        const linkText = entry.v?.v !== undefined && entry.v?.v !== null
+          ? String(entry.v.v)
+          : inlineText || (entry.v?.m !== undefined && entry.v?.m !== null ? String(entry.v.m) : link?.linkAddress || address)
+        excelCell.value = { text: linkText, hyperlink: address }
+        exportedHyperlinkCoords.add(coordKey)
       } else {
         applyFortuneCellValue(excelCell, entry.v)
       }
@@ -183,6 +198,23 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       // wps_04 F2: cell comments.
       applyFortuneCellComment(excelCell, entry.v)
       wroteContent = true
+    }
+
+    if (sheet.hyperlink) {
+      for (const [coordKey, link] of Object.entries(sheet.hyperlink)) {
+        if (exportedHyperlinkCoords.has(coordKey) || !link) continue
+        const [rText, cText] = coordKey.split('_')
+        const r = Number(rText)
+        const c = Number(cText)
+        if (!validCellCoord(r, c)) continue
+        const address = exportHyperlink(link, worksheet.name)
+        if (!address) continue
+        worksheet.getCell(r + 1, c + 1).value = {
+          text: link.linkAddress || address,
+          hyperlink: address,
+        }
+        wroteContent = true
+      }
     }
 
     applyFortuneSheetMerges(worksheet, sheet)

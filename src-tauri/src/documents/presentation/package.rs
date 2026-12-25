@@ -116,6 +116,11 @@ impl<'a> Package<'a> {
         self.optional_part(name).is_some()
     }
 
+    pub(super) fn contains_ignore_ascii_case(&self, name: &str) -> bool {
+        self.active_names()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+    }
+
     pub(super) fn active_names(&self) -> impl Iterator<Item = &str> {
         self.original
             .keys()

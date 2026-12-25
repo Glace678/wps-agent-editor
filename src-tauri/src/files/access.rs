@@ -21,6 +21,7 @@ const MAX_CHILD_GRANTS_PER_OWNER: usize = 2048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantSource {
     Dialog,
+    Attachment,
     Recent,
     Startup,
     Child,
@@ -118,6 +119,7 @@ impl AccessRegistry {
         if let Some((existing_id, _)) = grants.iter().find(|(_, grant)| {
             grant.owner == owner
                 && grant.source == GrantSource::Child
+                && grant.writable == parent.writable
                 && path_key(&grant.path) == canonical_key
         }) {
             return Ok(GrantedPath {
@@ -231,6 +233,18 @@ impl AccessRegistry {
         write: bool,
         expect_directory: Option<bool>,
     ) -> AppResult<(PathBuf, bool)> {
+        self.resolve_with_source(owner, path, grant_id, write, expect_directory)
+            .map(|(path, writable, _)| (path, writable))
+    }
+
+    pub fn resolve_with_source(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<(PathBuf, bool, GrantSource)> {
         let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         if path_key(&grant.path) != path_key(&requested) {
@@ -240,7 +254,7 @@ impl AccessRegistry {
             ));
         }
         validate_current_grant_path(&grant, &requested, write, expect_directory)?;
-        Ok((requested, grant.writable))
+        Ok((requested, grant.writable, grant.source))
     }
 
     pub fn resolve_grant(
@@ -418,6 +432,7 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
         GrantSource::Startup => Some(Duration::from_secs(10 * 60)),
         GrantSource::SaveDialog => Some(Duration::from_secs(2 * 60 * 60)),
         GrantSource::Dialog
+        | GrantSource::Attachment
         | GrantSource::Recent
         | GrantSource::Child
         | GrantSource::Home
@@ -492,12 +507,12 @@ fn validate_current_grant_path(
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> AppError {
-    app_error("internal", "The path grant registry is unavailable")
+    app_error(codes::INTERNAL, "The path grant registry is unavailable")
 }
 
 fn io_error(operation: &str, path: &Path, error: std::io::Error) -> AppError {
     app_error(
-        "io-error",
+        codes::IO_ERROR,
         format!("Failed to {operation} {}: {error}", path.display()),
     )
 }
@@ -700,6 +715,26 @@ mod tests {
                 .code,
             "access-denied"
         );
+
+        let writable_dir = access
+            .grant_existing("main", temp.path(), true, GrantSource::Dialog)
+            .unwrap();
+        let writable_child = access
+            .grant_child("main", &writable_dir.grant_id, temp.path(), &child)
+            .unwrap();
+        assert_ne!(
+            writable_child.grant_id, child_grant.grant_id,
+            "writable parent must not reuse a read-only child grant"
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &writable_child.path,
+                &writable_child.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
     }
 
     #[cfg(any(unix, windows))]

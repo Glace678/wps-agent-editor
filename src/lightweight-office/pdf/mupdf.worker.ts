@@ -3,7 +3,7 @@ import { destroyObject } from './worker/handles'
 import { PdfWorkerError, emptyStore, initializeMuPdf, mupdf, requireAuthenticated, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
-import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, updateImageAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -54,6 +54,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         authenticated: !needsPassword,
         journalEnabled: false,
         fonts: new Map(),
+        fontDescriptors: new Map(),
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
@@ -68,7 +69,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       } : openResult(next)
       disposeCurrent()
       current = next
-      return { result }
+      return { result, transfer: mutationTransfer(result) }
     } catch (error) {
       destroyObject(document)
       throw error
@@ -87,14 +88,18 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
 
   const state = requireDocument(request.documentId)
   if (request.type === 'authenticate') {
-    if (state.authenticated) return { result: { authenticated: true, document: openResult(state) } }
+    if (state.authenticated) {
+      const document = openResult(state)
+      return { result: { authenticated: true, document }, transfer: mutationTransfer(document) }
+    }
     if (state.document.authenticatePassword(request.password) <= 0) {
       return { result: { authenticated: false } }
     }
     // MuPDF's needsPassword() remains true for an encrypted file after a
     // successful unlock. Retain that authorization only on this document.
     state.authenticated = true
-    return { result: { authenticated: true, document: openResult(state) } }
+    const document = openResult(state)
+    return { result: { authenticated: true, document }, transfer: mutationTransfer(document) }
   }
 
   requireAuthenticated(state)
@@ -120,7 +125,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'upsertText') {
     withOperation(state, 'Edit PDF text', () => {
-      upsertTextAnnotation(state, request.annotation, request.fontData)
+      upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
     })
     const result = mutationResult(state)
     return {
@@ -137,6 +142,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         request.annotation,
         request.fontData,
         request.redactionRects,
+        request.auxFonts,
       )
     })
     const result = mutationResult(state)
@@ -148,16 +154,6 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'createImage') {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
-    })
-    const result = mutationResult(state)
-    return {
-      result,
-      transfer: mutationTransfer(result),
-    }
-  }
-  if (request.type === 'updateImage') {
-    withOperation(state, 'Move or resize PDF image', () => {
-      updateImageAnnotation(state, request.annotation)
     })
     const result = mutationResult(state)
     return {

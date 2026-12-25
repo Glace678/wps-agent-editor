@@ -79,6 +79,8 @@ async function buildFidelityTestPdf(): Promise<number[]> {
   const img = new mupdf.Image(makeSolidPng(200, 100))
   dev.fillImage(img, [200, 0, 0, 100, 60, 260], 1)
   img.destroy()
+  // Right-aligned numeric table cell
+  drawText(dev, helv, 14, 560, 194, '123.45', [0, 0, 0])
   writer.endPage()
   writer.close()
   const doc = new mupdf.PDFDocument(Uint8Array.from(outBuf.asUint8Array()))
@@ -90,7 +92,16 @@ async function buildFidelityTestPdf(): Promise<number[]> {
 async function installMock(page: Page, pdfBytes: number[], secondDocument = false): Promise<void> {
   await page.addInitScript(({ bytes, secondDocument }) => {
     let currentPdf = Uint8Array.from(bytes)
-    const invoke = async (command: string): Promise<unknown> => {
+    let saveCount = 0
+    let modifiedAt = 1_788_825_600_000
+    const binaryBytes = (value: unknown): Uint8Array | null => {
+      if (value instanceof Uint8Array) return value
+      if (value instanceof ArrayBuffer) return new Uint8Array(value)
+      if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      if (Array.isArray(value) && value.every((item) => Number.isInteger(item))) return Uint8Array.from(value as number[])
+      return null
+    }
+    const invoke = async (command: string, args?: unknown): Promise<unknown> => {
       if (command === 'plugin:event|listen') return 1
       if (command === 'plugin:event|unlisten') return null
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
@@ -104,8 +115,18 @@ async function installMock(page: Page, pdfBytes: number[], secondDocument = fals
         }
       }
       if (command === 'documents_read_file') return currentPdf
+      if (command === 'documents_save_binary') {
+        const nextBytes = binaryBytes(args)
+        if (!nextBytes) throw new Error('Expected binary payload for documents_save_binary')
+        currentPdf = new Uint8Array(nextBytes.byteLength)
+        currentPdf.set(nextBytes)
+        modifiedAt += 1_000
+        saveCount += 1
+        Reflect.set(window, '__WAE_FIDELITY_SAVE_COUNT__', saveCount)
+        return null
+      }
       if (command === 'files_stat') {
-        return { exists: true, size: currentPdf.length, modifiedAt: 1_788_825_600_000, createdAt: 1_788_825_600_000, extension: 'pdf' }
+        return { exists: true, size: currentPdf.length, modifiedAt, createdAt: 1_788_825_600_000, extension: 'pdf' }
       }
       if (command === 'providers_auth_status') return {}
       if (command === 'agents_conversations_import_codex') {
@@ -117,6 +138,7 @@ async function installMock(page: Page, pdfBytes: number[], secondDocument = fals
     Object.assign(window, {
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __WAE_FIDELITY_SAVE_COUNT__: 0,
     })
   }, { bytes: pdfBytes, secondDocument })
 }
@@ -327,4 +349,68 @@ test('places the PDF insertion caret at the clicked glyph on a monospace line', 
     await expect(draft).toHaveCount(0)
   }
   await testInfo.attach('pdf-caret-positions', { body: JSON.stringify(measurements), contentType: 'application/json' })
+})
+
+test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom step, and rotated background sampling', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installMock(page, await buildFidelityTestPdf())
+  await page.setViewportSize({ width: 1280, height: 600 })
+  await page.goto('/')
+  const pageImg = page.locator('[data-page-num="1"] > img')
+  await expect(pageImg).toBeVisible({ timeout: 30_000 })
+
+  // 1. P2-1: Zoom Out from Fit Page steps below the fitted zoom rather than jumping back to a larger prior zoom.
+  for (let i = 0; i < 5; i++) await page.getByTestId('pdf-zoom-in').click()
+  const zoomedInPct = Number.parseInt((await page.getByTestId('pdf-zoom-reset').textContent()) ?? '0', 10)
+  expect(zoomedInPct).toBeGreaterThanOrEqual(140)
+  await page.getByTestId('pdf-fit-page').click()
+  const fitPct = Number.parseInt((await page.getByTestId('pdf-zoom-reset').textContent()) ?? '0', 10)
+  expect(fitPct).toBeLessThan(100)
+  await page.getByTestId('pdf-zoom-out').click()
+  const afterOutPct = Number.parseInt((await page.getByTestId('pdf-zoom-reset').textContent()) ?? '0', 10)
+  expect(afterOutPct).toBeLessThan(fitPct)
+  await page.getByTestId('pdf-zoom-reset').click()
+
+  // 2. P1-1: Right-aligned numeric body cell renders with text-align: right.
+  await page.getByTestId('pdf-edit-mode').click()
+  const paragraphs = page.locator('[data-pdf-body-paragraph]')
+  await expect(paragraphs).toHaveCount(3, { timeout: 15_000 })
+  await paragraphs.nth(2).click()
+  const rightDraft = page.locator('[data-pdf-body-draft="true"] .pdf-annot-text')
+  await expect(rightDraft).toBeVisible()
+  await expect(rightDraft).toHaveCSS('text-align', 'right')
+  await page.keyboard.press('Escape')
+
+  // 3. P1-4: Under 90° rotation, background color sampling of the yellow code box still samples yellow.
+  const beforeRotateSrc = await pageImg.getAttribute('src')
+  await page.getByTestId('pdf-rotate-right').click()
+  await expect(pageImg).not.toHaveAttribute('src', beforeRotateSrc ?? '', { timeout: 15_000 })
+  await paragraphs.nth(1).click()
+  const rotatedBg = await page.locator('[data-pdf-body-draft="true"] [data-pdf-text-viewport]')
+    .evaluate((el) => getComputedStyle(el).backgroundColor)
+  expect(rotatedBg).not.toBe('rgb(255, 255, 255)')
+  await page.keyboard.press('Escape')
+  await page.getByTestId('pdf-rotate-left').click()
+
+  // 4. P0-3: Style-only edit (color change without altering text) on a body draft persists via Ctrl+S.
+  await paragraphs.nth(2).click()
+  await expect(rightDraft).toBeVisible()
+  await page.getByTestId('pdf-font-color').click()
+  await page.getByTestId('pdf-font-color-menu').getByRole('option', { name: '#ff0000', exact: true }).click()
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_FIDELITY_SAVE_COUNT__'))).toBe(1)
+  const savedRedAnnot = page.locator('[data-annot-id] .pdf-annot-text').first()
+  await expect(savedRedAnnot).toBeVisible({ timeout: 20_000 })
+  await expect(savedRedAnnot).toHaveCSS('color', 'rgb(255, 0, 0)')
+
+  // 5. P1-5: Pressing Ctrl+Z while actively typing in a new text box does NOT delete the box via MuPDF journal undo.
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 420, y: 320 } })
+  const activeEditor = page.locator('.pdf-annot-text[contenteditable="true"]')
+  await expect(activeEditor).toBeVisible({ timeout: 15_000 })
+  await page.keyboard.insertText('LiveTyping')
+  const countBeforeUndo = await page.locator('[data-annot-id]').count()
+  await page.keyboard.press('Control+z')
+  expect(await page.locator('[data-annot-id]').count()).toBe(countBeforeUndo)
 })

@@ -60,7 +60,7 @@ pub(super) fn start_python(
         file_path,
         _temp_dir: None,
         events,
-        child: Arc::new(Mutex::new(child)),
+        child: Mutex::new(DebugChild::new(child)),
         pid,
         control: DebugControl::Python {
             stdin,
@@ -123,11 +123,8 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                     Ok(count) => {
                         let previous = session.output_bytes.fetch_add(count, Ordering::Relaxed);
                         if previous >= OUTPUT_LIMIT_BYTES {
-                            // Guard: the monitor may have reaped the child in
-                            // the same instant; never signal a PID that could
-                            // already be released for reuse (wps_02 D-11).
-                            if !session.stopping.load(Ordering::SeqCst) {
-                                reaper::terminate_process_tree_sync(Some(session.pid));
+                            if !session.stopping.swap(true, Ordering::SeqCst) {
+                                let _ = terminate_child(&session);
                             }
                             break;
                         }
@@ -141,7 +138,7 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                                 json!({ "event": "error", "messageKey": "debugger.outputLimit" }),
                             );
                             if !session.stopping.swap(true, Ordering::SeqCst) {
-                                reaper::terminate_process_tree_sync(Some(session.pid));
+                                let _ = terminate_child(&session);
                             }
                             break;
                         }

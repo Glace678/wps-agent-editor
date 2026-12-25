@@ -32,7 +32,12 @@ impl DrawingIds {
                     return Ok(None);
                 }
                 scratch.clear();
-                part.read_to_end(&mut scratch)?;
+                part.by_ref()
+                    .take((MAX_XML_BYTES as u64).saturating_add(1))
+                    .read_to_end(&mut scratch)?;
+                if scratch.len() > MAX_XML_BYTES {
+                    return Ok(None);
+                }
                 scratch.as_slice()
             };
             if !is_utf8_xml(bytes) {
@@ -54,8 +59,20 @@ impl DrawingIds {
             return Ok(());
         }
         let mut reader = Reader::from_reader(bytes);
+        let mut events = 0_usize;
         loop {
-            match reader.read_event() {
+            let event = reader.read_event();
+            events = events
+                .checked_add(1)
+                .ok_or_else(|| invalid_word("Drawing ID XML event count overflow"))?;
+            if events > MAX_XML_EVENTS {
+                return Err(limit_error(
+                    "xml-events",
+                    events as u64,
+                    MAX_XML_EVENTS as u64,
+                ));
+            }
+            match event {
                 Ok(Event::Start(element) | Event::Empty(element))
                     if element.local_name().as_ref() == b"docPr" =>
                 {

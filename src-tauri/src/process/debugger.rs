@@ -82,6 +82,22 @@ enum DebugControl {
     },
 }
 
+struct DebugChild {
+    child: Child,
+    exited: bool,
+    exit_code: Option<i32>,
+}
+
+impl DebugChild {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            exited: false,
+            exit_code: None,
+        }
+    }
+}
+
 struct DebugSession {
     id: String,
     window_label: String,
@@ -89,9 +105,10 @@ struct DebugSession {
     inspector_path: PathBuf,
     _temp_dir: Option<TempDir>,
     events: Channel<Value>,
-    child: Arc<Mutex<Child>>,
+    child: Mutex<DebugChild>,
     pid: u32,
     control: DebugControl,
+    /// Monotonic stop latch: once `true`, never reset back to `false`.
     stopping: AtomicBool,
     exit_emitted: AtomicBool,
     output_bytes: Arc<std::sync::atomic::AtomicUsize>,
@@ -220,13 +237,12 @@ pub fn start(
 }
 
 pub fn stop(window: &WebviewWindow, session_id: &str) -> AppResult<bool> {
-    let session = find_session(window.label(), session_id);
-    let Some(session) = session else {
+    let Some(session) = sessions()
+        .lock()
+        .remove(&session_key(window.label(), session_id))
+    else {
         return Ok(false);
     };
-    sessions()
-        .lock()
-        .remove(&session_key(&session.window_label, &session.id));
     stop_session(&session);
     Ok(true)
 }
@@ -250,6 +266,61 @@ pub fn stop_window(window_label: &str) -> usize {
     removed.len()
 }
 
+/// Poll `try_wait` while holding `session.child`. Because termination also
+/// acquires `session.child` and checks `exited`, sibling threads can never
+/// signal a recycled PID and `session.stopping` stays strictly monotonic.
+fn try_reap_child(session: &DebugSession) -> std::io::Result<Option<Option<i32>>> {
+    let mut guard = session.child.lock();
+    if guard.exited {
+        return Ok(Some(guard.exit_code));
+    }
+    match guard.child.try_wait()? {
+        Some(status) => {
+            guard.exited = true;
+            guard.exit_code = status.code();
+            session.stopping.store(true, Ordering::SeqCst);
+            Ok(Some(guard.exit_code))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Signal and reap the debugged child while holding `session.child` so no
+/// monitor thread can reap and release `session.pid` concurrently (wps_02 D-11).
+fn terminate_child(session: &DebugSession) -> Option<i32> {
+    let mut guard = session.child.lock();
+    if guard.exited {
+        return guard.exit_code;
+    }
+    match guard.child.try_wait() {
+        Ok(Some(status)) => {
+            guard.exited = true;
+            guard.exit_code = status.code();
+            return guard.exit_code;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log::debug!(
+                "debug child try_wait before terminate failed for session {}: {error}",
+                session.id
+            );
+        }
+    }
+    reaper::terminate_process_tree_sync(Some(session.pid));
+    let status = match guard.child.kill() {
+        Ok(()) => guard.child.wait().ok(),
+        Err(error) => {
+            log::debug!("debug child kill failed for session {}: {error}", session.id);
+            guard.child.try_wait().ok().flatten()
+        }
+    };
+    if let Some(status) = status {
+        guard.exited = true;
+        guard.exit_code = status.code();
+    }
+    guard.exit_code
+}
+
 fn stop_session(session: &DebugSession) {
     if session.stopping.swap(true, Ordering::SeqCst) {
         return;
@@ -263,9 +334,8 @@ fn stop_session(session: &DebugSession) {
             let _ = stdin.lock().flush();
         }
     }
-    reaper::terminate_process_tree_sync(Some(session.pid));
-    let _ = session.child.lock().kill();
-    emit_exit_once(session, None);
+    let code = terminate_child(session);
+    emit_exit_once(session, code);
 }
 
 pub fn send_command(

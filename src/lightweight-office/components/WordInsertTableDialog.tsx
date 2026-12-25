@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { X, ChevronUp, ChevronDown } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
@@ -183,30 +183,66 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   const { language } = useTranslation()
   const texts = INSERT_TABLE_TEXTS[language as LanguageCode] ?? INSERT_TABLE_TEXTS.en
   const initial = getInitialDimensions()
-  const [cols, setCols] = useState(initial.cols)
-  const [rows, setRows] = useState(initial.rows)
+  const [colsInput, setColsInput] = useState(String(initial.cols))
+  const [rowsInput, setRowsInput] = useState(String(initial.rows))
   const [widthMode, setWidthMode] = useState<'auto' | 'fixed'>('auto')
-  const [fixedWidth, setFixedWidth] = useState('0.16')
+  const [fixedWidth, setFixedWidth] = useState('2.50')
   const [remember, setRemember] = useState(initial.remember)
+  const colsInputRef = useRef<HTMLInputElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
-    if (open) {
-      const current = getInitialDimensions()
-      setCols(current.cols)
-      setRows(current.rows)
-      setRemember(current.remember)
-      // Reset the column-width mode each open so a temporary fixed choice from the
-      // previous use is not silently carried over.
-      setWidthMode('auto')
-      setFixedWidth('0.16')
+    if (!open) return
+    const current = getInitialDimensions()
+    setColsInput(String(current.cols))
+    setRowsInput(String(current.rows))
+    setRemember(current.remember)
+    // Reset the column-width mode each open so a temporary fixed choice from the
+    // previous use is not silently carried over.
+    setWidthMode('auto')
+    setFixedWidth('2.50')
+
+    // Re-focus the columns input on the next animation frame so SuperDoc's
+    // ToolbarDropdown close handler (`focusTrigger`) cannot steal focus away.
+    const focusFrame = requestAnimationFrame(() => {
+      colsInputRef.current?.focus()
+    })
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onCloseRef.current()
+      }
+    }
+    document.addEventListener('keydown', onGlobalKeyDown, true)
+    return () => {
+      cancelAnimationFrame(focusFrame)
+      document.removeEventListener('keydown', onGlobalKeyDown, true)
     }
   }, [open])
 
   if (!open) return null
 
+  const parseSafeDimension = (raw: string, fallback: number, min: number, max: number): number => {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    if (!Number.isFinite(parsed)) return fallback
+    return Math.max(min, Math.min(max, parsed))
+  }
+
+  const stepCols = (delta: number) => {
+    const current = parseSafeDimension(colsInput, 1, 1, 63)
+    setColsInput(String(Math.max(1, Math.min(63, current + delta))))
+  }
+
+  const stepRows = (delta: number) => {
+    const current = parseSafeDimension(rowsInput, 1, 1, 1000)
+    setRowsInput(String(Math.max(1, Math.min(1000, current + delta))))
+  }
+
   const handleConfirm = () => {
-    const safeCols = Math.max(1, Math.min(63, Math.round(cols) || 1))
-    const safeRows = Math.max(1, Math.min(1000, Math.round(rows) || 1))
+    const safeCols = parseSafeDimension(colsInput, 1, 1, 63)
+    const safeRows = parseSafeDimension(rowsInput, 1, 1, 1000)
     if (remember) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify({ rows: safeRows, cols: safeCols }))
@@ -237,26 +273,26 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
 
   return (
     <div
-      className="fixed inset-0 z-[10080] flex items-center justify-center bg-black/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[10080] flex items-center justify-center bg-black/40 backdrop-blur-[2px] dark:bg-black/60"
       onPointerDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
       onKeyDown={handleKeyDown}
     >
       <div
-        className="w-[360px] rounded-xl border border-black/15 bg-[#1f1f1f] text-[#f0f0f0] shadow-2xl dark:border-white/15 dark:bg-[#1f1f1f]"
+        className="w-[360px] rounded-xl border border-black/15 bg-white text-[#1f1f1f] shadow-2xl dark:border-white/15 dark:bg-[#1f1f1f] dark:text-[#f0f0f0]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="word-insert-table-title"
       >
         {/* Title Bar */}
-        <div className="flex h-11 items-center justify-between border-b border-white/10 px-4">
+        <div className="flex h-11 items-center justify-between border-b border-black/10 px-4 dark:border-white/10">
           <span id="word-insert-table-title" className="text-[14px] font-medium tracking-wide">
             {texts.title}
           </span>
           <button
             type="button"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-white/70 hover:bg-white/10 hover:text-white"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-black/60 hover:bg-black/5 hover:text-black dark:text-white/70 dark:hover:bg-white/10 dark:hover:text-white"
             onClick={onClose}
             aria-label="Close"
           >
@@ -268,38 +304,40 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
         <div className="space-y-4 p-4 text-[13px]">
           {/* Section: 表格尺寸 */}
           <div>
-            <div className="mb-2 text-[13px] font-medium text-white/90">
+            <div className="mb-2 text-[13px] font-medium text-black/90 dark:text-white/90">
               {texts.tableSize}
             </div>
             <div className="space-y-2.5 pl-2">
               {/* 列数 */}
               <div className="flex items-center justify-between">
-                <label htmlFor="word-insert-table-cols" className="text-white/80">
+                <label htmlFor="word-insert-table-cols" className="text-black/80 dark:text-white/80">
                   {texts.columns}
                 </label>
-                <div className="flex h-7 w-28 items-center rounded border border-[#0067c0] bg-[#121212] px-2 focus-within:ring-1 focus-within:ring-[#0067c0]">
+                <div className="flex h-7 w-28 items-center rounded border border-[#0067c0] bg-[#f8f9fa] px-2 focus-within:ring-1 focus-within:ring-[#0067c0] dark:bg-[#121212]">
                   <input
+                    ref={colsInputRef}
                     id="word-insert-table-cols"
                     type="number"
                     min={1}
                     max={63}
-                    value={cols}
-                    onChange={(e) => setCols(Math.max(1, Math.min(63, parseInt(e.target.value, 10) || 1)))}
-                    className="w-full bg-transparent text-left text-[13px] font-medium text-white outline-none"
+                    value={colsInput}
+                    onChange={(e) => setColsInput(e.target.value)}
+                    onBlur={() => setColsInput(String(parseSafeDimension(colsInput, 1, 1, 63)))}
+                    className="w-full bg-transparent text-left text-[13px] font-medium text-[#1f1f1f] outline-none dark:text-white"
                     autoFocus
                   />
-                  <div className="flex flex-col text-white/60">
+                  <div className="flex flex-col text-black/50 dark:text-white/60">
                     <button
                       type="button"
-                      className="hover:text-white"
-                      onClick={() => setCols((c) => Math.min(63, c + 1))}
+                      className="hover:text-black dark:hover:text-white"
+                      onClick={() => stepCols(1)}
                     >
                       <ChevronUp className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
-                      className="hover:text-white"
-                      onClick={() => setCols((c) => Math.max(1, c - 1))}
+                      className="hover:text-black dark:hover:text-white"
+                      onClick={() => stepCols(-1)}
                     >
                       <ChevronDown className="h-3 w-3" />
                     </button>
@@ -309,31 +347,32 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
 
               {/* 行数 */}
               <div className="flex items-center justify-between">
-                <label htmlFor="word-insert-table-rows" className="text-white/80">
+                <label htmlFor="word-insert-table-rows" className="text-black/80 dark:text-white/80">
                   {texts.rows}
                 </label>
-                <div className="flex h-7 w-28 items-center rounded border border-white/20 bg-[#121212] px-2 focus-within:border-[#0067c0] focus-within:ring-1 focus-within:ring-[#0067c0]">
+                <div className="flex h-7 w-28 items-center rounded border border-black/20 bg-[#f8f9fa] px-2 focus-within:border-[#0067c0] focus-within:ring-1 focus-within:ring-[#0067c0] dark:border-white/20 dark:bg-[#121212]">
                   <input
                     id="word-insert-table-rows"
                     type="number"
                     min={1}
                     max={1000}
-                    value={rows}
-                    onChange={(e) => setRows(Math.max(1, Math.min(1000, parseInt(e.target.value, 10) || 1)))}
-                    className="w-full bg-transparent text-left text-[13px] font-medium text-white outline-none"
+                    value={rowsInput}
+                    onChange={(e) => setRowsInput(e.target.value)}
+                    onBlur={() => setRowsInput(String(parseSafeDimension(rowsInput, 1, 1, 1000)))}
+                    className="w-full bg-transparent text-left text-[13px] font-medium text-[#1f1f1f] outline-none dark:text-white"
                   />
-                  <div className="flex flex-col text-white/60">
+                  <div className="flex flex-col text-black/50 dark:text-white/60">
                     <button
                       type="button"
-                      className="hover:text-white"
-                      onClick={() => setRows((r) => Math.min(1000, r + 1))}
+                      className="hover:text-black dark:hover:text-white"
+                      onClick={() => stepRows(1)}
                     >
                       <ChevronUp className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
-                      className="hover:text-white"
-                      onClick={() => setRows((r) => Math.max(1, r - 1))}
+                      className="hover:text-black dark:hover:text-white"
+                      onClick={() => stepRows(-1)}
                     >
                       <ChevronDown className="h-3 w-3" />
                     </button>
@@ -345,7 +384,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
 
           {/* Section: 列宽选择 */}
           <div>
-            <div className="mb-2 text-[13px] font-medium text-white/90">
+            <div className="mb-2 text-[13px] font-medium text-black/90 dark:text-white/90">
               {texts.columnWidth}
             </div>
             <div className="space-y-2 pl-2">
@@ -359,23 +398,23 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                   onChange={() => setWidthMode('fixed')}
                   className="h-4 w-4 accent-[#0067c0]"
                 />
-                <label htmlFor="word-width-fixed" className="cursor-pointer text-white/80">
+                <label htmlFor="word-width-fixed" className="cursor-pointer text-black/80 dark:text-white/80">
                   {texts.fixedWidth}
                 </label>
                 <div className="ml-auto flex items-center gap-1.5">
-                  <div className="flex h-7 w-20 items-center rounded border border-white/20 bg-[#121212] px-2">
+                  <div className="flex h-7 w-20 items-center rounded border border-black/20 bg-[#f8f9fa] px-2 dark:border-white/20 dark:bg-[#121212]">
                     <input
                       type="text"
                       disabled={widthMode !== 'fixed'}
                       value={fixedWidth}
                       onChange={(e) => setFixedWidth(e.target.value)}
-                      className="w-full bg-transparent text-left text-[12px] text-white outline-none disabled:opacity-40"
+                      className="w-full bg-transparent text-left text-[12px] text-[#1f1f1f] outline-none disabled:opacity-40 dark:text-white"
                     />
-                    <div className="flex flex-col text-white/60">
+                    <div className="flex flex-col text-black/50 dark:text-white/60">
                       <button
                         type="button"
                         disabled={widthMode !== 'fixed'}
-                        className="hover:text-white disabled:opacity-30"
+                        className="hover:text-black disabled:opacity-30 dark:hover:text-white"
                         onClick={() => {
                           const v = parseFloat(fixedWidth) || 0
                           setFixedWidth((v + 0.1).toFixed(2))
@@ -386,7 +425,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                       <button
                         type="button"
                         disabled={widthMode !== 'fixed'}
-                        className="hover:text-white disabled:opacity-30"
+                        className="hover:text-black disabled:opacity-30 dark:hover:text-white"
                         onClick={() => {
                           const v = parseFloat(fixedWidth) || 0
                           setFixedWidth(Math.max(0.1, v - 0.1).toFixed(2))
@@ -396,7 +435,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                       </button>
                     </div>
                   </div>
-                  <span className="text-[12px] text-white/70">{texts.cm}</span>
+                  <span className="text-[12px] text-black/70 dark:text-white/70">{texts.cm}</span>
                 </div>
               </div>
 
@@ -410,7 +449,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                   onChange={() => setWidthMode('auto')}
                   className="h-4 w-4 accent-[#0067c0]"
                 />
-                <label htmlFor="word-width-auto" className="cursor-pointer text-white/80">
+                <label htmlFor="word-width-auto" className="cursor-pointer text-black/80 dark:text-white/80">
                   {texts.autoWidth}
                 </label>
               </div>
@@ -419,7 +458,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
 
           {/* Section: 记忆选项 */}
           <div className="pt-1">
-            <label className="flex cursor-pointer items-center gap-2 text-white/80">
+            <label className="flex cursor-pointer items-center gap-2 text-black/80 dark:text-white/80">
               <input
                 type="checkbox"
                 checked={remember}
@@ -432,7 +471,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
         </div>
 
         {/* Footer Buttons */}
-        <div className="flex items-center justify-end gap-2.5 border-t border-white/10 px-4 py-3">
+        <div className="flex items-center justify-end gap-2.5 border-t border-black/10 px-4 py-3 dark:border-white/10">
           <button
             type="button"
             className="h-8 min-w-[72px] rounded-[6px] bg-[#0067c0] px-4 text-[13px] font-medium text-white hover:bg-[#005a9e] active:bg-[#004e8a]"
@@ -442,7 +481,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
           </button>
           <button
             type="button"
-            className="h-8 min-w-[72px] rounded-[6px] border border-white/15 bg-white/[0.06] px-4 text-[13px] text-white hover:bg-white/10 active:bg-white/15"
+            className="h-8 min-w-[72px] rounded-[6px] border border-black/15 bg-black/[0.04] px-4 text-[13px] text-[#1f1f1f] hover:bg-black/[0.08] active:bg-black/[0.12] dark:border-white/15 dark:bg-white/[0.06] dark:text-white dark:hover:bg-white/10 dark:active:bg-white/15"
             onClick={onClose}
           >
             {texts.cancel}

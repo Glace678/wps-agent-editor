@@ -172,3 +172,45 @@ fn damaged_record_is_preserved_and_reported() {
     assert_eq!(error.code, "conversation-corrupt");
     assert_eq!(fs::read(path).unwrap(), b"broken");
 }
+
+#[test]
+fn delete_removes_record_and_backup_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-delete-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    // Second save triggers atomic_write_json backup creation (`{id}.json.bak`).
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(record_path.is_file());
+    assert!(backup_path.is_file());
+
+    assert!(store.delete(id).unwrap());
+    assert!(!record_path.exists());
+    assert!(!backup_path.exists());
+    assert!(store.list().is_empty());
+}

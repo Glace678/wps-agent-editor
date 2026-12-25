@@ -39,11 +39,11 @@ pub(super) async fn convert(
         .iter()
         .any(|attempt| attempt["code"] == "file-too-large");
     let code = if timed_out {
-        "timeout"
+        codes::TIMEOUT
     } else if output_too_large {
-        "file-too-large"
+        codes::FILE_TOO_LARGE
     } else {
-        "conversion-failed"
+        codes::CONVERSION_FAILED
     };
     Err(AppError::new(
         code,
@@ -64,6 +64,21 @@ pub(super) async fn convert(
     })))
 }
 
+pub(super) fn conversion_destination(
+    temp_dir: &Path,
+    source: &Path,
+    target_extension: &str,
+) -> Option<PathBuf> {
+    let file_stem = source.file_stem().filter(|value| !value.is_empty())?;
+    // Append `.ext` onto the full stem instead of `Path::with_extension`,
+    // which truncates multi-dot stems (e.g. `Q1.2026.doc` -> `Q1.docx`) while
+    // LibreOffice writes `Q1.2026.docx`.
+    let mut file_name = OsString::from(file_stem);
+    file_name.push(".");
+    file_name.push(target_extension);
+    Some(temp_dir.join(file_name))
+}
+
 async fn convert_with_backend(
     source: &Path,
     target: ConversionTarget,
@@ -72,9 +87,12 @@ async fn convert_with_backend(
 ) -> Result<Vec<u8>, Value> {
     let temp = tempfile::tempdir()
         .map_err(|error| attempt_error(backend.id(), "io-error", &error.to_string(), None, None))?;
-    let file_stem = source
-        .file_stem()
-        .filter(|value| !value.is_empty())
+    // Host grants resolve to canonical `\\?\` verbatim paths on Windows;
+    // LibreOffice and Office/WPS COM (`Documents.Open`, `Workbooks.Open`,
+    // `Presentations.Open`) reject verbatim prefixes.
+    let runtime_source = dunce::simplified(source);
+    let runtime_temp_dir = dunce::simplified(temp.path());
+    let destination = conversion_destination(runtime_temp_dir, runtime_source, target.extension)
         .ok_or_else(|| {
             attempt_error(
                 backend.id(),
@@ -84,11 +102,10 @@ async fn convert_with_backend(
                 None,
             )
         })?;
-    let destination = temp.path().join(file_stem).with_extension(target.extension);
 
     let result = match backend {
         ConverterBackend::LibreOffice { executable } => {
-            let profile = temp.path().join("profile");
+            let profile = runtime_temp_dir.join("profile");
             std::fs::create_dir_all(&profile).map_err(|error| {
                 attempt_error(backend.id(), "io-error", &error.to_string(), None, None)
             })?;
@@ -110,8 +127,8 @@ async fn convert_with_backend(
                 OsString::from("--convert-to"),
                 OsString::from(target.libreoffice_filter),
                 OsString::from("--outdir"),
-                temp.path().as_os_str().to_owned(),
-                source.as_os_str().to_owned(),
+                runtime_temp_dir.as_os_str().to_owned(),
+                runtime_source.as_os_str().to_owned(),
             ];
             run_process(executable, &args, timeout, Some(&destination))
                 .await
@@ -132,7 +149,7 @@ async fn convert_with_backend(
             save_format,
             ..
         } => {
-            let script_path = temp.path().join("convert.ps1");
+            let script_path = runtime_temp_dir.join("convert.ps1");
             tokio::fs::write(&script_path, WINDOWS_COM_SCRIPT)
                 .await
                 .map_err(|error| {
@@ -147,7 +164,7 @@ async fn convert_with_backend(
                 OsString::from("-File"),
                 script_path.into_os_string(),
                 OsString::from("-Source"),
-                source.as_os_str().to_owned(),
+                runtime_source.as_os_str().to_owned(),
                 OsString::from("-Destination"),
                 destination.as_os_str().to_owned(),
                 OsString::from("-ProgramId"),
@@ -174,7 +191,7 @@ async fn convert_with_backend(
             let args = vec![
                 OsString::from("-e"),
                 OsString::from(MAC_POWERPOINT_SCRIPT),
-                source.as_os_str().to_owned(),
+                runtime_source.as_os_str().to_owned(),
                 destination.as_os_str().to_owned(),
             ];
             run_process(osascript, &args, timeout, Some(&destination))

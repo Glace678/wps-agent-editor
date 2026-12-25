@@ -78,10 +78,10 @@ export function collectFortuneImages(
   const result: NonNullable<Sheet['images']> = []
   for (const [index, entry] of images.entries()) {
     const { tl, br, ext }: ImageBounds = entry.range
-    const left = x.start(tl.nativeCol) + tl.nativeColOff / EMU_PER_PIXEL
-    const top = y.start(tl.nativeRow) + tl.nativeRowOff / EMU_PER_PIXEL
-    const width = br ? x.start(br.nativeCol) + br.nativeColOff / EMU_PER_PIXEL - left : ext?.width
-    const height = br ? y.start(br.nativeRow) + br.nativeRowOff / EMU_PER_PIXEL - top : ext?.height
+    const left = x.start(tl.nativeCol) + (tl.nativeColOff ?? 0) / EMU_PER_PIXEL
+    const top = y.start(tl.nativeRow) + (tl.nativeRowOff ?? 0) / EMU_PER_PIXEL
+    const width = br ? x.start(br.nativeCol) + (br.nativeColOff ?? 0) / EMU_PER_PIXEL - left : ext?.width
+    const height = br ? y.start(br.nativeRow) + (br.nativeRowOff ?? 0) / EMU_PER_PIXEL - top : ext?.height
     if (!width || !height || width <= 0 || height <= 0) continue
     const image = workbook.getImage(Number(entry.imageId))
     const src = image?.base64 || imageBufferToBase64(image?.buffer)
@@ -107,12 +107,12 @@ export function applyFortuneImages(workbook: ExcelJS.Workbook, worksheet: ExcelJ
       nativeRow: vertical.index, nativeRowOff: vertical.offset } as ExcelJS.Anchor
   }
   for (const { src, left, top, width, height } of sheet.images) {
-    const match = /^data:image\/(png|jpe?g|gif);base64,(.+)$/.exec(src)
+    const match = /^data:image\/(png|jpe?g|gif);base64,(.+)$/i.exec(src)
     const right = left + width
     const bottom = top + height
     if (!match || ![left, top, right, bottom].every(Number.isFinite)
       || left < 0 || top < 0 || width <= 0 || height <= 0 || right > x.max || bottom > y.max) continue
-    const format = match[1]
+    const format = match[1].toLowerCase()
     const extension = format === 'jpg' ? 'jpeg' : format
     if (extension !== 'png' && extension !== 'gif' && extension !== 'jpeg') continue
     const id = workbook.addImage({ extension, base64: match[2] })

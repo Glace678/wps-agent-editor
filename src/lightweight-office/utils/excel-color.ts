@@ -227,12 +227,25 @@ export function isExcelInlineStringCell(cell: Cell | null | undefined) {
   return cell?.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s) && cell.ct.s.length > 0
 }
 
-export function scheduleExcelCanvasRefresh() {
+export function scheduleExcelCanvasRefresh(
+  api?: { syncViewportSize?: (forceRedraw?: boolean) => void } | null,
+) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
-      window.dispatchEvent(new Event('resize'))
+      if (api?.syncViewportSize) api.syncViewportSize(true)
+      else window.dispatchEvent(new Event('resize'))
     })
   })
+}
+
+export function isPureBlackExcelColor(value: unknown): boolean {
+  if (!isAuthoredExcelCellColor(value)) return false
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, '')
+  return normalized === '#000'
+    || normalized === '#000000'
+    || normalized === 'black'
+    || normalized === 'rgb(0,0,0)'
+    || normalized === 'rgba(0,0,0,1)'
 }
 
 export function resolveExcelCellEditorColors(
@@ -241,9 +254,10 @@ export function resolveExcelCellEditorColors(
 ) {
   const hasBackground = isAuthoredExcelCellColor(cell?.bg)
   const hasFontColor = !isImplicitFortuneFontColor(cell?.fc)
+  const liftBlackOnDark = darkMode && !hasBackground && isPureBlackExcelColor(cell?.fc)
   return {
     background: hasBackground ? cell!.bg!.trim() : darkMode ? '#000000' : '#ffffff',
-    foreground: hasFontColor
+    foreground: hasFontColor && !liftBlackOnDark
       ? cell!.fc!.trim()
       : hasBackground
         ? '#000000'

@@ -207,7 +207,7 @@ export function AgentChat({
         )}
 
         {/* Main Chat Conversation Area */}
-        <AgentChatTranscript agentId={agentId} agentName={agentName}
+        <AgentChatTranscript agentId={agentId} conversationId={activeConversationId} agentName={agentName}
           agentColor={currentAgent?.color || '#3b82f6'} agentRole={currentAgent?.role}
           isRunning={isRunning} onSelectPrompt={handleStarterPrompt} />
 

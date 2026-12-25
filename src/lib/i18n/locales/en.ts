@@ -855,6 +855,7 @@ export const en = {
     'agent-unavailable': 'The agent is unavailable.',
     cancelled: 'The operation was cancelled.',
     'conversation-corrupt': 'The conversation data is corrupted.',
+    'conversion-failed': 'Document conversion failed.',
     'document-processing-limit': 'The document exceeded a processing limit.',
     'document-request-expired': 'The document request expired.',
     'run-already-active': 'A run is already active.',

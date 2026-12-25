@@ -4,6 +4,7 @@ import { isSamePath } from '@/lib/path'
 
 interface CodeBreakpointDecorationsOptions {
   editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
+  loadState: 'loading' | 'ready' | 'error'
   debugBreakpoints: number[]
   debugCurrentFile: string|null
   filePath: string
@@ -12,9 +13,10 @@ interface CodeBreakpointDecorationsOptions {
 }
 
 export function useCodeBreakpointDecorations({
-    editorRef, debugBreakpoints, debugCurrentFile, filePath, debugCurrentLine, decorationsRef
+    editorRef, loadState, debugBreakpoints, debugCurrentFile, filePath, debugCurrentLine, decorationsRef
 }: CodeBreakpointDecorationsOptions) {
   useEffect(() => {
+    if (loadState !== 'ready') return
     const editor = editorRef.current
     if (!editor) return
     const decorations: monaco.editor.IModelDeltaDecoration[] = []
@@ -41,5 +43,5 @@ export function useCodeBreakpointDecorations({
       })
     }
     decorationsRef.current?.set(decorations)
-  }, [debugBreakpoints, debugCurrentFile, debugCurrentLine, filePath])
+  }, [debugBreakpoints, debugCurrentFile, debugCurrentLine, filePath, loadState])
 }

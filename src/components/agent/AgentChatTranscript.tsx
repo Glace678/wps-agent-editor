@@ -12,6 +12,7 @@ const bottomMarginPx = 32
 
 interface TranscriptProps {
   agentId: string | null
+  conversationId?: string
   agentName: string
   agentRole?: string
   agentColor: string
@@ -19,7 +20,7 @@ interface TranscriptProps {
   onSelectPrompt: (id: string) => void
 }
 
-export function AgentChatTranscript({ agentId, agentName, agentRole, agentColor, isRunning, onSelectPrompt }: TranscriptProps) {
+export function AgentChatTranscript({ agentId, conversationId, agentName, agentRole, agentColor, isRunning, onSelectPrompt }: TranscriptProps) {
   const { t } = useTranslation()
   const messages = useAgentStore((state) => agentId ? state.messages[agentId] ?? emptyMessages : emptyMessages)
   const areaRef = useRef<HTMLDivElement>(null)
@@ -44,7 +45,7 @@ export function AgentChatTranscript({ agentId, agentName, agentRole, agentColor,
     observer.observe(content)
     observer.observe(viewport)
     return () => observer.disconnect()
-  }, [agentId])
+  }, [agentId, conversationId])
 
   return (
     <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2">

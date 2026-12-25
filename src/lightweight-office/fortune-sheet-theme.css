@@ -653,9 +653,9 @@
 
 /* Font Size dropdown popup (no search bar, compact list directly at top) */
 .excel-editor-shell .fortune-toolbar-combo-popup[data-excel-picker-kind='font-size'] {
-  min-width: 52px !important;
-  width: 56px !important;
-  max-width: 64px !important;
+  min-width: 72px !important;
+  width: 76px !important;
+  max-width: 88px !important;
   padding: 4px 0 !important;
   border-radius: var(--excel-dropdown-radius) !important;
   overflow: hidden !important;
@@ -722,7 +722,7 @@
   font-family: inherit;
   font-size: 12px;
   text-align: center;
-  caret-color: #ffffff;
+  caret-color: currentColor;
 }
 
 .dark .excel-editor-shell .excel-font-size-toolbar-input {
@@ -764,6 +764,35 @@
 }
 
 /* Dialog surfaces and secondary commands. */
+.dark .excel-editor-shell .fortune-link-modify-modal,
+.dark .excel-editor-shell .fortune-link-modify-modal.range-selection-modal,
+.dark .excel-editor-shell #range-dialog {
+  background: var(--fortune-dark-dialog-bg, #1e1e24);
+  color: var(--fortune-dark-dialog-text, #f9fafb);
+  border-color: var(--fortune-dark-dialog-border, #3d3d46);
+  box-shadow:
+    0 0 0 1px var(--fortune-dark-dialog-border, #3d3d46),
+    0 14px 32px rgb(0 0 0 / 72%);
+}
+
+.dark .excel-editor-shell .fortune-link-modify-modal .fortune-toolbar-button:hover {
+  background-color: var(--fortune-dark-hover);
+}
+
+.dark .excel-editor-shell .fortune-link-modify-modal .link-content {
+  color: var(--fortune-dark-dialog-func, #60a5fa);
+}
+
+.dark .excel-editor-shell .fortune-context-menu,
+.dark .excel-editor-shell #luckysheet-dataVerification-showHintBox {
+  background: var(--fortune-dark-picker-bg);
+  color: var(--fortune-dark-text);
+  border-color: var(--fortune-dark-picker-border);
+  box-shadow:
+    0 0 0 1px var(--fortune-dark-picker-border),
+    0 10px 28px rgb(0 0 0 / 72%);
+}
+
 .dark .excel-editor-shell .fortune-message-box-button.button-default,
 .dark .excel-editor-shell .fortune-link-modify-modal .button-default,
 .dark .excel-editor-shell .fortune-filter-menu .button-default,
@@ -923,6 +952,14 @@
 /* Fortune's icons use fixed dark presentation attributes instead of currentColor. */
 .dark .excel-editor-shell .fortune-container svg {
   color: #e8e8e8;
+}
+
+/* Formula bar `fx` and sheet-tab scroll chevrons omit fill/stroke attributes
+   entirely, so SVG defaults them to pure black (invisible on dark chrome). */
+.dark .excel-editor-shell .fortune-fx-icon svg,
+.dark .excel-editor-shell .fortune-sheettab-scroll svg {
+  fill: #d6d6d6;
+  color: #d6d6d6;
 }
 
 .dark .excel-editor-shell .fortune-container :is(svg, svg *)[fill="#000" i],

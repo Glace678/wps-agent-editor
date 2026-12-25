@@ -429,3 +429,61 @@ fn provider_error_event_is_not_treated_as_success() {
 fn rejects_unsupported_reasoning_shape_without_inventing_values() {
     assert!(openai_reasoning_effort(&Some(json!({ "kind": "auto" }))).is_none());
 }
+
+#[test]
+fn anthropic_event_delta_skips_empty_text_chunks() {
+    let start_empty = json!({
+        "type": "content_block_start",
+        "content_block": { "type": "text", "text": "" }
+    });
+    assert_eq!(
+        anthropic_event_delta("content_block_start", &start_empty),
+        None
+    );
+    let delta_empty = json!({
+        "type": "content_block_delta",
+        "delta": { "type": "text_delta", "text": "" }
+    });
+    assert_eq!(
+        anthropic_event_delta("content_block_delta", &delta_empty),
+        None
+    );
+    let delta_non_empty = json!({
+        "type": "content_block_delta",
+        "delta": { "type": "text_delta", "text": "Hello" }
+    });
+    assert_eq!(
+        anthropic_event_delta("content_block_delta", &delta_non_empty),
+        Some("Hello")
+    );
+}
+
+#[test]
+fn google_request_body_omits_empty_system_instruction() {
+    let without_system = google_request_body(
+        &[ProviderMessage {
+            role: "user".to_owned(),
+            content: "hi".to_owned(),
+        }],
+        &None,
+    );
+    assert!(without_system.get("systemInstruction").is_none());
+
+    let with_system = google_request_body(
+        &[
+            ProviderMessage {
+                role: "system".to_owned(),
+                content: "be concise".to_owned(),
+            },
+            ProviderMessage {
+                role: "user".to_owned(),
+                content: "hi".to_owned(),
+            },
+        ],
+        &None,
+    );
+    assert_eq!(
+        with_system.pointer("/systemInstruction/parts/0/text"),
+        Some(&json!("be concise"))
+    );
+}

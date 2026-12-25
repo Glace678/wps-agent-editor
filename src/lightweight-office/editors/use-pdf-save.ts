@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
 import { desktopApi } from '@/platform'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { useEditorStore } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import type { LanguageCode } from '@/lib/i18n'
@@ -21,6 +22,8 @@ interface PdfSaveInputs {
   hasUncommittedText: () => boolean
   discardFreshAnnotations: () => void
   blurActiveTextEditor: () => void
+  flushBodyDrafts: () => void
+  preserveViewForReload: () => void
   requestReload: () => void
   onSaveSuccess: () => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
@@ -32,8 +35,8 @@ function staleDocument(): MuPdfClientError {
 
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
-  mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, requestReload,
-  onSaveSuccess, onRegisterSave,
+  mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
+  preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
   const savingOwner = useRef<MuPdfWorkerClient | null>(null)
@@ -49,6 +52,7 @@ export function usePdfSave({
     try {
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushBodyDrafts()
       await mutationQueueRef.current
       if (!current()) throw staleDocument()
       if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
@@ -75,17 +79,34 @@ export function usePdfSave({
       if (!current()) return
       const sameTarget = samePath(target.path, filePath)
       if (sameTarget) {
-        const stat = await desktopApi.files.stat(filePath)
-        if (!current()) return
-        baselineRef.current = stat
+        try {
+          const stat = await desktopApi.files.stat(filePath)
+          if (!current()) return
+          baselineRef.current = stat
+        } catch (cause) {
+          console.warn('[PdfViewer] Post-save stat failed:', cause)
+        }
       }
       if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
       dirtyRef.current = false
       onSaveSuccess()
-      if (sameTarget) requestReload()
-      else {
-        // A durable save is not undone by a recent-file bookkeeping failure.
-        void desktopApi.files.open(target.path).catch(cause => console.warn('[PdfViewer] Recent-file update failed:', cause))
+      if (sameTarget) {
+        preserveViewForReload()
+        requestReload()
+      } else {
+        // A durable save is not undone by a recent-file bookkeeping failure;
+        // await open before switching and release its grant if this viewer already unmounted.
+        try {
+          await desktopApi.files.open(target.path)
+        } catch (cause) {
+          console.warn('[PdfViewer] Recent-file update failed:', cause)
+        }
+        if (!current()) {
+          if (!samePath(useEditorStore.getState().currentFile ?? '', target.path)) {
+            releaseDocumentGrant(target.path)
+          }
+          return
+        }
         setCurrentFile(target.path, target.path.split(/[/\\]/).pop() || target.path)
       }
     } catch (cause) {
@@ -99,8 +120,8 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, hasSignatures,
-    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, queuedEditsRef, requestReload, setCurrentFile])
+  }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts, hasSignatures,
+    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)

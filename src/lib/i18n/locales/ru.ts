@@ -854,6 +854,7 @@ export const ru = {
     'agent-unavailable': 'Агент недоступен.',
     cancelled: 'Операция была отменена.',
     'conversation-corrupt': 'Данные беседы повреждены.',
+    'conversion-failed': 'Не удалось преобразовать документ.',
     'document-processing-limit': 'Документ превысил ограничение обработки.',
     'document-request-expired': 'Срок запроса документа истёк.',
     'run-already-active': 'Запуск уже выполняется.',

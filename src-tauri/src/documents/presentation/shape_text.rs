@@ -240,17 +240,37 @@ pub(super) fn rewrite_shape_text(
     let mut writer = Writer::new(Vec::with_capacity(xml.len()));
     let mut shape_id = None::<String>;
     let mut shape_depth = 0_usize;
-    let mut first_text_written = false;
     let mut in_text_body = false;
-    let mut skip_text_depth = 0_usize;
+    let mut txbody_depth = 0_usize;
+    let mut capturing_p_depth = 0_usize;
+    let mut current_p: Vec<Event<'static>> = Vec::new();
+    let mut captured_paragraphs: Vec<Vec<Event<'static>>> = Vec::new();
     loop {
         let event = reader.read_event().map_err(xml_error)?;
-        if skip_text_depth > 0 {
+        if capturing_p_depth > 0 {
             match event {
-                Event::Start(_) => skip_text_depth += 1,
-                Event::End(_) => skip_text_depth -= 1,
+                Event::Start(start) => {
+                    shape_depth += 1;
+                    txbody_depth += 1;
+                    capturing_p_depth += 1;
+                    current_p.push(Event::Start(start.into_owned()));
+                }
+                Event::End(end) => {
+                    shape_depth = shape_depth.saturating_sub(1);
+                    txbody_depth = txbody_depth.saturating_sub(1);
+                    capturing_p_depth -= 1;
+                    current_p.push(Event::End(end.into_owned()));
+                    if capturing_p_depth == 0 {
+                        captured_paragraphs.push(std::mem::take(&mut current_p));
+                    }
+                }
+                Event::DocType(_) => {
+                    return Err(invalid_presentation(
+                        "DTD declarations are not allowed in OOXML",
+                    ));
+                }
                 Event::Eof => return Err(invalid_presentation("Unexpected end of slide XML")),
-                _ => {}
+                other => current_p.push(other.into_owned()),
             }
             continue;
         }
@@ -261,8 +281,9 @@ pub(super) fn rewrite_shape_text(
                 if name == b"sp" && shape_depth == 0 {
                     shape_depth = 1;
                     shape_id = None;
-                    first_text_written = false;
                     in_text_body = false;
+                    txbody_depth = 0;
+                    captured_paragraphs.clear();
                     writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 } else {
                     if shape_depth > 0 {
@@ -271,41 +292,24 @@ pub(super) fn rewrite_shape_text(
                             shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
                         }
                     }
-                    if name == b"txBody"
+                    if in_text_body {
+                        txbody_depth += 1;
+                        if txbody_depth == 2 && name == b"p" {
+                            capturing_p_depth = 1;
+                            current_p.clear();
+                            current_p.push(Event::Start(event.into_owned()));
+                            continue;
+                        }
+                    } else if name == b"txBody"
                         && shape_id
                             .as_ref()
                             .is_some_and(|id| replacements.contains_key(id))
                     {
                         in_text_body = true;
+                        txbody_depth = 1;
+                        captured_paragraphs.clear();
                     }
-                    if name == b"t"
-                        && in_text_body
-                        && shape_id
-                            .as_ref()
-                            .is_some_and(|id| replacements.contains_key(id))
-                    {
-                        let text_element_name =
-                            String::from_utf8_lossy(event.name().as_ref()).into_owned();
-                        writer
-                            .write_event(Event::Start(event.to_owned()))
-                            .map_err(xml_error)?;
-                        if !first_text_written {
-                            let text = &replacements[shape_id.as_ref().expect("shape id")];
-                            writer
-                                .write_event(Event::Text(BytesText::new(text)))
-                                .map_err(xml_error)?;
-                            first_text_written = true;
-                        }
-                        writer
-                            .write_event(Event::End(BytesEnd::new(text_element_name)))
-                            .map_err(xml_error)?;
-                        // The matching closing event is consumed by `skip_text_depth`,
-                        // so keep the surrounding shape depth balanced here.
-                        shape_depth = shape_depth.saturating_sub(1);
-                        skip_text_depth = 1;
-                    } else {
-                        writer.write_event(Event::Start(event)).map_err(xml_error)?;
-                    }
+                    writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 }
             }
             Event::Empty(event) => {
@@ -314,7 +318,9 @@ pub(super) fn rewrite_shape_text(
                 if shape_depth > 0 && name == b"cNvPr" && shape_id.is_none() {
                     shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
                 }
-                if name == b"txBody"
+                if in_text_body && txbody_depth == 1 && name == b"p" {
+                    captured_paragraphs.push(vec![Event::Empty(event.into_owned())]);
+                } else if name == b"txBody"
                     && shape_id
                         .as_ref()
                         .is_some_and(|id| replacements.contains_key(id))
@@ -330,26 +336,6 @@ pub(super) fn rewrite_shape_text(
                     writer
                         .write_event(Event::End(BytesEnd::new(element_name)))
                         .map_err(xml_error)?;
-                    first_text_written = !replacement.is_empty();
-                } else if name == b"t"
-                    && in_text_body
-                    && shape_id
-                        .as_ref()
-                        .is_some_and(|id| replacements.contains_key(id))
-                {
-                    if !first_text_written {
-                        writer
-                            .write_event(Event::Start(BytesStart::new("a:t")))
-                            .map_err(xml_error)?;
-                        let text = &replacements[shape_id.as_ref().expect("shape id")];
-                        writer
-                            .write_event(Event::Text(BytesText::new(text)))
-                            .map_err(xml_error)?;
-                        writer
-                            .write_event(Event::End(BytesEnd::new("a:t")))
-                            .map_err(xml_error)?;
-                        first_text_written = true;
-                    }
                 } else {
                     writer.write_event(Event::Empty(event)).map_err(xml_error)?;
                 }
@@ -357,15 +343,19 @@ pub(super) fn rewrite_shape_text(
             Event::End(event) => {
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
-                if name == b"txBody" && in_text_body {
-                    if !first_text_written {
+                if in_text_body {
+                    txbody_depth = txbody_depth.saturating_sub(1);
+                    if name == b"txBody" && txbody_depth == 0 {
                         let replacement = &replacements[shape_id.as_ref().expect("shape id")];
-                        if !replacement.is_empty() {
-                            write_generated_text_paragraph(&mut writer, replacement)?;
-                            first_text_written = true;
-                        }
+                        write_rewritten_paragraphs(
+                            &mut writer,
+                            &captured_paragraphs,
+                            replacement,
+                            reader.decoder(),
+                        )?;
+                        captured_paragraphs.clear();
+                        in_text_body = false;
                     }
-                    in_text_body = false;
                 }
                 if shape_depth > 0 {
                     shape_depth -= 1;
@@ -389,12 +379,179 @@ pub(super) fn rewrite_shape_text(
     Ok(output)
 }
 
+fn split_text_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return vec![""];
+    }
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+fn write_rewritten_paragraphs(
+    writer: &mut Writer<Vec<u8>>,
+    captured_paragraphs: &[Vec<Event<'static>>],
+    replacement: &str,
+    decoder: quick_xml::Decoder,
+) -> AppResult<()> {
+    let lines = split_text_lines(replacement);
+    if captured_paragraphs.is_empty() {
+        if !replacement.is_empty() {
+            for line in lines {
+                write_generated_text_paragraph(writer, line)?;
+                ensure_xml_limit(writer.get_ref())?;
+            }
+        }
+        return Ok(());
+    }
+    for (index, line) in lines.iter().enumerate() {
+        let template = captured_paragraphs
+            .get(index)
+            .unwrap_or_else(|| captured_paragraphs.last().expect("non-empty paragraphs"));
+        write_paragraph_with_line(writer, template, line, decoder)?;
+        ensure_xml_limit(writer.get_ref())?;
+    }
+    Ok(())
+}
+
+fn write_inline_text_run(writer: &mut Writer<Vec<u8>>, line: &str) -> AppResult<()> {
+    let escaped = quick_xml::escape::escape(line);
+    writer
+        .get_mut()
+        .write_all(format!("<a:r><a:t xml:space=\"preserve\">{escaped}</a:t></a:r>").as_bytes())
+        .map_err(AppError::from)
+}
+
+fn write_paragraph_with_line(
+    writer: &mut Writer<Vec<u8>>,
+    events: &[Event<'static>],
+    line: &str,
+    decoder: quick_xml::Decoder,
+) -> AppResult<()> {
+    if let [Event::Empty(empty)] = events {
+        if line.is_empty() {
+            return writer
+                .write_event(Event::Empty(empty.clone()))
+                .map_err(xml_error);
+        }
+        let name = String::from_utf8_lossy(empty.name().as_ref()).into_owned();
+        writer
+            .write_event(Event::Start(empty.clone()))
+            .map_err(xml_error)?;
+        write_inline_text_run(writer, line)?;
+        return writer
+            .write_event(Event::End(BytesEnd::new(name)))
+            .map_err(xml_error);
+    }
+
+    let mut wrote_text = false;
+    let mut skip_depth = 0_usize;
+    let last_index = events.len().saturating_sub(1);
+    for (index, event) in events.iter().enumerate() {
+        if skip_depth > 0 {
+            match event {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Start(start) if local_name(start.name().as_ref()) == b"t" => {
+                let tag_name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                if !wrote_text {
+                    let preserved = replace_attribute(start, b"xml:space", "preserve", decoder)?;
+                    writer
+                        .write_event(Event::Start(preserved))
+                        .map_err(xml_error)?;
+                    writer
+                        .write_event(Event::Text(BytesText::new(line)))
+                        .map_err(xml_error)?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(tag_name)))
+                        .map_err(xml_error)?;
+                    wrote_text = true;
+                } else {
+                    writer
+                        .write_event(Event::Start(start.clone()))
+                        .map_err(xml_error)?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(tag_name)))
+                        .map_err(xml_error)?;
+                }
+                skip_depth = 1;
+            }
+            Event::Start(start) if local_name(start.name().as_ref()) == b"br" => {
+                skip_depth = 1;
+            }
+            Event::Empty(empty) if local_name(empty.name().as_ref()) == b"br" => {}
+            Event::Empty(empty) if local_name(empty.name().as_ref()) == b"t" => {
+                if !wrote_text {
+                    let tag_name = String::from_utf8_lossy(empty.name().as_ref()).into_owned();
+                    let preserved = replace_attribute(empty, b"xml:space", "preserve", decoder)?;
+                    writer
+                        .write_event(Event::Start(preserved))
+                        .map_err(xml_error)?;
+                    writer
+                        .write_event(Event::Text(BytesText::new(line)))
+                        .map_err(xml_error)?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(tag_name)))
+                        .map_err(xml_error)?;
+                    wrote_text = true;
+                } else {
+                    writer
+                        .write_event(Event::Empty(empty.clone()))
+                        .map_err(xml_error)?;
+                }
+            }
+            Event::Start(start)
+                if !wrote_text && local_name(start.name().as_ref()) == b"endParaRPr" =>
+            {
+                if !line.is_empty() {
+                    write_inline_text_run(writer, line)?;
+                    wrote_text = true;
+                }
+                writer
+                    .write_event(Event::Start(start.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::Empty(empty)
+                if !wrote_text && local_name(empty.name().as_ref()) == b"endParaRPr" =>
+            {
+                if !line.is_empty() {
+                    write_inline_text_run(writer, line)?;
+                    wrote_text = true;
+                }
+                writer
+                    .write_event(Event::Empty(empty.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::End(end) if index == last_index && local_name(end.name().as_ref()) == b"p" => {
+                if !wrote_text && !line.is_empty() {
+                    write_inline_text_run(writer, line)?;
+                    wrote_text = true;
+                }
+                writer
+                    .write_event(Event::End(end.clone()))
+                    .map_err(xml_error)?;
+            }
+            other => writer.write_event(other.clone()).map_err(xml_error)?,
+        }
+    }
+    Ok(())
+}
+
 fn write_generated_text_body_children(writer: &mut Writer<Vec<u8>>, text: &str) -> AppResult<()> {
     writer
         .get_mut()
         .write_all(b"<a:bodyPr/><a:lstStyle/>")
         .map_err(AppError::from)?;
-    write_generated_text_paragraph(writer, text)
+    for line in split_text_lines(text) {
+        write_generated_text_paragraph(writer, line)?;
+        ensure_xml_limit(writer.get_ref())?;
+    }
+    Ok(())
 }
 
 fn write_generated_text_paragraph(writer: &mut Writer<Vec<u8>>, text: &str) -> AppResult<()> {
@@ -456,9 +613,17 @@ pub(super) fn write_generated_text_shape(
     y: u32,
     height: u32,
 ) -> AppResult<()> {
-    let escaped = quick_xml::escape::escape(text);
+    let paragraphs = split_text_lines(text)
+        .into_iter()
+        .map(|line| {
+            let escaped = quick_xml::escape::escape(line);
+            format!(
+                "<a:p><a:r><a:rPr lang=\"zh-CN\"/><a:t xml:space=\"preserve\">{escaped}</a:t></a:r><a:endParaRPr lang=\"zh-CN\"/></a:p>"
+            )
+        })
+        .collect::<String>();
     let xml = format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Office Agentic Text {id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr><p:ph type=\"{placeholder_type}\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"{y}\"/><a:ext cx=\"8229600\" cy=\"{height}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"zh-CN\"/><a:t xml:space=\"preserve\">{escaped}</a:t></a:r><a:endParaRPr lang=\"zh-CN\"/></a:p></p:txBody></p:sp>"
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Office Agentic Text {id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr><p:ph type=\"{placeholder_type}\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"{y}\"/><a:ext cx=\"8229600\" cy=\"{height}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"
     );
     writer
         .get_mut()

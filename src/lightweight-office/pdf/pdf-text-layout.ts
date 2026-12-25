@@ -15,13 +15,14 @@ export function pdfTextFontFamily(record: PdfTextAnnotationRecord): string {
 /** True when a text annotation contains inline color/weight/italic/wide-space variations. */
 export function hasHeterogeneousSpans(record: PdfTextAnnotationRecord): boolean {
   const lines = record.lineSpans
-  if (!lines || lines.length === 0) return false
+  if (!Array.isArray(lines) || lines.length === 0) return false
   const baseColor = record.color.toLowerCase()
   const baseBold = record.font.weight >= 700
   const baseItalic = record.font.style !== 'normal'
   for (const spans of lines) {
+    if (!Array.isArray(spans)) continue
     for (const span of spans) {
-      if (!span.text) continue
+      if (!span || typeof span.text !== 'string' || !span.text) continue
       if (span.spaceWidthPt) return true
       if (span.color && span.color.toLowerCase() !== baseColor) return true
       if (span.bold !== undefined && span.bold !== baseBold) return true

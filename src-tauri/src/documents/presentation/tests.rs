@@ -888,3 +888,97 @@ fn adding_slide_with_highest_valid_id_uses_a_hole_not_an_invalid_value() {
         .collect();
     assert_eq!(ids, [2147483647, 256]);
 }
+
+#[test]
+fn part_allocation_avoids_case_insensitive_zip_collisions() {
+    // Rename slide1 to Slide2.xml (capital S) and include Image1.PNG so
+    // case-sensitive allocators would collide with slide2.xml / image1.png.
+    let mut parts = read_test_zip(&make_pptx(&[("Upper", "Slide")], b"media"));
+    let slide = parts.remove("ppt/slides/slide1.xml").unwrap();
+    parts.insert("ppt/slides/Slide2.xml".to_owned(), slide);
+    let rels = String::from_utf8(parts.remove(PRESENTATION_RELS_PART).unwrap()).unwrap();
+    parts.insert(
+        PRESENTATION_RELS_PART.to_owned(),
+        rels.replace("slides/slide1.xml", "slides/Slide2.xml")
+            .into_bytes(),
+    );
+    let types = String::from_utf8(parts.remove(CONTENT_TYPES_PART).unwrap()).unwrap();
+    parts.insert(
+        CONTENT_TYPES_PART.to_owned(),
+        types
+            .replace("/ppt/slides/slide1.xml", "/ppt/slides/Slide2.xml")
+            .into_bytes(),
+    );
+    parts.insert("ppt/media/Image1.PNG".to_owned(), b"png".to_vec());
+    let pptx = write_test_zip(parts);
+
+    // Adding a slide must not emit a colliding lowercase ppt/slides/slide2.xml.
+    let added = edit(
+        request(
+            pptx.clone(),
+            PresentationEditOperation::Add {
+                after_slide_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let out = added.data.unwrap();
+    let out_parts = read_test_zip(&out);
+    assert!(out_parts.contains_key("ppt/slides/Slide2.xml"));
+    assert!(out_parts.contains_key("ppt/slides/slide1.xml"));
+    assert!(!out_parts.contains_key("ppt/slides/slide2.xml"));
+
+    // Adding a second slide must skip Slide2.xml (case-insensitively) and allocate slide3.xml.
+    let added_second = edit(
+        request(
+            out,
+            PresentationEditOperation::Add {
+                after_slide_index: 1,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let out2 = read_test_zip(&added_second.data.unwrap());
+    assert!(out2.contains_key("ppt/slides/Slide2.xml"));
+    assert!(out2.contains_key("ppt/slides/slide3.xml"));
+    assert!(!out2.contains_key("ppt/slides/slide2.xml"));
+
+    // Normalized media allocation must avoid colliding with ppt/media/Image1.PNG.
+    let package = Package::open(&pptx).unwrap();
+    let allocated =
+        allocate_normalized_media_path(&package, "ppt/media/image1.wmf", &HashSet::new()).unwrap();
+    assert_eq!(allocated, "ppt/media/image1_wae1.png");
+}
+
+#[test]
+fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
+    let xml = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="5" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr lvl="0"/><a:r><a:rPr b="1"/><a:t>Bullet 1</a:t></a:r><a:endParaRPr lang="en-US"/></a:p><a:p><a:pPr lvl="0"/><a:r><a:rPr b="1"/><a:t>Bullet 2</a:t></a:r><a:endParaRPr lang="en-US"/></a:p><a:p><a:pPr lvl="0"/><a:r><a:rPr b="1"/><a:t>Bullet 3</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+
+    // Shrinking 3 bullets to 1 line with leading/trailing spaces must drop trailing bullets and preserve spaces.
+    let shrunk = rewrite_shape_text(
+        xml.as_bytes(),
+        &[("5".to_owned(), "  Only one  ".to_owned())],
+    )
+    .unwrap();
+    let shrunk_xml = String::from_utf8(shrunk.clone()).unwrap();
+    assert_eq!(shrunk_xml.matches("<a:p>").count(), 1);
+    assert!(shrunk_xml.contains(r#"xml:space="preserve""#));
+    let parsed_shrunk = parse_shapes(&shrunk).unwrap();
+    assert_eq!(parsed_shrunk[0].text, "  Only one  ");
+
+    // Expanding 1 paragraph into 3 lines must create 3 formatted paragraphs that round-trip identically.
+    let expanded = rewrite_shape_text(
+        &shrunk,
+        &[("5".to_owned(), "Line A\nLine B\nLine C".to_owned())],
+    )
+    .unwrap();
+    let expanded_xml = String::from_utf8(expanded.clone()).unwrap();
+    assert_eq!(expanded_xml.matches("<a:p>").count(), 3);
+    assert_eq!(expanded_xml.matches(r#"<a:rPr b="1"/>"#).count(), 3);
+    let parsed_expanded = parse_shapes(&expanded).unwrap();
+    assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
+}

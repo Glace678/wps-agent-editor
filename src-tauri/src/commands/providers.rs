@@ -258,7 +258,16 @@ pub async fn providers_custom_test(
             error: Some("connection-failed"),
         });
     }
-    let value = crate::agents::provider::read_bounded_json(response).await?;
+    let value = match crate::agents::provider::read_bounded_json(response).await {
+        Ok(value) => value,
+        Err(_) => {
+            return Ok(CustomProviderTestResult {
+                success: false,
+                models: vec![],
+                error: Some("connection-failed"),
+            })
+        }
+    };
     let models = value["data"]
         .as_array()
         .into_iter()
@@ -500,6 +509,12 @@ fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinitio
             // catalog would overwrite the bundled `is_local: true` (e.g. Ollama)
             // with `false` and desync the local-provider UX. Keep the most-local flag.
             provider.is_local |= bundled.is_local;
+        } else {
+            let Ok(validated_api) = validate_base_url(&provider.api) else {
+                continue;
+            };
+            provider.api = validated_api;
+            provider.default_api = None;
         }
         providers.insert(provider.id.clone(), provider);
     }
@@ -610,5 +625,40 @@ mod tests {
         apply_base_url_override(&mut provider, None);
         assert_eq!(provider.api, "https://api.openai.com/v1");
         assert!(!provider.is_api_overridden);
+    }
+
+    #[test]
+    fn merge_rejects_invalid_remote_only_api_urls() {
+        let remote = vec![
+            builtin(
+                "remote-http",
+                "Remote HTTP",
+                "http://untrusted.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "remote-creds",
+                "Remote Creds",
+                "https://user:secret@evil.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "remote-valid",
+                "Remote Valid",
+                "https://trusted.example/v1/",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+        ];
+        let merged = merge_with_builtins(remote);
+        assert!(merged.iter().all(|provider| provider.id != "remote-http"));
+        assert!(merged.iter().all(|provider| provider.id != "remote-creds"));
+        let valid = merged
+            .iter()
+            .find(|provider| provider.id == "remote-valid")
+            .expect("valid remote provider retained");
+        assert_eq!(valid.api, "https://trusted.example/v1");
     }
 }

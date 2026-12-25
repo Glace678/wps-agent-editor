@@ -61,10 +61,12 @@ export function useExcelViewportLayout({
         toolbarResizeObserver.disconnect()
         toolbarResizeObserver.observe(toolbar)
       }
+      const api = workbookRef.current
+      if (!api?.setToolbarWidth) return
       const width = toolbar.clientWidth
-      if (width === lastToolbarWidth) return
+      if (width <= 0 || width === lastToolbarWidth) return
       lastToolbarWidth = width
-      workbookRef.current?.setToolbarWidth?.(width)
+      api.setToolbarWidth(width)
     }
     const scheduleToolbarResize = () => {
       if (toolbarResizeFrame !== null) return
@@ -164,7 +166,9 @@ export function useExcelViewportLayout({
       }
       const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
       if (!ratioCurrent) return
-      ratioCurrent.click()
+      flushSync(() => {
+        ratioCurrent.click()
+      })
       const items = shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item')
       const resetItem = Array.from(items).find((item) => item.textContent?.trim() === '100%')
       if (resetItem) resetItem.click()
@@ -362,9 +366,13 @@ export function useExcelViewportLayout({
         '.fortune-modal-container .fortune-modal-dialog-icon-close',
       )
       if (modalClose) return modalClose
-      return shell.querySelector<HTMLElement>(
+      const searchClose = shell.querySelector<HTMLElement>(
         '#fortune-search-replace .icon-close, #fortune-search-replace .close-button',
       )
+      if (searchClose) return searchClose
+      const rangeClose = shell.querySelector<HTMLElement>('#range-dialog .button-close')
+      if (rangeClose) return rangeClose
+      return shell.querySelector<HTMLElement>('.fortune-link-modify-modal .button-default')
     }
 
     const handleDialogKeyDown = (event: KeyboardEvent) => {

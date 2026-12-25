@@ -6,6 +6,7 @@ import {
   WORD_TOOLBAR_TEXTS,
   getWordToolbarTexts,
   installWordToolbarTooltipLocalization,
+  syncWordToolbarLanguage,
 } from '../src/lightweight-office/word-toolbar-i18n'
 import { createFullWordEditorModules } from '../src/lightweight-office/word-toolbar'
 import {
@@ -202,6 +203,77 @@ async function testDisabledTooltipLocalization(): Promise<void> {
   assert.equal(japaneseLinkPopover.querySelector<HTMLInputElement>('input[name="link"]')?.placeholder, 'リンクを入力または貼り付け')
   assert.equal(japaneseLinkPopover.querySelector('.sd-submit-btn')?.textContent?.trim(), '適用')
   uninstallJapaneseLocalization()
+
+  // Verify characterData mutation without HTMLElement global, Highlight labels, Russian typo fix,
+  // and switching back to English ('en') cleanly reverts previously localized DOM nodes.
+  const uninstallRu = installWordToolbarTooltipLocalization('ru')
+  const ruMenu = document.createElement('div')
+  ruMenu.className = 'context-menu'
+  ruMenu.innerHTML = '<div class="context-menu-item">Continue numbering</div>'
+  document.body.append(ruMenu)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(ruMenu.querySelector('.context-menu-item')?.textContent?.trim(), 'Продолжить нумерацию')
+  uninstallRu()
+
+  const uninstallZhAgain = installWordToolbarTooltipLocalization('zh-CN')
+  const highlightGrid = document.createElement('div')
+  highlightGrid.className = 'option-grid-ctn'
+  highlightGrid.innerHTML = `
+    <div class="none-option">None</div>
+    <div class="option-grid-ctn__subtitle">Custom colors</div>
+  `
+  document.body.append(highlightGrid)
+
+  const anchorPopover = document.createElement('div')
+  anchorPopover.className = 'link-input-ctn'
+  anchorPopover.innerHTML = `
+    <div class="link-title">Add link</div>
+    <div class="go-to-anchor"><a href="https://example.com">Go to https://example.com</a></div>
+    <input type="text" name="text" placeholder="Text" />
+  `
+  document.body.append(anchorPopover)
+
+  // Trigger a characterData mutation on a tooltip span while HTMLElement is intentionally unset.
+  const dynamicTooltip = document.createElement('div')
+  dynamicTooltip.className = 'sd-tooltip-content'
+  dynamicTooltip.innerHTML = '<div>撤销 <span>ready</span></div>'
+  document.body.append(dynamicTooltip)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const dynamicTextNode = dynamicTooltip.querySelector('span')?.firstChild
+  assert.ok(dynamicTextNode)
+  dynamicTextNode.textContent = '(disabled)'
+  await new Promise((resolve) => setTimeout(resolve, 0))
+
+  assert.equal(dynamicTooltip.querySelector('span')?.textContent, '(不可用)')
+  assert.equal(highlightGrid.querySelector('.none-option')?.textContent?.trim(), '无颜色')
+  assert.equal(highlightGrid.querySelector('.option-grid-ctn__subtitle')?.textContent?.trim(), '自定义颜色')
+  assert.equal(anchorPopover.querySelector('.go-to-anchor a')?.textContent, '跳转至 https://example.com')
+  uninstallZhAgain()
+
+  const uninstallEn = installWordToolbarTooltipLocalization('en')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(dynamicTooltip.querySelector('span')?.textContent, '(disabled)')
+  assert.equal(highlightGrid.querySelector('.none-option')?.textContent?.trim(), 'None')
+  assert.equal(highlightGrid.querySelector('.option-grid-ctn__subtitle')?.textContent?.trim(), 'Custom colors')
+  assert.equal(anchorPopover.querySelector('.link-title')?.textContent?.trim(), 'Add link')
+  assert.equal(anchorPopover.querySelector<HTMLInputElement>('input[name="text"]')?.placeholder, 'Text')
+  assert.equal(anchorPopover.querySelector('.go-to-anchor a')?.textContent, 'Go to https://example.com')
+  assert.equal(ruMenu.querySelector('.context-menu-item')?.textContent?.trim(), 'Continue numbering')
+  uninstallEn()
+
+  // Live toolbar language sync updates config.texts and item tooltip refs in place.
+  const mockToolbar = {
+    config: { texts: { ...getWordToolbarTexts('en') } },
+    toolbarItems: [{ name: { value: 'bold' }, tooltip: { value: 'Bold' } }],
+    overflowItems: [{ name: { value: 'search' }, tooltip: { value: 'Search' } }],
+  }
+  syncWordToolbarLanguage(mockToolbar, 'zh-CN')
+  assert.equal(mockToolbar.config.texts.bold, '加粗')
+  assert.equal(mockToolbar.toolbarItems[0].tooltip.value, '加粗')
+  assert.equal(mockToolbar.overflowItems[0].tooltip.value, '查找')
+  syncWordToolbarLanguage(mockToolbar, 'en')
+  assert.equal(mockToolbar.toolbarItems[0].tooltip.value, 'Bold')
+  assert.equal(mockToolbar.overflowItems[0].tooltip.value, 'Search')
 }
 
 void testDisabledTooltipLocalization()

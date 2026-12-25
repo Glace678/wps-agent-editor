@@ -854,6 +854,7 @@ export const es = {
     'agent-unavailable': 'El agente no está disponible.',
     cancelled: 'La operación se canceló.',
     'conversation-corrupt': 'Los datos de la conversación están dañados.',
+    'conversion-failed': 'No se pudo convertir el documento.',
     'document-processing-limit': 'El documento superó un límite de procesamiento.',
     'document-request-expired': 'La solicitud del documento caducó.',
     'run-already-active': 'Ya hay una ejecución activa.',

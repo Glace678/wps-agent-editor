@@ -4,9 +4,9 @@ import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepa
 import { NotepadPrintSnapshot } from './text-editor/NotepadPrintSnapshot'
 import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import { useEditorStore } from '@/stores/editor.store'
+import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { baseName } from '@/lib/path'
+import { baseName, isSamePath } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
@@ -111,6 +111,7 @@ export function TextEditor({
   const zoomStatusRef = useRef<HTMLSpanElement>(null)
   const displayNameRef = useRef(baseName(filePath))
   const dirtyRef = useRef(false)
+  const pendingDirtyPathRef = useRef<string | null>(null)
   // Serializes overlapping saves so a second save always waits for the first
   // disk write to settle before snapshotting and writing again.
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
@@ -447,11 +448,21 @@ export function TextEditor({
         setLineEnding(targetLineEnding)
         setDocumentType(/\.(?:md|markdown)$/i.test(name) ? 'markdown' : 'plain')
         documentBridge.setPlainText(textRef.current, target)
-        if (dirty) {
+        if (!isSamePath(target, filePath)) {
+          if (dirty) {
+            pendingDirtyPathRef.current = target
+            commitDocumentNavigation(target, name)
+          } else {
+            pendingDirtyPathRef.current = null
+            onSaveSuccess()
+            setCurrentFile(target, name)
+          }
+        } else if (dirty) {
+          pendingDirtyPathRef.current = null
           onDirty()
         } else {
+          pendingDirtyPathRef.current = null
           onSaveSuccess()
-          if (target !== filePath) setCurrentFile(target, name)
         }
         // Recent-file bookkeeping is independent of the durable write.
         rememberSavedFile(target)
@@ -476,31 +487,78 @@ export function TextEditor({
   }, [commitCurrentTab, saveDocument])
 
   useEffect(() => {
-    if (tabsRef.current.length > 0 && currentPathRef.current === filePath) {
-      setLoading(false)
-      if (!readyOnceRef.current) {
-        readyOnceRef.current = true
-        onReady()
-      }
+    if (
+      !pendingDirtyPathRef.current
+      || !isSamePath(pendingDirtyPathRef.current, filePath)
+    ) {
       return
     }
+    pendingDirtyPathRef.current = null
+    let cancelled = false
+    // Defer past the shell's parent tab-creation effect so LightweightDocumentEditor
+    // has already added the Save As target tab before marking it dirty.
+    queueMicrotask(() => {
+      if (!cancelled && dirtyRef.current) onDirty()
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [filePath, onDirty])
 
-    const existingTab = tabsRef.current.find((tab) => tab.path === filePath)
-    if (existingTab) {
-      commitCurrentTab()
-      activeTabIdRef.current = existingTab.id
-      setActiveTabId(existingTab.id)
-      restoreTab(existingTab)
-      setLoading(false)
-      if (!readyOnceRef.current) {
-        readyOnceRef.current = true
-        onReady()
+  useEffect(() => {
+    setSaveIssue(null)
+    if (tableHistoryTimerRef.current) {
+      clearTimeout(tableHistoryTimerRef.current)
+      tableHistoryTimerRef.current = null
+    }
+    const clearTableTimer = () => {
+      if (tableHistoryTimerRef.current) {
+        clearTimeout(tableHistoryTimerRef.current)
+        tableHistoryTimerRef.current = null
       }
-      return
     }
 
-    if (tabsRef.current.length > 0) {
-      commitCurrentTab()
+    if (
+      tabsRef.current.length > 0
+      && currentPathRef.current
+      && isSamePath(currentPathRef.current, filePath)
+    ) {
+      documentBridge.setPlainText(textRef.current, filePath)
+      setLoading(false)
+      readyOnceRef.current = true
+      onReady()
+      return () => {
+        clearTableTimer()
+        documentBridge.clear()
+      }
+    }
+
+    if (showTabBar) {
+      const existingTab = tabsRef.current.find((tab) => tab.path !== null && isSamePath(tab.path, filePath))
+      if (existingTab) {
+        commitCurrentTab()
+        activeTabIdRef.current = existingTab.id
+        setActiveTabId(existingTab.id)
+        restoreTab(existingTab)
+        setLoading(false)
+        readyOnceRef.current = true
+        onReady()
+        return () => {
+          clearTableTimer()
+          documentBridge.clear()
+        }
+      }
+
+      if (tabsRef.current.length > 0) {
+        commitCurrentTab()
+        const nextId = createTabId()
+        activeTabIdRef.current = nextId
+        setActiveTabId(nextId)
+      }
+    } else {
+      // In shell-managed tab mode, closed tabs live outside TextEditor; always
+      // read from disk so reopened files never serve stale in-memory state.
+      tabsRef.current = []
       const nextId = createTabId()
       activeTabIdRef.current = nextId
       setActiveTabId(nextId)
@@ -520,7 +578,11 @@ export function TextEditor({
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
         resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding)
-        localStorage.setItem('notepad-last-file', filePath)
+        try {
+          localStorage.setItem('notepad-last-file', filePath)
+        } catch {
+          /* ignore storage quota / access errors */
+        }
         setLoading(false)
         if (!readyOnceRef.current) {
           readyOnceRef.current = true
@@ -537,10 +599,11 @@ export function TextEditor({
     void load()
     return () => {
       cancelled = true
+      clearTableTimer()
       documentBridge.clear()
       onRegisterSave(null)
     }
-  }, [commitCurrentTab, filePath, onReady, onRegisterSave, resetDocument, restoreTab])
+  }, [commitCurrentTab, filePath, onReady, onRegisterSave, resetDocument, restoreTab, showTabBar])
 
   useEffect(() => {
     onRegisterSave(async () => {
@@ -1190,72 +1253,135 @@ export function TextEditor({
   }, [commitCurrentTab, restoreTab])
 
   /** Office-common actions → local notepad implementations (shared catalog chords). */
-  const officeHandlers = useMemo<ShortcutHandlerMap>(() => ({
-    new: () => newDocument(),
-    newWindow: () => { void desktopApi.app.newWindow() },
-    newMarkdown: () => newMarkdownDocument(),
-    open: () => { void openDocument() },
-    save: () => { void userSave(() => saveDocument(false)) },
-    saveAs: () => requestSaveAs(),
-    saveAll: () => { void userSave(saveAllDocuments) },
-    print: () => printDocument(),
-    close: () => {
-      if (onShellCloseTab) onShellCloseTab()
-      else closeDocument()
-    },
-    closeWindow: () => closeWindow(),
-    exit: () => exitApplication(),
-    undo: () => undo(),
-    redo: () => redo(),
-    cut: () => { void cutSelection() },
-    copy: () => { void copySelection() },
-    paste: () => { void paste() },
-    pasteTextOnly: () => { void paste() },
-    delete: () => {
-      const range = currentSelection()
-      if (range.start === range.end) return false
-      replaceSelection('')
-    },
-    selectAll: () => focusSelection(0, textRef.current.length),
-    find: () => openFind(false),
-    findNext: () => navigateFind(1),
-    findPrevious: () => navigateFind(-1),
-    replace: () => openFind(true),
-    goTo: () => {
-      setGoToLine(String(getCursorPosition(textRef.current, currentSelection().start).line))
-      setGoToOpen(true)
-    },
-    bold: () => formatText('bold'),
-    italic: () => formatText('italic'),
-    underline: () => formatText('underline'),
-    strikethrough: () => formatText('strikethrough'),
-    hyperlink: () => formatText('link'),
-    clearFormat: () => formatText('clear-format'),
-    fontDialog: () => setSettingsOpen(true),
-    zoomIn: () => {
-      if (!settingsOpenRef.current) zoomIn()
-    },
-    zoomOut: () => {
-      if (!settingsOpenRef.current) zoomOut()
-    },
-    zoomReset: () => {
-      if (!settingsOpenRef.current) zoomReset()
-    },
-    timeDate: () => insertTimeDate(),
-    nextTab: () => {
-      if (onShellNextTab) onShellNextTab()
-      else switchTabByOffset(1)
-    },
-    previousTab: () => {
-      if (onShellPreviousTab) onShellPreviousTab()
-      else switchTabByOffset(-1)
-    },
-    help: () => {
-      window.open(OFFICE_HELP_URL, '_blank', 'noopener')
-    },
-  }), [
+  const officeHandlers = useMemo<ShortcutHandlerMap>(() => {
+    const isTextareaFocused = () => document.activeElement === textareaRef.current
+    const isPreviewFocused = () => {
+      const root = previewRef.current
+      const active = document.activeElement
+      return Boolean(root && active instanceof Node && root.contains(active))
+    }
+    const isOtherEditableFocused = () => {
+      const active = document.activeElement
+      if (!(active instanceof HTMLElement)) return false
+      const editable = active instanceof HTMLInputElement
+        || active instanceof HTMLTextAreaElement
+        || active instanceof HTMLSelectElement
+        || active.isContentEditable
+      return editable && !isTextareaFocused() && !isPreviewFocused()
+    }
+    return {
+      new: () => newDocument(),
+      newWindow: () => { void desktopApi.app.newWindow() },
+      newMarkdown: () => newMarkdownDocument(),
+      open: () => { void openDocument() },
+      save: () => { void userSave(() => saveDocument(false)) },
+      saveAs: () => requestSaveAs(),
+      saveAll: () => { void userSave(saveAllDocuments) },
+      print: () => printDocument(),
+      close: () => {
+        if (onShellCloseTab) onShellCloseTab()
+        else closeDocument()
+      },
+      closeWindow: () => closeWindow(),
+      exit: () => exitApplication(),
+      undo: () => {
+        if (isOtherEditableFocused()) return false
+        commitTableHistory()
+        undo()
+      },
+      redo: () => {
+        if (isOtherEditableFocused()) return false
+        commitTableHistory()
+        redo()
+      },
+      cut: () => {
+        if (!isTextareaFocused()) return false
+        void cutSelection()
+      },
+      copy: () => {
+        if (!isTextareaFocused()) return false
+        void copySelection()
+      },
+      paste: () => {
+        if (!isTextareaFocused()) return false
+        void paste()
+      },
+      pasteTextOnly: () => {
+        if (!isTextareaFocused()) return false
+        void paste()
+      },
+      delete: () => {
+        if (!isTextareaFocused()) return false
+        const range = currentSelection()
+        if (range.start === range.end) return false
+        replaceSelection('')
+      },
+      selectAll: () => {
+        if (!isTextareaFocused()) return false
+        focusSelection(0, textRef.current.length)
+      },
+      find: () => openFind(false),
+      findNext: () => navigateFind(1),
+      findPrevious: () => navigateFind(-1),
+      replace: () => openFind(true),
+      goTo: () => {
+        setGoToLine(String(getCursorPosition(textRef.current, currentSelection().start).line))
+        setGoToOpen(true)
+      },
+      bold: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('bold')
+      },
+      italic: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('italic')
+      },
+      underline: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('underline')
+      },
+      strikethrough: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('strikethrough')
+      },
+      hyperlink: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('link')
+      },
+      clearFormat: () => {
+        if (isOtherEditableFocused()) return false
+        formatText('clear-format')
+      },
+      fontDialog: () => setSettingsOpen(true),
+      zoomIn: () => {
+        if (!settingsOpenRef.current) zoomIn()
+      },
+      zoomOut: () => {
+        if (!settingsOpenRef.current) zoomOut()
+      },
+      zoomReset: () => {
+        if (!settingsOpenRef.current) zoomReset()
+      },
+      timeDate: () => {
+        if (isOtherEditableFocused() || isPreviewFocused()) return false
+        insertTimeDate()
+      },
+      nextTab: () => {
+        if (onShellNextTab) onShellNextTab()
+        else switchTabByOffset(1)
+      },
+      previousTab: () => {
+        if (onShellPreviousTab) onShellPreviousTab()
+        else switchTabByOffset(-1)
+      },
+      help: () => {
+        window.open(OFFICE_HELP_URL, '_blank', 'noopener')
+      },
+    }
+  }, [
     closeDocument,
     closeWindow,
+    commitTableHistory,
     copySelection,
     currentSelection,
     cutSelection,
@@ -1272,6 +1398,7 @@ export function TextEditor({
     openDocument,
     openFind,
     paste,
+    previewRef,
     printDocument,
     redo,
     replaceSelection,
@@ -1493,6 +1620,7 @@ export function TextEditor({
             tabIndex={-1}
             aria-label={t('notepad.formattedEditorAria')}
             data-testid="text-editor-formatted-view"
+            data-notepad-surface
           />
         ) : (
           <textarea
@@ -1521,6 +1649,7 @@ export function TextEditor({
             }}
             aria-label={t('notepad.textEditorAria')}
             data-testid="text-editor-input"
+            data-notepad-surface
           />
         )}
       </div>

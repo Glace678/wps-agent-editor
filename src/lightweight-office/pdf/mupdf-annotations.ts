@@ -1,5 +1,5 @@
 import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextSpan } from './mupdf-protocol'
-import { parseWaePayload, readPdfObjectString, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
+import { parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds } from './mupdf-geometry'
@@ -29,7 +29,11 @@ export function readWaeRecord(
 
       const rect = normalizeRect(page, annotation.getRect())
       if (kind === 'Text' && annotation.getType() === 'FreeText' && validFontDescriptor(payload.font)) {
-        const color = typeof payload.color === 'string' ? payload.color : '#000000'
+        const color = sanitizeHexColor(payload.color, '#000000')
+        const contents = annotation.getContents()
+        const rawLineSpans = sanitizeLineSpans(payload.lineSpans)
+        const spansMatchContents = rawLineSpans !== undefined
+          && rawLineSpans.map((row) => row.map((s) => s.text).join('')).join('\n') === contents.replace(/\r\n?/g, '\n')
         const fontSize = typeof payload.fontSize === 'number' && Number.isFinite(payload.fontSize)
           ? Math.min(Math.max(payload.fontSize, 0.1), 288)
           : 14
@@ -38,7 +42,7 @@ export function readWaeRecord(
           type: 'text',
           pageIndex,
           rect,
-          text: annotation.getContents(),
+          text: contents,
           font: payload.font,
           fontSize,
           baseline: typeof payload.baseline === 'number' && Number.isFinite(payload.baseline)
@@ -49,7 +53,7 @@ export function readWaeRecord(
             && payload.firstLineIndent >= 0 ? payload.firstLineIndent : undefined,
           paragraph: payload.paragraph === true,
           align: payload.align === 'center' || payload.align === 'right' ? payload.align : 'left',
-          lineSpans: Array.isArray(payload.lineSpans) ? payload.lineSpans as PdfTextSpan[][] : undefined,
+          lineSpans: spansMatchContents ? rawLineSpans : undefined,
           fontMono: payload.fontMono === true,
           letterSpacingPt: typeof payload.letterSpacingPt === 'number' && Number.isFinite(payload.letterSpacingPt)
             ? payload.letterSpacingPt : undefined,
@@ -218,20 +222,58 @@ export function findEditableAnnotation(state: OpenDocumentState, annotationId: s
   return null
 }
 
+function compactLineSpans(
+  lineSpans: PdfTextSpan[][] | undefined,
+  baseColor: string,
+  baseBold: boolean,
+  baseItalic: boolean,
+): PdfTextSpan[][] | undefined {
+  if (!lineSpans || lineSpans.length === 0) return undefined
+  const normalizedBaseColor = sanitizeHexColor(baseColor, '#000000')
+  return lineSpans.map((row) => row.map((span) => {
+    const out: PdfTextSpan = { text: span.text }
+    if (span.color) {
+      const cleanColor = sanitizeHexColor(span.color, normalizedBaseColor)
+      if (cleanColor !== normalizedBaseColor) out.color = cleanColor
+    }
+    if (span.bold !== undefined && span.bold !== baseBold) out.bold = span.bold
+    if (span.italic !== undefined && span.italic !== baseItalic) out.italic = span.italic
+    if (span.spaceWidthPt && Number.isFinite(span.spaceWidthPt) && span.spaceWidthPt > 0) {
+      out.spaceWidthPt = span.spaceWidthPt
+    }
+    return out
+  }))
+}
+
 export function writeMetadata(
   state: OpenDocumentState,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   record: PdfAnnotationRecord,
 ): void {
-  const payload = record.type === 'text'
-    ? record
-    : {
-        id: record.id,
-        type: record.type,
-        pageIndex: record.pageIndex,
-        rect: record.rect,
-        mimeType: record.mimeType,
-      }
+  let payload: Record<string, unknown>
+  if (record.type === 'text') {
+    const { text: _omittedText, lineSpans, ...rest } = record
+    const cleanColor = sanitizeHexColor(rest.color, '#000000')
+    const compact = compactLineSpans(
+      lineSpans,
+      cleanColor,
+      rest.font.weight >= 700,
+      rest.font.style !== 'normal',
+    )
+    payload = {
+      ...rest,
+      color: cleanColor,
+      ...(compact ? { lineSpans: compact } : {}),
+    }
+  } else {
+    payload = {
+      id: record.id,
+      type: record.type,
+      pageIndex: record.pageIndex,
+      rect: record.rect,
+      mimeType: record.mimeType,
+    }
+  }
   withPdfHandles((own) => {
     const metadata = own(state.document.newDictionary())
     metadata.put('Version', own(state.document.newInteger(WAE_METADATA_VERSION)))

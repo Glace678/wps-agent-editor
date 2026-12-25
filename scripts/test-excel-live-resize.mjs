@@ -78,9 +78,10 @@ test('normal mouseup dispatches nothing; blur cancel restores the snapshot', () 
   assert.match(util, /value: originalMap,/)
 })
 
-test('preview lags the cursor to clear the 3px commit threshold', () => {
+test('preview lags the cursor directionally to clear the 3px commit threshold', () => {
   assert.match(util, /PREVIEW_LAG = 5/)
-  assert.match(util, /- PREVIEW_LAG,?\s*\n?\s*\)\)/)
+  assert.match(util, /Math\.sign\(delta\)\s*\*\s*PREVIEW_LAG/)
+  assert.doesNotMatch(util, /sheet\.config\s*=\s*\{/, 'must not mutate Immer-frozen sheet.config directly')
 })
 
 test('preview frames are dispatched per animation frame; mousemove is exclusively captured', () => {

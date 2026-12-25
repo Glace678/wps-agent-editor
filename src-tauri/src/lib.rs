@@ -73,12 +73,12 @@ pub fn run() {
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    state.revoke_window(window.label());
                     // An active quit flow waits for this window's ack that will
-                    // now never arrive; release the slot before revoking.
-                    if state.window_guard.lock().note_window_destroyed() {
+                    // now never arrive; release its label slot after cleanup.
+                    if state.window_guard.lock().note_window_destroyed(window.label()) {
                         window.app_handle().exit(0);
                     }
-                    state.revoke_window(window.label());
                 }
             }
             _ => {}

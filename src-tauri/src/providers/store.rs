@@ -147,6 +147,54 @@ impl Default for CredentialIndexFile {
     }
 }
 
+struct CredentialIndexState {
+    providers: HashSet<String>,
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
+}
+
+impl CredentialIndexState {
+    fn new(providers: HashSet<String>) -> Self {
+        Self {
+            providers,
+            revisions: HashMap::new(),
+            next_revision: 0,
+        }
+    }
+
+    fn snapshot(&self) -> (HashSet<String>, HashMap<String, u64>) {
+        let revisions = self
+            .providers
+            .iter()
+            .map(|id| (id.clone(), self.revisions.get(id).copied().unwrap_or(0)))
+            .collect();
+        (self.providers.clone(), revisions)
+    }
+
+    fn record_mutation(&mut self, provider_id: &str) {
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.revisions
+            .insert(provider_id.to_owned(), self.next_revision);
+    }
+
+    fn merged_after_reconcile(
+        &self,
+        snapshot: &HashSet<String>,
+        snapshot_revisions: &HashMap<String, u64>,
+        configured: &HashSet<String>,
+    ) -> HashSet<String> {
+        let mut next = self.providers.clone();
+        for stale_id in snapshot.difference(configured) {
+            let expected = snapshot_revisions.get(stale_id).copied().unwrap_or(0);
+            let current = self.revisions.get(stale_id).copied().unwrap_or(0);
+            if current == expected {
+                next.remove(stale_id);
+            }
+        }
+        next
+    }
+}
+
 pub struct ProviderStore {
     pub client: Client,
     custom_path: PathBuf,
@@ -154,7 +202,7 @@ pub struct ProviderStore {
     credential_index_path: PathBuf,
     custom: RwLock<Vec<CustomProviderConfig>>,
     base_urls: RwLock<HashMap<String, String>>,
-    credential_index: RwLock<HashSet<String>>,
+    credential_index: RwLock<CredentialIndexState>,
 }
 
 impl ProviderStore {
@@ -190,7 +238,7 @@ impl ProviderStore {
             credential_index_path,
             custom: RwLock::new(custom.providers),
             base_urls: RwLock::new(base_urls.overrides),
-            credential_index: RwLock::new(credentials.providers),
+            credential_index: RwLock::new(CredentialIndexState::new(credentials.providers)),
         })
     }
 
@@ -240,13 +288,12 @@ impl ProviderStore {
         candidate.retain(|provider| provider.id != id);
         let removed = candidate.len() != original_len;
         if removed {
-            // Update the in-memory list first so the running session's view
-            // always matches the delete the user just requested; persist and
-            // base-url cleanup follow. This closes the prior window where a
-            // successful persist_custom followed by a set_base_url failure left
-            // disk updated but memory still advertising the provider.
+            // Persist the custom-provider list before mutating memory so an I/O
+            // error never desyncs memory from disk, then drop the custom write
+            // guard before clearing any base-url override.
+            self.persist_custom(&candidate)?;
             *providers = candidate;
-            self.persist_custom(&providers)?;
+            drop(providers);
             self.set_base_url(id, "")?;
         }
         Ok(removed)
@@ -289,10 +336,10 @@ impl ProviderStore {
     }
 
     pub async fn auth_status(&self) -> AppResult<HashMap<String, AuthStatus>> {
-        let indexed = self.credential_index.read().clone();
+        let (indexed, snapshot_revisions) = self.credential_index.read().snapshot();
         // keyring lookups are blocking system calls (the OS credential store can be slow);
         // run them on the blocking thread pool instead of a tokio worker. Clone the snapshot
-        // for the closure so `indexed` itself stays available for the post-await comparison.
+        // for the closure so `indexed` itself stays available for the post-await reconciliation.
         let indexed_for_blocking = indexed.clone();
         let configured = tokio::task::spawn_blocking(move || -> AppResult<HashSet<String>> {
             reconcile_credential_index(&indexed_for_blocking, |provider_id| {
@@ -306,12 +353,19 @@ impl ProviderStore {
         })
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
-        if configured != indexed {
+        let current = if configured != indexed {
             let mut index = self.credential_index.write();
-            self.persist_credential_index(&configured)?;
-            *index = configured.clone();
-        }
-        Ok(configured
+            let candidate =
+                index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
+            if candidate != index.providers {
+                self.persist_credential_index(&candidate)?;
+                index.providers = candidate;
+            }
+            index.providers.clone()
+        } else {
+            self.credential_index.read().providers.clone()
+        };
+        Ok(current
             .iter()
             .map(|id| {
                 (
@@ -355,11 +409,12 @@ impl ProviderStore {
         // failure the index is left unchanged and the error is carried out for rollback.
         let rollback: Option<AppError> = {
             let mut index = self.credential_index.write();
-            let mut candidate = index.clone();
+            let mut candidate = index.providers.clone();
             candidate.insert(provider_id.to_owned());
             match self.persist_credential_index(&candidate) {
                 Ok(()) => {
-                    *index = candidate;
+                    index.providers = candidate;
+                    index.record_mutation(&provider_id);
                     None
                 }
                 Err(error) => Some(error),
@@ -422,11 +477,12 @@ impl ProviderStore {
         // is left unchanged and the error is carried out.
         let rollback: Option<AppError> = {
             let mut index = self.credential_index.write();
-            let mut candidate = index.clone();
+            let mut candidate = index.providers.clone();
             candidate.remove(&provider_id);
             match self.persist_credential_index(&candidate) {
                 Ok(()) => {
-                    *index = candidate;
+                    index.providers = candidate;
+                    index.record_mutation(&provider_id);
                     None
                 }
                 Err(error) => Some(error),
@@ -550,12 +606,16 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
             "Provider URLs cannot contain credentials",
         ));
     }
-    let is_loopback = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let is_loopback = matches!(
+        url.host(),
+        Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+    ) || matches!(
+        url.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+    ) || matches!(
+        url.host(),
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+    );
     if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         return Err(AppError::new(
             crate::error::codes::INVALID_BASE_URL,
@@ -611,8 +671,41 @@ mod tests {
     fn only_allows_https_or_loopback_http() {
         assert!(validate_base_url("https://api.example.com/v1/").is_ok());
         assert!(validate_base_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_base_url("http://[::1]:11434/v1").is_ok());
+        assert!(validate_base_url("http://LOCALHOST:11434/v1").is_ok());
+        assert!(validate_base_url("http://[fe80::1]:11434/v1").is_err());
         assert!(validate_base_url("http://api.example.com").is_err());
         assert!(validate_base_url("https://user:secret@api.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn credential_reconcile_preserves_concurrent_writes() {
+        let mut state = CredentialIndexState::new(HashSet::from([
+            "present".to_owned(),
+            "stale".to_owned(),
+            "rewritten".to_owned(),
+        ]));
+        let (snapshot, snapshot_revisions) = state.snapshot();
+
+        // Simulate concurrent set_api_key calls while auth_status awaits keyring:
+        // 1) brand new provider "added" inserted
+        // 2) "rewritten" gets a fresh key saved
+        state.providers.insert("added".to_owned());
+        state.record_mutation("added");
+        state.providers.insert("rewritten".to_owned());
+        state.record_mutation("rewritten");
+
+        // Reconcile only observed "present" as existing in keyring.
+        let configured = HashSet::from(["present".to_owned()]);
+        let merged = state.merged_after_reconcile(&snapshot, &snapshot_revisions, &configured);
+        assert_eq!(
+            merged,
+            HashSet::from([
+                "present".to_owned(),
+                "added".to_owned(),
+                "rewritten".to_owned(),
+            ])
+        );
     }
 
     #[test]

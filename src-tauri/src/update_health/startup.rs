@@ -29,6 +29,13 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
                 "Rollback state does not match the running application version",
             ));
         }
+        HealthStage::RollbackFailed if running_version != state.to_version => {
+            // The user manually recovered by installing a version other than
+            // the broken target version; clear the terminal rollback-failed
+            // transaction so startup and future updates are not wedged.
+            clean_terminal_transaction(&paths)?;
+            return Ok(());
+        }
         HealthStage::RollbackFailed => {
             return Err(AppError::new(
                 codes::UPDATE_ROLLBACK_FAILED,

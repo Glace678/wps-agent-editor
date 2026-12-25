@@ -175,19 +175,25 @@ export function usePresentationSlides({
         setLoading(false)
         onReady?.()
 
-        const missingSourceIndex = presentationSlideXmlRef.current.findIndex((source) => !source)
-        if (missingSourceIndex >= 0) {
+        const missingIndexes = presentationSlideXmlRef.current
+          .map((source, index) => (source ? -1 : index))
+          .filter((index) => index >= 0)
+        if (missingIndexes.length > 0) {
           const openedBuffer = buffer
           animationSourceFrame = requestAnimationFrame(() => {
             animationSourceFrame = null
-            void extractPresentationSlideXml(openedBuffer, [missingSourceIndex])
+            void extractPresentationSlideXml(openedBuffer, missingIndexes)
               .then((sources) => {
                 if (cancelled || viewerRef.current !== nextViewer) return
-                const source = sources[missingSourceIndex]
-                if (!source) return
-                presentationSlideXmlRef.current[missingSourceIndex] = source
-                if (nextViewer.currentSlideIndex === missingSourceIndex) {
-                  prepareSlideRuntime(nextViewer, missingSourceIndex)
+                let updatedCurrent = false
+                for (const slideIndex of missingIndexes) {
+                  const source = sources[slideIndex]
+                  if (!source) continue
+                  presentationSlideXmlRef.current[slideIndex] = source
+                  if (nextViewer.currentSlideIndex === slideIndex) updatedCurrent = true
+                }
+                if (updatedCurrent) {
+                  prepareSlideRuntime(nextViewer, nextViewer.currentSlideIndex)
                 }
               })
               .catch((error) => {

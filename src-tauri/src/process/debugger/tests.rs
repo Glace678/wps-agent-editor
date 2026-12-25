@@ -92,3 +92,120 @@ fn typescript_debugging_uses_the_transpile_path() {
     assert!(is_node_transpile_extension("jsx"));
     assert!(!is_node_transpile_extension("js"));
 }
+
+#[test]
+fn local_inspector_addr_accepts_ipv4_ipv6_and_localhost_only() {
+    let v4 = resolve_local_inspector_addr("ws://127.0.0.1:9229/session").unwrap();
+    assert!(v4.ip().is_loopback());
+    assert_eq!(v4.port(), 9229);
+
+    let v6 = resolve_local_inspector_addr("ws://[::1]:9229/session").unwrap();
+    assert!(v6.ip().is_loopback());
+    assert_eq!(v6.port(), 9229);
+
+    let local = resolve_local_inspector_addr("ws://localhost:9229/session").unwrap();
+    assert!(local.ip().is_loopback());
+    assert_eq!(local.port(), 9229);
+
+    assert_eq!(
+        resolve_local_inspector_addr("ws://example.com:9229/session")
+            .unwrap_err()
+            .code,
+        "permission-denied"
+    );
+    assert_eq!(
+        resolve_local_inspector_addr("ws://192.168.1.10:9229/session")
+            .unwrap_err()
+            .code,
+        "permission-denied"
+    );
+    assert_eq!(
+        resolve_local_inspector_addr("http://127.0.0.1:9229/session")
+            .unwrap_err()
+            .code,
+        "permission-denied"
+    );
+}
+
+fn spawn_test_child() -> Child {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd.exe")
+            .args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+}
+
+fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
+    let child = spawn_test_child();
+    let pid = child.id();
+    let (sender, _receiver) = mpsc::channel();
+    Arc::new(DebugSession {
+        id: id.to_owned(),
+        window_label: window_label.to_owned(),
+        file_path: PathBuf::from("sample.js"),
+        inspector_path: PathBuf::from("sample.js"),
+        _temp_dir: None,
+        events: Channel::new(|_| Ok(())),
+        child: Mutex::new(DebugChild::new(child)),
+        pid,
+        control: DebugControl::Node(sender),
+        stopping: AtomicBool::new(false),
+        exit_emitted: AtomicBool::new(false),
+        output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        started: Instant::now(),
+    })
+}
+
+#[test]
+fn stopping_flag_stays_monotonic_across_try_reap_and_stop() {
+    let session = test_debug_session("test-stop-win", "mono-session");
+    assert_eq!(try_reap_child(&session).unwrap(), None);
+    assert!(
+        !session.stopping.load(Ordering::SeqCst),
+        "polling a live child must not toggle stopping"
+    );
+    stop_session(&session);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        try_reap_child(&session).unwrap().is_some(),
+        "reaped child remains exited without clearing stopping"
+    );
+    assert!(session.stopping.load(Ordering::SeqCst));
+}
+
+#[test]
+fn remove_session_only_evicts_matching_arc_instance() {
+    let first = test_debug_session("test-evict-win", "reused-id");
+    let second = test_debug_session("test-evict-win", "reused-id");
+    let key = session_key("test-evict-win", "reused-id");
+    sessions().lock().insert(key.clone(), second.clone());
+
+    remove_session(&first);
+    let retained = sessions().lock().get(&key).cloned();
+    assert!(
+        retained.as_ref().is_some_and(|entry| Arc::ptr_eq(entry, &second)),
+        "dying session must not evict a newer session with the same id"
+    );
+
+    remove_session(&second);
+    assert!(sessions().lock().get(&key).is_none());
+    stop_session(&first);
+    stop_session(&second);
+}

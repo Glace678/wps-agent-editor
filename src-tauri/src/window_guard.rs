@@ -19,9 +19,14 @@ pub(crate) struct WindowGuard {
 struct QuitGuard {
     /// A quit flow is in progress and windows must ack before exit.
     armed: bool,
-    /// Windows yet to confirm (or be destroyed). Starts at the window count
-    /// captured when the flow was armed.
-    pending: usize,
+    /// Monotonically incremented each time a quit flow is armed so a stale
+    /// unresponsive-renderer fallback timer from a cancelled quit can never
+    /// force-exit a later quit flow.
+    generation: u64,
+    /// Window labels yet to confirm (or be destroyed). Tracked by label rather
+    /// than a bare counter so duplicate confirms or a confirm followed by
+    /// destroy on one window can never cancel out another window's save prompt.
+    pending: HashSet<String>,
     /// Total windows captured at arm time; lets the unresponsive-renderer
     /// fallback distinguish "no renderer answered at all" from "a human is
     /// slowly working through prompts".
@@ -42,26 +47,39 @@ impl WindowGuard {
         self.close_confirmed.insert(label.to_owned());
     }
 
-    /// Begin a quit flow. Returns false if one is already armed (a duplicate
-    /// menu/shortcut invocation — ignore).
-    pub(crate) fn arm_quit(&mut self, windows: usize) -> bool {
-        if windows == 0 || self.quit.armed {
-            return false;
+    /// Begin a quit flow for the given window labels. Returns `None` if no
+    /// windows exist or if a quit flow is already armed (duplicate
+    /// menu/shortcut invocation — ignore). Otherwise returns the new quit
+    /// generation token for the unresponsive-renderer fallback timer.
+    pub(crate) fn arm_quit<I, S>(&mut self, labels: I) -> Option<u64>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.quit.armed {
+            return None;
         }
+        let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
+        if pending.is_empty() {
+            return None;
+        }
+        self.quit.generation = self.quit.generation.wrapping_add(1);
         self.quit.armed = true;
-        self.quit.pending = windows;
-        self.quit.total = windows;
-        true
+        self.quit.total = pending.len();
+        self.quit.pending = pending;
+        Some(self.quit.generation)
     }
 
     /// One window's renderer finished (saved or discarded every dirty tab).
-    /// Returns true when the last window confirmed and the app must exit.
-    pub(crate) fn confirm_quit(&mut self) -> bool {
+    /// Returns true when the last pending window confirmed and the app must exit.
+    pub(crate) fn confirm_quit(&mut self, label: &str) -> bool {
         if !self.quit.armed {
             return false;
         }
-        self.quit.pending = self.quit.pending.saturating_sub(1);
-        if self.quit.pending == 0 {
+        if !self.quit.pending.remove(label) {
+            return false;
+        }
+        if self.quit.pending.is_empty() {
             self.quit.armed = false;
             true
         } else {
@@ -72,26 +90,29 @@ impl WindowGuard {
     /// Abort the whole flow (a user pressed Cancel in any window).
     pub(crate) fn cancel_quit(&mut self) {
         self.quit.armed = false;
-        self.quit.pending = 0;
+        self.quit.pending.clear();
         self.quit.total = 0;
     }
 
     /// A window was destroyed while a quit flow was active: its ack will never
-    /// arrive, so release the slot. Returns true when it was the last pending
-    /// window and the app must exit.
-    pub(crate) fn note_window_destroyed(&mut self) -> bool {
+    /// arrive, so release its label slot if still pending. Returns true when it
+    /// was the last pending window and the app must exit.
+    pub(crate) fn note_window_destroyed(&mut self, label: &str) -> bool {
+        self.close_confirmed.remove(label);
         if !self.quit.armed {
             return false;
         }
-        self.confirm_quit()
+        self.confirm_quit(label)
     }
 
-    /// Whether no window answered the quit request at all yet. The
+    /// Whether no window answered the quit request for `generation` yet. The
     /// unresponsive-renderer fallback uses this to force-exit only when every
-    /// WebView is dead; as soon as one human interacts (an ack, a closed
-    /// window) this returns false so a slow reader is never killed mid-decision.
-    pub(crate) fn quit_completely_unanswered(&self) -> bool {
-        self.quit.armed && self.quit.pending == self.quit.total
+    /// WebView is dead in the same quit flow; as soon as one human interacts
+    /// (an ack, a closed window, or a cancel/re-arm) this returns false.
+    pub(crate) fn quit_completely_unanswered(&self, generation: u64) -> bool {
+        self.quit.armed
+            && self.quit.generation == generation
+            && self.quit.pending.len() == self.quit.total
     }
 }
 
@@ -111,44 +132,67 @@ mod tests {
     #[test]
     fn empty_window_set_does_not_arm_quit() {
         let mut guard = WindowGuard::default();
-        assert!(!guard.arm_quit(0));
-        assert!(!guard.quit_completely_unanswered());
-        assert!(guard.arm_quit(1));
-        assert!(guard.confirm_quit());
+        assert!(guard.arm_quit(Vec::<String>::new()).is_none());
+        assert!(!guard.quit_completely_unanswered(0));
+        let generation = guard.arm_quit(["main"]).expect("single window arms quit");
+        assert!(guard.quit_completely_unanswered(generation));
+        assert!(guard.confirm_quit("main"));
     }
 
     #[test]
-    fn quit_flow_waits_for_every_window() {
+    fn quit_flow_waits_for_every_distinct_window() {
         let mut guard = WindowGuard::default();
-        assert!(guard.arm_quit(2));
-        assert!(!guard.arm_quit(2), "duplicate arm is ignored");
-        assert!(!guard.confirm_quit());
-        assert!(guard.confirm_quit(), "last confirmation triggers exit");
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(
+            guard.arm_quit(["main", "doc-1"]).is_none(),
+            "duplicate arm is ignored"
+        );
+        assert!(!guard.confirm_quit("main"));
+        assert!(
+            !guard.confirm_quit("main"),
+            "duplicate confirmation from the same window must not satisfy another window"
+        );
+        assert!(
+            !guard.note_window_destroyed("main"),
+            "destroying an already-confirmed window must not satisfy another window"
+        );
+        assert!(
+            guard.confirm_quit("doc-1"),
+            "last pending window triggers exit"
+        );
     }
 
     #[test]
     fn destroyed_window_releases_its_slot() {
         let mut guard = WindowGuard::default();
-        guard.arm_quit(2);
-        assert!(!guard.confirm_quit());
-        assert!(guard.note_window_destroyed());
+        guard.arm_quit(["main", "doc-1"]);
+        assert!(!guard.confirm_quit("main"));
+        assert!(guard.note_window_destroyed("doc-1"));
     }
 
     #[test]
-    fn cancel_disarms_and_is_counted_as_interaction() {
+    fn cancel_disarms_and_invalidates_prior_fallback_generation() {
         let mut guard = WindowGuard::default();
-        guard.arm_quit(2);
+        let first = guard.arm_quit(["main", "doc-1"]).unwrap();
         guard.cancel_quit();
-        assert!(!guard.confirm_quit(), "no exit after cancel");
-        assert!(!guard.note_window_destroyed());
+        assert!(!guard.confirm_quit("main"), "no exit after cancel");
+        assert!(!guard.note_window_destroyed("doc-1"));
+        assert!(!guard.quit_completely_unanswered(first));
+        let second = guard.arm_quit(["main", "doc-1"]).unwrap();
+        assert_ne!(first, second);
+        assert!(
+            !guard.quit_completely_unanswered(first),
+            "stale timer from quit #1 must not force-exit quit #2"
+        );
+        assert!(guard.quit_completely_unanswered(second));
     }
 
     #[test]
     fn unanswered_tracks_any_interaction() {
         let mut guard = WindowGuard::default();
-        guard.arm_quit(2);
-        assert!(guard.quit_completely_unanswered());
-        assert!(!guard.confirm_quit());
-        assert!(!guard.quit_completely_unanswered());
+        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
+        assert!(guard.quit_completely_unanswered(generation));
+        assert!(!guard.confirm_quit("main"));
+        assert!(!guard.quit_completely_unanswered(generation));
     }
 }

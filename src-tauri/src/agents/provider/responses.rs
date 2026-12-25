@@ -21,12 +21,18 @@ pub(super) fn anthropic_event_delta<'a>(event_name: &str, value: &'a Value) -> O
         "content_block_start"
             if value.pointer("/content_block/type").and_then(Value::as_str) == Some("text") =>
         {
-            value.pointer("/content_block/text").and_then(Value::as_str)
+            value
+                .pointer("/content_block/text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
         }
         "content_block_delta"
             if value.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") =>
         {
-            value.pointer("/delta/text").and_then(Value::as_str)
+            value
+                .pointer("/delta/text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
         }
         _ => None,
     }

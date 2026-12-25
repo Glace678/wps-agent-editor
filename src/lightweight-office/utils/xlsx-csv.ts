@@ -120,11 +120,18 @@ function parseCsv(text: string, delimiter: ',' | ';' | '\t'): string[][] {
   for (let index = 0; index < text.length; index++) {
     const character = text[index]
     if (character === '"') {
-      if (quoted && text[index + 1] === '"') {
-        field += '"'
-        index++
+      if (quoted) {
+        if (text[index + 1] === '"') {
+          field += '"'
+          index++
+        } else {
+          quoted = false
+        }
+      } else if (field.length === 0) {
+        quoted = true
       } else {
-        quoted = !quoted
+        // RFC 4180: a quote mid-field inside an unquoted value is literal text.
+        field += '"'
       }
     } else if (!quoted && character === delimiter) {
       row.push(field)
@@ -144,8 +151,9 @@ function parseCsv(text: string, delimiter: ',' | ';' | '\t'): string[][] {
 
 function normalizeCsvValue(value: string): string | number | boolean {
   const trimmed = value.trim()
-  if (trimmed === 'true') return true
-  if (trimmed === 'false') return false
+  const lower = trimmed.toLowerCase()
+  if (lower === 'true') return true
+  if (lower === 'false') return false
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) {
     const significantDigits = trimmed.replace(/[^0-9]/g, '').replace(/^0+/, '').length
     const numeric = Number(trimmed)
@@ -213,11 +221,15 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
     if (!validCellCoord(entry.r, entry.c)) continue
     let text = ''
     if (entry.v) {
-      text = typeof entry.v.m === 'string' && entry.v.m.length > 0
-        ? entry.v.m
-        : entry.v.v !== undefined && entry.v.v !== null
-          ? String(entry.v.v)
-          : ''
+      if (typeof entry.v.m === 'string' && entry.v.m.length > 0) {
+        text = entry.v.m
+      } else if (entry.v.v !== undefined && entry.v.v !== null) {
+        text = String(entry.v.v)
+      } else if (entry.v.ct?.t === 'inlineStr' && Array.isArray(entry.v.ct.s)) {
+        text = entry.v.ct.s
+          .map((run: { v?: unknown }) => (run && typeof run === 'object' ? String(run.v ?? '') : ''))
+          .join('')
+      }
     }
     values.set(`${entry.r}_${entry.c}`, text)
     maxRow = Math.max(maxRow, entry.r)

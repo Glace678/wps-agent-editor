@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react'
-import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
+import { registerDocumentZoomOverride, useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import type { PdfFitMode, PdfPageLayout } from '../components/PdfToolbar'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { clampZoom } from '../pdf/pdf-viewer-utils'
@@ -37,6 +37,8 @@ export function usePdfViewport({scrollRef, pages, currentPage, currentPageRef, s
 
   const fitted = pdfFitZoom(fitMode, layout, rotation, pages[currentPage-1] ?? pages[0], box.width, box.height)
   const effective = fitted ?? clampZoom(zoom)
+  const effectiveRef = useRef(effective)
+  effectiveRef.current = effective
   const displayWidth = Math.max(64, Math.round(basePageWidth(box.width) * effective))
   const displayPercent = Math.round(effective * 100)
 
@@ -53,9 +55,36 @@ export function usePdfViewport({scrollRef, pages, currentPage, currentPageRef, s
     if (fitMode === 'custom') restoreZoom.current = clampZoom(zoom)
     setFitMode(mode)
   }, [exitFit, fitMode, zoom])
-  const zoomInPdf = useCallback(() => { exitFit(); zoomIn() }, [exitFit, zoomIn])
-  const zoomOutPdf = useCallback(() => { exitFit(); zoomOut() }, [exitFit, zoomOut])
-  const zoomResetPdf = useCallback(() => { exitFit(); zoomReset() }, [exitFit, zoomReset])
+  const zoomInPdf = useCallback(() => {
+    if (fitMode !== 'custom') {
+      setFitMode('custom')
+      restoreZoom.current = null
+      setZoomPercent(Math.round(clampZoom(effectiveRef.current + 0.1) * 100))
+      return
+    }
+    zoomIn()
+  }, [fitMode, setZoomPercent, zoomIn])
+  const zoomOutPdf = useCallback(() => {
+    if (fitMode !== 'custom') {
+      setFitMode('custom')
+      restoreZoom.current = null
+      setZoomPercent(Math.round(clampZoom(effectiveRef.current - 0.1) * 100))
+      return
+    }
+    zoomOut()
+  }, [fitMode, setZoomPercent, zoomOut])
+  const zoomResetPdf = useCallback(() => {
+    if (fitMode !== 'custom') {
+      setFitMode('custom')
+      restoreZoom.current = null
+    }
+    zoomReset()
+  }, [fitMode, zoomReset])
+
+  useEffect(
+    () => registerDocumentZoomOverride({ zoomIn: zoomInPdf, zoomOut: zoomOutPdf, zoomReset: zoomResetPdf }),
+    [zoomInPdf, zoomOutPdf, zoomResetPdf],
+  )
 
   const goToPage = useCallback((value: number) => {
     const el = scrollRef.current
@@ -69,5 +98,5 @@ export function usePdfViewport({scrollRef, pages, currentPage, currentPageRef, s
     setCurrentPage(pageNumber)
   }, [currentPageRef, pages.length, scrollRef, setCurrentPage])
 
-  return { layout, setLayoutMode, fitMode, displayWidth, displayPercent, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf, goToPage }
+  return { layout, setLayoutMode, fitMode, displayWidth, displayPercent, viewportHeight: box.height, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf, goToPage }
 }

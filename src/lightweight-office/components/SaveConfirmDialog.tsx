@@ -100,6 +100,10 @@ export function SaveConfirmDialog({
   const [saveError, setSaveError] = useState(false)
   const savingRef = useRef(false)
 
+  useEffect(() => {
+    setSaveError(false)
+  }, [fileName, isOpen])
+
   // Guard against double-trigger (rapid Enter/S/clicks) and surface async save
   // failures instead of dropping the rejection and letting the user assume the
   // document was saved.

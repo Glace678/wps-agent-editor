@@ -19,31 +19,37 @@ export function renderLineSpansHtml(
   normalSpacePt = record.fontSize * 0.28,
 ): string {
   const lines = record.lineSpans
-  if (!lines || lines.length === 0) return escapeHtml(record.text)
+  if (!Array.isArray(lines) || lines.length === 0) return escapeHtml(record.text)
+  const safeBaseColor = rgbCssToHex(record.color, '#000000')
   return lines
-    .map((spans) => spans.map((span) => {
-      const styles: string[] = [`color:${rgbCssToHex(span.color, record.color)}`]
-      if (span.bold) styles.push('font-weight:700')
-      if (span.italic) styles.push('font-style:italic')
-      let attrs = `style="${styles.join(';')}"`
-      if (span.spaceWidthPt && span.text === ' ') {
-        const extraPx = Math.max(0, (span.spaceWidthPt - normalSpacePt) * fontScale)
-        if (extraPx > 0.25) {
-          styles.push(`word-spacing:${extraPx.toFixed(2)}px`)
-          attrs = `data-space-pt="${span.spaceWidthPt.toFixed(2)}" style="${styles.join(';')}"`
+    .map((spans) => {
+      if (!Array.isArray(spans)) return ''
+      return spans.map((span) => {
+        if (!span || typeof span.text !== 'string') return ''
+        const styles: string[] = [`color:${rgbCssToHex(span.color, safeBaseColor)}`]
+        if (span.bold) styles.push('font-weight:700')
+        if (span.italic) styles.push('font-style:italic')
+        let attrs = `style="${styles.join(';')}"`
+        if (typeof span.spaceWidthPt === 'number' && Number.isFinite(span.spaceWidthPt) && span.spaceWidthPt > 0 && span.text === ' ') {
+          const extraPx = Math.max(0, (span.spaceWidthPt - normalSpacePt) * fontScale)
+          if (extraPx > 0.25) {
+            styles.push(`word-spacing:${extraPx.toFixed(2)}px`)
+            attrs = `data-space-pt="${span.spaceWidthPt.toFixed(2)}" style="${styles.join(';')}"`
+          }
         }
-      }
-      return `<span ${attrs}>${escapeHtml(span.text)}</span>`
-    }).join(''))
+        return `<span ${attrs}>${escapeHtml(span.text)}</span>`
+      }).join('')
+    })
     .join('\n')
 }
 
 export function rgbCssToHex(value: string | null | undefined, fallback = '#000000'): string {
-  if (!value) return fallback
+  const safeFallback = /^#[0-9a-f]{6}$/i.test(fallback.trim()) ? fallback.trim().toLowerCase() : '#000000'
+  if (!value) return safeFallback
   const trimmed = value.trim()
   if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase()
   const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed)
-  if (!match) return fallback
+  if (!match) return safeFallback
   const toHex = (raw: string) => Math.min(255, Math.max(0, Number(raw))).toString(16).padStart(2, '0')
   return `#${toHex(match[1])}${toHex(match[2])}${toHex(match[3])}`
 }

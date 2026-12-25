@@ -1,13 +1,13 @@
 import { useCallback } from 'react'
 import { type PdfEditTool } from '../components/PdfToolbar'
 import { MuPdfWorkerClient } from '../pdf/mupdf-client'
-import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
-import type { PdfMutationResult, PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord, PdfTextSpan } from '../pdf/mupdf-protocol'
+import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewToCanonicalRect, rotateResizeCorner } from '../pdf/pdf-coordinates'
+import type { PdfMutationResult, PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
 import type { DragState, PdfUiAnnotation } from './PdfViewer'
 
 interface PdfAnnotationDragOptions {
   editMode: boolean
-  bodyDraftsRef: React.MutableRefObject<Map<string, { annotation: PdfTextAnnotationRecord; redactionRect: PdfNormalizedRect; redactionRects: PdfNormalizedRect[]; originalText: string; originalLineSpans?: PdfTextSpan[][]; backgroundColor: string; }>>
+  bodyDraftsRef: React.MutableRefObject<Map<string, unknown>>
   selectAnnotation: (record: PdfUiAnnotation) => void
   enterTextAnnotationEdit: (annotationId: string,selectAll: boolean,clickX?: number,clickY?: number) => void
   scrollRef: React.RefObject<HTMLDivElement>
@@ -18,6 +18,8 @@ interface PdfAnnotationDragOptions {
   dragDetachRef: React.MutableRefObject<(() => void) | null>
   currentToolRef: React.MutableRefObject<PdfEditTool>
   clientRef: React.MutableRefObject<MuPdfWorkerClient | null>
+  pendingGeometryRef: React.MutableRefObject<Map<string, { token: number; rect: PdfNormalizedRect }>>
+  pendingGeometrySeqRef: React.MutableRefObject<number>
   queueMutation: (client: MuPdfWorkerClient,operation: () => Promise<PdfMutationResult>,description: string,synchronizeSelection?: boolean,afterCommit?: (result: PdfMutationResult) => void) => void
   upsertText: (client: MuPdfWorkerClient,record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
 }
@@ -25,7 +27,7 @@ interface PdfAnnotationDragOptions {
 export function usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
-    queueMutation, upsertText
+    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText
 }: PdfAnnotationDragOptions) {
   const startAnnotationDrag = useCallback((
     event: React.PointerEvent<HTMLDivElement>,
@@ -63,6 +65,9 @@ export function usePdfAnnotationDrag({
     const pageRect = pageElement?.getBoundingClientRect()
     if (!pageRect) return
     const target = event.target as HTMLElement
+    const rawCorner = target.classList.contains('pdf-annot-resize-handle')
+      ? target.dataset.corner ?? null
+      : null
     dragStateRef.current = {
       annotationId: annotation.id,
       startX: event.clientX,
@@ -70,9 +75,7 @@ export function usePdfAnnotationDrag({
       originalViewRect: pdfCanonicalToViewRect(annotation.rect, rotationRef.current),
       pageWidth: pageRect.width,
       pageHeight: pageRect.height,
-      resizeCorner: target.classList.contains('pdf-annot-resize-handle')
-        ? target.dataset.corner ?? null
-        : null,
+      resizeCorner: rawCorner ? rotateResizeCorner(rawCorner, rotationRef.current) : null,
       moved: false,
     }
 
@@ -84,27 +87,34 @@ export function usePdfAnnotationDrag({
       if (Math.abs(dx) + Math.abs(dy) > 0.001) state.moved = true
       const original = state.originalViewRect
       let next = { ...original }
-      const minWidth = 20 / state.pageWidth
-      const minHeight = 20 / state.pageHeight
+      const minWidth = Math.min(1, 20 / state.pageWidth)
+      const minHeight = Math.min(1, 20 / state.pageHeight)
       if (state.resizeCorner) {
-        if (state.resizeCorner.includes('e')) next.width = original.width + dx
+        const origRight = original.x + original.width
+        const origBottom = original.y + original.height
+        if (state.resizeCorner.includes('e')) {
+          next.width = Math.min(1 - original.x, Math.max(minWidth, original.width + dx))
+        }
         if (state.resizeCorner.includes('w')) {
-          next.width = original.width - dx
-          next.x = original.x + dx
+          const clampedX = Math.min(origRight - minWidth, Math.max(0, original.x + dx))
+          next.x = clampedX
+          next.width = origRight - clampedX
         }
-        if (state.resizeCorner.includes('s')) next.height = original.height + dy
+        if (state.resizeCorner.includes('s')) {
+          next.height = Math.min(1 - original.y, Math.max(minHeight, original.height + dy))
+        }
         if (state.resizeCorner.includes('n')) {
-          next.height = original.height - dy
-          next.y = original.y + dy
+          const clampedY = Math.min(origBottom - minHeight, Math.max(0, original.y + dy))
+          next.y = clampedY
+          next.height = origBottom - clampedY
         }
-        next.width = Math.max(next.width, minWidth)
-        next.height = Math.max(next.height, minHeight)
       } else {
         next.x = original.x + dx
         next.y = original.y + dy
       }
       next = normalizePdfRect(next)
       const canonical = pdfViewToCanonicalRect(next, rotationRef.current)
+      state.latestCanonicalRect = canonical
       const updated = annotationsRef.current.map((record) => (
         record.id === annotation.id ? { ...record, rect: canonical } : record
       ))
@@ -120,22 +130,40 @@ export function usePdfAnnotationDrag({
       const state = dragStateRef.current
       dragStateRef.current = null
       if (!state?.moved) {
-        // 已保存的正文行：点击后光标直接落在点击位置，不再全选。
+        // 已保存的正文行：点击后光标直接落在点击位置（含 Y 坐标），不再全选。
         if (
           state && !state.resizeCorner
           && annotation.type === 'text'
           && (annotation.baseline !== undefined || currentToolRef.current === 'text')
         ) {
-          enterTextAnnotationEdit(annotation.id, false, state.startX)
+          enterTextAnnotationEdit(annotation.id, false, state.startX, state.startY)
         }
         return
       }
       const currentAnnotation = annotationsRef.current.find((record) => record.id === annotation.id)
       const client = clientRef.current
       if (currentAnnotation && client) {
-        queueMutation(client, () => currentAnnotation.type === 'text'
-          ? upsertText(client, currentAnnotation)
-          : client.updateGeometry(currentAnnotation), 'move or resize annotation')
+        const committed = state.latestCanonicalRect
+          ? { ...currentAnnotation, rect: state.latestCanonicalRect }
+          : currentAnnotation
+        const token = ++pendingGeometrySeqRef.current
+        pendingGeometryRef.current.set(annotation.id, { token, rect: committed.rect })
+        const optimistic = annotationsRef.current.map((record) => (
+          record.id === annotation.id ? committed : record
+        ))
+        annotationsRef.current = optimistic
+        setAnnotations(optimistic)
+        queueMutation(client, async () => {
+          try {
+            return committed.type === 'text'
+              ? await upsertText(client, committed)
+              : await client.updateGeometry(committed)
+          } finally {
+            if (pendingGeometryRef.current.get(annotation.id)?.token === token) {
+              pendingGeometryRef.current.delete(annotation.id)
+            }
+          }
+        }, 'move or resize annotation')
       }
     }
 

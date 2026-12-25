@@ -147,6 +147,14 @@ export function WordCaret({
   }, [editor, editorRootRef, superdoc, viewMode])
 
   const scheduleUpdate = useCallback(() => {
+    const root = editorRootRef.current
+    // In paginated SuperDoc PresentationEditor mode, .ProseMirror lives in a
+    // hidden host on document.body while SuperDoc paints its own selection
+    // caret. Skip rAF scheduling when no local .ProseMirror exists under root.
+    if (!root || viewMode !== 'page' || !root.querySelector('.ProseMirror')) {
+      setCaretRect((prev) => (prev.visible ? { left: 0, top: 0, height: 0, visible: false } : prev))
+      return
+    }
     if (rafIdRef.current !== null) return
     rafIdRef.current = requestAnimationFrame(() => {
       rafIdRef.current = null
@@ -163,9 +171,11 @@ export function WordCaret({
         return measured
       })
     })
-  }, [measureCaretPosition])
+  }, [editorRootRef, measureCaretPosition, viewMode])
 
   const triggerTypingState = useCallback(() => {
+    const root = editorRootRef.current
+    if (!root || viewMode !== 'page' || !root.querySelector('.ProseMirror')) return
     setIsTyping(true)
     animKeyRef.current += 1
     if (typingTimerRef.current !== null) {
@@ -176,7 +186,7 @@ export function WordCaret({
       typingTimerRef.current = null
     }, 450)
     scheduleUpdate()
-  }, [scheduleUpdate])
+  }, [editorRootRef, scheduleUpdate, viewMode])
 
   // 监听选区、滚动、输入、焦点、点击等事件
   useEffect(() => {

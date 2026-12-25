@@ -364,8 +364,11 @@ fn mapped_dependency_path(
     if let Some(path) = mapping.get(source_path) {
         return Ok(path.clone());
     }
-    let selected = if !destination.contains(source_path)
-        && !mapping.values().any(|path| path == source_path)
+    let selected = if !destination.contains_ignore_ascii_case(source_path)
+        && !destination.contains_ignore_ascii_case(&relationships_part_name(source_path))
+        && !mapping
+            .values()
+            .any(|path| path.eq_ignore_ascii_case(source_path))
     {
         source_path.to_owned()
     } else {

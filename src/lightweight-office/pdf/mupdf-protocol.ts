@@ -93,6 +93,11 @@ export interface PdfMutationResult {
   dirty: boolean
 }
 
+export interface PdfAuxFontPayload {
+  descriptor: PdfFontDescriptor
+  data?: ArrayBuffer
+}
+
 export type PdfWorkerRequest =
   | {
       type: 'open'
@@ -131,6 +136,7 @@ export type PdfWorkerRequest =
       documentId: string
       annotation: PdfTextAnnotationRecord
       fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
     }
   | {
       // 修改正文段落：按源行范围抹除原字，再在段落位置写入 WAE FreeText。
@@ -143,6 +149,7 @@ export type PdfWorkerRequest =
       redactionRects?: PdfNormalizedRect[]
       annotation: PdfTextAnnotationRecord
       fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
     }
   | {
       type: 'createImage'
@@ -150,12 +157,6 @@ export type PdfWorkerRequest =
       documentId: string
       annotation: PdfImageAnnotationRecord
       imageData: ArrayBuffer
-    }
-  | {
-      type: 'updateImage'
-      requestId: string
-      documentId: string
-      annotation: PdfImageAnnotationRecord
     }
   | {
       type: 'updateGeometry'
@@ -265,15 +266,32 @@ function textLine(value: unknown): boolean {
     && [value.x, value.y, value.width, value.height].every(Number.isFinite)
 }
 
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i
+
+function validLineSpans(value: unknown): boolean {
+  if (value === undefined) return true
+  return Array.isArray(value) && value.every((row) => Array.isArray(row) && row.every((span) => (
+    record(span)
+    && typeof span.text === 'string'
+    && (span.color === undefined || (typeof span.color === 'string' && HEX_COLOR_RE.test(span.color)))
+    && (span.bold === undefined || typeof span.bold === 'boolean')
+    && (span.italic === undefined || typeof span.italic === 'boolean')
+    && (span.spaceWidthPt === undefined || (typeof span.spaceWidthPt === 'number' && Number.isFinite(span.spaceWidthPt) && span.spaceWidthPt > 0))
+  )))
+}
+
 function annotation(value: unknown): boolean {
   if (!record(value) || typeof value.id !== 'string' || !Number.isInteger(value.pageIndex)
       || !record(value.rect) || ![value.rect.x, value.rect.y, value.rect.width, value.rect.height].every(Number.isFinite)) return false
   if (value.type === 'image') return ['image/jpeg', 'image/png', 'image/webp'].includes(String(value.mimeType))
     && (value.previewPng === undefined || value.previewPng instanceof ArrayBuffer)
   return value.type === 'text' && typeof value.text === 'string' && typeof value.underline === 'boolean'
-    && typeof value.color === 'string' && Number.isFinite(value.fontSize)
+    && typeof value.color === 'string' && HEX_COLOR_RE.test(value.color) && Number.isFinite(value.fontSize)
+    && (value.align === undefined || value.align === 'left' || value.align === 'center' || value.align === 'right')
+    && validLineSpans(value.lineSpans)
     && record(value.font) && typeof value.font.fontId === 'string' && typeof value.font.familyName === 'string'
-    && Number.isInteger(value.font.faceIndex) && Number.isFinite(value.font.weight)
+    && typeof value.font.faceIndex === 'number' && Number.isInteger(value.font.faceIndex) && value.font.faceIndex >= 0
+    && Number.isFinite(value.font.weight)
     && (value.font.style === 'normal' || value.font.style === 'italic' || value.font.style === 'oblique')
 }
 

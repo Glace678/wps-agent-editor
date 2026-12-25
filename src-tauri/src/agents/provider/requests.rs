@@ -193,23 +193,10 @@ pub(super) async fn complete_anthropic(
     Ok(ProviderCompletion { text, usage })
 }
 
-pub(super) async fn complete_google(
-    store: &ProviderStore,
-    provider: &ResolvedProvider,
-    model: &str,
-    reasoning: &Option<Value>,
+pub(super) fn google_request_body(
     messages: &[ProviderMessage],
-    context: &CompletionContext<'_>,
-) -> AppResult<ProviderCompletion> {
-    let root = provider.api.trim_end_matches('/');
-    let versioned = root.ends_with("/v1") || root.ends_with("/v1beta");
-    let encoded_model =
-        percent_encoding::utf8_percent_encode(model, percent_encoding::NON_ALPHANUMERIC);
-    let url = if versioned {
-        format!("{root}/models/{encoded_model}:streamGenerateContent?alt=sse")
-    } else {
-        format!("{root}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse")
-    };
+    reasoning: &Option<Value>,
+) -> Value {
     let system = messages
         .iter()
         .filter(|message| message.role == "system")
@@ -227,12 +214,35 @@ pub(super) async fn complete_google(
         })
         .collect::<Vec<_>>();
     let mut body = json!({
-        "systemInstruction": { "parts": [{ "text": system }] },
         "contents": contents
     });
+    if !system.trim().is_empty() {
+        body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+    }
     if let Some(config) = google_thinking_config(reasoning) {
         body["generationConfig"] = json!({ "thinkingConfig": config });
     }
+    body
+}
+
+pub(super) async fn complete_google(
+    store: &ProviderStore,
+    provider: &ResolvedProvider,
+    model: &str,
+    reasoning: &Option<Value>,
+    messages: &[ProviderMessage],
+    context: &CompletionContext<'_>,
+) -> AppResult<ProviderCompletion> {
+    let root = provider.api.trim_end_matches('/');
+    let versioned = root.ends_with("/v1") || root.ends_with("/v1beta");
+    let encoded_model =
+        percent_encoding::utf8_percent_encode(model, percent_encoding::NON_ALPHANUMERIC);
+    let url = if versioned {
+        format!("{root}/models/{encoded_model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("{root}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse")
+    };
+    let body = google_request_body(messages, reasoning);
     let api_key = store.api_key(&provider.id).await?;
     let request = store
         .client

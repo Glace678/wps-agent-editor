@@ -61,22 +61,28 @@ export function useExcelInputStyle({
           (element): element is HTMLElement => Boolean(element),
         )
         for (const element of editableElements) {
-          if (element.style.backgroundColor !== colors.background) {
+          if (element.dataset.excelCellBackground !== colors.background) {
             element.style.backgroundColor = colors.background
+            element.dataset.excelCellBackground = colors.background
           }
-          if (element.style.color !== colors.foreground) element.style.color = colors.foreground
-          element.dataset.excelCellBackground = colors.background
-          element.dataset.excelCellForeground = colors.foreground
+          if (element.dataset.excelCellForeground !== colors.foreground) {
+            element.style.color = colors.foreground
+            element.dataset.excelCellForeground = colors.foreground
+          }
         }
 
         if (!getActiveExcelCellEditor(shell) && !isExcelInlineStringCell(cell)) {
           input?.querySelectorAll<HTMLElement>('span').forEach((span) => {
             if (span.classList.contains('fortune-formula-functionrange-cell')
               || span.classList.contains('luckysheet-formula-text-color')) return
-            span.style.color = colors.foreground
+            if (span.dataset.excelSpanForeground !== colors.foreground) {
+              span.style.color = colors.foreground
+              span.dataset.excelSpanForeground = colors.foreground
+            }
           })
         }
       } finally {
+        inputBoxStyleObserver.takeRecords()
         isSyncingEditor = false
       }
     }

@@ -118,3 +118,25 @@ fn delegation_roster_lists_peers_without_self() {
     assert!(!protocol.contains("agentId: \"doubao\""));
     assert!(delegation_protocol_text(&peers, "doubao", 2).contains("2 delegation(s)"));
 }
+
+#[test]
+fn attachment_signature_changes_when_file_size_or_mtime_changes() {
+    use crate::agents::models::{AgentAttachment, AttachmentSource};
+    use crate::agents::runtime::attachments::attachment_signature;
+
+    let message = ChatMessage {
+        role: ChatRole::User,
+        content: "summarize".to_owned(),
+        attachments: Some(vec![AgentAttachment {
+            path: "/tmp/doc.txt".to_owned(),
+            grant_id: "grant-1".to_owned(),
+            name: "doc.txt".to_owned(),
+            source: AttachmentSource::Picker,
+        }]),
+    };
+    let initial = attachment_signature("main", &message, 8192, &[(100, 1_000_000)]);
+    let size_changed = attachment_signature("main", &message, 8192, &[(101, 1_000_000)]);
+    let mtime_changed = attachment_signature("main", &message, 8192, &[(100, 2_000_000)]);
+    assert_ne!(initial, size_changed);
+    assert_ne!(initial, mtime_changed);
+}

@@ -4,12 +4,12 @@ import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { buildFontSearchTerms, normalizeFontSearchText } from '../utils/font-search'
-import { mountExcelCircularColorPicker } from '../components/ExcelCircularColorPicker'
+import { mountExcelCircularColorPicker, unmountExcelCircularColorPicker } from '../components/ExcelCircularColorPicker'
 import { EXCEL_FONT_SIZE_LABEL_RE } from '../utils/excel-picker-labels'
 import { EXCEL_FONT_SIZE_MAX, EXCEL_FONT_SIZE_MIN, getExcelPickerCopyForPicker } from '../utils/excel-picker-copy'
 import { getExcelToolbarPickerKindForPicker } from '../utils/excel-picker-kind'
 import { collectSystemFontDisplayNames, fitExcelToolbarPickerWidth, orderExcelFontPickerOptions } from '../utils/excel-picker-width'
-import { isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
+import { getExcelCellFromSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
 import { CHINESE_FONT_SIZES, EXCEL_NUMERIC_FONT_SIZES, parseChineseOrNumericFontSize } from '../utils/chinese-font-sizes'
 
 function normalizeExcelPickerSearchText(value: string) {
@@ -46,6 +46,43 @@ export function useExcelFontPickers({
     // Scanned system-font inventory drives font-picker width (longest name).
     const systemFontDisplayNames = collectSystemFontDisplayNames(fontFaces)
 
+    const applyCellAttributeToSelection = (
+      api: WorkbookInstance & {
+        setToolbarWidth?: (width: number | null) => void
+        syncViewportSize?: (forceRedraw?: boolean) => void
+      },
+      attribute: 'ff' | 'fs',
+      value: string | number,
+      selection: NonNullable<ReturnType<WorkbookInstance['getSelection']>>,
+    ) => {
+      const calls: Parameters<WorkbookInstance['batchCallApis']>[0] = [{
+        name: 'setCellFormatByRange',
+        args: [attribute, value, selection],
+      }]
+      for (const range of selection) {
+        for (let row = range.row[0]; row <= range.row[1]; row += 1) {
+          for (let column = range.column[0]; column <= range.column[1]; column += 1) {
+            const ct = getExcelCellFromSheet(api, row, column)?.ct
+            if (ct?.t !== 'inlineStr' || !Array.isArray(ct.s)) continue
+            calls.push({
+              name: 'setCellFormat',
+              args: [row, column, 'ct', {
+                ...ct,
+                fa: ct.fa || 'General',
+                s: ct.s.map((run: unknown) => (
+                  run && typeof run === 'object' ? { ...run, [attribute]: value } : run
+                )),
+              }],
+            })
+          }
+        }
+      }
+      api.batchCallApis(calls)
+      scheduleExcelCanvasRefresh(api)
+    }
+
+    const mountedColorPickers = new Set<HTMLElement>()
+
     const decoratePicker = (popup: HTMLElement) => {
       if (popup.dataset.excelPickerSearchReady === 'true') return
 
@@ -53,8 +90,9 @@ export function useExcelFontPickers({
       if (!kind) return
 
       const container = popup.closest<HTMLElement>('.fortune-toobar-combo-container')
-      const select = popup.querySelector<HTMLElement>('.fortune-toolbar-select')
-      if (!container || !select) return
+      const select = popup.querySelector<HTMLElement>(':scope > .fortune-toolbar-select')
+        ?? popup.querySelector<HTMLElement>('.fortune-toolbar-select')
+      if (!container || !select || select.parentElement !== popup) return
 
       if (kind === 'font') orderExcelFontPickerOptions(select, fontFaces)
 
@@ -72,6 +110,7 @@ export function useExcelFontPickers({
         popup.style.maxWidth = '88px'
         popup.style.boxSizing = 'border-box'
         popup.style.overflow = 'hidden'
+        popup.tabIndex = -1
         select.style.minWidth = '100%'
         select.style.width = '100%'
         select.style.maxWidth = '100%'
@@ -109,8 +148,7 @@ export function useExcelFontPickers({
           const api = workbookRef.current
           const selection = api?.getSelection() || selectionAtOpen
           if (api && selection?.length) {
-            api.setCellFormatByRange('fs', size, selection)
-            scheduleExcelCanvasRefresh()
+            applyCellAttributeToSelection(api, 'fs', size, selection)
           }
           const textSpan = container.querySelector<HTMLElement>('.fortune-toolbar-combo-text')
           if (textSpan) textSpan.textContent = String(size)
@@ -118,10 +156,25 @@ export function useExcelFontPickers({
         }
 
         const options = Array.from(select.querySelectorAll<HTMLElement>('.fortune-toolbar-select-option'))
-        for (const option of options) {
+        let activeIndex = -1
+        const setActiveIndex = (idx: number, focusOption = false) => {
+          activeIndex = idx
+          options.forEach((opt, i) => {
+            opt.classList.toggle('excel-toolbar-picker-option-active', i === idx)
+          })
+          const targetOpt = options[idx]
+          if (targetOpt) {
+            targetOpt.scrollIntoView({ block: 'nearest' })
+            if (focusOption) targetOpt.focus({ preventScroll: true })
+          }
+        }
+
+        for (let i = 0; i < options.length; i += 1) {
+          const option = options[i]
           const valStr = option.textContent?.trim() || ''
           const size = parseExcelFontSizeForPicker(valStr)
           const isActive = valStr === comboText || (size !== null && Number(comboText) === size)
+          if (isActive && activeIndex === -1) activeIndex = i
           option.classList.toggle('excel-toolbar-picker-option-active', isActive)
 
           option.onclick = (e) => {
@@ -134,12 +187,42 @@ export function useExcelFontPickers({
           }
         }
 
-        const activeOption = options.find((opt) => opt.classList.contains('excel-toolbar-picker-option-active'))
-        if (activeOption) {
-          requestAnimationFrame(() => {
+        popup.addEventListener('keydown', (event) => {
+          event.stopPropagation()
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            if (!options.length) return
+            const delta = event.key === 'ArrowDown' ? 1 : -1
+            const next = activeIndex < 0
+              ? (delta === 1 ? 0 : options.length - 1)
+              : (activeIndex + delta + options.length) % options.length
+            setActiveIndex(next, true)
+          } else if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            const target = (event.target instanceof HTMLElement && options.includes(event.target))
+              ? event.target
+              : options[activeIndex]
+            const size = target ? parseExcelFontSizeForPicker(target.textContent?.trim() || '') : null
+            if (size !== null) applyFontSize(size)
+            else closePicker()
+            shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
+          } else if (event.key === 'Escape') {
+            event.preventDefault()
+            closePicker()
+            shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
+          }
+        })
+
+        const activeOption = options[activeIndex]
+        requestAnimationFrame(() => {
+          if (!popup.isConnected) return
+          if (activeOption) {
             activeOption.scrollIntoView({ block: 'nearest' })
-          })
-        }
+            activeOption.focus({ preventScroll: true })
+          } else {
+            popup.focus({ preventScroll: true })
+          }
+        })
         return
       }
 
@@ -261,7 +344,7 @@ export function useExcelFontPickers({
         const api = workbookRef.current
         const selection = api?.getSelection() || selectionAtOpen
         if (!api || !selection?.length) return false
-        api.setCellFormatByRange(attribute, value, selection)
+        applyCellAttributeToSelection(api, attribute, value, selection)
         return true
       }
 
@@ -432,9 +515,8 @@ export function useExcelFontPickers({
             ? selectionAtStart
             : api.getSelection()
           if (targetSel?.length) {
-            api.setCellFormatByRange('fs', size, targetSel)
+            applyCellAttributeToSelection(api, 'fs', size, targetSel)
             if (textSpan) textSpan.textContent = String(size)
-            scheduleExcelCanvasRefresh()
           }
         }
         cleanup()
@@ -554,6 +636,12 @@ export function useExcelFontPickers({
     }
 
     const decorateOpenPickers = () => {
+      for (const tracked of Array.from(mountedColorPickers)) {
+        if (!tracked.isConnected || !shell.contains(tracked)) {
+          unmountExcelCircularColorPicker(tracked)
+          mountedColorPickers.delete(tracked)
+        }
+      }
       shell.querySelectorAll<HTMLElement>('.fortune-toobar-combo-container').forEach((container) => {
         if (isExcelFontColorCombo(container)) {
           container.dataset.excelColorCombo = 'font-color'
@@ -563,7 +651,8 @@ export function useExcelFontPickers({
       })
       shell.querySelectorAll<HTMLElement>('.fortune-toolbar-combo-popup').forEach(decoratePicker)
       shell.querySelectorAll<HTMLElement>('#fortune-custom-color, #fortune-change-color').forEach((container) => {
-        mountExcelCircularColorPicker(container)
+        mountExcelCircularColorPicker(container, { language })
+        mountedColorPickers.add(container)
       })
     }
 
@@ -598,6 +687,10 @@ export function useExcelFontPickers({
       shell.removeEventListener('click', handleColorButtonClick, true)
       shell.removeEventListener('click', handleToolbarComboClick, true)
       if (decorationTimer !== null) window.clearTimeout(decorationTimer)
+      for (const tracked of mountedColorPickers) {
+        unmountExcelCircularColorPicker(tracked)
+      }
+      mountedColorPickers.clear()
     }
-  }, [fontFaces, fontLibraryReady, language, sheets])
+  }, [fontFaces, fontLibraryReady, language, sheets, t])
 }

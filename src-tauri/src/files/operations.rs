@@ -365,11 +365,12 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
 
 pub fn show_in_folder(path: &Path) -> AppResult<()> {
     if !path.exists() {
-        return Err(app_error("not-found", "The file no longer exists"));
+        return Err(app_error(codes::NOT_FOUND, "The file no longer exists"));
     }
     let command = if cfg!(target_os = "windows") {
         let mut command = Command::new("explorer.exe");
-        command.arg(format!("/select,{}", path.display()));
+        // explorer.exe /select fails to highlight files given as `\\?\` verbatim paths.
+        command.arg(format!("/select,{}", dunce::simplified(path).display()));
         command
     } else if cfg!(target_os = "macos") {
         let mut command = Command::new("open");
@@ -380,8 +381,12 @@ pub fn show_in_folder(path: &Path) -> AppResult<()> {
         command.arg(path.parent().unwrap_or(path));
         command
     };
-    launch_desktop_command(command)
-        .map_err(|error| app_error("open-failed", format!("Failed to reveal the file: {error}")))
+    launch_desktop_command(command).map_err(|error| {
+        app_error(
+            codes::OPEN_FAILED,
+            format!("Failed to reveal the file: {error}"),
+        )
+    })
 }
 
 /// Report launch errors to the caller; do not keep it waiting while a GUI is open.

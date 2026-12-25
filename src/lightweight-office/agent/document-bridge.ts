@@ -62,7 +62,9 @@ const runRevisions = new Map<string, number>()
 let documentGeneration = 0
 
 function changeIdentity(kind: DocKind, filePath: string | null): void {
-  if (state.kind === kind && state.filePath === filePath) return
+  const samePath = state.filePath === filePath
+    || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
+  if (state.kind === kind && samePath) return
   documentGeneration += 1
   runRevisions.clear()
   suppressUserRevision = false
@@ -163,7 +165,7 @@ export const documentBridge = {
   },
 
   setPlainText(text: string, filePath: string, source: 'user' | 'system' = 'user') {
-    const sameDocument = state.kind === 'text' && state.filePath === filePath
+    const sameDocument = state.kind === 'text' && state.filePath !== null && isSamePath(state.filePath, filePath)
     changeIdentity('text', filePath)
     state.kind = 'text'
     state.filePath = filePath
