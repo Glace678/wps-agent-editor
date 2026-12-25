@@ -58,6 +58,7 @@
     "test:file-session": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-file-session-persistence.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",
+    "test:provider-settings-perf": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-settings-perf.ts",
     "test:word-color-picker": "node scripts/test-word-color-picker.mjs",
     "test:word-toolbar-i18n": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-toolbar-i18n.ts",
     "test:word-zoom-seamless": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-zoom-seamless.ts",
