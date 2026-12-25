@@ -63,15 +63,19 @@ export function BottomPanel() {
   const setTab = usePanelStore((s) => s.setTab)
   const setOpen = usePanelStore((s) => s.setOpen)
   const setHeight = usePanelStore((s) => s.setHeight)
-  const references = usePanelStore((s) => s.references)
+  const referenceCount = usePanelStore((s) => s.references.length)
   const clearOutput = usePanelStore((s) => s.clearOutput)
   const clearConsole = useDebugStore((s) => s.clearConsole)
-  const consoleLines = useDebugStore((s) => s.consoleLines)
+  const hasConsoleLines = useDebugStore((s) =>
+    open && tab === 'debug-console' ? s.consoleLines.length > 0 : false,
+  )
   const debugStatus = useDebugStore((s) => s.status)
   const [problemCount, setProblemCount] = useState(0)
   const [copyOutputFailed, setCopyOutputFailed] = useState(false)
   const [hasOpenedTerminal, setHasOpenedTerminal] = useState(() => open && tab === 'terminal')
   const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
+  const dragHeightRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (open && tab === 'terminal') {
@@ -83,9 +87,23 @@ export function BottomPanel() {
     // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
     const maxAllowed = Math.max(PANEL_MIN_HEIGHT, window.innerHeight * PANEL_MAX_HEIGHT_RATIO)
     const clamped = Math.min(Math.max(next, PANEL_MIN_HEIGHT), maxAllowed)
-    setHeight(clamped)
+    if (dragHeightRef.current === clamped) return
+    dragHeightRef.current = clamped
+    if (panelRef.current) {
+      panelRef.current.style.height = `${clamped}px`
+    }
+  }, [])
+  const onResizeEnd = useCallback(() => {
+    const finalHeight = dragHeightRef.current
+    dragHeightRef.current = null
+    if (finalHeight !== null) {
+      setHeight(finalHeight)
+      if (panelRef.current && usePanelStore.getState().open) {
+        panelRef.current.style.height = `${usePanelStore.getState().height}px`
+      }
+    }
   }, [setHeight])
-  const { start: startResize } = useDocumentDrag(onResizeMove)
+  const { start: startResize } = useDocumentDrag(onResizeMove, { onEnd: onResizeEnd })
 
   useEffect(() => () => {
     if (copyOutputTimerRef.current) clearTimeout(copyOutputTimerRef.current)
@@ -129,15 +147,15 @@ export function BottomPanel() {
         icon: <SquareTerminal className="h-3.5 w-3.5" />,
       },
     ]
-    if (references.length > 0) {
+    if (referenceCount > 0) {
       items.push({
         id: 'references',
-        label: `${t('bottomPanel.references')} (${references.length})`,
+        label: `${t('bottomPanel.references')} (${referenceCount})`,
         icon: <Copy className="h-3.5 w-3.5" />,
       })
     }
     return items
-  }, [t, references.length])
+  }, [t, referenceCount])
 
   if (!open && !hasOpenedTerminal) {
     return (
@@ -151,6 +169,7 @@ export function BottomPanel() {
 
   return (
     <div
+      ref={panelRef}
       className={`${open ? 'flex' : 'hidden'} shrink-0 flex-col border-t bg-card text-foreground`}
       style={{ height: open ? height : 0 }}
       data-testid="bottom-panel"
@@ -224,7 +243,7 @@ export function BottomPanel() {
                 size="icon"
                 className="h-7 w-7"
                 onClick={clearConsole}
-                disabled={consoleLines.length === 0}
+                disabled={!hasConsoleLines}
                 aria-label={t('bottomPanel.clearConsole')}
               >
                 <Trash2 className="h-3.5 w-3.5" />

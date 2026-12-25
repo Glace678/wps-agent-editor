@@ -14,30 +14,64 @@ import { useCallback, useEffect, useRef } from 'react'
  */
 export function useDocumentDrag(
   onMove: (event: MouseEvent) => void,
-  options: { cursor?: string } = {},
+  options: { cursor?: string; onEnd?: () => void } = {},
 ): { start: () => void } {
   const moveRef = useRef(onMove)
   moveRef.current = onMove
+  const endRef = useRef(options.onEnd)
+  endRef.current = options.onEnd
   const cleanupRef = useRef<(() => void) | null>(null)
   const cursor = options.cursor ?? 'ns-resize'
 
   const start = useCallback(() => {
     if (cleanupRef.current) return
-    const move = (event: MouseEvent) => moveRef.current(event)
-    const stop = () => {
+    let active = true
+    let rafId: number | null = null
+    let latestEvent: MouseEvent | null = null
+
+    const flush = () => {
+      rafId = null
+      const event = latestEvent
+      latestEvent = null
+      if (event) moveRef.current(event)
+    }
+
+    const move = (event: MouseEvent) => {
+      latestEvent = event
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flush)
+      }
+    }
+
+    const teardown = (flushPending: boolean, invokeEnd: boolean) => {
+      if (!active) return
+      active = false
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      const pending = latestEvent
+      latestEvent = null
       document.removeEventListener('mousemove', move)
-      document.removeEventListener('mouseup', stop)
-      window.removeEventListener('blur', stop)
+      document.removeEventListener('mouseup', onMouseUp)
+      window.removeEventListener('blur', onBlur)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
       cleanupRef.current = null
+      if (flushPending && pending) moveRef.current(pending)
+      if (invokeEnd) endRef.current?.()
     }
+
+    const onMouseUp = () => teardown(true, true)
+    const onBlur = () => teardown(false, true)
+    const onUnmount = () => teardown(false, false)
+
     document.body.style.cursor = cursor
     document.body.style.userSelect = 'none'
     document.addEventListener('mousemove', move)
-    document.addEventListener('mouseup', stop)
-    window.addEventListener('blur', stop)
-    cleanupRef.current = stop
+    document.addEventListener('mouseup', onMouseUp)
+    window.addEventListener('blur', onBlur)
+    cleanupRef.current = onUnmount
   }, [cursor])
 
   useEffect(() => () => {
