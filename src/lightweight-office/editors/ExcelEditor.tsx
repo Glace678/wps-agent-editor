@@ -230,7 +230,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             readSpreadsheetBuffer(filePath),
           ])
         }
-        if (cancelled) return
+        if (cancelled) {
+          prefetchedBuffer = null
+          return
+        }
         if (openStat.exists) baselineStatRef.current = openStat
 
         const cachedHit = mayHitCache && openStat.exists
@@ -239,14 +242,23 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         let loaded: Sheet[]
         let provisionalFingerprint: string
         if (cachedHit) {
+          prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
         } else {
-          const buffer = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
-          if (cancelled) return
-          loaded = sourceExtension === 'csv'
-            ? csvBufferToSheets(buffer)
-            : await xlsxBufferToSheets(buffer)
+          let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
+          prefetchedBuffer = null
+          if (cancelled) {
+            buffer = null
+            return
+          }
+          try {
+            loaded = sourceExtension === 'csv'
+              ? csvBufferToSheets(buffer)
+              : await xlsxBufferToSheets(buffer)
+          } finally {
+            buffer = null
+          }
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
           if (cancelled) return
@@ -270,6 +282,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => {
       cancelled = true
       loadGenerationRef.current += 1
+      sheetsRef.current = []
+      lastContentSnapshotRef.current = null
       documentBridge.clear()
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
@@ -309,14 +323,26 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         }
         // Snapshot after confirmation. Edits to the same tab while serializing
         // or writing must remain dirty instead of being mistaken for saved.
-        const snapshot = workbookRef.current?.getAllSheets()
+        let snapshot: Sheet[] | null = workbookRef.current?.getAllSheets() ?? null
         if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
-        const buffer = getExtension(target) === 'csv'
-          ? sheetsToCsvBuffer(snapshot)
-          : await sheetsToXlsxBuffer(snapshot)
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        await saveFileBuffer(target, buffer)
+        let buffer: ArrayBuffer | null = null
+        try {
+          buffer = getExtension(target) === 'csv'
+            ? sheetsToCsvBuffer(snapshot)
+            : await sheetsToXlsxBuffer(snapshot)
+        } finally {
+          snapshot = null
+        }
+        if (!isCurrent()) {
+          buffer = null
+          throw new Error(t('errors.cancelled'))
+        }
+        try {
+          await saveFileBuffer(target, buffer)
+        } finally {
+          buffer = null
+        }
         invalidateCachedWorkbookSheets(filePath)
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
@@ -331,9 +357,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         }
         baselineFingerprintRef.current = writtenFingerprint
         const latest = workbookRef.current?.getAllSheets()
-        const changed = !latest
-          || (!excelSheetsShareContentReferences(snapshot, latest)
-            && fingerprintExcelSheets(latest) !== writtenFingerprint)
+        const changed = !latest || fingerprintExcelSheets(latest) !== writtenFingerprint
         cancelPendingDirtyCheck()
         dirtyReportedRef.current = changed
         if (changed) {
