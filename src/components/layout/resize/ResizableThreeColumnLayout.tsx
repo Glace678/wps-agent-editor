@@ -182,6 +182,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   const activeAnimationsRef = useRef(0)
   const [sizes, setSizes] = useState<PanelSizes>(loadSizes)
   const [collapsed, setCollapsed] = useState<CollapseState>(loadCollapse)
+  const [containerWidth, setContainerWidth] = useState(0)
   const [isAnimating, setIsAnimating] = useState(false)
   const [isLeftCollapsing, setIsLeftCollapsing] = useState(false)
   const [isLeftRestoring, setIsLeftRestoring] = useState(false)
@@ -189,6 +190,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   const [isRightRestoring, setIsRightRestoring] = useState(false)
   const sizesRef = useRef(sizes)
   const collapsedRef = useRef(collapsed)
+  const containerWidthRef = useRef(containerWidth)
   sizesRef.current = sizes
   collapsedRef.current = collapsed
 
@@ -322,27 +324,47 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     return () => window.removeEventListener(OPEN_AGENT_ASSISTANT_EVENT, handleOpenAgentAssistant)
   }, [expandRight])
 
-  const controls = useMemo<SidebarCollapseControls>(() => ({
+  const leftControls = useMemo<SidebarCollapseControls>(() => ({
     collapseLeft,
     collapseRight,
     leftCollapsed: collapsed.left,
+    get rightCollapsed() {
+      return collapsedRef.current.right
+    },
+  }), [collapseLeft, collapseRight, collapsed.left])
+
+  const rightControls = useMemo<SidebarCollapseControls>(() => ({
+    collapseLeft,
+    collapseRight,
+    get leftCollapsed() {
+      return collapsedRef.current.left
+    },
     rightCollapsed: collapsed.right,
-  }), [collapseLeft, collapseRight, collapsed.left, collapsed.right])
+  }), [collapseLeft, collapseRight, collapsed.right])
 
   const leftContent = useMemo(
-    () => (typeof left === 'function' ? left(controls) : left),
-    [controls, left],
+    () => (typeof left === 'function' ? left(leftControls) : left),
+    [leftControls, left],
   )
   const rightContent = useMemo(
-    () => (typeof right === 'function' ? right(controls) : right),
-    [controls, right],
+    () => (typeof right === 'function' ? right(rightControls) : right),
+    [rightControls, right],
   )
 
   const effectiveLeft = collapsed.left ? COLLAPSED_PANEL_WIDTH : sizes.left
   const effectiveRight = collapsed.right ? COLLAPSED_PANEL_WIDTH : sizes.right
+  const handlesWidth = RESIZE_HANDLE_WIDTH * 2
+  const maxLeft = Math.max(
+    MIN_LEFT_WIDTH,
+    containerWidth - effectiveRight - MIN_CENTER_WIDTH - handlesWidth,
+  )
+  const maxRight = Math.max(
+    MIN_RIGHT_WIDTH,
+    containerWidth - effectiveLeft - MIN_CENTER_WIDTH - handlesWidth,
+  )
 
   const getLimits = useCallback(() => {
-    const width = containerRef.current?.getBoundingClientRect().width ?? 0
+    const width = containerWidthRef.current
     const rightTaken = collapsedRef.current.right
       ? COLLAPSED_PANEL_WIDTH
       : sizesRef.current.right
@@ -353,15 +375,15 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     // dragged or double-clicked back open.
     const handles = RESIZE_HANDLE_WIDTH * 2
 
-    const maxLeft = Math.max(
+    const nextMaxLeft = Math.max(
       MIN_LEFT_WIDTH,
       width - rightTaken - MIN_CENTER_WIDTH - handles,
     )
-    const maxRight = Math.max(
+    const nextMaxRight = Math.max(
       MIN_RIGHT_WIDTH,
       width - leftTaken - MIN_CENTER_WIDTH - handles,
     )
-    return { maxLeft, maxRight }
+    return { maxLeft: nextMaxLeft, maxRight: nextMaxRight }
   }, [])
 
   const startResize = useCallback(
@@ -413,6 +435,11 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
       const flushWidth = () => {
         animationFrame = null
         panel.style.setProperty('--panel-drag-width', `${latestWidth}px`)
+        setPanelRevealProgress(
+          visualElements,
+          side,
+          getPanelRevealProgress(latestWidth, minWidth),
+        )
       }
 
       const setSideCollapsed = (collapsed: boolean) => {
@@ -437,11 +464,6 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         }
 
         latestWidth = clamp(rawWidth, COLLAPSED_PANEL_WIDTH, maxWidth)
-        setPanelRevealProgress(
-          visualElements,
-          side,
-          getPanelRevealProgress(latestWidth, minWidth),
-        )
 
         if (animationFrame === null) {
           animationFrame = requestAnimationFrame(flushWidth)
@@ -635,14 +657,22 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     const el = containerRef.current
     if (!el) return
 
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      const measuredWidth = entry?.contentRect?.width
+        ?? entry?.borderBoxSize?.[0]?.inlineSize
+        ?? 0
+      if (measuredWidth !== containerWidthRef.current) {
+        containerWidthRef.current = measuredWidth
+        setContainerWidth(measuredWidth)
+      }
       if (activeResizeCleanupRef.current) return
       if (collapsedRef.current.left && collapsedRef.current.right) return
-      const { maxLeft, maxRight } = getLimits()
+      const { maxLeft: nextMaxLeft, maxRight: nextMaxRight } = getLimits()
       setSizes((prev) => {
         const next = {
-          left: clamp(prev.left, MIN_LEFT_WIDTH, maxLeft),
-          right: clamp(prev.right, MIN_RIGHT_WIDTH, maxRight),
+          left: clamp(prev.left, MIN_LEFT_WIDTH, nextMaxLeft),
+          right: clamp(prev.right, MIN_RIGHT_WIDTH, nextMaxRight),
         }
         if (prev.left === next.left && prev.right === next.right) return prev
         sizesRef.current = next
@@ -652,7 +682,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
 
     observer.observe(el)
     return () => observer.disconnect()
-  }, [getLimits, collapsed.left, collapsed.right])
+  }, [getLimits])
 
   return (
     <div ref={containerRef} className="flex min-h-0 flex-1 overflow-hidden">
@@ -717,7 +747,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         onKeyDown={makeHandleKeyDown('left')}
         value={collapsed.left ? COLLAPSED_PANEL_WIDTH : sizes.left}
         min={MIN_LEFT_WIDTH}
-        max={getLimits().maxLeft}
+        max={maxLeft}
       />
 
       <section
@@ -750,7 +780,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         onKeyDown={makeHandleKeyDown('right')}
         value={collapsed.right ? COLLAPSED_PANEL_WIDTH : sizes.right}
         min={MIN_RIGHT_WIDTH}
-        max={getLimits().maxRight}
+        max={maxRight}
       />
 
       <section
