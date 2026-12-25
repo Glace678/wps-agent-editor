@@ -24,6 +24,7 @@ import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave } from './use-pdf-save'
+import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
@@ -736,6 +737,9 @@ export function PdfViewer({
     if (clientRef.current !== client) return
     queuedEditsRef.current++
     editEpochRef.current++
+    if (!documentBridge.isAgentMutating()) {
+      documentBridge.markUserEdit()
+    }
     const run = async () => {
       if (clientRef.current !== client) return
       try {

@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   documentBridge,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
 } from '../src/lightweight-office/agent/document-bridge'
+import {
+  createPdfBridgeAdapter,
+  type UsePdfBridgeAdapterOptions,
+} from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import type {
+  PdfMutationResult,
+  PdfTextAnnotationRecord,
+  PdfTextLayer,
+  PdfTextParagraph,
+} from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -764,10 +779,386 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyPdfBridgeConcurrencyAmbiguityAndRollback(): Promise<void> {
+  // 1. Source guard: PdfViewer.tsx queueMutation must wire documentBridge.markUserEdit()
+  //    guarded by !documentBridge.isAgentMutating().
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const pdfViewerSource = fs.readFileSync(
+    path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.match(pdfViewerSource, /import\s+\{\s*documentBridge\s*\}\s+from\s+['"]\.\.\/agent\/document-bridge['"]/)
+  const queueMutationMatch = pdfViewerSource.match(/const queueMutation = useCallback\([\s\S]*?\n  \}, \[/)
+  assert.ok(queueMutationMatch, 'expected queueMutation callback in PdfViewer.tsx')
+  assert.match(
+    queueMutationMatch[0],
+    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'queueMutation must call documentBridge.markUserEdit() when not agent-mutating',
+  )
+
+  const makeParagraph = (text: string, y = 0.1): PdfTextParagraph => ({
+    x: 0.1,
+    y,
+    width: 0.8,
+    height: 0.05,
+    text,
+    fontSize: 12,
+    baseline: y + 0.04,
+    lineHeight: 14,
+    firstLineIndent: 0,
+    align: 'left',
+    fontMono: false,
+    color: '#000000',
+    lines: [{ x: 0.1, y, width: 0.8, height: 0.05, text, spans: [] }],
+  })
+
+  const makeLayer = (pageIndex: number, paragraphs: PdfTextParagraph[]): PdfTextLayer => ({
+    pageIndex,
+    lines: paragraphs.flatMap((p) => p.lines),
+    paragraphs,
+    images: [],
+  })
+
+  const makeAnnotation = (id: string, pageIndex: number, text: string): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.05 },
+    text,
+    font: { fontId: 'helv', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  })
+
+  const fallbackFace: SystemFontFace = {
+    fontId: 'helv',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  interface HarnessConfig {
+    layers: PdfTextLayer[]
+    annotations?: PdfTextAnnotationRecord[]
+    onUpsertText?: (record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
+    onReplaceBodyText?: (pageIndex: number, record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
+    onUndo?: () => Promise<PdfMutationResult>
+  }
+
+  const createHarness = (config: HarnessConfig) => {
+    const upsertCalls: PdfTextAnnotationRecord[] = []
+    const bodyReplaceCalls: Array<{ pageIndex: number; record: PdfTextAnnotationRecord }> = []
+    const appliedResults: PdfMutationResult[] = []
+    const invalidatedPages: number[] = []
+    let undoCalls = 0
+    let annotations: PdfTextAnnotationRecord[] = [...(config.annotations ?? [])]
+
+    const makeResult = (dirty = true): PdfMutationResult => ({
+      annotations: [...annotations],
+      canUndo: dirty,
+      canRedo: false,
+      dirty,
+    })
+
+    const mockClient = {
+      async extractText() {
+        return config.layers.map((l, idx) => `--- Page ${idx + 1} ---\n${l.paragraphs.map((p) => p.text).join('\n')}`).join('\n')
+      },
+      async loadTextLayer(pageIndex: number) {
+        return config.layers[pageIndex] ?? makeLayer(pageIndex, [])
+      },
+      invalidateTextLayer(pageIndex: number) {
+        invalidatedPages.push(pageIndex)
+      },
+      async replaceBodyText(pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) {
+        bodyReplaceCalls.push({ pageIndex, record })
+        if (config.onReplaceBodyText) return config.onReplaceBodyText(pageIndex, record)
+        annotations = [...annotations, record]
+        return makeResult(true)
+      },
+      async undo() {
+        undoCalls += 1
+        if (config.onUndo) return config.onUndo()
+        return makeResult(false)
+      },
+    } as unknown as MuPdfWorkerClient
+
+    const clientRef: { current: MuPdfWorkerClient | null } = { current: mockClient }
+    const pages = config.layers.map((_, index) => ({ index, width: 612, height: 792 }))
+    const options: UsePdfBridgeAdapterOptions = {
+      filePath: 'contract-live.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef,
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: annotations },
+      editEpochRef: { current: 0 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() },
+      textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => undefined,
+      setRenderDispatchTick: () => undefined,
+      applyMutationResult: (result) => {
+        appliedResults.push(result)
+        options.annotationsRef.current = result.annotations
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_client, record) => {
+        upsertCalls.push(record)
+        if (config.onUpsertText) return config.onUpsertText(record)
+        annotations = annotations.map((a) => (a.id === record.id ? record : a))
+        return makeResult(true)
+      },
+      withWorkerTextFonts: async (_owner, _record, apply) => apply(undefined, undefined),
+    }
+
+    const adapter = createPdfBridgeAdapter(() => options)
+    return {
+      adapter,
+      options,
+      clientRef,
+      mockClient,
+      upsertCalls,
+      bodyReplaceCalls,
+      appliedResults,
+      invalidatedPages,
+      getUndoCalls: () => undoCalls,
+    }
+  }
+
+  // 2. markUserEdit() during an active PDF agent run bumps revision and triggers revision conflict.
+  const conflictHarness = createHarness({
+    layers: [makeLayer(0, [makeParagraph('Confidential Draft')])],
+  })
+  const events: DocumentEvent[] = []
+  const unsub = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+  documentBridge.setPdfAdapter(conflictHarness.adapter, 'contract-live.pdf')
+  documentBridge.beginRun('pdf-run-1', 'contract-live.pdf')
+  const initialRead = await documentBridge.execute({ action: 'readDocument', runId: 'pdf-run-1' }) as {
+    success: boolean
+    revision: number
+  }
+  assert.equal(initialRead.success, true)
+  assert.equal(initialRead.revision, 0)
+
+  // User edits the PDF (mirrors PdfViewer.tsx queueMutation)
+  if (!documentBridge.isAgentMutating()) {
+    documentBridge.markUserEdit()
+  }
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const staleReplace = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'pdf-run-1',
+    operationId: 'pdf-stale-replace',
+    search: 'Confidential',
+    replace: 'Public',
+  }) as { success: boolean; error: string }
+  assert.equal(staleReplace.success, false)
+  assert.match(staleReplace.error, /Document revision conflict/)
+  assert.equal(conflictHarness.bodyReplaceCalls.length, 0)
+  assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'pdf-stale-replace'))
+  documentBridge.endRun('pdf-run-1')
+  unsub()
+
+  // Unique match with all:false succeeds cleanly.
+  const uniqueRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Confidential',
+    replace: 'Public',
+    all: false,
+  }) as { success: boolean; changed: boolean; replaced: number; updatedPages: number[] }
+  assert.equal(uniqueRes.success, true)
+  assert.equal(uniqueRes.changed, true)
+  assert.equal(uniqueRes.replaced, 1)
+  assert.deepEqual(uniqueRes.updatedPages, [1])
+  assert.equal(conflictHarness.bodyReplaceCalls.length, 1)
+
+  // 3. AMBIGUOUS_MATCH blocks multi-page, cross-source (annotation + body), and intra-paragraph all:false edits with zero mutations.
+  const multiPageHarness = createHarness({
+    layers: [
+      makeLayer(0, [makeParagraph('Acme Corp Agreement')]),
+      makeLayer(1, [makeParagraph('Signed by Acme Corp')]),
+    ],
+  })
+  documentBridge.setPdfAdapter(multiPageHarness.adapter, 'multi-page.pdf')
+  const multiPageAmbig = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Acme Corp',
+    replace: 'Beta LLC',
+    all: false,
+  }) as { success: boolean; changed: boolean; replaced: number; error: string; matchCount: number; candidates: unknown[] }
+  assert.equal(multiPageAmbig.success, false)
+  assert.equal(multiPageAmbig.changed, false)
+  assert.equal(multiPageAmbig.replaced, 0)
+  assert.equal(multiPageAmbig.error, 'AMBIGUOUS_MATCH')
+  assert.equal(multiPageAmbig.matchCount, 2)
+  assert.equal(multiPageAmbig.candidates.length, 2)
+  assert.equal(multiPageHarness.bodyReplaceCalls.length, 0)
+  assert.equal(multiPageHarness.upsertCalls.length, 0)
+
+  const crossSourceHarness = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Section Alpha note')],
+    layers: [makeLayer(0, [makeParagraph('Section Alpha body')])],
+  })
+  documentBridge.setPdfAdapter(crossSourceHarness.adapter, 'cross-source.pdf')
+  const crossSourceAmbig = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Section Alpha',
+    replace: 'Section Beta',
+    all: false,
+  }) as { success: boolean; changed: boolean; error: string; matchCount: number }
+  assert.equal(crossSourceAmbig.success, false)
+  assert.equal(crossSourceAmbig.changed, false)
+  assert.equal(crossSourceAmbig.error, 'AMBIGUOUS_MATCH')
+  assert.equal(crossSourceAmbig.matchCount, 2)
+  assert.equal(crossSourceHarness.upsertCalls.length, 0)
+  assert.equal(crossSourceHarness.bodyReplaceCalls.length, 0)
+
+  const repeatedInBlockHarness = createHarness({
+    layers: [makeLayer(0, [makeParagraph('repeat and repeat again')])],
+  })
+  documentBridge.setPdfAdapter(repeatedInBlockHarness.adapter, 'repeat-block.pdf')
+  const repeatBlockAmbig = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'repeat',
+    replace: 'once',
+    all: false,
+  }) as { success: boolean; changed: boolean; error: string; matchCount: number }
+  assert.equal(repeatBlockAmbig.success, false)
+  assert.equal(repeatBlockAmbig.changed, false)
+  assert.equal(repeatBlockAmbig.error, 'AMBIGUOUS_MATCH')
+  assert.equal(repeatBlockAmbig.matchCount, 2)
+  assert.equal(repeatedInBlockHarness.bodyReplaceCalls.length, 0)
+
+  // 4. Mid-loop error triggers worker undo rollback and restores state (changed: false when rollback succeeds).
+  const restoredResult: PdfMutationResult = { annotations: [], canUndo: false, canRedo: false, dirty: false }
+  const rollbackSuccessHarness = createHarness({
+    layers: [
+      makeLayer(0, [makeParagraph('Widget on page 1')]),
+      makeLayer(1, [makeParagraph('Widget on page 2')]),
+    ],
+    onReplaceBodyText: async (pageIndex, record) => {
+      if (pageIndex === 1) throw new Error('font embedding failed')
+      return { annotations: [record], canUndo: true, canRedo: false, dirty: true }
+    },
+    onUndo: async () => restoredResult,
+  })
+  documentBridge.setPdfAdapter(rollbackSuccessHarness.adapter, 'rollback-ok.pdf')
+  const revBeforeRollback = documentBridge.getState().revision
+  const rollbackRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Widget',
+    replace: 'Gadget',
+    all: true,
+  }) as { success: boolean; changed: boolean; rolledBack: boolean; error: string; revision: number }
+  assert.equal(rollbackRes.success, false)
+  assert.equal(rollbackRes.changed, false)
+  assert.equal(rollbackRes.rolledBack, true)
+  assert.match(rollbackRes.error, /font embedding failed/)
+  assert.equal(rollbackSuccessHarness.getUndoCalls(), 1)
+  assert.equal(rollbackSuccessHarness.appliedResults.at(-1), restoredResult)
+  assert.ok(rollbackSuccessHarness.invalidatedPages.filter((p) => p === 0).length >= 2)
+  assert.equal(rollbackRes.revision, revBeforeRollback)
+
+  // 5. Mid-loop error where worker undo fails MUST report changed: true (never changed: false).
+  const rollbackFailHarness = createHarness({
+    layers: [
+      makeLayer(0, [makeParagraph('Widget on page 1')]),
+      makeLayer(1, [makeParagraph('Widget on page 2')]),
+    ],
+    onReplaceBodyText: async (pageIndex, record) => {
+      if (pageIndex === 1) throw new Error('page 2 mutation failed')
+      return { annotations: [record], canUndo: true, canRedo: false, dirty: true }
+    },
+    onUndo: async () => {
+      throw new Error('worker degraded')
+    },
+  })
+  documentBridge.setPdfAdapter(rollbackFailHarness.adapter, 'rollback-fail.pdf')
+  const revBeforeFailedRollback = documentBridge.getState().revision
+  const failedRollbackRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Widget',
+    replace: 'Gadget',
+    all: true,
+  }) as { success: boolean; changed: boolean; rolledBack: boolean; revision: number }
+  assert.equal(failedRollbackRes.success, false)
+  assert.equal(failedRollbackRes.changed, true)
+  assert.equal(failedRollbackRes.rolledBack, false)
+  assert.equal(rollbackFailHarness.getUndoCalls(), 1)
+  assert.equal(failedRollbackRes.revision, revBeforeFailedRollback + 1)
+
+  // 6. Mid-loop client swap after step 1 succeeded invokes rollback and reports changed: true if undo fails,
+  //    or changed: false if undo succeeds on the original client.
+  const swapFailUndoHarness = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Token in note')],
+    layers: [makeLayer(0, [makeParagraph('Token in body')])],
+    onUpsertText: async (record) => {
+      swapFailUndoHarness.clientRef.current = {} as MuPdfWorkerClient
+      return { annotations: [record], canUndo: true, canRedo: false, dirty: true }
+    },
+    onUndo: async () => {
+      throw new Error('pdf-worker-closed')
+    },
+  })
+  documentBridge.setPdfAdapter(swapFailUndoHarness.adapter, 'swap-mid-loop-fail.pdf')
+  const swapFailRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Token',
+    replace: 'Value',
+    all: true,
+  }) as { success: boolean; changed: boolean; rolledBack: boolean; error: string }
+  assert.equal(swapFailRes.success, false)
+  assert.equal(swapFailRes.changed, true)
+  assert.equal(swapFailRes.rolledBack, false)
+  assert.match(swapFailRes.error, /PDF changed during edit/)
+  assert.equal(swapFailUndoHarness.getUndoCalls(), 1)
+  assert.equal(swapFailUndoHarness.appliedResults.length, 0, 'must not apply stale client result after client swap')
+
+  const swapOkUndoHarness = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Token in note')],
+    layers: [makeLayer(0, [makeParagraph('Token in body')])],
+    onUpsertText: async (record) => {
+      swapOkUndoHarness.clientRef.current = {} as MuPdfWorkerClient
+      return { annotations: [record], canUndo: true, canRedo: false, dirty: true }
+    },
+    onUndo: async () => restoredResult,
+  })
+  documentBridge.setPdfAdapter(swapOkUndoHarness.adapter, 'swap-mid-loop-ok.pdf')
+  const swapOkRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Token',
+    replace: 'Value',
+    all: true,
+  }) as { success: boolean; changed: boolean; rolledBack: boolean; error: string }
+  assert.equal(swapOkRes.success, false)
+  assert.equal(swapOkRes.changed, false)
+  assert.equal(swapOkRes.rolledBack, true)
+  assert.match(swapOkRes.error, /PDF changed during edit/)
+  assert.equal(swapOkUndoHarness.getUndoCalls(), 1)
+  assert.equal(swapOkUndoHarness.appliedResults.length, 0, 'must not apply old client undo result after client swap')
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyPdfBridgeConcurrencyAmbiguityAndRollback()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
   console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
