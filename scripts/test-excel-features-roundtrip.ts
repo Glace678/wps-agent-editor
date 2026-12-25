@@ -787,12 +787,229 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertMergedCellEdgeBordersAndBorderNone(): Promise<void> {
+  const sheets: Sheet[] = [{
+    name: 'MergedBorders',
+    id: 'merged-borders',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Header A1:C2', m: 'Header A1:C2', bg: '#FFF2CC' } },
+      { r: 0, c: 4, v: { v: 'RowMerge', m: 'RowMerge' } },
+      { r: 4, c: 0, v: { v: 'ColMerge', m: 'ColMerge' } },
+      { r: 3, c: 4, v: { v: 'Box3x3', m: 'Box3x3', bg: '#DDEEFF' } },
+    ],
+    config: {
+      merge: {
+        // Multi-row, multi-column merge: A1:C2
+        '0_0': { r: 0, c: 0, rs: 2, cs: 3 },
+        // Single-row merge: E1:G1
+        '0_4': { r: 0, c: 4, rs: 1, cs: 3 },
+        // Single-column merge: A5:A7
+        '4_0': { r: 4, c: 0, rs: 3, cs: 1 },
+        // 3x3 merge with an untouched interior slave cell (F5): E4:G6
+        '3_4': { r: 3, c: 4, rs: 3, cs: 3 },
+      },
+      borderInfo: [
+        {
+          rangeType: 'range',
+          borderType: 'border-outside',
+          color: '#112233',
+          style: 1,
+          range: [{ row: [0, 1], column: [0, 2] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-outside',
+          color: '#224466',
+          style: 8,
+          range: [{ row: [0, 0], column: [4, 6] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-outside',
+          color: '#336699',
+          style: 1,
+          range: [{ row: [4, 6], column: [0, 0] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-outside',
+          color: '#445566',
+          style: 1,
+          range: [{ row: [3, 5], column: [4, 6] }],
+        },
+        // border-all then border-none on center cell B11 (r=10, c=1) to verify
+        // row-grouped neighbor-edge stripping on all 4 touching neighbors.
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          color: '#000000',
+          style: 1,
+          range: [{ row: [9, 11], column: [0, 2] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-none',
+          range: [{ row: [10, 10], column: [1, 1] }],
+        },
+      ],
+    },
+  }]
+
+  const buffer = await sheetsToXlsxBuffer(sheets)
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.load(buffer as never)
+  const ws = workbook.getWorksheet('MergedBorders')
+  assert.ok(ws)
+
+  // A1:C2 merged range: master A1 keeps top+left and slave C2 keeps right+bottom.
+  assert.equal(ws.getCell('A1').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('A1').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A1').border?.right, undefined)
+  assert.equal(ws.getCell('A1').border?.bottom, undefined)
+  assert.equal(ws.getCell('B1').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('B1').border?.left, undefined)
+  assert.equal(ws.getCell('C1').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('C1').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('A2').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A2').border?.bottom?.style, 'thin')
+  assert.equal(ws.getCell('B2').border?.bottom?.style, 'thin')
+  assert.equal(ws.getCell('C2').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('C2').border?.bottom?.style, 'thin')
+  assert.equal(ws.getCell('C2').border?.top, undefined)
+  assert.equal(ws.getCell('C2').border?.left, undefined)
+
+  // Fill preserved on master and slave cells after style cloning.
+  assert.equal((ws.getCell('A1').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFFFF2CC')
+  assert.equal((ws.getCell('C2').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFFFF2CC')
+
+  // Single-row merge E1:G1: master E1 sits on top, left, and bottom edges.
+  assert.equal(ws.getCell('E1').border?.top?.style, 'medium')
+  assert.equal(ws.getCell('E1').border?.left?.style, 'medium')
+  assert.equal(ws.getCell('E1').border?.bottom?.style, 'medium')
+  assert.equal(ws.getCell('E1').border?.right, undefined)
+  assert.equal(ws.getCell('F1').border?.top?.style, 'medium')
+  assert.equal(ws.getCell('F1').border?.bottom?.style, 'medium')
+  assert.equal(ws.getCell('G1').border?.top?.style, 'medium')
+  assert.equal(ws.getCell('G1').border?.right?.style, 'medium')
+  assert.equal(ws.getCell('G1').border?.bottom?.style, 'medium')
+
+  // Single-column merge A5:A7: master A5 sits on top, left, and right edges.
+  assert.equal(ws.getCell('A5').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('A5').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A5').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('A5').border?.bottom, undefined)
+  assert.equal(ws.getCell('A6').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A6').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('A7').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A7').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('A7').border?.bottom?.style, 'thin')
+
+  // 3x3 merge E4:G6: interior slave F5 keeps fill and has no leaked borders.
+  assert.equal(ws.getCell('E4').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('E4').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('F5').border?.top, undefined)
+  assert.equal(ws.getCell('F5').border?.left, undefined)
+  assert.equal(ws.getCell('F5').border?.bottom, undefined)
+  assert.equal(ws.getCell('F5').border?.right, undefined)
+  assert.equal((ws.getCell('F5').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFDDEEFF')
+  assert.equal(ws.getCell('G6').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('G6').border?.bottom?.style, 'thin')
+
+  // border-none on B11 cleared B11 and stripped touching edges from B10, B12, A11, C11.
+  assert.equal(ws.getCell('B11').border?.top, undefined)
+  assert.equal(ws.getCell('B11').border?.bottom, undefined)
+  assert.equal(ws.getCell('B11').border?.left, undefined)
+  assert.equal(ws.getCell('B11').border?.right, undefined)
+  assert.equal(ws.getCell('B10').border?.bottom, undefined)
+  assert.equal(ws.getCell('B10').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('B12').border?.top, undefined)
+  assert.equal(ws.getCell('B12').border?.bottom?.style, 'thin')
+  assert.equal(ws.getCell('A11').border?.right, undefined)
+  assert.equal(ws.getCell('A11').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('C11').border?.left, undefined)
+  assert.equal(ws.getCell('C11').border?.right?.style, 'thin')
+
+  // Independent Fortune round-trip check on A1:C2 borders.
+  const [reopened] = await xlsxBufferToSheets(buffer)
+  const borderByCoord = new Map<string, { t?: unknown; l?: unknown; b?: unknown; r?: unknown }>()
+  for (const entry of reopened.config?.borderInfo ?? []) {
+    if (entry.rangeType === 'cell' && entry.value) {
+      borderByCoord.set(`${entry.value.row_index}_${entry.value.col_index}`, entry.value)
+    }
+  }
+  const reopenedA1 = borderByCoord.get('0_0')
+  const reopenedC2 = borderByCoord.get('1_2')
+  assert.ok(reopenedA1?.t && reopenedA1?.l)
+  assert.equal(reopenedA1?.r, null)
+  assert.equal(reopenedA1?.b, null)
+  assert.ok(reopenedC2?.r && reopenedC2?.b)
+  assert.equal(reopenedC2?.t, null)
+  assert.equal(reopenedC2?.l, null)
+}
+
+async function assertLargeBorderRangeExportBenchmark(): Promise<void> {
+  const sheet: Sheet = {
+    name: 'Borders50k',
+    id: 'borders-50k',
+    order: 0,
+    status: 1,
+    row: 1000,
+    column: 50,
+    celldata: [],
+    config: {
+      borderInfo: [{
+        rangeType: 'range',
+        borderType: 'border-all',
+        color: '#333333',
+        style: 1,
+        range: [{ row: [0, 999], column: [0, 49] }],
+      }],
+    },
+  }
+
+  // Warmup once, then run 5 timed iterations to measure median and p95.
+  let lastBuffer = await sheetsToXlsxBuffer([sheet])
+  const times: number[] = []
+  for (let i = 0; i < 5; i += 1) {
+    const start = performance.now()
+    lastBuffer = await sheetsToXlsxBuffer([sheet])
+    times.push(performance.now() - start)
+  }
+  const sorted = [...times].sort((a, b) => a - b)
+  const medianMs = sorted[Math.floor(sorted.length / 2)]
+  const p95Ms = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]
+  const perfBudgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR) || 1)
+  assert.ok(
+    medianMs < 750 * perfBudgetFactor,
+    `50k border-all export median ${medianMs.toFixed(1)}ms exceeded budget ${(750 * perfBudgetFactor).toFixed(1)}ms (p95=${p95Ms.toFixed(1)}ms)`,
+  )
+
+  // Spot-check corner and interior cells from the exported 50,000-cell workbook.
+  const wb = new ExcelJS.Workbook()
+  await wb.xlsx.load(lastBuffer as never)
+  const ws = wb.getWorksheet('Borders50k')
+  assert.ok(ws)
+  for (const ref of ['A1', 'M500', 'AX1000']) {
+    const cell = ws.getCell(ref)
+    assert.equal(cell.border?.top?.style, 'thin')
+    assert.equal(cell.border?.left?.style, 'thin')
+    assert.equal(cell.border?.bottom?.style, 'thin')
+    assert.equal(cell.border?.right?.style, 'thin')
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertMergedCellEdgeBordersAndBorderNone()
+  await assertLargeBorderRangeExportBenchmark()
   console.log('Excel features round-trip passed')
 }
 
