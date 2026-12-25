@@ -293,24 +293,24 @@ async function testRuntimeIpcPayloads(): Promise<void> {
   })
 
   // Backward-compatible 2-argument caller omits protocol.
-  const twoArgResult = await desktopApi.providers.custom.testConnection('https://api.example.com/v1', 'sk-test')
+  const twoArgResult = await desktopApi.providers.custom.testConnection('https://api.example.com/v1', 'test-key')
   assert.equal(twoArgResult.success, true)
   assert.deepEqual(invocations.at(-1), {
     command: 'providers_custom_test',
-    args: { input: { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-test' } },
+    args: { input: { baseUrl: 'https://api.example.com/v1', apiKey: 'test-key' } },
   })
   assert.equal('protocol' in ((invocations.at(-1)?.args as { input: Record<string, unknown> }).input), false)
 
   // 3-argument caller forwards protocol to providers_custom_test.
   const threeArgResult = await desktopApi.providers.custom.testConnection(
     'https://api.anthropic.com',
-    'sk-ant',
+    'example-key',
     'anthropic',
   )
   assert.equal(threeArgResult.success, true)
   assert.deepEqual(invocations.at(-1), {
     command: 'providers_custom_test',
-    args: { input: { baseUrl: 'https://api.anthropic.com', apiKey: 'sk-ant', protocol: 'anthropic' } },
+    args: { input: { baseUrl: 'https://api.anthropic.com', apiKey: 'example-key', protocol: 'anthropic' } },
   })
 
   // app.confirmReload stops sending the ignored { request: { force } } payload.
