@@ -611,6 +611,54 @@ fn streaming_usage_merge_recomputes_misses_and_extracts_cache_writes() {
 }
 
 #[test]
+fn streaming_usage_merge_sums_split_prompt_and_completion_chunks() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(&mut usage, &json!({ "prompt_tokens": 1000 }));
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.total_tokens, 1000);
+
+    merge_openai_stream_usage(&mut usage, &json!({ "completion_tokens": 50 }));
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.total_tokens, 1050);
+
+    // An earlier explicit total_tokens should advance when a later chunk adds
+    // completion_tokens without reporting total_tokens.
+    let mut with_initial_total = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(
+        &mut with_initial_total,
+        &json!({ "prompt_tokens": 1000, "total_tokens": 1000 }),
+    );
+    assert_eq!(with_initial_total.total_tokens, 1000);
+    merge_openai_stream_usage(&mut with_initial_total, &json!({ "completion_tokens": 50 }));
+    assert_eq!(with_initial_total.total_tokens, 1050);
+}
+
+#[test]
+fn streaming_usage_merge_prefers_explicit_total_tokens_when_present() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(&mut usage, &json!({ "prompt_tokens": 1000 }));
+    assert_eq!(usage.total_tokens, 1000);
+
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({ "completion_tokens": 50, "total_tokens": 1200 }),
+    );
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.total_tokens, 1200);
+}
+
+#[test]
 fn resolves_builtin_catalog_providers_beyond_initial_five() {
     let temp = tempfile::tempdir().unwrap();
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
