@@ -15,6 +15,7 @@ import {
 const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2')
 const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
 const ACTIVE_CELL_PAINT = Symbol('officeagentic.fortune.active-cell-paint')
+const ACTIVE_DARK_BASE_CONTEXT = Symbol('officeagentic.fortune.active-dark-base-context')
 const ACTIVE_INLINE_TEXT = Symbol('officeagentic.fortune.active-inline-text')
 const DRAW_METHODS = [
   'drawMain',
@@ -46,9 +47,11 @@ type CellPaintState = {
   useDarkDefaultBackground: boolean
   useDarkDefaultText: boolean
   liftInvisibleBlackText: boolean
+  paintsCellBackground: boolean
 }
 type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
+  [ACTIVE_DARK_BASE_CONTEXT]?: CanvasRenderingContext2D | null
 }
 type PatchedRenderContext = CanvasRenderingContext2D & {
   [ACTIVE_INLINE_TEXT]?: boolean
@@ -253,6 +256,7 @@ function getCellPaintState(
       useDarkDefaultBackground && !hasAuthoredText && !hasConditionalText,
     liftInvisibleBlackText:
       useDarkDefaultBackground && !hasConditionalText && isPureBlackCanvasColor(cell?.fc),
+    paintsCellBackground: true,
   }
 }
 
@@ -262,23 +266,36 @@ function withDarkCellPaint(
   state: CellPaintState,
   draw: () => unknown,
 ) {
-  const stack = canvas[ACTIVE_CELL_PAINT] ?? []
-  canvas[ACTIVE_CELL_PAINT] = stack
+  let stack = canvas[ACTIVE_CELL_PAINT]
+  if (!stack) {
+    stack = []
+    canvas[ACTIVE_CELL_PAINT] = stack
+  }
   stack.push(state)
+
+  // Fast path: when invoked inside drawMain, withDarkWorksheetBase has already
+  // installed frame-level fillRect/fillText wrappers that read the top of the
+  // LIFO stack without mutating own properties on CanvasRenderingContext2D.
+  if (canvas[ACTIVE_DARK_BASE_CONTEXT] === context) {
+    try {
+      return draw()
+    } finally {
+      stack.pop()
+    }
+  }
 
   const hadOwnFillRect = Object.prototype.hasOwnProperty.call(context, 'fillRect')
   const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
   const originalFillRect = context.fillRect
   const originalFillText = context.fillText
-  let paintsCellBackground = true
 
   context.fillRect = function darkDefaultCellFillRect(x, y, width, height) {
-    if (!paintsCellBackground) {
+    if (!state.paintsCellBackground) {
       originalFillRect.call(context, x, y, width, height)
       return
     }
 
-    paintsCellBackground = false
+    state.paintsCellBackground = false
     if (!state.useDarkDefaultBackground) {
       originalFillRect.call(context, x, y, width, height)
       return
@@ -313,7 +330,6 @@ function withDarkCellPaint(
     return draw()
   } finally {
     stack.pop()
-    if (stack.length === 0) delete canvas[ACTIVE_CELL_PAINT]
     if (hadOwnFillRect) context.fillRect = originalFillRect
     else delete (context as unknown as { fillRect?: CanvasRenderingContext2D['fillRect'] }).fillRect
     if (hadOwnFillText) context.fillText = originalFillText
@@ -322,18 +338,46 @@ function withDarkCellPaint(
 }
 
 function withDarkWorksheetBase(
+  canvas: PatchedCanvas,
   context: CanvasRenderingContext2D,
   draw: () => unknown,
 ) {
   const hadOwnFillRect = Object.prototype.hasOwnProperty.call(context, 'fillRect')
+  const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
   const hadOwnStroke = Object.prototype.hasOwnProperty.call(context, 'stroke')
   const originalFillRect = context.fillRect
+  const originalFillText = context.fillText
   const originalStroke = context.stroke
   const previousGridColor = defaultStyle.strokeStyle
+  const previousDarkBaseContext = canvas[ACTIVE_DARK_BASE_CONTEXT]
   let paintsWorksheetBase = true
 
   defaultStyle.strokeStyle = DARK_WORKSHEET_GRID
+  canvas[ACTIVE_DARK_BASE_CONTEXT] = context
+
   context.fillRect = function darkWorksheetBaseFillRect(x, y, width, height) {
+    const stack = canvas[ACTIVE_CELL_PAINT]
+    const state = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
+    if (state) {
+      if (!state.paintsCellBackground) {
+        originalFillRect.call(context, x, y, width, height)
+        return
+      }
+      state.paintsCellBackground = false
+      if (!state.useDarkDefaultBackground) {
+        originalFillRect.call(context, x, y, width, height)
+        return
+      }
+      const previousFillStyle = context.fillStyle
+      context.fillStyle = DARK_WORKSHEET_BACKGROUND
+      try {
+        originalFillRect.call(context, x, y, width, height)
+      } finally {
+        context.fillStyle = previousFillStyle
+      }
+      return
+    }
+
     if (!paintsWorksheetBase) {
       originalFillRect.call(context, x, y, width, height)
       return
@@ -346,6 +390,29 @@ function withDarkWorksheetBase(
       originalFillRect.call(context, x, y, width, height)
     } finally {
       context.fillStyle = previousFillStyle
+    }
+  }
+  // Frame-level fillText wrapper: reads the active cell paint state from the
+  // LIFO stack so dynamic arrays / checkbox validation paths stay readable
+  // without mutating CanvasRenderingContext2D own properties per cell.
+  context.fillText = function darkWorksheetBaseFillText(text, x, y, maxWidth) {
+    const stack = canvas[ACTIVE_CELL_PAINT]
+    const state = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
+    if (!state) {
+      if (maxWidth === undefined) originalFillText.call(context, text, x, y)
+      else originalFillText.call(context, text, x, y, maxWidth)
+      return
+    }
+    const previousFillStyle = context.fillStyle
+    const replaceDefault = (state.useDarkDefaultText
+      && isDefaultCanvasTextColor(previousFillStyle))
+      || (state.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+    if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
+    try {
+      if (maxWidth === undefined) originalFillText.call(context, text, x, y)
+      else originalFillText.call(context, text, x, y, maxWidth)
+    } finally {
+      if (replaceDefault) context.fillStyle = previousFillStyle
     }
   }
   context.stroke = function darkWorksheetBorderStroke(path?: Path2D) {
@@ -363,9 +430,12 @@ function withDarkWorksheetBase(
   try {
     return draw()
   } finally {
+    canvas[ACTIVE_DARK_BASE_CONTEXT] = previousDarkBaseContext
     defaultStyle.strokeStyle = previousGridColor
     if (hadOwnFillRect) context.fillRect = originalFillRect
     else delete (context as unknown as { fillRect?: CanvasRenderingContext2D['fillRect'] }).fillRect
+    if (hadOwnFillText) context.fillText = originalFillText
+    else delete (context as unknown as { fillText?: CanvasRenderingContext2D['fillText'] }).fillText
     if (hadOwnStroke) context.stroke = originalStroke
     else delete (context as unknown as { stroke?: CanvasRenderingContext2D['stroke'] }).stroke
   }
@@ -415,17 +485,27 @@ function withDarkWorksheetHeader(
   }
 }
 
-const dprResyncPending = new WeakSet<HTMLCanvasElement>()
+const dprResyncFrames = new Map<HTMLCanvasElement, number>()
+
+function cancelCanvasDprResyncForShell(shell: HTMLElement) {
+  for (const [canvas, frameId] of Array.from(dprResyncFrames)) {
+    if (shell.contains(canvas) || !canvas.isConnected) {
+      cancelAnimationFrame(frameId)
+      dprResyncFrames.delete(canvas)
+    }
+  }
+}
 
 function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
   const liveDpr = window.devicePixelRatio || 1
   if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) return
-  if (dprResyncPending.has(canvas)) return
-  dprResyncPending.add(canvas)
-  requestAnimationFrame(() => {
-    dprResyncPending.delete(canvas)
+  if (dprResyncFrames.has(canvas)) return
+  const frameId = requestAnimationFrame(() => {
+    dprResyncFrames.delete(canvas)
+    if (!canvas.isConnected) return
     window.dispatchEvent(new Event('resize'))
   })
+  dprResyncFrames.set(canvas, frameId)
 }
 
 /**
@@ -522,19 +602,42 @@ interface CachedCanvasContainerOrigin {
 
 const containerOriginCache = new WeakMap<HTMLElement, CachedCanvasContainerOrigin>()
 const observedContainers = new WeakSet<HTMLElement>()
+const activeRenderingShells = new Set<HTMLElement>()
+const observedContainersByShell = new Map<HTMLElement, Set<HTMLElement>>()
 let containerResizeObserver: ResizeObserver | null = null
 let containerViewportEpoch = 0
 let containerResizeListenerInstalled = false
 
-function ensureContainerOriginInvalidation(container: HTMLElement): void {
-  if (!containerResizeListenerInstalled && typeof window !== 'undefined') {
-    containerResizeListenerInstalled = true
-    window.addEventListener('resize', () => {
-      containerViewportEpoch += 1
-    }, { passive: true })
+const handleContainerViewportResize = () => {
+  containerViewportEpoch += 1
+}
+
+function installContainerViewportResizeListener(): void {
+  if (containerResizeListenerInstalled || typeof window === 'undefined') return
+  containerResizeListenerInstalled = true
+  window.addEventListener('resize', handleContainerViewportResize, { passive: true })
+}
+
+function removeContainerViewportResizeListener(): void {
+  if (!containerResizeListenerInstalled || typeof window === 'undefined') return
+  containerResizeListenerInstalled = false
+  window.removeEventListener('resize', handleContainerViewportResize)
+}
+
+function trackObservedNodeForShell(shell: HTMLElement, target: HTMLElement): void {
+  let nodes = observedContainersByShell.get(shell)
+  if (!nodes) {
+    nodes = new Set<HTMLElement>()
+    observedContainersByShell.set(shell, nodes)
   }
-  if (observedContainers.has(container) || typeof ResizeObserver === 'undefined') return
-  observedContainers.add(container)
+  nodes.add(target)
+}
+
+function ensureContainerOriginInvalidation(container: HTMLElement): void {
+  const shell = container.closest<HTMLElement>('.excel-editor-shell')
+  if (!shell) return
+  installContainerViewportResizeListener()
+  if (typeof ResizeObserver === 'undefined') return
   if (!containerResizeObserver) {
     containerResizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -545,11 +648,66 @@ function ensureContainerOriginInvalidation(container: HTMLElement): void {
       containerViewportEpoch += 1
     })
   }
-  containerResizeObserver.observe(container)
-  const shell = container.closest<HTMLElement>('.excel-editor-shell')
-  if (shell && !observedContainers.has(shell)) {
+  if (!observedContainers.has(container)) {
+    observedContainers.add(container)
+    containerResizeObserver.observe(container)
+    trackObservedNodeForShell(shell, container)
+  }
+  if (!observedContainers.has(shell)) {
     observedContainers.add(shell)
     containerResizeObserver.observe(shell)
+    trackObservedNodeForShell(shell, shell)
+  }
+}
+
+/**
+ * Register a mounted `.excel-editor-shell` so shared resize listeners,
+ * `ResizeObserver` registrations, and pending DPR resync animation frames
+ * are cleanly released when the tab unmounts (ref-counted across open tabs).
+ */
+export function registerExcelRenderingShell(shell: HTMLElement): () => void {
+  activeRenderingShells.add(shell)
+  installContainerViewportResizeListener()
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+
+    cancelCanvasDprResyncForShell(shell)
+
+    const trackedNodes = observedContainersByShell.get(shell)
+    if (trackedNodes) {
+      for (const node of trackedNodes) {
+        containerResizeObserver?.unobserve(node)
+        observedContainers.delete(node)
+      }
+      observedContainersByShell.delete(shell)
+    } else if (observedContainers.has(shell)) {
+      containerResizeObserver?.unobserve(shell)
+      observedContainers.delete(shell)
+    }
+
+    activeRenderingShells.delete(shell)
+
+    // Prune any stale disconnected shells that were observed before mount.
+    for (const [trackedShell, nodes] of Array.from(observedContainersByShell)) {
+      if (!activeRenderingShells.has(trackedShell) && !trackedShell.isConnected) {
+        for (const node of nodes) {
+          containerResizeObserver?.unobserve(node)
+          observedContainers.delete(node)
+        }
+        observedContainersByShell.delete(trackedShell)
+      }
+    }
+
+    if (activeRenderingShells.size === 0) {
+      removeContainerViewportResizeListener()
+      if (observedContainersByShell.size === 0 && containerResizeObserver) {
+        containerResizeObserver.disconnect()
+        containerResizeObserver = null
+      }
+    }
   }
 }
 
@@ -639,7 +797,7 @@ function installNativeDarkCanvasRendering() {
         return withOpaqueWorksheetDraw(context, darkMode, () => {
           if (!darkMode) return original.apply(this, args)
           if (methodName === 'drawMain') {
-            return withDarkWorksheetBase(context, () => original.apply(this, args))
+            return withDarkWorksheetBase(this as PatchedCanvas, context, () => original.apply(this, args))
           }
           if (methodName === 'drawRowHeader' || methodName === 'drawColumnHeader') {
             return withDarkWorksheetHeader(context, () => original.apply(this, args))

@@ -346,4 +346,327 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
       expect(Math.abs(afterMetrics.centerY - beforeMetrics.centerY)).toBeLessThanOrEqual(2)
     })
   })
+
+  test.describe('lifecycle teardown and dark-mode scroll', () => {
+    test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 })
+    test('dark mode mount/scroll/unmount cleans up resize observers, pointermove, per-cell context mutations, and popup listeners', async ({ page }) => {
+      test.setTimeout(e2eTestTimeout(60_000))
+      const bytes = await buildClarityWorkbook()
+
+      await page.addInitScript(({ bytes }) => {
+        localStorage.setItem('app-theme', 'dark')
+
+        // Instrument window resize / pointermove listeners and ResizeObserver targets.
+        type ListenerEntry = { listener: EventListenerOrEventListenerObject; capture: boolean }
+        const activeWindowListeners: Record<string, ListenerEntry[]> = {
+          resize: [],
+          pointermove: [],
+        }
+        const getCapture = (options?: boolean | AddEventListenerOptions) => (
+          typeof options === 'boolean' ? options : Boolean(options?.capture)
+        )
+        const origAdd = window.addEventListener.bind(window)
+        const origRemove = window.removeEventListener.bind(window)
+        window.addEventListener = function (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
+          if (listener && (type === 'resize' || type === 'pointermove')) {
+            const capture = getCapture(options)
+            const list = activeWindowListeners[type]
+            if (!list.some((item) => item.listener === listener && item.capture === capture)) {
+              list.push({ listener, capture })
+            }
+          }
+          return origAdd(type, listener as EventListenerOrEventListenerObject, options)
+        } as typeof window.addEventListener
+        window.removeEventListener = function (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) {
+          if (listener && (type === 'resize' || type === 'pointermove')) {
+            const capture = getCapture(options)
+            const list = activeWindowListeners[type]
+            const idx = list.findIndex((item) => item.listener === listener && item.capture === capture)
+            if (idx >= 0) list.splice(idx, 1)
+          }
+          return origRemove(type, listener as EventListenerOrEventListenerObject, options)
+        } as typeof window.removeEventListener
+
+        const observedTargetsByObserver = new Map<ResizeObserver, Set<Element>>()
+        const origObserve = ResizeObserver.prototype.observe
+        const origUnobserve = ResizeObserver.prototype.unobserve
+        const origDisconnect = ResizeObserver.prototype.disconnect
+        ResizeObserver.prototype.observe = function (target: Element, options?: ResizeObserverOptions) {
+          let set = observedTargetsByObserver.get(this)
+          if (!set) {
+            set = new Set<Element>()
+            observedTargetsByObserver.set(this, set)
+          }
+          set.add(target)
+          return origObserve.call(this, target, options)
+        }
+        ResizeObserver.prototype.unobserve = function (target: Element) {
+          observedTargetsByObserver.get(this)?.delete(target)
+          return origUnobserve.call(this, target)
+        }
+        ResizeObserver.prototype.disconnect = function () {
+          observedTargetsByObserver.get(this)?.clear()
+          observedTargetsByObserver.delete(this)
+          return origDisconnect.call(this)
+        }
+
+        const excelProbe = {
+          getWindowListenerCount(type: 'resize' | 'pointermove') {
+            return activeWindowListeners[type].length
+          },
+          getObservedExcelTargetCount() {
+            let count = 0
+            for (const set of observedTargetsByObserver.values()) {
+              for (const el of set) {
+                if (
+                  el.classList?.contains('excel-editor-shell')
+                  || el.classList?.contains('fortune-sheet-container')
+                  || el.classList?.contains('fortune-cell-area')
+                  || el.closest?.('.excel-editor-shell') !== null
+                ) {
+                  count += 1
+                }
+              }
+            }
+            return count
+          },
+          getDetachedObservedTargetCount() {
+            let count = 0
+            for (const set of observedTargetsByObserver.values()) {
+              for (const el of set) {
+                if (!el.isConnected) count += 1
+              }
+            }
+            return count
+          },
+        }
+        Object.assign(window, { __EXCEL_LIFECYCLE_PROBE__: excelProbe })
+
+        const callbacks = new Map<number, (payload: unknown) => void>()
+        let callbackId = 0
+        const path1 = '/mock/clarity-tab-1.xlsx'
+        const path2 = '/mock/clarity-tab-2.xlsx'
+        const invoke = async (command: string): Promise<unknown> => {
+          if (command === 'plugin:event|listen') return 1
+          if (command === 'plugin:event|unlisten') return null
+          if (command === 'files_session_load') {
+            return {
+              mainDirectory: null,
+              currentDirectory: null,
+              recentDirectories: [],
+              openFiles: [
+                { path: path1, grantId: 'clarity-grant-1' },
+                { path: path2, grantId: 'clarity-grant-2' },
+              ],
+              activeFile: path1,
+            }
+          }
+          if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+          if (command === 'files_list' || command === 'files_search'
+            || command === 'files_get_recent' || command === 'agents_list'
+            || command === 'agents_conversations_list') return []
+          if (command === 'providers_list') return []
+          if (command === 'providers_auth_status') return {}
+          if (command === 'documents_list_fonts' || command === 'app_take_startup_files'
+            || command === 'app_take_recovery_notices') return []
+          if (command === 'files_stat') {
+            return {
+              exists: true,
+              size: bytes.length,
+              modifiedAt: 1_788_825_600_000,
+              createdAt: 1_788_825_600_000,
+              extension: 'xlsx',
+            }
+          }
+          if (command === 'documents_prepare_spreadsheet') return Uint8Array.from(bytes)
+          if (command === 'agents_conversations_import_codex') {
+            return {
+              discovered: 0, imported: 0, updated: 0, skipped: 0,
+              failed: 0, messages: 0, failures: [],
+            }
+          }
+          return { success: true }
+        }
+        Object.assign(window, {
+          __TAURI_INTERNALS__: {
+            invoke,
+            transformCallback(callback: (payload: unknown) => void) {
+              callbackId += 1
+              callbacks.set(callbackId, callback)
+              return callbackId
+            },
+            unregisterCallback(id: number) {
+              callbacks.delete(id)
+            },
+          },
+          __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+        })
+      }, { bytes: Array.from(bytes) })
+
+      await page.goto('/')
+      await waitForWorksheetCanvas(page)
+
+      // 1. At rest with no border submenu open, no window pointermove listener should be attached.
+      const initialProbe = await page.evaluate(() => {
+        const probe = (window as unknown as {
+          __EXCEL_LIFECYCLE_PROBE__: {
+            getWindowListenerCount: (type: 'resize' | 'pointermove') => number
+            getObservedExcelTargetCount: () => number
+            getDetachedObservedTargetCount: () => number
+          }
+        }).__EXCEL_LIFECYCLE_PROBE__
+        return {
+          resizeListeners: probe.getWindowListenerCount('resize'),
+          pointerMoveListeners: probe.getWindowListenerCount('pointermove'),
+          observedExcelTargets: probe.getObservedExcelTargetCount(),
+        }
+      })
+      expect(initialProbe.pointerMoveListeners).toBe(0)
+      expect(initialProbe.observedExcelTargets).toBeGreaterThan(0)
+
+      // 2. Dark-mode scroll: verify no per-cell own-property fillRect/fillText thrashing
+      //    and dark-mode surface legibility stays intact.
+      const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
+      expect(cellArea).not.toBeNull()
+
+      await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+        if (!canvas) throw new Error('missing worksheet canvas')
+        const ctx = canvas.getContext('2d')!
+        let fillRectAssignments = 0
+        let fillTextAssignments = 0
+        let fillRectCalls = 0
+        const protoFillRect = CanvasRenderingContext2D.prototype.fillRect
+        const protoFillText = CanvasRenderingContext2D.prototype.fillText
+        let currentFillRect: CanvasRenderingContext2D['fillRect'] | undefined
+        let currentFillText: CanvasRenderingContext2D['fillText'] | undefined
+
+        Object.defineProperty(ctx, 'fillRect', {
+          configurable: true,
+          get() {
+            const fn = currentFillRect ?? protoFillRect
+            return function (this: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+              fillRectCalls += 1
+              return fn.call(this, x, y, w, h)
+            }
+          },
+          set(val: CanvasRenderingContext2D['fillRect']) {
+            fillRectAssignments += 1
+            currentFillRect = val
+          },
+        })
+        Object.defineProperty(ctx, 'fillText', {
+          configurable: true,
+          get() {
+            return currentFillText ?? protoFillText
+          },
+          set(val: CanvasRenderingContext2D['fillText']) {
+            fillTextAssignments += 1
+            currentFillText = val
+          },
+        })
+        Object.assign(window, {
+          __DARK_SCROLL_METRICS__: () => ({
+            fillRectAssignments,
+            fillTextAssignments,
+            fillRectCalls,
+          }),
+        })
+      })
+
+      await page.mouse.move(cellArea!.x + 200, cellArea!.y + 120)
+      for (let i = 0; i < 4; i += 1) {
+        await page.mouse.wheel(0, 120)
+        await page.waitForTimeout(80)
+      }
+      await page.waitForTimeout(200)
+
+      const scrollMetrics = await page.evaluate(() => {
+        const getMetrics = (window as unknown as {
+          __DARK_SCROLL_METRICS__: () => {
+            fillRectAssignments: number
+            fillTextAssignments: number
+            fillRectCalls: number
+          }
+        }).__DARK_SCROLL_METRICS__
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')!
+        const ctx = canvas.getContext('2d')!
+        const sample = ctx.getImageData(Math.max(0, canvas.width - 40), Math.max(0, canvas.height - 40), 1, 1).data
+        return {
+          ...getMetrics(),
+          bgRgb: [sample[0], sample[1], sample[2]],
+        }
+      })
+      // Dark worksheet surface stays opaque black.
+      expect(scrollMetrics.bgRgb[0]).toBeLessThan(15)
+      expect(scrollMetrics.bgRgb[1]).toBeLessThan(15)
+      expect(scrollMetrics.bgRgb[2]).toBeLessThan(15)
+      // Frame-level wrapping assigns fillRect/fillText at most a few times per draw pass,
+      // never once per cell (which would be > 100 assignments on scroll).
+      expect(scrollMetrics.fillRectCalls).toBeGreaterThan(20)
+      expect(scrollMetrics.fillRectAssignments).toBeLessThan(scrollMetrics.fillRectCalls / 4)
+      expect(scrollMetrics.fillTextAssignments).toBeLessThan(scrollMetrics.fillRectCalls / 4)
+
+      // 3. Open font-size popup and verify it decorates with excelPickerSearchReady and option.onclick,
+      //    then switch to tab 2 and close both Excel tabs to verify full teardown.
+      const fontSizeArrow = page.locator('.excel-editor-shell .fortune-toobar-combo-container').filter({
+        has: page.locator('.fortune-toolbar-combo-text', { hasText: /^\d+$/ }),
+      }).first().locator('.fortune-toolbar-combo-arrow')
+      if (await fontSizeArrow.count() > 0) {
+        await fontSizeArrow.click()
+        await page.waitForTimeout(150)
+        const popupState = await page.evaluate(() => {
+          const popup = document.querySelector<HTMLElement>('.excel-editor-shell .fortune-toolbar-combo-popup[data-excel-picker-kind="font-size"]')
+          if (!popup) return null
+          const option = popup.querySelector<HTMLElement>('.fortune-toolbar-select-option')
+          // Keep a reference on window to verify cleanup clears option.onclick & dataset on unmount.
+          Object.assign(window, { __TEST_FONT_SIZE_POPUP__: popup, __TEST_FONT_SIZE_OPTION__: option })
+          return {
+            ready: popup.dataset.excelPickerSearchReady,
+            hasOnClick: typeof option?.onclick === 'function',
+          }
+        })
+        expect(popupState?.ready).toBe('true')
+        expect(popupState?.hasOnClick).toBe(true)
+      }
+
+      // Close first Excel tab -> second Excel tab mounts.
+      const tabs = page.locator('[data-testid="shell-document-tab-bar"] [role="tab"]')
+      expect(await tabs.count()).toBe(2)
+      await tabs.first().locator('button').click()
+      await waitForWorksheetCanvas(page)
+
+      // Close remaining Excel tab -> ExcelEditor unmounts completely.
+      await tabs.first().locator('button').click()
+      await expect(page.locator('.excel-editor-shell')).toHaveCount(0, { timeout: 10_000 })
+      await page.waitForTimeout(200)
+
+      const teardownProbe = await page.evaluate(() => {
+        const probe = (window as unknown as {
+          __EXCEL_LIFECYCLE_PROBE__: {
+            getWindowListenerCount: (type: 'resize' | 'pointermove') => number
+            getObservedExcelTargetCount: () => number
+            getDetachedObservedTargetCount: () => number
+          }
+        }).__EXCEL_LIFECYCLE_PROBE__
+        const popup = (window as unknown as { __TEST_FONT_SIZE_POPUP__?: HTMLElement }).__TEST_FONT_SIZE_POPUP__
+        const option = (window as unknown as { __TEST_FONT_SIZE_OPTION__?: HTMLElement | null }).__TEST_FONT_SIZE_OPTION__
+        return {
+          resizeListeners: probe.getWindowListenerCount('resize'),
+          pointerMoveListeners: probe.getWindowListenerCount('pointermove'),
+          observedExcelTargets: probe.getObservedExcelTargetCount(),
+          detachedObservedTargets: probe.getDetachedObservedTargetCount(),
+          popupSearchReady: popup?.dataset.excelPickerSearchReady ?? null,
+          optionOnClick: option?.onclick ?? null,
+        }
+      })
+
+      expect(teardownProbe.observedExcelTargets).toBe(0)
+      expect(teardownProbe.detachedObservedTargets).toBe(0)
+      expect(teardownProbe.pointerMoveListeners).toBe(0)
+      expect(teardownProbe.resizeListeners).toBeLessThan(initialProbe.resizeListeners)
+      expect(teardownProbe.popupSearchReady).toBeNull()
+      expect(teardownProbe.optionOnClick).toBeNull()
+    })
+  })
 })
