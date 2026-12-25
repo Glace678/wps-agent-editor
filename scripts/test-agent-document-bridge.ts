@@ -764,10 +764,195 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyExcelMergedCellsAndBatchRollback(): Promise<void> {
+  // 1. Merged range A1:B2 (r: 0..1, c: 0..1) on Sheet1, empty merge config on Sheet2, no config on Sheet3
+  const sheet1Data: any[][] = [
+    [{ v: 'Header', m: 'Header' }, null],
+    [null, null],
+    [null, { v: 42, m: '42' }, { v: 10, m: '10', f: '=SUM(A1:A1)' }],
+  ]
+  const sheet2Data: any[][] = [[{ v: 'EmptyMerge', m: 'EmptyMerge' }]]
+  const sheet3Data: any[][] = [[{ v: 'NoConfig', m: 'NoConfig' }]]
+  const sheets = [
+    {
+      id: 'm1',
+      name: 'MergedSheet',
+      status: 1,
+      data: sheet1Data,
+      config: { merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 2 } } },
+    },
+    {
+      id: 'm2',
+      name: 'EmptyMergeSheet',
+      status: 0,
+      data: sheet2Data,
+      config: { merge: {} },
+    },
+    {
+      id: 'm3',
+      name: 'NoConfigSheet',
+      status: 0,
+      data: sheet3Data,
+    },
+  ]
+
+  const clearCellCalls: Array<{ r: number; c: number; id?: string }> = []
+  const mutationLog: string[] = []
+  let shouldThrowAtD3 = false
+
+  const getSheetData = (id?: string) => {
+    if (id === 'm2') return sheet2Data
+    if (id === 'm3') return sheet3Data
+    return sheet1Data
+  }
+
+  // Intentionally omits batchCallApis to exercise the sequential fallback loop
+  const fallbackWorkbook = {
+    getAllSheets: () => sheets,
+    getSheet: () => sheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const target = getSheetData(opts?.id)
+      const cell = target[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      if (shouldThrowAtD3 && r === 2 && c === 3) {
+        throw new Error('Simulated write failure at D3')
+      }
+      mutationLog.push(`set:${r},${c}=${String(v)}`)
+      const target = getSheetData(opts?.id)
+      while (target.length <= r) target.push([])
+      target[r][c] = typeof v === 'string' && v.startsWith('=')
+        ? { f: v, v: 10, m: '10' }
+        : { v, m: String(v) }
+    },
+    clearCell: (r: number, c: number, opts?: { id?: string }) => {
+      clearCellCalls.push({ r, c, id: opts?.id })
+      mutationLog.push(`clear:${r},${c}`)
+      const target = getSheetData(opts?.id)
+      if (target[r]) target[r][c] = null
+    },
+    calculateFormula: () => {},
+  }
+
+  documentBridge.setExcel(fallbackWorkbook as never, 'merged-and-rollback.xlsx')
+
+  // Covered cell B2 inside A1:B2 must be rejected with MERGED_CELL_COVERED naming anchor A1
+  const coveredB2 = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'B2',
+    value: 'HIDDEN_IN_COVERED_CELL',
+  }) as { success: boolean; changed: boolean; error: string; anchorRef?: string }
+  assert.equal(coveredB2.success, false)
+  assert.equal(coveredB2.changed, false)
+  assert.match(coveredB2.error, /MERGED_CELL_COVERED/)
+  assert.match(coveredB2.error, /A1/)
+  assert.equal(coveredB2.anchorRef, 'MergedSheet!A1')
+  assert.equal(sheet1Data[1][1], null)
+
+  // Covered cells B1 and A2 inside A1:B2 must also be rejected
+  for (const coveredRef of ['B1', 'A2']) {
+    const res = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: coveredRef,
+      value: 'SHOULD_FAIL',
+    }) as { success: boolean; changed: boolean; error: string }
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.match(res.error, /MERGED_CELL_COVERED/)
+    assert.match(res.error, /A1/)
+  }
+
+  // Batch containing covered cell B2 must fail atomically before mutating A3
+  const coveredBatch = await documentBridge.execute({
+    action: 'setCells',
+    cells: [
+      { ref: 'A3', value: 'SHOULD_NOT_WRITE' },
+      { ref: 'B2', value: 'HIDDEN_IN_COVERED_CELL' },
+    ],
+  }) as { success: boolean; changed: boolean; error: string; failedIndex: number }
+  assert.equal(coveredBatch.success, false)
+  assert.equal(coveredBatch.changed, false)
+  assert.equal(coveredBatch.failedIndex, 1)
+  assert.match(coveredBatch.error, /MERGED_CELL_COVERED/)
+  assert.match(coveredBatch.error, /A1/)
+  assert.equal(sheet1Data[2][0], null)
+
+  // Writing to top-left anchor A1 of merged range A1:B2 must succeed
+  const anchorWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'A1',
+    value: 'Updated Anchor',
+  }) as { success: boolean; changed: boolean; ref: string; display: string }
+  assert.equal(anchorWrite.success, true)
+  assert.equal(anchorWrite.changed, true)
+  assert.equal(anchorWrite.ref, 'A1')
+  assert.equal(anchorWrite.display, 'Updated Anchor')
+  assert.equal(sheet1Data[0][0].v, 'Updated Anchor')
+
+  // Sheets with empty config.merge or absent config must allow writes normally
+  const emptyMergeWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'EmptyMergeSheet!B2',
+    value: 'OK_EMPTY_MERGE',
+  }) as { success: boolean }
+  assert.equal(emptyMergeWrite.success, true)
+  assert.equal(sheet2Data[1][1].v, 'OK_EMPTY_MERGE')
+
+  const noConfigWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'NoConfigSheet!B2',
+    value: 'OK_NO_CONFIG',
+  }) as { success: boolean }
+  assert.equal(noConfigWrite.success, true)
+  assert.equal(sheet3Data[1][1].v, 'OK_NO_CONFIG')
+
+  // 2. Fallback loop rollback: mid-batch throw must restore A3 (via clearCell), B3 (value), C3 (formula) in reverse order
+  clearCellCalls.length = 0
+  mutationLog.length = 0
+  shouldThrowAtD3 = true
+
+  const failedBatch = await documentBridge.execute({
+    action: 'setCells',
+    cells: [
+      { ref: 'A3', value: 'PARTIAL_LEAK_A3' },
+      { ref: 'B3', value: 999 },
+      { ref: 'C3', value: '100', allowOverwriteFormula: true },
+      { ref: 'D3', value: 'TRIGGER_THROW' },
+    ],
+  }) as { success: boolean; changed: boolean; error: string; failedIndex: number }
+
+  shouldThrowAtD3 = false
+  assert.equal(failedBatch.success, false)
+  assert.equal(failedBatch.changed, false)
+  assert.equal(failedBatch.failedIndex, 3)
+  assert.match(failedBatch.error, /Simulated write failure at D3/)
+
+  // Verify previously empty A3 was cleared via clearCell, B3 restored to 42, C3 restored to formula
+  assert.equal(sheet1Data[2][0], null)
+  assert.equal(sheet1Data[2][1].v, 42)
+  assert.equal(sheet1Data[2][2].f, '=SUM(A1:A1)')
+  assert.deepEqual(clearCellCalls, [{ r: 2, c: 0, id: 'm1' }])
+  assert.deepEqual(mutationLog, [
+    'set:2,0=PARTIAL_LEAK_A3',
+    'set:2,1=999',
+    'set:2,2=100',
+    'set:2,2==SUM(A1:A1)',
+    'set:2,1=42',
+    'clear:2,0',
+  ])
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyExcelMergedCellsAndBatchRollback()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
   console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
