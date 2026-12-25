@@ -70,7 +70,8 @@ interface PanelState {
   toggleOpen: () => void
   setTab: (tab: BottomPanelTab) => void
   openTab: (tab: BottomPanelTab) => void
-  setHeight: (height: number) => void
+  setHeight: (height: number, options?: { persist?: boolean }) => void
+  persistHeight: () => void
   showRunResult: (output: RunOutputData) => void
   clearOutput: () => void
   setReferences: (symbol: string, items: ReferenceItem[]) => void
@@ -97,12 +98,19 @@ export const usePanelStore = create<PanelState>((set, get) => ({
     set({ open: true, tab })
     persist(BOTTOM_PANEL_TAB_KEY, tab)
   },
-  setHeight: (height) => {
+  setHeight: (height, options) => {
     // Reuse the same finite-check + clamp as the restore path so the current
     // session never persists an out-of-range / non-finite height.
     const clamped = clampHeight(height)
-    set({ height: clamped })
-    persist(BOTTOM_PANEL_HEIGHT_KEY, String(clamped))
+    if (clamped !== get().height) {
+      set({ height: clamped })
+    }
+    if (options?.persist ?? true) {
+      persist(BOTTOM_PANEL_HEIGHT_KEY, String(clamped))
+    }
+  },
+  persistHeight: () => {
+    persist(BOTTOM_PANEL_HEIGHT_KEY, String(get().height))
   },
   showRunResult: (output) => {
     set({

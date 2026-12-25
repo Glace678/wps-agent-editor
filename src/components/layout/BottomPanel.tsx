@@ -33,14 +33,241 @@ const ReferencesView = lazy(() =>
   import('./panel/ReferencesView').then((mod) => ({ default: mod.ReferencesView })),
 )
 
+export const OUTPUT_WINDOW_LINE_THRESHOLD = 400
+export const OUTPUT_WINDOW_CHAR_THRESHOLD = 65_536
+export const OUTPUT_ROW_HEIGHT_PX = 20
+export const OUTPUT_OVERSCAN_LINES = 40
+const DEFAULT_OUTPUT_VIEWPORT_HEIGHT_PX = 240
+
+export interface OutputWindowRange {
+  startIndex: number
+  endIndex: number
+  topSpacerHeight: number
+  bottomSpacerHeight: number
+  clampedScrollTop: number
+}
+
+export function shouldWindowOutput(text: string): { windowed: boolean; lines: string[] } {
+  if (!text) return { windowed: false, lines: [] }
+  if (text.length > OUTPUT_WINDOW_CHAR_THRESHOLD) {
+    return { windowed: true, lines: text.split('\n') }
+  }
+  const lines = text.split('\n')
+  if (lines.length > OUTPUT_WINDOW_LINE_THRESHOLD) {
+    return { windowed: true, lines }
+  }
+  return { windowed: false, lines: [] }
+}
+
+export function computeOutputWindow(
+  totalLines: number,
+  scrollTop: number,
+  viewportHeight: number,
+  rowHeight: number = OUTPUT_ROW_HEIGHT_PX,
+  overscan: number = OUTPUT_OVERSCAN_LINES,
+): OutputWindowRange {
+  if (totalLines <= 0) {
+    return {
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerHeight: 0,
+      bottomSpacerHeight: 0,
+      clampedScrollTop: 0,
+    }
+  }
+  const safeViewport = viewportHeight > 0 ? viewportHeight : DEFAULT_OUTPUT_VIEWPORT_HEIGHT_PX
+  const totalHeight = totalLines * rowHeight
+  const maxScrollTop = Math.max(0, totalHeight - safeViewport)
+  const rawScrollTop = Number.isFinite(scrollTop) ? scrollTop : 0
+  const clampedScrollTop = Math.min(Math.max(0, rawScrollTop), maxScrollTop)
+  const firstVisible = Math.floor(clampedScrollTop / rowHeight)
+  const visibleCount = Math.ceil(safeViewport / rowHeight)
+  const startIndex = Math.max(0, firstVisible - overscan)
+  const endIndex = Math.min(totalLines, firstVisible + visibleCount + overscan)
+  return {
+    startIndex,
+    endIndex,
+    topSpacerHeight: startIndex * rowHeight,
+    bottomSpacerHeight: Math.max(0, totalLines - endIndex) * rowHeight,
+    clampedScrollTop,
+  }
+}
+
+export function computeClampedPanelHeight(clientY: number, viewportHeight: number): number {
+  const next = viewportHeight - clientY
+  // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
+  const maxAllowed = Math.max(PANEL_MIN_HEIGHT, viewportHeight * PANEL_MAX_HEIGHT_RATIO)
+  return Math.min(Math.max(next, PANEL_MIN_HEIGHT), maxAllowed)
+}
+
+export interface PanelResizeDragControllerDeps {
+  getViewportHeight: () => number
+  setHeight: (height: number, options?: { persist?: boolean }) => void
+  persistHeight: () => void
+  requestFrame?: (cb: () => void) => number
+  cancelFrame?: (id: number) => void
+  addDragEndListeners?: (onEnd: () => void) => () => void
+}
+
+export function createPanelResizeDragController(deps: PanelResizeDragControllerDeps) {
+  let pendingClientY: number | null = null
+  let rafId: number | null = null
+  let detachDragEnd: (() => void) | null = null
+
+  const flush = () => {
+    rafId = null
+    if (pendingClientY === null) return
+    const clientY = pendingClientY
+    pendingClientY = null
+    const clamped = computeClampedPanelHeight(clientY, deps.getViewportHeight())
+    deps.setHeight(clamped, { persist: false })
+  }
+
+  const cancelPendingFrame = () => {
+    if (rafId !== null) {
+      deps.cancelFrame?.(rafId)
+      rafId = null
+    }
+  }
+
+  const detachListeners = () => {
+    detachDragEnd?.()
+    detachDragEnd = null
+  }
+
+  const finish = () => {
+    detachListeners()
+    cancelPendingFrame()
+    flush()
+    deps.persistHeight()
+  }
+
+  const onMove = (clientY: number) => {
+    pendingClientY = clientY
+    if (!deps.requestFrame) {
+      flush()
+      return
+    }
+    if (rafId !== null) return
+    rafId = deps.requestFrame(() => {
+      flush()
+    })
+  }
+
+  const begin = () => {
+    detachListeners()
+    if (deps.addDragEndListeners) {
+      detachDragEnd = deps.addDragEndListeners(finish)
+    }
+  }
+
+  const dispose = () => {
+    detachListeners()
+    cancelPendingFrame()
+    pendingClientY = null
+  }
+
+  return { begin, onMove, finish, dispose }
+}
+
 function OutputView() {
   const { t } = useTranslation()
   const outputText = usePanelStore((s) => s.outputText)
+  const { windowed, lines } = useMemo(() => shouldWindowOutput(outputText), [outputText])
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const prevLineCountRef = useRef(0)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_OUTPUT_VIEWPORT_HEIGHT_PX)
+
+  useEffect(() => {
+    const prevCount = prevLineCountRef.current
+    prevLineCountRef.current = lines.length
+    if (!windowed || lines.length === 0 || lines.length < prevCount) {
+      if (viewportRef.current) {
+        viewportRef.current.scrollTop = 0
+      }
+      setScrollTop(0)
+    }
+  }, [windowed, lines.length])
+
+  useEffect(() => {
+    if (!windowed) return
+    const el = viewportRef.current
+    if (!el) return
+    const updateHeight = () => {
+      if (el.clientHeight > 0) {
+        setViewportHeight(el.clientHeight)
+      }
+    }
+    updateHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateHeight)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [windowed])
+
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = null
+    }
+  }, [])
+
+  const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const nextScrollTop = event.currentTarget.scrollTop
+    if (typeof requestAnimationFrame !== 'function') {
+      setScrollTop(nextScrollTop)
+      return
+    }
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      const el = viewportRef.current
+      setScrollTop(el ? el.scrollTop : nextScrollTop)
+    })
+  }, [])
+
+  if (!windowed) {
+    return (
+      <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-xs leading-5">
+        {outputText || t('bottomPanel.noOutput')}
+      </pre>
+    )
+  }
+
+  const { startIndex, endIndex, topSpacerHeight, bottomSpacerHeight } = computeOutputWindow(
+    lines.length,
+    scrollTop,
+    viewportHeight,
+  )
+  const visibleLines = lines.slice(startIndex, endIndex)
 
   return (
-    <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-xs leading-5">
-      {outputText || t('bottomPanel.noOutput')}
-    </pre>
+    <div
+      ref={viewportRef}
+      onScroll={handleScroll}
+      className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-xs leading-5"
+      data-testid="bottom-panel-output-windowed"
+    >
+      {topSpacerHeight > 0 && (
+        <div style={{ height: topSpacerHeight }} aria-hidden="true" />
+      )}
+      <div className="min-w-max whitespace-pre">
+        {visibleLines.map((line, offset) => (
+          <div
+            key={startIndex + offset}
+            className="h-5 leading-5"
+            style={{ height: OUTPUT_ROW_HEIGHT_PX }}
+          >
+            {line}
+          </div>
+        ))}
+      </div>
+      {bottomSpacerHeight > 0 && (
+        <div style={{ height: bottomSpacerHeight }} aria-hidden="true" />
+      )}
+    </div>
   )
 }
 
@@ -63,6 +290,7 @@ export function BottomPanel() {
   const setTab = usePanelStore((s) => s.setTab)
   const setOpen = usePanelStore((s) => s.setOpen)
   const setHeight = usePanelStore((s) => s.setHeight)
+  const persistHeight = usePanelStore((s) => s.persistHeight)
   const references = usePanelStore((s) => s.references)
   const clearOutput = usePanelStore((s) => s.clearOutput)
   const clearConsole = useDebugStore((s) => s.clearConsole)
@@ -78,18 +306,40 @@ export function BottomPanel() {
       setHasOpenedTerminal(true)
     }
   }, [open, tab])
+  const resizeController = useMemo(
+    () =>
+      createPanelResizeDragController({
+        getViewportHeight: () => window.innerHeight,
+        setHeight,
+        persistHeight,
+        requestFrame:
+          typeof requestAnimationFrame === 'function'
+            ? (cb) => requestAnimationFrame(cb)
+            : undefined,
+        cancelFrame:
+          typeof cancelAnimationFrame === 'function'
+            ? (id) => cancelAnimationFrame(id)
+            : undefined,
+        addDragEndListeners: (onEnd) => {
+          document.addEventListener('mouseup', onEnd, { once: true })
+          window.addEventListener('blur', onEnd, { once: true })
+          return () => {
+            document.removeEventListener('mouseup', onEnd)
+            window.removeEventListener('blur', onEnd)
+          }
+        },
+      }),
+    [setHeight, persistHeight],
+  )
   const onResizeMove = useCallback((event: MouseEvent) => {
-    const next = window.innerHeight - event.clientY
-    // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
-    const maxAllowed = Math.max(PANEL_MIN_HEIGHT, window.innerHeight * PANEL_MAX_HEIGHT_RATIO)
-    const clamped = Math.min(Math.max(next, PANEL_MIN_HEIGHT), maxAllowed)
-    setHeight(clamped)
-  }, [setHeight])
+    resizeController.onMove(event.clientY)
+  }, [resizeController])
   const { start: startResize } = useDocumentDrag(onResizeMove)
 
   useEffect(() => () => {
     if (copyOutputTimerRef.current) clearTimeout(copyOutputTimerRef.current)
-  }, [])
+    resizeController.dispose()
+  }, [resizeController])
 
   const handleCopyOutput = useCallback(async () => {
     const text = usePanelStore.getState().outputText
@@ -159,6 +409,7 @@ export function BottomPanel() {
           className="h-[4px] shrink-0 cursor-ns-resize bg-transparent hover:bg-primary/40 active:bg-primary/60"
           onMouseDown={(event) => {
             event.preventDefault()
+            resizeController.begin()
             startResize()
           }}
           data-testid="bottom-panel-resize-handle"
