@@ -31,6 +31,7 @@ export const WEB_CANARY_STEPS = [
   'npm run test:provider-contract',
   'npm run test:word-toolbar-i18n',
   'npm run test:word-caret',
+  'npm run test:presentation-slides',
   'npm run test:terminal-contract',
   'npm run test:color-pickers-e2e',
   'npm run test:pdf-worker-e2e',

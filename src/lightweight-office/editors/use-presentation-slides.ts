@@ -35,6 +35,7 @@ export function usePresentationSlides({
   const openedBufferRef = useRef<ArrayBuffer | null>(null)
   const extractingSlidesRef = useRef<Set<number>>(new Set())
   const desiredSlideIndexRef = useRef(0)
+  const navigationTokenRef = useRef(0)
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
   const [loading, setLoading] = useState(true)
@@ -48,6 +49,7 @@ export function usePresentationSlides({
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     desiredSlideIndexRef.current = 0
+    navigationTokenRef.current += 1
   }, [filePath])
 
   const ensureSlideXmlLoaded = useCallback((
@@ -130,8 +132,14 @@ export function usePresentationSlides({
     const previous = activeViewer.currentSlideIndex
     const next = Math.max(0, Math.min(index, activeViewer.slideCount - 1))
     if (next === previous) return
-    await activeViewer.goToSlide(next)
-    if (viewerRef.current !== activeViewer) return
+    const token = ++navigationTokenRef.current
+    try {
+      await activeViewer.goToSlide(next)
+    } catch (error) {
+      if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
+      throw error
+    }
+    if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
     desiredSlideIndexRef.current = next
     setCurrentSlide(next)
     ensureSlideXmlLoaded(activeViewer, next)
@@ -150,6 +158,7 @@ export function usePresentationSlides({
     let animationIdleHandle: number | null = null
     let animationIdleUsesRic = false
     const abortController = new AbortController()
+    navigationTokenRef.current += 1
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     documentBridge.clear()
@@ -264,6 +273,7 @@ export function usePresentationSlides({
 
     return () => {
       cancelled = true
+      navigationTokenRef.current += 1
       if (animationIdleHandle !== null) {
         if (animationIdleUsesRic) {
           (window as Window & { cancelIdleCallback?: (id: number) => void })
@@ -283,10 +293,12 @@ export function usePresentationSlides({
   }, [contentRevision, ensureSlideXmlLoaded, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
 
   useEffect(() => () => {
+    navigationTokenRef.current += 1
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
   }, [])
 
   const adoptEditedSlide = useCallback((index: number, count: number) => {
+    navigationTokenRef.current += 1
     desiredSlideIndexRef.current = index
     setSlideCount(count)
     setCurrentSlide(index)

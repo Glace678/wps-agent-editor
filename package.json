@@ -62,6 +62,7 @@
     "test:word-toolbar-i18n": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-toolbar-i18n.ts",
     "test:word-zoom-seamless": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-zoom-seamless.ts",
     "test:word-caret": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-caret.ts",
+    "test:presentation-slides": "node --import ./scripts/lib/tsx-web-register.mjs src/lightweight-office/editors/__tests__/use-presentation-slides.test.ts",
     "test:web-canaries": "node scripts/run-web-canaries.mjs",
     "postinstall": "patch-package",
     "test:agent-model-display": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-model-display.ts",
