@@ -1,6 +1,6 @@
-import type { PdfOpenResult, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
-import { PdfWorkerError, emptyStore, initializeMuPdf, mupdf, requireAuthenticated, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
+import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
 import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
@@ -48,7 +48,22 @@ function scheduleMacrotask(callback: () => void): void {
   setTimeout(callback, 0)
 }
 
+const RENDER_BURST_PIXEL_THRESHOLD = 12_000_000
+const RENDER_BURST_COUNT_THRESHOLD = 8
+let renderedPixelsSinceTrim = 0
+let renderCountSinceTrim = 0
+
+function collectWorkerTelemetry(): PdfWorkerMemoryTelemetry {
+  const wasmMemoryBytes = getWasmMemoryBytes()
+  return {
+    ...(wasmMemoryBytes !== null ? { wasmMemoryBytes } : {}),
+    shrinkStoreCalls: getShrinkStoreCalls(),
+  }
+}
+
 function disposeCurrent(): void {
+  renderedPixelsSinceTrim = 0
+  renderCountSinceTrim = 0
   if (!current) return
   for (const font of current.fonts.values()) destroyObject(font)
   destroyObject(current.document)
@@ -155,6 +170,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       request.targetWidth,
       request.rotation,
     )
+    renderedPixelsSinceTrim += result.width * result.height
+    renderCountSinceTrim += 1
+    if (
+      renderedPixelsSinceTrim >= RENDER_BURST_PIXEL_THRESHOLD
+      || renderCountSinceTrim >= RENDER_BURST_COUNT_THRESHOLD
+    ) {
+      trimStore(10)
+      renderedPixelsSinceTrim = 0
+      renderCountSinceTrim = 0
+    }
     return { result, transfer: [result.png] }
   }
   if (request.type === 'extractText') {
@@ -309,6 +334,7 @@ async function runNextStep(): Promise<void> {
       documentId: request.documentId,
       ok: true,
       result: response.result,
+      telemetry: collectWorkerTelemetry(),
     }, response.transfer)
   } catch (error) {
     postError(

@@ -247,11 +247,17 @@ export interface PdfTextParagraph extends PdfTextLine {
   align?: PdfTextAlign
 }
 
+export interface PdfWorkerMemoryTelemetry {
+  wasmMemoryBytes?: number
+  shrinkStoreCalls?: number
+}
+
 export type PdfWorkerSuccess = {
   requestId: string
   documentId: string
   ok: true
   result: unknown
+  telemetry?: PdfWorkerMemoryTelemetry
 }
 
 export type PdfWorkerFailure = {

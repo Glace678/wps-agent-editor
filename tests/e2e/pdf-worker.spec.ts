@@ -1269,3 +1269,148 @@ for (const fontSize of [9, 2.5]) {
     expect(savedLayout.changedBelowBox).toBe(0)
   })
 }
+
+function buildMultiPagePdfBase64(pageCount: number, prefix = 'Page'): string {
+  const objects: string[] = []
+  // 1: Catalog, 2: Pages, 3: Font
+  const kids: string[] = []
+  for (let i = 0; i < pageCount; i++) {
+    const pageObjId = 4 + i * 2
+    kids.push(`${pageObjId} 0 R`)
+  }
+  objects.push('<< /Type /Catalog /Pages 2 0 R >>')
+  objects.push(`<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pageCount} >>`)
+  objects.push('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+  for (let i = 0; i < pageCount; i++) {
+    const contentObjId = 5 + i * 2
+    const label = `${prefix} ${i + 1}`.replace(/[()\\]/g, '\\$&')
+    const content = `BT /F1 14 Tf 40 340 Td (${label}) Tj ET\n`
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObjId} 0 R >>`)
+    objects.push(`<< /Length ${content.length} >>\nstream\n${content}endstream`)
+  }
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const bytes = new TextEncoder().encode(pdf)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+test('MuPDF worker trims store during extractText, caps warm worker recycling, and clears warm pool on last PDF tab close', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Single Tab PDF'))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  // Wait for the PDF tab to finish opening and rendering so the worker is active.
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  // 1. Closing the last PDF tab must clear MuPdfWorkerClient.hasWarmWorker promptly.
+  const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[role="tab"] button').first()
+  await expect(tabCloseButton).toBeVisible()
+  await tabCloseButton.click()
+  await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0)
+
+  await expect.poll(async () => page.evaluate(async ({ clientUrl }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    return MuPdfWorkerClient.hasWarmWorker
+  }, { clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts') })).toBe(false)
+
+  // 2. Verify shrinkStore during multi-page extractText and memory/page/recycle caps in dispose().
+  const metrics = await page.evaluate(async ({
+    clientUrl,
+    smallFixture,
+    mediumFixture,
+    heavyPageFixture,
+  }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+
+    try {
+      // 2a. Multi-page extractText triggers periodic shrinkStore and keeps healthy worker warm.
+      const extractClient = MuPdfWorkerClient.acquire(`extract-${crypto.randomUUID()}`)
+      await extractClient.open(decode(mediumFixture))
+      const beforeShrinkCalls = extractClient.memoryStats.shrinkStoreCalls
+      const extractedText = await extractClient.extractText()
+      const afterShrinkCalls = extractClient.memoryStats.shrinkStoreCalls
+      const reportedWasmBytes = extractClient.memoryStats.wasmMemoryBytes
+      extractClient.dispose()
+      const warmAfterHealthySmall = MuPdfWorkerClient.hasWarmWorker
+
+      // 2b. Opening a heavy (>100 pages) PDF causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      const heavyPagesClient = MuPdfWorkerClient.acquire(`heavy-pages-${crypto.randomUUID()}`)
+      await heavyPagesClient.open(decode(heavyPageFixture))
+      const heavyPageCount = heavyPagesClient.memoryStats.cumulativePageCount
+      heavyPagesClient.dispose()
+      const warmAfterHeavyPages = MuPdfWorkerClient.hasWarmWorker
+
+      // 2c. Exceeding WASM memory threshold causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: 1024 * 1024 })
+      const wasmCapClient = MuPdfWorkerClient.acquire(`wasm-cap-${crypto.randomUUID()}`)
+      await wasmCapClient.open(decode(smallFixture))
+      const wasmBytesObserved = wasmCapClient.memoryStats.wasmMemoryBytes
+      wasmCapClient.dispose()
+      const warmAfterWasmCap = MuPdfWorkerClient.hasWarmWorker
+
+      // 2d. Exceeding recycle cap causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxRecycles: 2 })
+      const recycleStates: boolean[] = []
+      for (let i = 0; i < 3; i++) {
+        const client = MuPdfWorkerClient.acquire(`recycle-${i}-${crypto.randomUUID()}`)
+        await client.open(decode(smallFixture))
+        client.dispose()
+        recycleStates.push(MuPdfWorkerClient.hasWarmWorker)
+      }
+
+      return {
+        beforeShrinkCalls,
+        afterShrinkCalls,
+        reportedWasmBytes,
+        extractedHasFirst: extractedText.includes('TrimPage 1'),
+        extractedHasLast: extractedText.includes('TrimPage 25'),
+        warmAfterHealthySmall,
+        heavyPageCount,
+        warmAfterHeavyPages,
+        wasmBytesObserved,
+        warmAfterWasmCap,
+        recycleStates,
+      }
+    } finally {
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    smallFixture: buildTextPdfBase64('Small Invoice'),
+    mediumFixture: buildMultiPagePdfBase64(25, 'TrimPage'),
+    heavyPageFixture: buildMultiPagePdfBase64(105, 'HeavyPage'),
+  })
+
+  expect(metrics.extractedHasFirst).toBe(true)
+  expect(metrics.extractedHasLast).toBe(true)
+  expect(metrics.afterShrinkCalls - metrics.beforeShrinkCalls).toBeGreaterThanOrEqual(2)
+  expect(metrics.reportedWasmBytes).toBeGreaterThan(0)
+  expect(metrics.warmAfterHealthySmall).toBe(true)
+  expect(metrics.heavyPageCount).toBe(105)
+  expect(metrics.warmAfterHeavyPages).toBe(false)
+  expect(metrics.wasmBytesObserved).toBeGreaterThan(1024 * 1024)
+  expect(metrics.warmAfterWasmCap).toBe(false)
+  expect(metrics.recycleStates).toEqual([true, true, false])
+  expect(pageErrors).toEqual([])
+})

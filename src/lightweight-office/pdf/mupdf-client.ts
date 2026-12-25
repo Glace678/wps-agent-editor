@@ -34,6 +34,54 @@ export interface LateMutation {
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const WARM_WORKER_IDLE_TTL_MS = 60_000
 
+export interface WarmWorkerLimits {
+  maxWasmBytes: number
+  maxCumulativeDocumentBytes: number
+  maxCumulativePages: number
+  maxRecycles: number
+}
+
+export interface WorkerMemoryStats {
+  wasmMemoryBytes: number
+  cumulativeDocumentBytes: number
+  cumulativePageCount: number
+  recycleCount: number
+  shrinkStoreCalls: number
+}
+
+const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
+  maxWasmBytes: 128 * 1024 * 1024,
+  maxCumulativeDocumentBytes: 32 * 1024 * 1024,
+  maxCumulativePages: 100,
+  maxRecycles: 8,
+}
+
+let warmWorkerLimits: WarmWorkerLimits = { ...DEFAULT_WARM_WORKER_LIMITS }
+
+const workerStatsMap = new WeakMap<Worker, WorkerMemoryStats>()
+
+function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
+  let stats = workerStatsMap.get(worker)
+  if (!stats) {
+    stats = {
+      wasmMemoryBytes: 0,
+      cumulativeDocumentBytes: 0,
+      cumulativePageCount: 0,
+      recycleCount: 0,
+      shrinkStoreCalls: 0,
+    }
+    workerStatsMap.set(worker, stats)
+  }
+  return stats
+}
+
+function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
+  return (stats.wasmMemoryBytes > 0 && stats.wasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
+    || stats.cumulativeDocumentBytes > warmWorkerLimits.maxCumulativeDocumentBytes
+    || stats.cumulativePageCount > warmWorkerLimits.maxCumulativePages
+    || stats.recycleCount >= warmWorkerLimits.maxRecycles
+}
+
 interface WarmWorkerEntry {
   worker: Worker
   idleTimer: ReturnType<typeof setTimeout>
@@ -101,6 +149,7 @@ export class MuPdfClientError extends Error {
 
 export class MuPdfWorkerClient {
   private readonly worker: Worker
+  private readonly workerStats: WorkerMemoryStats
   private readonly pooled: boolean
   private opened = false
   private readonly pending = new Map<string, PendingRequest>()
@@ -132,6 +181,7 @@ export class MuPdfWorkerClient {
   constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
     this.pooled = options?.pooled === true
     this.worker = options?.worker ?? createMuPdfWorker(`wae-pdf-${documentId}`)
+    this.workerStats = getOrCreateWorkerStats(this.worker)
     this.worker.addEventListener('message', this.handleMessage)
     this.worker.addEventListener('error', this.handleWorkerError)
     this.worker.addEventListener('messageerror', this.handleMessageError)
@@ -168,6 +218,20 @@ export class MuPdfWorkerClient {
     return warmWorker !== null
   }
 
+  static get warmPoolLimits(): Readonly<WarmWorkerLimits> {
+    return { ...warmWorkerLimits }
+  }
+
+  static configureWarmPoolLimits(overrides: Partial<WarmWorkerLimits> | null): void {
+    warmWorkerLimits = overrides
+      ? { ...DEFAULT_WARM_WORKER_LIMITS, ...overrides }
+      : { ...DEFAULT_WARM_WORKER_LIMITS }
+  }
+
+  get memoryStats(): Readonly<WorkerMemoryStats> {
+    return { ...this.workerStats }
+  }
+
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
     const response = event.data
     if (!isPdfWorkerResponse(response)) {
@@ -182,6 +246,24 @@ export class MuPdfWorkerClient {
     if (response.ok && (!type || !validPdfResult(type, response.result))) {
       this.handleMessageError()
       return
+    }
+    if (response.ok && response.telemetry) {
+      const { wasmMemoryBytes, shrinkStoreCalls } = response.telemetry
+      if (typeof wasmMemoryBytes === 'number' && Number.isFinite(wasmMemoryBytes) && wasmMemoryBytes > 0) {
+        this.workerStats.wasmMemoryBytes = Math.max(this.workerStats.wasmMemoryBytes, wasmMemoryBytes)
+      }
+      if (typeof shrinkStoreCalls === 'number' && Number.isFinite(shrinkStoreCalls) && shrinkStoreCalls >= 0) {
+        this.workerStats.shrinkStoreCalls = Math.max(this.workerStats.shrinkStoreCalls, shrinkStoreCalls)
+      }
+    }
+    if (response.ok && type === 'open') {
+      const pages = (response.result as PdfOpenResult).pages
+      this.workerStats.cumulativePageCount += pages.length
+    } else if (response.ok && type === 'authenticate') {
+      const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
+      if (auth.authenticated && auth.document) {
+        this.workerStats.cumulativePageCount += auth.document.pages.length
+      }
     }
     if (late) {
       this.lateRequests.delete(response.requestId)
@@ -372,6 +454,7 @@ export class MuPdfWorkerClient {
     // A read posted after open belongs to that new operation, even while the
     // previous document's page promise has not settled. Worker requests are FIFO.
     this.opened = true
+    this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
@@ -513,6 +596,7 @@ export class MuPdfWorkerClient {
       && !this.hasUnsettledEdits
       && this.pending.size === 0
       && warmWorker === null
+      && !exceedsWarmWorkerCap(this.workerStats)
     this.worker.removeEventListener('message', this.handleMessage)
     this.worker.removeEventListener('error', this.handleWorkerError)
     this.worker.removeEventListener('messageerror', this.handleMessageError)
@@ -531,6 +615,7 @@ export class MuPdfWorkerClient {
             documentId: this.documentId,
           } satisfies PdfWorkerRequest)
         }
+        this.workerStats.recycleCount += 1
         parkWarmWorker(this.worker)
         return
       } catch {

@@ -20,6 +20,12 @@ import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } fro
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
 
+function clearMuPdfWarmPool(): void {
+  void import('./pdf/mupdf-client')
+    .then(({ MuPdfWorkerClient }) => MuPdfWorkerClient.clearWarmPool())
+    .catch(() => undefined)
+}
+
 const WordEditor = lazy(async () => {
   const module = await import('./editors/WordEditor')
   return { default: module.WordEditor }
@@ -180,6 +186,7 @@ export function LightweightDocumentEditor() {
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const restoredOpenFiles = useFileSessionStore((state) => state.openFiles)
   const restoredActiveFile = useFileSessionStore((state) => state.activeFile)
+  const workspaceDirectory = useFileSessionStore((state) => state.currentDirectory ?? state.mainDirectory)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
@@ -662,6 +669,35 @@ export function LightweightDocumentEditor() {
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
 
   const kind = currentFile ? getDocKind(currentFile) : null
+  const hasPdfTabs = useMemo(() => tabs.some((tab) => tab.kind === 'pdf'), [tabs])
+  const hadPdfTabsRef = useRef(false)
+  const previousWorkspaceRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (hasPdfTabs) {
+      hadPdfTabsRef.current = true
+      return
+    }
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool()
+    }
+  }, [hasPdfTabs])
+
+  useEffect(() => {
+    const previous = previousWorkspaceRef.current
+    previousWorkspaceRef.current = workspaceDirectory
+    if (previous !== null && workspaceDirectory !== previous && kind !== 'pdf' && hadPdfTabsRef.current) {
+      clearMuPdfWarmPool()
+    }
+  }, [kind, workspaceDirectory])
+
+  useEffect(() => () => {
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool()
+    }
+  }, [])
   // PDF 也要注册外壳快捷键（Ctrl+Tab/W/O/P），否则 PDF 标签激活时它们全部失效
   const binaryKind = kind === 'word' || kind === 'excel' || kind === 'slide' || kind === 'pdf'
     ? kind

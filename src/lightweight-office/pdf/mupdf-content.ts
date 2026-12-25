@@ -3,7 +3,7 @@ import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
 import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
-import { PdfWorkerError, copyArrayBuffer, mupdf, type OpenDocumentState } from './mupdf-engine'
+import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
 import { pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
 
@@ -263,6 +263,8 @@ export function textLayerForPage(
   }
 }
 
+const EXTRACT_TEXT_SHRINK_INTERVAL = 10
+
 export function extractText(
   state: OpenDocumentState,
   options?: PdfExtractTextOptions,
@@ -328,6 +330,10 @@ export function extractText(
       sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
     } finally {
       destroyObject(page)
+      const processedPages = index - (startPage - 1) + 1
+      if (processedPages % EXTRACT_TEXT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
     }
   }
   if (searchQuery) {
