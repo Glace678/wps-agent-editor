@@ -3,6 +3,7 @@ pub mod envelope;
 pub mod fonts;
 mod ids;
 pub mod limits;
+pub mod memory_tier;
 pub mod presentation;
 pub mod word;
 
