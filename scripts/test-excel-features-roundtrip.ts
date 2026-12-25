@@ -10,6 +10,7 @@ import {
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
+  estimateWorkbookSheetsBytes,
   getCachedWorkbookEntry,
   getCachedWorkbookSheets,
   getWorkbookSheetsCacheStats,
@@ -736,6 +737,150 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   invalidateCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx')
   assert.equal(getCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx', statV1), null)
   clearWorkbookSheetsCache()
+
+  // 4. Metadata byte estimation covers all major sheet maps and enforces the
+  // 15 MiB single-workbook cap; deferred cloning isolates snapshots and cancels
+  // cleanly on invalidation, clear, eviction, or key overwrite.
+  const baseSheetBytes = estimateWorkbookSheetsBytes([{ name: 'Empty', celldata: [] }])
+  const withDataVerification = estimateWorkbookSheetsBytes([
+    {
+      name: 'DV',
+      celldata: [],
+      dataVerification: {
+        '0_0': { type: 'dropdown', value1: 'a,b,c' },
+        '0_1': { type: 'dropdown', value1: 'x,y,z' },
+      },
+    },
+  ])
+  assert.ok(withDataVerification > baseSheetBytes, 'dataVerification must increase estimated bytes')
+
+  const withHyperlink = estimateWorkbookSheetsBytes([
+    {
+      name: 'Links',
+      celldata: [],
+      hyperlink: {
+        '0_0': { linkType: 'external', linkAddress: 'https://example.com' },
+      },
+    },
+  ])
+  assert.ok(withHyperlink > baseSheetBytes, 'hyperlink must increase estimated bytes')
+
+  const withMerge = estimateWorkbookSheetsBytes([
+    {
+      name: 'Merges',
+      celldata: [],
+      config: {
+        merge: {
+          '0_0': { r: 0, c: 0, rs: 2, cs: 3 },
+        },
+      },
+    },
+  ])
+  assert.ok(withMerge > baseSheetBytes, 'config.merge must increase estimated bytes')
+
+  const withCondFormat = estimateWorkbookSheetsBytes([
+    {
+      name: 'CF',
+      celldata: [],
+      luckysheet_conditionformat_save: [
+        { type: 'default', cellrange: [{ row: [0, 10], column: [0, 0] }] },
+      ],
+    },
+  ])
+  assert.ok(
+    withCondFormat > baseSheetBytes,
+    'luckysheet_conditionformat_save must increase estimated bytes',
+  )
+
+  const withFilter = estimateWorkbookSheetsBytes([
+    {
+      name: 'Filter',
+      celldata: [],
+      filter: {
+        '0': { cindex: 0, rowhidden: { '2': 0 } },
+      },
+    },
+  ])
+  assert.ok(withFilter > baseSheetBytes, 'filter must increase estimated bytes')
+
+  const withCalcChain = estimateWorkbookSheetsBytes([
+    {
+      name: 'Calc',
+      celldata: [],
+      calcChain: [
+        { r: 0, c: 0, id: 'sheet1' },
+        { r: 1, c: 0, id: 'sheet1' },
+      ],
+    },
+  ])
+  assert.ok(withCalcChain > baseSheetBytes, 'calcChain must increase estimated bytes')
+
+  // A 50,000-rule dataVerification sheet must exceed MAX_SINGLE_WORKBOOK_BYTES (15 MiB)
+  // and skip caching.
+  const hugeDataVerification: Record<string, { type: string; value1: string }> = {}
+  for (let i = 0; i < 50_000; i += 1) {
+    hugeDataVerification[`${i}_0`] = { type: 'dropdown', value1: 'Yes,No' }
+  }
+  const hugeDvSheets: Sheet[] = [
+    { name: 'HugeDV', celldata: [], dataVerification: hugeDataVerification },
+  ]
+  assert.ok(
+    estimateWorkbookSheetsBytes(hugeDvSheets) > 15 * 1024 * 1024,
+    '50,000 dataVerification entries must exceed 15 MiB cap',
+  )
+  clearWorkbookSheetsCache()
+  setCachedWorkbookSheets('D:\\Work\\HugeDV.xlsx', statV1, hugeDvSheets)
+  assert.equal(hasCachedWorkbookSheets('D:\\Work\\HugeDV.xlsx'), false)
+  assert.equal(getWorkbookSheetsCacheStats().entries, 0)
+
+  // Deferred clone completes on microtask before Fortune Sheet mutates the
+  // source array, and post-read mutations never corrupt the cached snapshot.
+  const mutableSource: Sheet[] = [
+    {
+      name: 'CleanName',
+      celldata: [{ r: 0, c: 0, v: { v: 'original', m: 'original' } }],
+    },
+  ]
+  setCachedWorkbookSheets('D:\\Work\\Deferred.xlsx', statV1, mutableSource, 'fp-clean')
+  await Promise.resolve()
+  mutableSource[0].name = 'FORTUNE_MUTATED_SOURCE'
+  if (mutableSource[0].celldata?.[0]?.v) {
+    mutableSource[0].celldata[0].v.v = 'mutated-source'
+  }
+  const deferredHit1 = getCachedWorkbookEntry('D:\\Work\\Deferred.xlsx', statV1)
+  assert.equal(deferredHit1?.sheets[0]?.name, 'CleanName')
+  assert.equal(deferredHit1?.sheets[0]?.celldata?.[0]?.v?.v, 'original')
+  // Mutating the returned read clone must not corrupt subsequent reads.
+  if (deferredHit1) {
+    deferredHit1.sheets[0].name = 'POST_READ_MUTATION'
+    if (deferredHit1.sheets[0].celldata?.[0]?.v) {
+      deferredHit1.sheets[0].celldata[0].v.v = 'post-read-mutated'
+    }
+  }
+  const deferredHit2 = getCachedWorkbookEntry('D:\\Work\\Deferred.xlsx', statV1)
+  assert.equal(deferredHit2?.sheets[0]?.name, 'CleanName')
+  assert.equal(deferredHit2?.sheets[0]?.celldata?.[0]?.v?.v, 'original')
+
+  // Pending deferred clones are cancelled cleanly on invalidate, clear, or overwrite.
+  const staleSheet: Sheet[] = [{ name: 'Stale', celldata: [] }]
+  const freshSheet: Sheet[] = [{ name: 'Fresh', celldata: [] }]
+  setCachedWorkbookSheets('D:\\Work\\Cancel.xlsx', statV1, staleSheet, 'fp-stale')
+  invalidateCachedWorkbookSheets('D:\\Work\\Cancel.xlsx')
+  await Promise.resolve()
+  assert.equal(getCachedWorkbookEntry('D:\\Work\\Cancel.xlsx', statV1), null)
+
+  setCachedWorkbookSheets('D:\\Work\\Overwrite.xlsx', statV1, staleSheet, 'fp-stale')
+  setCachedWorkbookSheets('D:\\Work\\Overwrite.xlsx', statV1, freshSheet, 'fp-fresh')
+  await Promise.resolve()
+  const overwriteHit = getCachedWorkbookEntry('D:\\Work\\Overwrite.xlsx', statV1)
+  assert.equal(overwriteHit?.sheets[0]?.name, 'Fresh')
+  assert.equal(overwriteHit?.fingerprint, 'fp-fresh')
+
+  setCachedWorkbookSheets('D:\\Work\\ClearMe.xlsx', statV1, staleSheet, 'fp-stale')
+  clearWorkbookSheetsCache()
+  await Promise.resolve()
+  assert.equal(getWorkbookSheetsCacheStats().entries, 0)
+  assert.equal(getCachedWorkbookEntry('D:\\Work\\ClearMe.xlsx', statV1), null)
 
   // 5. Canvas-backed measureExcelPickerTextWidth caches measurements with zero DOM reflows.
   const prevDocument = (globalThis as Record<string, unknown>).document
