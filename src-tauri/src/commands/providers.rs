@@ -15,6 +15,8 @@ use std::{collections::HashMap, time::Duration};
 use tauri::State;
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderBaseUrlInput {
     pub provider_id: String,
@@ -22,6 +24,8 @@ pub struct ProviderBaseUrlInput {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderBaseUrlResult {
     pub success: bool,
@@ -29,6 +33,8 @@ pub struct ProviderBaseUrlResult {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct AuthInput {
     pub provider_id: String,
@@ -36,20 +42,26 @@ pub struct AuthInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderTestInput {
     pub base_url: String,
     pub api_key: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
     pub protocol: Option<ProviderProtocol>,
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderTestResult {
     pub success: bool,
     pub models: Vec<ProviderModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub error: Option<&'static str>,
 }
 

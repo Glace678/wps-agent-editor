@@ -329,15 +329,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           runId,
           onEvent: handleAgentEvent,
         })
-        if ('error' in result) {
-          return useAgentStore.getState().isStopping
-            ? null
-            : {
-                failed: true,
-                toolCalls: 0,
-                message: { role: 'assistant', content: t('agentUi.error', { error: result.error }), timestamp: Date.now() },
-              }
-        }
         return {
           failed: false,
           toolCalls: result.toolCalls.length,
@@ -451,12 +442,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         onEvent: handleAgentEvent,
       })
       flushPendingStreamDeltas()
-      if (!Array.isArray(results)) {
-        setTaskStatus(useAgentStore.getState().isStopping
-          ? t('codeEditor.stopDebug')
-          : t('agentUi.collaborationFailed', { error: results.error }))
-        return
-      }
       for (const result of results) {
         completeAssistantStream(
           result.agentId,

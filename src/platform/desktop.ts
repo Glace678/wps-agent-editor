@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type {
   AgentsApi,
   AppApi,
@@ -23,12 +23,11 @@ import type {
 } from '@/types/desktop-api'
 import type { AgentConfig } from '@/types/agent'
 import type {
-  CustomProviderConnectionTestResult,
-} from '@/types/provider'
-import type {
   CodexImportResult,
   ConversationRecord,
   ConversationSummary,
+  CustomProviderTestInput,
+  CustomProviderTestResult,
   PresentationEditMetadata,
   PresentationEditResponseMetadata,
 } from '@/types/generated'
@@ -651,7 +650,7 @@ const agents: AgentsApi = {
     },
   },
   async chat({ agentId, messages, conversationId, runId, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult | { error: string }>(DESKTOP_COMMANDS.agents.chat, {
+    const result = await desktopTransport.invoke<AgentTaskResult>(DESKTOP_COMMANDS.agents.chat, {
       request: { agentId, messages, conversationId, runId },
       onEvent: filteredChannel<AgentCollaborationEvent>(
         (event) => isRecord(event) && event.runId === runId,
@@ -661,7 +660,7 @@ const agents: AgentsApi = {
     return { runId, result }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult[] | { error: string }>(DESKTOP_COMMANDS.agents.runTask, {
+    const result = await desktopTransport.invoke<AgentTaskResult[]>(DESKTOP_COMMANDS.agents.runTask, {
       request: { agentIds, task, runId, rootAgentId, mode },
       onEvent: filteredChannel<AgentCollaborationEvent>(
         (event) => isRecord(event) && event.runId === runId,
@@ -766,10 +765,13 @@ const custom: ProvidersApi['custom'] = {
     )
     return custom.list()
   },
-  testConnection(baseURL, apiKey) {
-    return invokeDesktop<CustomProviderConnectionTestResult>(
+  testConnection(baseURL, apiKey, protocol) {
+    const input: CustomProviderTestInput = protocol === undefined
+      ? { baseUrl: baseURL, apiKey }
+      : { baseUrl: baseURL, apiKey, protocol }
+    return invokeDesktop<CustomProviderTestResult>(
       DESKTOP_COMMANDS.providers.customTestConnection,
-      { input: { baseUrl: baseURL, apiKey } },
+      { input },
     )
   },
   async delete(id) {
@@ -915,10 +917,7 @@ const app: AppApi = {
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
-  confirmReload: (force = false) => appVoid(
-    DESKTOP_COMMANDS.app.reloadConfirm,
-    { request: { force } },
-  ),
+  confirmReload: () => appVoid(DESKTOP_COMMANDS.app.reloadConfirm),
   checkForUpdate: async () => {
     const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.checkForUpdate)
     if (!isRecord(value)
