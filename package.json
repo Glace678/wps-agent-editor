@@ -55,6 +55,7 @@
     "test:document-zoom-wheel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-document-zoom-wheel.ts",
     "test:word-image-resize": "node scripts/test-superdoc-image-resize.mjs",
     "test:word-table-borders": "node scripts/test-superdoc-table-borders.mjs",
+    "test:word-table-textbox-geometry": "node scripts/test-superdoc-table-and-textbox-geometry.mjs",
     "test:file-session": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-file-session-persistence.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",

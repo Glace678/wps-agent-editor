@@ -25,6 +25,7 @@ export const WEB_CANARY_STEPS = [
   'npm run test:word-zoom-seamless',
   'npm run test:word-image-resize',
   'npm run test:word-table-borders',
+  'npm run test:word-table-textbox-geometry',
   'npm run test:file-session',
   'npm run test:desktop-channel',
   'npm run check:commands',

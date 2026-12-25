@@ -77,7 +77,10 @@ for (const chunk of layoutChunks) {
       && source.includes('assignInitialBlockNodeMetadata')
       && source.includes('isActiveDragSelection')
       && source.includes('this.#painter?.dispose();')
-      && source.includes('registerSetValueDelegate(listsSetValueWrapper);'),
+      && source.includes('registerSetValueDelegate(listsSetValueWrapper);')
+      && source.includes('const partialRowsByIndex = /* @__PURE__ */ new Map();')
+      && source.includes('fragment.partialRows?.get(')
+      && source.includes('const effectiveZoom = typeof zoom === "number" && Number.isFinite(zoom) && zoom > 0 ? zoom : 1;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
