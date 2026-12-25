@@ -379,6 +379,10 @@ export const documentBridge = {
     emitDocumentEvent('run-cancelled', { action: 'readDocument', runId }, { message: 'AGENT_RUN_CANCELLED' })
   },
 
+  cancelOperation(operationId: string): void {
+    operationQueue.cancelOperation(operationId)
+  },
+
   markUserEdit(): void {
     if (suppressUserRevision) return
     if (pendingAgentEcho) {

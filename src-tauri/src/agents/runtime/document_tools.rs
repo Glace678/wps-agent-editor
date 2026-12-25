@@ -170,17 +170,25 @@ impl AgentRuntime {
                 action: &call.tool,
             },
             |event| self.emit_event(window, event),
-            |cancelled_run_id| {
-                if let Err(error) =
-                    window.emit("lw:agent-cancel", json!({ "runId": cancelled_run_id }))
-                {
-                    log::debug!(
-                        "ignoring lw:agent-cancel emit failure for run {cancelled_run_id}: {error}"
-                    );
+            |target| {
+                let payload = match target {
+                    CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
+                    CancelTarget::Operation(cancelled_op_id) => {
+                        json!({ "operationId": cancelled_op_id })
+                    }
+                };
+                if let Err(error) = window.emit("lw:agent-cancel", payload) {
+                    log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
                 }
             },
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelTarget<'a> {
+    Run(&'a str),
+    Operation(&'a str),
 }
 
 struct DocumentOperationMeta<'a> {
@@ -195,7 +203,7 @@ fn finalize_document_tool_outcome(
     result: Result<AppResult<Value>, DocumentResultFailure>,
     meta: DocumentOperationMeta<'_>,
     mut emit_event: impl FnMut(&AgentCollaborationEvent) -> AppResult<()>,
-    mut emit_cancel: impl FnMut(&str),
+    mut emit_cancel: impl FnMut(CancelTarget<'_>),
 ) -> AppResult<Value> {
     let outcome = match result {
         Ok(Ok(result)) => {
@@ -231,7 +239,7 @@ fn finalize_document_tool_outcome(
             Err(error)
         }
         Err(DocumentResultFailure::Cancelled) => {
-            emit_cancel(meta.run_id);
+            emit_cancel(CancelTarget::Run(meta.run_id));
             Err(provider::cancelled_error())
         }
         Err(DocumentResultFailure::ChannelClosed) => {
@@ -252,17 +260,18 @@ fn finalize_document_tool_outcome(
         Err(DocumentResultFailure::TimedOut) => {
             // wps_06 B1: the renderer applies an edit before answering, so
             // a timeout cannot be reported as a clean failure: the model
-            // would retry the same edit and apply it twice. Fence any queued
-            // or late execution for this run before releasing the document
-            // lock, then record the unknown outcome and hand back an explicit
-            // no-retry result.
+            // would retry the same edit and apply it twice. Fence only this
+            // timed-out operation before releasing the document lock (without
+            // cancelling the run itself, so subsequent recovery tool calls
+            // such as read_document can proceed), then record the unknown
+            // outcome and hand back an explicit no-retry result.
             log::warn!(
                 "document command {} for run {} was not answered within \
                  the timeout plus grace window; edit outcome is unknown",
                 meta.operation_id,
                 meta.run_id
             );
-            emit_cancel(meta.run_id);
+            emit_cancel(CancelTarget::Operation(&meta.operation_id));
             let mut event =
                 AgentCollaborationEvent::new(meta.run_id, "document-operation-rejected")
                     .for_agent(meta.agent);
@@ -289,6 +298,19 @@ fn finalize_document_tool_outcome(
 mod tests {
     use super::*;
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedCancel {
+        Run(String),
+        Operation(String),
+    }
+
+    fn record_cancel(target: CancelTarget<'_>) -> RecordedCancel {
+        match target {
+            CancelTarget::Run(id) => RecordedCancel::Run(id.to_owned()),
+            CancelTarget::Operation(id) => RecordedCancel::Operation(id.to_owned()),
+        }
+    }
+
     fn test_agent() -> AgentConfig {
         AgentConfig {
             id: "writer".to_owned(),
@@ -305,12 +327,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_emits_cancel_before_releasing_document_lock() {
+    async fn timeout_emits_operation_cancel_before_releasing_document_lock() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = lock.lock().await;
         let agent = test_agent();
         let mut emitted_events = Vec::new();
-        let mut cancelled_runs = Vec::new();
+        let mut cancels = Vec::new();
         let mut lock_held_during_cancel = false;
 
         let outcome = finalize_document_tool_outcome(
@@ -326,14 +348,14 @@ mod tests {
                 emitted_events.push(event.clone());
                 Ok(())
             },
-            |run_id| {
+            |target| {
                 lock_held_during_cancel = lock.try_lock().is_err();
-                cancelled_runs.push(run_id.to_owned());
+                cancels.push(record_cancel(target));
             },
         )
         .expect("timeout should return outcomeUnknown tool result");
 
-        assert_eq!(cancelled_runs, vec!["run-timeout-1"]);
+        assert_eq!(cancels, vec![RecordedCancel::Operation("op-1".to_owned())]);
         assert!(
             lock_held_during_cancel,
             "document lock must still be held when lw:agent-cancel is emitted"
@@ -350,11 +372,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_still_emits_cancel_before_lock_release_if_event_emit_fails() {
+    async fn timeout_still_emits_operation_cancel_before_lock_release_if_event_emit_fails() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = lock.lock().await;
         let agent = test_agent();
-        let mut cancelled_runs = Vec::new();
+        let mut cancels = Vec::new();
         let mut lock_held_during_cancel = false;
 
         let result = finalize_document_tool_outcome(
@@ -367,24 +389,24 @@ mod tests {
                 action: "insert_text",
             },
             |_| Err(AppError::new(codes::EVENT_BACKPRESSURE, "channel full")),
-            |run_id| {
+            |target| {
                 lock_held_during_cancel = lock.try_lock().is_err();
-                cancelled_runs.push(run_id.to_owned());
+                cancels.push(record_cancel(target));
             },
         );
 
         assert!(result.is_err());
-        assert_eq!(cancelled_runs, vec!["run-timeout-err"]);
+        assert_eq!(cancels, vec![RecordedCancel::Operation("op-2".to_owned())]);
         assert!(lock_held_during_cancel);
         assert!(lock.try_lock().is_ok());
     }
 
     #[tokio::test]
-    async fn cancelled_emits_cancel_before_releasing_document_lock() {
+    async fn cancelled_emits_run_cancel_before_releasing_document_lock() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = lock.lock().await;
         let agent = test_agent();
-        let mut cancelled_runs = Vec::new();
+        let mut cancels = Vec::new();
         let mut lock_held_during_cancel = false;
 
         let err = finalize_document_tool_outcome(
@@ -397,15 +419,18 @@ mod tests {
                 action: "delete_block",
             },
             |_| Ok(()),
-            |run_id| {
+            |target| {
                 lock_held_during_cancel = lock.try_lock().is_err();
-                cancelled_runs.push(run_id.to_owned());
+                cancels.push(record_cancel(target));
             },
         )
         .unwrap_err();
 
         assert_eq!(err.code, provider::cancelled_error().code);
-        assert_eq!(cancelled_runs, vec!["run-cancel-1"]);
+        assert_eq!(
+            cancels,
+            vec![RecordedCancel::Run("run-cancel-1".to_owned())]
+        );
         assert!(lock_held_during_cancel);
         assert!(lock.try_lock().is_ok());
     }
@@ -415,7 +440,7 @@ mod tests {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = lock.lock().await;
         let agent = test_agent();
-        let mut cancelled_runs = Vec::new();
+        let mut cancels = Vec::new();
 
         let outcome = finalize_document_tool_outcome(
             guard,
@@ -427,12 +452,12 @@ mod tests {
                 action: "read_document",
             },
             |_| Ok(()),
-            |run_id| cancelled_runs.push(run_id.to_owned()),
+            |target| cancels.push(record_cancel(target)),
         )
         .expect("applied result should succeed");
 
         assert_eq!(outcome["success"], json!(true));
-        assert!(cancelled_runs.is_empty());
+        assert!(cancels.is_empty());
         assert!(lock.try_lock().is_ok());
     }
 }

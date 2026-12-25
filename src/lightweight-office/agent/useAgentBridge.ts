@@ -30,8 +30,15 @@ export function useAgentBridge() {
         console.warn('[AgentBridge] Failed to send document result for', requestId, error)
       }
     })
-    const unsubscribeCancel = subscribeDesktopEvent<{ runId?: string }>('lw:agent-cancel', (payload) => {
-      const { runId } = payload
+    const unsubscribeCancel = subscribeDesktopEvent<{
+      runId?: string
+      operationId?: string
+    }>('lw:agent-cancel', (payload) => {
+      const { runId, operationId } = payload
+      if (operationId) {
+        documentBridge.cancelOperation(operationId)
+        return
+      }
       if (runId) documentBridge.cancelRun(runId)
     })
     const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => {
