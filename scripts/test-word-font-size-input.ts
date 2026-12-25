@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict'
+import { JSDOM } from 'jsdom'
+import { installWordFontSizeApplyOnBlur } from '../src/lightweight-office/word-font-size-input'
+
+function createHarness(initialValue = '11') {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    Event: dom.window.Event,
+    FocusEvent: dom.window.FocusEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
+  })
+
+  const input = dom.window.document.createElement('input')
+  input.type = 'text'
+  input.className = 'button-text-input button-text-input--font-size'
+  input.value = initialValue
+  dom.window.document.body.append(input)
+
+  const committed: string[] = []
+  let modelValue = initialValue
+
+  // Simulate SuperDoc's Vue v-model + keydown Enter/Tab submit handler.
+  input.addEventListener('input', () => {
+    modelValue = input.value
+  })
+  input.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      committed.push(modelValue)
+    }
+  })
+
+  const uninstall = installWordFontSizeApplyOnBlur()
+
+  const focusInput = () => {
+    input.dispatchEvent(new dom.window.FocusEvent('focusin', { bubbles: true }))
+  }
+  const typeValue = (next: string) => {
+    input.value = next
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  }
+  const blurInput = () => {
+    input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+  }
+  const pressKey = (key: string) => {
+    input.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+      key,
+      code: key,
+      bubbles: true,
+      cancelable: true,
+      view: dom.window,
+    }))
+  }
+
+  return {
+    input,
+    committed,
+    focusInput,
+    typeValue,
+    blurInput,
+    pressKey,
+    cleanup: () => {
+      uninstall()
+      dom.window.close()
+    },
+  }
+}
+
+// 1. Three consecutive focus -> input -> blur cycles must commit all 3 times
+// (catches the synthetic Enter re-entrancy bug that produced 1 -> 1 -> 2).
+{
+  const h = createHarness('11')
+  try {
+    h.focusInput()
+    h.typeValue('14')
+    h.blurInput()
+    assert.equal(h.committed.length, 1, 'first blur edit must commit')
+
+    h.focusInput()
+    h.typeValue('18')
+    h.blurInput()
+    assert.equal(h.committed.length, 2, 'second consecutive blur edit must not be dropped')
+
+    h.focusInput()
+    h.typeValue('24')
+    h.blurInput()
+    assert.equal(h.committed.length, 3, 'third consecutive blur edit must commit')
+    assert.deepEqual(h.committed, ['14', '18', '24'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 2. Real Enter followed immediately by blur must commit exactly once,
+// and a subsequent blur edit must still commit.
+{
+  const h = createHarness('12')
+  try {
+    h.focusInput()
+    h.typeValue('16')
+    h.pressKey('Enter')
+    h.blurInput()
+    assert.equal(h.committed.length, 1, 'Enter + blur must commit only once')
+    assert.deepEqual(h.committed, ['16'])
+
+    h.focusInput()
+    h.typeValue('20')
+    h.blurInput()
+    assert.equal(h.committed.length, 2, 'blur edit after Enter + blur must still commit')
+    assert.deepEqual(h.committed, ['16', '20'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 3. Real Tab followed immediately by blur must commit exactly once.
+{
+  const h = createHarness('12')
+  try {
+    h.focusInput()
+    h.typeValue('小二')
+    h.pressKey('Tab')
+    h.blurInput()
+    assert.equal(h.committed.length, 1, 'Tab + blur must commit only once')
+    assert.deepEqual(h.committed, ['18'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 4. Pressing Escape must revert to the value at focus without committing on blur.
+{
+  const h = createHarness('12')
+  try {
+    h.focusInput()
+    h.typeValue('36')
+    h.pressKey('Escape')
+    assert.equal(h.input.value, '12', 'Escape must revert the input value to valueAtFocus')
+    h.blurInput()
+    assert.equal(h.committed.length, 0, 'blur after Escape must not commit')
+
+    // Subsequent edit after Escape + blur must still work normally.
+    h.focusInput()
+    h.typeValue('22')
+    h.blurInput()
+    assert.equal(h.committed.length, 1, 'edit after Escape + blur must commit')
+    assert.deepEqual(h.committed, ['22'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 5. Chinese font size on blur normalizes to pt, and unchanged/invalid values do not commit.
+{
+  const h = createHarness('12')
+  try {
+    h.focusInput()
+    h.typeValue('12')
+    h.blurInput()
+    assert.equal(h.committed.length, 0, 'unchanged value must not commit on blur')
+
+    h.focusInput()
+    h.typeValue('invalid')
+    h.blurInput()
+    assert.equal(h.committed.length, 0, 'invalid value must not commit on blur')
+
+    h.focusInput()
+    h.typeValue('小四')
+    h.blurInput()
+    assert.equal(h.committed.length, 1, 'Chinese font size must commit on blur')
+    assert.deepEqual(h.committed, ['12'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+console.log('word font size input blur commit: ok')
