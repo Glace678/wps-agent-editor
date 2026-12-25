@@ -417,7 +417,7 @@ test('right agent sidebar collapse/expand syncs Excel live without GPU-layer fla
           document.removeEventListener('click', capture, true)
           const samples: AnimationSample[] = []
           const t0 = performance.now()
-          const tick = () => {
+          const sample = () => {
             const center = document.querySelector<HTMLElement>('[data-panel="document-editor"]')
             const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
             const canvas = document.querySelector<HTMLCanvasElement>('canvas.fortune-sheet-canvas')
@@ -437,8 +437,21 @@ test('right agent sidebar collapse/expand syncs Excel live without GPU-layer fla
               ctW: Math.round(ct?.clientWidth ?? 0),
               ovW: Math.round(ov?.clientWidth ?? 0),
             })
+          }
+          // Observe `.excel-editor-shell` after `useExcelViewportLayout`'s ResizeObserver so we
+          // also capture the exact pre-paint state after its synchronous `flushSync` viewport sync
+          // (rAF runs before ResizeObserver, so under slow CI frames rAF alone only sees the
+          // previous frame's overlay width against the current frame's container width).
+          const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
+          const resizeObserver = shell ? new ResizeObserver(sample) : null
+          if (shell && resizeObserver) resizeObserver.observe(shell)
+          const tick = () => {
+            sample()
             if (performance.now() - t0 < 240) requestAnimationFrame(tick)
-            else done(samples)
+            else {
+              resizeObserver?.disconnect()
+              done(samples)
+            }
           }
           tick()
         }
