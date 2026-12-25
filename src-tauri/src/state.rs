@@ -157,18 +157,31 @@ where
             // A prior recovery may have quarantined the primary before an interrupted write.
             let backup = backup_path(path);
             match std::fs::read(&backup) {
-                Ok(bytes) => {
-                    let value = decode_versioned_json(&bytes, resource)?;
-                    crate::files::atomic::write_atomic(path, &bytes)?;
-                    push_recovery_notice(
-                        notices,
-                        resource,
-                        "restored-backup",
-                        &backup,
-                        format!("Restored missing {resource} from a validated backup"),
-                    );
-                    Ok(value)
-                }
+                Ok(bytes) => match decode_versioned_json(&bytes, resource) {
+                    Ok(value) => {
+                        crate::files::atomic::write_atomic(path, &bytes)?;
+                        push_recovery_notice(
+                            notices,
+                            resource,
+                            "restored-backup",
+                            &backup,
+                            format!("Restored missing {resource} from a validated backup"),
+                        );
+                        Ok(value)
+                    }
+                    Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => Err(error),
+                    Err(error) => {
+                        let quarantined = quarantine(&backup)?;
+                        push_recovery_notice(
+                            notices,
+                            resource,
+                            "quarantined",
+                            &quarantined,
+                            format!("Isolated damaged backup: {error}"),
+                        );
+                        Ok(T::default())
+                    }
+                },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
                 Err(error) => Err(error.into()),
             }
@@ -183,24 +196,714 @@ struct VersionHeader {
     version: Option<u64>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum CapturedVersion {
+    #[default]
+    Missing,
+    Valid(u64),
+    Invalid,
+}
+
 pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
     bytes: &[u8],
     resource: &str,
 ) -> AppResult<T> {
-    // Validate the envelope version in a lightweight pass without materializing
-    // a full `serde_json::Value` DOM tree for potentially large payloads.
-    let header: VersionHeader = serde_json::from_slice(bytes)?;
-    let version = header
-        .version
-        .and_then(|version| u32::try_from(version).ok())
-        .ok_or_else(|| {
-            AppError::new(
-                codes::INVALID_DATA,
-                format!("{resource} has no valid version"),
-            )
-        })?;
+    // Capture the top-level `"version"` field while deserializing `T` in a
+    // single pass so large payloads are never parsed twice.
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut captured = CapturedVersion::Missing;
+    let value = match T::deserialize(VersionCapturingDeserializer {
+        inner: &mut deserializer,
+        captured: &mut captured,
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            match captured {
+                CapturedVersion::Valid(version) => {
+                    if let Ok(version) = u32::try_from(version) {
+                        ensure_data_version(resource, version)?;
+                    }
+                }
+                CapturedVersion::Missing => {
+                    // If `T::deserialize` failed before seeing `"version"` (for example
+                    // on an incompatible field from a newer schema), inspect the header
+                    // so future schemas still fail hard with `UNSUPPORTED_DATA_VERSION`.
+                    if let Ok(header) = serde_json::from_slice::<VersionHeader>(bytes) {
+                        if let Some(version) = header.version.and_then(|v| u32::try_from(v).ok()) {
+                            ensure_data_version(resource, version)?;
+                        }
+                    }
+                }
+                CapturedVersion::Invalid => {}
+            }
+            return Err(error.into());
+        }
+    };
+    deserializer.end()?;
+
+    let version = match captured {
+        CapturedVersion::Valid(version) => u32::try_from(version).ok(),
+        CapturedVersion::Missing | CapturedVersion::Invalid => None,
+    }
+    .ok_or_else(|| {
+        AppError::new(
+            codes::INVALID_DATA,
+            format!("{resource} has no valid version"),
+        )
+    })?;
     ensure_data_version(resource, version)?;
-    serde_json::from_slice(bytes).map_err(Into::into)
+    Ok(value)
+}
+
+struct VersionCapturingDeserializer<'a, D> {
+    inner: D,
+    captured: &'a mut CapturedVersion,
+}
+
+impl<'de, 'a, D> serde::Deserializer<'de> for VersionCapturingDeserializer<'a, D>
+where
+    D: serde::Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_any(TopLevelVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    fn deserialize_map<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_map(TopLevelVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    fn deserialize_struct<V>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            TopLevelVisitor {
+                inner: visitor,
+                captured: self.captured,
+            },
+        )
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_newtype_struct(
+            name,
+            TopLevelVisitor {
+                inner: visitor,
+                captured: self.captured,
+            },
+        )
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_option(TopLevelVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+        byte_buf unit unit_struct seq tuple tuple_struct enum identifier
+        ignored_any
+    }
+}
+
+struct TopLevelVisitor<'a, V> {
+    inner: V,
+    captured: &'a mut CapturedVersion,
+}
+
+impl<'de, 'a, V> serde::de::Visitor<'de> for TopLevelVisitor<'a, V>
+where
+    V: serde::de::Visitor<'de>,
+{
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        self.inner.visit_map(VersionCapturingMapAccess {
+            inner: map,
+            captured: self.captured,
+            next_is_version: false,
+        })
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner
+            .visit_newtype_struct(VersionCapturingDeserializer {
+                inner: deserializer,
+                captured: self.captured,
+            })
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.visit_some(VersionCapturingDeserializer {
+            inner: deserializer,
+            captured: self.captured,
+        })
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.inner.visit_bool(v)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.inner.visit_i64(v)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.inner.visit_u64(v)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.inner.visit_f64(v)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        self.inner.visit_byte_buf(v)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_unit()
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        self.inner.visit_seq(seq)
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        self.inner.visit_enum(data)
+    }
+}
+
+struct VersionCapturingMapAccess<'a, A> {
+    inner: A,
+    captured: &'a mut CapturedVersion,
+    next_is_version: bool,
+}
+
+impl<'de, 'a, A> serde::de::MapAccess<'de> for VersionCapturingMapAccess<'a, A>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    type Error = A::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        self.next_is_version = false;
+        self.inner.next_key_seed(KeyInspectSeed {
+            inner: seed,
+            is_version: &mut self.next_is_version,
+        })
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        if std::mem::take(&mut self.next_is_version) {
+            self.inner.next_value_seed(VersionValueSeed {
+                inner: seed,
+                captured: self.captured,
+            })
+        } else {
+            self.inner.next_value_seed(seed)
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+struct KeyInspectSeed<'a, S> {
+    inner: S,
+    is_version: &'a mut bool,
+}
+
+impl<'de, 'a, S> serde::de::DeserializeSeed<'de> for KeyInspectSeed<'a, S>
+where
+    S: serde::de::DeserializeSeed<'de>,
+{
+    type Value = S::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.deserialize(KeyInspectDeserializer {
+            inner: deserializer,
+            is_version: self.is_version,
+        })
+    }
+}
+
+struct KeyInspectDeserializer<'a, D> {
+    inner: D,
+    is_version: &'a mut bool,
+}
+
+impl<'de, 'a, D> serde::Deserializer<'de> for KeyInspectDeserializer<'a, D>
+where
+    D: serde::Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_any(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_identifier(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_str(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_string(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_bytes(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_byte_buf(KeyInspectVisitor {
+            inner: visitor,
+            is_version: self.is_version,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        enum ignored_any
+    }
+}
+
+struct KeyInspectVisitor<'a, V> {
+    inner: V,
+    is_version: &'a mut bool,
+}
+
+impl<'de, 'a, V> serde::de::Visitor<'de> for KeyInspectVisitor<'a, V>
+where
+    V: serde::de::Visitor<'de>,
+{
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        *self.is_version = v == "version";
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        *self.is_version = v == b"version";
+        self.inner.visit_byte_buf(v)
+    }
+}
+
+struct VersionValueSeed<'a, S> {
+    inner: S,
+    captured: &'a mut CapturedVersion,
+}
+
+impl<'de, 'a, S> serde::de::DeserializeSeed<'de> for VersionValueSeed<'a, S>
+where
+    S: serde::de::DeserializeSeed<'de>,
+{
+    type Value = S::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.deserialize(VersionValueDeserializer {
+            inner: deserializer,
+            captured: self.captured,
+        })
+    }
+}
+
+struct VersionValueDeserializer<'a, D> {
+    inner: D,
+    captured: &'a mut CapturedVersion,
+}
+
+impl<'de, 'a, D> serde::Deserializer<'de> for VersionValueDeserializer<'a, D>
+where
+    D: serde::Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_any(VersionValueVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        // Even when `T` ignores the `"version"` field, inspect the scalar value
+        // so the top-level schema version is still captured and validated.
+        self.inner.deserialize_any(VersionValueVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_option(VersionValueVisitor {
+            inner: visitor,
+            captured: self.captured,
+        })
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.deserialize_newtype_struct(
+            name,
+            VersionValueVisitor {
+                inner: visitor,
+                captured: self.captured,
+            },
+        )
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+        byte_buf unit unit_struct seq tuple tuple_struct map struct enum
+        identifier
+    }
+}
+
+struct VersionValueVisitor<'a, V> {
+    inner: V,
+    captured: &'a mut CapturedVersion,
+}
+
+impl<'de, 'a, V> serde::de::Visitor<'de> for VersionValueVisitor<'a, V>
+where
+    V: serde::de::Visitor<'de>,
+{
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Valid(u64::from(v));
+        self.inner.visit_u8(v)
+    }
+
+    fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Valid(u64::from(v));
+        self.inner.visit_u16(v)
+    }
+
+    fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Valid(u64::from(v));
+        self.inner.visit_u32(v)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Valid(v);
+        self.inner.visit_u64(v)
+    }
+
+    fn visit_i8<E: serde::de::Error>(self, v: i8) -> Result<Self::Value, E> {
+        *self.captured = u64::try_from(v)
+            .map(CapturedVersion::Valid)
+            .unwrap_or(CapturedVersion::Invalid);
+        self.inner.visit_i8(v)
+    }
+
+    fn visit_i16<E: serde::de::Error>(self, v: i16) -> Result<Self::Value, E> {
+        *self.captured = u64::try_from(v)
+            .map(CapturedVersion::Valid)
+            .unwrap_or(CapturedVersion::Invalid);
+        self.inner.visit_i16(v)
+    }
+
+    fn visit_i32<E: serde::de::Error>(self, v: i32) -> Result<Self::Value, E> {
+        *self.captured = u64::try_from(v)
+            .map(CapturedVersion::Valid)
+            .unwrap_or(CapturedVersion::Invalid);
+        self.inner.visit_i32(v)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        *self.captured = u64::try_from(v)
+            .map(CapturedVersion::Valid)
+            .unwrap_or(CapturedVersion::Invalid);
+        self.inner.visit_i64(v)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.visit_some(VersionValueDeserializer {
+            inner: deserializer,
+            captured: self.captured,
+        })
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.visit_newtype_struct(VersionValueDeserializer {
+            inner: deserializer,
+            captured: self.captured,
+        })
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_bool(v)
+    }
+
+    fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_f32(v)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_f64(v)
+    }
+
+    fn visit_char<E: serde::de::Error>(self, v: char) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_char(v)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_str(v)
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_borrowed_str(v)
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_string(v)
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_bytes(v)
+    }
+
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_borrowed_bytes(v)
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_byte_buf(v)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_none()
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_unit()
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_seq(seq)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_map(map)
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        *self.captured = CapturedVersion::Invalid;
+        self.inner.visit_enum(data)
+    }
 }
 
 fn recover_versioned_json<T: DeserializeOwned + Default>(
@@ -315,6 +1018,9 @@ pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
     if let Ok(existing) = std::fs::read(path) {
+        if existing == data {
+            return Ok(());
+        }
         let current = serde_json::from_slice::<VersionHeader>(&existing)
             .ok()
             .and_then(|header| header.version)
@@ -449,5 +1155,155 @@ mod tests {
         assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
         assert!(path.exists());
         assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn missing_primary_quarantines_corrupt_backup_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), b"{corrupt").unwrap();
+        let notices = new_recovery_notices();
+        let value: TestFile = read_versioned_json(&path, "test state", &notices).unwrap();
+        assert_eq!(value.version, DATA_SCHEMA_VERSION);
+        assert!(value.value.is_empty());
+        assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        let recorded = notices.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, "quarantined");
+        assert_eq!(recorded[0].resource, "test state");
+        assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
+    }
+
+    #[test]
+    fn missing_primary_with_future_version_backup_is_hard_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), br#"{"version":2,"value":"future"}"#).unwrap();
+        let notices = new_recovery_notices();
+        let error = read_versioned_json::<TestFile>(&path, "test state", &notices).unwrap_err();
+        assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
+        assert!(!path.exists());
+        assert!(backup_path(&path).exists());
+        assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn single_pass_decode_rejects_unversioned_payload() {
+        let missing = decode_versioned_json::<TestFile>(br#"{"value":"no-version"}"#, "test state")
+            .unwrap_err();
+        assert_eq!(missing.code, codes::INVALID_DATA);
+
+        let null_version = decode_versioned_json::<TestFile>(
+            br#"{"version":null,"value":"null-version"}"#,
+            "test state",
+        )
+        .unwrap_err();
+        assert_eq!(null_version.code, codes::INVALID_DATA);
+
+        let overflow = decode_versioned_json::<TestFile>(
+            br#"{"version":4294967296,"value":"overflow"}"#,
+            "test state",
+        )
+        .unwrap_err();
+        assert_eq!(overflow.code, codes::INVALID_DATA);
+
+        let trailing = decode_versioned_json::<TestFile>(
+            br#"{"version":1,"value":"ok"} trailing"#,
+            "test state",
+        )
+        .unwrap_err();
+        assert_eq!(trailing.code, codes::INVALID_DATA);
+    }
+
+    #[test]
+    fn single_pass_decode_handles_nested_versions_and_future_schemas() {
+        #[derive(Debug, Deserialize)]
+        struct StrictFile {
+            #[allow(dead_code)]
+            version: u32,
+            required: String,
+            nested: serde_json::Value,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct NoVersionFieldFile {
+            value: String,
+        }
+
+        let valid: StrictFile = decode_versioned_json(
+            br#"{"version":1,"required":"ok","nested":{"version":99}}"#,
+            "strict",
+        )
+        .unwrap();
+        assert_eq!(valid.required, "ok");
+        assert_eq!(valid.nested["version"], 99);
+
+        let future_version_first = decode_versioned_json::<StrictFile>(
+            br#"{"version":2,"required":123,"nested":{}}"#,
+            "strict",
+        )
+        .unwrap_err();
+        assert_eq!(future_version_first.code, codes::UNSUPPORTED_DATA_VERSION);
+
+        let future_version_last = decode_versioned_json::<StrictFile>(
+            br#"{"required":123,"nested":{},"version":2}"#,
+            "strict",
+        )
+        .unwrap_err();
+        assert_eq!(future_version_last.code, codes::UNSUPPORTED_DATA_VERSION);
+
+        let ignored_ok: NoVersionFieldFile =
+            decode_versioned_json(br#"{"version":1,"value":"ok"}"#, "ignored").unwrap();
+        assert_eq!(ignored_ok.value, "ok");
+
+        let ignored_missing =
+            decode_versioned_json::<NoVersionFieldFile>(br#"{"value":"missing"}"#, "ignored")
+                .unwrap_err();
+        assert_eq!(ignored_missing.code, codes::INVALID_DATA);
+
+        let ignored_future = decode_versioned_json::<NoVersionFieldFile>(
+            br#"{"version":2,"value":"future"}"#,
+            "ignored",
+        )
+        .unwrap_err();
+        assert_eq!(ignored_future.code, codes::UNSUPPORTED_DATA_VERSION);
+    }
+
+    #[test]
+    fn atomic_write_json_skips_disk_writes_when_bytes_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let initial = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "same".to_owned(),
+        };
+        atomic_write_json(&path, &initial).unwrap();
+        assert!(!backup_path(&path).exists());
+
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        atomic_write_json(&path, &initial).unwrap();
+        let mtime_after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime_after, mtime_before);
+        assert!(!backup_path(&path).exists());
+
+        let updated = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "updated".to_owned(),
+        };
+        atomic_write_json(&path, &updated).unwrap();
+        assert!(backup_path(&path).exists());
+        let backup: TestFile =
+            decode_versioned_json(&std::fs::read(backup_path(&path)).unwrap(), "backup").unwrap();
+        assert_eq!(backup.value, "same");
+        let primary: TestFile =
+            decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
+        assert_eq!(primary.value, "updated");
     }
 }
