@@ -140,3 +140,178 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
     assert_ne!(initial, size_changed);
     assert_ne!(initial, mtime_changed);
 }
+
+fn register_undrained_run(
+    runtime: &AgentRuntime,
+    run_id: &str,
+    window_label: &str,
+) -> (
+    mpsc::Receiver<AgentCollaborationEvent>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (outbound, receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+    let dropped_stream_chars = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    runtime.active_runs.lock().insert(
+        run_id.to_owned(),
+        ActiveRun {
+            window_label: window_label.to_owned(),
+            cancellation: CancellationToken::new(),
+            outbound,
+            dropped_stream_chars: dropped_stream_chars.clone(),
+        },
+    );
+    (receiver, dropped_stream_chars)
+}
+
+#[test]
+fn stream_burst_does_not_starve_lifecycle_events() {
+    let runtime = AgentRuntime::default();
+    let (mut receiver, dropped_stream_chars) =
+        register_undrained_run(&runtime, "run-flood", "main");
+
+    let burst_count = OUTBOUND_QUEUE_CAPACITY + 16;
+    let stream_cap = OUTBOUND_QUEUE_CAPACITY - LIFECYCLE_QUEUE_RESERVE;
+    let mut expected_dropped_bytes = 0usize;
+    for index in 0..burst_count {
+        let content = format!("tok-{index:02}");
+        if index >= stream_cap {
+            expected_dropped_bytes += content.len();
+        }
+        let mut delta = AgentCollaborationEvent::new("run-flood", "agent-stream");
+        delta.agent_id = Some("agent-1".to_owned());
+        delta.operation_id = Some("stream:agent-1:0:0".to_owned());
+        delta.content = Some(content);
+        runtime
+            .emit_event_for_window_label("main", &delta)
+            .expect("agent-stream deltas should never fail due to backpressure");
+    }
+
+    assert_eq!(
+        dropped_stream_chars.load(std::sync::atomic::Ordering::Relaxed),
+        expected_dropped_bytes,
+        "excess stream deltas beyond the stream cap should be counted accurately as dropped"
+    );
+
+    let mut message = AgentCollaborationEvent::new("run-flood", "agent-message");
+    message.agent_id = Some("agent-1".to_owned());
+    message.content = Some("final response".to_owned());
+    runtime
+        .emit_event_for_window_label("main", &message)
+        .expect("agent-message must still enqueue after a stream burst");
+
+    let mut complete = AgentCollaborationEvent::new("run-flood", "agent-complete");
+    complete.agent_id = Some("agent-1".to_owned());
+    complete.content = Some("final response".to_owned());
+    runtime
+        .emit_event_for_window_label("main", &complete)
+        .expect("agent-complete must still enqueue after a stream burst");
+
+    let mut drained = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        drained.push(event);
+    }
+    assert_eq!(drained.len(), stream_cap + 2);
+    assert!(drained[..stream_cap]
+        .iter()
+        .all(|event| event.event_type == "agent-stream"));
+    assert_eq!(drained[stream_cap].event_type, "agent-message");
+    assert_eq!(drained[stream_cap + 1].event_type, "agent-complete");
+}
+
+#[test]
+fn lifecycle_events_still_fail_with_backpressure_when_reserved_slots_fill() {
+    let runtime = AgentRuntime::default();
+    let (_receiver, _dropped) = register_undrained_run(&runtime, "run-full", "main");
+
+    for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+        let event = AgentCollaborationEvent::new("run-full", "agent-tool");
+        runtime
+            .emit_event_for_window_label("main", &event)
+            .expect("lifecycle events should enqueue until queue capacity is exhausted");
+    }
+
+    let overflow = AgentCollaborationEvent::new("run-full", "agent-message");
+    let err = runtime
+        .emit_event_for_window_label("main", &overflow)
+        .expect_err("lifecycle event must fail with EVENT_BACKPRESSURE once queue is full");
+    assert_eq!(err.code, codes::EVENT_BACKPRESSURE);
+}
+
+#[test]
+fn closed_outbound_channel_returns_run_expired_even_for_stream_events() {
+    let runtime = AgentRuntime::default();
+    let (receiver, dropped_stream_chars) = register_undrained_run(&runtime, "run-closed", "main");
+    drop(receiver);
+
+    let mut stream = AgentCollaborationEvent::new("run-closed", "agent-stream");
+    stream.content = Some("chunk".to_owned());
+    let err = runtime
+        .emit_event_for_window_label("main", &stream)
+        .expect_err("stream event on closed channel must return AGENT_RUN_EXPIRED");
+    assert_eq!(err.code, codes::AGENT_RUN_EXPIRED);
+    assert_eq!(
+        dropped_stream_chars.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn event_forwarder_coalesces_streams_and_preserves_lifecycle_order() {
+    let runtime = AgentRuntime::default();
+    let (receiver, _dropped) = register_undrained_run(&runtime, "run-order", "main");
+
+    for chunk in ["Hel", "lo ", "world"] {
+        let mut delta = AgentCollaborationEvent::new("run-order", "agent-stream");
+        delta.agent_id = Some("agent-1".to_owned());
+        delta.operation_id = Some("stream:agent-1:0:0".to_owned());
+        delta.content = Some(chunk.to_owned());
+        runtime.emit_event_for_window_label("main", &delta).unwrap();
+    }
+    let mut message = AgentCollaborationEvent::new("run-order", "agent-message");
+    message.agent_id = Some("agent-1".to_owned());
+    message.content = Some("Hello world".to_owned());
+    runtime
+        .emit_event_for_window_label("main", &message)
+        .unwrap();
+
+    let mut complete = AgentCollaborationEvent::new("run-order", "agent-complete");
+    complete.agent_id = Some("agent-1".to_owned());
+    complete.content = Some("Hello world".to_owned());
+    runtime
+        .emit_event_for_window_label("main", &complete)
+        .unwrap();
+
+    // Finish run so the forwarder exits once all queued items are drained.
+    runtime.finish_run("run-order");
+
+    let forwarded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let forwarded_clone = forwarded.clone();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let channel = Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(raw) = body {
+            let event: Value = serde_json::from_str(&raw).unwrap();
+            let is_complete = event["type"].as_str() == Some("agent-complete");
+            forwarded_clone.lock().push(event);
+            if is_complete {
+                if let Some(tx) = done_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        Ok(())
+    });
+
+    spawn_event_forwarder(channel, receiver);
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("forwarder should deliver agent-complete")
+        .expect("done channel should be signaled");
+
+    let events = forwarded.lock();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["type"].as_str(), Some("agent-stream"));
+    assert_eq!(events[0]["content"].as_str(), Some("Hello world"));
+    assert_eq!(events[1]["type"].as_str(), Some("agent-message"));
+    assert_eq!(events[2]["type"].as_str(), Some("agent-complete"));
+}

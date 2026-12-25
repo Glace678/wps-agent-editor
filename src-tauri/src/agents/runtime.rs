@@ -57,6 +57,13 @@ use events::*;
 /// consume them; beyond this depth they are dropped (counted on the run)
 /// rather than growing the host's memory without bound (wps_02 D-6).
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+/// Slots reserved inside the single ordered outbound channel exclusively for
+/// non-droppable lifecycle events (`agent-message`, `agent-tool`,
+/// `agent-complete`, `error`, `run-cancelled`, etc.) so a burst of droppable
+/// `agent-stream` deltas cannot fill the queue and starve required events.
+const LIFECYCLE_QUEUE_RESERVE: usize = 16;
+const _: () = assert!(LIFECYCLE_QUEUE_RESERVE > 0);
+const _: () = assert!(LIFECYCLE_QUEUE_RESERVE < OUTBOUND_QUEUE_CAPACITY);
 const MAX_MESSAGES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 128 * 1024;
 const MAX_REQUEST_CHARS: usize = 512 * 1024;
@@ -344,6 +351,14 @@ impl AgentRuntime {
     }
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
+        self.emit_event_for_window_label(window.label(), event)
+    }
+
+    fn emit_event_for_window_label(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
         let run = self
             .active_runs
             .lock()
@@ -355,32 +370,54 @@ impl AgentRuntime {
                     "The Agent run is no longer active",
                 )
             })?;
-        if run.window_label != window.label() {
+        if run.window_label != window_label {
             return Err(AppError::denied(
                 "Agent events can only be sent to the run's owning window",
             ));
         }
         let mut outbound = event.clone();
         outbound.window_label = run.window_label;
-        match run.outbound.try_send(outbound) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(AppError::new(
-                codes::AGENT_RUN_EXPIRED,
-                "The Agent run is no longer active",
-            )),
-            Err(mpsc::error::TrySendError::Full(_)) if event.event_type == "agent-stream" => {
-                // Renderer stalled past the bounded queue. Drop this token
-                // delta (counted; the complete text follows in agent-message)
-                // instead of failing the whole run or growing memory.
-                let length = event.content.as_ref().map_or(0, |content| content.len());
-                run.dropped_stream_chars
-                    .fetch_add(length, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+        if outbound.event_type == "agent-stream" {
+            match run.outbound.try_reserve() {
+                Ok(permit) if run.outbound.capacity() >= LIFECYCLE_QUEUE_RESERVE => {
+                    permit.send(outbound);
+                    Ok(())
+                }
+                Ok(permit) => {
+                    // Release the permit immediately so reserved headroom stays
+                    // available for non-droppable lifecycle events. Drop this
+                    // token delta (counted; the complete text follows in
+                    // agent-message) instead of starving lifecycle events or
+                    // growing memory.
+                    drop(permit);
+                    let length = outbound.content.as_ref().map_or(0, String::len);
+                    run.dropped_stream_chars
+                        .fetch_add(length, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => Err(AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                )),
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    let length = outbound.content.as_ref().map_or(0, String::len);
+                    run.dropped_stream_chars
+                        .fetch_add(length, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(AppError::new(
-                codes::EVENT_BACKPRESSURE,
-                "The Agent event channel is full; the window is not consuming events",
-            )),
+        } else {
+            match run.outbound.try_send(outbound) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                )),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(AppError::new(
+                    codes::EVENT_BACKPRESSURE,
+                    "The Agent event channel is full; the window is not consuming events",
+                )),
+            }
         }
     }
 }
