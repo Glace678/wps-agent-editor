@@ -303,12 +303,10 @@ export function PdfViewer({
   useEffect(() => registerDocumentDirtyProbe(filePath, hasLocalEdits), [filePath, hasLocalEdits])
 
   pagesRef.current = pages
-  annotationsRef.current = annotations
   currentPageRef.current = currentPage
   rotationRef.current = rotation
   editModeRef.current = editMode
   currentToolRef.current = currentTool
-  selectedAnnotIdRef.current = selectedAnnotId
 
   const eligibleFontFaces = useMemo(
     () => [...PDF_BASE_FONTS, ...systemFontFaces.filter(isPdfEmbeddableFont)],
@@ -748,7 +746,7 @@ export function PdfViewer({
               (record) => record.id === selectedAnnotIdRef.current,
             )
             if (!selected) setSelectedAnnotationId(null)
-            else if (selected.type === 'text') syncTextEditState(selected)
+            else if (selected.type === 'text' && queuedEditsRef.current <= 1) syncTextEditState(selected)
           }
         }
       } catch (cause) {
