@@ -54,6 +54,7 @@ export const STRUCTURAL_TESTS = [
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
   'test-pdf-worker-lifecycle.ts',
+  'test-presentation-inline-field.mjs',
   'test-presentation-prepare-race.ts',
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
@@ -70,6 +71,7 @@ const NEEDS_TSX = new Set([
   'test-notepad-toolbar-language.mjs',
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-catalog.mjs',
+  'test-presentation-inline-field.mjs',
 ])
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const failed = []
