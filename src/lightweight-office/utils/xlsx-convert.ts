@@ -78,9 +78,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             }
           }
         }
-        const cachedValue = formula && isObjectValue
-          ? ('result' in rawValue ? (rawValue as { result?: unknown }).result : undefined)
-          : rawValue
+        let cachedValue: unknown = rawValue
+        if (formula && isObjectValue) {
+          const rawResult = 'result' in rawValue
+            ? (rawValue as { result?: unknown }).result
+            : undefined
+          cachedValue = rawResult !== undefined ? rawResult : styledCell.result
+        }
         const value = (
           typeof cachedValue === 'string'
           || typeof cachedValue === 'number'
