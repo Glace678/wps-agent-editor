@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn is_internal_target_mode(mode: Option<&str>) -> bool {
+    match mode {
+        None => true,
+        Some(value) => value.eq_ignore_ascii_case("internal"),
+    }
+}
+
+pub(super) fn is_external_target_mode(mode: Option<&str>) -> bool {
+    mode.is_some_and(|value| value.eq_ignore_ascii_case("external"))
+}
+
 pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
     let refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?.refs;
     if refs.len() > MAX_SLIDES {
@@ -22,7 +33,7 @@ pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
                 ))
             })?;
             if !is_slide_relationship(&relationship.relationship_type)
-                || relationship.target_mode.is_some()
+                || !is_internal_target_mode(relationship.target_mode.as_deref())
             {
                 return Err(invalid_presentation(format!(
                     "Invalid slide relationship: {}",

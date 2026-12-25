@@ -38,17 +38,18 @@ fn clone_slide_notes(
 ) -> AppResult<Vec<u8>> {
     let mut targets = HashMap::new();
     let mut content_overrides = Vec::new();
-    for notes in parse_relationships(slide_rels)?
-        .into_iter()
-        .filter(|rel| rel.relationship_type.ends_with("/notesSlide") && rel.target_mode.is_none())
-    {
+    for notes in parse_relationships(slide_rels)?.into_iter().filter(|rel| {
+        rel.relationship_type.ends_with("/notesSlide")
+            && is_internal_target_mode(rel.target_mode.as_deref())
+    }) {
         let source_part = resolve_relationship_target(source_slide, &notes.target)?;
         let notes_xml = package.part(&source_part)?.to_vec();
         let destination = next_collision_path(package, &source_part, &HashMap::new())?;
         if let Some(notes_rels) = package.optional_part(&relationships_part_name(&source_part)) {
             let mut backlinks = HashMap::new();
             for relationship in parse_relationships(notes_rels)?.into_iter().filter(|rel| {
-                is_slide_relationship(&rel.relationship_type) && rel.target_mode.is_none()
+                is_slide_relationship(&rel.relationship_type)
+                    && is_internal_target_mode(rel.target_mode.as_deref())
             }) {
                 // A notes page's backlink identifies its slide. Retain all
                 // independent relationships (notes master, media, hyperlinks).
@@ -107,7 +108,7 @@ fn new_slide_relationships(template_rels: &[u8]) -> AppResult<Vec<u8>> {
     let relationships = parse_relationships(template_rels)?;
     let layout = relationships.into_iter().find(|relationship| {
         relationship.relationship_type.ends_with("/slideLayout")
-            && relationship.target_mode.is_none()
+            && is_internal_target_mode(relationship.target_mode.as_deref())
     });
     let mut writer = Writer::new(Vec::with_capacity(512));
     writer
@@ -210,7 +211,17 @@ pub(super) fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult
         .iter()
         .find(|relationship| relationship.id == removed_ref.relationship_id)
         .ok_or_else(|| invalid_presentation("Deleted slide relationship is missing"))?;
+    if !is_slide_relationship(&relationship.relationship_type)
+        || !is_internal_target_mode(relationship.target_mode.as_deref())
+    {
+        return Err(invalid_presentation(format!(
+            "Invalid slide relationship: {}",
+            relationship.id
+        )));
+    }
     let slide_path = resolve_relationship_target(PRESENTATION_PART, &relationship.target)?;
+    let unreferenced_notes =
+        collect_unreferenced_notes_slides(package, &list.refs, &relationships, index, &slide_path)?;
     let presentation = splice_presentation_xml(xml, removed_ref.span.clone(), &[])?;
     let rels = modify_relationships(
         package.part(PRESENTATION_RELS_PART)?,
@@ -218,17 +229,84 @@ pub(super) fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult
         &HashMap::new(),
         &[],
     )?;
-    let content_types = modify_content_types(
-        package.part(CONTENT_TYPES_PART)?,
-        std::slice::from_ref(&slide_path),
-        &[],
-    )?;
+    let mut removed_parts = Vec::with_capacity(1 + unreferenced_notes.len());
+    removed_parts.push(slide_path.clone());
+    removed_parts.extend(unreferenced_notes.iter().cloned());
+    let content_types =
+        modify_content_types(package.part(CONTENT_TYPES_PART)?, &removed_parts, &[])?;
     package.set_part(PRESENTATION_PART.to_owned(), presentation);
     package.set_part(PRESENTATION_RELS_PART.to_owned(), rels);
     package.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
     package.remove_part(&slide_path);
     package.remove_part(&relationships_part_name(&slide_path));
+    for notes_path in &unreferenced_notes {
+        package.remove_part(notes_path);
+        package.remove_part(&relationships_part_name(notes_path));
+    }
     Ok(())
+}
+
+fn collect_slide_notes_targets(package: &Package<'_>, slide_path: &str) -> AppResult<Vec<String>> {
+    let Some(rels_xml) = package.optional_part(&relationships_part_name(slide_path)) else {
+        return Ok(Vec::new());
+    };
+    let mut targets = Vec::new();
+    for relationship in parse_relationships(rels_xml)? {
+        if relationship.relationship_type.ends_with("/notesSlide")
+            && is_internal_target_mode(relationship.target_mode.as_deref())
+        {
+            targets.push(resolve_relationship_target(
+                slide_path,
+                &relationship.target,
+            )?);
+        }
+    }
+    Ok(targets)
+}
+
+fn collect_unreferenced_notes_slides(
+    package: &Package<'_>,
+    slide_refs: &[SlideRef],
+    presentation_rels: &[Relationship],
+    deleted_index: usize,
+    deleted_slide_path: &str,
+) -> AppResult<Vec<String>> {
+    let candidates = collect_slide_notes_targets(package, deleted_slide_path)?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_id = presentation_rels
+        .iter()
+        .map(|relationship| (relationship.id.as_str(), relationship))
+        .collect::<HashMap<_, _>>();
+    let mut referenced_by_others = HashSet::new();
+    for (idx, slide_ref) in slide_refs.iter().enumerate() {
+        if idx == deleted_index {
+            continue;
+        }
+        let Some(relationship) = by_id.get(slide_ref.relationship_id.as_str()) else {
+            continue;
+        };
+        if !is_slide_relationship(&relationship.relationship_type)
+            || !is_internal_target_mode(relationship.target_mode.as_deref())
+        {
+            continue;
+        }
+        let other_slide_path =
+            resolve_relationship_target(PRESENTATION_PART, &relationship.target)?;
+        for notes_path in collect_slide_notes_targets(package, &other_slide_path)? {
+            referenced_by_others.insert(notes_path.to_ascii_lowercase());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut unreferenced = Vec::new();
+    for notes_path in candidates {
+        let folded = notes_path.to_ascii_lowercase();
+        if !referenced_by_others.contains(&folded) && seen.insert(folded) {
+            unreferenced.push(notes_path);
+        }
+    }
+    Ok(unreferenced)
 }
 
 pub(super) fn import_slide(
@@ -304,14 +382,11 @@ fn copy_part_graph(
     let relationships = parse_relationships(source_rels)?;
     let mut target_updates = HashMap::new();
     for relationship in relationships {
-        if relationship
-            .target_mode
-            .as_deref()
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
-        {
+        if is_external_target_mode(relationship.target_mode.as_deref()) {
             continue;
         }
-        if let Some(mode) = &relationship.target_mode {
+        if !is_internal_target_mode(relationship.target_mode.as_deref()) {
+            let mode = relationship.target_mode.as_deref().unwrap_or_default();
             return Err(invalid_presentation(format!(
                 "Unsupported relationship TargetMode {mode} in {source_rels_name}"
             )));
@@ -387,7 +462,7 @@ fn find_slide_layout(package: &Package<'_>, slide: &str) -> AppResult<Option<Str
         .into_iter()
         .find(|relationship| {
             relationship.relationship_type.ends_with("/slideLayout")
-                && relationship.target_mode.is_none()
+                && is_internal_target_mode(relationship.target_mode.as_deref())
         })
         .map(|relationship| resolve_relationship_target(slide, &relationship.target))
         .transpose()

@@ -982,3 +982,424 @@ fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
     let parsed_expanded = parse_shapes(&expanded).unwrap();
     assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
 }
+
+#[test]
+fn target_mode_helpers_classify_internal_external_and_unknown() {
+    assert!(is_internal_target_mode(None));
+    assert!(is_internal_target_mode(Some("Internal")));
+    assert!(is_internal_target_mode(Some("internal")));
+    assert!(is_internal_target_mode(Some("INTERNAL")));
+    assert!(!is_internal_target_mode(Some("External")));
+    assert!(!is_internal_target_mode(Some("Bogus")));
+
+    assert!(!is_external_target_mode(None));
+    assert!(is_external_target_mode(Some("External")));
+    assert!(is_external_target_mode(Some("external")));
+    assert!(is_external_target_mode(Some("EXTERNAL")));
+    assert!(!is_external_target_mode(Some("Internal")));
+    assert!(!is_external_target_mode(Some("Bogus")));
+}
+
+fn attach_notes_slide(
+    package: &mut Package<'_>,
+    slide_path: &str,
+    notes_path: &str,
+    notes_xml: &[u8],
+    target_mode: Option<&str>,
+) {
+    const NOTES_TYPE: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+    const NOTES_MASTER: &str = "ppt/notesMasters/notesMaster1.xml";
+    const NOTES_MASTER_TYPE: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml";
+    if !package.contains(NOTES_MASTER) {
+        package.set_part(NOTES_MASTER.to_owned(), b"<p:notesMaster/>".to_vec());
+    }
+    let types = modify_content_types(
+        package.part(CONTENT_TYPES_PART).unwrap(),
+        &[],
+        &[
+            (notes_path.to_owned(), NOTES_TYPE.to_owned()),
+            (NOTES_MASTER.to_owned(), NOTES_MASTER_TYPE.to_owned()),
+        ],
+    )
+    .unwrap();
+    package.set_part(CONTENT_TYPES_PART.to_owned(), types);
+
+    let slide_rels_name = relationships_part_name(slide_path);
+    let existing_rels = parse_relationships(package.part(&slide_rels_name).unwrap()).unwrap();
+    let rel_id = next_relationship_id(&existing_rels);
+    let slide_rels = modify_relationships(
+        package.part(&slide_rels_name).unwrap(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &[Relationship {
+            id: rel_id,
+            relationship_type: format!("{R_NS}/notesSlide"),
+            target: relative_target(slide_path, notes_path).unwrap(),
+            target_mode: target_mode.map(str::to_owned),
+        }],
+    )
+    .unwrap();
+    package.set_part(slide_rels_name, slide_rels);
+
+    let mode_attr = target_mode
+        .map(|mode| format!(" TargetMode=\"{mode}\""))
+        .unwrap_or_default();
+    let note_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" Type="{R_NS}/slide" Target="{}"{mode_attr}/><Relationship Id="rId2" Type="{R_NS}/notesMaster" Target="../notesMasters/notesMaster1.xml"{mode_attr}/><Relationship Id="rId3" Type="{R_NS}/image" Target="../media/image1.bin"{mode_attr}/></Relationships>"#,
+        relative_target(notes_path, slide_path).unwrap(),
+    )
+    .into_bytes();
+    package.set_part(notes_path.to_owned(), notes_xml.to_vec());
+    package.set_part(relationships_part_name(notes_path), note_rels);
+}
+
+#[test]
+fn target_mode_internal_is_accepted_across_inspect_add_duplicate_import_and_delete() {
+    let base = make_pptx(
+        &[("Alpha", "First body"), ("Beta", "Second body")],
+        b"media",
+    );
+    let mut parts = read_test_zip(&base);
+
+    // Add explicit TargetMode="Internal" / "internal" on presentation slide rels and slide1 rels.
+    let pres_rels = String::from_utf8(parts.remove(PRESENTATION_RELS_PART).unwrap()).unwrap();
+    let pres_rels = pres_rels
+        .replace(
+            r#"Target="slides/slide1.xml"/>"#,
+            r#"Target="slides/slide1.xml" TargetMode="Internal"/>"#,
+        )
+        .replace(
+            r#"Target="slides/slide2.xml"/>"#,
+            r#"Target="slides/slide2.xml" TargetMode="internal"/>"#,
+        );
+    parts.insert(PRESENTATION_RELS_PART.to_owned(), pres_rels.into_bytes());
+
+    let slide1_rels =
+        String::from_utf8(parts.remove("ppt/slides/_rels/slide1.xml.rels").unwrap()).unwrap();
+    let slide1_rels = slide1_rels
+        .replace(
+            r#"Target="../slideLayouts/slideLayout1.xml"/>"#,
+            r#"Target="../slideLayouts/slideLayout1.xml" TargetMode="Internal"/>"#,
+        )
+        .replace(
+            r#"Target="../media/image1.bin"/>"#,
+            r#"Target="../media/image1.bin" TargetMode="Internal"/>"#,
+        );
+    parts.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+        slide1_rels.into_bytes(),
+    );
+
+    let with_internal = write_test_zip(parts);
+    let mut package = Package::open(&with_internal).unwrap();
+    attach_notes_slide(
+        &mut package,
+        "ppt/slides/slide1.xml",
+        "ppt/notesSlides/notesSlide1.xml",
+        b"<p:notes>Speaker note 1</p:notes>",
+        Some("Internal"),
+    );
+    let deck = package.finish().unwrap();
+
+    // 1. Inspect
+    let inspected = edit(
+        request(
+            deck.clone(),
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(inspected.slide_count, 2);
+    assert_eq!(inspected.slide.as_ref().unwrap().title, "Alpha");
+
+    // 2. Add (uses new_slide_relationships to copy slideLayout with TargetMode="Internal")
+    let added = edit(
+        request(
+            deck.clone(),
+            PresentationEditOperation::Add {
+                after_slide_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let added_pkg = Package::open(added.data.as_ref().unwrap()).unwrap();
+    let added_slides = slide_order(&added_pkg).unwrap();
+    assert_eq!(added_slides.len(), 3);
+    let added_slide_rels = parse_relationships(
+        added_pkg
+            .part(&relationships_part_name(&added_slides[1]))
+            .unwrap(),
+    )
+    .unwrap();
+    let added_layout = added_slide_rels
+        .iter()
+        .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+        .unwrap();
+    assert_eq!(
+        resolve_relationship_target(&added_slides[1], &added_layout.target).unwrap(),
+        "ppt/slideLayouts/slideLayout1.xml"
+    );
+
+    // 3. Duplicate (clones notesSlide and rewrites slide backlink with TargetMode="Internal")
+    let duplicated = edit(
+        request(
+            deck.clone(),
+            PresentationEditOperation::Duplicate { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    let dup_pkg = Package::open(duplicated.data.as_ref().unwrap()).unwrap();
+    let dup_slides = slide_order(&dup_pkg).unwrap();
+    assert_eq!(dup_slides.len(), 3);
+    let dup_slide_rels = parse_relationships(
+        dup_pkg
+            .part(&relationships_part_name(&dup_slides[1]))
+            .unwrap(),
+    )
+    .unwrap();
+    let dup_note_rel = dup_slide_rels
+        .iter()
+        .find(|rel| rel.relationship_type.ends_with("/notesSlide"))
+        .unwrap();
+    let dup_note_path = resolve_relationship_target(&dup_slides[1], &dup_note_rel.target).unwrap();
+    assert_ne!(dup_note_path, "ppt/notesSlides/notesSlide1.xml");
+    let dup_note_rels = parse_relationships(
+        dup_pkg
+            .part(&relationships_part_name(&dup_note_path))
+            .unwrap(),
+    )
+    .unwrap();
+    let backlink = dup_note_rels
+        .iter()
+        .find(|rel| is_slide_relationship(&rel.relationship_type))
+        .unwrap();
+    assert_eq!(
+        resolve_relationship_target(&dup_note_path, &backlink.target).unwrap(),
+        dup_slides[1]
+    );
+
+    // 4. ReuseSlides / import (copy_part_graph and find_slide_layout accept TargetMode="Internal" and skip External)
+    let mut dest_parts = read_test_zip(&make_pptx(&[("Dest", "Body")], b"dest-media"));
+    let dest_slide1_rels = String::from_utf8(
+        dest_parts
+            .remove("ppt/slides/_rels/slide1.xml.rels")
+            .unwrap(),
+    )
+    .unwrap();
+    dest_parts.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+        dest_slide1_rels
+            .replace(
+                r#"Target="../slideLayouts/slideLayout1.xml"/>"#,
+                r#"Target="../slideLayouts/slideLayout1.xml" TargetMode="Internal"/>"#,
+            )
+            .into_bytes(),
+    );
+    let dest = write_test_zip(dest_parts);
+    let imported = edit(
+        request(
+            dest,
+            PresentationEditOperation::ReuseSlides {
+                after_slide_index: 0,
+                source_path: "source.pptx".to_owned(),
+            },
+        ),
+        Some(&deck),
+    )
+    .unwrap();
+    let imp_pkg = Package::open(imported.data.as_ref().unwrap()).unwrap();
+    let imp_slides = slide_order(&imp_pkg).unwrap();
+    assert_eq!(imp_slides.len(), 3);
+    let imp_rels = parse_relationships(
+        imp_pkg
+            .part(&relationships_part_name(&imp_slides[1]))
+            .unwrap(),
+    )
+    .unwrap();
+    let imp_layout = imp_rels
+        .iter()
+        .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+        .unwrap();
+    assert_eq!(
+        resolve_relationship_target(&imp_slides[1], &imp_layout.target).unwrap(),
+        "ppt/slideLayouts/slideLayout1.xml"
+    );
+
+    // 5. Delete (deletes slide1 and cascade-deletes notesSlide1 declared with TargetMode="Internal")
+    let deleted = edit(
+        request(deck, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap();
+    let del_pkg = Package::open(deleted.data.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        slide_order(&del_pkg).unwrap(),
+        vec!["ppt/slides/slide2.xml"]
+    );
+    assert!(!del_pkg.contains("ppt/slides/slide1.xml"));
+    assert!(!del_pkg.contains("ppt/notesSlides/notesSlide1.xml"));
+    assert!(!del_pkg.contains("ppt/notesSlides/_rels/notesSlide1.xml.rels"));
+    let del_types = parse_content_types(del_pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+    assert!(!del_types
+        .overrides
+        .contains_key("ppt/notesSlides/notesSlide1.xml"));
+}
+
+#[test]
+fn unknown_target_mode_is_rejected_in_slide_order_and_import() {
+    // Unknown TargetMode in presentation.xml.rels must fail slide_order.
+    let base = make_pptx(&[("One", "Body")], b"media");
+    let mut parts = read_test_zip(&base);
+    let pres_rels = String::from_utf8(parts.remove(PRESENTATION_RELS_PART).unwrap()).unwrap();
+    parts.insert(
+        PRESENTATION_RELS_PART.to_owned(),
+        pres_rels
+            .replace(
+                r#"Target="slides/slide1.xml"/>"#,
+                r#"Target="slides/slide1.xml" TargetMode="Bogus"/>"#,
+            )
+            .into_bytes(),
+    );
+    let err = edit(
+        request(
+            write_test_zip(parts),
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "invalid-presentation");
+    assert!(err.message.contains("Invalid slide relationship"));
+
+    // Unknown TargetMode in slide1.xml.rels must fail ReuseSlides (copy_part_graph).
+    let mut source_parts = read_test_zip(&base);
+    let slide1_rels = String::from_utf8(
+        source_parts
+            .remove("ppt/slides/_rels/slide1.xml.rels")
+            .unwrap(),
+    )
+    .unwrap();
+    source_parts.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+        slide1_rels
+            .replace(
+                r#"Target="../media/image1.bin"/>"#,
+                r#"Target="../media/image1.bin" TargetMode="Bogus"/>"#,
+            )
+            .into_bytes(),
+    );
+    let source = write_test_zip(source_parts);
+    let dest = make_pptx(&[("Dest", "Body")], b"dest");
+    let err = edit(
+        request(
+            dest,
+            PresentationEditOperation::ReuseSlides {
+                after_slide_index: 0,
+                source_path: "source.pptx".to_owned(),
+            },
+        ),
+        Some(&source),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "invalid-presentation");
+    assert!(err
+        .message
+        .contains("Unsupported relationship TargetMode Bogus"));
+}
+
+#[test]
+fn delete_slide_removes_unreferenced_notes_slide_and_preserves_shared_resources() {
+    let base = make_pptx(&[("Slide 1", "Body 1"), ("Slide 2", "Body 2")], b"shared");
+    let mut package = Package::open(&base).unwrap();
+    attach_notes_slide(
+        &mut package,
+        "ppt/slides/slide1.xml",
+        "ppt/notesSlides/notesSlide1.xml",
+        b"<p:notes>Notes 1</p:notes>",
+        None,
+    );
+    attach_notes_slide(
+        &mut package,
+        "ppt/slides/slide2.xml",
+        "ppt/notesSlides/notesSlide2.xml",
+        b"<p:notes>Notes 2</p:notes>",
+        None,
+    );
+    let deck = package.finish().unwrap();
+
+    let deleted = edit(
+        request(deck, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap();
+    let opened = Package::open(deleted.data.as_ref().unwrap()).unwrap();
+    assert_eq!(slide_order(&opened).unwrap(), vec!["ppt/slides/slide2.xml"]);
+
+    // Deleted slide and its unreferenced notesSlide + .rels + content-type override are gone.
+    assert!(!opened.contains("ppt/slides/slide1.xml"));
+    assert!(!opened.contains("ppt/slides/_rels/slide1.xml.rels"));
+    assert!(!opened.contains("ppt/notesSlides/notesSlide1.xml"));
+    assert!(!opened.contains("ppt/notesSlides/_rels/notesSlide1.xml.rels"));
+    let types = parse_content_types(opened.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+    assert!(!types.overrides.contains_key("ppt/slides/slide1.xml"));
+    assert!(!types
+        .overrides
+        .contains_key("ppt/notesSlides/notesSlide1.xml"));
+
+    // Remaining slide's notesSlide, notesMaster, and shared media remain intact.
+    assert!(opened.contains("ppt/notesSlides/notesSlide2.xml"));
+    assert!(opened.contains("ppt/notesSlides/_rels/notesSlide2.xml.rels"));
+    assert!(types
+        .overrides
+        .contains_key("ppt/notesSlides/notesSlide2.xml"));
+    assert!(opened.contains("ppt/notesMasters/notesMaster1.xml"));
+    assert!(opened.contains("ppt/media/image1.bin"));
+}
+
+#[test]
+fn delete_slide_preserves_notes_slide_still_referenced_by_another_slide() {
+    let base = make_pptx(&[("Slide 1", "Body 1"), ("Slide 2", "Body 2")], b"shared");
+    let mut package = Package::open(&base).unwrap();
+    attach_notes_slide(
+        &mut package,
+        "ppt/slides/slide1.xml",
+        "ppt/notesSlides/notesSlide1.xml",
+        b"<p:notes>Shared Notes</p:notes>",
+        None,
+    );
+    // Malformed deck where slide2 also references notesSlide1.xml.
+    let slide2_rels_name = relationships_part_name("ppt/slides/slide2.xml");
+    let slide2_rels = modify_relationships(
+        package.part(&slide2_rels_name).unwrap(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &[Relationship {
+            id: "rId20".to_owned(),
+            relationship_type: format!("{R_NS}/notesSlide"),
+            target: "../notesSlides/notesSlide1.xml".to_owned(),
+            target_mode: None,
+        }],
+    )
+    .unwrap();
+    package.set_part(slide2_rels_name, slide2_rels);
+    let deck = package.finish().unwrap();
+
+    let deleted = edit(
+        request(deck, PresentationEditOperation::Delete { slide_index: 0 }),
+        None,
+    )
+    .unwrap();
+    let opened = Package::open(deleted.data.as_ref().unwrap()).unwrap();
+    assert!(!opened.contains("ppt/slides/slide1.xml"));
+    assert!(opened.contains("ppt/notesSlides/notesSlide1.xml"));
+    assert!(opened.contains("ppt/notesSlides/_rels/notesSlide1.xml.rels"));
+    let types = parse_content_types(opened.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+    assert!(types
+        .overrides
+        .contains_key("ppt/notesSlides/notesSlide1.xml"));
+}
