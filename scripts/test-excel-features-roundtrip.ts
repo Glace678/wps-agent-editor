@@ -555,7 +555,7 @@ async function assertStrictFormatAndCellValues() {
   // A normal workbook with a single off-screen value can have very few
   // stored cells but still exceed the editor's dense layout budget.
   const sparse = new ExcelJS.Workbook()
-  sparse.addWorksheet('Wide layout').getCell('XFD80').value = 'Off-screen note'
+  sparse.addWorksheet('Wide layout').getCell('XFD250').value = 'Off-screen note'
   await assert.rejects(xlsxBufferToSheets(new Uint8Array(await sparse.xlsx.writeBuffer()).buffer),
     /spreadsheet layout is too large/)
   const previousTimeZone = process.env.TZ

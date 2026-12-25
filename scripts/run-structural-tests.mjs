@@ -32,6 +32,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-format-picker-width.mjs',
   'test-excel-frame-scroll.mjs',
   'test-excel-live-resize.mjs',
+  'test-excel-render-budget.ts',
   'test-excel-style-roundtrip.ts',
   'test-excel-toolbar-selected-theme.mjs',
   'test-excel-toolbar-shortcuts.mjs',
