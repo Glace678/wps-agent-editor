@@ -19,7 +19,10 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -158,6 +161,13 @@ struct ConversationIndex {
     conversations: Vec<ConversationSummary>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationIndexRef<'a> {
+    version: u32,
+    conversations: &'a [ConversationSummary],
+}
+
 impl Default for ConversationIndex {
     fn default() -> Self {
         Self {
@@ -174,6 +184,13 @@ struct ConversationFile {
     conversation: ConversationRecord,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationFileRef<'a> {
+    version: u32,
+    conversation: &'a ConversationRecord,
+}
+
 #[derive(Clone)]
 pub struct ConversationStore {
     root: Arc<PathBuf>,
@@ -184,6 +201,10 @@ pub struct ConversationStore {
     /// Serializes the record + summary + index composite write so a concurrent
     /// save and delete cannot interleave and resurrect or desynchronize records.
     write_gate: Arc<Mutex<()>>,
+    /// Monotonically incremented under `write_gate` on every `save`, `delete`,
+    /// and `import_codex` commit so background reconciliation can detect
+    /// concurrent mutations without rescanning disk under `write_gate`.
+    write_epoch: Arc<AtomicU64>,
     notices: RecoveryNotices,
 }
 
@@ -239,9 +260,9 @@ impl ConversationStore {
             if index_was_quarantined || !index_matches_records {
                 atomic_write_json(
                     &index_path,
-                    &ConversationIndex {
+                    &ConversationIndexRef {
                         version: DATA_SCHEMA_VERSION,
-                        conversations: resolved.clone(),
+                        conversations: &resolved,
                     },
                 )?;
                 push_recovery_notice(
@@ -265,6 +286,7 @@ impl ConversationStore {
             summaries: Arc::new(RwLock::new(summaries)),
             import_gate: Arc::new(Mutex::new(())),
             write_gate: Arc::new(Mutex::new(())),
+            write_epoch: Arc::new(AtomicU64::new(0)),
             notices,
         };
         if can_fast_path {
@@ -278,32 +300,38 @@ impl ConversationStore {
         let _ = std::thread::Builder::new()
             .name("wae-conv-reconcile".to_owned())
             .spawn(move || {
-                // Scan outside the write gate first so normal saves/deletes are
-                // never stalled by cold disk reads; re-check under `write_gate`
-                // only if a mismatch is observed.
-                let Ok(scanned) = scan_conversation_records(&store.root, &store.notices) else {
+                // Scan outside `write_gate` so normal saves/deletes are never
+                // stalled by cold disk reads. Verify `write_epoch` under
+                // `write_gate` before committing, retrying outside the lock if
+                // a concurrent mutation raced with the scan.
+                const MAX_RETRIES: usize = 2;
+                for _ in 0..=MAX_RETRIES {
+                    let epoch_before = store.write_epoch.load(Ordering::Acquire);
+                    let Ok(scanned) = scan_conversation_records(&store.root, &store.notices) else {
+                        return;
+                    };
+                    if summaries_match(&store.summaries.read(), &scanned) {
+                        return;
+                    }
+                    let _gate = store.write_gate.lock();
+                    if store.write_epoch.load(Ordering::Acquire) != epoch_before {
+                        continue;
+                    }
+                    if summaries_match(&store.summaries.read(), &scanned) {
+                        return;
+                    }
+                    if atomic_write_json(
+                        &store.index_path,
+                        &ConversationIndexRef {
+                            version: DATA_SCHEMA_VERSION,
+                            conversations: &scanned,
+                        },
+                    )
+                    .is_ok()
+                    {
+                        let _old = std::mem::replace(&mut *store.summaries.write(), scanned);
+                    }
                     return;
-                };
-                if summaries_match(&store.summaries.read(), &scanned) {
-                    return;
-                }
-                let _gate = store.write_gate.lock();
-                let Ok(rescanned) = scan_conversation_records(&store.root, &store.notices) else {
-                    return;
-                };
-                if summaries_match(&store.summaries.read(), &rescanned) {
-                    return;
-                }
-                if atomic_write_json(
-                    &store.index_path,
-                    &ConversationIndex {
-                        version: DATA_SCHEMA_VERSION,
-                        conversations: rescanned.clone(),
-                    },
-                )
-                .is_ok()
-                {
-                    *store.summaries.write() = rescanned;
                 }
             });
     }
@@ -418,6 +446,7 @@ impl ConversationStore {
         };
         self.write_record(&record)?;
         self.upsert_summary(summary);
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
         self.write_index()?;
         Ok(record)
     }
@@ -444,25 +473,22 @@ impl ConversationStore {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut summaries = self.summaries.write();
-        let mut candidate = summaries.clone();
+        let mut candidate = self.summaries.read().clone();
         candidate.retain(|summary| summary.id != id);
         atomic_write_json(
             &self.index_path,
-            &ConversationIndex {
+            &ConversationIndexRef {
                 version: DATA_SCHEMA_VERSION,
-                conversations: candidate.clone(),
+                conversations: &candidate,
             },
         )?;
-        *summaries = candidate;
+        let _old = std::mem::replace(&mut *self.summaries.write(), candidate);
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
 
     pub fn import_codex(&self) -> AppResult<CodexImportResult> {
         let _import_gate = self.import_gate.lock();
-        // Reuse the same composite write lock as save/delete so imported records,
-        // summaries and the index cannot interleave with an in-flight mutation.
-        let _gate = self.write_gate.lock();
         let title_index = read_codex_title_index(&self.codex_home.join("session_index.jsonl"));
         let mut sources = Vec::new();
         collect_jsonl_files(&self.codex_home.join("sessions"), false, &mut sources)?;
@@ -483,6 +509,7 @@ impl ConversationStore {
             .iter()
             .map(|summary| (summary.id.clone(), summary.clone()))
             .collect::<HashMap<_, _>>();
+        let mut any_changed = false;
 
         for source in sources {
             let metadata = match fs::metadata(&source.path) {
@@ -516,8 +543,24 @@ impl ConversationStore {
                     record.summary.source_size = size;
                     record.summary.source_modified_at = modified_at;
                     record.summary.updated_at = modified_at.max(record.summary.created_at);
-                    let existed = known.contains_key(&record.summary.id);
+                    let was_known = known.contains_key(&record.summary.id);
                     let imported_message_count = record.messages.len();
+
+                    // Acquire `write_gate` only for the per-record commit so
+                    // concurrent `save()` calls are not blocked by directory
+                    // crawls or JSONL rollout parsing.
+                    let _gate = self.write_gate.lock();
+                    let existing_summary = self
+                        .summaries
+                        .read()
+                        .iter()
+                        .find(|summary| summary.id == record.summary.id)
+                        .cloned();
+                    let existed = existing_summary.is_some();
+                    if was_known && !existed {
+                        result.skipped += 1;
+                        continue;
+                    }
                     if existed {
                         if let Ok(existing_record) = self.get(&record.summary.id) {
                             let continuation = existing_record
@@ -535,6 +578,10 @@ impl ConversationStore {
                     }
                     record.summary.imported_message_count = imported_message_count;
                     record.summary.message_count = record.messages.len();
+                    if let Some(existing) = existing_summary.as_ref() {
+                        record.summary.updated_at =
+                            record.summary.updated_at.max(existing.updated_at);
+                    }
                     self.write_record(&record)?;
                     result.messages = result.messages.saturating_add(record.messages.len());
                     if existed {
@@ -543,22 +590,27 @@ impl ConversationStore {
                         result.imported += 1;
                     }
                     self.upsert_summary(record.summary);
+                    self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                    any_changed = true;
                 }
                 Err(error) => {
                     record_import_failure(&mut result, &source.path, &error.to_string());
                 }
             }
         }
-        self.write_index()?;
+        if any_changed {
+            let _gate = self.write_gate.lock();
+            self.write_index()?;
+        }
         Ok(result)
     }
 
     fn write_record(&self, record: &ConversationRecord) -> AppResult<()> {
         atomic_write_json(
             &self.record_path(&record.summary.id),
-            &ConversationFile {
+            &ConversationFileRef {
                 version: DATA_SCHEMA_VERSION,
-                conversation: record.clone(),
+                conversation: record,
             },
         )
     }
@@ -578,11 +630,12 @@ impl ConversationStore {
     }
 
     fn write_index(&self) -> AppResult<()> {
+        let snapshot = self.summaries.read().clone();
         atomic_write_json(
             &self.index_path,
-            &ConversationIndex {
+            &ConversationIndexRef {
                 version: DATA_SCHEMA_VERSION,
-                conversations: self.summaries.read().clone(),
+                conversations: &snapshot,
             },
         )
     }
@@ -683,3 +736,280 @@ fn system_time_millis(value: SystemTime) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn write_rollout_file(dir: &Path, id: &str, message_pairs: usize) -> PathBuf {
+        let path = dir.join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+        let mut body = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/work\",\"model_provider\":\"openai\"}}}}\n"
+        );
+        for index in 0..message_pairs {
+            body.push_str(&format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Question {id}-{index}\"}}}}\n"
+            ));
+            body.push_str(&format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"Answer {id}-{index}\"}}}}\n"
+            ));
+        }
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn list_remains_unblocked_during_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("data"), temp.path()).unwrap();
+        for index in 0..60 {
+            store
+                .save(ConversationSaveRequest {
+                    id: format!("conv-{index:04}"),
+                    title: Some(format!("Conversation {index}")),
+                    messages: vec![ConversationMessage {
+                        role: ChatRole::User,
+                        content: format!("hello {index}"),
+                        attachments: None,
+                        timestamp: Some(1_700_000_000_000 + index as u64),
+                    }],
+                })
+                .unwrap();
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_store = store.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            let mut latencies_ms = Vec::new();
+            while !reader_done.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                let _ = reader_store.list();
+                latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                std::thread::yield_now();
+            }
+            latencies_ms
+        });
+
+        for index in 0..10 {
+            assert!(store.delete(&format!("conv-{index:04}")).unwrap());
+        }
+        done.store(true, Ordering::Relaxed);
+
+        let mut latencies = reader.join().unwrap();
+        assert!(
+            latencies.len() >= 100,
+            "expected list() to make rapid concurrent progress during delete(), got only {} calls",
+            latencies.len()
+        );
+        latencies.sort_by(f64::total_cmp);
+        let p95_idx = ((latencies.len() as f64 - 1.0) * 0.95).round() as usize;
+        let p95_ms = latencies[p95_idx.min(latencies.len() - 1)];
+        assert!(
+            p95_ms < 5.0,
+            "expected concurrent list() p95 latency during delete() < 5ms, got {p95_ms:.4}ms"
+        );
+        assert_eq!(store.list().len(), 50);
+    }
+
+    #[test]
+    fn save_completes_while_import_codex_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+        for index in 0..40 {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 60);
+        }
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        let import_store = store.clone();
+        let import_handle = std::thread::spawn(move || {
+            let result = import_store.import_codex().unwrap();
+            (result, Instant::now())
+        });
+
+        // Allow import_codex to enter directory traversal / rollout parsing.
+        std::thread::sleep(Duration::from_millis(5));
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: "concurrent-save".into(),
+                title: Some("Saved during import".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "interleaved save".into(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+        let save_finished_at = Instant::now();
+
+        let (import_result, import_finished_at) = import_handle.join().unwrap();
+        assert_eq!(import_result.imported, 40);
+        assert!(
+            save_finished_at < import_finished_at,
+            "expected concurrent save() to finish before 40-file import_codex() completed"
+        );
+        assert_eq!(saved.summary.id, "concurrent-save");
+        assert_eq!(store.list().len(), 41);
+        assert_eq!(
+            store.get("concurrent-save").unwrap().messages[0].content,
+            "interleaved save"
+        );
+    }
+
+    #[test]
+    fn import_codex_preserves_continuation_messages_under_interleaved_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let target_id = "01a0508c-c581-73f1-80e2-000000000099";
+        let target_path = write_rollout_file(&sessions, target_id, 1);
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        let initial = store.import_codex().unwrap();
+        assert_eq!(initial.imported, 1);
+
+        // Add padding rollout files that sort before target_id so the second
+        // import_codex() is actively parsing while a concurrent save() appends
+        // a local continuation message to target_id.
+        for index in 0..20 {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 40);
+        }
+
+        // Update the target rollout on disk with an additional Codex message.
+        let mut updated_rollout = fs::read_to_string(&target_path).unwrap();
+        updated_rollout.push_str(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"New upstream turn\"}}\n",
+        );
+        fs::write(&target_path, updated_rollout).unwrap();
+
+        let mut local_messages = store.get(target_id).unwrap().messages;
+        local_messages.push(ConversationMessage {
+            role: ChatRole::User,
+            content: "Local continuation message".into(),
+            attachments: None,
+            timestamp: Some(1_700_000_000_999),
+        });
+
+        let import_store = store.clone();
+        let import_handle = std::thread::spawn(move || import_store.import_codex().unwrap());
+
+        store
+            .save(ConversationSaveRequest {
+                id: target_id.into(),
+                title: None,
+                messages: local_messages,
+            })
+            .unwrap();
+
+        let second = import_handle.join().unwrap();
+        assert_eq!(second.imported, 20);
+        assert_eq!(second.updated, 1);
+
+        let merged = store.get(target_id).unwrap();
+        assert_eq!(merged.summary.imported_message_count, 3);
+        assert_eq!(merged.summary.message_count, 4);
+        assert_eq!(merged.messages.len(), 4);
+        assert_eq!(merged.messages[2].content, "New upstream turn");
+        assert_eq!(merged.messages[3].content, "Local continuation message");
+    }
+
+    #[test]
+    fn write_record_and_index_ref_match_owned_json_exactly() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("data"), temp.path()).unwrap();
+
+        let summary = ConversationSummary {
+            id: "parity-check-1".into(),
+            title: "Parity Title".into(),
+            source: ConversationSource::Codex,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_001_000,
+            message_count: 2,
+            imported_message_count: 1,
+            source_thread_id: Some("thread-1".into()),
+            project_path: Some("/workspace".into()),
+            original_provider: Some("openai".into()),
+            original_model: Some("gpt-5".into()),
+            archived: true,
+            source_size: 4096,
+            source_modified_at: 1_700_000_000_500,
+        };
+        let record = ConversationRecord {
+            summary: summary.clone(),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Hello".into(),
+                    attachments: Some(vec![ConversationAttachment {
+                        name: "doc.docx".into(),
+                        path: "doc.docx".into(),
+                    }]),
+                    timestamp: Some(1_700_000_000_100),
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "World".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+            ],
+        };
+
+        let owned_file_json = serde_json::to_vec_pretty(&ConversationFile {
+            version: DATA_SCHEMA_VERSION,
+            conversation: record.clone(),
+        })
+        .unwrap();
+        let ref_file_json = serde_json::to_vec_pretty(&ConversationFileRef {
+            version: DATA_SCHEMA_VERSION,
+            conversation: &record,
+        })
+        .unwrap();
+        assert_eq!(owned_file_json, ref_file_json);
+
+        let summaries = vec![summary];
+        let owned_index_json = serde_json::to_vec_pretty(&ConversationIndex {
+            version: DATA_SCHEMA_VERSION,
+            conversations: summaries.clone(),
+        })
+        .unwrap();
+        let ref_index_json = serde_json::to_vec_pretty(&ConversationIndexRef {
+            version: DATA_SCHEMA_VERSION,
+            conversations: &summaries,
+        })
+        .unwrap();
+        assert_eq!(owned_index_json, ref_index_json);
+
+        store.write_record(&record).unwrap();
+        let on_disk = fs::read(store.record_path(&record.summary.id)).unwrap();
+        let mut expected_on_disk = owned_file_json;
+        expected_on_disk.push(b'\n');
+        assert_eq!(on_disk, expected_on_disk);
+
+        let loaded = store.get(&record.summary.id).unwrap();
+        assert_eq!(loaded.summary.id, record.summary.id);
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0].content, "Hello");
+    }
+}
