@@ -57,6 +57,11 @@ use events::*;
 /// consume them; beyond this depth they are dropped (counted on the run)
 /// rather than growing the host's memory without bound (wps_02 D-6).
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+/// Outbound channel slots reserved for non-stream lifecycle/control events so
+/// `agent-stream` bursts drop excess deltas instead of triggering
+/// `EVENT_BACKPRESSURE` on critical events like `agent-message` and
+/// `agent-complete`.
+const CONTROL_EVENT_RESERVE: usize = 16;
 const MAX_MESSAGES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 128 * 1024;
 const MAX_REQUEST_CHARS: usize = 512 * 1024;
@@ -216,35 +221,51 @@ impl AgentRuntime {
     }
 
     pub fn cancel_run(&self, run_id: &str, window: &WebviewWindow) -> AppResult<bool> {
+        self.cancel_run_with_emitter(run_id, window.label(), || {
+            window
+                .emit("lw:agent-cancel", json!({ "runId": run_id }))
+                .map_err(AppError::from)
+        })
+    }
+
+    fn cancel_run_with_emitter<F>(
+        &self,
+        run_id: &str,
+        window_label: &str,
+        emit_cancel: F,
+    ) -> AppResult<bool>
+    where
+        F: FnOnce() -> AppResult<()>,
+    {
         let run = self.active_runs.lock().get(run_id).cloned();
         let Some(run) = run else {
             return Ok(false);
         };
-        if run.window_label != window.label() {
+        if run.window_label != window_label {
             return Err(AppError::denied(
                 "An Agent run can only be cancelled by its owning window",
             ));
         }
         run.cancellation.cancel();
 
-        let pending_ids = self
-            .pending_documents
-            .lock()
-            .iter()
-            .filter_map(|(request_id, pending)| {
-                (pending.run_id == run_id && pending.window_label == window.label())
-                    .then_some(request_id.clone())
-            })
-            .collect::<Vec<_>>();
-        let mut pending = self.pending_documents.lock();
-        for request_id in pending_ids {
-            if let Some(command) = pending.remove(&request_id) {
-                let _ = command.sender.send(Err(provider::cancelled_error()));
-            }
+        let pending = {
+            let mut commands = self.pending_documents.lock();
+            let request_ids = commands
+                .iter()
+                .filter_map(|(request_id, pending)| {
+                    (pending.run_id == run_id && pending.window_label == window_label)
+                        .then_some(request_id.clone())
+                })
+                .collect::<Vec<_>>();
+            request_ids
+                .into_iter()
+                .filter_map(|request_id| commands.remove(&request_id))
+                .collect::<Vec<_>>()
+        };
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
         }
-        window
-            .emit("lw:agent-cancel", json!({ "runId": run_id }))
-            .map_err(AppError::from)?;
+        emit_cancel()?;
         Ok(true)
     }
 
@@ -344,6 +365,14 @@ impl AgentRuntime {
     }
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
+        self.emit_event_for_window(window.label(), event)
+    }
+
+    fn emit_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
         let run = self
             .active_runs
             .lock()
@@ -355,10 +384,26 @@ impl AgentRuntime {
                     "The Agent run is no longer active",
                 )
             })?;
-        if run.window_label != window.label() {
+        if run.window_label != window_label {
             return Err(AppError::denied(
                 "Agent events can only be sent to the run's owning window",
             ));
+        }
+        if event.event_type == "agent-stream" {
+            if run.outbound.is_closed() {
+                return Err(AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                ));
+            }
+            if run.outbound.capacity() <= CONTROL_EVENT_RESERVE {
+                // Keep CONTROL_EVENT_RESERVE slots open for lifecycle/control
+                // events when the renderer falls behind on stream deltas.
+                let length = event.content.as_ref().map_or(0, |content| content.len());
+                run.dropped_stream_chars
+                    .fetch_add(length, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
         }
         let mut outbound = event.clone();
         outbound.window_label = run.window_label;
@@ -425,3 +470,170 @@ pub struct AgentChatInput<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod runtime_regression_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn insert_stalled_run(
+        runtime: &AgentRuntime,
+        run_id: &str,
+        window_label: &str,
+    ) -> (
+        mpsc::Receiver<AgentCollaborationEvent>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        CancellationToken,
+    ) {
+        let (outbound, receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        let dropped_stream_chars = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancellation = CancellationToken::new();
+        runtime.active_runs.lock().insert(
+            run_id.to_owned(),
+            ActiveRun {
+                window_label: window_label.to_owned(),
+                cancellation: cancellation.clone(),
+                outbound,
+                dropped_stream_chars: dropped_stream_chars.clone(),
+            },
+        );
+        (receiver, dropped_stream_chars, cancellation)
+    }
+
+    #[test]
+    fn stream_burst_preserves_control_event_headroom() {
+        let runtime = AgentRuntime::default();
+        let (mut receiver, dropped_stream_chars, _cancellation) =
+            insert_stalled_run(&runtime, "run-burst", "main");
+
+        for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+            let mut stream = AgentCollaborationEvent::new("run-burst", "agent-stream");
+            stream.content = Some("abc".to_owned());
+            runtime.emit_event_for_window("main", &stream).unwrap();
+        }
+
+        // 48 stream frames queued; 16 excess frames dropped (16 * 3 = 48 bytes).
+        assert_eq!(dropped_stream_chars.load(Ordering::Relaxed), 48);
+
+        let message = AgentCollaborationEvent::new("run-burst", "agent-message");
+        let complete = AgentCollaborationEvent::new("run-burst", "agent-complete");
+        runtime.emit_event_for_window("main", &message).unwrap();
+        runtime.emit_event_for_window("main", &complete).unwrap();
+
+        let mut drained = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            drained.push(event.event_type);
+        }
+        assert_eq!(
+            drained.len(),
+            OUTBOUND_QUEUE_CAPACITY - CONTROL_EVENT_RESERVE + 2
+        );
+        assert_eq!(drained[drained.len() - 2], "agent-message");
+        assert_eq!(drained[drained.len() - 1], "agent-complete");
+    }
+
+    #[test]
+    fn closed_channel_returns_expired_for_stream_events() {
+        let runtime = AgentRuntime::default();
+        let (receiver, dropped_stream_chars, _cancellation) =
+            insert_stalled_run(&runtime, "run-closed", "main");
+        drop(receiver);
+
+        let mut stream = AgentCollaborationEvent::new("run-closed", "agent-stream");
+        stream.content = Some("delta".to_owned());
+        let err = runtime.emit_event_for_window("main", &stream).unwrap_err();
+        assert_eq!(err.code, codes::AGENT_RUN_EXPIRED);
+        assert_eq!(dropped_stream_chars.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn control_events_still_backpressure_when_reserve_exhausted() {
+        let runtime = AgentRuntime::default();
+        let (_receiver, _dropped_stream_chars, _cancellation) =
+            insert_stalled_run(&runtime, "run-full-control", "main");
+
+        for _ in 0..OUTBOUND_QUEUE_CAPACITY {
+            let mut stream = AgentCollaborationEvent::new("run-full-control", "agent-stream");
+            stream.content = Some("x".to_owned());
+            runtime.emit_event_for_window("main", &stream).unwrap();
+        }
+
+        for _ in 0..CONTROL_EVENT_RESERVE {
+            let control = AgentCollaborationEvent::new("run-full-control", "agent-message");
+            runtime.emit_event_for_window("main", &control).unwrap();
+        }
+
+        let overflow = AgentCollaborationEvent::new("run-full-control", "agent-complete");
+        let err = runtime
+            .emit_event_for_window("main", &overflow)
+            .unwrap_err();
+        assert_eq!(err.code, codes::EVENT_BACKPRESSURE);
+    }
+
+    #[tokio::test]
+    async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let (_receiver, _dropped, cancellation) =
+            insert_stalled_run(&runtime, "run-cancel", "main");
+
+        let (tx_target, rx_target) = oneshot::channel();
+        let (tx_other, mut rx_other) = oneshot::channel();
+        {
+            let mut pending = runtime.pending_documents.lock();
+            pending.insert(
+                "req-target".to_owned(),
+                PendingDocumentCommand {
+                    run_id: "run-cancel".to_owned(),
+                    window_label: "main".to_owned(),
+                    sender: tx_target,
+                },
+            );
+            pending.insert(
+                "req-other".to_owned(),
+                PendingDocumentCommand {
+                    run_id: "run-other".to_owned(),
+                    window_label: "main".to_owned(),
+                    sender: tx_other,
+                },
+            );
+        }
+
+        let notify_lock_free = Arc::new(AtomicBool::new(false));
+        let runtime_for_notify = runtime.clone();
+        let notify_flag = notify_lock_free.clone();
+        let waiter = tokio::spawn(async move {
+            let result = rx_target
+                .await
+                .expect("oneshot should receive cancellation");
+            assert!(result.is_err());
+            notify_flag.store(
+                runtime_for_notify.pending_documents.try_lock().is_some(),
+                Ordering::SeqCst,
+            );
+        });
+
+        let mut emit_lock_free = false;
+        let cancelled = runtime
+            .cancel_run_with_emitter("run-cancel", "main", || {
+                emit_lock_free = runtime.pending_documents.try_lock().is_some();
+                Ok(())
+            })
+            .unwrap();
+
+        waiter.await.unwrap();
+
+        assert!(cancelled);
+        assert!(cancellation.is_cancelled());
+        assert!(
+            emit_lock_free,
+            "pending_documents lock must not be held during cancel emit"
+        );
+        assert!(
+            notify_lock_free.load(Ordering::SeqCst),
+            "pending_documents lock must not be held during cancellation notification"
+        );
+        assert!(runtime.pending_documents.lock().contains_key("req-other"));
+        assert!(!runtime.pending_documents.lock().contains_key("req-target"));
+        assert!(rx_other.try_recv().is_err());
+    }
+}
