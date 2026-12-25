@@ -80,71 +80,164 @@ async function boundedMap<T, R>(
   return results
 }
 
+export const DEFAULT_SLIDE_XML_CACHE_CAPACITY = 16
+
+export class SlideXmlLruCache {
+  private readonly entries = new Map<number, string>()
+
+  constructor(private readonly maxEntries: number = DEFAULT_SLIDE_XML_CACHE_CAPACITY) {}
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  get capacity(): number {
+    return this.maxEntries
+  }
+
+  has(slideIndex: number): boolean {
+    return this.entries.has(slideIndex)
+  }
+
+  get(slideIndex: number): string | undefined {
+    const value = this.entries.get(slideIndex)
+    if (value === undefined) return undefined
+    this.entries.delete(slideIndex)
+    this.entries.set(slideIndex, value)
+    return value
+  }
+
+  set(slideIndex: number, xml: string): void {
+    if (this.maxEntries <= 0 || !xml) return
+    if (this.entries.has(slideIndex)) {
+      this.entries.delete(slideIndex)
+    }
+    this.entries.set(slideIndex, xml)
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value
+      if (oldestKey === undefined) break
+      this.entries.delete(oldestKey)
+    }
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+}
+
+export class PresentationArchiveReader {
+  private zip: JSZip | null
+  private slidePaths: readonly string[]
+  private disposed = false
+
+  private constructor(zip: JSZip, slidePaths: readonly string[]) {
+    this.zip = zip
+    this.slidePaths = slidePaths
+  }
+
+  static async open(input: ArrayBuffer): Promise<PresentationArchiveReader | null> {
+    // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
+    if (input.byteLength > MAX_PPTX_INPUT_BYTES) return null
+    const zip = await JSZip.loadAsync(input)
+    if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) return null
+    const presentationEntry = zip.file('ppt/presentation.xml')
+    const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
+    if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') return null
+
+    const [presentationXml, relationshipsXml] = await Promise.all([
+      presentationEntry.async('string'),
+      relationshipsEntry.async('string'),
+    ])
+    const parser = new DOMParser()
+    const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
+    const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
+    if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
+      return null
+    }
+
+    const relationshipTargets = new Map<string, string>()
+    for (const relationship of allElements(relationshipsDocument).filter(
+      (element) => element.localName === 'Relationship',
+    )) {
+      const id = relationship.getAttribute('Id')
+      const target = relationship.getAttribute('Target')
+      if (id && target) relationshipTargets.set(id, target)
+    }
+
+    const orderedPaths = allElements(presentationDocument)
+      .filter((element) => element.localName === 'sldId')
+      .map((element) => (
+        element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
+        || element.getAttribute('r:id')
+        || Array.from(element.attributes).find(
+          (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
+        )?.value
+        || null
+      ))
+      .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
+      .filter((target): target is string => Boolean(target))
+      .map((target) => normalizeZipPath('ppt', target))
+
+    const paths = orderedPaths.length > 0
+      ? orderedPaths
+      : Object.keys(zip.files)
+        .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+        .sort((left, right) => {
+          const leftNumber = Number(left.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
+          const rightNumber = Number(right.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
+          return leftNumber - rightNumber
+        })
+    return new PresentationArchiveReader(zip, paths.slice(0, MAX_PPTX_SLIDES))
+  }
+
+  get slideCount(): number {
+    return this.slidePaths.length
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
+  async readSlideXml(slideIndex: number): Promise<string> {
+    if (this.disposed || !this.zip) return ''
+    if (slideIndex < 0 || slideIndex >= this.slidePaths.length) return ''
+    const slidePath = this.slidePaths[slideIndex]
+    if (!slidePath) return ''
+    const entry = this.zip.file(slidePath)
+    if (!entry) return ''
+    const text = await entry.async('string')
+    if (this.disposed) return ''
+    // Per-slide decompressed size cap.
+    return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+  }
+
+  async readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]> {
+    if (this.disposed || !this.zip) return []
+    const requested = slideIndexes ? new Set(slideIndexes) : null
+    return boundedMap(this.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (_slidePath, index) => {
+      if (requested && !requested.has(index)) return ''
+      return this.readSlideXml(index)
+    })
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.zip = null
+    this.slidePaths = []
+  }
+}
+
 export async function extractPresentationSlideXml(
   input: ArrayBuffer,
   slideIndexes?: readonly number[],
 ): Promise<string[]> {
-  // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
-  if (input.byteLength > MAX_PPTX_INPUT_BYTES) return []
-  const zip = await JSZip.loadAsync(input)
-  if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) return []
-  const presentationEntry = zip.file('ppt/presentation.xml')
-  const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
-  if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') return []
-
-  const [presentationXml, relationshipsXml] = await Promise.all([
-    presentationEntry.async('string'),
-    relationshipsEntry.async('string'),
-  ])
-  const parser = new DOMParser()
-  const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
-  const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
-  if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
-    return []
+  const reader = await PresentationArchiveReader.open(input)
+  if (!reader) return []
+  try {
+    return await reader.readSlideXmlBatch(slideIndexes)
+  } finally {
+    reader.dispose()
   }
-
-  const relationshipTargets = new Map<string, string>()
-  for (const relationship of allElements(relationshipsDocument).filter(
-    (element) => element.localName === 'Relationship',
-  )) {
-    const id = relationship.getAttribute('Id')
-    const target = relationship.getAttribute('Target')
-    if (id && target) relationshipTargets.set(id, target)
-  }
-
-  const orderedPaths = allElements(presentationDocument)
-    .filter((element) => element.localName === 'sldId')
-    .map((element) => (
-      element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
-      || element.getAttribute('r:id')
-      || Array.from(element.attributes).find(
-        (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
-      )?.value
-      || null
-    ))
-    .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
-    .filter((target): target is string => Boolean(target))
-    .map((target) => normalizeZipPath('ppt', target))
-
-  const paths = orderedPaths.length > 0
-    ? orderedPaths
-    : Object.keys(zip.files)
-      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-      .sort((left, right) => {
-        const leftNumber = Number(left.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
-        const rightNumber = Number(right.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
-        return leftNumber - rightNumber
-      })
-  const requested = slideIndexes ? new Set(slideIndexes) : null
-  const limitedPaths = paths.slice(0, MAX_PPTX_SLIDES)
-  return boundedMap(limitedPaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
-    if (requested && !requested.has(index)) return ''
-    const entry = zip.file(slidePath)
-    if (!entry) return ''
-    const text = await entry.async('string')
-    // Per-slide decompressed size cap.
-    return text.length > MAX_SLIDE_XML_BYTES ? '' : text
-  })
 }
 
 const ANIMATION_CLASSES = [

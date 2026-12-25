@@ -219,17 +219,26 @@ export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> 
   return wordBuffer
 }
 
-export async function readPresentationBuffer(filePath: string): Promise<PresentationFileBuffer> {
+export interface ReadPresentationBufferOptions {
+  /** Store a cached entry in preparedFileCache. Defaults to true. */
+  cache?: boolean
+}
+
+export async function readPresentationBuffer(
+  filePath: string,
+  options?: ReadPresentationBufferOptions,
+): Promise<PresentationFileBuffer> {
+  const shouldCache = options?.cache !== false
   const key = preparedCacheKey('presentation', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<PresentationFileBuffer>(key, stat)
     if (cached) {
-      return { ...cached, buffer: cached.buffer.slice(0) }
+      return { ...cached }
     }
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statPromise = shouldCache ? tryStatFile(filePath) : null
   const result = await desktopApi.documents.preparePresentation(filePath)
   const buffer = toArrayBuffer(result.data)
   const presentationBuffer: PresentationFileBuffer = {
@@ -238,12 +247,11 @@ export async function readPresentationBuffer(filePath: string): Promise<Presenta
     converter: result.converter,
     normalizedWmfCount: result.normalizedWmfCount,
   }
-  const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
-      ...presentationBuffer,
-      buffer: buffer.slice(0),
-    })
+  if (shouldCache && statPromise) {
+    const stat = await statPromise
+    if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+      putPreparedEntry(key, filePath, stat, buffer.byteLength, presentationBuffer)
+    }
   }
   return presentationBuffer
 }
@@ -257,7 +265,8 @@ export async function prepareCurrentPresentation(
   filePath: string,
   signal: AbortSignal,
   publish: (buffer: ArrayBuffer, path: string) => void,
-  read: (path: string) => Promise<Pick<PresentationFileBuffer, 'buffer'>> = readPresentationBuffer,
+  read: (path: string) => Promise<Pick<PresentationFileBuffer, 'buffer'>> = (path) =>
+    readPresentationBuffer(path, { cache: false }),
 ): Promise<ArrayBuffer | null> {
   if (signal.aborted) return null
   const { buffer } = await read(filePath)

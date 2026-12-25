@@ -5,7 +5,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { saveFileBuffer } from '../utils/file-io'
+import { readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 
 interface Actions {
@@ -37,16 +37,23 @@ export function usePresentationFileActions({
     setEditError('')
   }, [file])
 
+  const ensureFileBytes = useCallback(async () => {
+    if (file.bytes) return
+    const { buffer } = await readPresentationBuffer(file.path, { cache: false })
+    if (!file.bytes) file.bytes = buffer
+  }, [file])
+
   useEffect(() => {
     onRegisterSave?.(async () => {
       await beforeSaveRef?.current?.()
+      await ensureFileBytes()
       await file.save(selectSaveTarget, saveFileBuffer, (target) => {
         onSaveSuccess?.()
         if (!isSamePath(target, file.path)) setCurrentFile(target)
       })
     })
     return () => onRegisterSave?.(null)
-  }, [beforeSaveRef, file, onRegisterSave, onSaveSuccess, setCurrentFile])
+  }, [beforeSaveRef, ensureFileBytes, file, onRegisterSave, onSaveSuccess, setCurrentFile])
 
   const describeEditError = useCallback((error: unknown) => {
     const { code, message } = AppError.from(error)
@@ -62,6 +69,7 @@ export function usePresentationFileActions({
   ): Promise<PresentationEditResult | null> => {
     setEditError('')
     try {
+      await ensureFileBytes()
       return await file.edit(operation, (request) => desktopApi.documents.editPresentation(request), (result) => {
         adoptEditedSlide(result.currentSlideIndex, result.slideCount)
         contentChanged()
@@ -72,7 +80,7 @@ export function usePresentationFileActions({
       setEditError(describeEditError(error))
       return null
     }
-  }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
+  }, [adoptEditedSlide, contentChanged, describeEditError, ensureFileBytes, file, onDirty])
 
   return { editBusy, editError, setEditError, executeEditOperation }
 }

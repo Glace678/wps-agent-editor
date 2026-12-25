@@ -24,6 +24,11 @@ export function PresentationToolbarTooltip({ label, children }: { label: string;
   )
 }
 
+export type SlideThumbnailVisibilityObserver = (
+  element: Element,
+  onVisibilityChange: (visible: boolean) => void,
+) => () => void
+
 export function SlideThumbnail({
   viewer,
   index,
@@ -31,6 +36,8 @@ export function SlideThumbnail({
   label,
   aspectRatio,
   onSelect,
+  observeVisibility,
+  virtualized = true,
 }: {
   viewer: PptxViewer
   index: number
@@ -38,6 +45,8 @@ export function SlideThumbnail({
   label: string
   aspectRatio: number
   onSelect: (index: number) => void
+  observeVisibility?: SlideThumbnailVisibilityObserver
+  virtualized?: boolean
 }) {
   const itemRef = useRef<HTMLButtonElement>(null)
   const hostRef = useRef<HTMLDivElement>(null)
@@ -49,46 +58,54 @@ export function SlideThumbnail({
     const host = hostRef.current
     if (!item || !host) return
 
+    let disposed = false
     const dispose = () => {
       handleRef.current?.dispose()
       handleRef.current = null
       host.replaceChildren()
     }
     const render = () => {
-      if (handleRef.current) return
+      if (disposed || handleRef.current) return
       setRenderFailed(false)
       const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
       if (!handle) {
-        setRenderFailed(true)
+        if (!disposed) setRenderFailed(true)
         return
       }
       handleRef.current = handle
       void handle.ready
-        .then(() => normalizeRenderedPresentationSpaces(host))
-        .catch(() => setRenderFailed(true))
+        .then(() => {
+          if (disposed || handleRef.current !== handle) return
+          normalizeRenderedPresentationSpaces(host)
+        })
+        .catch(() => {
+          if (disposed || handleRef.current !== handle) return
+          setRenderFailed(true)
+        })
     }
 
-    if (typeof IntersectionObserver === 'undefined') {
-      render()
-      return dispose
+    if (observeVisibility) {
+      const unobserve = observeVisibility(item, (visible) => {
+        if (visible) render()
+        else dispose()
+      })
+      return () => {
+        disposed = true
+        unobserve()
+        dispose()
+      }
     }
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) render()
-      },
-      { root: null, rootMargin: '500px 0px' },
-    )
-    observer.observe(item)
+    render()
     return () => {
-      observer.disconnect()
+      disposed = true
       dispose()
     }
-  }, [aspectRatio, index, viewer])
+  }, [aspectRatio, index, observeVisibility, viewer])
 
   useEffect(() => {
-    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [active])
+    if (!virtualized && active) itemRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [active, virtualized])
 
   return (
     <button
