@@ -6,7 +6,7 @@ import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigatio
 import { useFileSessionStore } from '@/stores/file-session.store'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
@@ -77,6 +77,111 @@ function createTab(path: string): TabItem {
     kind: getDocKind(path),
     dirty: false,
   }
+}
+
+interface ScrollOffset {
+  scrollTop: number
+  scrollLeft: number
+}
+
+const PRIMARY_SCROLL_SELECTORS = [
+  '.super-editor-container.contained',
+  '.super-editor-container',
+  '.presentation-stage',
+  '.notepad-markdown-preview',
+  '.monaco-scrollable-element',
+] as const
+
+const PRIMARY_FOCUS_SELECTORS = [
+  '[contenteditable="true"]',
+  'textarea',
+  '[role="textbox"]',
+] as const
+
+function isElementVisible(element: HTMLElement): boolean {
+  if (element.hidden || element.getAttribute('aria-hidden') === 'true') return false
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : element.style
+  if (style.display === 'none' || style.visibility === 'hidden') return false
+  return true
+}
+
+function hasScrollableOverflow(element: HTMLElement): boolean {
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(element) : element.style
+  const oy = style.overflowY || style.overflow
+  const ox = style.overflowX || style.overflow
+  return (
+    oy === 'auto' || oy === 'scroll' || oy === 'overlay' ||
+    ox === 'auto' || ox === 'scroll' || ox === 'overlay'
+  )
+}
+
+function findPrimaryScrollContainer(host: HTMLElement | null): HTMLElement | null {
+  if (!host) return null
+  for (const selector of PRIMARY_SCROLL_SELECTORS) {
+    const match = host.querySelector<HTMLElement>(selector)
+    if (match && isElementVisible(match)) return match
+  }
+
+  let scrolledCandidate: HTMLElement | null = null
+  let scrolledAmount = -1
+  let overflowRangeCandidate: HTMLElement | null = null
+  let overflowRangeScore = -1
+  let scrollableStyleCandidate: HTMLElement | null = null
+
+  const descendants = host.querySelectorAll<HTMLElement>('*')
+  for (const el of descendants) {
+    if (!isElementVisible(el)) continue
+    if (el.classList.contains('inputarea')) continue
+    if (el.getAttribute('role') === 'toolbar') continue
+
+    if (el.scrollTop > 0 || el.scrollLeft > 0) {
+      const amount = el.scrollTop + el.scrollLeft
+      if (amount > scrolledAmount) {
+        scrolledAmount = amount
+        scrolledCandidate = el
+      }
+      continue
+    }
+
+    const scrollable = hasScrollableOverflow(el) || el.tagName === 'TEXTAREA'
+    if (!scrollable) continue
+
+    const range = Math.max(0, el.scrollHeight - el.clientHeight) + Math.max(0, el.scrollWidth - el.clientWidth)
+    if (range > 0 && range > overflowRangeScore) {
+      overflowRangeScore = range
+      overflowRangeCandidate = el
+    } else if (!scrollableStyleCandidate) {
+      scrollableStyleCandidate = el
+    }
+  }
+
+  return scrolledCandidate ?? overflowRangeCandidate ?? scrollableStyleCandidate
+}
+
+function isNativelyFocusable(element: HTMLElement): boolean {
+  const tag = element.tagName
+  return (
+    element.isContentEditable ||
+    element.getAttribute('contenteditable') === 'true' ||
+    tag === 'TEXTAREA' ||
+    tag === 'INPUT' ||
+    tag === 'SELECT' ||
+    tag === 'BUTTON' ||
+    element.hasAttribute('tabindex')
+  )
+}
+
+function findPrimaryFocusableElement(host: HTMLElement | null): HTMLElement | null {
+  if (!host) return null
+  for (const selector of PRIMARY_FOCUS_SELECTORS) {
+    const matches = host.querySelectorAll<HTMLElement>(selector)
+    for (const match of matches) {
+      if (!isElementVisible(match)) continue
+      if ('disabled' in match && (match as HTMLTextAreaElement).disabled) continue
+      return match
+    }
+  }
+  return findPrimaryScrollContainer(host)
 }
 
 /**
@@ -184,6 +289,13 @@ export function LightweightDocumentEditor() {
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
+  const editorHostRef = useRef<HTMLDivElement>(null)
+  const scrollPositionsRef = useRef(new Map<string, ScrollOffset>())
+  const restoreFrameRef = useRef<number | null>(null)
+  const pendingRestorePathRef = useRef<string | null>(null)
+  const previousFileRef = useRef<string | null>(currentFile)
+  const isMountedRef = useRef(true)
+  const hasBlockingModalRef = useRef(false)
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
   const [tabs, setTabs] = useState<TabItem[]>([])
@@ -195,6 +307,74 @@ export function LightweightDocumentEditor() {
   const sessionReadyToPersistRef = useRef(false)
   sessionReadyToPersistRef.current = sessionReadyToPersist
 
+  const cancelPendingRestore = useCallback(() => {
+    if (restoreFrameRef.current !== null) {
+      cancelAnimationFrame(restoreFrameRef.current)
+      restoreFrameRef.current = null
+    }
+  }, [])
+
+  const snapshotScrollForPath = useCallback((path: string | null) => {
+    if (!path) return
+    const container = findPrimaryScrollContainer(editorHostRef.current)
+    if (!container) return
+    const key = pathKey(path)
+    const scrollTop = container.scrollTop
+    const scrollLeft = container.scrollLeft
+    if (
+      pendingRestorePathRef.current === key
+      && scrollTop === 0
+      && scrollLeft === 0
+      && scrollPositionsRef.current.has(key)
+    ) {
+      return
+    }
+    scrollPositionsRef.current.set(key, { scrollTop, scrollLeft })
+  }, [])
+
+  const scheduleRestore = useCallback(
+    (targetPath: string, options?: { resetIfMissing?: boolean }) => {
+      cancelPendingRestore()
+      const targetKey = pathKey(targetPath)
+      pendingRestorePathRef.current = targetKey
+      if (hasBlockingModalRef.current) return
+      restoreFrameRef.current = requestAnimationFrame(() => {
+        restoreFrameRef.current = null
+        if (!isMountedRef.current) return
+        const activePath = useEditorStore.getState().currentFile
+        if (!activePath || !sameDocumentPath(activePath, targetPath)) return
+        if (pendingRestorePathRef.current === targetKey) {
+          pendingRestorePathRef.current = null
+        }
+
+        const host = editorHostRef.current
+        if (!host) return
+
+        const saved = scrollPositionsRef.current.get(targetKey)
+        const scrollContainer = findPrimaryScrollContainer(host)
+        if (scrollContainer) {
+          if (saved) {
+            scrollContainer.scrollTop = saved.scrollTop
+            scrollContainer.scrollLeft = saved.scrollLeft
+          } else if (options?.resetIfMissing) {
+            scrollContainer.scrollTop = 0
+            scrollContainer.scrollLeft = 0
+          }
+        }
+
+        if (hasBlockingModalRef.current) return
+        const focusTarget = findPrimaryFocusableElement(host)
+        if (focusTarget) {
+          if (!isNativelyFocusable(focusTarget)) {
+            focusTarget.setAttribute('tabindex', '-1')
+          }
+          focusTarget.focus({ preventScroll: true })
+        }
+      })
+    },
+    [cancelPendingRestore],
+  )
+
   const activateTab = useCallback((tabId: string) => {
     activeTabIdRef.current = tabId
     setActiveTabId(tabId)
@@ -203,9 +383,15 @@ export function LightweightDocumentEditor() {
   const switchTab = useCallback(
     (tabId: string) => {
       const tab = tabsRef.current.find((t) => t.id === tabId)
-      if (tab) setCurrentFile(tab.path, tab.name)
+      if (!tab) return
+      const activePath = useEditorStore.getState().currentFile
+      if (activePath && !sameDocumentPath(activePath, tab.path)) {
+        snapshotScrollForPath(activePath)
+        cancelPendingRestore()
+      }
+      setCurrentFile(tab.path, tab.name)
     },
-    [setCurrentFile],
+    [cancelPendingRestore, setCurrentFile, snapshotScrollForPath],
   )
 
   const switchTabByOffset = useCallback(
@@ -215,9 +401,16 @@ export function LightweightDocumentEditor() {
       const currentIndex = list.findIndex((tab) => tab.id === activeTabId)
       const nextIndex = tabIndexByOffset(list.length, currentIndex, offset)
       const next = list[nextIndex]
-      if (next) switchTab(next.id)
+      if (next) {
+        const activePath = useEditorStore.getState().currentFile
+        if (activePath && !sameDocumentPath(activePath, next.path)) {
+          snapshotScrollForPath(activePath)
+          cancelPendingRestore()
+        }
+        switchTab(next.id)
+      }
     },
-    [activeTabId, switchTab],
+    [activeTabId, cancelPendingRestore, snapshotScrollForPath, switchTab],
   )
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -248,6 +441,38 @@ export function LightweightDocumentEditor() {
   const guardResolveRef = useRef<((choice: GuardChoice) => void) | null>(null)
   const guardDiscardedRef = useRef(new Map<string, number>())
 
+  const hasBlockingModal = Boolean(
+    savePromptTab || navigationPrompt || guardPromptTab || shortcutSettingsOpen,
+  )
+  hasBlockingModalRef.current = hasBlockingModal
+
+  useEffect(() => {
+    if (hasBlockingModal) {
+      cancelPendingRestore()
+    }
+  }, [cancelPendingRestore, hasBlockingModal])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      cancelPendingRestore()
+    }
+  }, [cancelPendingRestore])
+
+  useEffect(() => {
+    return useEditorStore.subscribe((state, prevState) => {
+      const prevFile = prevState.currentFile
+      const nextFile = state.currentFile
+      if (prevFile === nextFile) return
+      if (prevFile && nextFile && sameDocumentPath(prevFile, nextFile)) return
+      if (prevFile && tabsRef.current.some((tab) => sameDocumentPath(tab.path, prevFile))) {
+        snapshotScrollForPath(prevFile)
+      }
+      cancelPendingRestore()
+    })
+  }, [cancelPendingRestore, snapshotScrollForPath])
+
   const performCloseTab = useCallback(
     (tabId: string) => {
       const currentTabs = tabsRef.current
@@ -274,11 +499,13 @@ export function LightweightDocumentEditor() {
         setSessionDocuments(remaining.map((tab) => tab.path), nextActivePath)
       }
       if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) {
+        scrollPositionsRef.current.delete(pathKey(closedPath))
         releaseDocumentGrant(closedPath)
         invalidatePreparedFileCache(closedPath)
       }
 
       if (!closingActive) return
+      cancelPendingRestore()
 
       if (nextTab) {
         // Prefer neighbor (like browser tabs), not always the first tab.
@@ -289,7 +516,7 @@ export function LightweightDocumentEditor() {
         commitDocumentNavigation(null)
       }
     },
-    [activateTab, setSessionDocuments],
+    [activateTab, cancelPendingRestore, setSessionDocuments],
   )
 
   const syncActiveDirty = useCallback(() => {
@@ -636,10 +863,23 @@ export function LightweightDocumentEditor() {
 
   const handleReady = useCallback(() => {
     const activePath = useEditorStore.getState().currentFile
-    if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
-  }, [currentFile, setEditorReady])
+    if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      setEditorReady(true)
+      scheduleRestore(currentFile)
+    }
+  }, [currentFile, scheduleRestore, setEditorReady])
 
   useEffect(() => {
+    const prevFile = previousFileRef.current
+    previousFileRef.current = currentFile
+    if (!currentFile) {
+      cancelPendingRestore()
+    } else if (prevFile && !sameDocumentPath(prevFile, currentFile)) {
+      if (getDocKind(prevFile) === getDocKind(currentFile)) {
+        scheduleRestore(currentFile, { resetIfMissing: true })
+      }
+    }
+
     // Child effects may already have registered this file's handler.
     const sameSavePath = currentFile && savePathRef.current
       ? sameDocumentPath(savePathRef.current, currentFile)
@@ -656,7 +896,7 @@ export function LightweightDocumentEditor() {
         console.error('[document] Failed to sync the active file with the desktop host', error)
       })
     }
-  }, [currentFile, setEditorReady, setIsDirty])
+  }, [cancelPendingRestore, currentFile, scheduleRestore, setEditorReady, setIsDirty])
 
   // Shared Office shortcut dispatch for all document kinds
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
@@ -881,7 +1121,9 @@ export function LightweightDocumentEditor() {
         )}
         {/* Distinct editor engines own distinct DOM and observer lifetimes.
             Do not hide the previous engine inside a reused, suspended boundary. */}
-        <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
+        <div ref={editorHostRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
+        </div>
       </div>
       {shortcutSettingsOpen && (
         <ShortcutSettingsModal onClose={() => setShortcutSettingsOpen(false)} />
