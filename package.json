@@ -50,6 +50,7 @@
     "check:engine-patches": "node scripts/check-engine-patches.mjs",
     "patch:superdoc": "node scripts/clear-vite-cache.mjs --force",
     "test:agent-document-bridge": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-document-bridge.ts",
+    "test:agent-markdown-streaming": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-markdown-streaming.ts",
     "test:agent-reasoning": "node --import tsx scripts/test-agent-reasoning.ts",
     "test:collaboration-transcript": "node scripts/verify-collaboration-transcript.mjs",
     "test:document-zoom-wheel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-document-zoom-wheel.ts",
