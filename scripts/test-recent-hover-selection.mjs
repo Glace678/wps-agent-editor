@@ -21,7 +21,8 @@ function test(name, check) {
 test('selection square is always visible and selectable', () => {
   assert.doesNotMatch(source, /opacity-0/)
   assert.doesNotMatch(source, /group-hover:opacity-100/)
-  assert.match(source, /selectedPaths\.has\(file\.path\)\s*\n?\s*\? 'border-primary bg-primary text-primary-foreground'/)
+  assert.match(source, /isSelected=\{selectedPaths\.has\(file\.path\)\}/)
+  assert.match(source, /isSelected\s*\n?\s*\? 'border-primary bg-primary text-primary-foreground'/)
   assert.match(source, /data-recent-file-select/)
 })
 
@@ -38,7 +39,8 @@ test('checkbox clicks toggle paths without bubbling into row open behavior', () 
   assert.doesNotMatch(source, /pointer-events-none/)
   assert.match(source, /onPointerDown=\{\(event\) => event\.stopPropagation\(\)\}/)
   assert.match(source, /onMouseDown=\{\(event\) => event\.stopPropagation\(\)\}/)
-  assert.match(source, /event\.stopPropagation\(\)[\s\S]*if \(next\.has\(file\.path\)\) next\.delete\(file\.path\)[\s\S]*else next\.add\(file\.path\)/)
+  assert.match(source, /event\.stopPropagation\(\)\s*\n?\s*onToggleSelect\(file\.path\)/)
+  assert.match(source, /if \(next\.has\(path\)\) next\.delete\(path\)[\s\S]*else next\.add\(path\)/)
 })
 
 test('clicking a row opens the file', () => {
@@ -52,7 +54,7 @@ test('drag-selection listeners were removed', () => {
 })
 
 test('right-clicking any row selects it and opens the menu', () => {
-  assert.match(source, /event\.preventDefault\(\)[\s\S]*if \(!selectedPaths\.has\(file\.path\)\) setSelectedPaths\(new Set\(\[file\.path\]\)\)[\s\S]*setMenu/)
+  assert.match(source, /event\.preventDefault\(\)[\s\S]*if \(!selectedPathsRef\.current\.has\(file\.path\)\) setSelectedPaths\(new Set\(\[file\.path\]\)\)[\s\S]*setMenu/)
   assert.match(source, /<RecentFileContextMenu/)
 })
 

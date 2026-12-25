@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { cn } from '@/lib/utils'
 import { resolveFileIconSrc } from '@/lib/file-icons'
 
@@ -7,7 +8,7 @@ interface FileIconProps {
   className?: string
 }
 
-export function FileIcon({ filePath, isDirectory, className }: FileIconProps) {
+export const FileIcon = memo(function FileIcon({ filePath, isDirectory, className }: FileIconProps) {
   const src = resolveFileIconSrc(filePath, isDirectory)
 
   return (
@@ -18,4 +19,5 @@ export function FileIcon({ filePath, isDirectory, className }: FileIconProps) {
       draggable={false}
     />
   )
-}
+})
+FileIcon.displayName = 'FileIcon'
