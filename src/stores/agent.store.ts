@@ -55,7 +55,78 @@ interface AgentState {
   removeDraftAttachment: (agentId: string, path: string) => void
   clearDraftAttachments: (agentId: string) => void
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
+  addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
   clearCollaborationEvents: () => void
+}
+
+function findDuplicateCollaborationEventIndex(
+  events: readonly AgentCollaborationEvent[],
+  event: AgentCollaborationEvent,
+): number {
+  if (!event.operationId) return -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    const existing = events[i]
+    if (
+      existing.runId === event.runId
+      && existing.operationId === event.operationId
+      && existing.type === event.type
+      && (event.type === 'agent-stream' || Math.abs(existing.timestamp - event.timestamp) < 2_000)
+    ) {
+      return i
+    }
+  }
+  return -1
+}
+
+function applyCollaborationEvents(
+  current: AgentCollaborationEvent[],
+  incoming: ReadonlyArray<AgentCollaborationEvent>,
+): AgentCollaborationEvent[] {
+  const next = [...current]
+  let appended = false
+  let owned: Set<number> | null = null
+  for (const event of incoming) {
+    const duplicateIndex = findDuplicateCollaborationEventIndex(next, event)
+    if (duplicateIndex >= 0) {
+      const existing = next[duplicateIndex]
+      if (event.type === 'agent-stream') {
+        const delta = event.content ?? ''
+        // The Tauri Channel delivers each indexed frame in order. Equal text
+        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
+        if (owned?.has(duplicateIndex)) {
+          const mergedContent = `${existing.content ?? ''}${delta}`
+          const mergedTimestamp = Math.min(existing.timestamp, event.timestamp)
+          Object.assign(existing, event)
+          existing.content = mergedContent
+          existing.timestamp = mergedTimestamp
+        } else {
+          next[duplicateIndex] = {
+            ...existing,
+            ...event,
+            content: `${existing.content ?? ''}${delta}`,
+            timestamp: Math.min(existing.timestamp, event.timestamp),
+          }
+          if (!owned) owned = new Set()
+          owned.add(duplicateIndex)
+        }
+      } else {
+        next[duplicateIndex] = {
+          ...existing,
+          ...event,
+          content: event.content,
+          timestamp: Math.min(existing.timestamp, event.timestamp),
+        }
+        if (!owned) owned = new Set()
+        owned.add(duplicateIndex)
+      }
+    } else {
+      next.push(event)
+      appended = true
+    }
+  }
+  // wps_06 D2: bounded retention with protected run boundaries and an
+  // inserted truncation marker instead of a silent blind slice.
+  return appended ? capCollaborationEvents(next) : next
 }
 
 export const useAgentStore = create<AgentState>((set, get) => ({
@@ -84,7 +155,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       },
     })),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content) return {}
+    if (!content) return state
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -103,7 +174,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { messages: { ...state.messages, [agentId]: next } }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
-    if (entries.length === 0) return {}
+    if (entries.length === 0) return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
     const now = Date.now()
     for (const entry of entries) {
@@ -127,7 +198,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
     }
-    return nextMessages ? { messages: nextMessages } : {}
+    return nextMessages ? { messages: nextMessages } : state
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
@@ -186,7 +257,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (existing) return existing
     set((state) => (
       state.conversationIds[agentId]
-        ? {}
+        ? state
         : { conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() } }
     ))
     return get().conversationIds[agentId]
@@ -246,46 +317,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ),
     },
   })),
-  clearDraftAttachments: (agentId) => set((state) => ({
-    attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
-  })),
-  addCollaborationEvent: (event) => set((state) => {
-    const duplicateIndex = event.operationId
-      ? state.collaborationEvents.findIndex((existing) => (
-        existing.runId === event.runId
-        && existing.operationId === event.operationId
-        && existing.type === event.type
-        && (event.type === 'agent-stream' || Math.abs(existing.timestamp - event.timestamp) < 2_000)
-      ))
-      : -1
-    if (duplicateIndex >= 0) {
-      const collaborationEvents = [...state.collaborationEvents]
-      const existing = collaborationEvents[duplicateIndex]
-      if (event.type === 'agent-stream') {
-        const delta = event.content ?? ''
-        // The Tauri Channel delivers each indexed frame in order. Equal text
-        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
-        collaborationEvents[duplicateIndex] = {
-          ...existing,
-          ...event,
-          content: `${existing.content ?? ''}${delta}`,
-          timestamp: Math.min(existing.timestamp, event.timestamp),
-        }
-        return { collaborationEvents }
-      }
-      collaborationEvents[duplicateIndex] = {
-        ...existing,
-        ...event,
-        content: event.content,
-        timestamp: Math.min(existing.timestamp, event.timestamp),
-      }
-      return { collaborationEvents }
-    }
+  clearDraftAttachments: (agentId) => set((state) => {
+    const existing = state.attachmentDrafts[agentId]
+    if (!existing || existing.length === 0) return state
     return {
-      // wps_06 D2: bounded retention with protected run boundaries and an
-      // inserted truncation marker instead of a silent blind slice.
-      collaborationEvents: capCollaborationEvents([...state.collaborationEvents, event]),
+      attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
+  addCollaborationEvent: (event) => set((state) => ({
+    collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
+  })),
+  addCollaborationEventBatch: (events) => set((state) => (
+    events.length === 0
+      ? state
+      : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
+  )),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
 }))

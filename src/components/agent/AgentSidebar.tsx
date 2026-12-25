@@ -65,7 +65,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    addCollaborationEvent, clearCollaborationEvents,
+    addCollaborationEventBatch, clearCollaborationEvents,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
@@ -91,6 +91,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
+  const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
+  const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
 
   const flushPendingStreamDeltas = useCallback(() => {
@@ -104,13 +106,25 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     appendAssistantStreamBatch(batch)
   }, [appendAssistantStreamBatch])
 
+  const flushPendingCollaborationEvents = useCallback(() => {
+    if (collaborationFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(collaborationFlushRafRef.current)
+    }
+    collaborationFlushRafRef.current = null
+    if (pendingCollaborationEventsRef.current.length === 0) return
+    const batch = pendingCollaborationEventsRef.current
+    pendingCollaborationEventsRef.current = []
+    addCollaborationEventBatch(batch)
+  }, [addCollaborationEventBatch])
+
   useEffect(() => () => {
     if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamFlushRafRef.current)
       streamFlushRafRef.current = null
     }
     pendingStreamDeltasRef.current.clear()
-  }, [])
+    flushPendingCollaborationEvents()
+  }, [flushPendingCollaborationEvents])
 
   const ensureProvidersLoaded = useCallback((force = false) => {
     if (!isTauriAvailable()) return
@@ -253,7 +267,14 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     // Skip storing collaboration timeline frames during single-agent chats.
     if (collaborationModeRef.current !== null) {
-      addCollaborationEvent(event)
+      pendingCollaborationEventsRef.current.push(event)
+      if (typeof requestAnimationFrame === 'function') {
+        if (collaborationFlushRafRef.current === null) {
+          collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
+        }
+      } else {
+        flushPendingCollaborationEvents()
+      }
     }
     if (event.type === 'agent-stream' && event.agentId && event.content) {
       // wps_06 E1: key per invocation so concurrent delegations to the same
@@ -283,7 +304,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         flushPendingStreamDeltas()
       }
     }
-  }, [addCollaborationEvent, flushPendingStreamDeltas])
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
@@ -436,6 +457,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     setActiveRunId(runId)
     setIsStopping(false)
+    flushPendingCollaborationEvents()
     clearCollaborationEvents()
     collaborationModeRef.current = mode
     setCollaborationMode(mode)
@@ -450,6 +472,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         mode,
         onEvent: handleAgentEvent,
       })
+      flushPendingCollaborationEvents()
       flushPendingStreamDeltas()
       if (!Array.isArray(results)) {
         setTaskStatus(useAgentStore.getState().isStopping
@@ -481,6 +504,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         ? t('codeEditor.stopDebug')
         : t('agentUi.collaborationFailed', { error: t('agentUi.requestFailedGeneric') }))
     } finally {
+      flushPendingCollaborationEvents()
       flushPendingStreamDeltas()
       documentBridge.endRun(runId)
       // wps_06 A4: agents missing from the results (cancelled, failed, or
@@ -491,24 +515,27 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [clearCollaborationEvents, completeAssistantStream, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleCloseCollaboration = useCallback(() => {
+    flushPendingCollaborationEvents()
     collaborationModeRef.current = null
     setCollaborationMode(null)
     clearCollaborationEvents()
     setTaskStatus('')
-  }, [clearCollaborationEvents, setTaskStatus])
+  }, [clearCollaborationEvents, flushPendingCollaborationEvents, setTaskStatus])
 
   const handleStop = useCallback(() => {
     if (!activeRunId || isStopping) return
+    flushPendingCollaborationEvents()
+    flushPendingStreamDeltas()
     setIsStopping(true)
     setTaskStatus(t('agentUi.processing'))
     void desktopApi.agents.cancel(activeRunId).catch((error) => {
       console.error('[AgentSidebar] cancel request failed:', error)
       setIsStopping(false)
     })
-  }, [activeRunId, isStopping, setIsStopping, setTaskStatus, t])
+  }, [activeRunId, flushPendingCollaborationEvents, flushPendingStreamDeltas, isStopping, setIsStopping, setTaskStatus, t])
 
   const handleNewAgent = useCallback(() => {
     const newAgent: AgentConfig = {
