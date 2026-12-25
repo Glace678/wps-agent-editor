@@ -373,3 +373,220 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
     assert_eq!(shadowed_res.removed_underline_run_count, 0);
     assert_eq!(shadowed_res.data, shadowed_pkg);
 }
+
+#[test]
+fn table_border_normalization_serializes_self_closing_tcpr_and_tcborders() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl>
+  <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>
+  <w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid>
+  <w:tr>
+    <w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+    <w:tc><w:tcPr xmlns:custom="urn:tcpr"/><w:p/></w:tc>
+    <w:tc><w:tcPr><w:tcBorders xmlns:custom="urn:tcborders"/></w:tcPr><w:p/></w:tc>
+  </w:tr>
+</w:tbl>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_table_count, 1);
+
+    let xml_bytes = read_part(&normalized.data, "word/document.xml");
+    let xml = String::from_utf8(xml_bytes.clone()).unwrap();
+    assert!(
+        !xml.contains("<w:tcPr xmlns:custom=\"urn:tcpr\"/>"),
+        "self-closing w:tcPr must become open/close element: {xml}"
+    );
+    assert!(
+        !xml.contains("<w:tcBorders xmlns:custom=\"urn:tcborders\"/>"),
+        "self-closing w:tcBorders must become open/close element: {xml}"
+    );
+    assert!(
+        xml.contains("<w:tcPr xmlns:custom=\"urn:tcpr\"><w:tcBorders>"),
+        "existing attributes on w:tcPr must be preserved: {xml}"
+    );
+    assert!(
+        xml.contains("<w:tcBorders xmlns:custom=\"urn:tcborders\"><w:top"),
+        "existing attributes on w:tcBorders must be preserved: {xml}"
+    );
+
+    let parsed = XmlDocument::parse(&xml_bytes).unwrap();
+    let table = descendants(parsed.root(), "w:tbl")[0];
+    let row = table.direct_element("w:tr").unwrap();
+    let cells = row.direct_elements("w:tc");
+    assert_eq!(cells.len(), 3);
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let tc_pr = cell
+            .direct_element("w:tcPr")
+            .unwrap_or_else(|| panic!("cell {idx} missing w:tcPr"));
+        assert!(tc_pr.end.is_some(), "cell {idx} w:tcPr must have end tag");
+        let tc_borders = tc_pr
+            .direct_element("w:tcBorders")
+            .unwrap_or_else(|| panic!("cell {idx} missing w:tcBorders"));
+        assert!(
+            tc_borders.end.is_some(),
+            "cell {idx} w:tcBorders must have end tag"
+        );
+        for side in CELL_BORDER_SIDES {
+            assert!(
+                tc_borders.direct_element(&format!("w:{side}")).is_some(),
+                "cell {idx} missing w:{side}"
+            );
+        }
+    }
+
+    // Cell 0 keeps its explicit nil override on w:left; cells 1 and 2 inherit single borders.
+    let cell0_borders = cells[0]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    assert_eq!(
+        cell0_borders
+            .direct_element("w:left")
+            .unwrap()
+            .attribute("w:val"),
+        Some("nil")
+    );
+    let cell1_borders = cells[1]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    for side in CELL_BORDER_SIDES {
+        assert_eq!(
+            cell1_borders
+                .direct_element(&format!("w:{side}"))
+                .unwrap()
+                .attribute("w:val"),
+            Some("single")
+        );
+    }
+    let cell2_borders = cells[2]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    for side in CELL_BORDER_SIDES {
+        assert_eq!(
+            cell2_borders
+                .direct_element(&format!("w:{side}"))
+                .unwrap()
+                .attribute("w:val"),
+            Some("single")
+        );
+    }
+
+    // Re-normalizing must be idempotent.
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.normalized_table_count, 0);
+    assert_eq!(second.data, normalized.data);
+}
+
+#[test]
+fn table_border_normalization_preserves_ct_tcborders_xsd_order_with_diagonals() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl>
+  <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>
+  <w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>
+  <w:tr>
+    <w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/><w:tl2br w:val="single" w:sz="6"/><w:tr2bl w:val="dashed" w:sz="6"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+    <w:tc><w:tcPr><w:tcBorders><w:top w:val="double" w:sz="8"/><w:insideH w:val="dotted"/><w:tl2br w:val="single"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+  </w:tr>
+</w:tbl>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_table_count, 1);
+
+    let xml_bytes = read_part(&normalized.data, "word/document.xml");
+    let parsed = XmlDocument::parse(&xml_bytes).unwrap();
+    let table = descendants(parsed.root(), "w:tbl")[0];
+    let row = table.direct_element("w:tr").unwrap();
+    let cells = row.direct_elements("w:tc");
+
+    let child_names = |cell: &XmlElement| -> Vec<String> {
+        cell.direct_element("w:tcPr")
+            .unwrap()
+            .direct_element("w:tcBorders")
+            .unwrap()
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(element) => {
+                    Some(std::str::from_utf8(element.name()).unwrap().to_owned())
+                }
+                XmlNode::Raw(_) => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        child_names(cells[0]),
+        vec!["w:top", "w:left", "w:bottom", "w:right", "w:tl2br", "w:tr2bl"]
+    );
+    assert_eq!(
+        child_names(cells[1]),
+        vec![
+            "w:top",
+            "w:left",
+            "w:bottom",
+            "w:right",
+            "w:insideH",
+            "w:tl2br"
+        ]
+    );
+
+    // Verify explicit overrides and diagonal borders are preserved intact.
+    let cell0_borders = cells[0]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    assert_eq!(
+        cell0_borders
+            .direct_element("w:left")
+            .unwrap()
+            .attribute("w:val"),
+        Some("nil")
+    );
+    assert_eq!(
+        cell0_borders
+            .direct_element("w:tl2br")
+            .unwrap()
+            .attribute("w:sz"),
+        Some("6")
+    );
+    assert_eq!(
+        cell0_borders
+            .direct_element("w:tr2bl")
+            .unwrap()
+            .attribute("w:val"),
+        Some("dashed")
+    );
+
+    let cell1_borders = cells[1]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    assert_eq!(
+        cell1_borders
+            .direct_element("w:top")
+            .unwrap()
+            .attribute("w:val"),
+        Some("double")
+    );
+    assert_eq!(
+        cell1_borders
+            .direct_element("w:insideH")
+            .unwrap()
+            .attribute("w:val"),
+        Some("dotted")
+    );
+}

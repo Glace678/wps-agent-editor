@@ -217,6 +217,19 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
     Some((sources, row_spans, column_count, needs_normalization))
 }
 
+const CT_TC_BORDERS_ORDER: [&str; 10] = [
+    "top", "left", "start", "bottom", "right", "end", "insideH", "insideV", "tl2br", "tr2bl",
+];
+
+fn ensure_end_tag(element: &mut XmlElement) {
+    if element.end.is_none() {
+        let tag_name = std::str::from_utf8(element.name())
+            .expect("parsed XML element name is valid UTF-8")
+            .to_owned();
+        element.end = Some(BytesEnd::new(tag_name));
+    }
+}
+
 fn materialize_cell_borders(
     cell: &mut XmlElement,
     sources: &TableBorderSources,
@@ -236,6 +249,7 @@ fn materialize_cell_borders(
                 ))],
             )),
         );
+        ensure_end_tag(cell);
         return;
     }
     let XmlNode::Element(properties) = &mut cell.children[properties_index.expect("checked")]
@@ -253,6 +267,7 @@ fn materialize_cell_borders(
     let materialized = cell_borders_from_sources(existing, sources, inherited);
     if let Some(index) = borders_index {
         properties.children[index] = XmlNode::Element(materialized);
+        ensure_end_tag(properties);
         return;
     }
 
@@ -278,6 +293,7 @@ fn materialize_cell_borders(
     properties
         .children
         .insert(insertion, XmlNode::Element(materialized));
+    ensure_end_tag(properties);
 }
 
 fn cell_borders_from_sources(
@@ -295,6 +311,9 @@ fn cell_borders_from_sources(
             .unwrap_or_else(|| renamed_element(sources.get(inherited_side), &format!("w:{side}")));
         replace_or_insert_border(&mut output, side, replacement);
     }
+    if !output.children.is_empty() {
+        ensure_end_tag(&mut output);
+    }
     output
 }
 
@@ -310,6 +329,8 @@ fn replace_or_insert_border(parent: &mut XmlElement, side: &str, replacement: Xm
     }
     let order = if parent.is("w:tblBorders") {
         &TABLE_BORDER_SIDES[..]
+    } else if parent.is("w:tcBorders") {
+        &CT_TC_BORDERS_ORDER[..]
     } else {
         &CELL_BORDER_SIDES[..]
     };
