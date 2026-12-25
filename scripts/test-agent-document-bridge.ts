@@ -4,6 +4,8 @@ import {
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
 } from '../src/lightweight-office/agent/document-bridge'
+import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
+import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -764,12 +766,215 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyOperationAndRequestIdDeduplication(): Promise<void> {
+  // 1. LiveOperationQueue: concurrent (in-flight) + sequential (settled) duplicate operationId
+  const queue = new LiveOperationQueue()
+  let appliedCount = 0
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+
+  const firstPromise = queue.enqueue({ operationId: 'op-same-123' }, async () => {
+    appliedCount += 1
+    await firstGate
+    return { appliedCount }
+  })
+  const concurrentDupPromise = queue.enqueue({ operationId: 'op-same-123' }, async () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.strictEqual(concurrentDupPromise, firstPromise, 'in-flight duplicate operationId must return the exact same promise')
+  releaseFirst()
+  const [firstResult, concurrentDupResult] = await Promise.all([firstPromise, concurrentDupPromise])
+  assert.deepEqual(firstResult, { appliedCount: 1 })
+  assert.deepEqual(concurrentDupResult, { appliedCount: 1 })
+  assert.equal(appliedCount, 1)
+
+  const settledDupResult = await queue.enqueue({ operationId: 'op-same-123' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.deepEqual(settledDupResult, { appliedCount: 1 })
+  assert.equal(appliedCount, 1)
+
+  // Distinct operationId executes independently
+  const distinctResult = await queue.enqueue({ operationId: 'op-distinct-456' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.deepEqual(distinctResult, { appliedCount: 2 })
+  assert.equal(appliedCount, 2)
+
+  // Missing or empty operationId executes normally without caching
+  const anon1 = await queue.enqueue({ operationId: '' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  const anon2 = await queue.enqueue({ operationId: '   ' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  const anon3 = await queue.enqueue({}, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.deepEqual(anon1, { appliedCount: 3 })
+  assert.deepEqual(anon2, { appliedCount: 4 })
+  assert.deepEqual(anon3, { appliedCount: 5 })
+
+  // 2. Rejected operations: evicted by default so retries succeed and queue is not poisoned
+  let flakyAttempts = 0
+  await assert.rejects(
+    queue.enqueue({ operationId: 'op-flaky' }, () => {
+      flakyAttempts += 1
+      throw new Error('TRANSIENT_FAILURE')
+    }),
+    /TRANSIENT_FAILURE/,
+  )
+  assert.equal(flakyAttempts, 1)
+  // Retry with same operationId executes again when cacheRejections is false (default)
+  const retriedSameId = await queue.enqueue({ operationId: 'op-flaky' }, () => {
+    flakyAttempts += 1
+    return { ok: true, attempt: flakyAttempts }
+  })
+  assert.deepEqual(retriedSameId, { ok: true, attempt: 2 })
+  // Retry with a new operationId also works cleanly
+  const afterFailureNewId = await queue.enqueue({ operationId: 'op-after-flaky' }, () => 'healthy')
+  assert.equal(afterFailureNewId, 'healthy')
+
+  // Optional cacheRejections: true caches terminal rejections per operationId without poisoning new IDs
+  const terminalQueue = new LiveOperationQueue({ cacheRejections: true })
+  let terminalAttempts = 0
+  await assert.rejects(
+    terminalQueue.enqueue({ operationId: 'op-terminal-err' }, () => {
+      terminalAttempts += 1
+      throw new Error('TERMINAL_FAILURE')
+    }),
+    /TERMINAL_FAILURE/,
+  )
+  await assert.rejects(
+    terminalQueue.enqueue({ operationId: 'op-terminal-err' }, () => {
+      terminalAttempts += 1
+      return 'should-not-run'
+    }),
+    /TERMINAL_FAILURE/,
+  )
+  assert.equal(terminalAttempts, 1)
+  const freshAfterTerminal = await terminalQueue.enqueue({ operationId: 'op-terminal-retry-new' }, () => 'recovered')
+  assert.equal(freshAfterTerminal, 'recovered')
+
+  // 3. Bounded LRU cache size: default 128-entry cap evicts least-recently-used entry
+  const lruQueue = new LiveOperationQueue()
+  let lruExecutions = 0
+  for (let i = 0; i < 128; i++) {
+    await lruQueue.enqueue({ operationId: `op-lru-${i}` }, () => {
+      lruExecutions += 1
+      return i
+    })
+  }
+  assert.equal(lruExecutions, 128)
+  // Touch op-lru-0 so op-lru-1 becomes the least-recently-used entry
+  const touched0 = await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => {
+    lruExecutions += 1
+    return 999
+  })
+  assert.equal(touched0, 0)
+  assert.equal(lruExecutions, 128)
+  // Inserting a 129th distinct key evicts op-lru-1 (not op-lru-0)
+  await lruQueue.enqueue({ operationId: 'op-lru-128' }, () => {
+    lruExecutions += 1
+    return 128
+  })
+  assert.equal(lruExecutions, 129)
+  // op-lru-0 must still be cached
+  const stillCached0 = await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => {
+    lruExecutions += 1
+    return 999
+  })
+  assert.equal(stillCached0, 0)
+  assert.equal(lruExecutions, 129)
+  // op-lru-1 was evicted, so it re-executes
+  const evicted1 = await lruQueue.enqueue({ operationId: 'op-lru-1' }, () => {
+    lruExecutions += 1
+    return 1001
+  })
+  assert.equal(evicted1, 1001)
+  assert.equal(lruExecutions, 130)
+
+  // 4. documentBridge.execute: duplicate operationId mutates once; empty operationId readDocument is never cached
+  documentBridge.setPlainText('Initial', 'dedupe.txt', 'system')
+  const firstBridgeInsert = await documentBridge.execute({
+    action: 'insertText',
+    text: ' +once',
+    operationId: 'bridge-dedupe-op-1',
+  }) as { success: boolean; revision: number }
+  const dupBridgeInsert = await documentBridge.execute({
+    action: 'insertText',
+    text: ' +once',
+    operationId: 'bridge-dedupe-op-1',
+  }) as { success: boolean; revision: number }
+  assert.equal(firstBridgeInsert.success, true)
+  assert.deepEqual(dupBridgeInsert, firstBridgeInsert)
+  assert.equal(documentBridge.getState().plainText, 'Initial +once')
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const readEmpty1 = await documentBridge.execute({ action: 'readDocument', operationId: '' }) as { content: string }
+  assert.equal(readEmpty1.content, 'Initial +once')
+  documentBridge.setPlainText('Updated', 'dedupe.txt', 'user')
+  const readEmpty2 = await documentBridge.execute({ action: 'readDocument', operationId: '' }) as { content: string }
+  assert.equal(readEmpty2.content, 'Updated')
+  documentBridge.clear()
+
+  // 5. useAgentBridge (createAgentCommandHandler): requestId deduplication (in-flight, settled replay, LRU bound)
+  let bridgeExecCount = 0
+  const sentAnswers: Array<{ requestId: string; result: unknown }> = []
+  let releaseBridgeExec!: () => void
+  const bridgeExecGate = new Promise<void>((resolve) => { releaseBridgeExec = resolve })
+
+  const handleCommand = createAgentCommandHandler({
+    maxCachedRequests: 2,
+    execute: async (command) => {
+      bridgeExecCount += 1
+      if (command.operationId === 'req-gate-op') {
+        await bridgeExecGate
+      }
+      return { success: true, count: bridgeExecCount, action: command.action }
+    },
+    sendDocumentResult: async (requestId, result) => {
+      sentAnswers.push({ requestId, result })
+    },
+  })
+
+  // Concurrent duplicate requestId while in-flight executes once and answers once
+  const p1 = handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  const p2 = handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  releaseBridgeExec()
+  await Promise.all([p1, p2])
+  assert.equal(bridgeExecCount, 1)
+  assert.equal(sentAnswers.length, 1)
+  assert.deepEqual(sentAnswers[0], { requestId: 'req-1', result: { success: true, count: 1, action: 'insertText' } })
+
+  // Replayed settled requestId skips execute and replies with the cached answer
+  await handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  assert.equal(bridgeExecCount, 1)
+  assert.equal(sentAnswers.length, 2)
+  assert.deepEqual(sentAnswers[1], { requestId: 'req-1', result: { success: true, count: 1, action: 'insertText' } })
+
+  // Distinct requestIds execute independently and respect maxCachedRequests (2)
+  await handleCommand({ requestId: 'req-2', command: { action: 'insertText', text: 'B' } })
+  await handleCommand({ requestId: 'req-3', command: { action: 'insertText', text: 'C' } })
+  assert.equal(bridgeExecCount, 3)
+  // req-1 was evicted (capacity 2 holds req-2 and req-3), so re-sending req-1 executes again
+  await handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A' } })
+  assert.equal(bridgeExecCount, 4)
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
+  await verifyOperationAndRequestIdDeduplication()
   console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
 }
 
