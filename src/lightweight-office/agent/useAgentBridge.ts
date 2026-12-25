@@ -106,8 +106,15 @@ export function useAgentBridge() {
         desktopApi.agents.sendDocumentResult(requestId, result),
     })
     const unsubscribeCommand = subscribeDesktopEvent<AgentCommandPayload>('lw:agent-command', handleCommand)
-    const unsubscribeCancel = subscribeDesktopEvent<{ runId?: string }>('lw:agent-cancel', (payload) => {
-      const { runId } = payload
+    const unsubscribeCancel = subscribeDesktopEvent<{
+      runId?: string
+      operationId?: string
+    }>('lw:agent-cancel', (payload) => {
+      const { runId, operationId } = payload
+      if (operationId) {
+        documentBridge.cancelOperation(operationId)
+        return
+      }
       if (runId) documentBridge.cancelRun(runId)
     })
     const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => {

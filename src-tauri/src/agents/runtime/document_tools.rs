@@ -186,7 +186,7 @@ impl AgentRuntime {
         }
         // Queue behind any other agent's tool call on this document so
         // concurrent edits cannot interleave or lose updates (wps_06 C3).
-        let _document_guard = self
+        let document_guard = self
             .acquire_document_lock(window.label(), cancellation)
             .await?;
 
@@ -214,80 +214,138 @@ impl AgentRuntime {
         let result = await_document_result(receiver, cancellation).await;
         drop(_pending_guard);
 
-        match result {
-            Ok(Ok(result)) => {
-                let success = result
-                    .get("success")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut event = AgentCollaborationEvent::new(
-                    run_id,
-                    if success {
-                        "document-operation-applied"
-                    } else {
-                        "document-operation-rejected"
-                    },
-                )
-                .for_agent(agent);
-                event.operation_id = Some(operation_id);
-                event.action = Some(call.tool.clone());
-                event.phase = Some(if success { "applied" } else { "rejected" }.to_owned());
-                event.result = Some(result.clone());
-                self.emit_event(window, &event)?;
-                Ok(result)
-            }
-            Ok(Err(error)) => {
-                let mut event = AgentCollaborationEvent::new(run_id, "document-operation-rejected")
-                    .for_agent(agent);
-                event.operation_id = Some(operation_id);
-                event.action = Some(call.tool.clone());
-                event.phase = Some("rejected".to_owned());
-                event.error = Some(error.message.clone());
-                self.emit_event(window, &event)?;
-                Err(error)
-            }
-            Err(DocumentResultFailure::Cancelled) => Err(provider::cancelled_error()),
-            Err(DocumentResultFailure::ChannelClosed) => {
-                let error = AppError::new(
-                    codes::DOCUMENT_REQUEST_EXPIRED,
-                    "The document result channel closed before a result arrived",
-                );
-                let mut event = AgentCollaborationEvent::new(run_id, "document-operation-rejected")
-                    .for_agent(agent);
-                event.operation_id = Some(operation_id);
-                event.action = Some(call.tool.clone());
-                event.phase = Some("rejected".to_owned());
-                event.error = Some(error.message.clone());
-                self.emit_event(window, &event)?;
-                Err(error)
-            }
-            Err(DocumentResultFailure::TimedOut) => {
-                // wps_06 B1: the renderer applies an edit before answering, so
-                // a timeout cannot be reported as a clean failure: the model
-                // would retry the same edit and apply it twice. Record the
-                // unknown outcome and hand back an explicit no-retry result.
-                log::warn!(
-                    "document command {operation_id} for run {run_id} was not answered within \
-                     the timeout plus grace window; edit outcome is unknown"
-                );
-                let mut event = AgentCollaborationEvent::new(run_id, "document-operation-rejected")
-                    .for_agent(agent);
-                event.operation_id = Some(operation_id);
-                event.action = Some(call.tool.clone());
-                event.phase = Some("unknown".to_owned());
-                event.error = Some(
-                    "The document editor did not confirm the operation; the outcome is unknown"
-                        .to_owned(),
-                );
-                self.emit_event(window, &event)?;
-                Ok(json!({
-                    "success": false,
-                    "outcomeUnknown": true,
-                    "error": "The document editor did not confirm the operation in time; the edit may already have been applied. Do NOT repeat the same edit. Use a read-only tool to inspect the current document state before taking any further action."
-                }))
-            }
-        }
+        finalize_document_tool_outcome(
+            document_guard,
+            result,
+            DocumentOperationMeta {
+                run_id,
+                agent,
+                operation_id,
+                action: &call.tool,
+            },
+            |event| self.emit_event(window, event),
+            |target| {
+                let payload = match target {
+                    CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
+                    CancelTarget::Operation(cancelled_op_id) => {
+                        json!({ "operationId": cancelled_op_id })
+                    }
+                };
+                if let Err(error) = window.emit_to(window.label(), "lw:agent-cancel", payload) {
+                    log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
+                }
+            },
+        )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelTarget<'a> {
+    Run(&'a str),
+    Operation(&'a str),
+}
+
+struct DocumentOperationMeta<'a> {
+    run_id: &'a str,
+    agent: &'a AgentConfig,
+    operation_id: String,
+    action: &'a str,
+}
+
+fn finalize_document_tool_outcome(
+    document_guard: tokio::sync::OwnedMutexGuard<()>,
+    result: Result<AppResult<Value>, DocumentResultFailure>,
+    meta: DocumentOperationMeta<'_>,
+    mut emit_event: impl FnMut(&AgentCollaborationEvent) -> AppResult<()>,
+    mut emit_cancel: impl FnMut(CancelTarget<'_>),
+) -> AppResult<Value> {
+    let outcome = match result {
+        Ok(Ok(result)) => {
+            let success = result
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut event = AgentCollaborationEvent::new(
+                meta.run_id,
+                if success {
+                    "document-operation-applied"
+                } else {
+                    "document-operation-rejected"
+                },
+            )
+            .for_agent(meta.agent);
+            event.operation_id = Some(meta.operation_id);
+            event.action = Some(meta.action.to_owned());
+            event.phase = Some(if success { "applied" } else { "rejected" }.to_owned());
+            event.result = Some(result.clone());
+            emit_event(&event)?;
+            Ok(result)
+        }
+        Ok(Err(error)) => {
+            let mut event =
+                AgentCollaborationEvent::new(meta.run_id, "document-operation-rejected")
+                    .for_agent(meta.agent);
+            event.operation_id = Some(meta.operation_id);
+            event.action = Some(meta.action.to_owned());
+            event.phase = Some("rejected".to_owned());
+            event.error = Some(error.message.clone());
+            emit_event(&event)?;
+            Err(error)
+        }
+        Err(DocumentResultFailure::Cancelled) => {
+            emit_cancel(CancelTarget::Run(meta.run_id));
+            Err(provider::cancelled_error())
+        }
+        Err(DocumentResultFailure::ChannelClosed) => {
+            let error = AppError::new(
+                codes::DOCUMENT_REQUEST_EXPIRED,
+                "The document result channel closed before a result arrived",
+            );
+            let mut event =
+                AgentCollaborationEvent::new(meta.run_id, "document-operation-rejected")
+                    .for_agent(meta.agent);
+            event.operation_id = Some(meta.operation_id);
+            event.action = Some(meta.action.to_owned());
+            event.phase = Some("rejected".to_owned());
+            event.error = Some(error.message.clone());
+            emit_event(&event)?;
+            Err(error)
+        }
+        Err(DocumentResultFailure::TimedOut) => {
+            // wps_06 B1: the renderer applies an edit before answering, so
+            // a timeout cannot be reported as a clean failure: the model
+            // would retry the same edit and apply it twice. Fence only this
+            // timed-out operation before releasing the document lock (without
+            // cancelling the run itself, so subsequent recovery tool calls
+            // such as read_document can proceed), then record the unknown
+            // outcome and hand back an explicit no-retry result.
+            log::warn!(
+                "document command {} for run {} was not answered within \
+                 the timeout plus grace window; edit outcome is unknown",
+                meta.operation_id,
+                meta.run_id
+            );
+            emit_cancel(CancelTarget::Operation(&meta.operation_id));
+            let mut event =
+                AgentCollaborationEvent::new(meta.run_id, "document-operation-rejected")
+                    .for_agent(meta.agent);
+            event.operation_id = Some(meta.operation_id);
+            event.action = Some(meta.action.to_owned());
+            event.phase = Some("unknown".to_owned());
+            event.error = Some(
+                "The document editor did not confirm the operation; the outcome is unknown"
+                    .to_owned(),
+            );
+            emit_event(&event)?;
+            Ok(json!({
+                "success": false,
+                "outcomeUnknown": true,
+                "error": "The document editor did not confirm the operation in time; the edit may already have been applied. Do NOT repeat the same edit. Use a read-only tool to inspect the current document state before taking any further action."
+            }))
+        }
+    };
+    drop(document_guard);
+    outcome
 }
 
 #[cfg(test)]
@@ -295,6 +353,169 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::{Context, Poll};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedCancel {
+        Run(String),
+        Operation(String),
+    }
+
+    fn record_cancel(target: CancelTarget<'_>) -> RecordedCancel {
+        match target {
+            CancelTarget::Run(id) => RecordedCancel::Run(id.to_owned()),
+            CancelTarget::Operation(id) => RecordedCancel::Operation(id.to_owned()),
+        }
+    }
+
+    fn test_agent() -> AgentConfig {
+        AgentConfig {
+            id: "writer".to_owned(),
+            name: "Writer".to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            reasoning: None,
+            color: String::new(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_emits_operation_cancel_before_releasing_document_lock() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let agent = test_agent();
+        let mut emitted_events = Vec::new();
+        let mut cancels = Vec::new();
+        let mut lock_held_during_cancel = false;
+
+        let outcome = finalize_document_tool_outcome(
+            guard,
+            Err(DocumentResultFailure::TimedOut),
+            DocumentOperationMeta {
+                run_id: "run-timeout-1",
+                agent: &agent,
+                operation_id: "op-1".to_owned(),
+                action: "replace_text",
+            },
+            |event| {
+                emitted_events.push(event.clone());
+                Ok(())
+            },
+            |target| {
+                lock_held_during_cancel = lock.try_lock().is_err();
+                cancels.push(record_cancel(target));
+            },
+        )
+        .expect("timeout should return outcomeUnknown tool result");
+
+        assert_eq!(cancels, vec![RecordedCancel::Operation("op-1".to_owned())]);
+        assert!(
+            lock_held_during_cancel,
+            "document lock must still be held when lw:agent-cancel is emitted"
+        );
+        assert!(
+            lock.try_lock().is_ok(),
+            "document lock must be released after finalize_document_tool_outcome returns"
+        );
+        assert_eq!(outcome["success"], json!(false));
+        assert_eq!(outcome["outcomeUnknown"], json!(true));
+        assert_eq!(emitted_events.len(), 1);
+        assert_eq!(emitted_events[0].event_type, "document-operation-rejected");
+        assert_eq!(emitted_events[0].phase.as_deref(), Some("unknown"));
+    }
+
+    #[tokio::test]
+    async fn timeout_still_emits_operation_cancel_before_lock_release_if_event_emit_fails() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let agent = test_agent();
+        let mut cancels = Vec::new();
+        let mut lock_held_during_cancel = false;
+
+        let result = finalize_document_tool_outcome(
+            guard,
+            Err(DocumentResultFailure::TimedOut),
+            DocumentOperationMeta {
+                run_id: "run-timeout-err",
+                agent: &agent,
+                operation_id: "op-2".to_owned(),
+                action: "insert_text",
+            },
+            |_| Err(AppError::new(codes::EVENT_BACKPRESSURE, "channel full")),
+            |target| {
+                lock_held_during_cancel = lock.try_lock().is_err();
+                cancels.push(record_cancel(target));
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(cancels, vec![RecordedCancel::Operation("op-2".to_owned())]);
+        assert!(lock_held_during_cancel);
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_emits_run_cancel_before_releasing_document_lock() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let agent = test_agent();
+        let mut cancels = Vec::new();
+        let mut lock_held_during_cancel = false;
+
+        let err = finalize_document_tool_outcome(
+            guard,
+            Err(DocumentResultFailure::Cancelled),
+            DocumentOperationMeta {
+                run_id: "run-cancel-1",
+                agent: &agent,
+                operation_id: "op-3".to_owned(),
+                action: "delete_block",
+            },
+            |_| Ok(()),
+            |target| {
+                lock_held_during_cancel = lock.try_lock().is_err();
+                cancels.push(record_cancel(target));
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, provider::cancelled_error().code);
+        assert_eq!(
+            cancels,
+            vec![RecordedCancel::Run("run-cancel-1".to_owned())]
+        );
+        assert!(lock_held_during_cancel);
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn applied_result_does_not_emit_cancel() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let agent = test_agent();
+        let mut cancels = Vec::new();
+
+        let outcome = finalize_document_tool_outcome(
+            guard,
+            Ok(Ok(json!({ "success": true }))),
+            DocumentOperationMeta {
+                run_id: "run-ok-1",
+                agent: &agent,
+                operation_id: "op-4".to_owned(),
+                action: "read_document",
+            },
+            |_| Ok(()),
+            |target| cancels.push(record_cancel(target)),
+        )
+        .expect("applied result should succeed");
+
+        assert_eq!(outcome["success"], json!(true));
+        assert!(cancels.is_empty());
+        assert!(lock.try_lock().is_ok());
+    }
 
     #[tokio::test]
     async fn dropping_awaiting_document_futures_cleans_up_pending_documents() {

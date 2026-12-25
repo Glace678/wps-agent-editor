@@ -16,13 +16,15 @@ type SettledOperationResult =
 
 /** Serializes visible edits and lets the user stop a run between operations. */
 export class LiveOperationQueue {
-  // Bound the cancelled-run markers so an unbounded stream of external runIds
-  // cannot grow the set (and process memory) without limit.
+  // Bound the cancelled markers so an unbounded stream of external IDs
+  // cannot grow the sets (and process memory) without limit.
   private static readonly MAX_CANCELLED_RUNS = 1000
+  private static readonly MAX_CANCELLED_OPERATIONS = 1000
   private static readonly DEFAULT_MAX_SETTLED_OPERATIONS = 128
 
   private tail: Promise<void> = Promise.resolve()
   private readonly cancelledRuns = new Set<string>()
+  private readonly cancelledOperations = new Set<string>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
   private readonly settled = new Map<string, SettledOperationResult>()
   private readonly maxSettledOperations: number
@@ -59,6 +61,10 @@ export class LiveOperationQueue {
     const execute = async (): Promise<T> => {
       if (context.runId && this.cancelledRuns.has(context.runId)) {
         throw new Error('AGENT_RUN_CANCELLED')
+      }
+      if (operationKey && this.cancelledOperations.has(operationKey)) {
+        this.cancelledOperations.delete(operationKey)
+        throw new Error('AGENT_OPERATION_CANCELLED')
       }
       return operation()
     }
@@ -105,11 +111,27 @@ export class LiveOperationQueue {
     }
   }
 
+  cancelOperation(operationId: string): void {
+    const key = operationId.trim()
+    if (!key) return
+    this.cancelledOperations.add(key)
+    // Evict the oldest markers (Set preserves insertion order) once over cap.
+    if (this.cancelledOperations.size > LiveOperationQueue.MAX_CANCELLED_OPERATIONS) {
+      const oldest = this.cancelledOperations.values().next().value
+      if (oldest !== undefined) this.cancelledOperations.delete(oldest)
+    }
+  }
+
   clearRun(runId: string): void {
     this.cancelledRuns.delete(runId)
   }
 
   isCancelled(runId?: string): boolean {
     return Boolean(runId && this.cancelledRuns.has(runId))
+  }
+
+  isOperationCancelled(operationId?: string): boolean {
+    const key = typeof operationId === 'string' ? operationId.trim() : ''
+    return Boolean(key && this.cancelledOperations.has(key))
   }
 }

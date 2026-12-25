@@ -768,6 +768,100 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyOperationScopedCancellation(): Promise<void> {
+  const events: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+
+  documentBridge.setPlainText('Original text', 'timeout-recovery.txt', 'system')
+  documentBridge.beginRun('timeout-recovery-run', 'timeout-recovery.txt')
+
+  // 1. Pre-cancelled operation is rejected with AGENT_OPERATION_CANCELLED
+  // without mutating the document or emitting run-cancelled.
+  documentBridge.cancelOperation('op-timed-out-1')
+  await assert.rejects(
+    documentBridge.execute({
+      action: 'insertText',
+      text: ' stale mutation',
+      runId: 'timeout-recovery-run',
+      operationId: 'op-timed-out-1',
+    }),
+    /AGENT_OPERATION_CANCELLED/,
+  )
+  assert.equal(documentBridge.getState().plainText, 'Original text')
+  assert.equal(events.some((event) => event.type === 'run-cancelled'), false)
+
+  // 2. Subsequent recovery readDocument and edit under the SAME runId succeed
+  // (the run must NOT be poisoned in LiveOperationQueue.cancelledRuns).
+  const recoveryRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'timeout-recovery-run',
+    operationId: 'op-recovery-read',
+  }) as { success?: boolean; content?: string }
+  assert.equal(recoveryRead.content, 'Original text')
+
+  const recoveryEdit = await documentBridge.execute({
+    action: 'insertText',
+    text: ' + recovered',
+    runId: 'timeout-recovery-run',
+    operationId: 'op-recovery-edit',
+  }) as { success: boolean }
+  assert.equal(recoveryEdit.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Original text + recovered')
+
+  // 3. A queued operation fenced before execution is rejected while a later
+  // queued operation for the same runId still executes.
+  let releaseBlocker!: () => void
+  const blockerPromise = new Promise<void>((resolve) => {
+    releaseBlocker = resolve
+  })
+  const blockingPdfAdapter: PdfDocumentBridgeAdapter = {
+    async readDocument() {
+      await blockerPromise
+      return 'PDF content'
+    },
+    async replaceText(search, replace) {
+      return { success: true, changed: true, replaced: 1, content: `${search}->${replace}` }
+    },
+  }
+  documentBridge.setPdfAdapter(blockingPdfAdapter, 'queued-timeout.pdf')
+  documentBridge.beginRun('queued-timeout-run', 'queued-timeout.pdf')
+
+  const first = documentBridge.execute({
+    action: 'readDocument',
+    runId: 'queued-timeout-run',
+    operationId: 'op-blocker',
+  })
+  const second = documentBridge.execute({
+    action: 'replaceText',
+    search: 'A',
+    replace: 'B',
+    runId: 'queued-timeout-run',
+    operationId: 'op-queued-timed-out',
+  })
+  const third = documentBridge.execute({
+    action: 'replaceText',
+    search: 'C',
+    replace: 'D',
+    runId: 'queued-timeout-run',
+    operationId: 'op-queued-recovery',
+  })
+
+  documentBridge.cancelOperation('op-queued-timed-out')
+  releaseBlocker()
+
+  const firstRes = await first as { success: boolean; content: string }
+  assert.equal(firstRes.success, true)
+  await assert.rejects(second, /AGENT_OPERATION_CANCELLED/)
+  const thirdRes = await third as { success: boolean; content: string }
+  assert.equal(thirdRes.success, true)
+  assert.equal(thirdRes.content, 'C->D')
+
+  documentBridge.endRun('timeout-recovery-run')
+  documentBridge.endRun('queued-timeout-run')
+  unsubscribe()
+  documentBridge.clear()
+}
+
 async function verifyReadOnlyPresentationAdapter(): Promise<void> {
   const slideSummaryText = [
     '[Presentation: 2 slides]',
@@ -1283,6 +1377,7 @@ async function main(): Promise<void> {
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
+  await verifyOperationScopedCancellation()
   await verifyPlainTextSystemSourceAndRevisionConflicts()
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
