@@ -18,6 +18,11 @@ const INDEXED_COLORS = [
   '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
   '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
   '800000', '008000', '000080', '808000', '800080', '008080', 'C0C0C0', '808080',
+  '9999FF', '993366', 'FFFFCC', 'CCFFFF', '660066', 'FF8080', '0066CC', 'CCCCFF',
+  '000080', 'FF00FF', 'FFFF00', '00FFFF', '800080', '800000', '008080', '0000FF',
+  '00CCFF', 'CCFFFF', 'CCFFCC', 'FFFF99', '99CCFF', 'FF99CC', 'CC99FF', 'FFCC99',
+  '3366FF', '33CCCC', '99CC00', 'FFCC00', 'FF9900', 'FF6600', '666699', '969696',
+  '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333',
 ]
 
 /* Fortune Sheet falls back to 10pt Times New Roman when a workbook cell has
@@ -40,11 +45,34 @@ export function normalizeRgb(value: string | undefined): string | undefined {
       .toUpperCase()
   }
 
-  const hex = /^#?([0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed)
-  if (hex) return hex[1].slice(-6).toUpperCase()
+  const shortCssHexAlpha = /^#([0-9a-f]{3})([0-9a-f])$/i.exec(trimmed)
+  if (shortCssHexAlpha) {
+    if (shortCssHexAlpha[2] === '0') return undefined
+    return shortCssHexAlpha[1]
+      .split('')
+      .map((channel) => channel + channel)
+      .join('')
+      .toUpperCase()
+  }
 
-  const rgb = /^rgba?\(\s*(\d{1,3})(?:\.\d+)?\s*,\s*(\d{1,3})(?:\.\d+)?\s*,\s*(\d{1,3})(?:\.\d+)?(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/i.exec(trimmed)
+  const hex6 = /^#?([0-9a-f]{6})$/i.exec(trimmed)
+  if (hex6) return hex6[1].toUpperCase()
+
+  const cssHex8 = /^#([0-9a-f]{6})([0-9a-f]{2})$/i.exec(trimmed)
+  if (cssHex8) {
+    if (cssHex8[2] === '00') return undefined
+    return cssHex8[1].toUpperCase()
+  }
+
+  const ooxmlHex8 = /^([0-9a-f]{2})([0-9a-f]{6})$/i.exec(trimmed)
+  if (ooxmlHex8) {
+    if (ooxmlHex8[1] === '00') return undefined
+    return ooxmlHex8[2].toUpperCase()
+  }
+
+  const rgb = /^rgba?\(\s*(\d{1,3})(?:\.\d+)?\s*,\s*(\d{1,3})(?:\.\d+)?\s*,\s*(\d{1,3})(?:\.\d+)?(?:\s*,\s*(\d+(?:\.\d+)?|\.\d+))?\s*\)$/i.exec(trimmed)
   if (!rgb) return undefined
+  if (rgb[4] !== undefined && Number(rgb[4]) <= 0) return undefined
 
   return rgb
     .slice(1, 4)
@@ -149,10 +177,9 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
   if (fontColor) style.fc = fontColor
 
   if (fill?.type === 'pattern' && fill.pattern && fill.pattern !== 'none') {
-    const fillColor = resolveExcelColor(
-      (fill.fgColor ?? fill.bgColor) as ExtendedExcelColor | undefined,
-      themeColors,
-    )
+    const fillColor =
+      resolveExcelColor(fill.fgColor as ExtendedExcelColor | undefined, themeColors)
+      ?? resolveExcelColor(fill.bgColor as ExtendedExcelColor | undefined, themeColors)
     if (fillColor) style.bg = fillColor
   }
 
