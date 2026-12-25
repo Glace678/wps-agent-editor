@@ -19,6 +19,7 @@ import {
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
 import { measureExcelPickerTextWidth } from '../src/lightweight-office/utils/excel-picker-width'
 import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
+import { exportHyperlink, importHyperlink } from '../src/lightweight-office/utils/xlsx-hyperlinks'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
 const PNG_1X1_BASE64 =
@@ -787,12 +788,91 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertMailtoAndUnsafeHyperlinks(): Promise<void> {
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('MailtoLinks')
+  ws.getCell('A1').value = { text: 'Email', hyperlink: 'mailto:user@example.com' }
+  ws.getCell('A2').value = {
+    text: 'Contact Support',
+    hyperlink: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  }
+  ws.getCell('A3').value = {
+    text: 'Team',
+    hyperlink: 'MAILTO:alice@example.com,bob@example.org',
+  }
+
+  const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+  const importedSheets = await xlsxBufferToSheets(sourceBuffer)
+  assert.equal(importedSheets.length, 1)
+  const imported = importedSheets[0]
+
+  assert.deepEqual(imported.hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'mailto:user@example.com',
+  })
+  assert.deepEqual(imported.hyperlink?.['1_0'], {
+    linkType: 'webpage',
+    linkAddress: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  })
+  assert.deepEqual(imported.hyperlink?.['2_0'], {
+    linkType: 'webpage',
+    linkAddress: 'MAILTO:alice@example.com,bob@example.org',
+  })
+
+  const exportedBuffer = await sheetsToXlsxBuffer(importedSheets)
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(exportedBuffer as never)
+  const roundTrip = reloaded.getWorksheet('MailtoLinks')
+  assert.ok(roundTrip)
+
+  assert.deepEqual(roundTrip.getCell('A1').value, {
+    text: 'Email',
+    hyperlink: 'mailto:user@example.com',
+  })
+  assert.deepEqual(roundTrip.getCell('A2').value, {
+    text: 'Contact Support',
+    hyperlink: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  })
+  assert.deepEqual(roundTrip.getCell('A3').value, {
+    text: 'Team',
+    hyperlink: 'MAILTO:alice@example.com,bob@example.org',
+  })
+
+  const rejectedAddresses = [
+    'javascript:alert(1)',
+    'data:text/html,test',
+    'file:///etc/passwd',
+    'vbscript:msgbox(1)',
+    'https://user:pass@example.com',
+    'mailto:',
+    'mailto:   ',
+    'mailto:not-an-email',
+    'mailto:user@',
+    'mailto:@example.com',
+    'mailto:user@example.com\r\nBcc:evil@example.com',
+    'mailto:user@example.com\nBcc:evil@example.com',
+    'mailto:user@example.com?subject=hi%0d%0aBcc:evil@example.com',
+    'mailto:user@example.com?subject=hi%0aBcc:evil@example.com',
+    'mailto:alice@example.com,invalid',
+    'mailto://alice@example.com',
+  ]
+  for (const address of rejectedAddresses) {
+    assert.equal(importHyperlink(address), undefined, `importHyperlink must reject ${address}`)
+    assert.equal(
+      exportHyperlink({ linkType: 'webpage', linkAddress: address }, 'Sheet1'),
+      undefined,
+      `exportHyperlink must reject ${address}`,
+    )
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertMailtoAndUnsafeHyperlinks()
   console.log('Excel features round-trip passed')
 }
 
