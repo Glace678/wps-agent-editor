@@ -19,7 +19,8 @@ import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-ima
 import { inferBlockAlign, textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs.ts'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
 import { dedupeAgentAttachments } from '../src/lib/agent-attachments.ts'
-import { parentDirectory } from '../src/lib/path.ts'
+import { isSamePath, normalizePath, parentDirectory, pathKey } from '../src/lib/path.ts'
+import { forgetFileGrant, getFileGrantId, registerFileGrant } from '../src/platform/grants.ts'
 import { useAgentStore } from '../src/stores/agent.store.ts'
 import { AppError } from '../src/platform/app-error.ts'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge.ts'
@@ -61,8 +62,29 @@ function inputColorsAndPaths() {
   assert.equal(parentDirectory('D:\\', true), null)
   assert.equal(parentDirectory('\\\\server\\share\\item.txt', true), '\\\\server\\share\\')
   assert.equal(parentDirectory('\\\\server\\share', true), null)
+  assert.equal(parentDirectory('//server/share/item.txt', true), '\\\\server\\share\\')
+  assert.equal(parentDirectory('//server/share', true), null)
   assert.equal(parentDirectory('/item.txt', false), '/')
   assert.equal(parentDirectory('/', false), null)
+  // UNC prefix preservation in normalizePath + interior slash collapsing + edge cases
+  assert.equal(normalizePath('\\\\fileserver\\shared\\budget.xlsx'), '//fileserver/shared/budget.xlsx')
+  assert.equal(normalizePath('\\\\server\\share\\a\\\\b///c'), '//server/share/a/b/c')
+  assert.equal(normalizePath('//server/share//a/b'), '//server/share/a/b')
+  assert.equal(normalizePath(normalizePath('\\\\server\\share\\a\\\\b')), '//server/share/a/b')
+  assert.equal(normalizePath('/fileserver/shared/budget.xlsx'), '/fileserver/shared/budget.xlsx')
+  assert.equal(normalizePath('///foo//bar'), '/foo/bar')
+  assert.equal(normalizePath('\\\\\\foo\\\\bar'), '/foo/bar')
+  assert.equal(normalizePath('//'), '/')
+  assert.equal(normalizePath('\\\\'), '/')
+  assert.equal(normalizePath('C:\\workspace\\\\docs\\a.txt'), 'C:/workspace/docs/a.txt')
+  assert.notEqual(
+    pathKey('\\\\fileserver\\shared\\budget.xlsx'),
+    pathKey('/fileserver/shared/budget.xlsx'),
+  )
+  assert.equal(
+    isSamePath('\\\\fileserver\\shared\\budget.xlsx', '/fileserver/shared/budget.xlsx'),
+    false,
+  )
   const attach = (path) => ({ path, name: path, source: 'picker', grantId: 'temporary' })
   const filled = Array.from({ length: 12 }, (_, n) => attach(String(n)))
   assert.deepEqual(dedupeAgentAttachments(filled, [attach('later')]), filled)
@@ -72,7 +94,22 @@ function inputColorsAndPaths() {
       Object.defineProperty(globalThis, 'navigator', { value: { platform: os }, configurable: true })
       assert.equal(dedupeAgentAttachments([attach('a/A.txt')], [attach('a/a.txt')]).length, size)
     }
+    Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true })
+    assert.equal(
+      isSamePath('\\\\FILESERVER\\Shared\\Budget.xlsx', '//fileserver/shared//budget.xlsx'),
+      true,
+    )
+    assert.equal(
+      isSamePath('\\\\fileserver\\shared\\budget.xlsx', '/fileserver/shared/budget.xlsx'),
+      false,
+    )
+    registerFileGrant({ path: '\\\\fileserver\\shared\\budget.xlsx', grantId: 'unc-grant' }, 'document')
+    registerFileGrant({ path: '/fileserver/shared/budget.xlsx', grantId: 'posix-grant' }, 'document')
+    assert.equal(getFileGrantId('//FILESERVER/Shared/Budget.xlsx'), 'unc-grant')
+    assert.equal(getFileGrantId('/fileserver/shared/budget.xlsx'), 'posix-grant')
   } finally {
+    forgetFileGrant('\\\\fileserver\\shared\\budget.xlsx')
+    forgetFileGrant('/fileserver/shared/budget.xlsx')
     if (platform) Object.defineProperty(globalThis, 'navigator', platform)
     else delete globalThis.navigator
   }
