@@ -28,7 +28,7 @@ interface PdfVisibleRendersOptions {
   displayWidth: number
   rotation: PdfRotation
   renderEpochRef: React.MutableRefObject<number>
-  inFlightRendersRef: React.MutableRefObject<Map<number, { width: number; rotation: PdfRotation; sequence: number }>>
+  inFlightRendersRef: React.MutableRefObject<Map<number, { width: number; rotation: PdfRotation; sequence: number; priority?: 'high' | 'low' }>>
   renderedPagesRef: React.MutableRefObject<Map<number, RenderedPage>>
   setRenderRevision: React.Dispatch<React.SetStateAction<number>>
   devicePixelRatio: number
@@ -99,6 +99,7 @@ export function usePdfVisibleRenders({
         || currentPrev.displayWidth !== displayWidth
         || currentPrev.rotation !== rotation
         || currentPrev.pagesLength !== pages.length
+      const targetsChanged = currentPrev.targetsKey !== targetsKey
       prevRenderConfigRef.current = {
         client,
         devicePixelRatio,
@@ -111,6 +112,14 @@ export function usePdfVisibleRenders({
         renderEpochRef.current += 1
         // In-flight results belong to the old geometry; they resolve stale.
         inFlightRendersRef.current.clear()
+        client.cancelRenders?.({ keepPages: renderTargets, minEpoch: renderEpochRef.current })
+      } else if (targetsChanged) {
+        for (const pageIndex of [...inFlightRendersRef.current.keys()]) {
+          if (!targets.has(pageIndex)) {
+            inFlightRendersRef.current.delete(pageIndex)
+          }
+        }
+        client.cancelRenders?.({ keepPages: renderTargets, minEpoch: renderEpochRef.current })
       }
       const epoch = renderEpochRef.current
 
@@ -152,17 +161,19 @@ export function usePdfVisibleRenders({
           && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
         ) continue
 
+        const priority = visibleSet.has(pageIndex) ? 'high' : 'low'
         // F8: de-duplicate in-flight requests. Every scroll tick re-runs this
         // effect; without this gate pages already rendering were requested a
         // second time. The sequence makes stale responses (older request
         // resolving after a newer one) drop instead of overwriting a fresh
-        // bitmap.
+        // bitmap. Allow upgrading a queued low-priority lookahead to high.
         const inFlight = inFlightRendersRef.current.get(pageIndex)
         if (
           !forced
           && inFlight
           && inFlight.width === requiredWidth
           && inFlight.rotation === rotation
+          && !(priority === 'high' && inFlight.priority === 'low')
         ) continue
         const sequence = inFlight?.sequence !== undefined
           ? inFlight.sequence + 1
@@ -172,8 +183,8 @@ export function usePdfVisibleRenders({
           width: requiredWidth,
           rotation,
           sequence,
+          priority,
         })
-        const priority = visibleSet.has(pageIndex) ? 'high' : 'low'
         // The success and failure paths must agree on ownership. In particular
         // an unmounted worker cannot report an error for the replacement view.
         const ownsRequest = () => clientRef.current === client

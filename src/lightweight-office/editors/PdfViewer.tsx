@@ -189,8 +189,9 @@ export function PdfViewer({
   // (de-duped across effect re-runs) and per-page request sequences (stale
   // responses dropped).
   const renderTargetsRef = useRef<Set<number>>(new Set())
+  const latestRenderTargetsRef = useRef<number[]>([])
   const inFlightRendersRef = useRef<
-    Map<number, { width: number; rotation: PdfRotation; sequence: number }>
+    Map<number, { width: number; rotation: PdfRotation; sequence: number; priority?: 'high' | 'low' }>
   >(new Map())
   const renderSequenceRef = useRef<Map<number, number>>(new Map())
   // Previous render inputs, used to tell a real config change (which must
@@ -659,6 +660,8 @@ export function PdfViewer({
     forcedRerenderRef, renderSequenceRef, renderDispatchTick
   })
 
+  latestRenderTargetsRef.current = renderTargets
+
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
     const client = clientRef.current
@@ -668,6 +671,7 @@ export function PdfViewer({
     const targets = new Set(renderTargets)
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
     const cached = textLayersRef.current
+    const requestedPages = new Set<number>()
     let changed = false
     // Touch active targets as MRU and evict only beyond the 20-page LRU budget.
     for (const pageIndex of renderTargets) {
@@ -687,6 +691,7 @@ export function PdfViewer({
     }
     const requestLayer = (pageIndex: number, priority: 'high' | 'low') => {
       if (cached.has(pageIndex)) return
+      requestedPages.add(pageIndex)
       void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
           if (cancelled || clientRef.current !== client) return
@@ -701,6 +706,7 @@ export function PdfViewer({
           setTextLayerVersion((value) => value + 1)
         })
         .catch((cause) => {
+          if (cause instanceof MuPdfClientError && cause.code === 'text-layer-cancelled') return
           if (!cancelled && clientRef.current === client) {
             console.error('[PdfViewer] text layer failed:', pageIndex + 1, cause)
           }
@@ -723,6 +729,13 @@ export function PdfViewer({
     return () => {
       cancelled = true
       if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+      if (requestedPages.size > 0 && clientRef.current === client) {
+        const nextTargets = new Set(latestRenderTargetsRef.current)
+        const stalePages = [...requestedPages].filter((pageIndex) => !nextTargets.has(pageIndex))
+        if (stalePages.length > 0) {
+          client.cancelTextLayers?.({ pages: stalePages })
+        }
+      }
     }
   }, [pages.length, renderTargets, visiblePages])
 

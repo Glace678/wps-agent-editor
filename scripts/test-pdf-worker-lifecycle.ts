@@ -807,6 +807,48 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(freshRender.pageIndex, 0)
     assert.equal(loadedLayer.pageIndex, 2)
     assert.equal(order[0], 'high-render', `expected high-priority render ahead of low-priority textLayer, got ${order.join(' -> ')}`)
+
+    // 3. Viewport-scoped cancelRenders + cancelTextLayers evict off-screen queued jobs
+    // before WASM execution, prioritize the latest visible page, and preserve FIFO barriers.
+    client.invalidateTextLayer(2)
+    const burstOrder: string[] = []
+    // Queue a blocker render on page 0 (starts immediately), then off-screen renders/layers
+    // and a final visible page 2 render + text layer + barrier save.
+    const burstBlocker = client.render(0, 200, 0, { priority: 'high', epoch: 3 })
+    const offscreenRender = client.render(1, 200, 0, { priority: 'high', epoch: 3 })
+    const offscreenLayer = client.loadTextLayer(1, 'high')
+    client.cancelRenders({ keepPages: [2], minEpoch: 3 })
+    client.cancelTextLayers({ pages: [1] })
+    const finalVisibleRender = client.render(2, 200, 0, { priority: 'high', epoch: 3 }).then((res) => {
+      burstOrder.push('render-2')
+      return res
+    })
+    const finalVisibleLayer = client.loadTextLayer(2, 'high').then((layer) => {
+      burstOrder.push('layer-2')
+      return layer
+    })
+    const barrierSave = client.save().then((saved) => {
+      burstOrder.push('save')
+      return saved
+    })
+    await assert.rejects(offscreenRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(offscreenLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+    await burstBlocker.catch((err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'render-superseded')
+    })
+    const [finalRes, finalLayer, savedAfterBurst] = await deadline(
+      Promise.all([finalVisibleRender, finalVisibleLayer, barrierSave]),
+      'final visible page + barrier save after scroll burst',
+    )
+    assert.equal(finalRes.pageIndex, 2)
+    assert.equal(finalLayer.pageIndex, 2)
+    assert.ok(savedAfterBurst.data.byteLength > 0)
+    assert.equal(burstOrder[0], 'render-2', `expected active visible render first, got ${burstOrder.join(' -> ')}`)
+    assert.equal(burstOrder[burstOrder.length - 1], 'save', `expected FIFO barrier save last, got ${burstOrder.join(' -> ')}`)
+    // Revisiting canceled page 1 text layer must retry cleanly (textLayerCache not poisoned).
+    const retriedLayer = await deadline(client.loadTextLayer(1, 'high'), 'retry canceled text layer')
+    assert.equal(retriedLayer.pageIndex, 1)
+    assert.equal(client.isDegraded, false, 'cancellation must never degrade the worker')
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -921,6 +963,52 @@ async function warmWorkerPoolAndFontLru(): Promise<void> {
   assert.equal(recovered.byteLength, 6, 'failed font read must not be cached')
 }
 
+async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  let degradedEvents = 0
+  const client = new MuPdfWorkerClient('cancel-timers-doc')
+  const worker = WorkerPort.latest!
+  client.onDegraded(() => { degradedEvents += 1 })
+  try {
+    // Resolve page 0 text layer first so we verify resolved cache entries survive cancelTextLayers.
+    const resolvedPromise = client.loadTextLayer(0, 'high')
+    const resolvedReq = worker.requests.at(-1)!
+    worker.reply(resolvedReq, { pageIndex: 0, lines: [{ text: 'page 0', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
+    await resolvedPromise
+
+    // Queue render and text layer for off-screen page 5, then cancel both.
+    const canceledRender = client.render(5, 300, 0, { priority: 'high', epoch: 1 })
+    const canceledLayer = client.loadTextLayer(5, 'high')
+    client.cancelRenders({ keepPages: [20], minEpoch: 1 })
+    client.cancelTextLayers({ pages: [0, 5] })
+
+    await assert.rejects(canceledRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(canceledLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+
+    // Advance past the 120s watchdog timeout: canceled requests must have cleared their timers
+    // and must NEVER trigger request-timeout or markDegraded().
+    mock.timers.tick(150_000)
+    assert.equal(degradedEvents, 0, 'canceled requests must never degrade the worker')
+    assert.equal(client.isDegraded, false)
+
+    // Already-resolved page 0 remains cached (no new worker request).
+    const requestCountBefore = worker.requests.length
+    assert.equal((await client.loadTextLayer(0)).lines[0]?.text, 'page 0')
+    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer should remain cached')
+
+    // Canceled page 5 was evicted from textLayerCache, so revisiting it posts a fresh request.
+    const retryLayer = client.loadTextLayer(5, 'high')
+    assert.equal(worker.requests.length, requestCountBefore + 1)
+    const retryReq = worker.requests.at(-1)!
+    assert.equal(retryReq.type, 'loadTextLayer')
+    worker.reply(retryReq, { pageIndex: 5, lines: [{ text: 'page 5 retry', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
+    assert.equal((await retryLayer).lines[0]?.text, 'page 5 retry')
+  } finally {
+    client.dispose()
+    mock.timers.reset()
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -929,6 +1017,7 @@ async function main(): Promise<void> {
     await readTimeoutKeepsAllPostedEditResults()
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
+    await cancelRendersAndTextLayersClearTimersAndCache()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()

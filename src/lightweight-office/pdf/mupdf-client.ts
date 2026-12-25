@@ -18,6 +18,9 @@ interface PendingRequest {
   type: PdfWorkerRequest['type']
   mutation: boolean
   documentId: string
+  pageIndex?: number
+  epoch?: number
+  promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
 }
@@ -332,14 +335,24 @@ export class MuPdfWorkerClient {
     }
     const requestId = crypto.randomUUID()
     const payload = { ...request, requestId, documentId: this.documentId } as PdfWorkerRequest
-    return new Promise<TResult>((resolve, reject) => {
-      this.pending.set(requestId, {
+    const pageIndex = 'pageIndex' in request && typeof request.pageIndex === 'number'
+      ? request.pageIndex
+      : undefined
+    const epoch = 'epoch' in request && typeof request.epoch === 'number'
+      ? request.epoch
+      : undefined
+    let pendingEntry: PendingRequest | undefined
+    const promise = new Promise<TResult>((resolve, reject) => {
+      pendingEntry = {
         type: request.type,
         mutation,
         documentId: this.documentId,
+        pageIndex,
+        epoch,
         resolve: resolve as (value: unknown) => void,
         reject,
-      })
+      }
+      this.pending.set(requestId, pendingEntry)
       const timer = setTimeout(() => {
         if (!this.pending.has(requestId)) return
         this.pending.delete(requestId)
@@ -366,6 +379,8 @@ export class MuPdfWorkerClient {
         reject(error)
       }
     })
+    if (pendingEntry) pendingEntry.promise = promise
+    return promise
   }
 
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
@@ -426,6 +441,75 @@ export class MuPdfWorkerClient {
       if (this.textLayerCache.get(pageIndex) === promise) this.textLayerCache.delete(pageIndex)
     })
     return promise
+  }
+
+  /**
+   * Cancel queued/in-flight render requests outside the active viewport or older
+   * than minEpoch. Clears watchdog timers immediately without degrading the worker.
+   */
+  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    const minEpoch = options?.minEpoch
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'render' || pending.pageIndex === undefined) continue
+      const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
+      const staleEpoch = minEpoch !== undefined
+        && pending.epoch !== undefined
+        && pending.epoch < minEpoch
+      if (outsideViewport || staleEpoch) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        pending.reject(new MuPdfClientError('render-superseded', 'Superseded by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelRenders',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        keepPages: options?.keepPages,
+        minEpoch,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
+  /**
+   * Cancel queued/in-flight loadTextLayer requests on both client and worker.
+   * Clears timers immediately and removes canceled entries from textLayerCache
+   * so revisiting a page retries cleanly without degrading the worker.
+   */
+  cancelTextLayers(options?: { pages?: number[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'loadTextLayer' || pending.pageIndex === undefined) continue
+      const shouldCancel = (cancelSet !== null && cancelSet.has(pending.pageIndex))
+        || (keepSet !== null && !keepSet.has(pending.pageIndex))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        if (pending.promise && this.textLayerCache.get(pending.pageIndex) === pending.promise) {
+          this.textLayerCache.delete(pending.pageIndex)
+        }
+        pending.reject(new MuPdfClientError('text-layer-cancelled', 'Cancelled by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelTextLayers',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        pages: options?.pages,
+        keepPages: options?.keepPages,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
   }
 
   /** 正文行被替换后，该页文字层已失效，必须丢弃缓存以便重新提取。 */

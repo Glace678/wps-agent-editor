@@ -148,6 +148,20 @@ export type PdfWorkerRequest =
       priority?: 'high' | 'low'
     }
   | {
+      type: 'cancelRenders'
+      requestId: string
+      documentId: string
+      keepPages?: number[]
+      minEpoch?: number
+    }
+  | {
+      type: 'cancelTextLayers'
+      requestId: string
+      documentId: string
+      pages?: number[]
+      keepPages?: number[]
+    }
+  | {
       type: 'upsertText'
       requestId: string
       documentId: string
@@ -345,6 +359,9 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
         record(paragraph) && textLine(paragraph) && Array.isArray(paragraph.lines) && paragraph.lines.every(textLine))
     case 'warmup': return record(value) && value.ready === true
     case 'close': return record(value) && value.closed === true
+    case 'cancelRenders':
+    case 'cancelTextLayers':
+      return false
     default: return isPdfMutationResult(value)
   }
 }
