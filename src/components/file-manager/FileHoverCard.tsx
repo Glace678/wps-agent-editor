@@ -41,6 +41,41 @@ function readDocumentIsDark(): boolean {
     && document.documentElement.classList.contains('dark')
 }
 
+const themeListeners = new Set<() => void>()
+let sharedThemeObserver: MutationObserver | null = null
+let sharedThemeWindowListener: (() => void) | null = null
+
+function subscribeDocumentTheme(listener: () => void): () => void {
+  themeListeners.add(listener)
+
+  if (themeListeners.size === 1 && typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const notify = () => {
+      for (const fn of themeListeners) fn()
+    }
+    sharedThemeWindowListener = notify
+    window.addEventListener(APP_THEME_EVENT, notify)
+    if (typeof MutationObserver !== 'undefined') {
+      sharedThemeObserver = new MutationObserver(notify)
+      sharedThemeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      })
+    }
+  }
+
+  return () => {
+    themeListeners.delete(listener)
+    if (themeListeners.size === 0) {
+      if (sharedThemeWindowListener && typeof window !== 'undefined') {
+        window.removeEventListener(APP_THEME_EVENT, sharedThemeWindowListener)
+      }
+      sharedThemeWindowListener = null
+      sharedThemeObserver?.disconnect()
+      sharedThemeObserver = null
+    }
+  }
+}
+
 /**
  * 文件/文件夹悬停信息卡（浏览列表、最近列表共用）。
  *
@@ -61,6 +96,7 @@ export function FileHoverCard({
   const cardRef = useRef<HTMLDivElement>(null)
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const repositionRafRef = useRef<number | null>(null)
   // 滚轮滚动后暂时屏蔽悬停，避免弹层跟着滚动内容停在视口顶部/底部
   const wheelSuppressedRef = useRef(false)
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -84,12 +120,17 @@ export function FileHoverCard({
   const measure = useCallback(() => {
     const trigger = triggerRef.current
     const card = cardRef.current
-    if (!trigger || !card) return
+    if (!trigger || !card || !trigger.isConnected) return
 
     const t = trigger.getBoundingClientRect()
+    const vh = window.innerHeight
+    if (vh > 0 && (t.bottom < 0 || t.top > vh)) {
+      setOpen(false)
+      setCoords(null)
+      return
+    }
     const c = card.getBoundingClientRect()
     const vw = window.innerWidth
-    const vh = window.innerHeight
 
     // 优先右侧；不够则左侧；再不行放下方/上方
     let placement: Coords['placement'] = 'right'
@@ -119,7 +160,10 @@ export function FileHoverCard({
   const show = useCallback(() => {
     if (disabled || wheelSuppressedRef.current) return
     clearTimers()
-    openTimer.current = setTimeout(() => setOpen(true), openDelay)
+    openTimer.current = setTimeout(() => {
+      setIsDark(readDocumentIsDark())
+      setOpen(true)
+    }, openDelay)
   }, [clearTimers, disabled, openDelay])
 
   const dismissOnWheel = useCallback(() => {
@@ -152,18 +196,32 @@ export function FileHoverCard({
 
   useEffect(() => {
     if (!open) return
-    const onReposition = () => measure()
+    const onReposition = () => {
+      if (repositionRafRef.current !== null) return
+      repositionRafRef.current = requestAnimationFrame(() => {
+        repositionRafRef.current = null
+        measure()
+      })
+    }
     window.addEventListener('resize', onReposition)
     window.addEventListener('scroll', onReposition, true)
     return () => {
       window.removeEventListener('resize', onReposition)
       window.removeEventListener('scroll', onReposition, true)
+      if (repositionRafRef.current !== null) {
+        cancelAnimationFrame(repositionRafRef.current)
+        repositionRafRef.current = null
+      }
     }
   }, [open, measure])
 
   useEffect(() => () => {
     clearTimers()
     if (wheelTimer.current) clearTimeout(wheelTimer.current)
+    if (repositionRafRef.current !== null) {
+      cancelAnimationFrame(repositionRafRef.current)
+      repositionRafRef.current = null
+    }
   }, [clearTimers])
 
   useEffect(() => {
@@ -173,18 +231,13 @@ export function FileHoverCard({
     setCoords(null)
   }, [disabled, clearTimers])
 
-  // Keep outline color in sync with app theme (class on <html>).
+  // Keep outline color in sync with app theme (class on <html>) only while open.
   useEffect(() => {
+    if (!open) return
     const sync = () => setIsDark(readDocumentIsDark())
     sync()
-    window.addEventListener(APP_THEME_EVENT, sync)
-    const observer = new MutationObserver(sync)
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => {
-      window.removeEventListener(APP_THEME_EVENT, sync)
-      observer.disconnect()
-    }
-  }, [])
+    return subscribeDocumentTheme(sync)
+  }, [open])
 
   const card =
     open &&
