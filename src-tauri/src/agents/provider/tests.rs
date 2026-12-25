@@ -666,3 +666,161 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
     handle.join().unwrap();
     assert_eq!(result.text, "recovered");
 }
+
+#[test]
+fn parse_retry_after_clamps_huge_floats_and_rejects_invalid_numbers() {
+    use reqwest::header::HeaderValue;
+    use std::time::Duration;
+
+    let max = Duration::from_secs(15);
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("1e30"))),
+        Some(max)
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("18446744073709551616"))),
+        Some(max)
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("2.5"))),
+        Some(Duration::from_millis(2500))
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-1"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-0.5"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("NaN"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("inf"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-inf"))),
+        None
+    );
+}
+
+#[test]
+fn parse_retry_after_parses_rfc9110_http_dates() {
+    use reqwest::header::HeaderValue;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // Anchor: Sun, 06 Nov 1994 08:49:37 GMT == Unix timestamp 784111777
+    let anchor = UNIX_EPOCH + Duration::from_secs(784_111_777);
+
+    // 5 seconds in the future -> 5s delay
+    let future_within_cap = HeaderValue::from_static("Sun, 06 Nov 1994 08:49:42 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&future_within_cap), anchor),
+        Some(Duration::from_secs(5))
+    );
+
+    // 2 minutes in the future -> clamped to 15s cap
+    let future_beyond_cap = HeaderValue::from_static("Sun, 06 Nov 1994 08:51:37 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&future_beyond_cap), anchor),
+        Some(Duration::from_secs(15))
+    );
+
+    // Past date -> Duration::ZERO (no underflow)
+    let past = HeaderValue::from_static("Sun, 06 Nov 1994 08:49:00 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&past), anchor),
+        Some(Duration::ZERO)
+    );
+
+    // Pre-epoch date -> Duration::ZERO
+    let pre_epoch = HeaderValue::from_static("Wed, 31 Dec 1969 23:59:59 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&pre_epoch), anchor),
+        Some(Duration::ZERO)
+    );
+
+    // Invalid calendar dates and malformed strings -> None
+    for invalid in [
+        "Sun, 31 Feb 1994 08:49:37 GMT",
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "not-a-date",
+    ] {
+        let header = HeaderValue::from_static(invalid);
+        assert_eq!(
+            parse_retry_after_at(Some(&header), anchor),
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_502_error_response_returns_provider_http_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let body_size = MAX_PROVIDER_BODY_BYTES + 1024;
+    let handle = std::thread::spawn(move || {
+        let mut body = Vec::with_capacity(body_size);
+        let prefix = b"<html><body>upstream gateway overloaded</body></html>";
+        body.extend_from_slice(prefix);
+        body.resize(body_size, b'x');
+        let headers = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nRetry-After: 0\r\nContent-Length: {body_size}\r\nConnection: close\r\n\r\n"
+        );
+        // Initial attempt + 3 transient retries = 4 requests
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let error = send_provider_payload(request, &CancellationToken::new(), None)
+        .await
+        .err()
+        .expect("502 should return an error");
+    handle.join().unwrap();
+    assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+    assert!(error.retryable);
+    assert!(error.message.contains("502"), "message={}", error.message);
+    assert!(
+        error.message.contains("upstream gateway overloaded"),
+        "message={}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_sse_drop_maps_to_retryable_transport_error() {
+    // Send valid HTTP 200 SSE headers with chunked encoding, one valid SSE chunk,
+    // then a truncated chunk frame and abrupt EOF so reqwest yields a mid-stream error.
+    let response = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n\r\n",
+        "31\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\r\n",
+        "20\r\n",
+        "data: truncated",
+    );
+    let address = serve_once(response.as_bytes(), None);
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let error = send_provider_payload(request, &CancellationToken::new(), None)
+        .await
+        .err()
+        .expect("truncated chunked stream should fail");
+    assert_eq!(error.code, codes::HTTP_ERROR);
+    assert!(error.retryable);
+}
