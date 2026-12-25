@@ -628,15 +628,8 @@ pub enum AuthType {
     Oauth,
 }
 
-pub fn validate_base_url(value: &str) -> AppResult<String> {
-    let mut url = Url::parse(value.trim())?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_BASE_URL,
-            "Provider URLs cannot contain credentials",
-        ));
-    }
-    let is_loopback = matches!(
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    matches!(
         url.host(),
         Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
     ) || matches!(
@@ -645,7 +638,24 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     ) || matches!(
         url.host(),
         Some(url::Host::Ipv6(ip)) if ip.is_loopback()
-    );
+    )
+}
+
+pub(crate) fn is_loopback_base_url(value: &str) -> bool {
+    Url::parse(value.trim())
+        .map(|url| is_loopback_url(&url))
+        .unwrap_or(false)
+}
+
+pub fn validate_base_url(value: &str) -> AppResult<String> {
+    let mut url = Url::parse(value.trim())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BASE_URL,
+            "Provider URLs cannot contain credentials",
+        ));
+    }
+    let is_loopback = is_loopback_url(&url);
     if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         return Err(AppError::new(
             crate::error::codes::INVALID_BASE_URL,

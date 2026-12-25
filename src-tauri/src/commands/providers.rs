@@ -1,10 +1,10 @@
 use crate::{
     error::{AppError, AppResult},
     providers::{
-        catalog::{builtin_provider, builtin_providers},
+        catalog::{builtin_provider, builtin_providers, has_unresolved_url_template},
         store::{
-            validate_base_url, AuthStatus, CustomProviderConfig, ProviderDefinition, ProviderModel,
-            ProviderProtocol,
+            is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
+            ProviderDefinition, ProviderModel, ProviderProtocol,
         },
     },
     state::AppState,
@@ -211,30 +211,46 @@ pub async fn providers_custom_test(
     input: CustomProviderTestInput,
     state: State<'_, AppState>,
 ) -> AppResult<CustomProviderTestResult> {
-    // D3: an empty key used to be sent as an empty Bearer and surface as a
-    // misleading 401 "unauthorized". Report the actual problem so the UI can
-    // point the user at the API-key field.
-    if input.api_key.trim().is_empty() {
-        return Ok(CustomProviderTestResult {
-            success: false,
-            models: vec![],
-            error: Some("missing-api-key"),
-        });
-    }
+    Ok(run_custom_provider_test(&state.providers.client, input).await)
+}
+
+async fn run_custom_provider_test(
+    client: &reqwest::Client,
+    input: CustomProviderTestInput,
+) -> CustomProviderTestResult {
     // wps_03 D3: validation failures (malformed URL, embedded credentials,
     // non-HTTPS URL) must land in the result payload so the UI can highlight
     // the URL field, instead of propagating as a generic command error.
     let base_url = match validate_base_url(&input.base_url) {
         Ok(base_url) => base_url,
         Err(_) => {
-            return Ok(CustomProviderTestResult {
+            return CustomProviderTestResult {
                 success: false,
                 models: vec![],
                 error: Some("invalid-base-url"),
-            })
+            }
         }
     };
     let protocol = resolve_test_protocol(&base_url, input.protocol.as_ref());
+    if matches!(protocol, ProviderProtocol::Bedrock) {
+        return CustomProviderTestResult {
+            success: false,
+            models: vec![],
+            error: Some("unsupported-protocol"),
+        };
+    }
+    let api_key = input.api_key.trim();
+    // D3: an empty key used to be sent as an empty Bearer and surface as a
+    // misleading 401 "unauthorized". Report the actual problem for remote
+    // endpoints, while allowing keyless local loopback servers (LM Studio,
+    // Ollama, etc.).
+    if api_key.is_empty() && !is_loopback_base_url(&base_url) {
+        return CustomProviderTestResult {
+            success: false,
+            models: vec![],
+            error: Some("missing-api-key"),
+        };
+    }
     let (url, request) = match protocol {
         ProviderProtocol::Anthropic => {
             let root = base_url.trim_end_matches('/');
@@ -243,12 +259,10 @@ pub async fn providers_custom_test(
             } else {
                 format!("{root}/v1/models")
             };
-            let request = state
-                .providers
-                .client
-                .get(&url)
-                .header("x-api-key", input.api_key.trim())
-                .header("anthropic-version", "2023-06-01");
+            let mut request = client.get(&url).header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                request = request.header("x-api-key", api_key);
+            }
             (url, request)
         }
         ProviderProtocol::Google => {
@@ -258,21 +272,28 @@ pub async fn providers_custom_test(
             } else {
                 format!("{root}/v1beta/models")
             };
-            let request = state
-                .providers
-                .client
-                .get(&url)
-                .header("x-goog-api-key", input.api_key.trim());
+            let mut request = client.get(&url);
+            if !api_key.is_empty() {
+                request = request.header("x-goog-api-key", api_key);
+            }
             (url, request)
         }
-        _ => {
+        ProviderProtocol::Openai
+        | ProviderProtocol::OpenaiCompatible
+        | ProviderProtocol::Unknown => {
             let url = format!("{}/models", base_url.trim_end_matches('/'));
-            let request = state
-                .providers
-                .client
-                .get(&url)
-                .bearer_auth(input.api_key.trim());
+            let mut request = client.get(&url);
+            if !api_key.is_empty() {
+                request = request.bearer_auth(api_key);
+            }
             (url, request)
+        }
+        ProviderProtocol::Bedrock => {
+            return CustomProviderTestResult {
+                success: false,
+                models: vec![],
+                error: Some("unsupported-protocol"),
+            };
         }
     };
     let _ = url;
@@ -285,20 +306,20 @@ pub async fn providers_custom_test(
     let response = match response {
         Ok(response) => response,
         Err(_) => {
-            return Ok(CustomProviderTestResult {
+            return CustomProviderTestResult {
                 success: false,
                 models: vec![],
                 error: Some("connection-failed"),
-            })
+            }
         }
     };
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Ok(CustomProviderTestResult {
+        return CustomProviderTestResult {
             success: false,
             models: vec![],
             error: Some("unauthorized"),
-        });
+        };
     }
     if !status.is_success() {
         let error_code = if matches!(
@@ -324,29 +345,29 @@ pub async fn providers_custom_test(
         } else {
             "connection-failed"
         };
-        return Ok(CustomProviderTestResult {
+        return CustomProviderTestResult {
             success: false,
             models: vec![],
             error: Some(error_code),
-        });
+        };
     }
     let value = match crate::agents::provider::read_bounded_json(response).await {
         Ok(value) => value,
         Err(_) => {
-            return Ok(CustomProviderTestResult {
+            return CustomProviderTestResult {
                 success: false,
                 models: vec![],
                 error: Some("connection-failed"),
-            })
+            }
         }
     };
     let models = parse_test_models(&protocol, &value);
     let success = !models.is_empty();
-    Ok(CustomProviderTestResult {
+    CustomProviderTestResult {
         success,
         models,
         error: (!success).then_some("no-models"),
-    })
+    }
 }
 
 fn resolve_test_protocol(base_url: &str, explicit: Option<&ProviderProtocol>) -> ProviderProtocol {
@@ -447,6 +468,10 @@ async fn fetch_models_dev(client: &reqwest::Client) -> AppResult<Vec<ProviderDef
         .await?
         .error_for_status()?;
     let catalog = crate::agents::provider::read_bounded_json(response).await?;
+    parse_models_dev_catalog(catalog)
+}
+
+fn parse_models_dev_catalog(catalog: Value) -> AppResult<Vec<ProviderDefinition>> {
     let payload: HashMap<String, Value> = serde_json::from_value(catalog).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_PROVIDER_RESPONSE,
@@ -456,7 +481,7 @@ async fn fetch_models_dev(client: &reqwest::Client) -> AppResult<Vec<ProviderDef
     let mut providers = Vec::with_capacity(payload.len());
     for (id, provider) in payload {
         let api = provider["api"].as_str().unwrap_or_default();
-        if api.is_empty() {
+        if api.is_empty() && builtin_provider(&id).is_none() {
             continue;
         }
         let npm = provider["npm"].as_str().unwrap_or_default();
@@ -515,7 +540,14 @@ async fn fetch_models_dev(client: &reqwest::Client) -> AppResult<Vec<ProviderDef
 }
 
 fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinition> {
-    let mut providers: HashMap<String, ProviderDefinition> = builtin_providers()
+    merge_with_builtins_from(builtin_providers(), remote)
+}
+
+fn merge_with_builtins_from(
+    builtins: Vec<ProviderDefinition>,
+    remote: Vec<ProviderDefinition>,
+) -> Vec<ProviderDefinition> {
+    let mut providers: HashMap<String, ProviderDefinition> = builtins
         .into_iter()
         .map(|provider| (provider.id.clone(), provider))
         .collect();
@@ -536,6 +568,12 @@ fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinitio
             if provider.env.is_empty() {
                 provider.env.clone_from(&bundled.env);
             }
+            if matches!(provider.protocol, ProviderProtocol::Unknown) {
+                provider.protocol = bundled.protocol.clone();
+            }
+            if provider.default_model.is_none() {
+                provider.default_model.clone_from(&bundled.default_model);
+            }
             if provider.models.is_empty() {
                 provider.models.clone_from(&bundled.models);
             }
@@ -544,6 +582,9 @@ fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinitio
             // with `false` and desync the local-provider UX. Keep the most-local flag.
             provider.is_local |= bundled.is_local;
         } else {
+            if provider.api.trim().is_empty() {
+                continue;
+            }
             let Ok(validated_api) = validate_base_url(&provider.api) else {
                 continue;
             };
@@ -558,15 +599,22 @@ fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinitio
 }
 
 fn apply_base_url_override(provider: &mut ProviderDefinition, override_url: Option<String>) {
-    let default_api = provider
-        .default_api
-        .get_or_insert_with(|| provider.api.clone())
-        .clone();
+    if !provider.is_api_overridden
+        && provider.default_api.is_none()
+        && !provider.api.is_empty()
+        && !has_unresolved_url_template(&provider.api)
+    {
+        provider.default_api = Some(provider.api.clone());
+    }
     if let Some(override_url) = override_url {
         provider.api = override_url;
         provider.is_api_overridden = true;
     } else {
-        provider.api = default_api;
+        if let Some(default_api) = provider.default_api.as_ref() {
+            provider.api.clone_from(default_api);
+        } else if provider.is_api_overridden {
+            provider.api.clear();
+        }
         provider.is_api_overridden = false;
     }
 }
@@ -695,5 +743,329 @@ mod tests {
             .find(|provider| provider.id == "remote-valid")
             .expect("valid remote provider retained");
         assert_eq!(valid.api, "https://trusted.example/v1");
+    }
+
+    #[test]
+    fn parse_and_merge_update_models_for_empty_api_builtins_and_drop_unknowns() {
+        let catalog = serde_json::json!({
+            "google": {
+                "name": "Google",
+                "npm": "@ai-sdk/google",
+                "models": {
+                    "gemini-3-pro": {
+                        "name": "Gemini 3 Pro",
+                        "modalities": { "input": ["text"], "output": ["text"] }
+                    }
+                }
+            },
+            "openai": {
+                "name": "OpenAI",
+                "api": "",
+                "npm": "@ai-sdk/openai",
+                "models": {
+                    "gpt-5.4": {
+                        "name": "GPT-5.4",
+                        "modalities": { "input": ["text"], "output": ["text"] }
+                    }
+                }
+            },
+            "unknown-empty": {
+                "name": "Unknown Empty",
+                "api": "",
+                "npm": "@ai-sdk/openai-compatible",
+                "models": {
+                    "mystery-model": {
+                        "name": "Mystery Model",
+                        "modalities": { "input": ["text"], "output": ["text"] }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_models_dev_catalog(catalog).expect("valid catalog JSON");
+        assert!(parsed.iter().any(|provider| provider.id == "google"));
+        assert!(parsed.iter().any(|provider| provider.id == "openai"));
+        assert!(parsed.iter().all(|provider| provider.id != "unknown-empty"));
+
+        // Also feed an empty-API unknown provider directly into merge_with_builtins
+        // to ensure merge_with_builtins drops it independently of fetch_models_dev.
+        let mut remote = parsed;
+        remote.push(ProviderDefinition {
+            id: "unknown-direct-empty".into(),
+            name: "Unknown Direct Empty".into(),
+            api: String::new(),
+            npm: String::new(),
+            doc: None,
+            env: vec![],
+            protocol: ProviderProtocol::OpenaiCompatible,
+            models: vec![ProviderModel {
+                id: "m1".into(),
+                name: "M1".into(),
+                family: None,
+                reasoning: None,
+            }],
+            default_model: None,
+            default_api: None,
+            is_api_overridden: false,
+            is_custom: false,
+            is_local: false,
+        });
+
+        let merged = merge_with_builtins(remote);
+        assert!(merged
+            .iter()
+            .all(|provider| provider.id != "unknown-direct-empty"));
+
+        let google = merged
+            .iter()
+            .find(|provider| provider.id == "google")
+            .expect("google present");
+        assert_eq!(google.api, "https://generativelanguage.googleapis.com");
+        assert_eq!(google.models.len(), 1);
+        assert_eq!(google.models[0].id, "gemini-3-pro");
+
+        let openai = merged
+            .iter()
+            .find(|provider| provider.id == "openai")
+            .expect("openai present");
+        assert_eq!(openai.api, "https://api.openai.com/v1");
+        assert_eq!(openai.models.len(), 1);
+        assert_eq!(openai.models[0].id, "gpt-5.4");
+    }
+
+    #[test]
+    fn merge_preserves_bundled_protocol_and_default_model_for_openrouter() {
+        let remote = vec![ProviderDefinition {
+            id: "openrouter".into(),
+            name: "OpenRouter".into(),
+            api: "https://openrouter.ai/api/v1".into(),
+            npm: "@openrouter/ai-sdk-provider".into(),
+            doc: None,
+            env: vec![],
+            protocol: ProviderProtocol::Unknown,
+            models: vec![ProviderModel {
+                id: "openai/gpt-4.1".into(),
+                name: "GPT-4.1".into(),
+                family: None,
+                reasoning: None,
+            }],
+            default_model: None,
+            default_api: None,
+            is_api_overridden: false,
+            is_custom: false,
+            is_local: false,
+        }];
+
+        // Verify against the real bundled catalog.
+        let merged = merge_with_builtins(remote.clone());
+        let openrouter = merged
+            .iter()
+            .find(|provider| provider.id == "openrouter")
+            .expect("openrouter present");
+        assert!(matches!(
+            openrouter.protocol,
+            ProviderProtocol::OpenaiCompatible
+        ));
+
+        // Verify non-None bundled default_model is also preserved when remote has None.
+        let mut bundled_openrouter = builtin(
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        );
+        bundled_openrouter.default_model = Some("anthropic/claude-sonnet-4".into());
+        let merged_custom = merge_with_builtins_from(vec![bundled_openrouter], remote);
+        let merged_openrouter = merged_custom
+            .iter()
+            .find(|provider| provider.id == "openrouter")
+            .expect("openrouter present");
+        assert!(matches!(
+            merged_openrouter.protocol,
+            ProviderProtocol::OpenaiCompatible
+        ));
+        assert_eq!(
+            merged_openrouter.default_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+    }
+
+    #[test]
+    fn apply_base_url_override_leaves_default_api_none_for_template_urls() {
+        let mut databricks = ProviderDefinition {
+            id: "databricks".into(),
+            name: "Databricks".into(),
+            api: "https://${DATABRICKS_HOST}/ai-gateway/mlflow/v1".into(),
+            npm: "@ai-sdk/openai-compatible".into(),
+            doc: None,
+            env: vec![],
+            protocol: ProviderProtocol::OpenaiCompatible,
+            models: vec![],
+            default_model: None,
+            default_api: None,
+            is_api_overridden: false,
+            is_custom: false,
+            is_local: false,
+        };
+
+        apply_base_url_override(&mut databricks, None);
+        assert_eq!(databricks.default_api, None);
+        assert!(!databricks.is_api_overridden);
+
+        apply_base_url_override(
+            &mut databricks,
+            Some("https://workspace.cloud.databricks.com/ai-gateway/mlflow/v1".into()),
+        );
+        assert_eq!(databricks.default_api, None);
+        assert_eq!(
+            databricks.api,
+            "https://workspace.cloud.databricks.com/ai-gateway/mlflow/v1"
+        );
+        assert!(databricks.is_api_overridden);
+
+        // Clearing the override must not promote the previous override into default_api.
+        apply_base_url_override(&mut databricks, None);
+        assert_eq!(databricks.default_api, None);
+        assert!(!databricks.is_api_overridden);
+    }
+
+    #[tokio::test]
+    async fn custom_test_allows_empty_api_key_on_loopback_and_omits_auth_header() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let saw_auth_header = Arc::new(AtomicBool::new(false));
+        let saw_auth_header_server = Arc::clone(&saw_auth_header);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept connection");
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read request");
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if request.contains("\nauthorization:") {
+                saw_auth_header_server.store(true, Ordering::SeqCst);
+            }
+            let body = r#"{"data":[{"id":"local-llama","display_name":"Local Llama"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client");
+        let result = run_custom_provider_test(
+            &client,
+            CustomProviderTestInput {
+                base_url: format!("http://{addr}/v1"),
+                api_key: String::new(),
+                protocol: Some(ProviderProtocol::OpenaiCompatible),
+            },
+        )
+        .await;
+
+        server.await.expect("server task completed");
+        assert!(result.success, "loopback keyless test should succeed");
+        assert_eq!(result.error, None);
+        assert_eq!(result.models.len(), 1);
+        assert_eq!(result.models[0].id, "local-llama");
+        assert!(
+            !saw_auth_header.load(Ordering::SeqCst),
+            "empty api_key on loopback must omit Authorization header"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_test_rejects_empty_api_key_on_remote_https_and_invalid_url_first() {
+        let client = reqwest::Client::new();
+
+        let missing_key = run_custom_provider_test(
+            &client,
+            CustomProviderTestInput {
+                base_url: "https://api.example.com/v1".into(),
+                api_key: "   ".into(),
+                protocol: Some(ProviderProtocol::OpenaiCompatible),
+            },
+        )
+        .await;
+        assert!(!missing_key.success);
+        assert_eq!(missing_key.error, Some("missing-api-key"));
+
+        let invalid_url = run_custom_provider_test(
+            &client,
+            CustomProviderTestInput {
+                base_url: "http://api.example.com/v1".into(),
+                api_key: String::new(),
+                protocol: Some(ProviderProtocol::OpenaiCompatible),
+            },
+        )
+        .await;
+        assert!(!invalid_url.success);
+        assert_eq!(invalid_url.error, Some("invalid-base-url"));
+    }
+
+    #[tokio::test]
+    async fn custom_test_rejects_bedrock_without_issuing_http_request() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let received_request = Arc::new(AtomicBool::new(false));
+        let received_request_server = Arc::clone(&received_request);
+
+        let server = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_ok()
+            {
+                received_request_server.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client");
+        let result = run_custom_provider_test(
+            &client,
+            CustomProviderTestInput {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "secret-should-never-be-sent".into(),
+                protocol: Some(ProviderProtocol::Bedrock),
+            },
+        )
+        .await;
+
+        server.await.expect("server task completed");
+        assert!(!result.success);
+        assert_eq!(result.error, Some("unsupported-protocol"));
+        assert!(
+            !received_request.load(Ordering::SeqCst),
+            "Bedrock custom test must not issue any HTTP request"
+        );
     }
 }
