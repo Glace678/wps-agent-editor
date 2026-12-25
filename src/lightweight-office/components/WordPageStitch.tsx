@@ -54,6 +54,27 @@ const MIN_GAP_PX = 6
 const SEAM_BAND_PX = 8
 /** 拼接切换后等待引擎异步重排的最大帧数（rAF 轮询滚动锚定） */
 const SETTLE_FRAMES = 60
+const PAGE_OR_HOST_SELECTOR = '.superdoc-page, .presentation-editor__pages'
+
+function nodeContainsPageOrHost(node: Node): boolean {
+  if (!(node instanceof Element)) return false
+  if (node.matches(PAGE_OR_HOST_SELECTOR)) return true
+  return node.childElementCount > 0 && node.querySelector(PAGE_OR_HOST_SELECTOR) !== null
+}
+
+function mutationAffectsPages(mutations: MutationRecord[], overlay: HTMLElement): boolean {
+  for (const m of mutations) {
+    if (m.type !== 'childList') continue
+    if (m.target instanceof Node && overlay.contains(m.target)) continue
+    for (const node of m.addedNodes) {
+      if (nodeContainsPageOrHost(node)) return true
+    }
+    for (const node of m.removedNodes) {
+      if (nodeContainsPageOrHost(node)) return true
+    }
+  }
+  return false
+}
 
 /** 仿 Word「隐藏空白」光标：两枚箭头指向中线（拼接）/背离中线（拆分），白描边保证深浅背景均可见 */
 function makeCursor(paths: string): string {
@@ -155,13 +176,22 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
     const { clipEl } = resolveHostBoxes(host, container)
     const viewRect = (clipEl ?? host).getBoundingClientRect()
     const next: Band[] = []
+    const pageRects = new Map<HTMLElement, DOMRect>()
+    const getPageRect = (el: HTMLElement): DOMRect => {
+      let rect = pageRects.get(el)
+      if (!rect) {
+        rect = el.getBoundingClientRect()
+        pageRects.set(el, rect)
+      }
+      return rect
+    }
     for (let i = 0; i + 1 < pages.length; i++) {
       const a = pages[i]
       const b = pages[i + 1]
       // 虚拟化 pinned 页与窗口页之间隔着占位 spacer，不是真实相邻间隙
       if (b.index !== a.index + 1) continue
-      const ra = a.el.getBoundingClientRect()
-      const rb = b.el.getBoundingClientRect()
+      const ra = getPageRect(a.el)
+      const rb = getPageRect(b.el)
       const gap = rb.top - ra.bottom
       let bandTop: number
       let bandHeight: number
@@ -263,31 +293,65 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
         attributeFilter: ['data-panel-resizing'],
       })
     }
+    const observedPages = new Set<HTMLElement>()
+    let observedHost: HTMLElement | null = null
     const ro = new ResizeObserver(scheduleRefresh)
     ro.observe(container)
+
+    const syncObservedPages = () => {
+      const host = container.querySelector<HTMLElement>('.presentation-editor__pages')
+      if (host !== observedHost) {
+        if (observedHost) ro.unobserve(observedHost)
+        observedHost = host
+        if (observedHost) ro.observe(observedHost)
+      }
+      const currentPages = host
+        ? Array.from(host.querySelectorAll<HTMLElement>('.superdoc-page'))
+        : []
+      const nextSet = new Set(currentPages)
+      for (const page of observedPages) {
+        if (!nextSet.has(page)) {
+          ro.unobserve(page)
+          observedPages.delete(page)
+        }
+      }
+      for (const page of currentPages) {
+        if (!observedPages.has(page)) {
+          ro.observe(page)
+          observedPages.add(page)
+        }
+      }
+    }
+    syncObservedPages()
+
     // scroll 不冒泡但可捕获：在容器上捕获内部 .superdoc__sub-document 的滚动
     container.addEventListener('scroll', scheduleRefresh, { capture: true, passive: true })
     window.addEventListener('resize', scheduleRefresh)
-    // 虚拟化随滚动增删页、编辑时 painter 补写样式，DOM 观察兜底所有重绘时机
+    // 仅观察页面或页面宿主节点的增删，避免光标/选区样式变化与输入文本编辑触发全页几何重算；
+    // 页面高度变化交由 ResizeObserver 捕获并在单次 rAF 内合并读取。
     const mo = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.target instanceof Node && overlay.contains(m.target)) continue
-        scheduleRefresh()
-        return
-      }
+      if (!mutationAffectsPages(mutations, overlay)) return
+      syncObservedPages()
+      scheduleRefresh()
     })
-    mo.observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+    mo.observe(container, { childList: true, subtree: true })
+    const handleLayoutUpdate = () => {
+      syncObservedPages()
+      scheduleRefresh()
+    }
     const presentation = superdoc ? resolvePresentationEditor(superdoc) : null
-    presentation?.on?.('zoomChange', scheduleRefresh)
-    presentation?.on?.('paginationUpdate', scheduleRefresh)
+    presentation?.on?.('zoomChange', handleLayoutUpdate)
+    presentation?.on?.('paginationUpdate', handleLayoutUpdate)
     return () => {
       ro.disconnect()
+      observedPages.clear()
+      observedHost = null
       mo.disconnect()
       panelResizeObserver?.disconnect()
       container.removeEventListener('scroll', scheduleRefresh, { capture: true })
       window.removeEventListener('resize', scheduleRefresh)
-      presentation?.off?.('zoomChange', scheduleRefresh)
-      presentation?.off?.('paginationUpdate', scheduleRefresh)
+      presentation?.off?.('zoomChange', handleLayoutUpdate)
+      presentation?.off?.('paginationUpdate', handleLayoutUpdate)
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current)
         rafRef.current = null
@@ -360,6 +424,7 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
       }
 
       setStitched(goStitch)
+      scheduleRefresh()
       showHint(t(goStitch ? 'wordLayout.whiteSpaceHidden' : 'wordLayout.whiteSpaceShown'))
 
       if (anchorDelta != null && scrollEl && host) {
