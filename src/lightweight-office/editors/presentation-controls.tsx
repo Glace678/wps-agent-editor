@@ -1,6 +1,6 @@
 import { PptxViewer, type SlideHandle } from '@aiden0z/pptx-renderer'
 import { Presentation } from 'lucide-react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { THUMBNAIL_RENDER_WIDTH } from '../utils/presentation-viewer-constants'
@@ -24,13 +24,15 @@ export function PresentationToolbarTooltip({ label, children }: { label: string;
   )
 }
 
-export function SlideThumbnail({
+export const SlideThumbnail = memo(function SlideThumbnail({
   viewer,
   index,
   active,
   label,
   aspectRatio,
   onSelect,
+  shouldRender = true,
+  registerElement,
 }: {
   viewer: PptxViewer
   index: number
@@ -38,53 +40,64 @@ export function SlideThumbnail({
   label: string
   aspectRatio: number
   onSelect: (index: number) => void
+  shouldRender?: boolean
+  registerElement?: (index: number, element: HTMLButtonElement | null) => void
 }) {
-  const itemRef = useRef<HTMLButtonElement>(null)
-  const hostRef = useRef<HTMLDivElement>(null)
+  const itemRef = useRef<HTMLButtonElement | null>(null)
+  const hostRef = useRef<HTMLSpanElement>(null)
   const handleRef = useRef<SlideHandle | null>(null)
   const [renderFailed, setRenderFailed] = useState(false)
 
+  const setButtonRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      itemRef.current = node
+      registerElement?.(index, node)
+    },
+    [index, registerElement],
+  )
+
   useEffect(() => {
-    const item = itemRef.current
     const host = hostRef.current
-    if (!item || !host) return
+    if (!host) return
+
+    let disposed = false
 
     const dispose = () => {
-      handleRef.current?.dispose()
+      disposed = true
+      const current = handleRef.current
       handleRef.current = null
-      host.replaceChildren()
-    }
-    const render = () => {
-      if (handleRef.current) return
-      setRenderFailed(false)
-      const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
-      if (!handle) {
-        setRenderFailed(true)
-        return
+      try {
+        current?.dispose()
+      } finally {
+        host.replaceChildren()
       }
-      handleRef.current = handle
-      void handle.ready
-        .then(() => normalizeRenderedPresentationSpaces(host))
-        .catch(() => setRenderFailed(true))
     }
 
-    if (typeof IntersectionObserver === 'undefined') {
-      render()
+    if (!shouldRender) {
+      dispose()
+      setRenderFailed(false)
+      return
+    }
+
+    setRenderFailed(false)
+    const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
+    if (!handle) {
+      setRenderFailed(true)
       return dispose
     }
+    handleRef.current = handle
+    void handle.ready
+      .then(() => {
+        if (disposed || handleRef.current !== handle) return
+        normalizeRenderedPresentationSpaces(host)
+      })
+      .catch(() => {
+        if (disposed || handleRef.current !== handle) return
+        setRenderFailed(true)
+      })
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) render()
-      },
-      { root: null, rootMargin: '500px 0px' },
-    )
-    observer.observe(item)
-    return () => {
-      observer.disconnect()
-      dispose()
-    }
-  }, [aspectRatio, index, viewer])
+    return dispose
+  }, [aspectRatio, index, shouldRender, viewer])
 
   useEffect(() => {
     if (active) itemRef.current?.scrollIntoView({ block: 'nearest' })
@@ -92,7 +105,7 @@ export function SlideThumbnail({
 
   return (
     <button
-      ref={itemRef}
+      ref={setButtonRef}
       type="button"
       className={cn(
         'presentation-thumbnail group flex w-full items-start gap-1 border-l-2 py-2 pl-0.5 pr-1.5 text-left',
@@ -125,7 +138,7 @@ export function SlideThumbnail({
       </span>
     </button>
   )
-}
+})
 
 export function SlideOutlineItem({
   index,

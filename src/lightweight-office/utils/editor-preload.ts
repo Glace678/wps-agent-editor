@@ -2,8 +2,24 @@ import { getDocKind } from './file-io'
 
 type PreloadableEditorKind = 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
 
-const preloadedKinds = new Set<PreloadableEditorKind>()
+type IdleHost = typeof globalThis & {
+  requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number
+  cancelIdleCallback?: (id: number) => void
+}
+
+type IdleHandle =
+  | { kind: 'idle'; id: number }
+  | { kind: 'timeout'; id: ReturnType<typeof setTimeout> }
+
+const HOVER_IDLE_TIMEOUT_MS = 1000
+const HOVER_IDLE_FALLBACK_MS = 16
+
+const loadedKinds = new Set<PreloadableEditorKind>()
+const inFlightKinds = new Set<PreloadableEditorKind>()
+let speculativeInFlightKind: PreloadableEditorKind | null = null
+let queuedSpeculativeKind: PreloadableEditorKind | null = null
 let hoverPreloadTimer: ReturnType<typeof setTimeout> | null = null
+let hoverIdleHandle: IdleHandle | null = null
 
 const EDITOR_LOADERS: Record<PreloadableEditorKind, () => Promise<unknown>> = {
   word: () => import('../editors/WordEditor'),
@@ -14,12 +30,97 @@ const EDITOR_LOADERS: Record<PreloadableEditorKind, () => Promise<unknown>> = {
   text: () => import('../editors/TextEditor'),
 }
 
-export function preloadEditorKind(kind: ReturnType<typeof getDocKind>): void {
-  if (kind === 'unknown' || preloadedKinds.has(kind)) return
-  preloadedKinds.add(kind)
-  void EDITOR_LOADERS[kind]().catch(() => {
-    preloadedKinds.delete(kind)
+function isPanelResizing(): boolean {
+  return (
+    typeof document !== 'undefined'
+    && Boolean(document.querySelector('[data-panel-resizing="true"]'))
+  )
+}
+
+function cancelPendingIdlePreload(): void {
+  if (hoverIdleHandle === null) return
+  const handle = hoverIdleHandle
+  hoverIdleHandle = null
+  if (handle.kind === 'idle') {
+    ;(globalThis as IdleHost).cancelIdleCallback?.(handle.id)
+  } else {
+    clearTimeout(handle.id)
+  }
+}
+
+function scheduleIdlePreload(callback: () => void): void {
+  cancelPendingIdlePreload()
+  const host = globalThis as IdleHost
+  if (typeof host.requestIdleCallback === 'function') {
+    const id = host.requestIdleCallback(() => {
+      hoverIdleHandle = null
+      callback()
+    }, { timeout: HOVER_IDLE_TIMEOUT_MS })
+    hoverIdleHandle = { kind: 'idle', id }
+    return
+  }
+  const id = setTimeout(() => {
+    hoverIdleHandle = null
+    callback()
+  }, HOVER_IDLE_FALLBACK_MS)
+  hoverIdleHandle = { kind: 'timeout', id }
+}
+
+function drainQueuedSpeculativePreload(): void {
+  const nextKind = queuedSpeculativeKind
+  if (nextKind === null) return
+  if (loadedKinds.has(nextKind) || inFlightKinds.has(nextKind) || isPanelResizing()) {
+    queuedSpeculativeKind = null
+    return
+  }
+  queuedSpeculativeKind = null
+  scheduleIdlePreload(() => {
+    enqueueSpeculativePreload(nextKind)
   })
+}
+
+function startEditorLoad(kind: PreloadableEditorKind, speculative: boolean): void {
+  if (loadedKinds.has(kind) || inFlightKinds.has(kind)) return
+  inFlightKinds.add(kind)
+  if (speculative) {
+    speculativeInFlightKind = kind
+  }
+  void EDITOR_LOADERS[kind]()
+    .then(() => {
+      loadedKinds.add(kind)
+    })
+    .catch(() => {
+      // Leave unloaded so future opens or preloads can retry cleanly.
+    })
+    .finally(() => {
+      inFlightKinds.delete(kind)
+      if (speculative && speculativeInFlightKind === kind) {
+        speculativeInFlightKind = null
+        drainQueuedSpeculativePreload()
+      }
+    })
+}
+
+function enqueueSpeculativePreload(kind: PreloadableEditorKind): void {
+  if (loadedKinds.has(kind) || inFlightKinds.has(kind)) return
+  if (isPanelResizing()) {
+    queuedSpeculativeKind = null
+    return
+  }
+  if (speculativeInFlightKind !== null) {
+    queuedSpeculativeKind = kind
+    return
+  }
+  queuedSpeculativeKind = null
+  startEditorLoad(kind, true)
+}
+
+export function preloadEditorKind(kind: ReturnType<typeof getDocKind>): void {
+  if (kind === 'unknown') return
+  if (queuedSpeculativeKind === kind) {
+    queuedSpeculativeKind = null
+  }
+  startEditorLoad(kind, false)
 }
 
 export function preloadEditorForPath(filePath: string | null | undefined): void {
@@ -30,10 +131,14 @@ export function preloadEditorForPath(filePath: string | null | undefined): void 
 export function scheduleHoverEditorPreload(filePath: string, delayMs = 80): void {
   cancelHoverEditorPreload()
   const kind = getDocKind(filePath)
-  if (kind === 'unknown' || preloadedKinds.has(kind)) return
+  if (kind === 'unknown' || loadedKinds.has(kind) || inFlightKinds.has(kind)) return
+  if (isPanelResizing()) return
   hoverPreloadTimer = setTimeout(() => {
     hoverPreloadTimer = null
-    preloadEditorKind(kind)
+    if (loadedKinds.has(kind) || inFlightKinds.has(kind) || isPanelResizing()) return
+    scheduleIdlePreload(() => {
+      enqueueSpeculativePreload(kind)
+    })
   }, delayMs)
 }
 
@@ -42,4 +147,6 @@ export function cancelHoverEditorPreload(): void {
     clearTimeout(hoverPreloadTimer)
     hoverPreloadTimer = null
   }
+  cancelPendingIdlePreload()
+  queuedSpeculativeKind = null
 }
