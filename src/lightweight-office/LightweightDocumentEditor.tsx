@@ -183,6 +183,8 @@ export function LightweightDocumentEditor() {
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
+  const printRef = useRef<(() => void) | null>(null)
+  const printPathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -634,6 +636,17 @@ export function LightweightDocumentEditor() {
     }
   }, [currentFile])
 
+  const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      printRef.current = fn
+      printPathRef.current = currentFile
+    } else if (!fn && currentFile && printPathRef.current && sameDocumentPath(printPathRef.current, currentFile)) {
+      printRef.current = null
+      printPathRef.current = null
+    }
+  }, [currentFile])
+
   const handleReady = useCallback(() => {
     const activePath = useEditorStore.getState().currentFile
     if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
@@ -648,6 +661,13 @@ export function LightweightDocumentEditor() {
       saveRef.current = null
       savePathRef.current = null
       setEditorReady(false)
+    }
+    const samePrintPath = currentFile && printPathRef.current
+      ? sameDocumentPath(printPathRef.current, currentFile)
+      : printPathRef.current === currentFile
+    if (!samePrintPath) {
+      printRef.current = null
+      printPathRef.current = null
     }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
@@ -674,7 +694,7 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav)
+  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef)
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
     save: () => {
@@ -764,6 +784,7 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />

@@ -47,6 +47,7 @@ import {
   syncWordLayoutWithZoom,
 } from '../components/WordDocumentLayout'
 import { resolvePresentationEditor } from '../components/WordPageStitch'
+import { createWordPrintController } from '../word-print'
 import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
@@ -63,6 +64,7 @@ interface WordEditorProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 type WordDocumentNode = ReturnType<Editor['doc']['getNodeById']>['node']
@@ -190,7 +192,7 @@ function clampWordPercent(value: number): number {
   return Math.min(500, Math.max(10, Math.round(value)))
 }
 
-export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave }: WordEditorProps) {
+export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: WordEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const { zoom, setZoomPercent } = useDocumentZoom()
@@ -948,6 +950,23 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     })
     return () => onRegisterSave(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
+
+  // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
+  useEffect(() => {
+    if (!superdocInstance) {
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createWordPrintController({
+      getSuperdoc: () => instanceRef.current ?? superdocInstance,
+      getRoot: () => editorRootRef.current,
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [onRegisterPrint, superdocInstance])
 
   if (error) {
     return (
