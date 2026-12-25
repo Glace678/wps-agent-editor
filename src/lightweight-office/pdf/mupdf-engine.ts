@@ -11,6 +11,7 @@ export interface OpenDocumentState {
   journalEnabled: boolean
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
   fontDescriptors: Map<string, PdfFontDescriptor>
+  sentImagePreviews?: Set<string>
 }
 
 export interface WorkerResult {

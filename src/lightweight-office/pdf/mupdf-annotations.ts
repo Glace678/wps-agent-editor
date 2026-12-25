@@ -9,6 +9,7 @@ export function readWaeRecord(
   pageIndex: number,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   includeImagePreview: boolean,
+  sentImagePreviews?: ReadonlySet<string>,
 ): PdfAnnotationRecord | null {
   const match = WAE_NAME_PATTERN.exec(annotation.getName())
   if (!match) return null
@@ -73,7 +74,7 @@ export function readWaeRecord(
           rect,
           mimeType,
         }
-        if (includeImagePreview) {
+        if (includeImagePreview && !sentImagePreviews?.has(match[1])) {
           const annotationRect = annotation.getRect()
           const width = Math.max(1, annotationRect[2] - annotationRect[0])
           const height = Math.max(1, annotationRect[3] - annotationRect[1])
@@ -118,6 +119,8 @@ export function pageTextAnnotations(
 }
 
 function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
+  const sentImagePreviews = (state.sentImagePreviews ??= new Set<string>())
+  const activeImageIds = new Set<string>()
   const records: PdfAnnotationRecord[] = []
   for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
@@ -125,8 +128,11 @@ function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
       const annotations = page.getAnnotations()
       try {
         for (const annotation of annotations) {
-          const record = readWaeRecord(page, pageIndex, annotation, true)
-          if (record) records.push(record)
+          const record = readWaeRecord(page, pageIndex, annotation, true, sentImagePreviews)
+          if (record) {
+            records.push(record)
+            if (record.type === 'image') activeImageIds.add(record.id)
+          }
         }
       } finally {
         annotations.forEach(destroyObject)
@@ -134,6 +140,10 @@ function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
     } finally {
       destroyObject(page)
     }
+  }
+  for (const id of activeImageIds) sentImagePreviews.add(id)
+  for (const id of sentImagePreviews) {
+    if (!activeImageIds.has(id)) sentImagePreviews.delete(id)
   }
   return records
 }
@@ -147,6 +157,8 @@ function inspectDocumentPages(state: OpenDocumentState): {
   annotations: PdfAnnotationRecord[]
   hasSignatures: boolean
 } {
+  const sentImagePreviews = (state.sentImagePreviews ??= new Set<string>())
+  sentImagePreviews.clear()
   const pages: PdfPageInfo[] = []
   const annotations: PdfAnnotationRecord[] = []
   let hasSignatures = false
@@ -174,7 +186,10 @@ function inspectDocumentPages(state: OpenDocumentState): {
       try {
         for (const annotation of pageAnnots) {
           const record = readWaeRecord(page, pageIndex, annotation, true)
-          if (record) annotations.push(record)
+          if (record) {
+            annotations.push(record)
+            if (record.type === 'image') sentImagePreviews.add(record.id)
+          }
         }
       } finally {
         pageAnnots.forEach(destroyObject)
