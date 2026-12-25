@@ -51,6 +51,7 @@ export const STRUCTURAL_TESTS = [
   // The scripts below import extensionless TS modules, so they run under tsx.
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-catalog.mjs',
+  'test-office-shortcuts-listener.mjs',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
   'test-pdf-worker-lifecycle.ts',
@@ -70,6 +71,7 @@ const NEEDS_TSX = new Set([
   'test-notepad-toolbar-language.mjs',
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-catalog.mjs',
+  'test-office-shortcuts-listener.mjs',
 ])
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const failed = []
