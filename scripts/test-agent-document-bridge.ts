@@ -615,6 +615,178 @@ async function verifyEnhancedWordOperations(): Promise<void> {
   assert.equal(insertOp!.args[1], insertOp!.args[2])
   assert.ok((insertOp!.args[1] as number) <= activeEditor.state.doc.content.size)
 
+  // (e) Multi-attribute formatWordTextEnhanced chains atomically with AGENT_EDIT_META_KEY and restores selection
+  const paraForFormat = makeContainer('paragraph', [makeText('Hello world')], {}, true)
+  const formatTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('A1')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('B1')], {}, true)]),
+    ]),
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('A2')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('B2')], {}, true)]),
+    ]),
+  ])
+  const formatDoc = makeDoc([paraForFormat, formatTable])
+
+  let chainDispatchCount = 0
+  const chainSteps: Array<{ method: string; args: unknown[] }> = []
+  const chainMeta: Array<[string, unknown]> = []
+  const directCommands: string[] = []
+  let shouldThrowOnDeleteRow = false
+  let shrinkDocSizeOnDeleteRow: number | null = null
+
+  const chainedEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number } | number) {
+        directCommands.push('setTextSelection')
+        if (typeof sel === 'number') {
+          chainedEditor.state.selection = { from: sel, to: sel }
+        } else {
+          chainedEditor.state.selection = { from: sel.from, to: sel.to }
+        }
+      },
+      setBold() { directCommands.push('setBold') },
+      setItalic() { directCommands.push('setItalic') },
+      setColor() { directCommands.push('setColor') },
+      deleteRow() {
+        directCommands.push('deleteRow')
+        if (shouldThrowOnDeleteRow) {
+          throw new Error('simulated deleteRow failure')
+        }
+        if (shrinkDocSizeOnDeleteRow !== null) {
+          chainedEditor.state.doc = {
+            ...chainedEditor.state.doc,
+            content: { size: shrinkDocSizeOnDeleteRow },
+          }
+        }
+      },
+    },
+    chain() {
+      let pendingSelection = { ...chainedEditor.state.selection }
+      const pendingMeta: Array<[string, unknown]> = []
+      const pendingSteps: Array<{ method: string; args: unknown[] }> = []
+      const api = {
+        setMeta(key: string, value: unknown) {
+          pendingMeta.push([key, value])
+          pendingSteps.push({ method: 'setMeta', args: [key, value] })
+          return api
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          pendingSelection = { from: sel.from, to: sel.to }
+          pendingSteps.push({ method: 'setTextSelection', args: [sel] })
+          return api
+        },
+        setBold() {
+          pendingSteps.push({ method: 'setBold', args: [] })
+          return api
+        },
+        setItalic() {
+          pendingSteps.push({ method: 'setItalic', args: [] })
+          return api
+        },
+        setColor(color: string) {
+          pendingSteps.push({ method: 'setColor', args: [color] })
+          return api
+        },
+        run() {
+          chainDispatchCount += 1
+          chainMeta.push(...pendingMeta)
+          chainSteps.push(...pendingSteps)
+          chainedEditor.state.selection = pendingSelection
+          return true
+        },
+      }
+      return api
+    },
+  }
+
+  documentBridge.setWord({ activeEditor: chainedEditor } as never, 'chained-word.docx')
+  const chainedFmtRes = await documentBridge.execute({
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+    color: '#ff0000',
+  }) as { success: boolean; applied: string[] }
+  assert.equal(chainedFmtRes.success, true)
+  assert.deepEqual(chainedFmtRes.applied, ['bold', 'italic', 'color:#ff0000'])
+  assert.equal(chainDispatchCount, 1, 'expected single chained dispatch for multi-attribute formatting')
+  assert.equal(directCommands.length, 0, 'expected chained execution without direct unchained command calls')
+  assert.ok(chainMeta.some(([k, v]) => k === 'waeAgentEdit' && v === true), 'expected AGENT_EDIT_META_KEY on chained transaction')
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 }, 'expected user selection {1,1} to be restored')
+
+  // Fallback without editor.chain still restores selection
+  const fallbackEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        fallbackEditor.state.selection = { from: sel.from, to: sel.to }
+      },
+      setBold() {},
+      setItalic() {},
+    },
+  }
+  documentBridge.setWord({ activeEditor: fallbackEditor } as never, 'fallback-word.docx')
+  const fallbackFmtRes = await documentBridge.execute({
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+  }) as { success: boolean; applied: string[] }
+  assert.equal(fallbackFmtRes.success, true)
+  assert.deepEqual(fallbackFmtRes.applied, ['bold', 'italic'])
+  assert.deepEqual(fallbackEditor.state.selection, { from: 1, to: 1 })
+
+  // (f) editWordTableEnhanced restores selection even on error, unsupported op, and doc shrinkage
+  documentBridge.setWord({ activeEditor: chainedEditor } as never, 'chained-word.docx')
+  directCommands.length = 0
+  chainedEditor.state.selection = { from: 1, to: 1 }
+  const unsupportedTableRes = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'unsupported_table_op',
+    tableIndex: 1,
+  }) as { success: boolean; error: string }
+  assert.equal(unsupportedTableRes.success, false)
+  assert.equal(directCommands.length, 0, 'unsupported table op must not mutate selection')
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 })
+
+  // Error thrown by deleteRow still restores prior selection {1,1}
+  shouldThrowOnDeleteRow = true
+  directCommands.length = 0
+  chainedEditor.state.selection = { from: 1, to: 1 }
+  const errTableRes = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'delete_row',
+    tableIndex: 1,
+    row: 2,
+    col: 1,
+  }) as { success: boolean; error?: string }
+  assert.equal(errTableRes.success, false)
+  assert.match(String(errTableRes.error ?? ''), /simulated deleteRow failure/)
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 }, 'expected selection restored after deleteRow error')
+
+  // Document shrinkage during deleteRow clamps restored selection to [1, doc.content.size]
+  shouldThrowOnDeleteRow = false
+  shrinkDocSizeOnDeleteRow = 10
+  chainedEditor.state.selection = { from: 25, to: 30 }
+  const shrinkRes = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'delete_row',
+    tableIndex: 1,
+    row: 2,
+    col: 1,
+  }) as { success: boolean }
+  assert.equal(shrinkRes.success, true)
+  assert.deepEqual(chainedEditor.state.selection, { from: 10, to: 10 }, 'expected restored selection clamped to new doc size')
+
   documentBridge.clear()
 }
 
