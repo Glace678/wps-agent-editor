@@ -203,7 +203,7 @@ pub async fn providers_custom_save(
 
 #[tauri::command]
 pub async fn providers_custom_delete(id: String, state: State<'_, AppState>) -> AppResult<bool> {
-    state.providers.custom_delete(&id)
+    state.providers.custom_delete(&id).await
 }
 
 #[tauri::command]
