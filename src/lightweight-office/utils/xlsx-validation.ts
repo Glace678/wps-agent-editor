@@ -82,6 +82,49 @@ function toFortuneDataVerificationEntry(dv: unknown): Record<string, unknown> | 
   return entry
 }
 
+export const MAX_DATA_VERIFICATION_CELLS = 50_000
+
+/**
+ * Fast-path parser for plain single-cell keys (`A2`, `BC1048576`) that ExcelJS
+ * emits when loading a workbook. Returns null for ranges, multi-area sqrefs,
+ * `$`-anchored refs, or sheet-qualified refs so the caller falls back to
+ * `parseCellAddress`.
+ */
+function parsePlainSingleCell(
+  address: string,
+  maxRow: number,
+  maxCol: number,
+): { r: number; c: number; inBounds: boolean } | null {
+  const len = address.length
+  if (len < 2) return null
+  let i = 0
+  let col = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code >= 65 && code <= 90) {
+      col = col * 26 + (code - 64)
+      i += 1
+    } else if (code >= 97 && code <= 122) {
+      col = col * 26 + (code - 96)
+      i += 1
+    } else {
+      break
+    }
+  }
+  if (i === 0 || i === len) return null
+  let row = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code < 48 || code > 57) return null
+    row = row * 10 + (code - 48)
+    i += 1
+  }
+  if (row < 1) return null
+  const r = row - 1
+  const c = col - 1
+  return { r, c, inBounds: r <= maxRow && c <= maxCol }
+}
+
 /** F2: expand worksheet-level data validations into per-cell entries. */
 export function collectFortuneDataVerification(
   worksheet: ExcelJS.Worksheet,
@@ -91,22 +134,75 @@ export function collectFortuneDataVerification(
   }).dataValidations?.model
   if (!model) return undefined
 
+  const rowCount = Number.isFinite(worksheet.rowCount) && worksheet.rowCount > 0
+    ? worksheet.rowCount
+    : 0
+  const columnCount = Number.isFinite(worksheet.columnCount) && worksheet.columnCount > 0
+    ? worksheet.columnCount
+    : 0
+  const maxRow = Math.max(rowCount + 49, 84) - 1
+  const maxCol = Math.max(columnCount + 9, 60) - 1
+
   const result: Record<string, Record<string, unknown>> = {}
-  for (const [address, dv] of Object.entries(model)) {
+  let entryCount = 0
+  let truncated = false
+  for (const address in model) {
+    if (truncated) break
+    if (!Object.prototype.hasOwnProperty.call(model, address)) continue
+    const dv = model[address]
     if (!dv) continue
-    const entry = toFortuneDataVerificationEntry(dv)
-    if (!entry) continue
+
+    const single = parsePlainSingleCell(address, maxRow, maxCol)
+    if (single) {
+      if (!single.inBounds) continue
+      const entry = toFortuneDataVerificationEntry(dv)
+      if (!entry) continue
+      const key = `${single.r}_${single.c}`
+      if (!Object.prototype.hasOwnProperty.call(result, key)) {
+        if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+          truncated = true
+          break
+        }
+        entryCount += 1
+      }
+      result[key] = { ...entry }
+      continue
+    }
+
+    let entry: Record<string, unknown> | null | undefined
     for (const part of address.split(/\s+/)) {
+      if (truncated) break
       const range = parseCellAddress(part)
       if (!range) continue
-      for (let r = range.r1; r <= range.r2; r += 1) {
-        for (let c = range.c1; c <= range.c2; c += 1) {
-          result[`${r}_${c}`] = { ...entry }
+      if (range.r1 > maxRow || range.c1 > maxCol) continue
+      if (entry === undefined) {
+        entry = toFortuneDataVerificationEntry(dv)
+      }
+      if (!entry) break
+      const r2 = Math.min(range.r2, maxRow)
+      const c2 = Math.min(range.c2, maxCol)
+      for (let r = range.r1; r <= r2; r += 1) {
+        if (truncated) break
+        for (let c = range.c1; c <= c2; c += 1) {
+          const key = `${r}_${c}`
+          if (!Object.prototype.hasOwnProperty.call(result, key)) {
+            if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+              truncated = true
+              break
+            }
+            entryCount += 1
+          }
+          result[key] = { ...entry }
         }
       }
     }
   }
-  return Object.keys(result).length > 0 ? result : undefined
+  if (truncated) {
+    console.warn(
+      `[xlsx-validation] Data verification entries truncated at ${MAX_DATA_VERIFICATION_CELLS} cells for sheet "${worksheet.name ?? ''}"`,
+    )
+  }
+  return entryCount > 0 ? result : undefined
 }
 
 /** Reverse of DV_OPERATOR_TO_FORTUNE for export. */

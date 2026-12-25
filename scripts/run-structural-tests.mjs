@@ -59,6 +59,7 @@ export const STRUCTURAL_TESTS = [
   'test-recent-hover-selection.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-word-toolbar-overflow.mjs',
+  'test-xlsx-validation-bounds.ts',
 ]
 
 const NEEDS_TSX = new Set([
