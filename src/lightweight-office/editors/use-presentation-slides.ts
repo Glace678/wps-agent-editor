@@ -4,7 +4,7 @@ import { AppError } from '@/platform/app-error'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
 import { DEFAULT_ASPECT_RATIO, clamp } from '../utils/presentation-viewer-constants'
-import { mainSlideElement } from '../utils/presentation-outline'
+import { formatPresentationBridgeText, mainSlideElement } from '../utils/presentation-outline'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
 import {
@@ -220,6 +220,10 @@ export function usePresentationSlides({
             : DEFAULT_ASPECT_RATIO,
         )
         prepareSlideRuntime(nextViewer, desiredSlide)
+        documentBridge.setPresentation(
+          formatPresentationBridgeText(nextViewer.presentationData),
+          filePath,
+        )
         setViewer(nextViewer)
         setLoading(false)
         onReady?.()
@@ -252,6 +256,7 @@ export function usePresentationSlides({
         // in the diagnostic console, never in the error UI.
         const appError = AppError.from(error)
         console.error('[PresentationViewer] Unable to open presentation:', appError.code, appError.message)
+        documentBridge.clear()
         setLoadError(
           ['ppt', 'odp'].includes(getExtension(filePath))
             && appError.code === 'dependency-missing'

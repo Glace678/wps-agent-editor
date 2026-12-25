@@ -29,7 +29,7 @@ import {
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter }
 
-export type DocKind = 'word' | 'excel' | 'pdf' | 'text' | 'none'
+export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
 export interface CodeEditorAdapter {
   getValue: () => string
   getPosition: () => { lineNumber: number; column: number } | null
@@ -51,6 +51,7 @@ interface BridgeState {
   codeEditor: CodeEditorAdapter | null
   pdfAdapter: PdfDocumentBridgeAdapter | null
   pdfText: string
+  presentationText: string
   plainText: string
   revision: number
 }
@@ -66,6 +67,7 @@ const state: BridgeState = {
   codeEditor: null,
   pdfAdapter: null,
   pdfText: '',
+  presentationText: '',
   plainText: '',
   revision: 0,
 }
@@ -186,6 +188,17 @@ export const documentBridge = {
     state.codeEditor = null
   },
 
+  setPresentation(text: string, filePath: string) {
+    changeIdentity('presentation', filePath)
+    state.kind = 'presentation'
+    state.filePath = filePath
+    state.presentationText = text
+    state.superdoc = null
+    state.workbook = null
+    state.codeEditor = null
+    state.pdfAdapter = null
+  },
+
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
     if (adapter === null) {
       if (!filePath || (state.filePath !== null && isSamePath(state.filePath, filePath))) {
@@ -256,6 +269,7 @@ export const documentBridge = {
     state.codeEditor = null
     state.pdfAdapter = null
     state.pdfText = ''
+    state.presentationText = ''
     state.plainText = ''
   },
 
@@ -514,6 +528,12 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
 }
 
 async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown> {
+  if (state.kind === 'presentation') {
+    if (command.action === 'readDocument') {
+      return readDocument(command)
+    }
+    return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
+  }
   if (command.action === 'batchEdits') {
     return executeBatchEdits(command)
   }
@@ -830,6 +850,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
     return { success: true, content: state.pdfText }
   }
+  if (state.kind === 'presentation') return { success: true, content: state.presentationText }
   if (state.kind === 'text') return { success: true, content: state.plainText }
   return { success: false, error: 'No document open' }
 }

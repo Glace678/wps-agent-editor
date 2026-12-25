@@ -764,13 +764,86 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyReadOnlyPresentationAdapter(): Promise<void> {
+  const slideSummaryText = [
+    '[Presentation: 2 slides]',
+    '--- Slide 1: Q4 Roadmap ---',
+    'Ship read-only presentation bridge',
+    '',
+    '--- Slide 2: Milestones ---',
+    'Verify read_document and mutation guard',
+  ].join('\n')
+
+  documentBridge.setPresentation(slideSummaryText, 'deck.pptx')
+  assert.equal(documentBridge.getState().kind, 'presentation')
+  assert.equal(documentBridge.getState().filePath, 'deck.pptx')
+
+  documentBridge.beginRun('pptx-run', 'deck.pptx')
+
+  const readRes = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-run',
+    operationId: 'pptx-read',
+  }) as { success: boolean; content?: string; error?: string }
+  assert.equal(readRes.success, true)
+  assert.equal(readRes.content, slideSummaryText)
+
+  const insertRes = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'pptx-run',
+    operationId: 'pptx-insert',
+    text: 'Should not mutate deck',
+  }) as { success: boolean; changed?: boolean; stale?: boolean; error?: string }
+  assert.equal(insertRes.success, false)
+  assert.equal(insertRes.changed, false)
+  assert.notEqual(insertRes.stale, true)
+  assert.equal(insertRes.error, 'READ_ONLY_PRESENTATION')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  const replaceRes = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'pptx-run',
+    search: 'Roadmap',
+    replace: 'Plan',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(replaceRes.success, false)
+  assert.equal(replaceRes.changed, false)
+  assert.equal(replaceRes.error, 'READ_ONLY_PRESENTATION')
+
+  const batchRes = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'pptx-run',
+    edits: [{ tool: 'insert_text', args: { text: 'Blocked' } }],
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(batchRes.success, false)
+  assert.equal(batchRes.changed, false)
+  assert.equal(batchRes.error, 'READ_ONLY_PRESENTATION')
+
+  // Closing the presentation tab or parse failure clears bridge state -> STALE_DOCUMENT_TARGET
+  documentBridge.clear()
+  assert.equal(documentBridge.getState().kind, 'none')
+  assert.equal(documentBridge.getState().filePath, null)
+  assert.equal(documentBridge.getState().presentationText, '')
+
+  const staleAfterClose = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-run',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleAfterClose.success, false)
+  assert.equal(staleAfterClose.stale, true)
+  assert.equal(staleAfterClose.error, 'STALE_DOCUMENT_TARGET')
+
+  documentBridge.endRun('pptx-run')
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
-  console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
+  console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
 void main().catch((error) => {
