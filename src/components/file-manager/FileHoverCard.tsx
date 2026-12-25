@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -41,6 +42,74 @@ function readDocumentIsDark(): boolean {
     && document.documentElement.classList.contains('dark')
 }
 
+type ThemeListener = () => void
+
+const themeListeners = new Set<ThemeListener>()
+let themeSnapshot = false
+let themeObserver: MutationObserver | null = null
+let themeListening = false
+
+function handleThemeChange(): void {
+  const next = readDocumentIsDark()
+  if (next === themeSnapshot) return
+  themeSnapshot = next
+  for (const listener of themeListeners) {
+    listener()
+  }
+}
+
+function startThemeTracking(): void {
+  if (themeListening || typeof window === 'undefined' || typeof document === 'undefined') return
+  themeListening = true
+  themeSnapshot = readDocumentIsDark()
+  window.addEventListener(APP_THEME_EVENT, handleThemeChange)
+  if (typeof MutationObserver !== 'undefined') {
+    themeObserver = new MutationObserver(handleThemeChange)
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    })
+  }
+}
+
+function stopThemeTracking(): void {
+  if (!themeListening) return
+  themeListening = false
+  if (typeof window !== 'undefined') {
+    window.removeEventListener(APP_THEME_EVENT, handleThemeChange)
+  }
+  if (themeObserver) {
+    themeObserver.disconnect()
+    themeObserver = null
+  }
+}
+
+function subscribeDocumentTheme(listener: ThemeListener): () => void {
+  const wasEmpty = themeListeners.size === 0
+  themeListeners.add(listener)
+  if (wasEmpty) {
+    startThemeTracking()
+  }
+  return () => {
+    themeListeners.delete(listener)
+    if (themeListeners.size === 0) {
+      stopThemeTracking()
+    }
+  }
+}
+
+function noopSubscribe(): () => void {
+  return () => {}
+}
+
+function getDocumentThemeSnapshot(): boolean {
+  return readDocumentIsDark()
+}
+
+function getServerThemeSnapshot(): boolean {
+  return false
+}
+
 /**
  * 文件/文件夹悬停信息卡（浏览列表、最近列表共用）。
  *
@@ -68,7 +137,12 @@ export function FileHoverCard({
 
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<Coords | null>(null)
-  const [isDark, setIsDark] = useState(readDocumentIsDark)
+  // Keep outline color in sync with app theme (class on <html>) only while open.
+  const isDark = useSyncExternalStore(
+    open ? subscribeDocumentTheme : noopSubscribe,
+    open ? getDocumentThemeSnapshot : getServerThemeSnapshot,
+    getServerThemeSnapshot,
+  )
 
   const clearTimers = useCallback(() => {
     if (openTimer.current) {
@@ -113,7 +187,14 @@ export function FileHoverCard({
     top = Math.min(Math.max(VIEW_PAD, top), Math.max(VIEW_PAD, vh - c.height - VIEW_PAD))
     left = Math.min(Math.max(VIEW_PAD, left), Math.max(VIEW_PAD, vw - c.width - VIEW_PAD))
 
-    setCoords({ top, left, placement })
+    setCoords((prev) =>
+      prev
+      && prev.top === top
+      && prev.left === left
+      && prev.placement === placement
+        ? prev
+        : { top, left, placement },
+    )
   }, [])
 
   const show = useCallback(() => {
@@ -152,10 +233,21 @@ export function FileHoverCard({
 
   useEffect(() => {
     if (!open) return
-    const onReposition = () => measure()
+    let frameId: number | null = null
+    const onReposition = () => {
+      if (frameId !== null) return
+      frameId = requestAnimationFrame(() => {
+        frameId = null
+        measure()
+      })
+    }
     window.addEventListener('resize', onReposition)
     window.addEventListener('scroll', onReposition, true)
     return () => {
+      if (frameId !== null) {
+        cancelAnimationFrame(frameId)
+        frameId = null
+      }
       window.removeEventListener('resize', onReposition)
       window.removeEventListener('scroll', onReposition, true)
     }
@@ -172,19 +264,6 @@ export function FileHoverCard({
     setOpen(false)
     setCoords(null)
   }, [disabled, clearTimers])
-
-  // Keep outline color in sync with app theme (class on <html>).
-  useEffect(() => {
-    const sync = () => setIsDark(readDocumentIsDark())
-    sync()
-    window.addEventListener(APP_THEME_EVENT, sync)
-    const observer = new MutationObserver(sync)
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => {
-      window.removeEventListener(APP_THEME_EVENT, sync)
-      observer.disconnect()
-    }
-  }, [])
 
   const card =
     open &&
