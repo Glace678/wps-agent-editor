@@ -32,6 +32,12 @@ export function inferBlockAlign(
     if (rightDelta <= tolerance * (line.fontSize ?? 12) * 2) rightHits += 1
   }
   if (centerHits > Math.max(leftHits, rightHits) && centerHits >= lines.length - 2) return 'center'
+  if (lines.length >= 3 && first.x > lines[1].x) {
+    const bodyLeftAligned = lines.slice(2).every(
+      (line) => Math.abs(line.x - lines[1].x) * pageWidth <= tolerance * (line.fontSize ?? 12) * 2,
+    )
+    if (bodyLeftAligned) return 'left'
+  }
   if (rightHits > leftHits && rightHits >= lines.length - 2) return 'right'
   if (leftHits >= lines.length - 2) return 'left'
   return 'left'

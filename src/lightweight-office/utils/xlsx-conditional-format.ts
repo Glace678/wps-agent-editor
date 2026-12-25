@@ -19,7 +19,11 @@ const CELLIS_OPERATOR_TO_CONDITION: Record<string, string> = {
 
 type DxfStyleShape = {
   font?: { color?: ExtendedExcelColor }
-  fill?: { fgColor?: ExtendedExcelColor; bgColor?: ExtendedExcelColor }
+  fill?: {
+    pattern?: string
+    fgColor?: ExtendedExcelColor
+    bgColor?: ExtendedExcelColor
+  }
 }
 
 /**
@@ -32,8 +36,10 @@ function toFortuneCfFormat(
   themeColors: string[],
 ): { textColor: string | null; cellColor: string | null } {
   const fontColor = resolveExcelColor(style?.font?.color, themeColors)
-  const fillColor = resolveExcelColor(style?.fill?.fgColor, themeColors)
-    ?? resolveExcelColor(style?.fill?.bgColor, themeColors)
+  const fillColor = style?.fill?.pattern === 'none'
+    ? undefined
+    : (resolveExcelColor(style?.fill?.fgColor, themeColors)
+      ?? resolveExcelColor(style?.fill?.bgColor, themeColors))
   return {
     textColor: fontColor ?? null,
     cellColor: fillColor ?? null,
@@ -47,18 +53,31 @@ function hexToRgbCss(hex: string): string {
     .join(',')})`
 }
 
-const CONTAINS_TEXT_SEARCH_RE = /^=?\s*NOT\s*\(\s*ISERROR\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[\s\S]*\)\s*\)\s*\)$/i
-const QUOTED_LITERAL_RE = /^"((?:[^"]|"")*)"$/
+const SEARCH_FORMULA_PATTERNS = [
+  /^(?:=\s*)?NOT\s*\(\s*ISERROR\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)\s*\)$/i,
+  /^(?:=\s*)?ISNUMBER\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)$/i,
+  /^(?:=\s*)?SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)$/i,
+]
 
-function extractContainsTextValue(text: unknown, formula: unknown): string {
-  if (typeof text === 'string') return text
-  if (formula === undefined || formula === null) return ''
-  const raw = String(formula).trim()
-  const searchMatch = CONTAINS_TEXT_SEARCH_RE.exec(raw)
-  if (searchMatch) return searchMatch[1].replace(/""/g, '"')
-  const quotedMatch = QUOTED_LITERAL_RE.exec(raw)
-  if (quotedMatch) return quotedMatch[1].replace(/""/g, '"')
-  return String(formula)
+function extractSearchFormulaText(formula: string): string | undefined {
+  const trimmed = formula.trim()
+  for (const pattern of SEARCH_FORMULA_PATTERNS) {
+    const match = pattern.exec(trimmed)
+    if (match) return match[1].replace(/""/g, '"')
+  }
+  return undefined
+}
+
+function extractQuotedStringLiteral(formula: string): string | undefined {
+  const match = /^"((?:[^"]|"")*)"$/.exec(formula.trim())
+  return match ? match[1].replace(/""/g, '"') : undefined
+}
+
+function firstCellFromRef(ref: string): string {
+  const firstToken = ref.trim().split(/\s+/)[0] ?? ''
+  const range = parseCellAddress(firstToken)
+  if (!range) return 'A1'
+  return `${indexToColumnLetters(range.c1)}${range.r1 + 1}`
 }
 
 const addressToCellRange = (ref: string): { row: number[]; column: number[] }[] => {
@@ -100,8 +119,27 @@ export function collectFortuneConditionalFormats(
         let conditionName: string
         let conditionValue: string[]
         if (r.type === 'containsText') {
-          conditionName = 'textContains'
-          conditionValue = [extractContainsTextValue(r.text, r.formulae?.[0])]
+          const rawFormula = r.formulae?.[0] !== undefined ? String(r.formulae[0]) : undefined
+          if (r.operator && r.operator !== 'containsText') {
+            if (!rawFormula) continue
+            conditionName = 'formula'
+            conditionValue = [rawFormula]
+          } else if (typeof r.text === 'string') {
+            conditionName = 'textContains'
+            conditionValue = [r.text]
+          } else if (rawFormula !== undefined) {
+            const extracted = extractSearchFormulaText(rawFormula) ?? extractQuotedStringLiteral(rawFormula)
+            if (extracted !== undefined) {
+              conditionName = 'textContains'
+              conditionValue = [extracted]
+            } else {
+              conditionName = 'formula'
+              conditionValue = [rawFormula]
+            }
+          } else {
+            conditionName = 'textContains'
+            conditionValue = ['']
+          }
         } else if (r.type === 'expression') {
           conditionName = 'formula'
           conditionValue = (r.formulae ?? []).slice(0, 1).map((value) => String(value))
@@ -115,6 +153,14 @@ export function collectFortuneConditionalFormats(
           type: 'default',
           conditionName,
           conditionValue,
+          cellrange,
+          format: toFortuneCfFormat(r.style, themeColors),
+        })
+      } else if (r.type === 'duplicateValues') {
+        result.push({
+          type: 'default',
+          conditionName: 'duplicateValue',
+          conditionValue: ['0'],
           cellrange,
           format: toFortuneCfFormat(r.style, themeColors),
         })
@@ -218,10 +264,10 @@ export function applyFortuneConditionalFormats(
 
   let priority = 1
   for (const entry of entries) {
-    const refs = (entry.cellrange ?? [])
+    const ref = (entry.cellrange ?? [])
       .map(cfRangeToRef)
       .filter((text: string | undefined): text is string => Boolean(text))
-    const ref = refs.join(' ')
+      .join(' ')
     if (!ref) continue
 
     if (entry.type === 'dataBar') {
@@ -261,9 +307,10 @@ export function applyFortuneConditionalFormats(
       const style = fortuneCfFormatToExcelStyle(entry.format)
       let rule: ExcelJS.ConditionalFormattingRule
       if (conditionName === 'textContains') {
-        const text = String(entry.conditionValue?.[0] ?? '')
-        const topLeftCell = refs[0].split(':')[0]
-        const escaped = text.replace(/"/g, '""')
+        const rawValue = String(entry.conditionValue?.[0] ?? '')
+        const text = extractSearchFormulaText(rawValue) ?? rawValue
+        const escapedText = text.replace(/"/g, '""')
+        const topLeftCell = firstCellFromRef(ref)
         // The ContainsText type drops `formulae`; exceljs writes it anyway,
         // and omits the `text` attribute on `<cfRule>`, so emit a valid OOXML
         // `NOT(ISERROR(SEARCH("...",topLeft)))` formula with escaped quotes.
@@ -272,7 +319,13 @@ export function applyFortuneConditionalFormats(
           operator: 'containsText',
           priority,
           text,
-          formulae: [`NOT(ISERROR(SEARCH("${escaped}",${topLeftCell})))`],
+          formulae: [`NOT(ISERROR(SEARCH("${escapedText}",${topLeftCell})))`],
+          style,
+        } as unknown as ExcelJS.ConditionalFormattingRule
+      } else if (conditionName === 'duplicateValue') {
+        rule = {
+          type: 'duplicateValues',
+          priority,
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
       } else if (conditionName === 'formula') {
@@ -297,4 +350,69 @@ export function applyFortuneConditionalFormats(
     }
     priority += 1
   }
+}
+
+type ExcelJsRuntimeCfEntry = {
+  ref?: string
+  rules?: Array<{ type?: string; priority?: number; dxfId?: number }>
+}
+
+/**
+ * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` rules in `prepare()`
+ * and writes `<conditionalFormatting sqref="..."/>`, but omits `duplicateValues`
+ * from `CfRuleXform.render()`. Patch those empty elements when present so
+ * exported workbooks serialize valid OOXML `<cfRule type="duplicateValues"/>`.
+ */
+export async function patchDuplicateValueRulesInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const pendingBySheetPath = new Map<string, Array<{ ref: string; priority: number; dxfId?: number }>>()
+  for (const worksheet of workbook.worksheets) {
+    const entries = (worksheet as unknown as {
+      conditionalFormattings?: ExcelJsRuntimeCfEntry[]
+    }).conditionalFormattings
+    if (!entries || entries.length === 0) continue
+    const dupRules: Array<{ ref: string; priority: number; dxfId?: number }> = []
+    for (const entry of entries) {
+      if (!entry.ref || !entry.rules) continue
+      for (const rule of entry.rules) {
+        if (rule.type !== 'duplicateValues') continue
+        dupRules.push({
+          ref: entry.ref,
+          priority: typeof rule.priority === 'number' ? rule.priority : 1,
+          dxfId: typeof rule.dxfId === 'number' ? rule.dxfId : undefined,
+        })
+      }
+    }
+    if (dupRules.length > 0) {
+      pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, dupRules)
+    }
+  }
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(buffer)
+  let modified = false
+  for (const [sheetPath, dupRules] of pendingBySheetPath) {
+    const file = zip.file(sheetPath)
+    if (!file) continue
+    let xml = await file.async('string')
+    let sheetModified = false
+    for (const rule of dupRules) {
+      const dxfAttr = rule.dxfId !== undefined ? ` dxfId="${rule.dxfId}"` : ''
+      const emptyTag = `<conditionalFormatting sqref="${rule.ref}"/>`
+      const fullTag = `<conditionalFormatting sqref="${rule.ref}"><cfRule type="duplicateValues"${dxfAttr} priority="${rule.priority}"/></conditionalFormatting>`
+      if (xml.includes(emptyTag)) {
+        xml = xml.replace(emptyTag, fullTag)
+        sheetModified = true
+      }
+    }
+    if (sheetModified) {
+      zip.file(sheetPath, xml)
+      modified = true
+    }
+  }
+  if (!modified) return buffer
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

@@ -2115,3 +2115,107 @@ body .link-input-ctn .go-to-anchor a:hover {
     opacity: 1;
   }
 }
+
+/* ==========================================================================
+   Word Print Styles (coordinated with global @media print in src/index.css)
+   Scoped via .word-editor-panel and :has(.word-editor-panel) so Notepad,
+   Excel, PowerPoint, and PDF print styles remain completely unaffected.
+   ========================================================================== */
+@media print {
+  html:has(.word-editor-panel),
+  body:has(.word-editor-panel),
+  body:has(.word-editor-panel) #root,
+  body:has(.word-editor-panel) *:has(.word-editor-panel) {
+    display: block !important;
+    position: static !important;
+    contain: none !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    transform: none !important;
+  }
+
+  /* Collapse all non-Word app chrome (menu bar, sidebar, tab bar, floating buttons) */
+  body:has(.word-editor-panel) #root *:not(.word-editor-panel):not(.word-editor-panel *):not(:has(.word-editor-panel)) {
+    display: none !important;
+  }
+
+  /* Unhide Word print canvas and reset layout containers to document flow origin */
+  .word-editor-panel,
+  .word-editor-panel .word-document-layout,
+  .word-editor-panel .superdoc-wrapper,
+  .word-editor-panel .superdoc-editor-container,
+  .word-editor-panel .superdoc,
+  .word-editor-panel .superdoc__layers,
+  .word-editor-panel .superdoc__document,
+  .word-editor-panel .superdoc__sub-document,
+  .word-editor-panel .super-editor-container,
+  .word-editor-panel .presentation-editor__viewport,
+  .word-editor-panel .presentation-editor__pages,
+  .word-editor-panel .superdoc-spread {
+    visibility: visible !important;
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    transform: none !important;
+  }
+
+  /* Hide Word editor chrome, overlays, toolbars, and status bars in print */
+  .word-editor-panel .superdoc-toolbar,
+  .word-editor-panel .word-status-bar,
+  .word-editor-panel .officeagentic-word-caret,
+  .word-editor-panel [data-testid='word-page-stitch-overlay'],
+  .word-editor-panel [data-testid='agent-live-word-cursor'],
+  .word-editor-panel .word-alternate-view,
+  .word-editor-panel .superdoc__selection-layer,
+  .word-editor-panel .superdoc__comments-layer,
+  .word-editor-panel .superdoc-image-resize-overlay,
+  .word-editor-panel .superdoc-table-resize-overlay,
+  .word-editor-panel [data-word-mode-swap-cover='true'],
+  .word-editor-panel .word-document-layout > [role='status'] {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  /* Ensure every mounted SuperDoc page and its content are visible and paginated cleanly */
+  .word-editor-panel .superdoc-page {
+    visibility: visible !important;
+    position: relative !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+    transform: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .word-editor-panel .superdoc-page + .superdoc-page {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  .word-editor-panel .superdoc-page * {
+    visibility: visible !important;
+  }
+}
