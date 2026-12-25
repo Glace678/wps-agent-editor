@@ -17,6 +17,24 @@ export interface PresentationEditorLike {
     zoom?: number
     virtualization?: VirtualizationOptionsLike
   } | null | undefined
+  scrollToPosition?: (
+    pos: number,
+    options?: {
+      behavior?: ScrollBehavior
+      block?: ScrollLogicalPosition
+      ifNeeded?: boolean
+      suppressSelectionSyncScroll?: boolean
+    },
+  ) => boolean
+  scrollToPositionAsync?: (
+    pos: number,
+    options?: {
+      behavior?: ScrollBehavior
+      block?: ScrollLogicalPosition
+      ifNeeded?: boolean
+      suppressSelectionSyncScroll?: boolean
+    },
+  ) => Promise<boolean>
   on?: (event: string, handler: () => void) => unknown
   off?: (event: string, handler: () => void) => unknown
 }

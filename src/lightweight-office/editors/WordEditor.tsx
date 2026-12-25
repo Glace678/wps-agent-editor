@@ -105,6 +105,145 @@ function getWordOutlineText(editor: Editor, nodeId: string, summary: string): st
   return ''
 }
 
+interface ProseMirrorNodeLike {
+  type?: { name?: string }
+  attrs?: Record<string, unknown>
+  isText?: boolean
+  nodeSize?: number
+  textContent?: string
+  content?: { size?: number }
+  descendants?: (cb: (node: ProseMirrorNodeLike, pos: number) => boolean | void) => void
+}
+
+interface DocHeadingEntry {
+  pos: number
+  contentPos: number
+  ordinal: number
+  text: string
+  ids: string[]
+}
+
+const HEADING_STYLE_ID_RE = /heading\s*([1-6])/i
+
+function isHeadingPmNode(node: ProseMirrorNodeLike): boolean {
+  const typeName = node.type?.name
+  if (typeName === 'heading') return true
+  if (typeName !== 'paragraph') return false
+  const props = node.attrs?.paragraphProperties as { styleId?: unknown } | undefined
+  return typeof props?.styleId === 'string' && HEADING_STYLE_ID_RE.test(props.styleId)
+}
+
+function collectHeadingNodeIds(attrs: Record<string, unknown> | undefined): string[] {
+  if (!attrs) return []
+  const ids: string[] = []
+  for (const key of ['paraId', 'sdBlockId', 'blockId', 'id', 'uuid']) {
+    const raw = attrs[key]
+    if (typeof raw === 'string' && raw.trim()) {
+      ids.push(raw.trim())
+    }
+  }
+  return ids
+}
+
+function resolveHeadingContentPos(node: ProseMirrorNodeLike, nodePos: number): number {
+  let contentPos = nodePos + 1
+  if (typeof node.descendants === 'function') {
+    let found = false
+    node.descendants((child, offset) => {
+      if (found) return false
+      if (child.isText && (child.textContent ?? '').length > 0) {
+        contentPos = nodePos + 1 + offset
+        found = true
+        return false
+      }
+      return undefined
+    })
+  }
+  return contentPos
+}
+
+function collectDocHeadings(doc: ProseMirrorNodeLike | null | undefined): DocHeadingEntry[] {
+  if (!doc || typeof doc.descendants !== 'function') return []
+  const headings: DocHeadingEntry[] = []
+  doc.descendants((node, pos) => {
+    if (!isHeadingPmNode(node)) return
+    headings.push({
+      pos,
+      contentPos: resolveHeadingContentPos(node, pos),
+      ordinal: headings.length,
+      text: (node.textContent ?? '').trim(),
+      ids: collectHeadingNodeIds(node.attrs),
+    })
+  })
+  return headings
+}
+
+function clampDocPosition(pos: number, docSize: number): number {
+  return Math.max(1, Math.min(Math.floor(pos), Math.max(1, docSize)))
+}
+
+function pickClosestByOrdinal(entries: DocHeadingEntry[], targetOrdinal?: number): DocHeadingEntry {
+  if (entries.length === 1 || typeof targetOrdinal !== 'number') return entries[0]
+  return entries.reduce((best, candidate) =>
+    Math.abs(candidate.ordinal - targetOrdinal) < Math.abs(best.ordinal - targetOrdinal)
+      ? candidate
+      : best,
+  )
+}
+
+function resolveOutlineHeadingPos(
+  doc: ProseMirrorNodeLike | null | undefined,
+  item: WordOutlineItem,
+): number | null {
+  const docSize = doc?.content?.size
+  if (!doc || typeof docSize !== 'number' || !Number.isFinite(docSize) || docSize <= 0) {
+    return null
+  }
+  const headings = collectDocHeadings(doc)
+  const headingText = item.text.trim()
+  const nodeId = item.nodeId?.trim()
+
+  if (nodeId) {
+    const idMatches = headings.filter((entry) => entry.ids.includes(nodeId))
+    if (idMatches.length > 0) {
+      const chosen = pickClosestByOrdinal(idMatches, item.ordinal)
+      return clampDocPosition(chosen.contentPos, docSize)
+    }
+  }
+
+  if (typeof item.ordinal === 'number' && item.ordinal >= 0 && item.ordinal < headings.length) {
+    const byOrdinal = headings[item.ordinal]
+    if (!headingText || byOrdinal.text === headingText) {
+      return clampDocPosition(byOrdinal.contentPos, docSize)
+    }
+  }
+
+  if (typeof item.pos === 'number' && Number.isFinite(item.pos)) {
+    const byPos = headings.find((entry) => entry.pos === item.pos)
+    if (byPos && (!headingText || byPos.text === headingText)) {
+      return clampDocPosition(byPos.contentPos, docSize)
+    }
+  }
+
+  if (headingText) {
+    const textMatches = headings.filter((entry) => entry.text === headingText)
+    if (textMatches.length > 0) {
+      const chosen = pickClosestByOrdinal(textMatches, item.ordinal)
+      return clampDocPosition(chosen.contentPos, docSize)
+    }
+  }
+
+  if (typeof item.ordinal === 'number' && item.ordinal >= 0 && item.ordinal < headings.length) {
+    return clampDocPosition(headings[item.ordinal].contentPos, docSize)
+  }
+
+  if (typeof item.pos === 'number' && Number.isFinite(item.pos)) {
+    return clampDocPosition(item.pos + 1, docSize)
+  }
+
+  return null
+}
+
 const WORD_FONT_EMPTY_TEXTS: Record<LanguageCode, string> = {
   'zh-CN': '没有匹配的字体',
   en: 'No matching font',
@@ -253,6 +392,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [eyeCare, setEyeCare] = useState(false)
   const [viewSnapshot, setViewSnapshot] = useState<WordViewSnapshot>({ html: '', outline: [] })
   const [insertTableDialogOpen, setInsertTableDialogOpen] = useState(false)
+  const outlineNavTokenRef = useRef(0)
 
   const armDirtyTracking = useCallback(() => {
     if (!isReadyRef.current || isInitializedRef.current) return
@@ -270,13 +410,25 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       const html = DOMPurify.sanitize(editor.doc.getHtml({}), {
         FORBID_TAGS: ['script', 'style'],
       })
+      const doc = (editor as unknown as { state?: { doc?: ProseMirrorNodeLike } }).state?.doc
+      const docHeadings = collectDocHeadings(doc)
       setViewSnapshot({
         html,
-        outline: info.outline.map((item) => ({
-          level: item.level,
-          text: getWordOutlineText(editor, item.nodeId, item.text),
-          nodeId: item.nodeId,
-        })),
+        outline: info.outline.map((item, ordinal) => {
+          const idMatches = item.nodeId
+            ? docHeadings.filter((entry) => entry.ids.includes(item.nodeId))
+            : []
+          const matchedHeading = idMatches.length > 0
+            ? pickClosestByOrdinal(idMatches, ordinal)
+            : docHeadings[ordinal]
+          return {
+            level: item.level,
+            text: getWordOutlineText(editor, item.nodeId, item.text),
+            nodeId: item.nodeId,
+            pos: matchedHeading?.pos,
+            ordinal,
+          }
+        }),
       })
     } catch (err) {
       console.warn('[WordEditor] view snapshot failed:', err)
@@ -311,7 +463,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
   }, [clearViewSnapshotTimer, refreshWordViewSnapshot, viewMode])
 
-  useEffect(() => clearViewSnapshotTimer, [clearViewSnapshotTimer])
+  useEffect(() => () => {
+    outlineNavTokenRef.current += 1
+    clearViewSnapshotTimer()
+  }, [clearViewSnapshotTimer])
 
   const locateAgentText = (text: string | undefined): { left: number; top: number } | null => {
     const root = editorRootRef.current
@@ -1129,10 +1284,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             snapshot={viewSnapshot}
             zoom={zoom}
             onOutlineSelect={(item: WordOutlineItem) => {
+              const navToken = ++outlineNavTokenRef.current
               setViewMode('page')
               const headingText = item.text.trim()
-              if (!headingText) return
-              requestAnimationFrame(() => {
+              const fallbackScrollByText = () => {
+                if (!headingText) return
                 const root = editorRootRef.current
                 const scrollEl = findWordScrollContainer(root)
                 const located = locateAgentText(headingText)
@@ -1141,6 +1297,55 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                   const scrollRect = scrollEl.getBoundingClientRect()
                   const targetTop = located.top + rootRect.top - scrollRect.top + scrollEl.scrollTop - 32
                   scrollEl.scrollTop = Math.max(0, Math.round(targetTop))
+                }
+              }
+              requestAnimationFrame(() => {
+                if (outlineNavTokenRef.current !== navToken) return
+                const activeEditor = resolveWordEditor(
+                  editorRef.current ?? editorInstance,
+                  instanceRef.current ?? superdocInstance,
+                )
+                const doc = (activeEditor as unknown as { state?: { doc?: ProseMirrorNodeLike } } | null)?.state?.doc
+                const targetPos = resolveOutlineHeadingPos(doc, item)
+                if (targetPos == null) {
+                  fallbackScrollByText()
+                  return
+                }
+                const applySelection = () => {
+                  try {
+                    const cmds = (activeEditor as { commands?: { setTextSelection?: (pos: number) => unknown } } | null)?.commands
+                    cmds?.setTextSelection?.(targetPos)
+                  } catch {
+                    /* Selection sync is best-effort during outline navigation. */
+                  }
+                }
+                const presentation =
+                  (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
+                  ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
+                const scrollOptions = { block: 'center' as const, behavior: 'auto' as const }
+                if (typeof presentation?.scrollToPositionAsync === 'function') {
+                  void presentation.scrollToPositionAsync(targetPos, scrollOptions).then((scrolled) => {
+                    if (outlineNavTokenRef.current !== navToken) return
+                    applySelection()
+                    if (!scrolled && !locateAgentOffset(targetPos)) {
+                      fallbackScrollByText()
+                    }
+                  }).catch(() => {
+                    if (outlineNavTokenRef.current !== navToken) return
+                    applySelection()
+                    if (!locateAgentOffset(targetPos)) {
+                      fallbackScrollByText()
+                    }
+                  })
+                  return
+                }
+                if (presentation?.scrollToPosition?.(targetPos, scrollOptions)) {
+                  applySelection()
+                  return
+                }
+                applySelection()
+                if (!locateAgentOffset(targetPos)) {
+                  fallbackScrollByText()
                 }
               })
             }}
