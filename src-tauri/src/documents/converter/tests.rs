@@ -453,3 +453,79 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
     let fourth = prepare_word_with_metadata(&path).await.unwrap();
     assert_eq!(fourth.data.as_ref(), saved_bytes.as_slice());
 }
+
+#[tokio::test]
+async fn repeated_docx_saves_retain_at_most_one_prepare_cache_entry_per_kind_and_path() {
+    let build_docx = |text: &str| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("repeated-save.docx");
+    let mut last_bytes = Vec::new();
+    for version in 0..10 {
+        let payload = build_docx(&format!(
+            "save-iteration-{version}-{}",
+            "x".repeat(version * 128)
+        ));
+        tokio::fs::write(&path, &payload).await.unwrap();
+        seed_word_cache(&path, &payload).await;
+        last_bytes = payload;
+    }
+
+    let canonical = tokio::fs::canonicalize(&path).await.unwrap();
+    let target_key = crate::files::path_key(&canonical);
+    let (matching_count, matching_bytes) = {
+        let guard = prepare_cache().lock().unwrap();
+        let matching: Vec<usize> = guard
+            .entries
+            .iter()
+            .filter(|(k, _)| {
+                k.kind == DocumentKind::Word && crate::files::path_key(&k.path) == target_key
+            })
+            .map(|(_, v)| v.byte_len())
+            .collect();
+        (matching.len(), matching.into_iter().sum::<usize>())
+    };
+    assert_eq!(
+        matching_count, 1,
+        "PrepareCache must evict stale versions of the same (kind, path)"
+    );
+    assert_eq!(matching_bytes, last_bytes.len());
+
+    // Direct unit check on an isolated PrepareCache instance for exact total_bytes accounting.
+    let mut cache = PrepareCache::default();
+    let dummy_path = temp.path().join("isolated.docx");
+    for version in 1..=5_i128 {
+        let data: Arc<[u8]> = vec![version as u8; (version as usize) * 1024].into();
+        let key = PrepareCacheKey {
+            kind: DocumentKind::Word,
+            path: dummy_path.clone(),
+            len: data.len() as u64,
+            modified_nanos: version * 1_000_000,
+        };
+        cache.insert(
+            key,
+            CachedPreparedDocument::Word(PreparedWord {
+                data,
+                converted_from_legacy: false,
+                converter: None,
+                native_conversion_failed: false,
+                normalized_legacy_image_count: 0,
+                normalized_table_count: 0,
+                removed_underline_run_count: 0,
+            }),
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, (version as usize) * 1024);
+    }
+}

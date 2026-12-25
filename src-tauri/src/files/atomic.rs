@@ -1,4 +1,8 @@
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 
 use uuid::Uuid;
 
@@ -7,6 +11,60 @@ use crate::error::{codes, AppResult};
 use super::app_error;
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
+    write_atomic_with(path, |file| {
+        file.write_all(data).map_err(|error| {
+            app_error(
+                codes::IO_ERROR,
+                format!("Failed to write temporary file: {error}"),
+            )
+        })?;
+        Ok(Some(()))
+    })?
+    .unwrap_or(());
+    Ok(())
+}
+
+/// Streams bytes from `reader` into an atomic temporary file using a bounded
+/// 64 KiB buffer. Returns `Ok(None)` without replacing `path` if the stream
+/// exceeds `max_bytes`.
+pub(crate) fn write_atomic_from_reader<R: Read>(
+    path: &Path,
+    reader: &mut R,
+    max_bytes: u64,
+) -> AppResult<Option<u64>> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    write_atomic_with(path, |file| {
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let read = reader.read(&mut buffer).map_err(|error| {
+                app_error(
+                    codes::IO_ERROR,
+                    format!("Failed to read source stream: {error}"),
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Ok(None);
+            }
+            file.write_all(&buffer[..read]).map_err(|error| {
+                app_error(
+                    codes::IO_ERROR,
+                    format!("Failed to write temporary file: {error}"),
+                )
+            })?;
+        }
+        Ok(Some(total))
+    })
+}
+
+fn write_atomic_with<T, F>(path: &Path, write_fn: F) -> AppResult<Option<T>>
+where
+    F: FnOnce(&mut fs::File) -> AppResult<Option<T>>,
+{
     let parent = path.parent().ok_or_else(|| {
         app_error(
             codes::INVALID_PATH,
@@ -75,12 +133,10 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
     let applied_before_replace = preserved
         .as_ref()
         .is_some_and(|security| security.apply_to_handle(&file, &temporary.path));
-    file.write_all(data).map_err(|error| {
-        app_error(
-            codes::IO_ERROR,
-            format!("Failed to write temporary file: {error}"),
-        )
-    })?;
+    let Some(result) = write_fn(&mut file)? else {
+        drop(file);
+        return Ok(None);
+    };
     #[cfg(unix)]
     if let Some(preserved) = &preserved {
         file.set_permissions(preserved.0.clone()).map_err(|error| {
@@ -143,7 +199,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
             parent.display()
         );
     }
-    Ok(())
+    Ok(Some(result))
 }
 
 struct RemoveUncommittedFile {

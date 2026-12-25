@@ -1002,4 +1002,63 @@ mod tests {
             .unwrap();
         assert!(resolve_open_target(&access, "main", &child.path, &child.grant_id).is_ok());
     }
+
+    #[tokio::test]
+    async fn five_hundred_open_cycles_bound_grants_and_keep_recent_readonly() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let mut files = Vec::new();
+        for i in 0..25 {
+            let file = workspace.join(format!("file-{i}.txt"));
+            std::fs::write(&file, format!("content {i}")).unwrap();
+            files.push(file);
+        }
+
+        let mut first_recent_id = None;
+        for cycle in 0..500 {
+            let file = &files[cycle % files.len()];
+            let _current = services
+                .access
+                .grant_existing("main", file, true, GrantSource::CurrentDocument)
+                .unwrap();
+            let recent_entries = services.recent.add(file, true).await.unwrap();
+            let granted_recent = grant_recent("main", &services, recent_entries);
+            assert!(!granted_recent.is_empty());
+            if cycle == 25 {
+                first_recent_id = Some((
+                    granted_recent[0].path.clone(),
+                    granted_recent[0].grant_id.clone(),
+                ));
+            }
+            if let Some((ref expected_path, ref expected_id)) = first_recent_id {
+                if let Some(found) = granted_recent.iter().find(|r| &r.path == expected_path) {
+                    assert_eq!(
+                        &found.grant_id, expected_id,
+                        "repeated recent grants must reuse existing UUIDs"
+                    );
+                }
+            }
+            // Verify recent grants remain strictly read-only.
+            let sample = &granted_recent[0];
+            assert_eq!(
+                services
+                    .access
+                    .resolve("main", &sample.path, &sample.grant_id, true, Some(false))
+                    .unwrap_err()
+                    .code,
+                "access-denied"
+            );
+        }
+
+        // Across 500 open cycles over 25 files (which previously leaked 500 * 21 = 10,500 grants),
+        // grant counts stay strictly bounded to at most 25 CurrentDocument + 25 Recent = 50.
+        assert!(
+            services.access.owner_grant_count("main") <= 50,
+            "expected <= 50 grants after 500 open cycles, got {}",
+            services.access.owner_grant_count("main")
+        );
+    }
 }

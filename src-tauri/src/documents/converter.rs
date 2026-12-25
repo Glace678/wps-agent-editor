@@ -304,15 +304,27 @@ impl PrepareCache {
         Some(value)
     }
 
+    fn evict_path(&mut self, kind: DocumentKind, path: &Path) {
+        let target_key = crate::files::path_key(path);
+        let mut index = 0;
+        while index < self.entries.len() {
+            if self.entries[index].0.kind == kind
+                && crate::files::path_key(&self.entries[index].0.path) == target_key
+            {
+                if let Some((_, old)) = self.entries.remove(index) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
+        self.evict_path(key.kind, &key.path);
         let size = value.byte_len();
         if size > MAX_PREPARE_CACHE_ENTRY_BYTES {
             return;
-        }
-        if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
-            if let Some((_, old)) = self.entries.remove(index) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
-            }
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= MAX_PREPARE_CACHE_ENTRIES
@@ -335,15 +347,18 @@ pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
 /// an immediate close/reopen or tab reload hits the zero-copy `Arc<[u8]>` cache
 /// without re-running ZIP + XML normalization.
 pub async fn seed_word_cache(path: &Path, data: &[u8]) {
-    if extension(path) != "docx"
-        || data.len() > MAX_PREPARE_CACHE_ENTRY_BYTES
-        || !looks_like_ooxml(data)
-    {
+    if extension(path) != "docx" {
         return;
     }
     let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
         return;
     };
+    if data.len() > MAX_PREPARE_CACHE_ENTRY_BYTES || !looks_like_ooxml(data) {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.evict_path(DocumentKind::Word, &key.path);
+        }
+        return;
+    }
     let prepared = PreparedWord {
         data: Arc::from(data),
         converted_from_legacy: false,
