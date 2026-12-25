@@ -1,5 +1,176 @@
 use super::*;
 use crate::documents::ids::NumericIds;
+use std::borrow::Cow;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NamespaceBinding {
+    Prefixed(String),
+    Default,
+    Local(String),
+}
+
+impl NamespaceBinding {
+    fn tag(&self, local: &str) -> String {
+        match self {
+            Self::Prefixed(prefix) | Self::Local(prefix) => format!("{prefix}:{local}"),
+            Self::Default => local.to_owned(),
+        }
+    }
+
+    fn local_xmlns_attr(&self, namespace_uri: &str) -> String {
+        match self {
+            Self::Local(prefix) => format!(" xmlns:{prefix}=\"{namespace_uri}\""),
+            Self::Prefixed(_) | Self::Default => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlideNamespaces {
+    presentation: NamespaceBinding,
+    drawing: NamespaceBinding,
+}
+
+impl SlideNamespaces {
+    fn standard() -> Self {
+        Self {
+            presentation: NamespaceBinding::Prefixed("p".to_owned()),
+            drawing: NamespaceBinding::Prefixed("a".to_owned()),
+        }
+    }
+}
+
+fn is_valid_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000D}'
+            | '\u{0020}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn sanitize_xml_text(input: &str) -> Cow<'_, str> {
+    if input.chars().all(is_valid_xml_1_0_char) {
+        Cow::Borrowed(input)
+    } else {
+        Cow::Owned(
+            input
+                .chars()
+                .filter(|&ch| is_valid_xml_1_0_char(ch))
+                .collect(),
+        )
+    }
+}
+
+fn choose_unused_prefix(
+    preferred: &str,
+    fallback: &str,
+    bound_prefixes: &HashSet<String>,
+) -> String {
+    if !bound_prefixes.contains(preferred) {
+        return preferred.to_owned();
+    }
+    if !bound_prefixes.contains(fallback) {
+        return fallback.to_owned();
+    }
+    for index in 1.. {
+        let candidate = format!("{preferred}{index}");
+        if !bound_prefixes.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded prefix search")
+}
+
+fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
+    let mut reader = NsReader::from_reader(xml);
+    let mut bound_prefixes = HashSet::new();
+    let mut presentation_prefixed = None::<String>;
+    let mut presentation_default = false;
+    let mut drawing_prefixed = None::<String>;
+    let mut drawing_default = false;
+
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(root) | Event::Empty(root) => {
+                for attribute in root.attributes() {
+                    let attribute = attribute.map_err(xml_error)?;
+                    let key = attribute.key.as_ref();
+                    if key == b"xmlns" {
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        if value.as_ref() == PRESENTATION_NS {
+                            presentation_default = true;
+                        } else if value.as_ref() == DRAWING_NS {
+                            drawing_default = true;
+                        }
+                    } else if let Some(prefix_bytes) = key.strip_prefix(b"xmlns:") {
+                        let prefix = reader
+                            .decoder()
+                            .decode(prefix_bytes)
+                            .map_err(xml_error)?
+                            .into_owned();
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        bound_prefixes.insert(prefix.clone());
+                        if value.as_ref() == PRESENTATION_NS
+                            && (presentation_prefixed.is_none() || prefix == "p")
+                        {
+                            presentation_prefixed = Some(prefix);
+                        } else if value.as_ref() == DRAWING_NS
+                            && (drawing_prefixed.is_none() || prefix == "a")
+                        {
+                            drawing_prefixed = Some(prefix);
+                        }
+                    }
+                }
+                break;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    let presentation = if let Some(prefix) = presentation_prefixed {
+        NamespaceBinding::Prefixed(prefix)
+    } else if presentation_default {
+        NamespaceBinding::Default
+    } else {
+        let prefix = choose_unused_prefix("p", "pml", &bound_prefixes);
+        bound_prefixes.insert(prefix.clone());
+        NamespaceBinding::Local(prefix)
+    };
+
+    let drawing = if let Some(prefix) = drawing_prefixed {
+        NamespaceBinding::Prefixed(prefix)
+    } else if drawing_default {
+        NamespaceBinding::Default
+    } else {
+        let prefix = choose_unused_prefix("a", "dml", &bound_prefixes);
+        NamespaceBinding::Local(prefix)
+    };
+
+    Ok(SlideNamespaces {
+        presentation,
+        drawing,
+    })
+}
 
 pub(super) fn inspect_slide(
     package: &Package<'_>,
@@ -51,6 +222,8 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                         paragraph_has_text = false;
                     } else if name == b"t" && in_text_body {
                         in_text = true;
+                    } else if name == b"br" && in_text_body {
+                        append_shape_text(shape, "\n", &mut paragraph_has_text);
                     }
                 }
             }
@@ -66,6 +239,8 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                                 .or_else(|| Some("body".to_owned()));
                     } else if name == b"txBody" {
                         shape.has_text_body = true;
+                    } else if name == b"br" && in_text_body {
+                        append_shape_text(shape, "\n", &mut paragraph_has_text);
                     }
                 }
             }
@@ -75,6 +250,12 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     let text = quick_xml::escape::unescape(&decoded)
                         .map_err(xml_error)?
                         .into_owned();
+                    append_shape_text(shape, &text, &mut paragraph_has_text);
+                }
+            }
+            Event::CData(event) if in_text => {
+                if let Some(shape) = current.as_mut() {
+                    let text = event.decode().map_err(xml_error)?;
                     append_shape_text(shape, &text, &mut paragraph_has_text);
                 }
             }
@@ -234,6 +415,7 @@ pub(super) fn rewrite_shape_text(
         return Ok(xml.to_vec());
     }
     ensure_xml_limit(xml)?;
+    let namespaces = resolve_slide_namespaces(xml)?;
     let replacements = replacements.iter().cloned().collect::<HashMap<_, _>>();
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
@@ -331,7 +513,11 @@ pub(super) fn rewrite_shape_text(
                         .write_event(Event::Start(event.to_owned()))
                         .map_err(xml_error)?;
                     if !replacement.is_empty() {
-                        write_generated_text_body_children(&mut writer, replacement)?;
+                        write_generated_text_body_children(
+                            &mut writer,
+                            replacement,
+                            &namespaces.drawing,
+                        )?;
                     }
                     writer
                         .write_event(Event::End(BytesEnd::new(element_name)))
@@ -352,6 +538,7 @@ pub(super) fn rewrite_shape_text(
                             &captured_paragraphs,
                             replacement,
                             reader.decoder(),
+                            &namespaces.drawing,
                         )?;
                         captured_paragraphs.clear();
                         in_text_body = false;
@@ -393,12 +580,13 @@ fn write_rewritten_paragraphs(
     captured_paragraphs: &[Vec<Event<'static>>],
     replacement: &str,
     decoder: quick_xml::Decoder,
+    drawing: &NamespaceBinding,
 ) -> AppResult<()> {
     let lines = split_text_lines(replacement);
     if captured_paragraphs.is_empty() {
         if !replacement.is_empty() {
             for line in lines {
-                write_generated_text_paragraph(writer, line)?;
+                write_generated_text_paragraph(writer, line, drawing)?;
                 ensure_xml_limit(writer.get_ref())?;
             }
         }
@@ -408,17 +596,27 @@ fn write_rewritten_paragraphs(
         let template = captured_paragraphs
             .get(index)
             .unwrap_or_else(|| captured_paragraphs.last().expect("non-empty paragraphs"));
-        write_paragraph_with_line(writer, template, line, decoder)?;
+        write_paragraph_with_line(writer, template, line, decoder, drawing)?;
         ensure_xml_limit(writer.get_ref())?;
     }
     Ok(())
 }
 
-fn write_inline_text_run(writer: &mut Writer<Vec<u8>>, line: &str) -> AppResult<()> {
-    let escaped = quick_xml::escape::escape(line);
+fn write_inline_text_run(
+    writer: &mut Writer<Vec<u8>>,
+    line: &str,
+    drawing: &NamespaceBinding,
+) -> AppResult<()> {
+    let sanitized = sanitize_xml_text(line);
+    let escaped = quick_xml::escape::escape(sanitized.as_ref());
+    let r = drawing.tag("r");
+    let t = drawing.tag("t");
+    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
     writer
         .get_mut()
-        .write_all(format!("<a:r><a:t xml:space=\"preserve\">{escaped}</a:t></a:r>").as_bytes())
+        .write_all(
+            format!("<{r}{xmlns}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>").as_bytes(),
+        )
         .map_err(AppError::from)
 }
 
@@ -427,9 +625,11 @@ fn write_paragraph_with_line(
     events: &[Event<'static>],
     line: &str,
     decoder: quick_xml::Decoder,
+    drawing: &NamespaceBinding,
 ) -> AppResult<()> {
+    let sanitized_line = sanitize_xml_text(line);
     if let [Event::Empty(empty)] = events {
-        if line.is_empty() {
+        if sanitized_line.is_empty() {
             return writer
                 .write_event(Event::Empty(empty.clone()))
                 .map_err(xml_error);
@@ -438,7 +638,7 @@ fn write_paragraph_with_line(
         writer
             .write_event(Event::Start(empty.clone()))
             .map_err(xml_error)?;
-        write_inline_text_run(writer, line)?;
+        write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
         return writer
             .write_event(Event::End(BytesEnd::new(name)))
             .map_err(xml_error);
@@ -465,7 +665,7 @@ fn write_paragraph_with_line(
                         .write_event(Event::Start(preserved))
                         .map_err(xml_error)?;
                     writer
-                        .write_event(Event::Text(BytesText::new(line)))
+                        .write_event(Event::Text(BytesText::new(sanitized_line.as_ref())))
                         .map_err(xml_error)?;
                     writer
                         .write_event(Event::End(BytesEnd::new(tag_name)))
@@ -493,7 +693,7 @@ fn write_paragraph_with_line(
                         .write_event(Event::Start(preserved))
                         .map_err(xml_error)?;
                     writer
-                        .write_event(Event::Text(BytesText::new(line)))
+                        .write_event(Event::Text(BytesText::new(sanitized_line.as_ref())))
                         .map_err(xml_error)?;
                     writer
                         .write_event(Event::End(BytesEnd::new(tag_name)))
@@ -508,8 +708,8 @@ fn write_paragraph_with_line(
             Event::Start(start)
                 if !wrote_text && local_name(start.name().as_ref()) == b"endParaRPr" =>
             {
-                if !line.is_empty() {
-                    write_inline_text_run(writer, line)?;
+                if !sanitized_line.is_empty() {
+                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -519,8 +719,8 @@ fn write_paragraph_with_line(
             Event::Empty(empty)
                 if !wrote_text && local_name(empty.name().as_ref()) == b"endParaRPr" =>
             {
-                if !line.is_empty() {
-                    write_inline_text_run(writer, line)?;
+                if !sanitized_line.is_empty() {
+                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -528,8 +728,8 @@ fn write_paragraph_with_line(
                     .map_err(xml_error)?;
             }
             Event::End(end) if index == last_index && local_name(end.name().as_ref()) == b"p" => {
-                if !wrote_text && !line.is_empty() {
-                    write_inline_text_run(writer, line)?;
+                if !wrote_text && !sanitized_line.is_empty() {
+                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -542,24 +742,41 @@ fn write_paragraph_with_line(
     Ok(())
 }
 
-fn write_generated_text_body_children(writer: &mut Writer<Vec<u8>>, text: &str) -> AppResult<()> {
+fn write_generated_text_body_children(
+    writer: &mut Writer<Vec<u8>>,
+    text: &str,
+    drawing: &NamespaceBinding,
+) -> AppResult<()> {
+    let body_pr = drawing.tag("bodyPr");
+    let lst_style = drawing.tag("lstStyle");
+    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
     writer
         .get_mut()
-        .write_all(b"<a:bodyPr/><a:lstStyle/>")
+        .write_all(format!("<{body_pr}{xmlns}/><{lst_style}{xmlns}/>").as_bytes())
         .map_err(AppError::from)?;
     for line in split_text_lines(text) {
-        write_generated_text_paragraph(writer, line)?;
+        write_generated_text_paragraph(writer, line, drawing)?;
         ensure_xml_limit(writer.get_ref())?;
     }
     Ok(())
 }
 
-fn write_generated_text_paragraph(writer: &mut Writer<Vec<u8>>, text: &str) -> AppResult<()> {
-    let escaped = quick_xml::escape::escape(text);
+fn write_generated_text_paragraph(
+    writer: &mut Writer<Vec<u8>>,
+    text: &str,
+    drawing: &NamespaceBinding,
+) -> AppResult<()> {
+    let sanitized = sanitize_xml_text(text);
+    let escaped = quick_xml::escape::escape(sanitized.as_ref());
+    let p = drawing.tag("p");
+    let r = drawing.tag("r");
+    let t = drawing.tag("t");
+    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
     writer
         .get_mut()
         .write_all(
-            format!("<a:p><a:r><a:t xml:space=\"preserve\">{escaped}</a:t></a:r></a:p>").as_bytes(),
+            format!("<{p}{xmlns}><{r}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}></{p}>")
+                .as_bytes(),
         )
         .map_err(AppError::from)
 }
@@ -572,6 +789,7 @@ fn append_text_shape(
     y: u32,
 ) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
+    let namespaces = resolve_slide_namespaces(xml)?;
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + text.len() + 512));
@@ -584,7 +802,15 @@ fn append_text_shape(
                 } else {
                     4_000_000
                 };
-                write_generated_text_shape(&mut writer, id, placeholder_type, text, y, height)?;
+                write_generated_text_shape_with_prefixes(
+                    &mut writer,
+                    id,
+                    placeholder_type,
+                    text,
+                    y,
+                    height,
+                    &namespaces,
+                )?;
                 writer.write_event(Event::End(event)).map_err(xml_error)?;
                 inserted = true;
             }
@@ -613,20 +839,227 @@ pub(super) fn write_generated_text_shape(
     y: u32,
     height: u32,
 ) -> AppResult<()> {
+    write_generated_text_shape_with_prefixes(
+        writer,
+        id,
+        placeholder_type,
+        text,
+        y,
+        height,
+        &SlideNamespaces::standard(),
+    )
+}
+
+fn write_generated_text_shape_with_prefixes(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder_type: &str,
+    text: &str,
+    y: u32,
+    height: u32,
+    namespaces: &SlideNamespaces,
+) -> AppResult<()> {
+    let p = &namespaces.presentation;
+    let a = &namespaces.drawing;
+    let sp_xmlns = format!(
+        "{}{}",
+        p.local_xmlns_attr(PRESENTATION_NS),
+        a.local_xmlns_attr(DRAWING_NS)
+    );
+    let sanitized_placeholder = sanitize_xml_text(placeholder_type);
+    let escaped_placeholder = quick_xml::escape::escape(sanitized_placeholder.as_ref());
+
+    let a_p = a.tag("p");
+    let a_r = a.tag("r");
+    let a_r_pr = a.tag("rPr");
+    let a_t = a.tag("t");
+    let a_end_para_r_pr = a.tag("endParaRPr");
     let paragraphs = split_text_lines(text)
         .into_iter()
         .map(|line| {
-            let escaped = quick_xml::escape::escape(line);
+            let sanitized = sanitize_xml_text(line);
+            let escaped = quick_xml::escape::escape(sanitized.as_ref());
             format!(
-                "<a:p><a:r><a:rPr lang=\"zh-CN\"/><a:t xml:space=\"preserve\">{escaped}</a:t></a:r><a:endParaRPr lang=\"zh-CN\"/></a:p>"
+                "<{a_p}><{a_r}><{a_r_pr} lang=\"zh-CN\"/><{a_t} xml:space=\"preserve\">{escaped}</{a_t}></{a_r}><{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>"
             )
         })
         .collect::<String>();
+
+    let p_sp = p.tag("sp");
+    let p_nv_sp_pr = p.tag("nvSpPr");
+    let p_c_nv_pr = p.tag("cNvPr");
+    let p_c_nv_sp_pr = p.tag("cNvSpPr");
+    let p_nv_pr = p.tag("nvPr");
+    let p_ph = p.tag("ph");
+    let p_sp_pr = p.tag("spPr");
+    let p_tx_body = p.tag("txBody");
+
+    let a_xfrm = a.tag("xfrm");
+    let a_off = a.tag("off");
+    let a_ext = a.tag("ext");
+    let a_prst_geom = a.tag("prstGeom");
+    let a_av_lst = a.tag("avLst");
+    let a_no_fill = a.tag("noFill");
+    let a_ln = a.tag("ln");
+    let a_body_pr = a.tag("bodyPr");
+    let a_lst_style = a.tag("lstStyle");
+
     let xml = format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Office Agentic Text {id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr><p:ph type=\"{placeholder_type}\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"457200\" y=\"{y}\"/><a:ext cx=\"8229600\" cy=\"{height}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"
+        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr} txBox=\"1\"/><{p_nv_pr}><{p_ph} type=\"{escaped_placeholder}\"/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}><{a_xfrm}><{a_off} x=\"457200\" y=\"{y}\"/><{a_ext} cx=\"8229600\" cy=\"{height}\"/></{a_xfrm}><{a_prst_geom} prst=\"rect\"><{a_av_lst}/></{a_prst_geom}><{a_no_fill}/><{a_ln}><{a_no_fill}/></{a_ln}></{p_sp_pr}><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>"
     );
     writer
         .get_mut()
         .write_all(xml.as_bytes())
         .map_err(AppError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_ns_xml(xml: &[u8]) {
+        let text = std::str::from_utf8(xml).expect("valid UTF-8 XML");
+        assert!(
+            text.chars().all(is_valid_xml_1_0_char),
+            "XML contains forbidden XML 1.0 control character: {text:?}"
+        );
+        let mut reader = NsReader::from_reader(xml);
+        reader.config_mut().check_end_names = true;
+        loop {
+            let (resolved, event) = reader.read_resolved_event().expect("well-formed XML");
+            match event {
+                Event::Start(ref tag) | Event::Empty(ref tag) => {
+                    assert!(
+                        !matches!(resolved, ResolveResult::Unknown(_)),
+                        "unbound prefix on element: {}",
+                        String::from_utf8_lossy(tag.name().as_ref())
+                    );
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_xml_text_strips_forbidden_control_chars_and_keeps_valid_whitespace() {
+        assert!(matches!(
+            sanitize_xml_text("Hello\tWorld\r\n"),
+            Cow::Borrowed(_)
+        ));
+        let dirty = "A\u{0000}B\u{0008}C\tD\nE\u{000B}F\u{000C}G\rH\u{001F}I\u{FFFE}J\u{FFFF}K";
+        assert_eq!(sanitize_xml_text(dirty), "ABC\tD\nEFG\rHIJK");
+    }
+
+    #[test]
+    fn write_paths_strip_control_characters_and_produce_valid_xml() {
+        let dirty = "Title\u{0000}\u{000B}\u{000C}\u{001F}\tKeep\nLine2\u{FFFE}End";
+        let slide_with_runs = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="EmptyP"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let rewritten = update_slide_text(slide_with_runs.as_bytes(), dirty, dirty).unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let parsed = parse_shapes(&rewritten).unwrap();
+        assert_eq!(parsed[0].text, "Title\tKeep\nLine2End");
+        assert_eq!(parsed[1].text, "Title\tKeep\nLine2End");
+
+        // Also test empty <p:txBody/> and appended new shapes.
+        let slide_empty_body = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="EmptyTx"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody/></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let updated = update_slide_text(slide_empty_body.as_bytes(), dirty, dirty).unwrap();
+        assert_valid_ns_xml(&updated);
+        let parsed_updated = parse_shapes(&updated).unwrap();
+        assert_eq!(parsed_updated.len(), 2);
+        assert_eq!(parsed_updated[0].text, "Title\tKeep\nLine2End");
+        assert_eq!(parsed_updated[1].text, "Title\tKeep\nLine2End");
+    }
+
+    #[test]
+    fn alternative_prefixes_emit_bound_prefixes_only() {
+        let slide = format!(
+            r#"<pml:sld xmlns:pml="{PRESENTATION_NS}" xmlns:dml="{DRAWING_NS}"><pml:cSld><pml:spTree><pml:sp><pml:nvSpPr><pml:cNvPr id="2" name="Title"/><pml:cNvSpPr/><pml:nvPr><pml:ph type="title"/></pml:nvPr></pml:nvSpPr><pml:spPr/><pml:txBody><dml:bodyPr/><dml:lstStyle/><dml:p/></pml:txBody></pml:sp></pml:spTree></pml:cSld></pml:sld>"#
+        );
+        let updated = update_slide_text(slide.as_bytes(), "Custom Title", "Custom Body").unwrap();
+        assert_valid_ns_xml(&updated);
+        let xml_str = std::str::from_utf8(&updated).unwrap();
+        assert!(
+            xml_str.contains("<dml:r><dml:t xml:space=\"preserve\">Custom Title</dml:t></dml:r>")
+        );
+        assert!(xml_str.contains("<pml:sp>"));
+        assert!(xml_str.contains("<dml:p>"));
+        assert!(!xml_str.contains("<a:"));
+        assert!(!xml_str.contains("<p:"));
+
+        let parsed = parse_shapes(&updated).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Custom Title");
+        assert_eq!(parsed[1].text, "Custom Body");
+    }
+
+    #[test]
+    fn default_and_unbound_namespaces_emit_valid_ns_xml_without_collisions() {
+        // Default PresentationML namespace on root, DrawingML unbound on root.
+        let slide = format!(
+            r#"<sld xmlns="{PRESENTATION_NS}"><cSld><spTree><sp><nvSpPr><cNvPr id="2" name="Title"/><cNvSpPr/><nvPr><ph type="title"/></nvPr></nvSpPr><spPr/><txBody/></sp></spTree></cSld></sld>"#
+        );
+        let updated =
+            update_slide_text(slide.as_bytes(), "Default Title", "Appended Body").unwrap();
+        assert_valid_ns_xml(&updated);
+        let xml_str = std::str::from_utf8(&updated).unwrap();
+        assert!(xml_str.contains(&format!(r#"xmlns:a="{DRAWING_NS}""#)));
+        assert!(xml_str.contains(&format!(r#"<sp xmlns:a="{DRAWING_NS}">"#)));
+
+        let parsed = parse_shapes(&updated).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Default Title");
+        assert_eq!(parsed[1].text, "Appended Body");
+
+        // Prefix `a` already bound to PresentationML while DrawingML is unbound:
+        // local DrawingML binding must choose a non-colliding prefix (`dml`).
+        let colliding = format!(
+            r#"<a:sld xmlns:a="{PRESENTATION_NS}"><a:cSld><a:spTree><a:nvGrpSpPr><a:cNvPr id="1" name=""/><a:cNvGrpSpPr/><a:nvPr/></a:nvGrpSpPr><a:grpSpPr/></a:spTree></a:cSld></a:sld>"#
+        );
+        let updated_colliding = update_slide_text(
+            colliding.as_bytes(),
+            "Safe\u{000B}Title",
+            "Safe\u{000C}Body",
+        )
+        .unwrap();
+        assert_valid_ns_xml(&updated_colliding);
+        let colliding_str = std::str::from_utf8(&updated_colliding).unwrap();
+        assert!(colliding_str.contains(&format!(r#"<a:sp xmlns:dml="{DRAWING_NS}">"#)));
+        let parsed_colliding = parse_shapes(&updated_colliding).unwrap();
+        assert_eq!(parsed_colliding.len(), 2);
+        assert_eq!(parsed_colliding[0].text, "SafeTitle");
+        assert_eq!(parsed_colliding[1].text, "SafeBody");
+
+        // Default DrawingML namespace with prefixed PresentationML.
+        let default_drawing = format!(
+            r#"<pml:sld xmlns:pml="{PRESENTATION_NS}" xmlns="{DRAWING_NS}"><pml:cSld><pml:spTree><pml:sp><pml:nvSpPr><pml:cNvPr id="2" name="Title"/><pml:cNvSpPr/><pml:nvPr><pml:ph type="title"/></pml:nvPr></pml:nvSpPr><pml:spPr/><pml:txBody><bodyPr/><lstStyle/><p><endParaRPr lang="en-US"/></p></pml:txBody></pml:sp></pml:spTree></pml:cSld></pml:sld>"#
+        );
+        let updated_default_drawing =
+            update_slide_text(default_drawing.as_bytes(), "Unprefixed Run", "Body").unwrap();
+        assert_valid_ns_xml(&updated_default_drawing);
+        let default_drawing_str = std::str::from_utf8(&updated_default_drawing).unwrap();
+        assert!(default_drawing_str.contains("<r><t xml:space=\"preserve\">Unprefixed Run</t></r>"));
+        let parsed_default_drawing = parse_shapes(&updated_default_drawing).unwrap();
+        assert_eq!(parsed_default_drawing.len(), 2);
+        assert_eq!(parsed_default_drawing[0].text, "Unprefixed Run");
+        assert_eq!(parsed_default_drawing[1].text, "Body");
+    }
+
+    #[test]
+    fn parse_shapes_reads_cdata_verbatim_and_br_line_breaks() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t><![CDATA[a < b & c > d]]></a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Line 1</a:t></a:r><a:br/><a:r><a:t>Line 2</a:t></a:r><a:br><a:rPr lang="en-US"/></a:br><a:r><a:t><![CDATA[Line 3 & <raw>]]></a:t></a:r></a:p><a:p><a:br/><a:r><a:t>After leading br</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].text, "a < b & c > d");
+        assert_eq!(
+            shapes[1].text,
+            "Line 1\nLine 2\nLine 3 & <raw>\n\nAfter leading br"
+        );
+    }
 }
