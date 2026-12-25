@@ -312,14 +312,25 @@ function getRealShellBundle() {
 }
 
 async function withShellDom(fn) {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
-    url: 'http://localhost/',
-  })
+  const dom = new JSDOM(
+    '<!doctype html><html><body>' +
+      '<aside data-testid="agent-chat"><textarea data-testid="agent-chat-input"></textarea></aside>' +
+      '<aside data-testid="file-manager"><input data-testid="file-manager-search" /></aside>' +
+      '<section data-testid="terminal-pane"><textarea data-testid="terminal-input"></textarea></section>' +
+      '<div id="root"></div>' +
+      '</body></html>',
+    {
+      url: 'http://localhost/',
+    },
+  )
   const rafQueue = new Map()
   let nextRafId = 1
   const cancelledRafIds = []
   const scheduledRafIds = []
   const focusCalls = []
+  let wildcardQueryAllCalls = 0
+  let computedStyleCalls = 0
+  let findScrollContainerCalls = 0
 
   const origFocus = dom.window.HTMLElement.prototype.focus
   dom.window.HTMLElement.prototype.focus = function trackedFocus(options) {
@@ -331,6 +342,25 @@ async function withShellDom(fn) {
     })
     return origFocus.call(this, options)
   }
+
+  const origQuerySelectorAll = dom.window.Element.prototype.querySelectorAll
+  dom.window.Element.prototype.querySelectorAll = function trackedQuerySelectorAll(selector) {
+    if (String(selector).trim() === '*') wildcardQueryAllCalls += 1
+    return origQuerySelectorAll.call(this, selector)
+  }
+
+  const origQuerySelector = dom.window.Element.prototype.querySelector
+  dom.window.Element.prototype.querySelector = function trackedQuerySelector(selector) {
+    if (selector === '.super-editor-container.contained') findScrollContainerCalls += 1
+    return origQuerySelector.call(this, selector)
+  }
+
+  const origGetComputedStyle = dom.window.getComputedStyle.bind(dom.window)
+  const trackedGetComputedStyle = (...args) => {
+    computedStyleCalls += 1
+    return origGetComputedStyle(...args)
+  }
+  dom.window.getComputedStyle = trackedGetComputedStyle
 
   const requestAnimationFrame = (cb) => {
     const id = nextRafId++
@@ -357,7 +387,7 @@ async function withShellDom(fn) {
     HTMLElement: dom.window.HTMLElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
-    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    getComputedStyle: trackedGetComputedStyle,
     requestAnimationFrame,
     cancelAnimationFrame,
     IS_REACT_ACT_ENVIRONMENT: true,
@@ -416,6 +446,16 @@ async function withShellDom(fn) {
       scheduledRafIds,
       cancelledRafIds,
       focusCalls,
+      getPerfCounters: () => ({
+        wildcardQueryAllCalls,
+        computedStyleCalls,
+        findScrollContainerCalls,
+      }),
+      resetPerfCounters: () => {
+        wildcardQueryAllCalls = 0
+        computedStyleCalls = 0
+        findScrollContainerCalls = 0
+      },
       useEditorStore,
       unmount: async () => {
         await act(async () => {
@@ -452,6 +492,16 @@ await test('structural guardrails: editorHostRef, scrollPositionsRef, Fragment b
     'Shell must never add .document-zoom-target',
   )
   assert.match(shellSource, /focus\(\{\s*preventScroll:\s*true\s*\}\)/, 'Must use focus({ preventScroll: true })')
+  assert.doesNotMatch(
+    shellSource,
+    /querySelectorAll\s*(?:<[^>]+>)?\s*\(\s*['"]\*['"]\s*\)/,
+    'Shell must never run querySelectorAll("*")',
+  )
+  assert.doesNotMatch(
+    shellSource,
+    /\bgetComputedStyle\b/,
+    'Shell must never call getComputedStyle during tab switches',
+  )
 })
 
 await test('cross-kind switch: Word scrollTop=1420 -> Text -> Word restores 1420 and focuses editor', async () => {
@@ -469,7 +519,7 @@ await test('cross-kind switch: Word scrollTop=1420 -> Text -> Word restores 1420
     wordScroller.scrollTop = 1420
     wordScroller.scrollLeft = 48
 
-    // Open Text tab (cross-kind transition)
+    // Open Text tab (cross-kind transition via external store call while unfocused)
     await act(async () => {
       useEditorStore.getState().setCurrentFile('/docs/notes.txt', 'notes.txt')
     })
@@ -478,7 +528,7 @@ await test('cross-kind switch: Word scrollTop=1420 -> Text -> Word restores 1420
 
     const textArea = document.querySelector('[data-testid="text-area"]')
     assert.ok(textArea, 'TextEditor textarea should be mounted')
-    assert.ok(document.activeElement === textArea, 'TextEditor textarea should receive focus after ready')
+    assert.ok(document.activeElement === document.body, 'External store open must not steal focus when shell is unfocused')
 
     // Simulate user clicking the Word tab button in the tab bar (focus starts on tab bar button)
     const wordTabBtn = document.querySelector('[data-testid="tab-select-report.docx"]')
@@ -758,6 +808,121 @@ await test('Ctrl+Tab cycling via switchTabByOffset and unmount rAF cancellation'
     await unmount()
     assert.ok(cancelledRafIds.length >= 1, 'Unmount must cancel any pending restoration frame')
     assert.equal(rafQueue.size, 0, 'No restoration frames should remain queued after unmount')
+  })
+})
+
+await test('handleReady() never steals focus from Agent Chat, File Manager, or Terminal', async () => {
+  await withShellDom(async ({ document, act, settle, flushRaf, useEditorStore }) => {
+    const agentChatInput = document.querySelector('[data-testid="agent-chat-input"]')
+    const fileManagerSearch = document.querySelector('[data-testid="file-manager-search"]')
+    const terminalInput = document.querySelector('[data-testid="terminal-input"]')
+    assert.ok(agentChatInput && fileManagerSearch && terminalInput)
+
+    // 1. User is typing in Agent Chat while a Word document opens and calls handleReady()
+    agentChatInput.focus()
+    assert.ok(document.activeElement === agentChatInput)
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile('/docs/agent-opened.docx', 'agent-opened.docx')
+    })
+    await settle()
+    await flushRaf()
+    assert.ok(
+      document.activeElement === agentChatInput,
+      'Opening a document while focused in Agent Chat must not steal focus on handleReady()',
+    )
+    document.querySelector('[data-testid="word-scroller"]').scrollTop = 860
+
+    // 2. User is in File Manager and opens a Text document
+    fileManagerSearch.focus()
+    assert.ok(document.activeElement === fileManagerSearch)
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile('/docs/fm-opened.txt', 'fm-opened.txt')
+    })
+    await settle()
+    await flushRaf()
+    assert.ok(
+      document.activeElement === fileManagerSearch,
+      'Opening a document while focused in File Manager must not steal focus on handleReady()',
+    )
+
+    // 3. User is typing in Terminal while a PDF opens
+    terminalInput.focus()
+    assert.ok(document.activeElement === terminalInput)
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile('/docs/term-opened.pdf', 'term-opened.pdf')
+    })
+    await settle()
+    await flushRaf()
+    assert.ok(
+      document.activeElement === terminalInput,
+      'Opening a document while focused in Terminal must not steal focus on handleReady()',
+    )
+
+    // 4. User clicks a tab in DocumentTabBar, then clicks into Agent Chat BEFORE rAF fires:
+    //    saved scroll must still restore silently, while Agent Chat keeps focus.
+    const wordTabBtn = document.querySelector('[data-testid="tab-select-agent-opened.docx"]')
+    wordTabBtn.focus()
+    await act(async () => {
+      wordTabBtn.click()
+    })
+    await settle()
+    // Move focus to Agent Chat before restoration rAF executes
+    agentChatInput.focus()
+    await flushRaf()
+    assert.equal(
+      document.querySelector('[data-testid="word-scroller"]').scrollTop,
+      860,
+      'Scroll offset should still restore silently when focus moved to Agent Chat mid-load',
+    )
+    assert.ok(
+      document.activeElement === agentChatInput,
+      'Deferred restoration rAF must not steal focus if user moved to Agent Chat before rAF fired',
+    )
+  })
+})
+
+await test('Ctrl+Tab avoids querySelectorAll("*"), getComputedStyle, and redundant scroll snapshots', async () => {
+  await withShellDom(async ({ document, act, settle, flushRaf, getPerfCounters, resetPerfCounters, useEditorStore }) => {
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile('/docs/perf.docx', 'perf.docx')
+    })
+    await settle()
+    await flushRaf()
+    document.querySelector('[data-testid="word-scroller"]').scrollTop = 1100
+
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile('/docs/perf.txt', 'perf.txt')
+    })
+    await settle()
+    await flushRaf()
+    document.querySelector('[data-testid="text-area"]').scrollTop = 320
+
+    // Measure a full Ctrl+Tab switch (Text -> Word):
+    // Expect 0 querySelectorAll('*'), 0 getComputedStyle, and at most 1 departure snapshot + 1 restore lookup.
+    resetPerfCounters()
+    await act(async () => {
+      globalThis.__TEST_TEXT_SHELL_NAV__.onShellNextTab()
+    })
+    await settle()
+    const beforeRaf = getPerfCounters()
+    assert.equal(beforeRaf.wildcardQueryAllCalls, 0, 'Ctrl+Tab must never call querySelectorAll("*")')
+    assert.equal(beforeRaf.computedStyleCalls, 0, 'Ctrl+Tab must never call getComputedStyle')
+    assert.equal(
+      beforeRaf.findScrollContainerCalls,
+      1,
+      'Ctrl+Tab departure must snapshot the scroll container exactly once (not 3x)',
+    )
+
+    await flushRaf()
+    const afterRaf = getPerfCounters()
+    assert.equal(afterRaf.wildcardQueryAllCalls, 0, 'Restoration rAF must never call querySelectorAll("*")')
+    assert.equal(afterRaf.computedStyleCalls, 0, 'Restoration rAF must never call getComputedStyle')
+    assert.equal(
+      afterRaf.findScrollContainerCalls,
+      2,
+      'Full Ctrl+Tab cycle should resolve scroll container once on departure and once on restore',
+    )
+    assert.equal(document.querySelector('[data-testid="word-scroller"]').scrollTop, 1100)
   })
 })
 
