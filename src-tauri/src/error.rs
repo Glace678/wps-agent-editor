@@ -284,6 +284,7 @@ impl AppError {
         let retryable = matches!(
             code.as_str(),
             codes::TIMEOUT
+                | codes::PROVIDER_TIMEOUT
                 | codes::CONNECTION_FAILED
                 | codes::HTTP_ERROR
                 | codes::PROVIDER_HTTP_ERROR
@@ -419,6 +420,31 @@ mod tests {
         assert_eq!(value["message"], "bad input");
         assert_eq!(value["retryable"], false);
         assert!(value.get("details").is_none());
+    }
+
+    #[test]
+    fn marks_provider_timeout_and_timeout_as_retryable() {
+        for code in [codes::PROVIDER_TIMEOUT, codes::TIMEOUT] {
+            let value = serde_json::to_value(AppError::new(code, "timed out")).unwrap();
+            assert_eq!(value["code"], code);
+            assert_eq!(
+                value["retryable"], true,
+                "expected {code} to serialize with retryable=true"
+            );
+        }
+
+        for code in [
+            codes::INVALID_ARGUMENT,
+            codes::CANCELLED,
+            codes::RESPONSE_TOO_LARGE,
+        ] {
+            let value = serde_json::to_value(AppError::new(code, "not retryable")).unwrap();
+            assert_eq!(value["code"], code);
+            assert_eq!(
+                value["retryable"], false,
+                "expected {code} to serialize with retryable=false"
+            );
+        }
     }
 
     #[test]
