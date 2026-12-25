@@ -53,6 +53,7 @@ export const STRUCTURAL_TESTS = [
   'test-office-shortcuts-catalog.mjs',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
+  'test-pdf-update-geometry-ap.ts',
   'test-pdf-worker-lifecycle.ts',
   'test-presentation-prepare-race.ts',
   'test-recent-hover-details.mjs',
