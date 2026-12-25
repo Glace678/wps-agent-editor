@@ -155,7 +155,8 @@ pub(super) async fn send_provider_payload(
         return Err(AppError::new(
             crate::error::codes::PROVIDER_HTTP_ERROR,
             format!("Provider returned HTTP {status}: {detail}"),
-        ));
+        )
+        .with_details(json!({ "status": status.as_u16() })));
     }
     let is_sse = response
         .headers()

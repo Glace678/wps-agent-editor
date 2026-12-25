@@ -666,3 +666,275 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
     handle.join().unwrap();
     assert_eq!(result.text, "recovered");
 }
+
+#[test]
+fn downgrade_cache_is_scoped_per_model() {
+    let google = ResolvedProvider {
+        id: "google-model-scope-test".to_owned(),
+        api: "https://generativelanguage.googleapis.com".to_owned(),
+        protocol: ProviderProtocol::Google,
+        is_local: false,
+    };
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.0-flash"), 0);
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.5-pro"), 0);
+
+    record_unsupported_features(&google, "gemini-2.0-flash", FEAT_THINKING);
+
+    assert_eq!(
+        cached_unsupported_features(&google, "gemini-2.0-flash"),
+        FEAT_THINKING
+    );
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.5-pro"), 0);
+}
+
+#[test]
+fn is_http_400_requires_exact_400_status_and_ignores_body_substrings() {
+    let err_500_with_400_body = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 500 Internal Server Error: upstream returned HTTP 400 Bad Request (400 tokens)",
+    )
+    .with_details(json!({ "status": 500 }));
+    assert!(!is_http_400(&err_500_with_400_body));
+
+    let err_429_with_400_body = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 429 Too Many Requests: limit is 400 requests/min",
+    )
+    .with_details(json!({ "status": 429 }));
+    assert!(!is_http_400(&err_429_with_400_body));
+
+    let err_502_no_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 502 Bad Gateway: upstream 400 error",
+    );
+    assert!(!is_http_400(&err_502_no_details));
+
+    let err_4001_no_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 4001: custom code",
+    );
+    assert!(!is_http_400(&err_4001_no_details));
+
+    let non_http_error = AppError::new(
+        codes::PROVIDER_ERROR,
+        "Provider returned HTTP 400 Bad Request: wrong code",
+    );
+    assert!(!is_http_400(&non_http_error));
+
+    let real_400_with_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 400 Bad Request: unknown field",
+    )
+    .with_details(json!({ "status": 400 }));
+    assert!(is_http_400(&real_400_with_details));
+
+    let real_400_prefix_only = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 400 Bad Request: unknown field",
+    );
+    assert!(is_http_400(&real_400_prefix_only));
+}
+
+#[tokio::test]
+async fn exhausted_downgrade_loop_propagates_last_upstream_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let bodies = [
+            r#"{"error":{"message":"unknown field: stream_options"}}"#,
+            r#"{"error":{"message":"unknown field: reasoning_effort"}}"#,
+            r#"{"error":{"message":"unknown field: thinking"}}"#,
+            r#"{"error":{"message":"unknown field: prompt_cache_key"}}"#,
+            r#"{"error":{"message":"unknown field: reasoning_content (upstream-final-400)"}}"#,
+        ];
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+    let provider = ResolvedProvider {
+        id: "exhausted-downgrade-test".to_owned(),
+        api: format!("http://{address}/v1?proxy=opencode.ai"),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+    let mut assistant = ProviderMessage::new("assistant", "prior");
+    assistant.reasoning_content = Some("prior thought".to_owned());
+    let messages = vec![
+        ProviderMessage::new("user", "hi"),
+        assistant,
+        ProviderMessage::new("user", "next"),
+    ];
+    let cancellation = CancellationToken::new();
+    let context = CompletionContext {
+        conversation_id: "conv",
+        cancellation: &cancellation,
+        on_delta: None,
+    };
+    let error = complete_openai(
+        &store,
+        &provider,
+        "deepseek-r1",
+        &Some(json!({ "kind": "effort", "value": "high" })),
+        &messages,
+        &context,
+    )
+    .await
+    .unwrap_err();
+    handle.join().unwrap();
+
+    assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+    assert!(
+        error.message.contains("upstream-final-400"),
+        "expected upstream error message, got: {}",
+        error.message
+    );
+}
+
+#[test]
+fn google_stream_url_preserves_unreserved_chars_and_strips_models_prefix() {
+    let base = "https://generativelanguage.googleapis.com";
+    let expected =
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+    assert_eq!(google_stream_url(base, "gemini-2.5-pro"), expected);
+    assert_eq!(google_stream_url(base, "models/gemini-2.5-pro"), expected);
+    assert_eq!(
+        google_stream_url(
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "models/gemini_2.5-pro~preview"
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini_2.5-pro~preview:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        google_stream_url(base, "gemini 2.5/extra?foo=bar"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini%202.5%2Fextra%3Ffoo%3Dbar:streamGenerateContent?alt=sse"
+    );
+}
+
+#[test]
+fn reasoning_dialects_emit_protocol_valid_payloads() {
+    let msgs = vec![ProviderMessage::new("user", "hello")];
+
+    let official_openai = ResolvedProvider {
+        id: "openai".to_owned(),
+        api: "https://api.openai.com/v1".to_owned(),
+        protocol: ProviderProtocol::Openai,
+        is_local: false,
+    };
+    let openai_budget = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 8192 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget["reasoning_effort"], json!("medium"));
+    assert!(openai_budget.get("thinking").is_none());
+
+    let openai_budget_high = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 16_384 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget_high["reasoning_effort"], json!("high"));
+    assert!(openai_budget_high.get("thinking").is_none());
+
+    let openai_budget_low = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 1024 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget_low["reasoning_effort"], json!("low"));
+
+    let generic_compat = ResolvedProvider {
+        id: "custom-gateway".to_owned(),
+        api: "https://gateway.example/v1".to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let compat_enabled = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "enabled" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_enabled["reasoning_effort"], json!("medium"));
+    assert!(compat_enabled.get("thinking").is_none());
+
+    let compat_disabled = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_disabled["reasoning_effort"], json!("none"));
+    assert!(compat_disabled.get("thinking").is_none());
+
+    let compat_budget = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 16_384 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_budget["reasoning_effort"], json!("high"));
+    assert!(compat_budget.get("thinking").is_none());
+
+    let qwq_body = openai_request_body(
+        &generic_compat,
+        "qwq-32b",
+        &Some(json!({ "kind": "budget", "tokens": 4096 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(qwq_body["enable_thinking"], json!(true));
+    assert_eq!(qwq_body["thinking_budget"], json!(4096));
+    assert!(qwq_body.get("thinking").is_none());
+
+    let anth_disabled = anthropic_request_body(
+        "claude-sonnet-4-6",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+    );
+    assert_eq!(anth_disabled["thinking"], json!({ "type": "disabled" }));
+
+    let anth_disabled_downgraded = anthropic_request_body_with_flags(
+        "claude-sonnet-4-6",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+        FEAT_THINKING,
+    );
+    assert!(anth_disabled_downgraded.get("thinking").is_none());
+
+    let anth_xhigh = anthropic_request_body(
+        "claude-opus-4-6",
+        &Some(json!({ "kind": "effort", "value": "xhigh" })),
+        &msgs,
+    );
+    assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
+}
