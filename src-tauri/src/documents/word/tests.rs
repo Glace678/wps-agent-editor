@@ -373,3 +373,132 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
     assert_eq!(shadowed_res.removed_underline_run_count, 0);
     assert_eq!(shadowed_res.data, shadowed_pkg);
 }
+
+#[test]
+fn preserves_underlined_whitespace_runs_with_visible_decorations() {
+    let visible_decorations = [
+        r#"<w:highlight w:val="yellow"/>"#,
+        r#"<w:shd w:val="clear" w:fill="FFFF00"/>"#,
+        r#"<w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+        r#"<w:strike/>"#,
+        r#"<w:strike w:val="1"/>"#,
+        r#"<w:dstrike/>"#,
+        r#"<w:dstrike w:val="true"/>"#,
+    ];
+    for decoration in visible_decorations {
+        let document = format!(
+            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/>{decoration}</w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let source = minimal_package(&document, &[]);
+        let normalized = normalize_package(source.clone()).unwrap();
+        assert_eq!(
+            normalized.removed_underline_run_count, 0,
+            "expected decoration {decoration} to preserve run"
+        );
+        assert_eq!(normalized.data, source);
+    }
+
+    let disabled_decorations = [
+        r#"<w:highlight w:val="none"/>"#,
+        r#"<w:shd w:val="nil"/>"#,
+        r#"<w:bdr w:val="none"/>"#,
+        r#"<w:strike w:val="0"/>"#,
+        r#"<w:dstrike w:val="false"/>"#,
+    ];
+    for decoration in disabled_decorations {
+        let document = format!(
+            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/>{decoration}</w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let source = minimal_package(&document, &[]);
+        let normalized = normalize_package(source).unwrap();
+        assert_eq!(
+            normalized.removed_underline_run_count, 1,
+            "expected disabled decoration {decoration} to allow removal"
+        );
+    }
+}
+
+#[test]
+fn preserves_paragraphs_with_non_text_or_math_descendants() {
+    let forbidden_snippets = [
+        r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+        r#"<m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara>"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback/></mc:AlternateContent>"#,
+        r#"<w:fldSimple w:instr="PAGE"/>"#,
+        r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
+        r#"<w:r><w:endnoteReference w:id="1"/></w:r>"#,
+    ];
+    for snippet in forbidden_snippets {
+        let document = format!(
+            r#"<w:document xmlns:w="{WORD_NS}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>{snippet}<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        let source = minimal_package(&document, &[]);
+        let normalized = normalize_package(source.clone()).unwrap();
+        assert_eq!(
+            normalized.removed_underline_run_count, 0,
+            "expected snippet {snippet} to preserve paragraph"
+        );
+        assert_eq!(normalized.data, source);
+    }
+}
+
+#[test]
+fn respects_namespace_aware_ul_trail_space_and_on_off_values() {
+    let document = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+
+    let preserving_settings = [
+        format!(r#"<settings xmlns="{WORD_NS}"><compat><ulTrailSpace/></compat></settings>"#),
+        format!(
+            r#"<wml:settings xmlns:wml="{WORD_NS}"><wml:compat><wml:ulTrailSpace/></wml:compat></wml:settings>"#
+        ),
+        format!(
+            r#"<settings xmlns="{WORD_STRICT_NS}"><compat><ulTrailSpace/></compat></settings>"#
+        ),
+        format!(
+            r#"<wml:settings xmlns:wml="{WORD_STRICT_NS}"><wml:ulTrailSpace wml:val="true"/></wml:settings>"#
+        ),
+        format!(
+            r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace></w:ulTrailSpace></w:settings>"#
+        ),
+    ];
+    for settings in preserving_settings {
+        let source = minimal_package(&document, &[("word/settings.xml", settings.as_bytes())]);
+        let normalized = normalize_package(source.clone()).unwrap();
+        assert_eq!(
+            normalized.removed_underline_run_count, 0,
+            "expected settings {settings} to preserve trailing underlined spaces"
+        );
+        assert_eq!(normalized.data, source);
+    }
+
+    let non_preserving_settings = [
+        format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace w:val="0"/></w:settings>"#),
+        format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace w:val="false"/></w:settings>"#),
+        format!(r#"<settings xmlns="{WORD_NS}"><ulTrailSpace val="0"/></settings>"#),
+        format!(
+            r#"<settings xmlns="urn:other"><wml:ulTrailSpace xmlns:wml="{WORD_NS}" wml:val="0"/></settings>"#
+        ),
+        format!(
+            r#"<w:settings xmlns:w="{WORD_NS}" xmlns:x="urn:other"><x:ulTrailSpace/></w:settings>"#
+        ),
+    ];
+    for settings in non_preserving_settings {
+        let source = minimal_package(&document, &[("word/settings.xml", settings.as_bytes())]);
+        let normalized = normalize_package(source).unwrap();
+        assert_eq!(
+            normalized.removed_underline_run_count, 1,
+            "expected settings {settings} not to block underline removal"
+        );
+    }
+
+    let dtd_settings = format!(
+        r#"<!DOCTYPE settings [<!ENTITY x "boom">]><settings xmlns="{WORD_NS}"><ulTrailSpace/></settings>"#
+    );
+    let dtd_source = minimal_package(&document, &[("word/settings.xml", dtd_settings.as_bytes())]);
+    assert_eq!(
+        normalize_package(dtd_source).unwrap_err().code,
+        "invalid-document"
+    );
+}

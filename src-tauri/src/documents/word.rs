@@ -16,6 +16,8 @@ use crate::error::{AppError, AppResult};
 use quick_xml::{
     escape::{escape, unescape},
     events::{BytesEnd, BytesStart, Event},
+    name::ResolveResult,
+    reader::NsReader,
     Reader, Writer,
 };
 use std::{
@@ -35,6 +37,7 @@ const MAX_XML_ATTRIBUTES: usize = 256;
 const MAX_PART_NAME_BYTES: usize = 512;
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WORD_STRICT_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const DRAWING_WORD_NS: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";

@@ -272,8 +272,152 @@ pub(super) fn normalize_wordprocessing_xml(
     })
 }
 
+fn is_word_namespace(namespace: &ResolveResult<'_>) -> bool {
+    matches!(
+        namespace,
+        ResolveResult::Bound(uri)
+            if uri.as_ref() == WORD_NS.as_bytes() || uri.as_ref() == WORD_STRICT_NS.as_bytes()
+    )
+}
+
+fn on_off_disabled(value: &str) -> bool {
+    matches!(value, "0" | "false" | "off")
+}
+
 pub(super) fn contains_element(source: &[u8], name: &str) -> AppResult<bool> {
-    let (_, found) = validate_and_probe_xml(source, false, false, Some(name.as_bytes()))?;
+    if source.len() > MAX_XML_BYTES {
+        return Err(limit_error(
+            "xml",
+            source.len() as u64,
+            MAX_XML_BYTES as u64,
+        ));
+    }
+    std::str::from_utf8(source)
+        .map_err(|_| invalid_word("Only UTF-8 OOXML parts can be normalized"))?;
+
+    let local_target = name.rsplit(':').next().unwrap_or(name).as_bytes();
+    let mut reader = NsReader::from_reader(source);
+    reader.config_mut().check_end_names = true;
+    let mut buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut roots = 0_usize;
+    let mut declarations = 0_usize;
+    let mut events = 0_usize;
+    let mut found = false;
+
+    let inspect_start = |reader: &NsReader<&[u8]>,
+                         in_word_ns: bool,
+                         start: &BytesStart<'_>,
+                         found: &mut bool|
+     -> AppResult<()> {
+        let matches_target = in_word_ns && start.local_name().as_ref() == local_target;
+        let mut disabled = false;
+        for (attr_count, attribute) in start.attributes().with_checks(true).enumerate() {
+            let attribute = attribute
+                .map_err(|error| invalid_word(format!("Invalid OOXML attribute: {error}")))?;
+            if attr_count >= MAX_XML_ATTRIBUTES {
+                return Err(limit_error(
+                    "xml-attributes",
+                    (attr_count + 1) as u64,
+                    MAX_XML_ATTRIBUTES as u64,
+                ));
+            }
+            std::str::from_utf8(attribute.key.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute name is not UTF-8"))?;
+            let raw_value = std::str::from_utf8(attribute.value.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute value is not UTF-8"))?;
+            let value = unescape(raw_value)
+                .map_err(|error| invalid_word(format!("Invalid OOXML entity: {error}")))?;
+            if matches_target {
+                let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attribute.key);
+                if attr_local.as_ref() == b"val"
+                    && (is_word_namespace(&attr_ns) || matches!(attr_ns, ResolveResult::Unbound))
+                    && on_off_disabled(value.as_ref())
+                {
+                    disabled = true;
+                }
+            }
+        }
+        if matches_target && !disabled {
+            *found = true;
+        }
+        Ok(())
+    };
+
+    loop {
+        let (namespace, event) = reader
+            .read_resolved_event_into(&mut buffer)
+            .map_err(|error| invalid_word(format!("Invalid WordprocessingML XML: {error}")))?;
+        let in_word_ns = is_word_namespace(&namespace);
+        events = events
+            .checked_add(1)
+            .ok_or_else(|| invalid_word("XML event count overflow"))?;
+        if events > MAX_XML_EVENTS {
+            return Err(limit_error(
+                "xml-events",
+                events as u64,
+                MAX_XML_EVENTS as u64,
+            ));
+        }
+        match event {
+            Event::Start(start) => {
+                if depth >= MAX_XML_DEPTH {
+                    return Err(limit_error(
+                        "xml-depth",
+                        (depth + 1) as u64,
+                        MAX_XML_DEPTH as u64,
+                    ));
+                }
+                if depth == 0 {
+                    roots += 1;
+                }
+                inspect_start(&reader, in_word_ns, &start, &mut found)?;
+                depth += 1;
+            }
+            Event::Empty(start) => {
+                if depth == 0 {
+                    roots += 1;
+                }
+                inspect_start(&reader, in_word_ns, &start, &mut found)?;
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(invalid_word("Unexpected XML end element"));
+                }
+                depth -= 1;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_word("DTD declarations are not allowed in OOXML"))
+            }
+            Event::Eof => break,
+            other => {
+                if depth == 0 {
+                    match &other {
+                        Event::Decl(_) => declarations += 1,
+                        Event::Comment(_) | Event::PI(_) => {}
+                        _ if raw_event_is_whitespace(&other) => {}
+                        _ => {
+                            return Err(invalid_word(
+                                "OOXML contains non-whitespace data outside the root element",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        buffer.clear();
+    }
+    if depth != 0 {
+        return Err(invalid_word("Unclosed XML element"));
+    }
+    if roots != 1 {
+        return Err(invalid_word(
+            "OOXML part must contain exactly one root element",
+        ));
+    }
+    if declarations > 1 {
+        return Err(invalid_word("OOXML contains multiple XML declarations"));
+    }
     Ok(found)
 }
 
@@ -322,7 +466,7 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
 }
 
 fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
-    const FORBIDDEN: [&str; 14] = [
+    const FORBIDDEN: [&str; 20] = [
         "w:tab",
         "w:br",
         "w:cr",
@@ -330,6 +474,7 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         "w:object",
         "w:pict",
         "w:fldChar",
+        "w:fldSimple",
         "w:instrText",
         "w:delText",
         "w:sym",
@@ -337,6 +482,11 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         "w:softHyphen",
         "w:pgNum",
         "w:lastRenderedPageBreak",
+        "w:footnoteReference",
+        "w:endnoteReference",
+        "m:oMath",
+        "m:oMathPara",
+        "mc:AlternateContent",
     ];
     if FORBIDDEN.iter().any(|name| has_descendant(paragraph, name)) {
         return false;
@@ -346,6 +496,19 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         && texts
             .into_iter()
             .all(|text| element_text(text).is_some_and(|value| xml_whitespace_only(&value)))
+}
+
+fn has_visible_run_decoration(properties: &XmlElement) -> bool {
+    properties.children.iter().any(|node| match node {
+        XmlNode::Element(element) => match element.name() {
+            b"w:highlight" | b"w:shd" | b"w:bdr" => {
+                !matches!(element.attribute("w:val"), Some("none" | "nil"))
+            }
+            b"w:strike" | b"w:dstrike" => !element.attribute("w:val").is_some_and(on_off_disabled),
+            _ => false,
+        },
+        XmlNode::Raw(_) => false,
+    })
 }
 
 fn removable_underlined_run(run: &XmlElement) -> bool {
@@ -373,7 +536,7 @@ fn removable_underlined_run(run: &XmlElement) -> bool {
     let Some(properties) = run.direct_element("w:rPr") else {
         return false;
     };
-    if has_descendant(properties, "w:rPrChange") {
+    if has_descendant(properties, "w:rPrChange") || has_visible_run_decoration(properties) {
         return false;
     }
     let Some(underline) = properties.direct_element("w:u") else {
