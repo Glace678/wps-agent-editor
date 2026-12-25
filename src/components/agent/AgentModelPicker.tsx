@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { modelDisplayName, stripCustomPrefix } from '@/lib/agent-model'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { searchProviders } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -58,9 +59,9 @@ export function AgentModelPicker({
             && authStatus[provider.id]?.type === 'api'),
       )
 
-      const ollama = providerId === 'ollama'
-        ? configured.find((provider) => provider.id === 'ollama' && provider.models.length === 0)
-        : undefined
+      const ollama = configured.find(
+        (provider) => provider.id === 'ollama' && provider.models.length === 0,
+      )
       if (ollama) {
         try {
           const detected = await desktopApi.providers.detectOllama(ollama.api)
@@ -82,7 +83,7 @@ export function AgentModelPicker({
     })
 
     return () => { cancelled = true }
-  }, [open, providerId])
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -101,12 +102,19 @@ export function AgentModelPicker({
     }
   }, [open])
 
+  const normalizedModel = stripCustomPrefix(model)
+
   const searchableProviders = useMemo(() => providers.map((provider) => {
-    if (provider.id !== providerId || !model || provider.models.some((item) => item.id === model)) {
+    if (
+      provider.id !== providerId
+      || !normalizedModel
+      || provider.models.some((item) => stripCustomPrefix(item.id) === normalizedModel)
+    ) {
       return provider
     }
-    return { ...provider, models: [{ id: model, name: model }, ...provider.models] }
-  }), [model, providerId, providers])
+    const fallbackName = modelDisplayName(provider.id, normalizedModel, providers) || normalizedModel
+    return { ...provider, models: [{ id: normalizedModel, name: fallbackName }, ...provider.models] }
+  }), [normalizedModel, providerId, providers])
 
   const groups = useMemo(() => searchProviders(searchableProviders, query, language, { scope: 'provider-names-and-models' })
     .map((result) => ({
@@ -118,12 +126,17 @@ export function AgentModelPicker({
     .filter((group) => group.models.length > 0), [language, query, searchableProviders])
 
   const selectedProvider = searchableProviders.find((provider) => provider.id === providerId)
-  const selectedModel = selectedProvider?.models.find((item) => item.id === model)
-  const modelLabel = selectedModel?.name || model || t('providerSettings.defaultModel')
+  const selectedModel = normalizedModel
+    ? selectedProvider?.models.find((item) => stripCustomPrefix(item.id) === normalizedModel)
+    : undefined
+  const selectedModelName = selectedModel?.name ? stripCustomPrefix(selectedModel.name) : ''
+  const modelLabel = selectedModelName
+    || modelDisplayName(providerId, model, searchableProviders)
+    || t('providerSettings.defaultModel')
 
   const handleSelect = async (nextProviderId: string, nextModel: string) => {
     if (savingModel || disabled) return
-    if (nextProviderId === providerId && nextModel === model) {
+    if (nextProviderId === providerId && stripCustomPrefix(nextModel) === normalizedModel) {
       setOpen(false)
       return
     }
@@ -240,8 +253,11 @@ export function AgentModelPicker({
                   <span className="min-w-0 truncate">{group.provider.name}</span>
                 </div>
                 {group.models.map((item) => {
-                  const selected = group.provider.id === providerId && item.id === model
+                  const selected = Boolean(normalizedModel)
+                    && group.provider.id === providerId
+                    && stripCustomPrefix(item.id) === normalizedModel
                   const selectionKey = `${group.provider.id}/${item.id}`
+                  const optionLabel = stripCustomPrefix(item.name || item.id)
                   return (
                     <button
                       key={item.id}
@@ -254,7 +270,7 @@ export function AgentModelPicker({
                       title={item.id}
                       data-testid={`agent-model-option-${group.provider.id}-${item.id}`}
                     >
-                      <span className="min-w-0 flex-1 truncate">{item.name || item.id}</span>
+                      <span className="min-w-0 flex-1 truncate">{optionLabel}</span>
                       {savingModel === selectionKey
                         ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
                         : selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
