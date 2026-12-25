@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Check, ChevronDown, Loader2 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -29,7 +29,7 @@ function formatBudget(tokens: number): string {
   return `${Number.isInteger(value) ? value : value.toFixed(1)}K`
 }
 
-export function AgentReasoningPicker({
+export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   providerId,
   model,
   value,
@@ -176,4 +176,4 @@ export function AgentReasoningPicker({
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   )
-}
+})

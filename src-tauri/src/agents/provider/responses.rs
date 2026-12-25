@@ -97,6 +97,7 @@ pub(super) fn parse_anthropic_events(
     events: Vec<(String, Value)>,
 ) -> AppResult<(String, AgentCacheUsage)> {
     let mut text = String::new();
+    let mut uncached_input = 0u64;
     let mut usage = AgentCacheUsage {
         requests: 1,
         ..AgentCacheUsage::default()
@@ -126,12 +127,12 @@ pub(super) fn parse_anthropic_events(
             }
             "message_start" => {
                 if let Some(reported) = value.pointer("/message/usage") {
-                    merge_anthropic_stream_usage(&mut usage, reported);
+                    merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
             }
             "message_delta" => {
                 if let Some(reported) = value.get("usage") {
-                    merge_anthropic_stream_usage(&mut usage, reported);
+                    merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
             }
             _ => {}
@@ -160,7 +161,7 @@ pub(super) fn parse_google_events(
         check_provider_error(&value)?;
         text.push_str(&google_text(&value));
         if let Some(reported) = value.get("usageMetadata") {
-            usage = google_usage(Some(reported));
+            merge_google_stream_usage(&mut usage, reported);
         }
         validate_response_text(&text)?;
     }
@@ -173,9 +174,43 @@ pub(super) fn parse_google_events(
     Ok((text, usage))
 }
 
-fn merge_anthropic_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
+fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
+    if let Some(prompt) = uint(value.get("promptTokenCount")) {
+        usage.prompt_tokens = prompt;
+    }
+    if let Some(cached) = uint(value.get("cachedContentTokenCount")) {
+        usage.cache_read_tokens = cached;
+        usage.measured = true;
+    }
+    if let Some(completion) = uint(value.get("candidatesTokenCount")) {
+        usage.completion_tokens = completion;
+    }
+    if let Some(reasoning) = uint(value.get("thoughtsTokenCount")) {
+        usage.reasoning_tokens = reasoning;
+    }
+    if usage.measured {
+        usage.cache_miss_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
+    }
+    let computed_total = usage
+        .prompt_tokens
+        .saturating_add(usage.completion_tokens)
+        .saturating_add(usage.reasoning_tokens);
+    if let Some(total) = uint(value.get("totalTokenCount")) {
+        usage.total_tokens = total;
+    } else {
+        usage.total_tokens = usage.total_tokens.max(computed_total);
+    }
+    usage.requests = 1;
+    usage.refresh_hit_rate();
+}
+
+fn merge_anthropic_stream_usage(
+    usage: &mut AgentCacheUsage,
+    uncached_input: &mut u64,
+    value: &Value,
+) {
     if let Some(input) = uint(value.get("input_tokens")) {
-        usage.cache_miss_tokens = input;
+        *uncached_input = input;
     }
     if let Some(cache_read) = uint(value.get("cache_read_input_tokens")) {
         usage.cache_read_tokens = cache_read;
@@ -188,8 +223,8 @@ fn merge_anthropic_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
     if let Some(output) = uint(value.get("output_tokens")) {
         usage.completion_tokens = output;
     }
-    usage.prompt_tokens = usage
-        .cache_miss_tokens
+    usage.cache_miss_tokens = if usage.measured { *uncached_input } else { 0 };
+    usage.prompt_tokens = (*uncached_input)
         .saturating_add(usage.cache_read_tokens)
         .saturating_add(usage.cache_write_tokens);
     usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
@@ -250,7 +285,7 @@ pub(super) fn google_text(value: &Value) -> String {
 }
 
 pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
-    if let Some(error) = value.get("error") {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
