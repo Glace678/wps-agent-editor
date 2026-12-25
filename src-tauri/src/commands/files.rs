@@ -47,19 +47,41 @@ fn read_binary_limited(path: &Path) -> AppResult<Vec<u8>> {
     Ok(data)
 }
 
+async fn run_blocking_file_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| AppError::internal(format!("{task_name} failed: {error}")))?
+}
+
+fn list_files_in_dir(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<Vec<FileEntry>> {
+    let directory = files
+        .access
+        .resolve(owner, path, grant_id, false, Some(true))?;
+    operations::list_directory(owner, grant_id, &directory, &files.access)
+}
+
 #[tauri::command]
-pub fn files_list(
+pub async fn files_list(
     path: String,
     grant_id: String,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<Vec<FileEntry>> {
-    let directory =
-        state
-            .files
-            .access
-            .resolve(window.label(), &path, &grant_id, false, Some(true))?;
-    operations::list_directory(window.label(), &grant_id, &directory, &state.files.access)
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("File list task", move || {
+        let state = app.state::<AppState>();
+        list_files_in_dir(&owner, &path, &grant_id, &state.files)
+    })
+    .await
 }
 
 fn resolve_open_target(
@@ -107,7 +129,7 @@ pub async fn files_open(
     Ok(OpenedFile {
         path: write_grant.path,
         grant_id: write_grant.grant_id,
-        recent: grant_recent(window.label(), &state.files, recent),
+        recent: grant_recent_async(&window, recent).await?,
     })
 }
 
@@ -163,7 +185,7 @@ pub async fn files_open_external(
     Ok(OpenedFile {
         path: path_string(&file)?,
         grant_id,
-        recent: grant_recent(window.label(), &state.files, recent),
+        recent: grant_recent_async(&window, recent).await?,
     })
 }
 
@@ -181,25 +203,33 @@ pub(super) fn validate_binary_ipc_size(size: u64) -> AppResult<()> {
     Ok(())
 }
 
+fn search_files_in_dir(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    query: &str,
+    files: &FileServices,
+) -> AppResult<Vec<FileEntry>> {
+    let root = files
+        .access
+        .resolve(owner, path, grant_id, false, Some(true))?;
+    operations::search_files(owner, grant_id, &root, query, &files.access)
+}
+
 #[tauri::command]
-pub fn files_search(
+pub async fn files_search(
     path: String,
     grant_id: String,
     query: String,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<Vec<FileEntry>> {
-    let root = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(true))?;
-    operations::search_files(
-        window.label(),
-        &grant_id,
-        &root,
-        &query,
-        &state.files.access,
-    )
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("File search task", move || {
+        let state = app.state::<AppState>();
+        search_files_in_dir(&owner, &path, &grant_id, &query, &state.files)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -207,46 +237,36 @@ pub async fn files_get_recent(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<RecentFile>> {
-    Ok(grant_recent(
-        window.label(),
-        &state.files,
-        state.files.recent.list().await?,
-    ))
+    let recent = state.files.recent.list().await?;
+    grant_recent_async(&window, recent).await
 }
 
 #[tauri::command]
-pub fn files_get_home(window: WebviewWindow, state: State<'_, AppState>) -> AppResult<GrantedPath> {
-    // Threat-model decision (wps_01 N-1): the home grant is READ-ONLY. Browsing
-    // only needs read; child grants minted during `files_list` inherit that, so
-    // a compromised renderer cannot write/delete arbitrary files under $HOME by
-    // simply walking the tree. Write capability for one explicitly opened file
-    // is minted in `files_open` (GrantSource::CurrentDocument), and every other
-    // write path keeps its own dialog/save-dialog grant.
-    state.files.access.grant_existing(
-        window.label(),
-        state.files.home_dir(),
-        false,
-        GrantSource::Home,
-    )
+pub async fn files_get_home(window: WebviewWindow) -> AppResult<GrantedPath> {
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("Home directory grant task", move || {
+        let state = app.state::<AppState>();
+        // Threat-model decision (wps_01 N-1): the home grant is READ-ONLY. Browsing
+        // only needs read; child grants minted during `files_list` inherit that, so
+        // a compromised renderer cannot write/delete arbitrary files under $HOME by
+        // simply walking the tree. Write capability for one explicitly opened file
+        // is minted in `files_open` (GrantSource::CurrentDocument), and every other
+        // write path keeps its own dialog/save-dialog grant.
+        state
+            .files
+            .access
+            .grant_existing(&owner, state.files.home_dir(), false, GrantSource::Home)
+    })
+    .await
 }
 
-#[tauri::command]
-pub fn files_session_load(
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> AppResult<FileSessionSnapshot> {
-    // Auxiliary document windows are intentionally ephemeral. Only the stable
-    // main window owns the workspace session restored on the next app launch.
-    if window.label() != "main" {
-        return Ok(FileSessionSnapshot::default());
-    }
-
-    let owner = window.label();
-    let stored = state.files.session.load()?;
+fn load_file_session(owner: &str, files: &FileServices) -> AppResult<FileSessionSnapshot> {
+    let stored = files.session.load()?;
     let (main_directory, stored_main_directory) =
-        restore_session_path(owner, &state.files, stored.main_directory.as_ref(), true);
+        restore_session_path(owner, files, stored.main_directory.as_ref(), true);
     let (current_directory, stored_current_directory) =
-        restore_session_path(owner, &state.files, stored.current_directory.as_ref(), true);
+        restore_session_path(owner, files, stored.current_directory.as_ref(), true);
 
     let mut recent_directories = Vec::new();
     let mut stored_recent_directories = Vec::new();
@@ -256,8 +276,7 @@ pub fn files_session_load(
         .iter()
         .take(MAX_SESSION_DIRECTORIES)
     {
-        let (Some(grant), Some(restored)) =
-            restore_session_path(owner, &state.files, Some(entry), true)
+        let (Some(grant), Some(restored)) = restore_session_path(owner, files, Some(entry), true)
         else {
             continue;
         };
@@ -277,8 +296,7 @@ pub fn files_session_load(
     let mut seen_files = HashSet::new();
     for entry in stored.open_files.iter().take(MAX_SESSION_FILES) {
         let original_key = path_key(Path::new(&entry.path));
-        let (Some(grant), Some(restored)) =
-            restore_session_path(owner, &state.files, Some(entry), false)
+        let (Some(grant), Some(restored)) = restore_session_path(owner, files, Some(entry), false)
         else {
             continue;
         };
@@ -303,7 +321,7 @@ pub fn files_session_load(
         active_file: active_file.clone(),
     };
     if sanitized != stored {
-        state.files.session.save(&sanitized)?;
+        files.session.save(&sanitized)?;
     }
 
     Ok(FileSessionSnapshot {
@@ -316,33 +334,37 @@ pub fn files_session_load(
 }
 
 #[tauri::command]
-pub fn files_session_save(
-    session: FileSessionSaveRequest,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> AppResult<()> {
+pub async fn files_session_load(window: WebviewWindow) -> AppResult<FileSessionSnapshot> {
+    // Auxiliary document windows are intentionally ephemeral. Only the stable
+    // main window owns the workspace session restored on the next app launch.
     if window.label() != "main" {
-        return Ok(());
-    }
-    if session.recent_directories.len() > MAX_SESSION_DIRECTORIES {
-        return Err(AppError::invalid("Too many session directories"));
-    }
-    if session.open_files.len() > MAX_SESSION_FILES {
-        return Err(AppError::invalid("Too many open session files"));
+        return Ok(FileSessionSnapshot::default());
     }
 
-    let owner = window.label();
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("File session load task", move || {
+        let state = app.state::<AppState>();
+        load_file_session(&owner, &state.files)
+    })
+    .await
+}
+
+fn save_file_session(
+    owner: &str,
+    files: &FileServices,
+    session: FileSessionSaveRequest,
+) -> AppResult<()> {
     let main_directory = session
         .main_directory
-        .map(|request| resolve_session_path(owner, &state.files, request, true))
+        .map(|request| resolve_session_path(owner, files, request, true))
         .transpose()?;
     let current_directory = session
         .current_directory
-        .map(|request| resolve_session_path(owner, &state.files, request, true))
+        .map(|request| resolve_session_path(owner, files, request, true))
         .transpose()?;
-    let recent_directories =
-        resolve_session_paths(owner, &state.files, session.recent_directories, true)?;
-    let open_files = resolve_session_paths(owner, &state.files, session.open_files, false)?;
+    let recent_directories = resolve_session_paths(owner, files, session.recent_directories, true)?;
+    let open_files = resolve_session_paths(owner, files, session.open_files, false)?;
 
     let active_file = match session.active_file {
         Some(active) => {
@@ -359,13 +381,37 @@ pub fn files_session_save(
         None => None,
     };
 
-    state.files.session.save(&StoredFileSession {
+    files.session.save(&StoredFileSession {
         main_directory,
         current_directory,
         recent_directories,
         open_files,
         active_file,
     })
+}
+
+#[tauri::command]
+pub async fn files_session_save(
+    session: FileSessionSaveRequest,
+    window: WebviewWindow,
+) -> AppResult<()> {
+    if window.label() != "main" {
+        return Ok(());
+    }
+    if session.recent_directories.len() > MAX_SESSION_DIRECTORIES {
+        return Err(AppError::invalid("Too many session directories"));
+    }
+    if session.open_files.len() > MAX_SESSION_FILES {
+        return Err(AppError::invalid("Too many open session files"));
+    }
+
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("File session save task", move || {
+        let state = app.state::<AppState>();
+        save_file_session(&owner, &state.files, session)
+    })
+    .await
 }
 
 fn restore_session_path(
@@ -445,17 +491,22 @@ fn resolve_session_paths(
 }
 
 #[tauri::command]
-pub fn files_stat(
+pub async fn files_stat(
     path: String,
     grant_id: String,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<FileStatInfo> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    operations::stat_file(&file)
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("File stat task", move || {
+        let state = app.state::<AppState>();
+        let file = state
+            .files
+            .access
+            .resolve(&owner, &path, &grant_id, false, Some(false))?;
+        operations::stat_file(&file)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -466,28 +517,36 @@ pub async fn files_rename(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
-    let old_path =
-        state
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    let (mut result, renamed) = run_blocking_file_task("File rename task", move || {
+        let state = app.state::<AppState>();
+        let old_path = state
             .files
             .access
-            .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let (mut result, new_path) = operations::rename_file(&old_path, &new_name)?;
-    let Some(new_path) = new_path else {
+            .resolve(&owner, &path, &grant_id, true, Some(false))?;
+        let (result, new_path) = operations::rename_file(&old_path, &new_name)?;
+        let Some(new_path) = new_path else {
+            return Ok((result, None));
+        };
+
+        let granted = state.files.access.grant_existing(
+            &owner,
+            &new_path,
+            true,
+            GrantSource::CurrentDocument,
+        )?;
+        if path_key(&old_path) != path_key(&new_path) {
+            state.files.access.revoke_owner_path(&owner, &old_path);
+        }
+        Ok((result, Some((old_path, new_path, granted))))
+    })
+    .await?;
+
+    let Some((old_path, new_path, granted)) = renamed else {
         return Ok(result);
     };
 
-    let granted = state.files.access.grant_existing(
-        window.label(),
-        &new_path,
-        true,
-        GrantSource::CurrentDocument,
-    )?;
-    if path_key(&old_path) != path_key(&new_path) {
-        state
-            .files
-            .access
-            .revoke_owner_path(window.label(), &old_path);
-    }
     let recent = state.files.recent.rename(&old_path, &new_path).await?;
     state
         .files
@@ -496,7 +555,7 @@ pub async fn files_rename(
         .await?;
     result.path = Some(granted.path);
     result.grant_id = Some(granted.grant_id);
-    result.recent = Some(grant_recent(window.label(), &state.files, recent));
+    result.recent = Some(grant_recent_async(&window, recent).await?);
     Ok(result)
 }
 
@@ -507,39 +566,52 @@ pub async fn files_delete(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let mut result = operations::trash_file(&file)?;
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    let (file, mut result) = run_blocking_file_task("File delete task", move || {
+        let state = app.state::<AppState>();
+        let file = state
+            .files
+            .access
+            .resolve(&owner, &path, &grant_id, true, Some(false))?;
+        let result = operations::trash_file(&file)?;
+        Ok((file, result))
+    })
+    .await?;
+
     if result.success {
         let recent = state.files.recent.remove(&file).await?;
         state.files.history.delete_history(&file).await?;
         state.files.access.revoke_owner_path(window.label(), &file);
-        result.recent = Some(grant_recent(window.label(), &state.files, recent));
+        result.recent = Some(grant_recent_async(&window, recent).await?);
     }
     Ok(result)
 }
 
 #[tauri::command]
-pub fn files_show_in_folder(
+pub async fn files_show_in_folder(
     path: String,
     grant_id: String,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    operations::show_in_folder(&file)?;
-    Ok(FileOperationResult {
-        success: true,
-        error_code: None,
-        path: None,
-        grant_id: None,
-        recent: None,
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    run_blocking_file_task("Show in folder task", move || {
+        let state = app.state::<AppState>();
+        let file = state
+            .files
+            .access
+            .resolve(&owner, &path, &grant_id, false, Some(false))?;
+        operations::show_in_folder(&file)?;
+        Ok(FileOperationResult {
+            success: true,
+            error_code: None,
+            path: None,
+            grant_id: None,
+            recent: None,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -554,7 +626,7 @@ pub async fn files_remove_recent(
         .access
         .resolve(window.label(), &path, &grant_id, false, Some(false))?;
     let recent = state.files.recent.remove(&file).await?;
-    Ok(grant_recent(window.label(), &state.files, recent))
+    grant_recent_async(&window, recent).await
 }
 
 #[tauri::command]
@@ -781,6 +853,20 @@ pub async fn files_select_save_file(
         .transpose()
 }
 
+async fn grant_recent_async(
+    window: &WebviewWindow,
+    entries: Vec<crate::files::models::StoredRecentFile>,
+) -> AppResult<Vec<RecentFile>> {
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        grant_recent(&owner, &state.files, entries)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Recent files grant task failed: {error}")))
+}
+
 fn grant_recent(
     owner: &str,
     files: &FileServices,
@@ -1001,5 +1087,101 @@ mod tests {
             .grant_child("main", &home.grant_id, &folder, &file)
             .unwrap();
         assert!(resolve_open_target(&access, "main", &child.path, &child.grant_id).is_ok());
+    }
+
+    #[test]
+    fn all_file_commands_are_async() {
+        let source = include_str!("files.rs");
+        let prod_source = source.split("\nmod tests {").next().unwrap_or(source);
+        let mut command_count = 0usize;
+        let mut sync_commands = Vec::new();
+        let mut expecting_command_fn = false;
+
+        for line in prod_source.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#[tauri::command]" {
+                expecting_command_fn = true;
+                continue;
+            }
+            if !expecting_command_fn || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with("pub async fn ") {
+                command_count += 1;
+            } else if trimmed.starts_with("pub fn ") {
+                command_count += 1;
+                sync_commands.push(trimmed.to_owned());
+            }
+            expecting_command_fn = false;
+        }
+
+        assert!(
+            command_count >= 20,
+            "expected at least 20 #[tauri::command] handlers in files.rs, found {command_count}"
+        );
+        assert!(
+            sync_commands.is_empty(),
+            "found synchronous #[tauri::command] handlers in files.rs: {sync_commands:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_file_helpers_offloaded_via_spawn_blocking_do_not_stall_single_threaded_runtime(
+    ) {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("notes.txt"), "hello").unwrap();
+
+        let services = Arc::new(
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let dir_grant = services
+            .access
+            .grant_existing("main", &workspace, false, GrantSource::Home)
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let services_for_task = Arc::clone(&services);
+        let path = dir_grant.path.clone();
+        let grant_id = dir_grant.grant_id.clone();
+
+        let blocking_handle = tokio::spawn(async move {
+            run_blocking_file_task("Test file list task", move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                list_files_in_dir("main", &path, &grant_id, &services_for_task)
+            })
+            .await
+        });
+
+        let sibling_handle = tokio::spawn(async move {
+            // Wait until the blocking task has actually started on a blocking pool thread,
+            // then yield via an async timer on the single-threaded Tokio runtime.
+            // If the blocking helper ran on the Tokio worker thread, this task could never
+            // run to send the release signal and the test would time out.
+            while started_rx.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_tx.send(()).unwrap();
+            true
+        });
+
+        let (list_result, sibling_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(blocking_handle, sibling_handle)
+        })
+        .await
+        .expect("single-threaded Tokio runtime stalled while blocking file helper was running");
+
+        assert!(sibling_result.unwrap());
+        let entries = list_result.unwrap().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "notes.txt");
     }
 }
