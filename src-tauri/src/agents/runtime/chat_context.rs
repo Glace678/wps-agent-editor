@@ -91,6 +91,13 @@ pub(super) fn validate_messages(messages: &[ChatMessage]) -> AppResult<()> {
     Ok(())
 }
 
+fn has_attachments(message: &ChatMessage) -> bool {
+    message
+        .attachments
+        .as_ref()
+        .is_some_and(|items| !items.is_empty())
+}
+
 /// Bounds a conversation to portable context limits using deterministic
 /// high/low watermark compaction.
 ///
@@ -117,11 +124,15 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
 
     let first_user = messages
         .iter()
-        .find(|message| message.role == ChatRole::User && !message.content.trim().is_empty())
-        .cloned()
-        .map(|mut message| {
+        .enumerate()
+        .find(|(_, message)| {
+            message.role == ChatRole::User
+                && (!message.content.trim().is_empty() || has_attachments(message))
+        })
+        .map(|(index, message)| {
+            let mut message = message.clone();
             message.content = portable_message_text(&message.content, 16 * 1024);
-            message
+            (index, message)
         });
     let marker = ChatMessage {
         role: ChatRole::System,
@@ -131,7 +142,7 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
     let marker_chars = marker.content.chars().count();
     let first_user_chars = first_user
         .as_ref()
-        .map(|message| message.content.chars().count())
+        .map(|(_, message)| message.content.chars().count())
         .unwrap_or(0);
     let max_tail_msgs = PORTABLE_CONTEXT_MESSAGES.saturating_sub(2).max(1);
     let max_tail_chars = PORTABLE_CONTEXT_CHARS
@@ -145,16 +156,17 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
         .max(256)
         .min(max_tail_chars);
 
-    let normalized: Vec<(ChatMessage, usize)> = messages
+    let normalized: Vec<(usize, ChatMessage, usize)> = messages
         .into_iter()
-        .filter_map(|mut message| {
+        .enumerate()
+        .filter_map(|(index, mut message)| {
             let trimmed = portable_message_text(&message.content, max_tail_chars);
-            if trimmed.trim().is_empty() {
+            if trimmed.trim().is_empty() && !has_attachments(&message) {
                 return None;
             }
             let chars = trimmed.chars().count();
             message.content = trimmed;
-            Some((message, chars))
+            Some((index, message, chars))
         })
         .collect();
 
@@ -162,33 +174,35 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
     let mut window_chars = 0usize;
     let mut window_count = 0usize;
     for index in 0..normalized.len() {
-        window_chars = window_chars.saturating_add(normalized[index].1);
+        window_chars = window_chars.saturating_add(normalized[index].2);
         window_count += 1;
         if window_count > max_tail_msgs || window_chars > max_tail_chars {
             while window_start < index
                 && (window_count > low_tail_msgs || window_chars > low_tail_chars)
             {
-                window_chars = window_chars.saturating_sub(normalized[window_start].1);
+                window_chars = window_chars.saturating_sub(normalized[window_start].2);
                 window_count = window_count.saturating_sub(1);
                 window_start += 1;
             }
         }
     }
 
-    let mut selected: Vec<ChatMessage> = normalized
+    let selected_with_index: Vec<(usize, ChatMessage)> = normalized
         .into_iter()
         .skip(window_start)
-        .map(|(message, _)| message)
+        .map(|(index, message, _)| (index, message))
         .collect();
 
-    if let Some(first_user) = first_user {
-        let already_retained = selected
+    let mut selected: Vec<ChatMessage> = Vec::with_capacity(selected_with_index.len() + 1);
+    if let Some((first_user_index, first_user_message)) = first_user {
+        let already_retained = selected_with_index
             .iter()
-            .any(|message| message.role == ChatRole::User && message.content == first_user.content);
+            .any(|(index, _)| *index == first_user_index);
         if !already_retained {
-            selected.insert(0, first_user);
+            selected.push(first_user_message);
         }
     }
+    selected.extend(selected_with_index.into_iter().map(|(_, message)| message));
 
     let mut portable = Vec::with_capacity(selected.len() + 1);
     portable.push(marker);
@@ -1016,5 +1030,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn test_attachment(name: &str) -> crate::agents::models::AgentAttachment {
+        crate::agents::models::AgentAttachment {
+            path: format!("/tmp/{name}"),
+            grant_id: format!("grant-{name}"),
+            name: name.to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        }
+    }
+
+    #[test]
+    fn portable_context_retains_tail_attachment_only_user_turn() {
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "original task".to_owned(),
+            attachments: None,
+        }];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("tail.docx")]),
+        });
+
+        let portable = portable_chat_context(messages);
+        let tail = portable
+            .last()
+            .expect("compacted context should not be empty");
+        assert_eq!(tail.role, ChatRole::User);
+        assert!(tail.content.is_empty());
+        let attachments = tail
+            .attachments
+            .as_ref()
+            .expect("tail attachment-only turn must retain attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "tail.docx");
+    }
+
+    #[test]
+    fn portable_context_preserves_opening_attachment_only_turn_without_collapsing_tail() {
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("opening.pdf")]),
+        }];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("followup.pdf")]),
+        });
+
+        let portable = portable_chat_context(messages);
+        assert!(portable.len() <= PORTABLE_CONTEXT_MESSAGES);
+        assert_eq!(portable[0].role, ChatRole::System);
+
+        let anchor = &portable[1];
+        assert_eq!(anchor.role, ChatRole::User);
+        assert!(anchor.content.is_empty());
+        let anchor_attachments = anchor
+            .attachments
+            .as_ref()
+            .expect("opening attachment-only turn must be retained as first_user anchor");
+        assert_eq!(anchor_attachments.len(), 1);
+        assert_eq!(anchor_attachments[0].name, "opening.pdf");
+
+        let tail = portable.last().expect("tail message must exist");
+        assert_eq!(tail.role, ChatRole::User);
+        assert!(tail.content.is_empty());
+        let tail_attachments = tail
+            .attachments
+            .as_ref()
+            .expect("tail attachment-only turn must also be retained");
+        assert_eq!(tail_attachments.len(), 1);
+        assert_eq!(tail_attachments[0].name, "followup.pdf");
+    }
+
+    #[test]
+    fn portable_context_drops_empty_messages_without_attachments() {
+        let mut messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "   ".to_owned(),
+                attachments: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(Vec::new()),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "real opening prompt".to_owned(),
+                attachments: None,
+            },
+        ];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "   ".to_owned(),
+            attachments: None,
+        });
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(Vec::new()),
+        });
+
+        let portable = portable_chat_context(messages);
+        assert_eq!(portable[1].content, "real opening prompt");
+        assert!(portable
+            .iter()
+            .all(|message| !message.content.trim().is_empty() || has_attachments(message)));
     }
 }
