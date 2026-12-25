@@ -1,7 +1,15 @@
 import ExcelJS from 'exceljs'
 import type { DataValidation } from 'exceljs'
+import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
-import { indexToColumnLetters, parseCellAddress, validCellCoord } from './xlsx-coordinates'
+import {
+  EXCEL_MAX_COLUMN,
+  EXCEL_MAX_ROW,
+  indexToColumnLetters,
+  parseCellAddress,
+  validCellCoord,
+  type CellAddressRange,
+} from './xlsx-coordinates'
 
 /* ---- Data validation ------------------------------------------------ */
 const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
@@ -15,6 +23,268 @@ const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
   lessThanOrEqual: 'lessThanOrEqualTo',
 }
 
+// Per-sheet total entry budget so multi-rule or full-column/full-row sheets
+// never exhaust memory when expanded into Fortune's per-cell dataVerification map.
+export const MAX_DATA_VERIFICATION_CELLS = 50_000
+
+const COLUMN_ONLY_RANGE_RE = /^([A-Za-z]+):([A-Za-z]+)$/
+const ROW_ONLY_RANGE_RE = /^(\d+):(\d+)$/
+const UNBOUNDED_SQREF_TOKEN_RE = /^\$?(?:[A-Za-z]+:\$?[A-Za-z]+|\d+:\$?\d+)$/
+
+/** Column letters (`A`, `Z`, `AA`) → 0-based index. */
+function columnLettersToIndex(text: string): number {
+  let index = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    const upper = code >= 97 && code <= 122 ? code - 32 : code
+    const digit = upper - 64
+    if (digit < 1 || digit > 26) return -1
+    index = index * 26 + digit
+  }
+  return index - 1
+}
+
+/**
+ * Fast-path parser for plain single-cell keys (`A2`, `BC1048576`) that ExcelJS
+ * emits when loading a workbook. Returns null for ranges, multi-area sqrefs,
+ * `$`-anchored refs, or sheet-qualified refs so the caller falls back to
+ * `parseValidationRange`.
+ */
+function parsePlainSingleCell(
+  address: string,
+  maxRow: number,
+  maxCol: number,
+): { r: number; c: number; inBounds: boolean } | null {
+  const len = address.length
+  if (len < 2) return null
+  let i = 0
+  let col = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code >= 65 && code <= 90) {
+      col = col * 26 + (code - 64)
+      i += 1
+    } else if (code >= 97 && code <= 122) {
+      col = col * 26 + (code - 96)
+      i += 1
+    } else {
+      break
+    }
+  }
+  if (i === 0 || i === len) return null
+  let row = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code < 48 || code > 57) return null
+    row = row * 10 + (code - 48)
+    i += 1
+  }
+  if (row < 1) return null
+  const r = row - 1
+  const c = col - 1
+  return { r, c, inBounds: r <= maxRow && c <= maxCol }
+}
+
+/** Parse a validation sqref token, including column-only (`A:A`, `A:C`) and
+ *  row-only (`1:1`, `2:10`) references clamped to active worksheet bounds. */
+function parseValidationRange(
+  address: string,
+  maxRow: number,
+  maxCol: number,
+): CellAddressRange | null {
+  const cleaned = address
+    .replace(/^[^!]*!/, '')
+    .replace(/\$/g, '')
+    .trim()
+  if (!cleaned) return null
+
+  const colMatch = COLUMN_ONLY_RANGE_RE.exec(cleaned)
+  if (colMatch) {
+    const startCol = columnLettersToIndex(colMatch[1])
+    const endCol = columnLettersToIndex(colMatch[2])
+    if (startCol < 0 || endCol < 0 || startCol > EXCEL_MAX_COLUMN || endCol > EXCEL_MAX_COLUMN) {
+      return null
+    }
+    return {
+      r1: 0,
+      r2: maxRow,
+      c1: Math.min(startCol, endCol),
+      c2: Math.max(startCol, endCol),
+    }
+  }
+
+  const rowMatch = ROW_ONLY_RANGE_RE.exec(cleaned)
+  if (rowMatch) {
+    const startRow = Number(rowMatch[1]) - 1
+    const endRow = Number(rowMatch[2]) - 1
+    if (
+      !Number.isInteger(startRow) || !Number.isInteger(endRow)
+      || startRow < 0 || endRow < 0
+      || startRow > EXCEL_MAX_ROW || endRow > EXCEL_MAX_ROW
+    ) {
+      return null
+    }
+    return {
+      r1: Math.min(startRow, endRow),
+      r2: Math.max(startRow, endRow),
+      c1: 0,
+      c2: maxCol,
+    }
+  }
+
+  return parseCellAddress(cleaned)
+}
+
+function unescapeXmlText(text: string): string {
+  return text.replace(
+    /&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g,
+    (entity, token: string) => {
+      switch (token) {
+        case 'quot': return '"'
+        case 'apos': return '\''
+        case 'lt': return '<'
+        case 'gt': return '>'
+        case 'amp': return '&'
+        default: {
+          const codePoint = token.startsWith('#x')
+            ? Number.parseInt(token.slice(2), 16)
+            : Number.parseInt(token.slice(1), 10)
+          return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : entity
+        }
+      }
+    },
+  )
+}
+
+function parseXmlAttributes(attrText: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(attrText)) !== null) {
+    attrs[match[1]] = unescapeXmlText(match[2] ?? match[3] ?? '')
+  }
+  return attrs
+}
+
+function parseXmlBool(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined
+  if (value === '1' || value === 'true') return true
+  if (value === '0' || value === 'false') return false
+  return undefined
+}
+
+function sqrefHasUnboundedToken(sqref: string): boolean {
+  for (const token of sqref.trim().split(/\s+/)) {
+    if (UNBOUNDED_SQREF_TOKEN_RE.test(token)) return true
+  }
+  return false
+}
+
+/** Parse raw `<dataValidations>` XML for a worksheet only when it contains
+ *  unbounded column-only or row-only `sqref` targets that ExcelJS collapses. */
+function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknown> | null {
+  const blockMatch = /<dataValidations\b[^>]*>([\s\S]*?)<\/dataValidations>/.exec(xml)
+  if (!blockMatch) return null
+  const block = blockMatch[1]
+
+  const dvTagRe = /<dataValidation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/dataValidation>)/g
+  const parsed: Array<{ sqref: string; dv: Record<string, unknown> }> = []
+  let hasUnbounded = false
+  let match: RegExpExecArray | null
+  while ((match = dvTagRe.exec(block)) !== null) {
+    const attrs = parseXmlAttributes(match[1])
+    const sqref = attrs.sqref?.trim()
+    if (!sqref) continue
+    if (sqrefHasUnboundedToken(sqref)) hasUnbounded = true
+
+    const body = match[2] ?? ''
+    const type = attrs.type || 'any'
+    const formulae: unknown[] = []
+    const f1Match = /<formula1\b[^>]*>([\s\S]*?)<\/formula1>/.exec(body)
+    if (f1Match) formulae.push(unescapeXmlText(f1Match[1]))
+    const f2Match = /<formula2\b[^>]*>([\s\S]*?)<\/formula2>/.exec(body)
+    if (f2Match) formulae.push(unescapeXmlText(f2Match[1]))
+
+    const dv: Record<string, unknown> = { type, formulae }
+    const allowBlank = parseXmlBool(attrs.allowBlank)
+    if (allowBlank !== undefined) dv.allowBlank = allowBlank
+    const showInputMessage = parseXmlBool(attrs.showInputMessage)
+    if (showInputMessage !== undefined) dv.showInputMessage = showInputMessage
+    const showErrorMessage = parseXmlBool(attrs.showErrorMessage)
+    if (showErrorMessage !== undefined) dv.showErrorMessage = showErrorMessage
+    if (type !== 'any' && type !== 'list' && type !== 'custom') {
+      dv.operator = attrs.operator ?? 'between'
+    }
+    if (attrs.prompt !== undefined) dv.prompt = attrs.prompt
+    if (attrs.promptTitle !== undefined) dv.promptTitle = attrs.promptTitle
+    if (attrs.error !== undefined) dv.error = attrs.error
+    if (attrs.errorTitle !== undefined) dv.errorTitle = attrs.errorTitle
+    if (attrs.errorStyle !== undefined) dv.errorStyle = attrs.errorStyle
+
+    parsed.push({ sqref, dv })
+  }
+
+  if (!hasUnbounded || parsed.length === 0) return null
+  const model: Record<string, unknown> = {}
+  for (const item of parsed) {
+    model[item.sqref] = item.dv
+  }
+  return model
+}
+
+function normalizeWorkbookRelTarget(target: string): string {
+  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
+  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
+}
+
+/** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
+ *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
+ *  collapses to `A1` during `workbook.xlsx.load`. */
+export async function extractRawWorksheetDataValidations(
+  buffer: ArrayBuffer,
+): Promise<Map<number, Record<string, unknown>> | undefined> {
+  let zip: JSZip
+  try {
+    zip = await JSZip.loadAsync(buffer)
+  } catch {
+    return undefined
+  }
+
+  const sheetPaths: string[] = []
+  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+  if (workbookXml && relsXml) {
+    const relTargets = new Map<string, string>()
+    const relRe = /<Relationship\b([^>]*?)\/?>/g
+    let relMatch: RegExpExecArray | null
+    while ((relMatch = relRe.exec(relsXml)) !== null) {
+      const attrs = parseXmlAttributes(relMatch[1])
+      if (attrs.Id && attrs.Target) {
+        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
+      }
+    }
+    const sheetRe = /<sheet\b([^>]*?)\/?>/g
+    let sheetMatch: RegExpExecArray | null
+    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
+      const attrs = parseXmlAttributes(sheetMatch[1])
+      const relId = attrs['r:id'] ?? attrs.id
+      const target = relId ? relTargets.get(relId) : undefined
+      if (target) sheetPaths.push(target)
+    }
+  }
+
+  const overrides = new Map<number, Record<string, unknown>>()
+  for (let index = 0; index < sheetPaths.length; index += 1) {
+    const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+    if (!file) continue
+    const xml = await file.async('string')
+    if (!xml.includes('<dataValidations')) continue
+    const rawModel = parseRawDataValidationsFromSheetXml(xml)
+    if (rawModel) overrides.set(index, rawModel)
+  }
+  return overrides.size > 0 ? overrides : undefined
+}
+
 /** Strip the leading '=' and surrounding quotes from a DV formula. */
 function dvFormulaText(value: unknown): string {
   let text = String(value ?? '')
@@ -25,8 +295,10 @@ function dvFormulaText(value: unknown): string {
   return text
 }
 
-/** Build one Fortune dataVerification entry from an ExcelJS validation. */
-function toFortuneDataVerificationEntry(dv: unknown): Record<string, unknown> | null {
+/** Build one frozen Fortune dataVerification entry from an ExcelJS validation. */
+function toFortuneDataVerificationEntry(
+  dv: unknown,
+): Readonly<Record<string, unknown>> | null {
   const validation = dv as {
     type?: string
     operator?: string
@@ -79,34 +351,111 @@ function toFortuneDataVerificationEntry(dv: unknown): Record<string, unknown> | 
     hintShow: Boolean(validation.showInputMessage && validation.prompt),
   }
   if (entry.hintShow) entry.hintText = validation.prompt
-  return entry
+  return Object.freeze(entry)
 }
 
-/** F2: expand worksheet-level data validations into per-cell entries. */
+/** F2: expand worksheet-level data validations into per-cell entries bounded to
+ *  the rendered worksheet dimensions, sharing one frozen entry per rule and
+ *  enforcing a hard per-sheet entry budget. */
 export function collectFortuneDataVerification(
   worksheet: ExcelJS.Worksheet,
+  rawModelOverride?: Record<string, unknown>,
 ): Sheet['dataVerification'] {
-  const model = (worksheet as unknown as {
+  const model = rawModelOverride ?? (worksheet as unknown as {
     dataValidations?: { model?: Record<string, unknown> }
   }).dataValidations?.model
   if (!model) return undefined
 
-  const result: Record<string, Record<string, unknown>> = {}
-  for (const [address, dv] of Object.entries(model)) {
-    if (!dv) continue
-    const entry = toFortuneDataVerificationEntry(dv)
+  const rawRowCount = Number((worksheet as { rowCount?: unknown }).rowCount)
+  const rawColCount = Number((worksheet as { columnCount?: unknown }).columnCount)
+  const renderedRows = Math.max(
+    (Number.isFinite(rawRowCount) && rawRowCount > 0 ? rawRowCount : 0) + 49,
+    84,
+  )
+  const renderedCols = Math.max(
+    (Number.isFinite(rawColCount) && rawColCount > 0 ? rawColCount : 0) + 9,
+    60,
+  )
+  const maxRow = Math.min(renderedRows - 1, EXCEL_MAX_ROW)
+  const maxCol = Math.min(renderedCols - 1, EXCEL_MAX_COLUMN)
+
+  const entryCache = new Map<object, Readonly<Record<string, unknown>> | null>()
+  const result: Record<string, Readonly<Record<string, unknown>>> = {}
+  let entryCount = 0
+  let truncated = false
+
+  for (const address in model) {
+    if (truncated) break
+    if (!Object.prototype.hasOwnProperty.call(model, address)) continue
+    const dv = model[address]
+    if (!dv || typeof dv !== 'object') continue
+
+    // Fast path for plain single-cell keys emitted by ExcelJS's loaded model
+    // (`A2`, `A3`, ...): skip out-of-bounds rows/columns without range parsing.
+    const single = parsePlainSingleCell(address, maxRow, maxCol)
+    if (single) {
+      if (!single.inBounds) continue
+
+      let entry = entryCache.get(dv)
+      if (entry === undefined) {
+        entry = toFortuneDataVerificationEntry(dv)
+        entryCache.set(dv, entry)
+      }
+      if (!entry) continue
+
+      const key = `${single.r}_${single.c}`
+      if (!Object.prototype.hasOwnProperty.call(result, key)) {
+        if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+          truncated = true
+          break
+        }
+        entryCount += 1
+      }
+      result[key] = entry
+      continue
+    }
+
+    let entry = entryCache.get(dv)
+    if (entry === undefined) {
+      entry = toFortuneDataVerificationEntry(dv)
+      entryCache.set(dv, entry)
+    }
     if (!entry) continue
-    for (const part of address.split(/\s+/)) {
-      const range = parseCellAddress(part)
+
+    for (const part of address.trim().split(/\s+/)) {
+      if (truncated) break
+      const range = parseValidationRange(part, maxRow, maxCol)
       if (!range) continue
-      for (let r = range.r1; r <= range.r2; r += 1) {
-        for (let c = range.c1; c <= range.c2; c += 1) {
-          result[`${r}_${c}`] = { ...entry }
+      const r1 = Math.max(0, range.r1)
+      const r2 = Math.min(maxRow, range.r2)
+      const c1 = Math.max(0, range.c1)
+      const c2 = Math.min(maxCol, range.c2)
+      if (r1 > r2 || c1 > c2) continue
+
+      for (let r = r1; r <= r2; r += 1) {
+        if (truncated) break
+        for (let c = c1; c <= c2; c += 1) {
+          const key = `${r}_${c}`
+          if (!Object.prototype.hasOwnProperty.call(result, key)) {
+            if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+              truncated = true
+              break
+            }
+            entryCount += 1
+          }
+          result[key] = entry
         }
       }
     }
   }
-  return Object.keys(result).length > 0 ? result : undefined
+
+  if (truncated) {
+    console.warn(
+      `[xlsx-validation] Data verification entries truncated at ${MAX_DATA_VERIFICATION_CELLS} cells for sheet "${worksheet.name ?? ''}"`,
+    )
+  }
+
+  return entryCount > 0 ? (result as Sheet['dataVerification']) : undefined
 }
 
 /** Reverse of DV_OPERATOR_TO_FORTUNE for export. */
@@ -199,7 +548,75 @@ function toExcelDataValidation(
   }
 }
 
-/** F2 export: per-cell data validations return to the worksheet. */
+function validationSignature(validation: DataValidation): string {
+  return JSON.stringify([
+    validation.type,
+    validation.operator ?? '',
+    validation.allowBlank ?? false,
+    validation.showErrorMessage ?? false,
+    validation.showInputMessage ?? false,
+    validation.prompt ?? '',
+    validation.formulae ?? [],
+  ])
+}
+
+/** Coalesce a row-indexed map of column coordinates into disjoint maximal
+ *  rectangles via horizontal RLE per row + vertical merging across rows. */
+function coalesceRowCellsToRectangles(
+  rowsMap: Map<number, number[]>,
+): CellAddressRange[] {
+  const rowIndices = Array.from(rowsMap.keys()).sort((a, b) => a - b)
+  const rectangles: CellAddressRange[] = []
+  let active = new Map<string, CellAddressRange>()
+
+  for (let i = 0; i < rowIndices.length; i += 1) {
+    const r = rowIndices[i]
+    const cols = rowsMap.get(r)!
+    if (cols.length > 1) cols.sort((a, b) => a - b)
+
+    const nextActive = new Map<string, CellAddressRange>()
+    let segStart = cols[0]
+    let segEnd = cols[0]
+
+    const emitSegment = (c1: number, c2: number): void => {
+      const segKey = `${c1}_${c2}`
+      const prev = active.get(segKey)
+      if (prev && prev.r2 === r - 1) {
+        prev.r2 = r
+        nextActive.set(segKey, prev)
+        active.delete(segKey)
+      } else {
+        nextActive.set(segKey, { r1: r, r2: r, c1, c2 })
+      }
+    }
+
+    for (let j = 1; j < cols.length; j += 1) {
+      const c = cols[j]
+      if (c === segEnd) continue
+      if (c === segEnd + 1) {
+        segEnd = c
+      } else {
+        emitSegment(segStart, segEnd)
+        segStart = c
+        segEnd = c
+      }
+    }
+    emitSegment(segStart, segEnd)
+
+    for (const finished of active.values()) {
+      rectangles.push(finished)
+    }
+    active = nextActive
+  }
+
+  for (const remaining of active.values()) {
+    rectangles.push(remaining)
+  }
+  return rectangles
+}
+
+/** F2 export: coalesce adjacent identical data validations into maximal
+ *  rectangles and add each rectangle once to the worksheet. */
 export function applyFortuneDataValidations(
   worksheet: ExcelJS.Worksheet,
   sheet: Sheet,
@@ -210,15 +627,55 @@ export function applyFortuneDataValidations(
     dataValidations: { add(address: string, validation: DataValidation): void }
   }).dataValidations
 
-  for (const [key, entry] of Object.entries(dataVerification)) {
-    const [rText, cText] = key.split('_')
-    const r = Number(rText)
-    const c = Number(cText)
+  const entryCache = new Map<object, { signature: string; validation: DataValidation } | null>()
+  const groups = new Map<string, { validation: DataValidation; rows: Map<number, number[]> }>()
+
+  for (const key in dataVerification) {
+    if (!Object.prototype.hasOwnProperty.call(dataVerification, key)) continue
+    const sep = key.indexOf('_')
+    if (sep <= 0 || sep === key.length - 1) continue
+    const r = Number(key.slice(0, sep))
+    const c = Number(key.slice(sep + 1))
     if (!validCellCoord(r, c)) continue
-    const validation = toExcelDataValidation(
-      entry as Record<string, unknown> | undefined,
-    )
-    if (!validation) continue
-    validations.add(`${indexToColumnLetters(c)}${r + 1}`, validation)
+
+    const entry = dataVerification[key] as Record<string, unknown> | undefined
+    if (!entry || typeof entry !== 'object') continue
+
+    let converted = entryCache.get(entry)
+    if (converted === undefined) {
+      const validation = toExcelDataValidation(entry)
+      converted = validation
+        ? { signature: validationSignature(validation), validation }
+        : null
+      entryCache.set(entry, converted)
+    }
+    if (!converted) continue
+
+    let group = groups.get(converted.signature)
+    if (!group) {
+      group = { validation: converted.validation, rows: new Map<number, number[]>() }
+      groups.set(converted.signature, group)
+    }
+    let cols = group.rows.get(r)
+    if (!cols) {
+      cols = [c]
+      group.rows.set(r, cols)
+    } else {
+      cols.push(c)
+    }
+  }
+
+  for (const { validation, rows } of groups.values()) {
+    const rectangles = coalesceRowCellsToRectangles(rows)
+    for (const rect of rectangles) {
+      const startAddr = `${indexToColumnLetters(rect.c1)}${rect.r1 + 1}`
+      const address = rect.r1 === rect.r2 && rect.c1 === rect.c2
+        ? startAddr
+        : `${startAddr}:${indexToColumnLetters(rect.c2)}${rect.r2 + 1}`
+      validations.add(address, {
+        ...validation,
+        formulae: [...validation.formulae],
+      })
+    }
   }
 }

@@ -91,6 +91,13 @@ pub(super) fn validate_messages(messages: &[ChatMessage]) -> AppResult<()> {
     Ok(())
 }
 
+fn has_attachments(message: &ChatMessage) -> bool {
+    message
+        .attachments
+        .as_deref()
+        .is_some_and(|items| !items.is_empty())
+}
+
 /// Bounds a conversation to portable context limits using deterministic
 /// high/low watermark compaction.
 ///
@@ -117,11 +124,15 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
 
     let first_user = messages
         .iter()
-        .find(|message| message.role == ChatRole::User && !message.content.trim().is_empty())
-        .cloned()
-        .map(|mut message| {
+        .enumerate()
+        .find(|(_, message)| {
+            message.role == ChatRole::User
+                && (!message.content.trim().is_empty() || has_attachments(message))
+        })
+        .map(|(index, message)| {
+            let mut message = message.clone();
             message.content = portable_message_text(&message.content, 16 * 1024);
-            message
+            (index, message)
         });
     let marker = ChatMessage {
         role: ChatRole::System,
@@ -131,7 +142,7 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
     let marker_chars = marker.content.chars().count();
     let first_user_chars = first_user
         .as_ref()
-        .map(|message| message.content.chars().count())
+        .map(|(_, message)| message.content.chars().count())
         .unwrap_or(0);
     let max_tail_msgs = PORTABLE_CONTEXT_MESSAGES.saturating_sub(2).max(1);
     let max_tail_chars = PORTABLE_CONTEXT_CHARS
@@ -145,16 +156,17 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
         .max(256)
         .min(max_tail_chars);
 
-    let normalized: Vec<(ChatMessage, usize)> = messages
+    let normalized: Vec<(usize, ChatMessage, usize)> = messages
         .into_iter()
-        .filter_map(|mut message| {
+        .enumerate()
+        .filter_map(|(index, mut message)| {
             let trimmed = portable_message_text(&message.content, max_tail_chars);
-            if trimmed.trim().is_empty() {
+            if trimmed.trim().is_empty() && !has_attachments(&message) {
                 return None;
             }
             let chars = trimmed.chars().count();
             message.content = trimmed;
-            Some((message, chars))
+            Some((index, message, chars))
         })
         .collect();
 
@@ -162,33 +174,35 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
     let mut window_chars = 0usize;
     let mut window_count = 0usize;
     for index in 0..normalized.len() {
-        window_chars = window_chars.saturating_add(normalized[index].1);
+        window_chars = window_chars.saturating_add(normalized[index].2);
         window_count += 1;
         if window_count > max_tail_msgs || window_chars > max_tail_chars {
             while window_start < index
                 && (window_count > low_tail_msgs || window_chars > low_tail_chars)
             {
-                window_chars = window_chars.saturating_sub(normalized[window_start].1);
+                window_chars = window_chars.saturating_sub(normalized[window_start].2);
                 window_count = window_count.saturating_sub(1);
                 window_start += 1;
             }
         }
     }
 
-    let mut selected: Vec<ChatMessage> = normalized
+    let selected_with_index: Vec<(usize, ChatMessage)> = normalized
         .into_iter()
         .skip(window_start)
-        .map(|(message, _)| message)
+        .map(|(index, message, _)| (index, message))
         .collect();
 
-    if let Some(first_user) = first_user {
-        let already_retained = selected
+    let mut selected: Vec<ChatMessage> = Vec::with_capacity(selected_with_index.len() + 1);
+    if let Some((first_user_index, first_user_message)) = first_user {
+        let already_retained = selected_with_index
             .iter()
-            .any(|message| message.role == ChatRole::User && message.content == first_user.content);
+            .any(|(index, _)| *index == first_user_index);
         if !already_retained {
-            selected.insert(0, first_user);
+            selected.push(first_user_message);
         }
     }
+    selected.extend(selected_with_index.into_iter().map(|(_, message)| message));
 
     let mut portable = Vec::with_capacity(selected.len() + 1);
     portable.push(marker);
@@ -345,6 +359,22 @@ pub(super) fn is_document_tool(tool: &str) -> bool {
             | "set_cell_value"
             | "set_cells"
     )
+}
+
+fn normalize_batch_tool_name(raw: &str) -> Option<&'static str> {
+    match raw {
+        "read_document" | "readDocument" => Some("read_document"),
+        "insert_text" | "insertText" => Some("insert_text"),
+        "append_paragraph" | "appendParagraph" => Some("append_paragraph"),
+        "replace_text" | "replaceText" => Some("replace_text"),
+        "format_text" | "formatText" => Some("format_text"),
+        "edit_table" | "editTable" => Some("edit_table"),
+        "delete_block" | "deleteBlock" => Some("delete_block"),
+        "batch_edits" | "batchEdits" => Some("batch_edits"),
+        "set_cell_value" | "setCellValue" => Some("set_cell_value"),
+        "set_cells" | "setCells" => Some("set_cells"),
+        _ => None,
+    }
 }
 
 fn copy_optional_u64(
@@ -616,12 +646,82 @@ pub(super) fn build_document_command(
                     "batch_edits requires between 1 and {MAX_BATCH_EDITS} edit entries"
                 )));
             }
-            if !edits.iter().all(Value::is_object) {
-                return Err(AppError::invalid(
-                    "Each entry in batch_edits.edits must be an object",
-                ));
+            let mut validated_edits = Vec::with_capacity(edits.len());
+            for entry_value in edits {
+                let entry = entry_value.as_object().ok_or_else(|| {
+                    AppError::invalid("Each entry in batch_edits.edits must be an object")
+                })?;
+                let raw_name = match (entry.get("action"), entry.get("tool")) {
+                    (Some(action), Some(tool)) => {
+                        let action_str = action.as_str().ok_or_else(|| {
+                            AppError::invalid(
+                                "Each entry in batch_edits.edits must have a string action",
+                            )
+                        })?;
+                        let tool_str = tool.as_str().ok_or_else(|| {
+                            AppError::invalid(
+                                "Each entry in batch_edits.edits must have a string tool",
+                            )
+                        })?;
+                        if normalize_batch_tool_name(action_str)
+                            != normalize_batch_tool_name(tool_str)
+                        {
+                            return Err(AppError::invalid(
+                                "batch_edits entry action and tool must match",
+                            ));
+                        }
+                        tool_str
+                    }
+                    (Some(action), None) => action.as_str().ok_or_else(|| {
+                        AppError::invalid(
+                            "Each entry in batch_edits.edits must have a string action",
+                        )
+                    })?,
+                    (None, Some(tool)) => tool.as_str().ok_or_else(|| {
+                        AppError::invalid("Each entry in batch_edits.edits must have a string tool")
+                    })?,
+                    (None, None) => {
+                        return Err(AppError::invalid(
+                            "Each entry in batch_edits.edits must specify a document tool or action",
+                        ));
+                    }
+                };
+                let Some(tool_name) = normalize_batch_tool_name(raw_name) else {
+                    return Err(AppError::invalid(format!(
+                        "Unsupported document tool in batch_edits: {raw_name}"
+                    )));
+                };
+                if tool_name == "batch_edits" {
+                    return Err(AppError::invalid(
+                        "Nested batch_edits entries are not allowed",
+                    ));
+                }
+                if !is_document_tool(tool_name) {
+                    return Err(AppError::invalid(format!(
+                        "Unsupported document tool in batch_edits: {raw_name}"
+                    )));
+                }
+                let sub_args = match entry.get("args") {
+                    Some(raw_args) => raw_args
+                        .as_object()
+                        .ok_or_else(|| {
+                            AppError::invalid("batch_edits entry args must be an object")
+                        })?
+                        .clone(),
+                    None => entry.clone(),
+                };
+                let sub_call = ParsedToolCall {
+                    tool: tool_name.to_owned(),
+                    args: sub_args,
+                };
+                validated_edits.push(build_document_command(
+                    &sub_call,
+                    run_id,
+                    agent,
+                    operation_id,
+                )?);
             }
-            command.insert("edits".to_owned(), Value::Array(edits.clone()));
+            command.insert("edits".to_owned(), Value::Array(validated_edits));
             "batchEdits"
         }
         "set_cell_value" => {
@@ -681,6 +781,7 @@ pub(super) fn build_document_command(
                 }
             }
             copy_optional_string(&call.args, &mut command, "sheet")?;
+            copy_optional_bool(&call.args, &mut command, "allowOverwriteFormula")?;
             command.insert("cells".to_owned(), Value::Array(cells.clone()));
             "setCells"
         }
@@ -932,6 +1033,233 @@ mod tests {
         )
         .unwrap();
         assert_eq!(batch_cmd["action"], "batchEdits");
+    }
+
+    #[test]
+    fn rejects_unwhitelisted_nested_and_invalid_batch_edits() {
+        let agent = test_agent();
+
+        // Reject unwhitelisted code action, nested batch_edits, empty search, and oversized args.
+        for bad_entry in [
+            json!({"action": "insertCodeText", "text": "pwn"}),
+            json!({"tool": "insert_code_text", "args": {"text": "pwn"}}),
+            json!({"tool": "run_code", "args": {}}),
+            json!({"action": "batchEdits", "edits": [{"action": "replaceText", "search": "a", "replace": "b"}]}),
+            json!({"tool": "batch_edits", "args": {"edits": [{"tool": "replace_text", "args": {"search": "a", "replace": "b"}}]}}),
+            json!({"action": "replaceText", "search": "", "replace": "b"}),
+            json!({"tool": "insert_text", "args": {"text": "x".repeat(MAX_TOOL_ARGUMENT_CHARS + 1)}}),
+        ] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "batch_edits".into(),
+                    args: serde_json::from_value(json!({ "edits": [bad_entry] })).unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .expect_err("invalid batch_edits sub-command must be rejected");
+            assert!(
+                !err.message.is_empty(),
+                "error message should describe rejection"
+            );
+        }
+
+        // Accept valid tool+args sub-commands and return sanitized commands.
+        let ok = build_document_command(
+            &ParsedToolCall {
+                tool: "batch_edits".into(),
+                args: serde_json::from_value(json!({
+                    "edits": [
+                        {"tool": "replace_text", "args": {"search": "old", "replace": "new", "unexpected": true}}
+                    ]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        let edits = ok["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["action"], "replaceText");
+        assert_eq!(edits[0]["search"], "old");
+        assert_eq!(edits[0]["replace"], "new");
+        assert!(edits[0].get("unexpected").is_none());
+    }
+
+    #[test]
+    fn forwards_allow_overwrite_formula_in_set_cells() {
+        let agent = test_agent();
+
+        let cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "set_cells".into(),
+                args: serde_json::from_value(json!({
+                    "sheet": "Sheet1",
+                    "allowOverwriteFormula": true,
+                    "cells": [{"ref": "A1", "value": 123}]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "setCells");
+        assert_eq!(cmd["allowOverwriteFormula"], true);
+
+        let invalid = build_document_command(
+            &ParsedToolCall {
+                tool: "set_cells".into(),
+                args: serde_json::from_value(json!({
+                    "sheet": "Sheet1",
+                    "allowOverwriteFormula": "yes",
+                    "cells": [{"ref": "A1", "value": 123}]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        );
+        assert!(invalid.is_err());
+    }
+
+    fn test_attachment(name: &str) -> crate::agents::models::AgentAttachment {
+        crate::agents::models::AgentAttachment {
+            path: format!("/tmp/{name}"),
+            grant_id: format!("grant-{name}"),
+            name: name.to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        }
+    }
+
+    #[test]
+    fn portable_context_retains_tail_attachment_only_user_turn() {
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "original task".to_owned(),
+            attachments: None,
+        }];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("tail.docx")]),
+        });
+
+        let portable = portable_chat_context(messages);
+        let tail = portable
+            .last()
+            .expect("compacted context should not be empty");
+        assert_eq!(tail.role, ChatRole::User);
+        assert!(tail.content.is_empty());
+        let attachments = tail
+            .attachments
+            .as_ref()
+            .expect("tail attachment-only turn must retain attachments");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "tail.docx");
+    }
+
+    #[test]
+    fn portable_context_preserves_opening_attachment_only_turn_without_collapsing_tail() {
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("opening.pdf")]),
+        }];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![test_attachment("opening.pdf")]),
+        });
+
+        let portable = portable_chat_context(messages);
+        assert!(portable.len() <= PORTABLE_CONTEXT_MESSAGES);
+        assert_eq!(portable[0].role, ChatRole::System);
+
+        let anchor = &portable[1];
+        assert_eq!(anchor.role, ChatRole::User);
+        assert!(anchor.content.is_empty());
+        assert_eq!(anchor.attachments.as_ref().unwrap()[0].name, "opening.pdf");
+
+        let tail = portable.last().expect("tail message must exist");
+        assert_eq!(tail.role, ChatRole::User);
+        assert!(tail.content.is_empty());
+        assert_eq!(tail.attachments.as_ref().unwrap()[0].name, "opening.pdf");
+    }
+
+    #[test]
+    fn portable_context_drops_empty_messages_without_attachments() {
+        let mut messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "   ".to_owned(),
+                attachments: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(Vec::new()),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "real opening prompt".to_owned(),
+                attachments: None,
+            },
+        ];
+        for index in 0..PORTABLE_CONTEXT_MESSAGES {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index}"),
+                attachments: None,
+            });
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "   ".to_owned(),
+            attachments: None,
+        });
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(Vec::new()),
+        });
+
+        let portable = portable_chat_context(messages);
+        assert_eq!(portable[1].content, "real opening prompt");
+        assert!(portable
+            .iter()
+            .all(|message| !message.content.trim().is_empty() || has_attachments(message)));
     }
 
     #[test]

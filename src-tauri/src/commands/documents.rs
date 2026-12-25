@@ -2,9 +2,7 @@ use crate::{
     documents::{
         converter, envelope,
         fonts::SystemFont,
-        presentation::{
-            self, PresentationEditOperation, PresentationEditRequest, PresentationEditResult,
-        },
+        presentation::{self, PresentationEditOperation, PresentationEditResult},
     },
     error::{AppError, AppResult},
     files::ensure_file_can_be_opened,
@@ -185,34 +183,31 @@ pub async fn documents_edit_presentation(
         envelope::decode::<PresentationEditMetadata>(raw, MAX_PRESENTATION_IPC_BYTES)?;
     // Explicit index validation at the IPC boundary (wps_03 D6).
     metadata.operation.validate_indexes()?;
-    let edit_request = PresentationEditRequest {
-        data: payload.to_vec(),
-        operation: metadata.operation,
-    };
-    let reuse_data = if let PresentationEditOperation::ReuseSlides { source_path, .. } =
-        &edit_request.operation
-    {
-        let source = state.files.access.resolve(
-            window.label(),
-            source_path,
-            metadata
-                .reuse_grant_id
-                .as_deref()
-                .ok_or_else(|| AppError::denied("A source file grant is required"))?,
-            false,
-            Some(false),
-        )?;
-        ensure_file_can_be_opened(&source)?;
-        Some(converter::prepare_presentation_for_reuse(&source).await?)
-    } else {
-        None
-    };
+    let reuse_data =
+        if let PresentationEditOperation::ReuseSlides { source_path, .. } = &metadata.operation {
+            let source = state.files.access.resolve(
+                window.label(),
+                source_path,
+                metadata
+                    .reuse_grant_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::denied("A source file grant is required"))?,
+                false,
+                Some(false),
+            )?;
+            ensure_file_can_be_opened(&source)?;
+            Some(converter::prepare_presentation_for_reuse(&source).await?)
+        } else {
+            None
+        };
 
-    let mut result: PresentationEditResult = tokio::task::spawn_blocking(move || {
-        presentation::edit(edit_request, reuse_data.as_deref())
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("Presentation editor task failed: {error}")))??;
+    // Borrow `payload` directly from the IPC request inside `run_blocking` to
+    // avoid cloning a full 100 MiB presentation buffer before editing.
+    let operation = metadata.operation;
+    let mut result: PresentationEditResult =
+        run_blocking(|| presentation::edit_bytes(payload, operation, reuse_data.as_deref()))?;
+    drop(reuse_data);
+
     let has_data = result.data.is_some();
     let payload = if let Some(data) = result.data.take() {
         let (data, normalized_wmf_count) = converter::normalize_presentation_media(data).await?;
@@ -231,7 +226,7 @@ pub async fn documents_edit_presentation(
         converter: result.converter.to_owned(),
         normalized_wmf_count: result.normalized_wmf_count,
     };
-    Ok(Response::new(envelope::encode(&metadata, &payload)?))
+    Ok(Response::new(envelope::encode_owned(&metadata, payload)?))
 }
 
 #[tauri::command]
@@ -325,94 +320,48 @@ pub async fn documents_set_current_file(
     Ok(serde_json::json!({ "success": true }))
 }
 
-/// Bounds how many PNG clipboard decodes may run at once. Even with a pixel
-/// limit, decoding several near-limit images concurrently would stack the
-/// decoded and RGBA buffers; the semaphore caps that concurrency.
+/// Bounds how many PNG clipboard decodes may run at once. Even with a 96 MiB
+/// final RGBA cap, decoding multiple near-limit images concurrently would stack
+/// large pixel buffers; limiting to 1 active permit bounds peak memory.
 static PNG_DECODE_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
+const MAX_CLIPBOARD_PNG_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CLIPBOARD_PNG_PIXELS: u64 = 100_000_000;
+/// Hard cap on the final 4-byte-per-pixel RGBA pixel buffer (`width * height * 4`),
+/// checked before allocating any pixel buffer so 1 Bpp grayscale PNGs cannot
+/// expand 4x past the memory budget.
+const MAX_DECODED_PIXEL_BYTES: usize = 96 * 1024 * 1024;
+
 fn png_decode_semaphore() -> &'static Semaphore {
-    PNG_DECODE_SEMAPHORE.get_or_init(|| Semaphore::new(2))
+    PNG_DECODE_SEMAPHORE.get_or_init(|| Semaphore::new(1))
 }
 
 #[tauri::command]
 pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Value> {
-    const MAX_PNG_BYTES: usize = 25 * 1024 * 1024;
-    const MAX_PIXELS: u64 = 100_000_000;
-    // A lower decoded-bytes hard cap, checked before allocating the decoded
-    // buffer. With normalization to color8 the decoded buffer is at most 4
-    // bytes/pixel, and the RGBA conversion allocates another buffer; capping the
-    // decoded buffer keeps the worst-case resident set bounded on low-memory
-    // devices while keeping the existing 25 MiB compressed / 100 MP limits.
-    const MAX_DECODED_PIXEL_BYTES: usize = 96 * 1024 * 1024;
-
     let png = match request.body() {
-        InvokeBody::Raw(data) => data.clone(),
+        InvokeBody::Raw(data) => data.as_slice(),
         InvokeBody::Json(_) => {
             return Err(AppError::invalid(
                 "documents_write_png_clipboard requires a raw Uint8Array request body",
             ))
         }
     };
-    if png.is_empty() || png.len() > MAX_PNG_BYTES {
+    if png.is_empty() || png.len() > MAX_CLIPBOARD_PNG_BYTES {
         return Err(AppError::new(
             crate::error::codes::INVALID_BINARY,
             "PNG clipboard payload must be between 1 byte and 25 MiB",
         ));
     }
 
-    // Hold the permit across the blocking decode so concurrent decodes stay bounded.
+    // Hold the single permit across the blocking decode and clipboard handoff
+    // so concurrent high-memory decodes stay strictly bounded.
     let _permit = png_decode_semaphore()
         .acquire()
         .await
         .map_err(|error| AppError::internal(format!("PNG decode semaphore closed: {error}")))?;
 
-    tokio::task::spawn_blocking(move || {
-        let mut decoder = png::Decoder::new(Cursor::new(png));
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info().map_err(|error| {
-            AppError::new(
-                crate::error::codes::INVALID_BINARY,
-                format!("Cannot decode PNG header: {error}"),
-            )
-        })?;
-        let info = reader.info();
-        // Checked arithmetic on the pixel count and decoded buffer size before
-        // any allocation.
-        let pixels = u64::from(info.width)
-            .checked_mul(u64::from(info.height))
-            .ok_or_else(|| {
-                AppError::new(
-                    crate::error::codes::IMAGE_TOO_LARGE,
-                    "PNG dimensions overflow",
-                )
-            })?;
-        if info.width == 0 || info.height == 0 || pixels > MAX_PIXELS {
-            return Err(AppError::new(
-                crate::error::codes::IMAGE_TOO_LARGE,
-                "PNG dimensions exceed the 100 megapixel clipboard limit",
-            ));
-        }
-
-        let output_size = reader.output_buffer_size().ok_or_else(|| {
-            AppError::new(
-                crate::error::codes::INVALID_BINARY,
-                "PNG decoded size cannot be determined",
-            )
-        })?;
-        if output_size > MAX_DECODED_PIXEL_BYTES {
-            return Err(AppError::new(
-                crate::error::codes::IMAGE_TOO_LARGE,
-                "PNG decoded buffer exceeds the per-image memory cap",
-            ));
-        }
-        let mut decoded = vec![0; output_size];
-        let frame = reader.next_frame(&mut decoded).map_err(|error| {
-            AppError::new(
-                crate::error::codes::INVALID_BINARY,
-                format!("Cannot decode PNG: {error}"),
-            )
-        })?;
-        let rgba = png_frame_to_rgba(&decoded[..frame.buffer_size()], frame.color_type)?;
+    run_blocking(|| {
+        let (width, height, rgba) = decode_png_to_rgba(png)?;
 
         let mut clipboard = arboard::Clipboard::new().map_err(|error| {
             AppError::new(
@@ -422,8 +371,8 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
         })?;
         clipboard
             .set_image(arboard::ImageData {
-                width: frame.width as usize,
-                height: frame.height as usize,
+                width: width as usize,
+                height: height as usize,
                 bytes: Cow::Owned(rgba),
             })
             .map_err(|error| {
@@ -435,17 +384,105 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
 
         Ok(serde_json::json!({
             "success": true,
-            "width": frame.width,
-            "height": frame.height,
+            "width": width,
+            "height": height,
         }))
     })
-    .await
-    .map_err(|error| AppError::internal(error.to_string()))?
 }
 
-fn png_frame_to_rgba(bytes: &[u8], color_type: png::ColorType) -> AppResult<Vec<u8>> {
+fn decode_png_to_rgba(png: &[u8]) -> AppResult<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            format!("Cannot decode PNG header: {error}"),
+        )
+    })?;
+    let info = reader.info();
+    // Checked arithmetic on the pixel count and final 4-byte-per-pixel RGBA
+    // footprint BEFORE any pixel buffer allocation.
+    let pixels = u64::from(info.width)
+        .checked_mul(u64::from(info.height))
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::IMAGE_TOO_LARGE,
+                "PNG dimensions overflow",
+            )
+        })?;
+    if info.width == 0 || info.height == 0 || pixels > MAX_CLIPBOARD_PNG_PIXELS {
+        return Err(AppError::new(
+            crate::error::codes::IMAGE_TOO_LARGE,
+            "PNG dimensions exceed the 100 megapixel clipboard limit",
+        ));
+    }
+    let final_rgba_bytes = pixels
+        .checked_mul(4)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::IMAGE_TOO_LARGE,
+                "PNG decoded RGBA buffer exceeds the per-image memory cap",
+            )
+        })?;
+    if final_rgba_bytes > MAX_DECODED_PIXEL_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::IMAGE_TOO_LARGE,
+            "PNG decoded RGBA buffer exceeds the per-image memory cap",
+        ));
+    }
+
+    let output_size = reader.output_buffer_size().ok_or_else(|| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "PNG decoded size cannot be determined",
+        )
+    })?;
+    if output_size > MAX_DECODED_PIXEL_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::IMAGE_TOO_LARGE,
+            "PNG decoded buffer exceeds the per-image memory cap",
+        ));
+    }
+    let mut decoded = vec![0; output_size];
+    let frame = reader.next_frame(&mut decoded).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            format!("Cannot decode PNG: {error}"),
+        )
+    })?;
+    // Drop the PNG decoder state before expanding and handing off to the clipboard.
+    drop(reader);
+
+    let rgba = png_frame_to_rgba(decoded, frame.buffer_size(), frame.color_type)?;
+    Ok((frame.width, frame.height, rgba))
+}
+
+/// Converts a decoded PNG frame buffer into RGBA in-place so peak memory stays
+/// at or below the final RGBA footprint (<= 96 MiB) and the input buffer is
+/// consumed before clipboard handoff.
+fn png_frame_to_rgba(
+    mut decoded: Vec<u8>,
+    frame_len: usize,
+    color_type: png::ColorType,
+) -> AppResult<Vec<u8>> {
+    if frame_len > decoded.len() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "PNG pixel buffer has an invalid length",
+        ));
+    }
     let channels = match color_type {
-        png::ColorType::Rgba => return Ok(bytes.to_vec()),
+        png::ColorType::Rgba => {
+            if frame_len % 4 != 0 || frame_len > MAX_DECODED_PIXEL_BYTES {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BINARY,
+                    "PNG pixel buffer has an invalid length",
+                ));
+            }
+            decoded.truncate(frame_len);
+            return Ok(decoded);
+        }
         png::ColorType::Rgb => 3,
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Grayscale => 1,
@@ -456,26 +493,56 @@ fn png_frame_to_rgba(bytes: &[u8], color_type: png::ColorType) -> AppResult<Vec<
             ))
         }
     };
-    if bytes.len() % channels != 0 {
+    if frame_len % channels != 0 {
         return Err(AppError::new(
             crate::error::codes::INVALID_BINARY,
             "PNG pixel buffer has an invalid length",
         ));
     }
-    let mut rgba = Vec::with_capacity(bytes.len() / channels * 4);
-    for pixel in bytes.chunks_exact(channels) {
-        match color_type {
-            png::ColorType::Rgb => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
+    let pixel_count = frame_len / channels;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .filter(|&len| len <= MAX_DECODED_PIXEL_BYTES)
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::IMAGE_TOO_LARGE,
+                "PNG decoded RGBA buffer exceeds the per-image memory cap",
+            )
+        })?;
+
+    // Expand backwards in-place: for channels < 4, destination index `i * 4`
+    // is always >= source index `i * channels` and never overlaps unread pixels.
+    decoded.resize(rgba_len, 0);
+    for i in (0..pixel_count).rev() {
+        let src = i * channels;
+        let dst = i * 4;
+        let pixel = match color_type {
+            png::ColorType::Rgb => [decoded[src], decoded[src + 1], decoded[src + 2], 255],
             png::ColorType::GrayscaleAlpha => {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]])
+                let gray = decoded[src];
+                [gray, gray, gray, decoded[src + 1]]
             }
             png::ColorType::Grayscale => {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255])
+                let gray = decoded[src];
+                [gray, gray, gray, 255]
             }
             _ => unreachable!(),
-        }
+        };
+        decoded[dst..dst + 4].copy_from_slice(&pixel);
     }
-    Ok(rgba)
+    Ok(decoded)
+}
+
+fn run_blocking<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 fn raw_request_path(
@@ -595,6 +662,81 @@ mod tests {
 
         let error = raw_binary_body(&InvokeBody::Json(Value::Null)).unwrap_err();
         assert_eq!(error.code, "invalid-argument");
+    }
+
+    fn build_png_with_header(width: u32, height: u32, color_type: png::ColorType) -> Vec<u8> {
+        // Build a minimal valid PNG header (IHDR + empty IDAT + IEND) without
+        // needing to compress gigabytes of pixels for oversized header tests.
+        let color_byte: u8 = match color_type {
+            png::ColorType::Grayscale => 0,
+            png::ColorType::Rgb => 2,
+            png::ColorType::Indexed => 3,
+            png::ColorType::GrayscaleAlpha => 4,
+            png::ColorType::Rgba => 6,
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(color_byte);
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+
+        fn crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &byte in chunk_type.iter().chain(data.iter()) {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc32(chunk_type, data).to_be_bytes());
+        }
+
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        push_chunk(&mut out, b"IDAT", &[]);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn rejects_grayscale_png_whose_rgba_expansion_exceeds_96_mib() {
+        // 5000 x 5040 = 25,200,000 pixels: 1 Bpp grayscale is only ~24 MiB,
+        // well below 96 MiB raw, but 4 Bpp RGBA expands to 100.8 MiB (> 96 MiB).
+        let png = build_png_with_header(5000, 5040, png::ColorType::Grayscale);
+        let error = decode_png_to_rgba(&png).unwrap_err();
+        assert_eq!(error.code, crate::error::codes::IMAGE_TOO_LARGE);
+    }
+
+    #[test]
+    fn in_place_png_frame_to_rgba_converts_all_color_types_accurately() {
+        let gray = png_frame_to_rgba(vec![10, 200], 2, png::ColorType::Grayscale).unwrap();
+        assert_eq!(gray, vec![10, 10, 10, 255, 200, 200, 200, 255]);
+
+        let ga =
+            png_frame_to_rgba(vec![50, 128, 90, 255], 4, png::ColorType::GrayscaleAlpha).unwrap();
+        assert_eq!(ga, vec![50, 50, 50, 128, 90, 90, 90, 255]);
+
+        let rgb = png_frame_to_rgba(vec![1, 2, 3, 4, 5, 6], 6, png::ColorType::Rgb).unwrap();
+        assert_eq!(rgb, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+        let rgba = png_frame_to_rgba(vec![7, 8, 9, 10, 99, 99], 4, png::ColorType::Rgba).unwrap();
+        assert_eq!(rgba, vec![7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn png_decode_semaphore_limits_concurrency_to_one_permit() {
+        assert_eq!(png_decode_semaphore().available_permits(), 1);
     }
 
     #[test]
