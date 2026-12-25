@@ -216,19 +216,9 @@ impl AgentRuntime {
 
     async fn finish_run_with_timeout(&self, run_id: &str, drain_timeout: Duration) {
         let removed = self.active_runs.lock().remove(run_id);
-        let pending_ids = self
-            .pending_documents
-            .lock()
-            .iter()
-            .filter_map(|(request_id, pending)| {
-                (pending.run_id == run_id).then_some(request_id.clone())
-            })
-            .collect::<Vec<_>>();
         {
             let mut pending = self.pending_documents.lock();
-            for request_id in pending_ids {
-                pending.remove(&request_id);
-            }
+            pending.retain(|_, command| command.run_id != run_id);
         }
         let Some(ActiveRun {
             control_tx,
@@ -263,39 +253,59 @@ impl AgentRuntime {
     }
 
     pub fn cancel_run(&self, run_id: &str, window: &WebviewWindow) -> AppResult<bool> {
+        self.cancel_run_with_emitter(run_id, window.label(), || {
+            window
+                .emit_to(
+                    window.label(),
+                    "lw:agent-cancel",
+                    json!({ "runId": run_id }),
+                )
+                .map_err(AppError::from)
+        })
+    }
+
+    fn cancel_run_with_emitter<F>(
+        &self,
+        run_id: &str,
+        window_label: &str,
+        emit_cancel: F,
+    ) -> AppResult<bool>
+    where
+        F: FnOnce() -> AppResult<()>,
+    {
         let run = self
             .active_runs
             .lock()
             .get(run_id)
             .map(|run| (run.window_label.clone(), run.cancellation.clone()));
-        let Some((window_label, cancellation)) = run else {
+        let Some((owner_label, cancellation)) = run else {
             return Ok(false);
         };
-        if window_label != window.label() {
+        if owner_label != window_label {
             return Err(AppError::denied(
                 "An Agent run can only be cancelled by its owning window",
             ));
         }
         cancellation.cancel();
 
-        let pending_ids = self
-            .pending_documents
-            .lock()
-            .iter()
-            .filter_map(|(request_id, pending)| {
-                (pending.run_id == run_id && pending.window_label == window.label())
-                    .then_some(request_id.clone())
-            })
-            .collect::<Vec<_>>();
-        let mut pending = self.pending_documents.lock();
-        for request_id in pending_ids {
-            if let Some(command) = pending.remove(&request_id) {
-                let _ = command.sender.send(Err(provider::cancelled_error()));
-            }
+        let pending = {
+            let mut commands = self.pending_documents.lock();
+            let request_ids = commands
+                .iter()
+                .filter_map(|(request_id, pending)| {
+                    (pending.run_id == run_id && pending.window_label == window_label)
+                        .then_some(request_id.clone())
+                })
+                .collect::<Vec<_>>();
+            request_ids
+                .into_iter()
+                .filter_map(|request_id| commands.remove(&request_id))
+                .collect::<Vec<_>>()
+        };
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
         }
-        window
-            .emit("lw:agent-cancel", json!({ "runId": run_id }))
-            .map_err(AppError::from)?;
+        emit_cancel()?;
         Ok(true)
     }
 
@@ -315,6 +325,7 @@ impl AgentRuntime {
         };
         for (_, run) in &removed_runs {
             run.cancellation.cancel();
+            run.forwarder.abort();
         }
 
         let removed_ids = removed_runs
@@ -415,7 +426,7 @@ impl AgentRuntime {
         self.emit_event_for_window(window.label(), event)
     }
 
-    fn emit_event_for_window(
+    pub(super) fn emit_event_for_window(
         &self,
         window_label: &str,
         event: &AgentCollaborationEvent,
@@ -481,6 +492,10 @@ struct DelegationCounters {
     /// tool calls while overwriting the response text, mixing numbers from
     /// several invocations with the last one's text (wps_06 E2).
     results: HashMap<String, Vec<AgentTaskResult>>,
+    /// Failed child delegations as `(agent_id, error_message)` pairs in
+    /// delegation order so `run-complete` reports them under `failures`
+    /// instead of misclassifying failed peers as `skipped`.
+    failures: Vec<(String, String)>,
 }
 
 /// Shared delegation context for one `run_agent_chat` invocation. `chain` is

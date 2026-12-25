@@ -30,15 +30,51 @@ pub(super) fn map_document_event_type(value: &str) -> Option<&'static str> {
     }
 }
 
+struct BoundedByteCounter {
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedByteCounter {
+    fn new(limit: usize) -> Self {
+        Self {
+            written: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.written.checked_add(buf.len()) {
+            Some(next) if next <= self.limit => {
+                self.written = next;
+                Ok(buf.len())
+            }
+            _ => {
+                self.exceeded = true;
+                Err(std::io::Error::other("json byte limit exceeded"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn ensure_json_size(value: &Value, maximum: usize, label: &str) -> AppResult<()> {
-    let size = serde_json::to_vec(value)?.len();
-    if size > maximum {
-        return Err(AppError::new(
+    let mut counter = BoundedByteCounter::new(maximum);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(()),
+        Err(_) if counter.exceeded => Err(AppError::new(
             crate::error::codes::RESPONSE_TOO_LARGE,
             format!("{label} exceeded the {maximum}-byte limit"),
-        ));
+        )),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 pub(super) fn truncate_chars(value: &str, maximum: usize) -> String {
@@ -275,5 +311,50 @@ mod tests {
             Some("document-operation-applied")
         );
         assert_eq!(map_document_event_type("unexpected"), None);
+    }
+
+    #[test]
+    fn ensure_json_size_accepts_exact_limit_and_rejects_one_byte_over() {
+        let value = json!({ "payload": "abcdefghij" });
+        let exact_size = serde_json::to_vec(&value).unwrap().len();
+
+        assert!(ensure_json_size(&value, exact_size, "Document result").is_ok());
+
+        let err = ensure_json_size(&value, exact_size - 1, "Document result")
+            .expect_err("payload 1 byte over limit should fail");
+        assert_eq!(err.code, crate::error::codes::RESPONSE_TOO_LARGE);
+        assert_eq!(
+            err.message,
+            format!("Document result exceeded the {}-byte limit", exact_size - 1)
+        );
+    }
+
+    #[test]
+    fn ensure_json_size_rejects_large_payload_without_full_serialization() {
+        let value = json!({ "data": "x".repeat(1024 * 1024) });
+        let err = ensure_json_size(&value, MAX_DOCUMENT_RESULT_BYTES, "Document result")
+            .expect_err("1 MiB payload should exceed 256 KiB limit");
+        assert_eq!(err.code, crate::error::codes::RESPONSE_TOO_LARGE);
+        assert_eq!(
+            err.message,
+            format!("Document result exceeded the {MAX_DOCUMENT_RESULT_BYTES}-byte limit")
+        );
+    }
+
+    #[test]
+    fn bounded_byte_counter_handles_non_exceeded_serialization_error() {
+        struct FailingSerialize;
+        impl serde::Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("intentional serialization error"))
+            }
+        }
+
+        let mut counter = BoundedByteCounter::new(1024);
+        let result = serde_json::to_writer(&mut counter, &FailingSerialize);
+        assert!(result.is_err());
+        assert!(!counter.exceeded);
+        let app_err: AppError = result.unwrap_err().into();
+        assert_eq!(app_err.code, crate::error::codes::INVALID_DATA);
     }
 }

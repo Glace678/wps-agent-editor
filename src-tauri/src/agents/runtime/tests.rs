@@ -36,8 +36,6 @@ async fn finish_run_drains_queued_events_and_terminal_frame_before_returning() {
     let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
     let delivered_clone = Arc::clone(&delivered);
     let channel = Channel::new(move |body| {
-        // Simulate IPC serialization/dispatch latency so an unawaited forwarder
-        // would still be in-flight when finish_run returns.
         std::thread::sleep(Duration::from_millis(5));
         delivered_clone.lock().push(decode_channel_event(body));
         Ok(())
@@ -125,14 +123,12 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
 
     let (run_id, _) = runtime.begin_run("run-burst", "main", channel).unwrap();
 
-    // Emit one initial control event to stall the forwarder inside `events.send`.
     let start = AgentCollaborationEvent::new(&run_id, "agent-start");
     runtime.emit_event_for_window("main", &start).unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
 
-    // Emit > 64 stream deltas while the consumer is stalled.
     let mut expected_stream = String::new();
     for index in 0..200 {
         let chunk = format!("t{index}-");
@@ -144,7 +140,6 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
         runtime.emit_event_for_window("main", &delta).unwrap();
     }
 
-    // Emit a control event after the burst: must succeed without EVENT_BACKPRESSURE.
     let mut message = AgentCollaborationEvent::new(&run_id, "agent-message");
     message.agent_id = Some("agent-1".to_owned());
     message.content = Some(expected_stream.clone());
@@ -152,7 +147,6 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
         .emit_event_for_window("main", &message)
         .expect("control event must not fail with EVENT_BACKPRESSURE after stream burst");
 
-    // Release the stalled consumer and await full drain.
     {
         let (lock, cvar) = &*gate;
         *lock.lock().unwrap() = true;
@@ -202,14 +196,12 @@ async fn stream_buffer_cap_bounds_memory_and_accounts_dropped_chars() {
 
     let (run_id, _) = runtime.begin_run("run-cap", "main", channel).unwrap();
 
-    // Stall the forwarder on the first event so subsequent stream deltas accumulate.
     let start = AgentCollaborationEvent::new(&run_id, "agent-start");
     runtime.emit_event_for_window("main", &start).unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
 
-    // Push 80 KiB of stream deltas (exceeding the 64 KiB cap by 16 KiB).
     let chunk = "a".repeat(1024);
     for _ in 0..80 {
         let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
@@ -234,7 +226,6 @@ async fn stream_buffer_cap_bounds_memory_and_accounts_dropped_chars() {
     assert_eq!(buffered, MAX_STREAM_BUFFER_BYTES);
     assert_eq!(dropped, 16 * 1024);
 
-    // Release the consumer and verify finish_run completes cleanly.
     {
         let (lock, cvar) = &*gate;
         *lock.lock().unwrap() = true;
@@ -251,6 +242,103 @@ async fn stream_buffer_cap_bounds_memory_and_accounts_dropped_chars() {
             .map(str::len),
         Some(MAX_STREAM_BUFFER_BYTES)
     );
+}
+
+#[tokio::test]
+async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = Arc::new(AgentRuntime::default());
+    let (run_id, cancellation) = runtime
+        .begin_run("run-cancel", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+
+    let (tx_target, rx_target) = oneshot::channel();
+    let (tx_other, mut rx_other) = oneshot::channel();
+    {
+        let mut pending = runtime.pending_documents.lock();
+        pending.insert(
+            "req-target".to_owned(),
+            PendingDocumentCommand {
+                run_id: run_id.clone(),
+                window_label: "main".to_owned(),
+                sender: tx_target,
+            },
+        );
+        pending.insert(
+            "req-other".to_owned(),
+            PendingDocumentCommand {
+                run_id: "run-other".to_owned(),
+                window_label: "main".to_owned(),
+                sender: tx_other,
+            },
+        );
+    }
+
+    let notify_lock_free = Arc::new(AtomicBool::new(false));
+    let runtime_for_notify = Arc::clone(&runtime);
+    let notify_flag = Arc::clone(&notify_lock_free);
+    let waiter = tokio::spawn(async move {
+        let result = rx_target
+            .await
+            .expect("oneshot should receive cancellation");
+        assert!(result.is_err());
+        notify_flag.store(
+            runtime_for_notify.pending_documents.try_lock().is_some(),
+            Ordering::SeqCst,
+        );
+    });
+
+    let mut emit_lock_free = false;
+    let cancelled = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            emit_lock_free = runtime.pending_documents.try_lock().is_some();
+            Ok(())
+        })
+        .unwrap();
+
+    waiter.await.unwrap();
+
+    assert!(cancelled);
+    assert!(cancellation.is_cancelled());
+    assert!(emit_lock_free);
+    assert!(notify_lock_free.load(Ordering::SeqCst));
+    assert!(runtime.pending_documents.lock().contains_key("req-other"));
+    assert!(!runtime.pending_documents.lock().contains_key("req-target"));
+    assert!(rx_other.try_recv().is_err());
+    runtime.finish_run(&run_id).await;
+}
+
+#[tokio::test]
+async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
+    let runtime = AgentRuntime::default();
+    let (run_id, cancellation) = runtime
+        .begin_run("run-window-cleanup", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    assert_eq!(runtime.cancel_window("main"), 1);
+    assert!(cancellation.is_cancelled());
+    assert!(runtime
+        .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
+        .is_ok());
+
+    // Hold an extra control_tx clone so the forwarder cannot observe disconnect
+    // and must be aborted by `finish_run_with_timeout`.
+    let _held_tx = runtime
+        .active_runs
+        .lock()
+        .get(&run_id)
+        .expect("run should exist")
+        .control_tx
+        .clone();
+    let started = std::time::Instant::now();
+    runtime
+        .finish_run_with_timeout(&run_id, Duration::from_millis(50))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(runtime
+        .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
+        .is_ok());
+    runtime.finish_run(&run_id).await;
 }
 
 fn test_agent(id: &str, name: &str) -> AgentConfig {
@@ -373,4 +461,143 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
     let mtime_changed = attachment_signature("main", &message, 8192, &[(100, 2_000_000)]);
     assert_ne!(initial, size_changed);
     assert_ne!(initial, mtime_changed);
+}
+
+#[test]
+fn directed_run_summary_partitions_results_failures_and_skipped() {
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let peer_fail = test_agent("peer-fail", "Peer Fail");
+    let peer_unused = test_agent("peer-unused", "Peer Unused");
+    let selected = vec![
+        director.clone(),
+        peer_ok.clone(),
+        peer_fail.clone(),
+        peer_unused.clone(),
+    ];
+
+    let root_result = AgentTaskResult::from_agent(
+        &director,
+        "inv-director".to_owned(),
+        "Final synthesis".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let ok_result = AgentTaskResult::from_agent(
+        &peer_ok,
+        "inv-peer-ok".to_owned(),
+        "Peer OK output".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+
+    let counters = Mutex::new(DelegationCounters::default());
+    {
+        let mut guard = counters.lock();
+        guard.delegations = 2;
+        guard
+            .results
+            .entry(peer_ok.id.clone())
+            .or_default()
+            .push(ok_result);
+        guard
+            .failures
+            .push((peer_fail.id.clone(), "provider timeout".to_owned()));
+    }
+
+    let (results, complete_json) =
+        finalize_directed_run_summary(&selected, &director.id, root_result, &counters).unwrap();
+    let result_ids: Vec<&str> = results
+        .iter()
+        .map(|result| result.agent_id.as_str())
+        .collect();
+    assert_eq!(result_ids, vec!["director", "peer-ok"]);
+
+    let payload: Value = serde_json::from_str(&complete_json).unwrap();
+    let payload_result_ids: Vec<&str> = payload["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_result_ids, vec!["director", "peer-ok"]);
+
+    let payload_failures = payload["failures"].as_array().unwrap();
+    assert_eq!(payload_failures.len(), 1);
+    assert_eq!(payload_failures[0]["agentId"], "peer-fail");
+    assert_eq!(payload_failures[0]["error"], "provider timeout");
+
+    let payload_skipped_ids: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped_ids, vec!["peer-unused"]);
+}
+
+#[tokio::test]
+async fn delegation_error_records_failure_and_emits_scoped_error_event() {
+    use tauri::ipc::InvokeResponseBody;
+
+    let runtime = AgentRuntime::default();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let channel = Channel::new(move |body| {
+        if let InvokeResponseBody::Json(serialized) = body {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&serialized) {
+                let _ = tx.send(parsed);
+            }
+        }
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-delegate-err", "main", channel)
+        .unwrap();
+    let target = test_agent("peer-fail", "Peer Fail");
+    let counters = Mutex::new(DelegationCounters::default());
+
+    let outcome = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &target,
+        &counters,
+        Err(AppError::new(codes::PROVIDER_ERROR, "upstream 502")),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        json!({ "success": false, "error": "upstream 502" })
+    );
+    assert_eq!(
+        counters.lock().failures,
+        vec![("peer-fail".to_owned(), "upstream 502".to_owned())]
+    );
+
+    let emitted = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for scoped error event")
+        .expect("channel closed before emitting error event");
+    assert_eq!(emitted["type"], "error");
+    assert_eq!(emitted["runId"], "run-delegate-err");
+    assert_eq!(emitted["windowLabel"], "main");
+    assert_eq!(emitted["agentId"], "peer-fail");
+    assert_eq!(emitted["agentName"], "Peer Fail");
+    assert_eq!(emitted["error"], "upstream 502");
+
+    // Cancelled errors propagate without recording a failure or emitting an error event.
+    let cancelled = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &target,
+        &counters,
+        Err(provider::cancelled_error()),
+    );
+    assert_eq!(cancelled.unwrap_err().code, "cancelled");
+    assert_eq!(counters.lock().failures.len(), 1);
+
+    runtime.finish_run(&run_id).await;
+    assert!(rx.try_recv().is_err());
 }
