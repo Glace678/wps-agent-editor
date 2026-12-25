@@ -1,6 +1,17 @@
 use super::*;
 
+const MAX_INITIAL_INFLATE_CAPACITY: u64 = 64 * 1024;
+
 impl<'a> Package<'a> {
+    /// Opens a PPTX ZIP package using lazy per-entry inflation.
+    ///
+    /// Security tradeoff: `Package::open` validates ZIP directory headers,
+    /// encryption flags, forward-slash naming, path traversal, case-insensitive
+    /// entry uniqueness, per-part `MAX_PART_BYTES`, and cumulative declared
+    /// `MAX_EXPANDED_BYTES` upfront via `by_index_raw`. CRC and full inflate
+    /// verification occur lazily when a part is accessed via `part()` /
+    /// `optional_part()`, while untouched entries are raw-copied verbatim by
+    /// `Package::finish`.
     pub(super) fn open(source: &'a [u8]) -> AppResult<Self> {
         if source.len() > MAX_ARCHIVE_BYTES {
             return Err(AppError::new(
@@ -14,11 +25,10 @@ impl<'a> Package<'a> {
                 "Presentation contains more than {MAX_ENTRIES} ZIP entries"
             )));
         }
-        let mut total = 0_u64;
+        let mut declared_total = 0_u64;
         let mut original = BTreeMap::new();
-        let mut folded_names = HashSet::with_capacity(archive.len());
         for index in 0..archive.len() {
-            let mut file = archive.by_index(index).map_err(zip_error)?;
+            let file = archive.by_index_raw(index).map_err(zip_error)?;
             if file.encrypted() {
                 return Err(invalid_presentation(
                     "Encrypted PPTX parts are not supported",
@@ -31,48 +41,40 @@ impl<'a> Package<'a> {
             }
             let name = file.name().to_owned();
             validate_part_name(&name)?;
-            if original.contains_key(&name) || !folded_names.insert(name.to_ascii_lowercase()) {
+            let folded = name.to_ascii_lowercase();
+            if original.contains_key(&folded) {
                 return Err(invalid_presentation(format!("Duplicate ZIP part: {name}")));
             }
-            if file.size() > MAX_PART_BYTES {
+            let declared_size = file.size();
+            if declared_size > MAX_PART_BYTES {
                 return Err(invalid_presentation(format!(
                     "ZIP part exceeds the 64 MiB limit: {name}"
                 )));
             }
-            let declared_size = file.size();
-            let mut bytes = Vec::with_capacity(declared_size as usize);
-            (&mut file)
-                .take(MAX_PART_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    invalid_presentation(format!("Cannot read ZIP part {name}: {error}"))
-                })?;
-            if bytes.len() as u64 > MAX_PART_BYTES {
-                return Err(invalid_presentation(format!(
-                    "ZIP part exceeds the 64 MiB limit while expanding: {name}"
-                )));
-            }
-            if bytes.len() as u64 != declared_size {
-                return Err(invalid_presentation(format!(
-                    "Expanded size does not match ZIP metadata for part: {name}"
-                )));
-            }
-            total = total
-                .checked_add(bytes.len() as u64)
+            declared_total = declared_total
+                .checked_add(declared_size)
                 .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
-            if total > MAX_EXPANDED_BYTES {
+            if declared_total > MAX_EXPANDED_BYTES {
                 return Err(invalid_presentation(
                     "Expanded presentation exceeds the 256 MiB limit",
                 ));
             }
-            original.insert(name, bytes);
+            original.insert(
+                folded,
+                OriginalEntry {
+                    name,
+                    index,
+                    declared_size,
+                    bytes: OnceCell::new(),
+                },
+            );
         }
         for required in [
             CONTENT_TYPES_PART,
             PRESENTATION_PART,
             PRESENTATION_RELS_PART,
         ] {
-            if !original.contains_key(required) {
+            if !original.contains_key(&required.to_ascii_lowercase()) {
                 return Err(invalid_presentation(format!(
                     "Required OOXML part is missing: {required}"
                 )));
@@ -80,6 +82,8 @@ impl<'a> Package<'a> {
         }
         Ok(Self {
             source,
+            archive: RefCell::new(Some(archive)),
+            inflated_bytes: Cell::new(0),
             original,
             replacements: BTreeMap::new(),
             additions: BTreeMap::new(),
@@ -87,78 +91,175 @@ impl<'a> Package<'a> {
         })
     }
 
+    fn load_original<'s>(&'s self, entry: &'s OriginalEntry) -> AppResult<&'s [u8]> {
+        if let Some(bytes) = entry.bytes.get() {
+            return Ok(bytes.as_slice());
+        }
+        let mut archive_guard = self.archive.borrow_mut();
+        let archive = archive_guard.as_mut().ok_or_else(|| {
+            invalid_presentation(format!("OOXML part archive is unavailable: {}", entry.name))
+        })?;
+        let mut file = archive.by_index(entry.index).map_err(zip_error)?;
+        let initial_capacity =
+            usize::try_from(entry.declared_size.min(MAX_INITIAL_INFLATE_CAPACITY))
+                .unwrap_or(MAX_INITIAL_INFLATE_CAPACITY as usize);
+        let mut bytes = Vec::with_capacity(initial_capacity);
+        (&mut file)
+            .take(MAX_PART_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                invalid_presentation(format!("Cannot read ZIP part {}: {error}", entry.name))
+            })?;
+        if bytes.len() as u64 > MAX_PART_BYTES {
+            return Err(invalid_presentation(format!(
+                "ZIP part exceeds the 64 MiB limit while expanding: {}",
+                entry.name
+            )));
+        }
+        if bytes.len() as u64 != entry.declared_size {
+            return Err(invalid_presentation(format!(
+                "Expanded size does not match ZIP metadata for part: {}",
+                entry.name
+            )));
+        }
+        let new_total = self
+            .inflated_bytes
+            .get()
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
+        if new_total > MAX_EXPANDED_BYTES {
+            return Err(invalid_presentation(
+                "Expanded presentation exceeds the 256 MiB limit",
+            ));
+        }
+        self.inflated_bytes.set(new_total);
+        Ok(entry.bytes.get_or_init(|| bytes).as_slice())
+    }
+
     pub(super) fn part(&self, name: &str) -> AppResult<&[u8]> {
-        if self.removals.contains(name) {
+        let key = name.to_ascii_lowercase();
+        if self.removals.contains(&key) {
             return Err(invalid_presentation(format!(
                 "OOXML part was removed: {name}"
             )));
         }
-        self.replacements
-            .get(name)
-            .or_else(|| self.additions.get(name))
-            .or_else(|| self.original.get(name))
-            .map(Vec::as_slice)
-            .ok_or_else(|| invalid_presentation(format!("OOXML part is missing: {name}")))
+        if let Some(bytes) = self.replacements.get(&key) {
+            return Ok(bytes.as_slice());
+        }
+        if let Some((_, bytes)) = self.additions.get(&key) {
+            return Ok(bytes.as_slice());
+        }
+        if let Some(entry) = self.original.get(&key) {
+            return self.load_original(entry);
+        }
+        Err(invalid_presentation(format!(
+            "OOXML part is missing: {name}"
+        )))
     }
 
     pub(super) fn optional_part(&self, name: &str) -> Option<&[u8]> {
-        if self.removals.contains(name) {
+        let key = name.to_ascii_lowercase();
+        if self.removals.contains(&key) {
             return None;
         }
-        self.replacements
-            .get(name)
-            .or_else(|| self.additions.get(name))
-            .or_else(|| self.original.get(name))
-            .map(Vec::as_slice)
+        if let Some(bytes) = self.replacements.get(&key) {
+            return Some(bytes.as_slice());
+        }
+        if let Some((_, bytes)) = self.additions.get(&key) {
+            return Some(bytes.as_slice());
+        }
+        self.original
+            .get(&key)
+            .and_then(|entry| self.load_original(entry).ok())
     }
 
     pub(super) fn contains(&self, name: &str) -> bool {
-        self.optional_part(name).is_some()
+        let key = name.to_ascii_lowercase();
+        !self.removals.contains(&key)
+            && (self.replacements.contains_key(&key)
+                || self.additions.contains_key(&key)
+                || self.original.contains_key(&key))
     }
 
     pub(super) fn contains_ignore_ascii_case(&self, name: &str) -> bool {
-        self.active_names()
-            .any(|existing| existing.eq_ignore_ascii_case(name))
+        self.contains(name)
     }
 
     pub(super) fn active_names(&self) -> impl Iterator<Item = &str> {
+        let removals = &self.removals;
         self.original
-            .keys()
-            .chain(self.additions.keys())
-            .filter(|name| !self.removals.contains(name.as_str()))
-            .map(String::as_str)
+            .iter()
+            .filter(move |(key, _)| !removals.contains(key.as_str()))
+            .map(|(_, entry)| entry.name.as_str())
+            .chain(
+                self.additions
+                    .iter()
+                    .filter(move |(key, _)| !removals.contains(key.as_str()))
+                    .map(|(_, (name, _))| name.as_str()),
+            )
     }
 
     pub(super) fn set_part(&mut self, name: String, data: Vec<u8>) {
-        self.removals.remove(&name);
-        if self.original.contains_key(&name) {
-            self.replacements.insert(name, data);
+        let key = name.to_ascii_lowercase();
+        self.removals.remove(&key);
+        if self.original.contains_key(&key) {
+            self.additions.remove(&key);
+            self.replacements.insert(key, data);
         } else {
-            self.additions.insert(name, data);
+            self.additions.insert(key, (name, data));
         }
     }
 
     pub(super) fn remove_part(&mut self, name: &str) {
-        self.replacements.remove(name);
-        self.additions.remove(name);
-        if self.original.contains_key(name) {
-            self.removals.insert(name.to_owned());
+        let key = name.to_ascii_lowercase();
+        self.replacements.remove(&key);
+        self.additions.remove(&key);
+        if self.original.contains_key(&key) {
+            self.removals.insert(key);
         }
+    }
+
+    fn part_len(&self, name: &str) -> AppResult<u64> {
+        let key = name.to_ascii_lowercase();
+        if self.removals.contains(&key) {
+            return Err(invalid_presentation(format!(
+                "OOXML part was removed: {name}"
+            )));
+        }
+        if let Some(bytes) = self.replacements.get(&key) {
+            return Ok(bytes.len() as u64);
+        }
+        if let Some((_, bytes)) = self.additions.get(&key) {
+            return Ok(bytes.len() as u64);
+        }
+        if let Some(entry) = self.original.get(&key) {
+            return Ok(entry
+                .bytes
+                .get()
+                .map_or(entry.declared_size, |bytes| bytes.len() as u64));
+        }
+        Err(invalid_presentation(format!(
+            "OOXML part is missing: {name}"
+        )))
     }
 
     pub(super) fn finish(mut self) -> AppResult<Vec<u8>> {
         self.validate_active_limits(MAX_ENTRIES, MAX_PART_BYTES, MAX_EXPANDED_BYTES)?;
 
-        let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
+        let mut source = match self.archive.into_inner() {
+            Some(archive) => archive,
+            None => ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?,
+        };
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(source.comment().to_vec().into_boxed_slice());
         for index in 0..source.len() {
-            let file = source.by_index(index).map_err(zip_error)?;
+            let file = source.by_index_raw(index).map_err(zip_error)?;
             let name = file.name().to_owned();
-            if self.removals.contains(&name) {
+            let key = name.to_ascii_lowercase();
+            if self.removals.contains(&key) {
                 continue;
             }
-            if let Some(data) = self.replacements.remove(&name) {
+            if let Some(data) = self.replacements.remove(&key) {
                 let permissions = file.unix_mode().unwrap_or(0o644);
                 drop(file);
                 writer
@@ -179,7 +280,7 @@ impl<'a> Package<'a> {
                 "Not every edited OOXML part was written",
             ));
         }
-        for (name, data) in self.additions {
+        for (_, (name, data)) in self.additions {
             writer
                 .start_file(
                     name,
@@ -227,7 +328,7 @@ impl<'a> Package<'a> {
                     "Edited presentation contains more than {max_entries} ZIP entries"
                 )));
             }
-            let size = self.part(name)?.len() as u64;
+            let size = self.part_len(name)?;
             if size > max_part_bytes {
                 return Err(invalid_presentation(format!(
                     "Edited ZIP part exceeds the {max_part_bytes}-byte limit: {name}"
@@ -243,5 +344,332 @@ impl<'a> Package<'a> {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_parts(parts: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        let mut original = BTreeMap::new();
+        let mut inflated = 0_u64;
+        for (index, (name, data)) in parts.into_iter().enumerate() {
+            let declared_size = data.len() as u64;
+            inflated += declared_size;
+            let cell = OnceCell::new();
+            let _ = cell.set(data);
+            original.insert(
+                name.to_ascii_lowercase(),
+                OriginalEntry {
+                    name,
+                    index,
+                    declared_size,
+                    bytes: cell,
+                },
+            );
+        }
+        Self {
+            source: &[],
+            archive: RefCell::new(None),
+            inflated_bytes: Cell::new(inflated),
+            original,
+            replacements: BTreeMap::new(),
+            additions: BTreeMap::new(),
+            removals: HashSet::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inflated(&self, name: &str) -> bool {
+        self.original
+            .get(&name.to_ascii_lowercase())
+            .is_some_and(|entry| entry.bytes.get().is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn minimal_slide_xml(title: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="{DRAWING_NS}" xmlns:r="{OFFICE_RELATIONSHIPS_NS}" xmlns:p="{PRESENTATION_NS}">
+  <p:cSld><p:spTree>
+    <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+    <p:grpSpPr/>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{title}</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+        )
+        .into_bytes()
+    }
+
+    fn valid_test_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        out
+    }
+
+    fn base_presentation_xml() -> &'static [u8] {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#
+    }
+
+    fn base_presentation_rels_xml() -> &'static [u8] {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#
+    }
+
+    #[test]
+    fn case_varied_package_and_content_types_lookups_succeed() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>"#;
+        let slide_xml = minimal_slide_xml("Hello");
+        let zip_bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("ppt/presentation.xml", base_presentation_xml()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("ppt/slides/slide1.xml", &slide_xml),
+        ]);
+
+        let mut package = Package::open(&zip_bytes).unwrap();
+        assert_eq!(package.part("PPT/Slides/Slide1.XML").unwrap(), slide_xml);
+        assert_eq!(
+            package.optional_part("PPT/SLIDES/SLIDE1.XML").unwrap(),
+            slide_xml
+        );
+
+        let parsed_types =
+            parse_content_types(package.part("[content_types].xml").unwrap()).unwrap();
+        assert_eq!(
+            parsed_types.for_part("/PPT/SLIDES/SLIDE1.XML"),
+            Some(SLIDE_CONTENT_TYPE)
+        );
+        assert_eq!(
+            parsed_types.for_part("PPT/SLIDES/SLIDE1.XML"),
+            Some(SLIDE_CONTENT_TYPE)
+        );
+
+        let updated_slide = minimal_slide_xml("Updated");
+        package.set_part("PPT/Slides/Slide1.XML".to_owned(), updated_slide.clone());
+        let saved = package.finish().unwrap();
+
+        let mut archive = ZipArchive::new(Cursor::new(&saved)).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_owned())
+            .collect();
+        // Canonical entry name is preserved without creating a duplicate.
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case("ppt/slides/slide1.xml"))
+                .count(),
+            1
+        );
+        assert!(names.contains(&"ppt/slides/slide1.xml".to_owned()));
+        let mut read_back = Vec::new();
+        archive
+            .by_name("ppt/slides/slide1.xml")
+            .unwrap()
+            .read_to_end(&mut read_back)
+            .unwrap();
+        assert_eq!(read_back, updated_slide);
+    }
+
+    #[test]
+    fn case_mismatch_metafile_replacement_rewrites_rel_and_preserves_image() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/media/image2.EMF" ContentType="image/x-emf"/>
+</Types>"#;
+        let slide_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image2.emf"/>
+</Relationships>"#;
+        let slide_xml = minimal_slide_xml("Metafile Slide");
+        let zip_bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("ppt/presentation.xml", base_presentation_xml()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+            ("ppt/media/image2.EMF", b"fake-emf-payload"),
+        ]);
+
+        let extracted = extract_legacy_presentation_metafiles(&zip_bytes).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].package_path, "ppt/media/image2.EMF");
+
+        let png_bytes = valid_test_png();
+        let converted = BTreeMap::from([("ppt/media/image2.EMF".to_owned(), png_bytes.clone())]);
+        let (output, count) =
+            replace_legacy_presentation_metafiles(&zip_bytes, &converted).unwrap();
+        assert_eq!(count, 1);
+
+        let reopened = Package::open(&output).unwrap();
+        assert!(!reopened.contains("ppt/media/image2.EMF"));
+        assert!(!reopened.contains("ppt/media/image2.emf"));
+        assert_eq!(reopened.part("ppt/media/image2.png").unwrap(), png_bytes);
+
+        let rewritten_rels =
+            parse_relationships(reopened.part("ppt/slides/_rels/slide1.xml.rels").unwrap())
+                .unwrap();
+        assert_eq!(rewritten_rels.len(), 1);
+        assert_eq!(rewritten_rels[0].id, "rIdImage");
+        assert_eq!(rewritten_rels[0].target, "../media/image2.png");
+
+        let rewritten_types =
+            parse_content_types(reopened.part("[Content_Types].xml").unwrap()).unwrap();
+        assert_eq!(rewritten_types.for_part("ppt/media/image2.EMF"), None);
+        assert_eq!(
+            rewritten_types.for_part("/PPT/MEDIA/IMAGE2.PNG"),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn lazy_inflation_never_inflates_untouched_media_during_slide_edit() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="bin" ContentType="application/octet-stream"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>"#;
+        let slide_xml = minimal_slide_xml("Before");
+        let large_media = vec![0xA5_u8; 2 * 1024 * 1024];
+        let zip_bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("ppt/presentation.xml", base_presentation_xml()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("ppt/media/large_video.bin", &large_media),
+        ]);
+
+        let mut package = Package::open(&zip_bytes).unwrap();
+        assert!(!package.is_inflated("ppt/media/large_video.bin"));
+        assert!(!package.is_inflated("ppt/slides/slide1.xml"));
+
+        let order = slide_order(&package).unwrap();
+        assert_eq!(order, vec!["ppt/slides/slide1.xml"]);
+        assert!(package.is_inflated("ppt/slides/slide1.xml"));
+        assert!(!package.is_inflated("ppt/media/large_video.bin"));
+
+        let edited = update_slide_text(package.part(&order[0]).unwrap(), "After", "").unwrap();
+        package.set_part(order[0].clone(), edited);
+        package
+            .validate_active_limits(MAX_ENTRIES, MAX_PART_BYTES, MAX_EXPANDED_BYTES)
+            .unwrap();
+        assert!(
+            !package.is_inflated("ppt/media/large_video.bin"),
+            "untouched media entry must remain un-inflated through edit and validation"
+        );
+
+        let saved = package.finish().unwrap();
+        let reopened = Package::open(&saved).unwrap();
+        assert_eq!(
+            reopened.part("ppt/media/large_video.bin").unwrap(),
+            large_media
+        );
+        assert_eq!(
+            inspect_slide(&reopened, "ppt/slides/slide1.xml")
+                .unwrap()
+                .title,
+            "After"
+        );
+    }
+
+    #[test]
+    fn forged_declared_size_fails_cleanly_without_oversized_allocation() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="bin" ContentType="application/octet-stream"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+</Types>"#;
+        let payload = b"0123456789";
+        let mut zip_bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("ppt/presentation.xml", base_presentation_xml()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("ppt/media/forged.bin", payload),
+        ]);
+
+        // Forge uncompressed_size to 60 MiB (under MAX_PART_BYTES = 64 MiB) in both
+        // the Local File Header (offset +22) and Central Directory File Header (offset +24).
+        let target_name = b"ppt/media/forged.bin";
+        let forged_size: u32 = 60 * 1024 * 1024;
+        let forged_le = forged_size.to_le_bytes();
+        let mut patched_lfh = 0_usize;
+        let mut patched_cdfh = 0_usize;
+        for i in 0..zip_bytes.len().saturating_sub(46 + target_name.len()) {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04"
+                && zip_bytes.get(i + 30..i + 30 + target_name.len()) == Some(target_name)
+            {
+                zip_bytes[i + 22..i + 26].copy_from_slice(&forged_le);
+                patched_lfh += 1;
+            } else if &zip_bytes[i..i + 4] == b"PK\x01\x02"
+                && zip_bytes.get(i + 46..i + 46 + target_name.len()) == Some(target_name)
+            {
+                zip_bytes[i + 24..i + 28].copy_from_slice(&forged_le);
+                patched_cdfh += 1;
+            }
+        }
+        assert_eq!(patched_lfh, 1);
+        assert_eq!(patched_cdfh, 1);
+
+        let package = Package::open(&zip_bytes).unwrap();
+        let entry = package.original.get("ppt/media/forged.bin").unwrap();
+        assert_eq!(entry.declared_size, u64::from(forged_size));
+        assert!(entry.bytes.get().is_none());
+
+        let err = package.part("ppt/media/forged.bin").unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(entry.bytes.get().is_none());
     }
 }

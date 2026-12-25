@@ -27,6 +27,7 @@ use quick_xml::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     io::{Cursor, Read, Write},
     path::{Component, Path},
@@ -224,11 +225,24 @@ struct ShapeInfo {
     has_text_body: bool,
 }
 
+struct OriginalEntry {
+    name: String,
+    index: usize,
+    declared_size: u64,
+    bytes: OnceCell<Vec<u8>>,
+}
+
 struct Package<'a> {
     source: &'a [u8],
-    original: BTreeMap<String, Vec<u8>>,
+    archive: RefCell<Option<ZipArchive<Cursor<&'a [u8]>>>>,
+    inflated_bytes: Cell<u64>,
+    /// Keyed by ASCII-lowercase part name; each entry preserves its canonical ZIP name.
+    original: BTreeMap<String, OriginalEntry>,
+    /// Keyed by ASCII-lowercase part name; canonical ZIP name is preserved in `original`.
     replacements: BTreeMap<String, Vec<u8>>,
-    additions: BTreeMap<String, Vec<u8>>,
+    /// Keyed by ASCII-lowercase part name -> `(canonical_name, bytes)`.
+    additions: BTreeMap<String, (String, Vec<u8>)>,
+    /// Keyed by ASCII-lowercase part name.
     removals: HashSet<String>,
 }
 
@@ -552,10 +566,16 @@ pub(crate) fn replace_legacy_presentation_metafiles(
     }
 
     let mut package = Package::open(source)?;
-    let mut path_updates = BTreeMap::<String, String>::new();
+    // Keyed by ASCII-lowercase normalized part path -> (canonical source path, target PNG path)
+    // so relationship targets with differing ASCII case still resolve to the converted PNG.
+    let mut path_updates = BTreeMap::<String, (String, String)>::new();
     let mut allocated = HashSet::new();
     for (source_path, png) in converted {
         if !is_legacy_metafile_path(source_path) || !package.contains(source_path) {
+            continue;
+        }
+        let folded_source = source_path.to_ascii_lowercase();
+        if path_updates.contains_key(&folded_source) {
             continue;
         }
         if png.len() as u64 > MAX_PART_BYTES {
@@ -572,7 +592,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
         validate_rasterized_png(source_path, png)?;
         let target_path = allocate_normalized_media_path(&package, source_path, &allocated)?;
         allocated.insert(target_path.clone());
-        path_updates.insert(source_path.clone(), target_path);
+        path_updates.insert(folded_source, (source_path.clone(), target_path));
     }
     if path_updates.is_empty() {
         return Ok((source.to_vec(), 0));
@@ -580,7 +600,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
 
     let relationship_parts = package
         .active_names()
-        .filter(|name| name.ends_with(".rels"))
+        .filter(|name| name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".rels"))
         .map(str::to_owned)
         .collect::<Vec<_>>();
     for relationship_part in relationship_parts {
@@ -600,7 +620,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
                 continue;
             }
             let resolved = resolve_relationship_target(&owner, &relationship.target)?;
-            let Some(target_path) = path_updates.get(&resolved) else {
+            let Some((_, target_path)) = path_updates.get(&resolved.to_ascii_lowercase()) else {
                 continue;
             };
             let target = if relationship.target.starts_with('/') {
@@ -618,11 +638,13 @@ pub(crate) fn replace_legacy_presentation_metafiles(
         }
     }
 
-    let removed_parts = path_updates.keys().cloned().collect::<Vec<_>>();
+    let removed_parts = path_updates
+        .values()
+        .map(|(source_path, _)| source_path.clone())
+        .collect::<Vec<_>>();
     let added_parts = path_updates
         .values()
-        .cloned()
-        .map(|path| (path, "image/png".to_owned()))
+        .map(|(_, target_path)| (target_path.clone(), "image/png".to_owned()))
         .collect::<Vec<_>>();
     let content_types = package.part(CONTENT_TYPES_PART)?.to_vec();
     package.set_part(
@@ -630,7 +652,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
         modify_content_types(&content_types, &removed_parts, &added_parts)?,
     );
 
-    for (source_path, target_path) in &path_updates {
+    for (source_path, target_path) in path_updates.values() {
         package.set_part(
             target_path.clone(),
             converted
@@ -740,13 +762,23 @@ fn validate_part_name(name: &str) -> AppResult<()> {
 
 impl ContentTypes {
     fn for_part(&self, part: &str) -> Option<&str> {
-        self.overrides.get(part).map(String::as_str).or_else(|| {
-            Path::new(part)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .and_then(|extension| self.defaults.get(&extension.to_ascii_lowercase()))
-                .map(String::as_str)
-        })
+        let normalized = part.trim_start_matches('/');
+        self.overrides
+            .get(normalized)
+            .or_else(|| {
+                self.overrides
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(normalized))
+                    .map(|(_, value)| value)
+            })
+            .map(String::as_str)
+            .or_else(|| {
+                Path::new(part)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .and_then(|extension| self.defaults.get(&extension.to_ascii_lowercase()))
+                    .map(String::as_str)
+            })
     }
 }
 
