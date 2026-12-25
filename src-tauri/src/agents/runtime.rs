@@ -57,6 +57,10 @@ use events::*;
 /// consume them; beyond this depth they are dropped (counted on the run)
 /// rather than growing the host's memory without bound (wps_02 D-6).
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+/// Maximum time `finish_run_and_drain` waits for a run's event forwarder task
+/// to flush buffered frames onto the IPC Channel before aborting it so a
+/// stalled or closed renderer cannot block IPC teardown.
+const EVENT_FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_MESSAGES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 128 * 1024;
 const MAX_REQUEST_CHARS: usize = 512 * 1024;
@@ -161,6 +165,7 @@ struct AttachmentSession {
 #[derive(Default)]
 pub struct AgentRuntime {
     active_runs: Mutex<HashMap<String, ActiveRun>>,
+    forwarders: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
     attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
     /// Per-document serialization for tool execution (wps_06 C3). Document
@@ -186,7 +191,7 @@ impl AgentRuntime {
             ));
         }
         let (outbound, receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
-        spawn_event_forwarder(events, receiver);
+        let forwarder = spawn_event_forwarder(events, receiver);
         runs.insert(
             run_id.clone(),
             ActiveRun {
@@ -196,11 +201,15 @@ impl AgentRuntime {
                 dropped_stream_chars: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
         );
+        self.forwarders.lock().insert(run_id.clone(), forwarder);
         Ok((run_id, cancellation))
     }
 
-    pub fn finish_run(&self, run_id: &str) {
+    fn remove_run_state(&self, run_id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        // Drop `ActiveRun` (and its `outbound` sender) before returning so the
+        // forwarder observes channel closure and drains buffered tail frames.
         self.active_runs.lock().remove(run_id);
+        let forwarder = self.forwarders.lock().remove(run_id);
         let pending_ids = self
             .pending_documents
             .lock()
@@ -212,6 +221,35 @@ impl AgentRuntime {
         let mut pending = self.pending_documents.lock();
         for request_id in pending_ids {
             pending.remove(&request_id);
+        }
+        forwarder
+    }
+
+    pub fn finish_run(&self, run_id: &str) {
+        let _ = self.remove_run_state(run_id);
+    }
+
+    pub async fn finish_run_and_drain(&self, run_id: &str) {
+        self.finish_run_and_drain_with_timeout(run_id, EVENT_FORWARDER_DRAIN_TIMEOUT)
+            .await;
+    }
+
+    async fn finish_run_and_drain_with_timeout(&self, run_id: &str, timeout: Duration) {
+        let Some(mut forwarder) = self.remove_run_state(run_id) else {
+            return;
+        };
+        match tokio::time::timeout(timeout, &mut forwarder).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                log::warn!("Agent event forwarder for run {run_id} exited abnormally: {error}");
+            }
+            Err(_) => {
+                forwarder.abort();
+                log::warn!(
+                    "Timed out waiting {}ms for agent event forwarder to drain for run {run_id}; aborting",
+                    timeout.as_millis()
+                );
+            }
         }
     }
 
@@ -264,6 +302,14 @@ impl AgentRuntime {
         };
         for (_, run) in &removed_runs {
             run.cancellation.cancel();
+        }
+        {
+            let mut forwarders = self.forwarders.lock();
+            for (run_id, _) in &removed_runs {
+                if let Some(handle) = forwarders.remove(run_id) {
+                    handle.abort();
+                }
+            }
         }
 
         let removed_ids = removed_runs

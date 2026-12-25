@@ -19,6 +19,122 @@ async fn active_run_ids_are_unique_until_finished() {
     assert!(runtime.begin_run("run-1", "main", channel()).is_ok());
 }
 
+#[tokio::test]
+async fn finish_run_and_drain_flushes_terminal_events_before_returning() {
+    use tauri::ipc::InvokeResponseBody;
+
+    let runtime = AgentRuntime::default();
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_for_channel = Arc::clone(&received);
+    let channel = Channel::new(move |body| {
+        if let InvokeResponseBody::Json(payload) = body {
+            let parsed: Value = serde_json::from_str(&payload).unwrap();
+            if let Some(event_type) = parsed.get("type").and_then(Value::as_str) {
+                received_for_channel.lock().push(event_type.to_owned());
+            }
+        }
+        Ok(())
+    });
+
+    let (run_id, _) = runtime.begin_run("run-drain", "main", channel).unwrap();
+    {
+        let runs = runtime.active_runs.lock();
+        let run = runs.get(&run_id).expect("active run should exist");
+        let mut stream = AgentCollaborationEvent::new(&run_id, "agent-stream");
+        stream.agent_id = Some("agent-1".to_owned());
+        stream.content = Some("partial".to_owned());
+        run.outbound.try_send(stream).unwrap();
+
+        let mut complete = AgentCollaborationEvent::new(&run_id, "agent-complete");
+        complete.agent_id = Some("agent-1".to_owned());
+        run.outbound.try_send(complete).unwrap();
+    }
+
+    runtime.finish_run_and_drain(&run_id).await;
+
+    assert_eq!(
+        received.lock().as_slice(),
+        &["agent-stream".to_owned(), "agent-complete".to_owned()]
+    );
+    assert!(runtime.forwarders.lock().get(&run_id).is_none());
+    assert!(runtime
+        .begin_run("run-drain", "main", Channel::new(|_| Ok(())))
+        .is_ok());
+    runtime.finish_run("run-drain");
+}
+
+#[tokio::test]
+async fn finish_run_and_drain_aborts_stalled_forwarder_after_timeout_and_releases_run_id() {
+    use std::time::Instant;
+
+    let runtime = AgentRuntime::default();
+    let (run_id, _) = runtime
+        .begin_run("run-timeout", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    // Hold an extra sender clone so the forwarder's receiver never observes
+    // closure and stays blocked until the drain timeout aborts it.
+    let _stalled_sender = runtime
+        .active_runs
+        .lock()
+        .get(&run_id)
+        .expect("active run should exist")
+        .outbound
+        .clone();
+
+    let started = Instant::now();
+    runtime
+        .finish_run_and_drain_with_timeout(&run_id, Duration::from_millis(50))
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "finish_run_and_drain should abort stalled forwarder promptly, took {elapsed:?}"
+    );
+    assert!(runtime.forwarders.lock().get(&run_id).is_none());
+    assert!(runtime
+        .begin_run("run-timeout", "main", Channel::new(|_| Ok(())))
+        .is_ok());
+    runtime.finish_run("run-timeout");
+}
+
+#[tokio::test]
+async fn finish_run_and_drain_handles_closed_channel_and_cancel_window_cleans_forwarders() {
+    use std::time::Instant;
+
+    let runtime = AgentRuntime::default();
+    let closed_channel = Channel::new(|_| {
+        Err(tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "renderer closed",
+        )))
+    });
+    let (run_id, _) = runtime
+        .begin_run("run-closed-channel", "main", closed_channel)
+        .unwrap();
+    {
+        let runs = runtime.active_runs.lock();
+        let run = runs.get(&run_id).expect("active run should exist");
+        run.outbound
+            .try_send(AgentCollaborationEvent::new(&run_id, "agent-complete"))
+            .unwrap();
+    }
+
+    let started = Instant::now();
+    runtime
+        .finish_run_and_drain_with_timeout(&run_id, Duration::from_secs(2))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "closed channel should allow forwarder to exit without waiting for timeout"
+    );
+    assert!(runtime
+        .begin_run("run-closed-channel", "main", Channel::new(|_| Ok(())))
+        .is_ok());
+    assert_eq!(runtime.cancel_window("main"), 1);
+    assert!(runtime.forwarders.lock().is_empty());
+}
+
 fn test_agent(id: &str, name: &str) -> AgentConfig {
     AgentConfig {
         id: id.to_owned(),

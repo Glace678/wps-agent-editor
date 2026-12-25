@@ -118,7 +118,7 @@ pub async fn agents_chat(
         .unwrap_or(&agent.id)
         .trim();
     if let Err(error) = validate_conversation_id(conversation_id) {
-        state.agent_runtime.finish_run(&run_id);
+        state.agent_runtime.finish_run_and_drain(&run_id).await;
         return Err(error);
     }
     let result = run_agent_chat(
@@ -146,7 +146,7 @@ pub async fn agents_chat(
             let _ = state.agent_runtime.emit_error(&window, &run_id, error);
         }
     }
-    state.agent_runtime.finish_run(&run_id);
+    state.agent_runtime.finish_run_and_drain(&run_id).await;
     result
 }
 
@@ -181,7 +181,7 @@ pub async fn agents_run_task(
             let _ = state.agent_runtime.emit_error(&window, &run_id, error);
         }
     }
-    state.agent_runtime.finish_run(&run_id);
+    state.agent_runtime.finish_run_and_drain(&run_id).await;
     result
 }
 

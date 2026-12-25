@@ -59,7 +59,7 @@ pub(super) fn truncate_chars(value: &str, maximum: usize) -> String {
 pub(super) fn spawn_event_forwarder(
     events: Channel<AgentCollaborationEvent>,
     mut receiver: mpsc::Receiver<AgentCollaborationEvent>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(first) = receiver.recv().await {
             let mut current = first;
@@ -97,7 +97,7 @@ pub(super) fn spawn_event_forwarder(
                 return;
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
