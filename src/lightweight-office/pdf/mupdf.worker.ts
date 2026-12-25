@@ -329,12 +329,13 @@ async function runNextStep(): Promise<void> {
   }
   try {
     const response = await handleRequest(request)
+    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
     postResponse({
       requestId: request.requestId,
       documentId: request.documentId,
       ok: true,
       result: response.result,
-      telemetry: collectWorkerTelemetry(),
+      ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
     }, response.transfer)
   } catch (error) {
     postError(
