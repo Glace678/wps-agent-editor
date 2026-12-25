@@ -764,12 +764,247 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyRunGenerationAcrossTabBounce(): Promise<void> {
+  // R1: Switching Tab A -> Tab B -> reloaded Tab A must invalidate runs bound to the prior generation of Tab A.
+  documentBridge.setPlainText('Original Tab A', 'tab-a.txt', 'system')
+  documentBridge.beginRun('bounce-run', 'tab-a.txt')
+
+  const first = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'bounce-run',
+    search: 'Original',
+    replace: 'Edited',
+  }) as { success: boolean }
+  assert.equal(first.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Edited Tab A')
+
+  // User switches to Tab B and then back to a freshly reloaded Tab A.
+  documentBridge.setPlainText('Tab B content', 'tab-b.txt', 'system')
+  documentBridge.setPlainText('Reloaded Tab A', 'tab-a.txt', 'system')
+
+  const second = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'bounce-run',
+    search: 'Reloaded',
+    replace: 'StaleOverwrite',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(second.success, false)
+  assert.equal(second.stale, true)
+  assert.equal(second.error, 'STALE_DOCUMENT_TARGET')
+  assert.equal(documentBridge.getState().plainText, 'Reloaded Tab A')
+
+  documentBridge.endRun('bounce-run')
+  documentBridge.clear()
+}
+
+function createMultilineCodeAdapter(initial: string): {
+  adapter: CodeEditorAdapter
+  getValue: () => string
+  getEditCount: () => number
+  getCursor: () => { lineNumber: number; column: number }
+} {
+  let value = initial
+  let editCount = 0
+  let cursor = { lineNumber: 1, column: 1 }
+
+  const positionToOffset = (text: string, lineNumber: number, column: number): number => {
+    const lines = text.split('\n')
+    let offset = 0
+    for (let i = 0; i < lineNumber - 1 && i < lines.length; i++) {
+      offset += lines[i].length + 1
+    }
+    return offset + (column - 1)
+  }
+
+  const adapter: CodeEditorAdapter = {
+    getValue: () => value,
+    getPosition: () => ({ ...cursor }),
+    getLineCount: () => value.split('\n').length,
+    getLineMaxColumn: (lineNumber: number) => {
+      const lines = value.split('\n')
+      return (lines[lineNumber - 1]?.length ?? 0) + 1
+    },
+    executeEdits: (_source, nextEdits) => {
+      editCount += 1
+      // Apply edits in reverse document order so earlier offsets remain valid.
+      const ordered = [...nextEdits].sort((a, b) => {
+        if (b.range.startLineNumber !== a.range.startLineNumber) {
+          return b.range.startLineNumber - a.range.startLineNumber
+        }
+        return b.range.startColumn - a.range.startColumn
+      })
+      for (const edit of ordered) {
+        const start = positionToOffset(value, edit.range.startLineNumber, edit.range.startColumn)
+        const end = positionToOffset(value, edit.range.endLineNumber, edit.range.endColumn)
+        value = value.slice(0, start) + edit.text + value.slice(end)
+      }
+    },
+    setPosition: (position) => { cursor = { ...position } },
+    revealPositionInCenter: () => {},
+  }
+
+  return {
+    adapter,
+    getValue: () => value,
+    getEditCount: () => editCount,
+    getCursor: () => ({ ...cursor }),
+  }
+}
+
+async function verifyCodeRangeValidationAndUnmatchedReplace(): Promise<void> {
+  // R2: Reject out-of-bounds/inverted code coordinates with INVALID_RANGE and unmatched code replace with MATCH_NOT_FOUND.
+  const initial = 'line one\nline two'
+  const mock = createMultilineCodeAdapter(initial)
+  documentBridge.setPlainText(initial, 'ranges.ts', 'system')
+  documentBridge.setCodeEditor(mock.adapter, 'ranges.ts')
+
+  const oobLine = await documentBridge.execute({
+    action: 'insertCodeText',
+    line: 9999,
+    column: 1,
+    text: 'oops',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(oobLine.success, false)
+  assert.equal(oobLine.changed, false)
+  assert.equal(oobLine.error, 'INVALID_RANGE')
+
+  const zeroLine = await documentBridge.execute({
+    action: 'insertCodeText',
+    line: 0,
+    column: 1,
+    text: 'oops',
+  }) as { success: boolean; error?: string }
+  assert.equal(zeroLine.success, false)
+  assert.equal(zeroLine.error, 'INVALID_RANGE')
+
+  const oobCol = await documentBridge.execute({
+    action: 'insertCodeText',
+    line: 1,
+    column: 99,
+    text: 'oops',
+  }) as { success: boolean; error?: string }
+  assert.equal(oobCol.success, false)
+  assert.equal(oobCol.error, 'INVALID_RANGE')
+
+  const invertedLines = await documentBridge.execute({
+    action: 'deleteCodeRange',
+    line: 2,
+    column: 3,
+    endLine: 1,
+    endColumn: 2,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(invertedLines.success, false)
+  assert.equal(invertedLines.changed, false)
+  assert.equal(invertedLines.error, 'INVALID_RANGE')
+
+  const invertedCols = await documentBridge.execute({
+    action: 'replaceCodeRange',
+    line: 1,
+    column: 6,
+    endLine: 1,
+    endColumn: 2,
+    replace: 'X',
+  }) as { success: boolean; error?: string }
+  assert.equal(invertedCols.success, false)
+  assert.equal(invertedCols.error, 'INVALID_RANGE')
+
+  const unmatchedReplace = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'DOES_NOT_EXIST',
+    replace: 'NEW',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(unmatchedReplace.success, false)
+  assert.equal(unmatchedReplace.changed, false)
+  assert.equal(unmatchedReplace.error, 'MATCH_NOT_FOUND')
+
+  assert.equal(mock.getValue(), initial)
+  assert.equal(mock.getEditCount(), 0)
+  assert.equal(documentBridge.getState().revision, 0)
+
+  documentBridge.clear()
+}
+
+async function verifyBatchPreValidationAndRollback(): Promise<void> {
+  // R7a: Pre-validation rejects malformed batch before executing step 1 (invalid tool and missing search).
+  documentBridge.setPlainText('Alpha Beta Gamma', 'batch.txt', 'system')
+  const invalidToolBatch = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'Alpha', replace: 'MUTATED_ALPHA' } },
+      { tool: 'not_a_real_tool', args: {} },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; results?: unknown[] }
+  assert.equal(invalidToolBatch.success, false)
+  assert.equal(invalidToolBatch.changed, false)
+  assert.equal(invalidToolBatch.failedIndex, 1)
+  assert.deepEqual(invalidToolBatch.results, [])
+  assert.equal(documentBridge.getState().plainText, 'Alpha Beta Gamma')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  const missingSearchBatch = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'Alpha', replace: 'MUTATED_ALPHA' } },
+      { tool: 'replace_text', args: { replace: 'X' } },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; results?: unknown[] }
+  assert.equal(missingSearchBatch.success, false)
+  assert.equal(missingSearchBatch.changed, false)
+  assert.equal(missingSearchBatch.failedIndex, 1)
+  assert.deepEqual(missingSearchBatch.results, [])
+  assert.equal(documentBridge.getState().plainText, 'Alpha Beta Gamma')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  // R7b: Plain-text batch rolls back step 1 when step 2 fails at runtime.
+  const plainRollback = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'Alpha', replace: 'MUTATED_ALPHA' } },
+      { tool: 'replace_text', args: { search: 'NON_EXISTENT', replace: 'X' } },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+  assert.equal(plainRollback.success, false)
+  assert.equal(plainRollback.changed, false)
+  assert.equal(plainRollback.failedIndex, 1)
+  assert.equal(plainRollback.error, 'MATCH_NOT_FOUND')
+  assert.equal(documentBridge.getState().plainText, 'Alpha Beta Gamma')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  // R7c: Code editor batch rolls back step 1 when step 2 fails at runtime.
+  const initialCode = 'const a = 1\nconst b = 2'
+  const mock = createMultilineCodeAdapter(initialCode)
+  mock.adapter.setPosition({ lineNumber: 2, column: 3 })
+  documentBridge.setPlainText(initialCode, 'batch-code.ts', 'system')
+  documentBridge.setCodeEditor(mock.adapter, 'batch-code.ts')
+
+  const codeRollback = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'const a = 1', replace: 'const a = 999' } },
+      { tool: 'replace_text', args: { search: 'NO_SUCH_SYMBOL', replace: 'nope' } },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+  assert.equal(codeRollback.success, false)
+  assert.equal(codeRollback.changed, false)
+  assert.equal(codeRollback.failedIndex, 1)
+  assert.equal(codeRollback.error, 'MATCH_NOT_FOUND')
+  assert.equal(mock.getValue(), initialCode)
+  assert.equal(documentBridge.getState().plainText, initialCode)
+  assert.deepEqual(mock.getCursor(), { lineNumber: 2, column: 3 })
+  assert.equal(documentBridge.getState().revision, 0)
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
+  await verifyRunGenerationAcrossTabBounce()
+  await verifyCodeRangeValidationAndUnmatchedReplace()
+  await verifyBatchPreValidationAndRollback()
   console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
 }
 
