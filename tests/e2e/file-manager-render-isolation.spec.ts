@@ -125,7 +125,7 @@ async function installFileManagerTestEnv(page: Page, entryCount = 200): Promise<
 
     const recentFiles = Array.from({ length: count }, (_, i) => ({
       name: `recent-${String(i).padStart(3, '0')}.docx`,
-      path: `/mock/home/recent-${String(i).padStart(3, '0')}.docx`,
+      path: `/mock/workspace/recent-${String(i).padStart(3, '0')}.docx`,
       grantId: `recent-grant-${i}`,
       openedAt: 1_788_825_600_000 - i * 60_000,
     }))
@@ -153,28 +153,28 @@ async function installFileManagerTestEnv(page: Page, entryCount = 200): Promise<
       if (command === 'providers_get') return null
       if (command === 'providers_auth_status') return {}
       if (command === 'documents_list_fonts') return []
-      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_get_home') return { path: '/mock/workspace', grantId: 'home-grant' }
       if (command === 'files_list') {
-        const dir = typeof args?.dirPath === 'string' ? args.dirPath : '/mock/home'
+        const dir = typeof args?.dirPath === 'string' ? args.dirPath : '/mock/workspace'
         return makeEntries(dir)
       }
       if (command === 'files_search') {
         const query = typeof args?.query === 'string' ? args.query.toLowerCase() : ''
-        return makeEntries('/mock/home').filter((e) => !e.isDirectory && e.name.toLowerCase().includes(query)).slice(0, 10)
+        return makeEntries('/mock/workspace').filter((e) => !e.isDirectory && e.name.toLowerCase().includes(query)).slice(0, 10)
       }
       if (command === 'files_get_recent') return recentFiles
       if (command === 'files_session_load') {
         return {
-          mainDirectory: { path: '/mock/home', grantId: 'home-grant' },
-          currentDirectory: { path: '/mock/home', grantId: 'home-grant' },
-          recentDirectories: [{ path: '/mock/home', grantId: 'home-grant' }],
+          mainDirectory: { path: '/mock/workspace', grantId: 'home-grant' },
+          currentDirectory: { path: '/mock/workspace', grantId: 'home-grant' },
+          recentDirectories: [{ path: '/mock/workspace', grantId: 'home-grant' }],
           openFiles: [],
           activeFile: null,
         }
       }
       if (command === 'files_session_save') return null
       if (command === 'files_open') {
-        return { path: String(args?.filePath ?? '/mock/home/recent-000.docx'), grantId: 'open-grant', recent: recentFiles }
+        return { path: String(args?.filePath ?? '/mock/workspace/recent-000.docx'), grantId: 'open-grant', recent: recentFiles }
       }
       return { success: true }
     }
@@ -224,7 +224,7 @@ test('Invariant 1: typing in FileSearch triggers 0 commits in FileManager, FileT
   await expect(searchInput).toBeVisible()
   await searchInput.fill('document-02')
   // Wait for 300ms debounce + search result render
-  await expect(page.getByText('/mock/home/document-020.docx')).toBeVisible()
+  await expect(page.getByText('/mock/workspace/document-020.docx')).toBeVisible()
   await waitForSettle(page)
 
   const commits = await page.evaluate(() => window.__FM_GET_COMMITS__?.() ?? [])
@@ -265,9 +265,9 @@ test('Invariant 2: changing currentDir when searchQuery is empty triggers 0 setS
     })
 
     try {
-      useFileStore.getState().setCurrentDir('/mock/home/folder-000')
+      useFileStore.getState().setCurrentDir('/mock/workspace/folder-000')
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-      useFileStore.getState().setCurrentDir('/mock/home/folder-001')
+      useFileStore.getState().setCurrentDir('/mock/workspace/folder-001')
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
     } finally {
       unsubscribe()
