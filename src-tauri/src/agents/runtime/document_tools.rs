@@ -149,7 +149,8 @@ impl AgentRuntime {
             },
         );
 
-        if let Err(error) = window.emit(
+        if let Err(error) = window.emit_to(
+            window.label(),
             "lw:agent-command",
             json!({ "requestId": request_id, "command": command }),
         ) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { base64ToBytes, encodeWae1 } from '../src/platform/binary'
 import { desktopApi } from '../src/platform/desktop'
-import { configureTauriBindings } from '../src/platform/transport'
+import { configureTauriBindings, desktopTransport } from '../src/platform/transport'
 import { useAgentStore } from '../src/stores/agent.store'
 import { handleDebugEvent, useDebugStore } from '../src/stores/debug.store'
 import type { DesktopChannel, InvokeBody } from '../src/types/desktop-api'
@@ -195,7 +195,95 @@ async function main(): Promise<void> {
   ])
   agent.settleStreamingMessages(null, 'error')
   assert.equal(useAgentStore.getState().messages.peer[2]?.streamingRunId, undefined)
+
+  await verifyWindowScopedTransportListen()
   console.log('Desktop Channel lifecycle checks passed')
+}
+
+async function verifyWindowScopedTransportListen(): Promise<void> {
+  const globalTarget = globalThis as unknown as { window?: unknown }
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalTarget, 'window')
+  const previousWindow = globalTarget.window
+
+  const calls: Array<{ cmd: string; args: Record<string, unknown> }> = []
+  const callbacks = new Map<number, (message: unknown) => void>()
+  const unregistered: Array<{ event: string; eventId: number }> = []
+  let nextCallbackId = 1
+
+  try {
+    configureTauriBindings(undefined)
+    globalTarget.window = {
+      __TAURI_INTERNALS__: {
+        metadata: {
+          currentWindow: { label: 'document-42' },
+          currentWebview: { label: 'document-42' },
+        },
+        invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+          calls.push({ cmd, args })
+          if (cmd === 'plugin:event|listen') return 77
+          return undefined
+        },
+        transformCallback: (callback?: (message: unknown) => void) => {
+          const id = nextCallbackId++
+          if (callback) callbacks.set(id, callback)
+          return id
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          unregistered.push({ event, eventId })
+        },
+      },
+    }
+
+    const received: Array<{ ok: boolean }> = []
+    const unlisten = await desktopTransport.listen<{ ok: boolean }>(
+      'app:close-requested',
+      (payload) => received.push(payload),
+    )
+    assert.equal(calls[0]?.cmd, 'plugin:event|listen')
+    assert.deepEqual(
+      calls[0]?.args.target,
+      { kind: 'WebviewWindow', label: 'document-42' },
+      'Default Tauri transport listen must bind to the current WebviewWindow instead of global Any target',
+    )
+    const handlerId = calls[0]?.args.handler as number
+    callbacks.get(handlerId)?.({ event: 'app:close-requested', id: 77, payload: { ok: true } })
+    assert.deepEqual(received, [{ ok: true }])
+
+    await unlisten()
+    assert.deepEqual(unregistered, [{ event: 'app:close-requested', eventId: 77 }])
+    assert.equal(calls[1]?.cmd, 'plugin:event|unlisten')
+
+    // Verify configureTauriBindings override still takes precedence over default bindings.
+    const overrideEvents: string[] = []
+    let overrideUnlistened = false
+    configureTauriBindings({
+      invoke: async () => undefined as never,
+      listen: async <T>(event: string, handler: (message: { event: string; id: number; payload: T }) => void) => {
+        overrideEvents.push(event)
+        handler({ event, id: 1, payload: 'override-payload' as T })
+        return () => {
+          overrideUnlistened = true
+        }
+      },
+    })
+    const overrideReceived: string[] = []
+    const overrideUnlisten = await desktopTransport.listen<string>('app:quit-requested', (payload) => {
+      overrideReceived.push(payload)
+    })
+    assert.deepEqual(overrideEvents, ['app:quit-requested'])
+    assert.deepEqual(overrideReceived, ['override-payload'])
+    overrideUnlisten()
+    assert.equal(overrideUnlistened, true)
+  } finally {
+    configureTauriBindings(undefined)
+    if (hadWindow) {
+      globalTarget.window = previousWindow
+    } else {
+      delete globalTarget.window
+    }
+  }
 }
 
 main()

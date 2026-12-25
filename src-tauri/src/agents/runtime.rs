@@ -243,7 +243,11 @@ impl AgentRuntime {
             }
         }
         window
-            .emit("lw:agent-cancel", json!({ "runId": run_id }))
+            .emit_to(
+                window.label(),
+                "lw:agent-cancel",
+                json!({ "runId": run_id }),
+            )
             .map_err(AppError::from)?;
         Ok(true)
     }

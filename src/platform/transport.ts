@@ -1,5 +1,5 @@
 import { Channel as TauriChannel, invoke as tauriInvoke } from '@tauri-apps/api/core'
-import { listen as tauriListen } from '@tauri-apps/api/event'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import type {
   DesktopChannel,
   DesktopRuntime,
@@ -45,7 +45,7 @@ function bindings(): TauriBindings | undefined {
         options ? { headers: options.headers ?? {} } : undefined,
       ),
     listen: <T>(event: string, handler: (message: TauriEvent<T>) => void) =>
-      tauriListen<T>(event, handler),
+      getCurrentWebviewWindow().listen<T>(event, handler),
     channel: TauriChannel as unknown as TauriBindings['channel'],
   }
 }
