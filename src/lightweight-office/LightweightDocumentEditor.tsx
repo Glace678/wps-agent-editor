@@ -178,8 +178,6 @@ export function LightweightDocumentEditor() {
   const setIsDirty = useEditorStore((s) => s.setIsDirty)
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
-  const restoredOpenFiles = useFileSessionStore((state) => state.openFiles)
-  const restoredActiveFile = useFileSessionStore((state) => state.activeFile)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
@@ -203,21 +201,26 @@ export function LightweightDocumentEditor() {
   const switchTab = useCallback(
     (tabId: string) => {
       const tab = tabsRef.current.find((t) => t.id === tabId)
-      if (tab) setCurrentFile(tab.path, tab.name)
+      if (!tab) return
+      setCurrentFile(tab.path, tab.name)
+      const nextFile = useEditorStore.getState().currentFile
+      if (nextFile && sameDocumentPath(nextFile, tab.path)) {
+        activateTab(tab.id)
+      }
     },
-    [setCurrentFile],
+    [activateTab, setCurrentFile],
   )
 
   const switchTabByOffset = useCallback(
     (offset: 1 | -1) => {
       const list = tabsRef.current
       if (list.length === 0) return
-      const currentIndex = list.findIndex((tab) => tab.id === activeTabId)
+      const currentIndex = list.findIndex((tab) => tab.id === activeTabIdRef.current)
       const nextIndex = tabIndexByOffset(list.length, currentIndex, offset)
       const next = list[nextIndex]
       if (next) switchTab(next.id)
     },
-    [activeTabId, switchTab],
+    [switchTab],
   )
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -467,9 +470,9 @@ export function LightweightDocumentEditor() {
   }, [finishGuardPrompt])
 
   const closeActiveTab = useCallback(() => {
-    const id = activeTabId || tabsRef.current[0]?.id
+    const id = activeTabIdRef.current || tabsRef.current[0]?.id
     if (id) closeTab(id)
-  }, [activeTabId, closeTab])
+  }, [closeTab])
 
   const newDocument = useCallback(() => {
     void (async () => {
@@ -561,8 +564,9 @@ export function LightweightDocumentEditor() {
     if (!sessionHydrated || sessionRestoreAppliedRef.current) return
     sessionRestoreAppliedRef.current = true
 
+    const { openFiles, activeFile } = useFileSessionStore.getState()
     const currentPath = useEditorStore.getState().currentFile
-    const paths = [...restoredOpenFiles]
+    const paths = [...openFiles]
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
@@ -572,7 +576,7 @@ export function LightweightDocumentEditor() {
 
     const targetPath = currentPath
       ?? restoredTabs.find((tab) => (
-        restoredActiveFile && sameDocumentPath(tab.path, restoredActiveFile)
+        activeFile && sameDocumentPath(tab.path, activeFile)
       ))?.path
       ?? restoredTabs.at(-1)?.path
       ?? null
@@ -587,8 +591,6 @@ export function LightweightDocumentEditor() {
     setSessionReadyToPersist(true)
   }, [
     activateTab,
-    restoredActiveFile,
-    restoredOpenFiles,
     sessionHydrated,
     setCurrentFile,
   ])
@@ -602,11 +604,11 @@ export function LightweightDocumentEditor() {
         tabsRef.current = nextTabs
         setTabs(nextTabs)
         activateTab(newTab.id)
-      } else if (activeTabId !== existing.id) {
+      } else if (activeTabIdRef.current !== existing.id) {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile, activeTabId])
+  }, [activateTab, currentFile])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
