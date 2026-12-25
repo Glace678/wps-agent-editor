@@ -666,3 +666,150 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
     handle.join().unwrap();
     assert_eq!(result.text, "recovered");
 }
+
+#[test]
+fn ignores_null_error_fields_across_provider_payloads() {
+    let (openai_text, _, _) = parse_openai_events(vec![(
+        "message".to_owned(),
+        json!({
+            "error": null,
+            "choices": [{ "delta": { "content": "ok-openai" } }]
+        }),
+    )])
+    .unwrap();
+    assert_eq!(openai_text, "ok-openai");
+
+    let (anthropic_text, _) = parse_anthropic_events(vec![(
+        "content_block_delta".to_owned(),
+        json!({
+            "type": "content_block_delta",
+            "error": null,
+            "delta": { "type": "text_delta", "text": "ok-anthropic" }
+        }),
+    )])
+    .unwrap();
+    assert_eq!(anthropic_text, "ok-anthropic");
+
+    let (google_text, _) = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "error": null,
+            "candidates": [{ "content": { "parts": [{ "text": "ok-google" }] } }]
+        }),
+    )])
+    .unwrap();
+    assert_eq!(google_text, "ok-google");
+
+    let non_null_err = check_provider_error(&json!({ "error": "upstream failed" })).unwrap_err();
+    assert_eq!(non_null_err.code, "provider-error");
+    assert_eq!(non_null_err.message, "upstream failed");
+}
+
+#[test]
+fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
+    let (text, unmeasured) = parse_anthropic_events(vec![
+        (
+            "message_start".to_owned(),
+            json!({
+                "type": "message_start",
+                "message": { "usage": { "input_tokens": 42 } }
+            }),
+        ),
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "hello" }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "usage": { "output_tokens": 8 }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(text, "hello");
+    assert!(!unmeasured.measured);
+    assert_eq!(unmeasured.prompt_tokens, 42);
+    assert_eq!(unmeasured.cache_miss_tokens, 0);
+    assert_eq!(unmeasured.completion_tokens, 8);
+    assert_eq!(unmeasured.total_tokens, 50);
+    assert!((unmeasured.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    let (_, measured_later) = parse_anthropic_events(vec![
+        (
+            "message_start".to_owned(),
+            json!({
+                "type": "message_start",
+                "message": { "usage": { "input_tokens": 15 } }
+            }),
+        ),
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "world" }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "usage": {
+                    "cache_read_input_tokens": 60,
+                    "cache_creation_input_tokens": 25,
+                    "output_tokens": 10
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert!(measured_later.measured);
+    assert_eq!(measured_later.cache_miss_tokens, 15);
+    assert_eq!(measured_later.cache_read_tokens, 60);
+    assert_eq!(measured_later.cache_write_tokens, 25);
+    assert_eq!(measured_later.prompt_tokens, 100);
+    assert_eq!(measured_later.completion_tokens, 10);
+    assert_eq!(measured_later.total_tokens, 110);
+    assert!((measured_later.hit_rate - 0.6).abs() < 1e-9);
+}
+
+#[test]
+fn google_stream_merges_partial_usage_metadata_chunks() {
+    let (text, usage) = parse_google_events(vec![
+        (
+            "message".to_owned(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "Hel" }] } }],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "cachedContentTokenCount": 60,
+                    "thoughtsTokenCount": 20,
+                    "totalTokenCount": 120
+                }
+            }),
+        ),
+        (
+            "message".to_owned(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "lo" }] } }],
+                "usageMetadata": {
+                    "candidatesTokenCount": 30
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(text, "Hello");
+    assert!(usage.measured);
+    assert_eq!(usage.prompt_tokens, 100);
+    assert_eq!(usage.cache_read_tokens, 60);
+    assert_eq!(usage.cache_miss_tokens, 40);
+    assert_eq!(usage.completion_tokens, 30);
+    assert_eq!(usage.reasoning_tokens, 20);
+    assert_eq!(usage.total_tokens, 150);
+    assert!((usage.hit_rate - 0.6).abs() < 1e-9);
+}
