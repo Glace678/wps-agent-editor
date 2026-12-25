@@ -47,7 +47,12 @@ function loadTerminalDependencies() {
   return terminalDependencies
 }
 
-export function TerminalView({ active }: { active: boolean }) {
+export interface TerminalViewProps {
+  active: boolean
+  onRunningSessionsChange?: (hasRunningSessions: boolean) => void
+}
+
+export function TerminalView({ active, onRunningSessionsChange }: TerminalViewProps) {
   const { t } = useTranslation()
   const [sessions, setSessions] = useState<TerminalSessionView[]>([])
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
@@ -101,6 +106,14 @@ export function TerminalView({ active }: { active: boolean }) {
     setSessions((current) => [...current, session])
     setActiveSessionId(session.id)
   }, [])
+
+  useEffect(() => {
+    if (!onRunningSessionsChange || !initializedRef.current) return
+    const hasRunning = sessions.some(
+      (session) => session.status === 'starting' || session.status === 'running',
+    )
+    onRunningSessionsChange(hasRunning)
+  }, [onRunningSessionsChange, sessions])
 
   useEffect(() => {
     if (active && !initializedRef.current) createSession()
@@ -168,6 +181,7 @@ export function TerminalView({ active }: { active: boolean }) {
               if (runtimesRef.current.get(session.id)?.terminal !== terminal) return
               if (event.type === 'output' && event.text) terminal.write(event.text)
               if (event.type === 'exit') {
+                disposeRuntime(session.id)
                 setSessions((current) => current.map((item) => item.id === session.id
                   ? { ...item, status: 'exited' }
                   : item))

@@ -5,13 +5,22 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { APP_THEME_EVENT } from '@/lib/theme'
 import { fileHoverCardBoxShadow } from './file-hover-card-styles'
+import {
+  getSharedHoverCardThemeSnapshot,
+  subscribeSharedHoverCardTheme,
+} from './file-hover-card-theme'
 
 export { fileHoverCardBoxShadow } from './file-hover-card-styles'
+export {
+  getSharedHoverCardThemeSnapshot,
+  getSharedHoverCardThemeSubscriberCount,
+  subscribeSharedHoverCardTheme,
+} from './file-hover-card-theme'
 
 export interface FileHoverCardProps {
   /** 触发区域（通常是列表行按钮） */
@@ -36,10 +45,8 @@ interface Coords {
 const GAP = 10
 const VIEW_PAD = 8
 
-function readDocumentIsDark(): boolean {
-  return typeof document !== 'undefined'
-    && document.documentElement.classList.contains('dark')
-}
+// Theme sync uses a single shared MutationObserver + APP_THEME_EVENT store in
+// `./file-hover-card-theme` subscribed via `useSyncExternalStore`.
 
 /**
  * 文件/文件夹悬停信息卡（浏览列表、最近列表共用）。
@@ -68,7 +75,11 @@ export function FileHoverCard({
 
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<Coords | null>(null)
-  const [isDark, setIsDark] = useState(readDocumentIsDark)
+  const isDark = useSyncExternalStore(
+    subscribeSharedHoverCardTheme,
+    getSharedHoverCardThemeSnapshot,
+    () => false,
+  )
 
   const clearTimers = useCallback(() => {
     if (openTimer.current) {
@@ -172,19 +183,6 @@ export function FileHoverCard({
     setOpen(false)
     setCoords(null)
   }, [disabled, clearTimers])
-
-  // Keep outline color in sync with app theme (class on <html>).
-  useEffect(() => {
-    const sync = () => setIsDark(readDocumentIsDark())
-    sync()
-    window.addEventListener(APP_THEME_EVENT, sync)
-    const observer = new MutationObserver(sync)
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => {
-      window.removeEventListener(APP_THEME_EVENT, sync)
-      observer.disconnect()
-    }
-  }, [])
 
   const card =
     open &&

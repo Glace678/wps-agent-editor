@@ -47,12 +47,23 @@ function OutputView() {
 // Mount lazy TerminalView initially inactive and flip `active` on the next
 // commit so React 18 StrictMode's mount -> unmount -> remount cycle completes
 // with 0 sessions instead of spawning and killing a transient PTY session.
-function LazyTerminalHost({ active }: { active: boolean }) {
+function LazyTerminalHost({
+  active,
+  onRunningSessionsChange,
+}: {
+  active: boolean
+  onRunningSessionsChange: (hasRunningSessions: boolean) => void
+}) {
   const [mounted, setMounted] = useState(false)
   useEffect(() => {
     setMounted(true)
   }, [])
-  return <TerminalView active={mounted && active} />
+  return (
+    <TerminalView
+      active={mounted && active}
+      onRunningSessionsChange={onRunningSessionsChange}
+    />
+  )
 }
 
 export function BottomPanel() {
@@ -71,13 +82,23 @@ export function BottomPanel() {
   const [problemCount, setProblemCount] = useState(0)
   const [copyOutputFailed, setCopyOutputFailed] = useState(false)
   const [hasOpenedTerminal, setHasOpenedTerminal] = useState(() => open && tab === 'terminal')
+  const [hasRunningTerminalSessions, setHasRunningTerminalSessions] = useState(
+    () => open && tab === 'terminal',
+  )
   const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     if (open && tab === 'terminal') {
-      setHasOpenedTerminal(true)
+      if (!hasOpenedTerminal) {
+        setHasOpenedTerminal(true)
+        setHasRunningTerminalSessions(true)
+      }
+      return
     }
-  }, [open, tab])
+    if (hasOpenedTerminal && !hasRunningTerminalSessions) {
+      setHasOpenedTerminal(false)
+    }
+  }, [open, tab, hasOpenedTerminal, hasRunningTerminalSessions])
   const onResizeMove = useCallback((event: MouseEvent) => {
     const next = window.innerHeight - event.clientY
     // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
@@ -307,7 +328,10 @@ export function BottomPanel() {
           {hasOpenedTerminal && (
             <div className={tab === 'terminal' ? 'flex min-h-0 flex-1' : 'hidden'}>
               <Suspense fallback={<div className="flex-1" />}>
-                <LazyTerminalHost active={open && tab === 'terminal'} />
+                <LazyTerminalHost
+                  active={open && tab === 'terminal'}
+                  onRunningSessionsChange={setHasRunningTerminalSessions}
+                />
               </Suspense>
             </div>
           )}

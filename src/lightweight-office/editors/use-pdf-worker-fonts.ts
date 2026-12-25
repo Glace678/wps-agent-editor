@@ -1,5 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import { desktopApi } from '@/platform'
+import { PDF_FONT_CACHE_BUDGETS, resolveCacheBudget } from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
 import { findPdfCjkFallbackFont, hasCjkCharacters } from '../pdf/pdf-body-font'
 import { PDF_BASE_FONT } from '../pdf/pdf-messages'
@@ -7,11 +9,29 @@ import { fontDescriptor } from '../pdf/pdf-viewer-utils'
 import { createCachedFontReader, createWorkerFontTransfer } from '../pdf/worker-font-transfer'
 import { isChineseFontFamily, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 
-// Module-level bounded LRU (4 fonts / 64 MiB): eliminates repeated 10–24 MiB CJK
-// font IPC reads across PDF tab switches, reopens, and post-save reloads.
+// Module-level memory-tier-scaled LRU: eliminates repeated 10–24 MiB CJK
+// font IPC reads across PDF tab switches, reopens, and post-save reloads
+// while trimming idle entries and scaling down on low-RAM machines.
 const readCachedSystemFont = createCachedFontReader(id => desktopApi.documents.readFont(id), {
-  maxEntries: 4,
-  maxBytes: 64 * 1024 * 1024,
+  getBudget: () => resolveCacheBudget(PDF_FONT_CACHE_BUDGETS),
+})
+
+export function clearCachedSystemFonts(): void {
+  readCachedSystemFont.clear()
+}
+
+export function evictIdleCachedSystemFonts(maxAgeMs: number, now: number = Date.now()): number {
+  return readCachedSystemFont.evictIdle(maxAgeMs, now)
+}
+
+export function getCachedSystemFontStats(): { entries: number; bytes: number } {
+  return { entries: readCachedSystemFont.size, bytes: readCachedSystemFont.totalBytes }
+}
+
+registerCacheEvictionParticipant({
+  id: 'pdfWorkerFonts',
+  evictIdle: evictIdleCachedSystemFonts,
+  clear: clearCachedSystemFonts,
 })
 
 export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {

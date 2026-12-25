@@ -1,11 +1,22 @@
 import type { Sheet } from '@fortune-sheet/core'
+import {
+  resolveCacheBudget,
+  XLSX_WORKBOOK_CACHE_BUDGETS,
+} from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import type { FileBaselineStat } from './save-conflict'
 
-const MAX_CACHED_WORKBOOKS = 8
-const MAX_CACHE_BYTES = 30 * 1024 * 1024
-const MAX_SINGLE_WORKBOOK_BYTES = 15 * 1024 * 1024
 const ESTIMATED_BYTES_PER_CELL = 256
 const ESTIMATED_SHEET_BASE_BYTES = 4096
+
+function currentWorkbookCacheBudget() {
+  const budget = resolveCacheBudget(XLSX_WORKBOOK_CACHE_BUDGETS)
+  return {
+    maxWorkbooks: budget.maxEntries,
+    maxCacheBytes: budget.maxBytes,
+    maxSingleWorkbookBytes: budget.maxEntryBytes ?? budget.maxBytes,
+  }
+}
 
 interface CachedWorkbookEntry {
   size: number
@@ -13,6 +24,7 @@ interface CachedWorkbookEntry {
   sheets: Sheet[]
   fingerprint?: string
   estimatedBytes: number
+  lastAccessedAt: number
 }
 
 export interface CachedWorkbookHit {
@@ -61,10 +73,11 @@ function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
 }
 
 function evictOldestIfNeeded(incomingBytes: number): void {
+  const { maxWorkbooks, maxCacheBytes } = currentWorkbookCacheBudget()
   while (
     workbookCache.size > 0
-    && (workbookCache.size >= MAX_CACHED_WORKBOOKS
-      || totalCachedBytes + incomingBytes > MAX_CACHE_BYTES)
+    && (workbookCache.size >= maxWorkbooks
+      || totalCachedBytes + incomingBytes > maxCacheBytes)
   ) {
     const oldestKey = workbookCache.keys().next().value
     if (oldestKey === undefined) break
@@ -97,7 +110,8 @@ export function getCachedWorkbookEntry(
     totalCachedBytes = Math.max(0, totalCachedBytes - entry.estimatedBytes)
     return null
   }
-  // Refresh LRU recency.
+  // Refresh LRU recency and idle timestamp.
+  entry.lastAccessedAt = Date.now()
   workbookCache.delete(key)
   workbookCache.set(key, entry)
   return {
@@ -125,7 +139,8 @@ export function setCachedWorkbookSheets(
 ): void {
   if (!stat || stat.modifiedAt == null || sheets.length === 0) return
   const estimatedBytes = estimateWorkbookSheetsBytes(sheets)
-  if (estimatedBytes > MAX_SINGLE_WORKBOOK_BYTES) return
+  const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
+  if (estimatedBytes > maxSingleWorkbookBytes || estimatedBytes > maxCacheBytes) return
 
   const key = normalizeWorkbookCacheKey(filePath)
   const previous = workbookCache.get(key)
@@ -141,6 +156,7 @@ export function setCachedWorkbookSheets(
     sheets: cloneSheetsSnapshot(sheets),
     fingerprint,
     estimatedBytes,
+    lastAccessedAt: Date.now(),
   })
   totalCachedBytes += estimatedBytes
 }
@@ -153,10 +169,28 @@ export function invalidateCachedWorkbookSheets(filePath: string): void {
   totalCachedBytes = Math.max(0, totalCachedBytes - existing.estimatedBytes)
 }
 
+export function evictIdleWorkbookSheetsCache(maxAgeMs: number, now: number = Date.now()): number {
+  let evicted = 0
+  for (const [key, entry] of [...workbookCache.entries()]) {
+    if (now - entry.lastAccessedAt >= maxAgeMs) {
+      workbookCache.delete(key)
+      totalCachedBytes = Math.max(0, totalCachedBytes - entry.estimatedBytes)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
 export function clearWorkbookSheetsCache(): void {
   workbookCache.clear()
   totalCachedBytes = 0
 }
+
+registerCacheEvictionParticipant({
+  id: 'xlsxWorkbookCache',
+  evictIdle: evictIdleWorkbookSheetsCache,
+  clear: clearWorkbookSheetsCache,
+})
 
 export function getWorkbookSheetsCacheStats(): { entries: number; estimatedBytes: number } {
   return { entries: workbookCache.size, estimatedBytes: totalCachedBytes }

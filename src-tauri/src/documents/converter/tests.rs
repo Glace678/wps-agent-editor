@@ -453,3 +453,54 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
     let fourth = prepare_word_with_metadata(&path).await.unwrap();
     assert_eq!(fourth.data.as_ref(), saved_bytes.as_slice());
 }
+
+#[test]
+fn prepare_cache_enforces_tier_scaled_budgets() {
+    use crate::documents::memory_tier::MemoryTier;
+
+    let make_key = |name: &str| PrepareCacheKey {
+        kind: DocumentKind::Spreadsheet,
+        path: PathBuf::from(name),
+        len: 1024,
+        modified_nanos: 1,
+    };
+
+    let low_budget = PrepareCacheBudget::for_tier(MemoryTier::Low);
+    let mut low_cache = PrepareCache::with_budget(low_budget);
+    // Single entry above Low max_entry_bytes (8 MiB) is rejected.
+    let huge =
+        CachedPreparedDocument::Spreadsheet(Arc::from(vec![0u8; low_budget.max_entry_bytes + 1]));
+    low_cache.insert(make_key("huge.xlsx"), huge);
+    assert_eq!(low_cache.entries.len(), 0);
+
+    // Three 6 MiB entries exceed Low max_total_bytes (16 MiB), keeping at most 2 (12 MiB).
+    let six_mib = Arc::<[u8]>::from(vec![1u8; 6 * 1024 * 1024]);
+    low_cache.insert(
+        make_key("a.xlsx"),
+        CachedPreparedDocument::Spreadsheet(Arc::clone(&six_mib)),
+    );
+    low_cache.insert(
+        make_key("b.xlsx"),
+        CachedPreparedDocument::Spreadsheet(Arc::clone(&six_mib)),
+    );
+    low_cache.insert(
+        make_key("c.xlsx"),
+        CachedPreparedDocument::Spreadsheet(Arc::clone(&six_mib)),
+    );
+    assert!(low_cache.total_bytes <= low_budget.max_total_bytes);
+    assert_eq!(low_cache.entries.len(), 2);
+    assert!(low_cache.get(&make_key("a.xlsx")).is_none());
+    assert!(low_cache.get(&make_key("c.xlsx")).is_some());
+
+    // High tier (64 MiB total) retains all three 6 MiB entries (18 MiB).
+    let high_budget = PrepareCacheBudget::for_tier(MemoryTier::High);
+    let mut high_cache = PrepareCache::with_budget(high_budget);
+    for name in ["a.xlsx", "b.xlsx", "c.xlsx"] {
+        high_cache.insert(
+            make_key(name),
+            CachedPreparedDocument::Spreadsheet(Arc::clone(&six_mib)),
+        );
+    }
+    assert_eq!(high_cache.entries.len(), 3);
+    assert_eq!(high_cache.total_bytes, 18 * 1024 * 1024);
+}

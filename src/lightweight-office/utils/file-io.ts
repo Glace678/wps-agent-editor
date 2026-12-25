@@ -5,6 +5,11 @@ import {
   CODE_SPECIAL_FILE_NAMES,
   isCodeFile,
 } from '@/lib/code-languages'
+import {
+  PREPARED_FILE_CACHE_BUDGETS,
+  resolveCacheBudget,
+} from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 
 export const WORD_FILE_EXTENSIONS = Object.freeze(['docx', 'doc', 'odt'])
 export const SPREADSHEET_FILE_EXTENSIONS = Object.freeze(['xlsx', 'xls', 'csv', 'ods'])
@@ -59,16 +64,36 @@ interface PreparedCacheEntry {
   size: number
   modifiedAt: number
   bytes: number
+  lastAccessedAt: number
   value: unknown
 }
-
-const MAX_PREPARED_CACHE_ENTRIES = 6
-const MAX_PREPARED_CACHE_BYTES = 48 * 1024 * 1024
-const MAX_PREPARED_ENTRY_BYTES = 24 * 1024 * 1024
 
 const preparedFileCache = new Map<string, PreparedCacheEntry>()
 let preparedFileCacheBytes = 0
 let invalidationEpoch = 0
+
+function currentPreparedCacheBudget() {
+  const budget = resolveCacheBudget(PREPARED_FILE_CACHE_BUDGETS)
+  return {
+    maxEntries: budget.maxEntries,
+    maxBytes: budget.maxBytes,
+    maxEntryBytes: budget.maxEntryBytes ?? budget.maxBytes,
+  }
+}
+
+function getCachedEntryByteLength(value: unknown): number {
+  if (value instanceof ArrayBuffer) return value.byteLength
+  if (value instanceof Uint8Array) return value.byteLength
+  if (
+    typeof value === 'object'
+    && value !== null
+    && 'buffer' in value
+    && (value as { buffer: unknown }).buffer instanceof ArrayBuffer
+  ) {
+    return (value as { buffer: ArrayBuffer }).buffer.byteLength
+  }
+  return -1
+}
 
 function preparedCacheKey(kind: PreparedCacheKind, filePath: string): string {
   return `${kind}:${pathKey(filePath)}`
@@ -103,11 +128,17 @@ function getValidatedPreparedEntry<T>(
 ): T | null {
   const entry = preparedFileCache.get(key)
   if (!entry) return null
-  if (!stat || entry.size !== stat.size || entry.modifiedAt !== stat.modifiedAt) {
+  if (
+    !stat
+    || entry.size !== stat.size
+    || entry.modifiedAt !== stat.modifiedAt
+    || getCachedEntryByteLength(entry.value) !== entry.bytes
+  ) {
     deletePreparedEntry(key)
     return null
   }
-  // Refresh LRU recency.
+  // Refresh LRU recency and idle timestamp.
+  entry.lastAccessedAt = Date.now()
   preparedFileCache.delete(key)
   preparedFileCache.set(key, entry)
   return entry.value as T
@@ -120,11 +151,12 @@ function putPreparedEntry(
   bytes: number,
   value: unknown,
 ): void {
-  if (!stat || bytes <= 0 || bytes > MAX_PREPARED_ENTRY_BYTES) return
+  const budget = currentPreparedCacheBudget()
+  if (!stat || bytes <= 0 || bytes > budget.maxEntryBytes || bytes > budget.maxBytes) return
   deletePreparedEntry(key)
   while (
-    preparedFileCache.size >= MAX_PREPARED_CACHE_ENTRIES
-    || preparedFileCacheBytes + bytes > MAX_PREPARED_CACHE_BYTES
+    preparedFileCache.size >= budget.maxEntries
+    || preparedFileCacheBytes + bytes > budget.maxBytes
   ) {
     const oldestKey = preparedFileCache.keys().next().value
     if (oldestKey === undefined) break
@@ -135,10 +167,38 @@ function putPreparedEntry(
     size: stat.size,
     modifiedAt: stat.modifiedAt,
     bytes,
+    lastAccessedAt: Date.now(),
     value,
   })
   preparedFileCacheBytes += bytes
 }
+
+export function evictIdlePreparedFileCache(maxAgeMs: number, now: number = Date.now()): number {
+  let evicted = 0
+  for (const [key, entry] of [...preparedFileCache.entries()]) {
+    if (now - entry.lastAccessedAt >= maxAgeMs) {
+      deletePreparedEntry(key)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
+export function clearPreparedFileCache(): void {
+  invalidationEpoch += 1
+  preparedFileCache.clear()
+  preparedFileCacheBytes = 0
+}
+
+export function getPreparedFileCacheStats(): { entries: number; bytes: number } {
+  return { entries: preparedFileCache.size, bytes: preparedFileCacheBytes }
+}
+
+registerCacheEvictionParticipant({
+  id: 'preparedFileCache',
+  evictIdle: evictIdlePreparedFileCache,
+  clear: clearPreparedFileCache,
+})
 
 type PreparedFileCacheInvalidateListener = (filePath?: string) => void
 const preparedFileCacheInvalidateListeners = new Set<PreparedFileCacheInvalidateListener>()
@@ -170,6 +230,14 @@ export function invalidatePreparedFileCache(filePath?: string): void {
   }
 }
 
+export interface ReadFileOptions {
+  /**
+   * Opt in to a fresh mutable / transferable buffer copy.
+   * By default, readers return shared read-only views/buffers with zero copy.
+   */
+  clone?: boolean
+}
+
 export interface PresentationFileBuffer {
   buffer: ArrayBuffer
   convertedFromLegacy: boolean
@@ -187,13 +255,17 @@ export interface WordFileBuffer {
   removedUnderlineRunCount: number
 }
 
-export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> {
+export async function readWordBuffer(
+  filePath: string,
+  options?: ReadFileOptions,
+): Promise<WordFileBuffer> {
+  const clone = options?.clone === true
   const key = preparedCacheKey('word', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<WordFileBuffer>(key, stat)
     if (cached) {
-      return { ...cached, buffer: cached.buffer.slice(0) }
+      return clone ? { ...cached, buffer: cached.buffer.slice(0) } : cached
     }
   }
   const epoch = invalidationEpoch
@@ -210,22 +282,24 @@ export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> 
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
-      ...wordBuffer,
-      buffer: buffer.slice(0),
-    })
+  const budget = currentPreparedCacheBudget()
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= budget.maxEntryBytes) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, wordBuffer)
   }
-  return wordBuffer
+  return clone ? { ...wordBuffer, buffer: buffer.slice(0) } : wordBuffer
 }
 
-export async function readPresentationBuffer(filePath: string): Promise<PresentationFileBuffer> {
+export async function readPresentationBuffer(
+  filePath: string,
+  options?: ReadFileOptions,
+): Promise<PresentationFileBuffer> {
+  const clone = options?.clone === true
   const key = preparedCacheKey('presentation', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<PresentationFileBuffer>(key, stat)
     if (cached) {
-      return { ...cached, buffer: cached.buffer.slice(0) }
+      return clone ? { ...cached, buffer: cached.buffer.slice(0) } : cached
     }
   }
   const epoch = invalidationEpoch
@@ -239,13 +313,11 @@ export async function readPresentationBuffer(filePath: string): Promise<Presenta
     normalizedWmfCount: result.normalizedWmfCount,
   }
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
-      ...presentationBuffer,
-      buffer: buffer.slice(0),
-    })
+  const budget = currentPreparedCacheBudget()
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= budget.maxEntryBytes) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, presentationBuffer)
   }
-  return presentationBuffer
+  return clone ? { ...presentationBuffer, buffer: buffer.slice(0) } : presentationBuffer
 }
 
 /**
@@ -267,60 +339,77 @@ export async function prepareCurrentPresentation(
 }
 
 /** Read XLSX directly or convert XLS/ODS through an available system Office suite. */
-export async function readSpreadsheetBuffer(filePath: string): Promise<ArrayBuffer> {
+export async function readSpreadsheetBuffer(
+  filePath: string,
+  options?: ReadFileOptions,
+): Promise<ArrayBuffer> {
   const extension = getExtension(filePath)
-  if (extension === 'csv') return readFileBuffer(filePath)
+  if (extension === 'csv') return readFileBuffer(filePath, options)
+  const clone = options?.clone === true
   const key = preparedCacheKey('spreadsheet', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
-    if (cached) return cached.slice(0)
+    if (cached) return clone ? cached.slice(0) : cached
   }
   const epoch = invalidationEpoch
   const statPromise = tryStatFile(filePath)
   const buffer = toArrayBuffer(await desktopApi.documents.prepareSpreadsheet(filePath))
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  const budget = currentPreparedCacheBudget()
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= budget.maxEntryBytes) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
   }
-  return buffer
+  return clone ? buffer.slice(0) : buffer
 }
 
 /** 读取文件为 ArrayBuffer（主进程已改为二进制传输，不再走 base64） */
-export async function readFileBuffer(filePath: string): Promise<ArrayBuffer> {
+export async function readFileBuffer(
+  filePath: string,
+  options?: ReadFileOptions,
+): Promise<ArrayBuffer> {
+  const clone = options?.clone === true
   const key = preparedCacheKey('binary', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
-    if (cached) return cached.slice(0)
+    if (cached) return clone ? cached.slice(0) : cached
   }
   const epoch = invalidationEpoch
   const statPromise = tryStatFile(filePath)
   const buffer = toArrayBuffer(await desktopApi.documents.readFile(filePath))
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  const budget = currentPreparedCacheBudget()
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= budget.maxEntryBytes) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
   }
-  return buffer
+  return clone ? buffer.slice(0) : buffer
 }
 
-/** 读取为 Uint8Array，适合直接交给 pdf.js / MuPDF 等库 */
-export async function readFileBytes(filePath: string): Promise<Uint8Array> {
+/** 读取为共享只读 Uint8Array 视图，仅在显式 `{ clone: true }` 时分配可变/可转移副本 */
+export async function readFileBytes(
+  filePath: string,
+  options?: ReadFileOptions,
+): Promise<Uint8Array> {
+  const clone = options?.clone === true
   const key = preparedCacheKey('binary', filePath)
   if (preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
-    if (cached) return new Uint8Array(cached.slice(0))
+    if (cached) {
+      return clone ? new Uint8Array(cached.slice(0)) : new Uint8Array(cached)
+    }
   }
   const epoch = invalidationEpoch
   const statPromise = tryStatFile(filePath)
   const data = await desktopApi.documents.readFile(filePath)
   const buffer = toArrayBuffer(data)
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  const budget = currentPreparedCacheBudget()
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= budget.maxEntryBytes) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
   }
-  return new Uint8Array(buffer)
+  return clone ? new Uint8Array(buffer.slice(0)) : new Uint8Array(buffer)
 }
 
 export async function saveFileBuffer(filePath: string, buffer: ArrayBuffer): Promise<void> {

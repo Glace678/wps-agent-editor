@@ -3,6 +3,11 @@ import * as monaco from 'monaco-editor'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
 import { pathKey } from '@/lib/path'
+import {
+  MONACO_MODEL_CACHE_BUDGETS,
+  resolveCacheBudget,
+} from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
 import { documentBridge } from '../agent/document-bridge'
@@ -21,12 +26,15 @@ interface CachedCodeModel {
   modifiedAt: number
   bytes: number
   nonUtf8: boolean
+  lastAccessedAt: number
 }
 
-const MAX_CACHED_MODELS = 8
-const MAX_CACHED_MODEL_BYTES = 8 * 1024 * 1024
 const cachedCodeModels = new Map<string, CachedCodeModel>()
 let cachedCodeModelsBytes = 0
+
+function currentCodeModelCacheBudget() {
+  return resolveCacheBudget(MONACO_MODEL_CACHE_BUDGETS)
+}
 
 async function tryStatCodeFile(
   filePath: string,
@@ -57,14 +65,15 @@ function removeCachedCodeModelEntry(key: string, disposeModel: boolean): void {
 }
 
 function storeCachedCodeModel(key: string, entry: CachedCodeModel): void {
-  if (entry.bytes > MAX_CACHED_MODEL_BYTES || entry.model.isDisposed()) return
+  const budget = currentCodeModelCacheBudget()
+  if (entry.bytes > budget.maxBytes || entry.model.isDisposed()) return
   const existing = cachedCodeModels.get(key)
   if (existing) {
     removeCachedCodeModelEntry(key, existing.model !== entry.model)
   }
   while (
-    cachedCodeModels.size >= MAX_CACHED_MODELS
-    || cachedCodeModelsBytes + entry.bytes > MAX_CACHED_MODEL_BYTES
+    cachedCodeModels.size >= budget.maxEntries
+    || cachedCodeModelsBytes + entry.bytes > budget.maxBytes
   ) {
     const oldestKey = cachedCodeModels.keys().next().value
     if (oldestKey === undefined) break
@@ -78,14 +87,39 @@ export function evictCachedCodeModel(filePath: string): void {
   removeCachedCodeModelEntry(pathKey(filePath), true)
 }
 
+export function evictIdleCachedCodeModels(maxAgeMs: number, now: number = Date.now()): number {
+  let evicted = 0
+  for (const [key, entry] of [...cachedCodeModels.entries()]) {
+    if (now - entry.lastAccessedAt >= maxAgeMs) {
+      removeCachedCodeModelEntry(key, true)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
+export function clearCachedCodeModels(): void {
+  for (const key of [...cachedCodeModels.keys()]) {
+    removeCachedCodeModelEntry(key, true)
+  }
+}
+
+export function getCachedCodeModelsStats(): { entries: number; bytes: number } {
+  return { entries: cachedCodeModels.size, bytes: cachedCodeModelsBytes }
+}
+
+registerCacheEvictionParticipant({
+  id: 'monacoCodeModels',
+  evictIdle: evictIdleCachedCodeModels,
+  clear: clearCachedCodeModels,
+})
+
 onPreparedFileCacheInvalidate((filePath) => {
   if (filePath) {
     evictCachedCodeModel(filePath)
     return
   }
-  for (const key of [...cachedCodeModels.keys()]) {
-    removeCachedCodeModelEntry(key, true)
-  }
+  clearCachedCodeModels()
 })
 
 function rememberViewState(filePath: string, state: monaco.editor.ICodeEditorViewState): void {
@@ -358,12 +392,13 @@ export function useMonacoDocument({
       if (modelRef.current?.uri.toString() === uri.toString()) {
         const currentModel = modelRef.current
         if (ownsModel && !currentModel.isDisposed()) {
+          const budget = currentCodeModelCacheBudget()
           if (
             !dirtyDuringMount
             && !nonUtf8Ref.current
             && loadedStat
             && loadedBytes > 0
-            && loadedBytes <= MAX_CACHED_MODEL_BYTES
+            && loadedBytes <= budget.maxBytes
           ) {
             storeCachedCodeModel(cacheKey, {
               model: currentModel,
@@ -371,6 +406,7 @@ export function useMonacoDocument({
               modifiedAt: loadedStat.modifiedAt,
               bytes: loadedBytes,
               nonUtf8: false,
+              lastAccessedAt: Date.now(),
             })
           } else {
             currentModel.dispose()

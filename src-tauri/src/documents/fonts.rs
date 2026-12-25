@@ -1,3 +1,4 @@
+use crate::documents::memory_tier::{current_memory_tier, FontCacheBudget};
 use crate::error::{AppError, AppResult};
 use crate::files::path_key;
 use fontdb::{Language, Source};
@@ -12,8 +13,6 @@ use std::{
 };
 
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_FONT_CACHE_ENTRIES: usize = 8;
-const MAX_FONT_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -54,13 +53,27 @@ struct FontCatalog {
     by_id: HashMap<String, CachedFontFace>,
 }
 
-#[derive(Default)]
 struct FontBytesCache {
     entries: VecDeque<(String, Arc<[u8]>)>,
     total_bytes: usize,
+    budget: FontCacheBudget,
+}
+
+impl Default for FontBytesCache {
+    fn default() -> Self {
+        Self::with_budget(FontCacheBudget::for_tier(current_memory_tier()))
+    }
 }
 
 impl FontBytesCache {
+    fn with_budget(budget: FontCacheBudget) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            budget,
+        }
+    }
+
     fn get(&mut self, font_id: &str) -> Option<Arc<[u8]>> {
         let index = self.entries.iter().position(|(id, _)| id == font_id)?;
         let entry = self.entries.remove(index)?;
@@ -71,7 +84,7 @@ impl FontBytesCache {
 
     fn insert(&mut self, font_id: String, data: Arc<[u8]>) {
         let size = data.len();
-        if size > MAX_FONT_CACHE_TOTAL_BYTES {
+        if size > self.budget.max_total_bytes {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(id, _)| id == &font_id) {
@@ -80,8 +93,8 @@ impl FontBytesCache {
             }
         }
         while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_FONT_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(size) > MAX_FONT_CACHE_TOTAL_BYTES)
+            && (self.entries.len() >= self.budget.max_entries
+                || self.total_bytes.saturating_add(size) > self.budget.max_total_bytes)
         {
             if let Some((_, evicted)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
@@ -547,5 +560,32 @@ mod tests {
             checked > 0,
             "expected at least one system font face to verify"
         );
+    }
+
+    #[test]
+    fn font_bytes_cache_enforces_tier_scaled_budgets() {
+        use crate::documents::memory_tier::MemoryTier;
+
+        let low_budget = FontCacheBudget::for_tier(MemoryTier::Low);
+        let mut low_cache = FontBytesCache::with_budget(low_budget);
+        let chunk = Arc::<[u8]>::from(vec![0u8; 3 * 1024 * 1024]);
+        low_cache.insert("font-a".to_owned(), Arc::clone(&chunk));
+        low_cache.insert("font-b".to_owned(), Arc::clone(&chunk));
+        assert!(low_cache.total_bytes <= low_budget.max_total_bytes);
+        assert!(low_cache.entries.len() <= low_budget.max_entries);
+        assert!(low_cache.get("font-a").is_none());
+        assert!(low_cache.get("font-b").is_some());
+
+        let oversized = Arc::<[u8]>::from(vec![0u8; low_budget.max_total_bytes + 1]);
+        low_cache.insert("font-huge".to_owned(), oversized);
+        assert!(low_cache.get("font-huge").is_none());
+        assert!(low_cache.get("font-b").is_some());
+
+        let high_budget = FontCacheBudget::for_tier(MemoryTier::High);
+        let mut high_cache = FontBytesCache::with_budget(high_budget);
+        high_cache.insert("font-a".to_owned(), Arc::clone(&chunk));
+        high_cache.insert("font-b".to_owned(), Arc::clone(&chunk));
+        assert_eq!(high_cache.entries.len(), 2);
+        assert_eq!(high_cache.total_bytes, 6 * 1024 * 1024);
     }
 }

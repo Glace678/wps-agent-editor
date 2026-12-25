@@ -38,6 +38,7 @@ export const STRUCTURAL_TESTS = [
   'test-file-hover-card-border.mjs',
   'test-file-list-row-hover-border.mjs',
   'test-generated-dto-tree.mjs',
+  'test-memory-tier-caches-and-observers.ts',
   'test-notepad-format-menu-compact.mjs',
   'test-notepad-menubar.mjs',
   'test-notepad-menubar-narrow.mjs',

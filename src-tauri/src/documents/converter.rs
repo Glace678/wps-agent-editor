@@ -13,7 +13,11 @@ use crate::documents::presentation::{
     validate_rasterized_png,
 };
 use crate::{
-    documents::{limits::MAX_DOCUMENT_INPUT_BYTES, word},
+    documents::{
+        limits::MAX_DOCUMENT_INPUT_BYTES,
+        memory_tier::{current_memory_tier, PrepareCacheBudget},
+        word,
+    },
     error::{codes, AppError, AppResult},
     process::{dependencies::resolve_executable, reaper},
 };
@@ -260,10 +264,6 @@ struct MetafileManifestItem {
     target: PathBuf,
 }
 
-const MAX_PREPARE_CACHE_ENTRIES: usize = 24;
-const MAX_PREPARE_CACHE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PREPARE_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PrepareCacheKey {
     kind: DocumentKind,
@@ -289,13 +289,27 @@ impl CachedPreparedDocument {
     }
 }
 
-#[derive(Default)]
 struct PrepareCache {
     entries: VecDeque<(PrepareCacheKey, CachedPreparedDocument)>,
     total_bytes: usize,
+    budget: PrepareCacheBudget,
+}
+
+impl Default for PrepareCache {
+    fn default() -> Self {
+        Self::with_budget(PrepareCacheBudget::for_tier(current_memory_tier()))
+    }
 }
 
 impl PrepareCache {
+    fn with_budget(budget: PrepareCacheBudget) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            budget,
+        }
+    }
+
     fn get(&mut self, key: &PrepareCacheKey) -> Option<CachedPreparedDocument> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index)?;
@@ -306,7 +320,7 @@ impl PrepareCache {
 
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
         let size = value.byte_len();
-        if size > MAX_PREPARE_CACHE_ENTRY_BYTES {
+        if size > self.budget.max_entry_bytes || size > self.budget.max_total_bytes {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
@@ -315,8 +329,8 @@ impl PrepareCache {
             }
         }
         while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_PREPARE_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(size) > MAX_PREPARE_CACHE_TOTAL_BYTES)
+            && (self.entries.len() >= self.budget.max_entries
+                || self.total_bytes.saturating_add(size) > self.budget.max_total_bytes)
         {
             if let Some((_, evicted)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len());
@@ -335,10 +349,8 @@ pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
 /// an immediate close/reopen or tab reload hits the zero-copy `Arc<[u8]>` cache
 /// without re-running ZIP + XML normalization.
 pub async fn seed_word_cache(path: &Path, data: &[u8]) {
-    if extension(path) != "docx"
-        || data.len() > MAX_PREPARE_CACHE_ENTRY_BYTES
-        || !looks_like_ooxml(data)
-    {
+    let budget = PrepareCacheBudget::for_tier(current_memory_tier());
+    if extension(path) != "docx" || data.len() > budget.max_entry_bytes || !looks_like_ooxml(data) {
         return;
     }
     let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
