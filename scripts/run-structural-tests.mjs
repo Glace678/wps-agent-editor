@@ -58,6 +58,7 @@ export const STRUCTURAL_TESTS = [
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
+  'test-use-popover-scroll-focus.mjs',
   'test-word-toolbar-overflow.mjs',
 ]
 
@@ -70,6 +71,7 @@ const NEEDS_TSX = new Set([
   'test-notepad-toolbar-language.mjs',
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-catalog.mjs',
+  'test-use-popover-scroll-focus.mjs',
 ])
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const failed = []
