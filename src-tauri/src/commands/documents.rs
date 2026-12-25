@@ -173,39 +173,28 @@ pub async fn documents_edit_presentation(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Response> {
-    let raw = match request.body() {
-        InvokeBody::Raw(data) => data,
-        InvokeBody::Json(_) => {
-            return Err(AppError::invalid(
-                "documents_edit_presentation requires a raw WAE1 request body",
-            ))
-        }
-    };
-    let (metadata, payload) =
-        envelope::decode::<PresentationEditMetadata>(raw, MAX_PRESENTATION_IPC_BYTES)?;
-    // Explicit index validation at the IPC boundary (wps_03 D6).
-    metadata.operation.validate_indexes()?;
+    let (metadata, payload) = decode_presentation_edit_request(request.body())?;
+    let reuse_data =
+        if let PresentationEditOperation::ReuseSlides { source_path, .. } = &metadata.operation {
+            let source = state.files.access.resolve(
+                window.label(),
+                source_path,
+                metadata
+                    .reuse_grant_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::denied("A source file grant is required"))?,
+                false,
+                Some(false),
+            )?;
+            ensure_file_can_be_opened(&source)?;
+            Some(converter::prepare_presentation_for_reuse(&source).await?)
+        } else {
+            None
+        };
+
     let edit_request = PresentationEditRequest {
         data: payload.to_vec(),
         operation: metadata.operation,
-    };
-    let reuse_data = if let PresentationEditOperation::ReuseSlides { source_path, .. } =
-        &edit_request.operation
-    {
-        let source = state.files.access.resolve(
-            window.label(),
-            source_path,
-            metadata
-                .reuse_grant_id
-                .as_deref()
-                .ok_or_else(|| AppError::denied("A source file grant is required"))?,
-            false,
-            Some(false),
-        )?;
-        ensure_file_can_be_opened(&source)?;
-        Some(converter::prepare_presentation_for_reuse(&source).await?)
-    } else {
-        None
     };
 
     let mut result: PresentationEditResult = tokio::task::spawn_blocking(move || {
@@ -231,7 +220,25 @@ pub async fn documents_edit_presentation(
         converter: result.converter.to_owned(),
         normalized_wmf_count: result.normalized_wmf_count,
     };
-    Ok(Response::new(envelope::encode(&metadata, &payload)?))
+    Ok(Response::new(envelope::encode_owned(&metadata, payload)?))
+}
+
+fn decode_presentation_edit_request(
+    body: &InvokeBody,
+) -> AppResult<(PresentationEditMetadata, &[u8])> {
+    let raw = match body {
+        InvokeBody::Raw(data) => data,
+        InvokeBody::Json(_) => {
+            return Err(AppError::invalid(
+                "documents_edit_presentation requires a raw WAE1 request body",
+            ))
+        }
+    };
+    let (metadata, payload) =
+        envelope::decode::<PresentationEditMetadata>(raw, MAX_PRESENTATION_IPC_BYTES)?;
+    // Explicit index validation at the IPC boundary (wps_03 D6).
+    metadata.operation.validate_indexes()?;
+    Ok((metadata, payload))
 }
 
 #[tauri::command]
@@ -334,9 +341,28 @@ fn png_decode_semaphore() -> &'static Semaphore {
     PNG_DECODE_SEMAPHORE.get_or_init(|| Semaphore::new(2))
 }
 
+const MAX_PNG_CLIPBOARD_BYTES: usize = 25 * 1024 * 1024;
+
+fn raw_png_clipboard_body(body: &InvokeBody) -> AppResult<&[u8]> {
+    let data = match body {
+        InvokeBody::Raw(data) => data.as_slice(),
+        InvokeBody::Json(_) => {
+            return Err(AppError::invalid(
+                "documents_write_png_clipboard requires a raw Uint8Array request body",
+            ))
+        }
+    };
+    if data.is_empty() || data.len() > MAX_PNG_CLIPBOARD_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "PNG clipboard payload must be between 1 byte and 25 MiB",
+        ));
+    }
+    Ok(data)
+}
+
 #[tauri::command]
 pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Value> {
-    const MAX_PNG_BYTES: usize = 25 * 1024 * 1024;
     const MAX_PIXELS: u64 = 100_000_000;
     // A lower decoded-bytes hard cap, checked before allocating the decoded
     // buffer. With normalization to color8 the decoded buffer is at most 4
@@ -345,26 +371,15 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
     // devices while keeping the existing 25 MiB compressed / 100 MP limits.
     const MAX_DECODED_PIXEL_BYTES: usize = 96 * 1024 * 1024;
 
-    let png = match request.body() {
-        InvokeBody::Raw(data) => data.clone(),
-        InvokeBody::Json(_) => {
-            return Err(AppError::invalid(
-                "documents_write_png_clipboard requires a raw Uint8Array request body",
-            ))
-        }
-    };
-    if png.is_empty() || png.len() > MAX_PNG_BYTES {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_BINARY,
-            "PNG clipboard payload must be between 1 byte and 25 MiB",
-        ));
-    }
+    let raw_png = raw_png_clipboard_body(request.body())?;
 
     // Hold the permit across the blocking decode so concurrent decodes stay bounded.
     let _permit = png_decode_semaphore()
         .acquire()
         .await
         .map_err(|error| AppError::internal(format!("PNG decode semaphore closed: {error}")))?;
+
+    let png = raw_png.to_vec();
 
     tokio::task::spawn_blocking(move || {
         let mut decoder = png::Decoder::new(Cursor::new(png));
@@ -412,7 +427,8 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
                 format!("Cannot decode PNG: {error}"),
             )
         })?;
-        let rgba = png_frame_to_rgba(&decoded[..frame.buffer_size()], frame.color_type)?;
+        let frame_len = frame.buffer_size();
+        let rgba = png_frame_to_rgba(decoded, frame_len, frame.color_type)?;
 
         let mut clipboard = arboard::Clipboard::new().map_err(|error| {
             AppError::new(
@@ -443,9 +459,28 @@ pub async fn documents_write_png_clipboard(request: Request<'_>) -> AppResult<Va
     .map_err(|error| AppError::internal(error.to_string()))?
 }
 
-fn png_frame_to_rgba(bytes: &[u8], color_type: png::ColorType) -> AppResult<Vec<u8>> {
+fn png_frame_to_rgba(
+    mut decoded: Vec<u8>,
+    frame_len: usize,
+    color_type: png::ColorType,
+) -> AppResult<Vec<u8>> {
+    if frame_len > decoded.len() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "PNG pixel buffer has an invalid length",
+        ));
+    }
+    decoded.truncate(frame_len);
     let channels = match color_type {
-        png::ColorType::Rgba => return Ok(bytes.to_vec()),
+        png::ColorType::Rgba => {
+            if decoded.len() % 4 != 0 {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BINARY,
+                    "PNG pixel buffer has an invalid length",
+                ));
+            }
+            return Ok(decoded);
+        }
         png::ColorType::Rgb => 3,
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Grayscale => 1,
@@ -456,14 +491,14 @@ fn png_frame_to_rgba(bytes: &[u8], color_type: png::ColorType) -> AppResult<Vec<
             ))
         }
     };
-    if bytes.len() % channels != 0 {
+    if decoded.len() % channels != 0 {
         return Err(AppError::new(
             crate::error::codes::INVALID_BINARY,
             "PNG pixel buffer has an invalid length",
         ));
     }
-    let mut rgba = Vec::with_capacity(bytes.len() / channels * 4);
-    for pixel in bytes.chunks_exact(channels) {
+    let mut rgba = Vec::with_capacity(decoded.len() / channels * 4);
+    for pixel in decoded.chunks_exact(channels) {
         match color_type {
             png::ColorType::Rgb => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
             png::ColorType::GrayscaleAlpha => {
@@ -590,5 +625,96 @@ mod tests {
 
         let error = raw_binary_body(&InvokeBody::Json(Value::Null)).unwrap_err();
         assert_eq!(error.code, "invalid-argument");
+    }
+
+    #[test]
+    fn png_clipboard_body_borrows_valid_raw_and_rejects_empty_oversized_and_json() {
+        let valid = InvokeBody::Raw(vec![137, 80, 78, 71]);
+        let original_ptr = match &valid {
+            InvokeBody::Raw(data) => data.as_ptr(),
+            InvokeBody::Json(_) => unreachable!(),
+        };
+        let borrowed = raw_png_clipboard_body(&valid).unwrap();
+        assert_eq!(borrowed, [137, 80, 78, 71]);
+        assert_eq!(borrowed.as_ptr(), original_ptr);
+
+        let empty_err = raw_png_clipboard_body(&InvokeBody::Raw(Vec::new())).unwrap_err();
+        assert_eq!(empty_err.code, crate::error::codes::INVALID_BINARY);
+
+        let oversized_err =
+            raw_png_clipboard_body(&InvokeBody::Raw(vec![0; MAX_PNG_CLIPBOARD_BYTES + 1]))
+                .unwrap_err();
+        assert_eq!(oversized_err.code, crate::error::codes::INVALID_BINARY);
+
+        let json_err = raw_png_clipboard_body(&InvokeBody::Json(Value::Null)).unwrap_err();
+        assert_eq!(json_err.code, "invalid-argument");
+    }
+
+    #[test]
+    fn png_frame_to_rgba_reuses_rgba_buffer_in_place_and_truncates() {
+        let decoded = vec![10, 20, 30, 40, 50, 60, 70, 80, 99, 99];
+        let original_ptr = decoded.as_ptr();
+        let rgba = png_frame_to_rgba(decoded, 8, png::ColorType::Rgba).unwrap();
+        assert_eq!(rgba.as_ptr(), original_ptr);
+        assert_eq!(rgba, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn png_frame_to_rgba_expands_rgb_grayscale_and_grayscale_alpha() {
+        let rgb = png_frame_to_rgba(vec![1, 2, 3, 4, 5, 6, 99], 6, png::ColorType::Rgb).unwrap();
+        assert_eq!(rgb, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+        let gray = png_frame_to_rgba(vec![7, 8, 99], 2, png::ColorType::Grayscale).unwrap();
+        assert_eq!(gray, vec![7, 7, 7, 255, 8, 8, 8, 255]);
+
+        let gray_alpha =
+            png_frame_to_rgba(vec![9, 128, 10, 64, 99], 4, png::ColorType::GrayscaleAlpha).unwrap();
+        assert_eq!(gray_alpha, vec![9, 9, 9, 128, 10, 10, 10, 64]);
+    }
+
+    #[test]
+    fn png_frame_to_rgba_rejects_indexed_and_invalid_lengths() {
+        let indexed_err = png_frame_to_rgba(vec![0, 1], 2, png::ColorType::Indexed).unwrap_err();
+        assert_eq!(indexed_err.code, crate::error::codes::INVALID_BINARY);
+
+        let bad_rgb_err = png_frame_to_rgba(vec![1, 2], 2, png::ColorType::Rgb).unwrap_err();
+        assert_eq!(bad_rgb_err.code, crate::error::codes::INVALID_BINARY);
+
+        let bad_rgba_err = png_frame_to_rgba(vec![1, 2, 3], 3, png::ColorType::Rgba).unwrap_err();
+        assert_eq!(bad_rgba_err.code, crate::error::codes::INVALID_BINARY);
+
+        let overflow_len_err =
+            png_frame_to_rgba(vec![1, 2, 3, 4], 8, png::ColorType::Rgba).unwrap_err();
+        assert_eq!(overflow_len_err.code, crate::error::codes::INVALID_BINARY);
+    }
+
+    #[test]
+    fn decode_presentation_edit_request_borrows_payload_without_copying() {
+        let raw_envelope = envelope::encode(
+            &serde_json::json!({
+                "operation": {
+                    "type": "inspect",
+                    "slideIndex": 0
+                }
+            }),
+            &[0x50, 0x4b, 0x03, 0x04],
+        )
+        .unwrap();
+        let body = InvokeBody::Raw(raw_envelope);
+        let raw_slice = match &body {
+            InvokeBody::Raw(data) => data.as_slice(),
+            InvokeBody::Json(_) => unreachable!(),
+        };
+        let (metadata, payload) = decode_presentation_edit_request(&body).unwrap();
+        assert!(metadata.reuse_grant_id.is_none());
+        assert_eq!(payload, [0x50, 0x4b, 0x03, 0x04]);
+        let payload_addr = payload.as_ptr() as usize;
+        let raw_start = raw_slice.as_ptr() as usize;
+        let raw_end = raw_start + raw_slice.len();
+        assert!(payload_addr >= raw_start && payload_addr + payload.len() <= raw_end);
+
+        let json_err =
+            decode_presentation_edit_request(&InvokeBody::Json(Value::Null)).unwrap_err();
+        assert_eq!(json_err.code, "invalid-argument");
     }
 }
