@@ -310,29 +310,66 @@ fn read_sfnt_os2_permissions<R: Read + Seek>(
     let Some((os2_offset, os2_length)) = os2_record else {
         return Some(("unknown", false, false));
     };
-    if os2_length < 10 {
+    if os2_length < 78 {
+        return Some(("unknown", false, false));
+    }
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    let Some(os2_end) = os2_offset.checked_add(u64::from(os2_length)) else {
+        return Some(("unknown", false, false));
+    };
+    if os2_end > file_len {
         return Some(("unknown", false, false));
     }
     reader.seek(SeekFrom::Start(os2_offset)).ok()?;
     let mut os2_head = [0u8; 10];
     reader.read_exact(&mut os2_head).ok()?;
+    let version = u16::from_be_bytes([os2_head[0], os2_head[1]]);
+    let min_len = match version {
+        0 => 78,
+        1 => 86,
+        2..=4 => 96,
+        5 => 100,
+        _ => return Some(("unknown", false, false)),
+    };
+    if os2_length < min_len {
+        return Some(("unknown", false, false));
+    }
     let fs_type = u16::from_be_bytes([os2_head[8], os2_head[9]]);
-    Some(permissions_from_fs_type(fs_type))
+    Some(permissions_from_fs_type(version, fs_type))
 }
 
-fn permissions_from_fs_type(fs_type: u16) -> (&'static str, bool, bool) {
+fn permissions_from_fs_type(version: u16, fs_type: u16) -> (&'static str, bool, bool) {
     // Matches `ttf_parser::os2::Table::permissions()`, `is_subsetting_allowed()`,
-    // and `is_outline_embedding_allowed()` bit-for-bit.
-    let embedding = match fs_type & 0x000F {
-        0x0000 => "installable",
-        0x0002 => "restricted",
-        0x0004 => "preview-print",
-        0x0008 => "editable",
-        _ => "unknown",
+    // and `is_outline_embedding_allowed()`, while also rejecting reserved bit 0
+    // (`0x0001`) as `"unknown"`.
+    let embedding_bits = fs_type & 0x000F;
+    let embedding = if version <= 2 {
+        if embedding_bits == 0x0000 {
+            "installable"
+        } else if (embedding_bits & 0x0008) != 0 {
+            "editable"
+        } else if (embedding_bits & 0x0004) != 0 {
+            "preview-print"
+        } else if (embedding_bits & 0x0002) != 0 {
+            "restricted"
+        } else {
+            "unknown"
+        }
+    } else {
+        match embedding_bits {
+            0x0000 => "installable",
+            0x0002 => "restricted",
+            0x0004 => "preview-print",
+            0x0008 => "editable",
+            _ => "unknown",
+        }
     };
     let editable = matches!(embedding, "installable" | "editable");
-    let subset_allowed = (fs_type & 0x0100) == 0;
-    let outline_embedding_allowed = (fs_type & 0x0200) == 0;
+    let (subset_allowed, outline_embedding_allowed) = if version >= 2 {
+        ((fs_type & 0x0100) == 0, (fs_type & 0x0200) == 0)
+    } else {
+        (true, true)
+    };
     (
         embedding,
         editable && subset_allowed,
@@ -547,5 +584,204 @@ mod tests {
             checked > 0,
             "expected at least one system font face to verify"
         );
+    }
+
+    fn build_minimal_sfnt_with_os2(os2_version: u16, fs_type: u16, os2_len: usize) -> Vec<u8> {
+        let mut os2 = vec![0u8; os2_len];
+        if os2.len() >= 2 {
+            os2[0..2].copy_from_slice(&os2_version.to_be_bytes());
+        }
+        if os2.len() >= 10 {
+            os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+
+        let mut hhea = vec![0u8; 36];
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // version 0.5
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes()); // numGlyphs
+
+        // Table directory must be sorted by tag for ttf-parser binary search.
+        let tables: [(&[u8; 4], &[u8]); 4] = [
+            (b"OS/2", &os2),
+            (b"head", &head),
+            (b"hhea", &hhea),
+            (b"maxp", &maxp),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x00\x01\x00\x00");
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+        out.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+        out.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            let pad = (4 - (data.len() % 4)) % 4;
+            out.extend(std::iter::repeat(0u8).take(pad));
+        }
+        out
+    }
+
+    fn build_minimal_ttc(faces: &[(u16, u16, usize)]) -> Vec<u8> {
+        let header_len = 12 + faces.len() * 4;
+        let mut face_blobs = Vec::with_capacity(faces.len());
+        let mut face_offsets = Vec::with_capacity(faces.len());
+        let mut cursor = header_len;
+
+        for &(os2_version, fs_type, os2_len) in faces {
+            let mut blob = build_minimal_sfnt_with_os2(os2_version, fs_type, os2_len);
+            // Adjust table record offsets inside this face from face-relative to TTC-file-relative.
+            let num_tables = u16::from_be_bytes([blob[4], blob[5]]) as usize;
+            for i in 0..num_tables {
+                let off_pos = 12 + i * 16 + 8;
+                let rel_offset = u32::from_be_bytes(blob[off_pos..off_pos + 4].try_into().unwrap());
+                let abs_offset = rel_offset + cursor as u32;
+                blob[off_pos..off_pos + 4].copy_from_slice(&abs_offset.to_be_bytes());
+            }
+            face_offsets.push(cursor as u32);
+            cursor += blob.len();
+            face_blobs.push(blob);
+        }
+
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for offset in face_offsets {
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
+        for blob in face_blobs {
+            out.extend_from_slice(&blob);
+        }
+        out
+    }
+
+    #[test]
+    fn os2_version_fstype_and_length_parity_with_ttf_parser() {
+        type ExpectedPermissions = (&'static str, bool, bool);
+        let cases: &[(u16, u16, usize, ExpectedPermissions)] = &[
+            // Multi-bit fsType (0x000C = preview-print | editable):
+            // v0-v2 take least-restrictive ("editable"), v3+ require mutual exclusion ("unknown").
+            (0, 0x000C, 78, ("editable", true, true)),
+            (1, 0x000C, 86, ("editable", true, true)),
+            (2, 0x000C, 96, ("editable", true, true)),
+            (3, 0x000C, 96, ("unknown", false, false)),
+            (5, 0x000C, 100, ("unknown", false, false)),
+            // Multi-bit 0x0006 (restricted | preview-print):
+            (2, 0x0006, 96, ("preview-print", false, false)),
+            (3, 0x0006, 96, ("unknown", false, false)),
+            // Bits 8 (no subsetting) and 9 (bitmap embedding only) introduced in OS/2 v2:
+            // ignored in v0-v1, enforced in v2+.
+            (0, 0x0100, 78, ("installable", true, true)),
+            (1, 0x0100, 86, ("installable", true, true)),
+            (1, 0x0200, 86, ("installable", true, true)),
+            (1, 0x0300, 86, ("installable", true, true)),
+            (2, 0x0100, 96, ("installable", false, true)),
+            (2, 0x0200, 96, ("installable", true, false)),
+            (2, 0x0300, 96, ("installable", false, false)),
+            (3, 0x0100, 96, ("installable", false, true)),
+            (5, 0x0200, 100, ("installable", true, false)),
+            // Valid single-bit flags on v3 and v5:
+            (3, 0x0000, 96, ("installable", true, true)),
+            (3, 0x0002, 96, ("restricted", false, false)),
+            (3, 0x0004, 96, ("preview-print", false, false)),
+            (3, 0x0008, 96, ("editable", true, true)),
+            (5, 0x0008, 100, ("editable", true, true)),
+            // Truncated 10-byte OS/2 tables and min_len - 1 boundaries:
+            (0, 0x0000, 10, ("unknown", false, false)),
+            (1, 0x0000, 10, ("unknown", false, false)),
+            (2, 0x0000, 10, ("unknown", false, false)),
+            (3, 0x0000, 10, ("unknown", false, false)),
+            (5, 0x0000, 10, ("unknown", false, false)),
+            (0, 0x0000, 77, ("unknown", false, false)),
+            (1, 0x0000, 85, ("unknown", false, false)),
+            (2, 0x0000, 95, ("unknown", false, false)),
+            (3, 0x0000, 95, ("unknown", false, false)),
+            (5, 0x0000, 99, ("unknown", false, false)),
+            // Unsupported OS/2 version:
+            (6, 0x0000, 100, ("unknown", false, false)),
+        ];
+
+        for &(version, fs_type, os2_len, expected) in cases {
+            let bytes = build_minimal_sfnt_with_os2(version, fs_type, os2_len);
+            assert!(
+                ttf_parser::Face::parse(&bytes, 0).is_ok(),
+                "synthetic SFNT failed ttf-parser::Face::parse for v{version} len={os2_len}"
+            );
+            let parsed = font_permissions(&bytes, 0);
+            let fast = read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0);
+            assert_eq!(
+                parsed, expected,
+                "unexpected ttf-parser result for v{version} fsType=0x{fs_type:04X} len={os2_len}"
+            );
+            assert_eq!(
+                fast,
+                Some(parsed),
+                "fast SFNT OS/2 path diverged for v{version} fsType=0x{fs_type:04X} len={os2_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn os2_reserved_bit0_maps_to_unknown() {
+        assert_eq!(
+            permissions_from_fs_type(2, 0x0001),
+            ("unknown", false, false)
+        );
+        assert_eq!(
+            permissions_from_fs_type(3, 0x0001),
+            ("unknown", false, false)
+        );
+        let bytes = build_minimal_sfnt_with_os2(3, 0x0001, 96);
+        assert_eq!(
+            read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0),
+            Some(font_permissions(&bytes, 0))
+        );
+    }
+
+    #[test]
+    fn os2_table_truncated_past_eof_returns_unknown() {
+        let mut bytes = build_minimal_sfnt_with_os2(3, 0x0000, 96);
+        // Truncate the file before the end of the declared 96-byte OS/2 table.
+        // Header (12) + 4 records (64) = 76; OS/2 starts at 76, so length 90 leaves
+        // only 14 bytes of OS/2 in the file despite the directory declaring 96.
+        bytes.truncate(90);
+        assert_eq!(
+            read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0),
+            Some(("unknown", false, false))
+        );
+    }
+
+    #[test]
+    fn ttc_collection_reads_version_aware_os2_per_face() {
+        let ttc = build_minimal_ttc(&[
+            (1, 0x0100, 86),  // face 0: v1 ignores bit 8 -> ("installable", true, true)
+            (2, 0x000C, 96),  // face 1: v2 multi-bit -> ("editable", true, true)
+            (3, 0x000C, 96),  // face 2: v3 multi-bit -> ("unknown", false, false)
+            (5, 0x0200, 100), // face 3: v5 bitmap-only -> ("installable", true, false)
+        ]);
+        for face_index in 0..4u32 {
+            let expected = font_permissions(&ttc, face_index);
+            let actual = read_sfnt_os2_permissions(&mut std::io::Cursor::new(&ttc), face_index);
+            assert_eq!(
+                actual,
+                Some(expected),
+                "TTC face {face_index} fast OS/2 permissions diverged from ttf-parser"
+            );
+        }
     }
 }
