@@ -97,3 +97,105 @@ export async function createMultipageTableDocx(): Promise<Uint8Array> {
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+// 1x1 solid #2563eb PNG (scaled to 200x140px via OOXML wp:extent).
+const BLUE_PIXEL_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg=='
+
+export async function createRightAlignedFloatDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Default Extension="png" ContentType="image/png"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/float-box.png"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('media')?.file('float-box.png', BLUE_PIXEL_PNG_BASE64, { base64: true })
+
+  const bodyText =
+    'Right-aligned floating objects must constrain wrapped body lines to the remaining column width '
+    + 'starting from columnOrigin rather than x=0 so that no characters ever collide with the float box. '
+    + 'This verification paragraph intentionally repeats across multiple lines beside the 200px floating '
+    + 'rectangle on a standard 624px Letter column with 96px margins, and then continues cleanly below '
+    + 'the floating object at full column width once the vertical exclusion zone ends. '
+    + 'Every wrapped line beside the float should stay strictly to the left of the float left edge.'
+
+  // Letter page: 8.5in x 11in (12240 x 15840 dxa), 1in (1440 dxa = 96px) margins -> 624px column.
+  // Float: 200px x 140px (1905000 x 1333500 EMU), right-aligned to margin (x = 96 + 424 = 520px).
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document
+      xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+      xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+      xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+      xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+      <w:body>
+        <w:p>
+          <w:r>
+            <w:drawing>
+              <wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
+                <wp:simplePos x="0" y="0"/>
+                <wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH>
+                <wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>
+                <wp:extent cx="1905000" cy="1333500"/>
+                <wp:effectExtent l="0" t="0" r="0" b="0"/>
+                <wp:wrapSquare wrapText="bothSides"/>
+                <wp:docPr id="1" name="Right Float Box"/>
+                <wp:cNvGraphicFramePr>
+                  <a:graphicFrameLocks noChangeAspect="1"/>
+                </wp:cNvGraphicFramePr>
+                <a:graphic>
+                  <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                    <pic:pic>
+                      <pic:nvPicPr>
+                        <pic:cNvPr id="1" name="float-box.png"/>
+                        <pic:cNvPicPr/>
+                      </pic:nvPicPr>
+                      <pic:blipFill>
+                        <a:blip r:embed="rId2"/>
+                        <a:stretch><a:fillRect/></a:stretch>
+                      </pic:blipFill>
+                      <pic:spPr>
+                        <a:xfrm>
+                          <a:off x="0" y="0"/>
+                          <a:ext cx="1905000" cy="1333500"/>
+                        </a:xfrm>
+                        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                      </pic:spPr>
+                    </pic:pic>
+                  </a:graphicData>
+                </a:graphic>
+              </wp:anchor>
+            </w:drawing>
+          </w:r>
+          <w:r><w:t>${bodyText}</w:t></w:r>
+        </w:p>
+        <w:p><w:r><w:t>${bodyText}</w:t></w:r></w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
