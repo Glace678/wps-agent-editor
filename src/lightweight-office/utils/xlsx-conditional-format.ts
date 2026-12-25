@@ -19,7 +19,7 @@ const CELLIS_OPERATOR_TO_CONDITION: Record<string, string> = {
 
 type DxfStyleShape = {
   font?: { color?: ExtendedExcelColor }
-  fill?: { fgColor?: ExtendedExcelColor }
+  fill?: { fgColor?: ExtendedExcelColor; bgColor?: ExtendedExcelColor }
 }
 
 /**
@@ -33,10 +33,32 @@ function toFortuneCfFormat(
 ): { textColor: string | null; cellColor: string | null } {
   const fontColor = resolveExcelColor(style?.font?.color, themeColors)
   const fillColor = resolveExcelColor(style?.fill?.fgColor, themeColors)
+    ?? resolveExcelColor(style?.fill?.bgColor, themeColors)
   return {
     textColor: fontColor ?? null,
     cellColor: fillColor ?? null,
   }
+}
+
+function hexToRgbCss(hex: string): string {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex
+  return `rgb(${[0, 2, 4]
+    .map((offset) => parseInt(clean.slice(offset, offset + 2), 16))
+    .join(',')})`
+}
+
+const CONTAINS_TEXT_SEARCH_RE = /^=?\s*NOT\s*\(\s*ISERROR\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[\s\S]*\)\s*\)\s*\)$/i
+const QUOTED_LITERAL_RE = /^"((?:[^"]|"")*)"$/
+
+function extractContainsTextValue(text: unknown, formula: unknown): string {
+  if (typeof text === 'string') return text
+  if (formula === undefined || formula === null) return ''
+  const raw = String(formula).trim()
+  const searchMatch = CONTAINS_TEXT_SEARCH_RE.exec(raw)
+  if (searchMatch) return searchMatch[1].replace(/""/g, '"')
+  const quotedMatch = QUOTED_LITERAL_RE.exec(raw)
+  if (quotedMatch) return quotedMatch[1].replace(/""/g, '"')
+  return String(formula)
 }
 
 const addressToCellRange = (ref: string): { row: number[]; column: number[] }[] => {
@@ -71,7 +93,7 @@ export function collectFortuneConditionalFormats(
         formulae?: unknown[]
         text?: string
         style?: DxfStyleShape
-        color?: Array<{ argb?: string }>
+        color?: ExtendedExcelColor | Array<ExtendedExcelColor>
         cfvo?: Array<{ type?: string; value?: number }>
       }
       if (r.type === 'cellIs' || r.type === 'containsText' || r.type === 'expression') {
@@ -79,7 +101,7 @@ export function collectFortuneConditionalFormats(
         let conditionValue: string[]
         if (r.type === 'containsText') {
           conditionName = 'textContains'
-          conditionValue = [String(r.text ?? r.formulae?.[0] ?? '')]
+          conditionValue = [extractContainsTextValue(r.text, r.formulae?.[0])]
         } else if (r.type === 'expression') {
           conditionName = 'formula'
           conditionValue = (r.formulae ?? []).slice(0, 1).map((value) => String(value))
@@ -97,23 +119,21 @@ export function collectFortuneConditionalFormats(
           format: toFortuneCfFormat(r.style, themeColors),
         })
       } else if (r.type === 'colorScale') {
-        const colors = (r.color ?? [])
-          .map((color) => normalizeRgb(color.argb))
+        const rawColors = Array.isArray(r.color) ? r.color : []
+        const colors = rawColors
+          .map((color) => resolveExcelColor(color, themeColors))
           .filter((color): color is string => Boolean(color))
-          .map((color) => `rgb(${[0, 2, 4]
-            .map((offset) => parseInt(color.slice(offset, offset + 2), 16))
-            .join(',')})`)
+          .map(hexToRgbCss)
         if (colors.length >= 2) {
           result.push({ type: 'colorGradation', cellrange, format: colors })
         }
       } else if (r.type === 'dataBar') {
-        const barColor = normalizeRgb(r.color?.[0]?.argb) ?? '638EC6'
+        const rawBarColor = Array.isArray(r.color) ? r.color[0] : r.color
+        const barColor = resolveExcelColor(rawBarColor, themeColors) ?? '#638EC6'
         result.push({
           type: 'dataBar',
           cellrange,
-          format: [`rgb(${[0, 2, 4]
-            .map((offset) => parseInt(barColor.slice(offset, offset + 2), 16))
-            .join(',')})`],
+          format: [hexToRgbCss(barColor)],
         })
       }
       // top10, aboveAverage, iconSet, timePeriod are not mapped on import.
@@ -198,10 +218,10 @@ export function applyFortuneConditionalFormats(
 
   let priority = 1
   for (const entry of entries) {
-    const ref = (entry.cellrange ?? [])
+    const refs = (entry.cellrange ?? [])
       .map(cfRangeToRef)
       .filter((text: string | undefined): text is string => Boolean(text))
-      .join(' ')
+    const ref = refs.join(' ')
     if (!ref) continue
 
     if (entry.type === 'dataBar') {
@@ -242,14 +262,17 @@ export function applyFortuneConditionalFormats(
       let rule: ExcelJS.ConditionalFormattingRule
       if (conditionName === 'textContains') {
         const text = String(entry.conditionValue?.[0] ?? '')
+        const topLeftCell = refs[0].split(':')[0]
+        const escaped = text.replace(/"/g, '""')
         // The ContainsText type drops `formulae`; exceljs writes it anyway,
-        // so construct through an object literal and cast.
+        // and omits the `text` attribute on `<cfRule>`, so emit a valid OOXML
+        // `NOT(ISERROR(SEARCH("...",topLeft)))` formula with escaped quotes.
         rule = {
           type: 'containsText',
           operator: 'containsText',
           priority,
           text,
-          formulae: [`"${text.replace(/"/g, '""')}"`],
+          formulae: [`NOT(ISERROR(SEARCH("${escaped}",${topLeftCell})))`],
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
       } else if (conditionName === 'formula') {
