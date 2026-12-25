@@ -32,7 +32,7 @@ export function isImageFile(filePath: string): boolean {
 
 export const SUPPORTED_SPECIAL_FILE_NAMES = CODE_SPECIAL_FILE_NAMES
 
-function toArrayBuffer(data: Uint8Array): ArrayBuffer {
+export function toArrayBuffer(data: Uint8Array): ArrayBuffer {
   const bytes = toUint8Array(data)
   // Zero-copy fast path when the view owns a standalone ArrayBuffer (never a SharedArrayBuffer).
   if (
@@ -210,7 +210,12 @@ export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> 
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+  if (
+    epoch === invalidationEpoch
+    && stat
+    && buffer.byteLength > 0
+    && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES
+  ) {
     putPreparedEntry(key, filePath, stat, buffer.byteLength, {
       ...wordBuffer,
       buffer: buffer.slice(0),
@@ -239,7 +244,12 @@ export async function readPresentationBuffer(filePath: string): Promise<Presenta
     normalizedWmfCount: result.normalizedWmfCount,
   }
   const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+  if (
+    epoch === invalidationEpoch
+    && stat
+    && buffer.byteLength > 0
+    && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES
+  ) {
     putPreparedEntry(key, filePath, stat, buffer.byteLength, {
       ...presentationBuffer,
       buffer: buffer.slice(0),

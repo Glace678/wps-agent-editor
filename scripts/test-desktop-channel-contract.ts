@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { base64ToBytes, encodeWae1 } from '../src/platform/binary'
+import { invalidatePreparedFileCache, readWordBuffer, toArrayBuffer } from '../src/lightweight-office/utils/file-io'
+import { base64ToBytes, decodeWae1, encodeWae1 } from '../src/platform/binary'
 import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
 import { useAgentStore } from '../src/stores/agent.store'
@@ -62,6 +63,15 @@ configureTauriBindings({
         },
       ] as T
     }
+    if (command === 'files_stat') {
+      return {
+        exists: true,
+        size: 2,
+        modifiedAt: 100,
+        createdAt: 100,
+        extension: 'docx',
+      } as T
+    }
     if (command === 'documents_prepare_word') {
       return encodeWae1({
         convertedFromLegacy: false,
@@ -86,16 +96,110 @@ async function main(): Promise<void> {
   assert.equal(desktopApi.files.getGrantId('C:\\workspace\\restored.txt'), 'session-writable-grant')
 
   assert.deepEqual([...base64ToBytes('AQI=', 2)], [1, 2])
+  assert.deepEqual([...base64ToBytes(' A Q\tI\r\n= ', 2)], [1, 2])
+  assert.deepEqual([...base64ToBytes('AQ==\n', 1)], [1])
+  assert.deepEqual([...base64ToBytes('AQI', 2)], [1, 2])
+  assert.deepEqual([...base64ToBytes('AQ', 1)], [1])
+  assert.deepEqual([...base64ToBytes('', 0)], [])
+  assert.deepEqual([...base64ToBytes(' \t\r\n ', 0)], [])
   assert.throws(() => base64ToBytes('AAAAA', 2), { code: 'file-too-large' })
   assert.throws(() => base64ToBytes('AQID', 2), { code: 'file-too-large' })
+  assert.throws(() => base64ToBytes('AQ ID\n', 2), { code: 'file-too-large' })
+  assert.throws(() => base64ToBytes('AQ==', 0), { code: 'file-too-large' })
+  assert.throws(() => base64ToBytes('AQI=', -1), { code: 'invalid-argument' })
+  assert.throws(() => base64ToBytes('AQI=', 1.5), { code: 'invalid-argument' })
+  for (const invalidBase64 of [
+    'A',
+    'AAAAA',
+    'AQ!#',
+    'A\u00a0QI=',
+    'AQ\vI=',
+    'AQ=',
+    'A===',
+    '====',
+    'AA=A',
+    'A=A=',
+    '==',
+    'AR==',
+    'AQJ=',
+    'AR',
+    'AQJ',
+  ]) {
+    assert.throws(() => base64ToBytes(invalidBase64), { code: 'invalid-binary' }, `Expected invalid-binary for ${JSON.stringify(invalidBase64)}`)
+  }
+
+  // Verify the native Uint8Array.fromBase64 fast path when present on the runtime.
+  const ctor = Uint8Array as Uint8ArrayConstructor & {
+    fromBase64?: (input: string, options?: { alphabet?: string; lastChunkHandling?: string }) => Uint8Array
+  }
+  const originalFromBase64 = ctor.fromBase64
+  try {
+    let nativeCalls = 0
+    ctor.fromBase64 = (input, options) => {
+      nativeCalls += 1
+      assert.equal(options?.alphabet, 'base64')
+      assert.equal(options?.lastChunkHandling, 'strict')
+      if (input === 'BAD!') throw new SyntaxError('bad base64')
+      return new Uint8Array(Buffer.from(input, 'base64'))
+    }
+    assert.deepEqual([...base64ToBytes(' AQ I=\n', 2)], [1, 2])
+    assert.deepEqual([...base64ToBytes('AQI', 2)], [1, 2])
+    assert.equal(nativeCalls, 2)
+    assert.throws(() => base64ToBytes('BAD!'), { code: 'invalid-binary' })
+  } finally {
+    if (originalFromBase64 === undefined) {
+      delete ctor.fromBase64
+    } else {
+      ctor.fromBase64 = originalFromBase64
+    }
+  }
+
+  // WAE1 decode must return a standalone payload buffer so toArrayBuffer is zero-copy.
+  const wae1NonEmpty = decodeWae1<{ ok: boolean }>(encodeWae1({ ok: true }, new Uint8Array([0x50, 0x4b, 0x03, 0x04])))
+  assert.equal(wae1NonEmpty.metadata.ok, true)
+  assert.deepEqual([...wae1NonEmpty.payload], [0x50, 0x4b, 0x03, 0x04])
+  assert.equal(wae1NonEmpty.payload.byteOffset, 0)
+  assert.equal(wae1NonEmpty.payload.byteLength, wae1NonEmpty.payload.buffer.byteLength)
+  assert.equal(wae1NonEmpty.payload.buffer instanceof ArrayBuffer, true)
+  assert.equal(toArrayBuffer(wae1NonEmpty.payload), wae1NonEmpty.payload.buffer)
+
+  const wae1Empty = decodeWae1<{ empty: boolean }>(encodeWae1({ empty: true }, new Uint8Array(0)))
+  assert.equal(wae1Empty.metadata.empty, true)
+  assert.equal(wae1Empty.payload.byteOffset, 0)
+  assert.equal(wae1Empty.payload.byteLength, 0)
+  assert.equal(wae1Empty.payload.buffer.byteLength, 0)
+  assert.equal(toArrayBuffer(wae1Empty.payload), wae1Empty.payload.buffer)
+
+  const shared = new SharedArrayBuffer(4)
+  const sharedView = new Uint8Array(shared)
+  sharedView.set([9, 8, 7, 6])
+  const copiedFromShared = toArrayBuffer(sharedView)
+  assert.equal(copiedFromShared instanceof ArrayBuffer, true)
+  assert.deepEqual([...new Uint8Array(copiedFromShared)], [9, 8, 7, 6])
+
+  const slicedView = new Uint8Array([0, 1, 2, 3]).subarray(1, 3)
+  const copiedFromSubarray = toArrayBuffer(slicedView)
+  assert.notEqual(copiedFromSubarray, slicedView.buffer)
+  assert.deepEqual([...new Uint8Array(copiedFromSubarray)], [1, 2])
 
   desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.ts', grantId: 'debug-grant' })
   desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.docx', grantId: 'word-grant' })
   const preparedWord = await desktopApi.documents.prepareWord('C:\\workspace\\example.docx')
   assert.deepEqual([...preparedWord.data], [0x50, 0x4b])
+  assert.equal(preparedWord.data.byteOffset, 0)
+  assert.equal(preparedWord.data.byteLength, preparedWord.data.buffer.byteLength)
   assert.equal(preparedWord.normalizedLegacyImageCount, 2)
   assert.equal(preparedWord.normalizedTableCount, 3)
   assert.equal(preparedWord.removedUnderlineRunCount, 4)
+
+  // readWordBuffer must preserve cache isolation even though toArrayBuffer is zero-copy.
+  invalidatePreparedFileCache()
+  const firstWordRead = await readWordBuffer('C:\\workspace\\example.docx')
+  assert.deepEqual([...new Uint8Array(firstWordRead.buffer)], [0x50, 0x4b])
+  new Uint8Array(firstWordRead.buffer)[0] = 0xff
+  const secondWordRead = await readWordBuffer('C:\\workspace\\example.docx')
+  assert.deepEqual([...new Uint8Array(secondWordRead.buffer)], [0x50, 0x4b])
+  invalidatePreparedFileCache()
   const delivered: string[] = []
   await desktopApi.agents.chat({ agentId: 'agent', messages: [], conversationId: undefined, runId: 'agent-1', onEvent: (event) => delivered.push(event.runId) })
   await desktopApi.agents.chat({ agentId: 'agent', messages: [], conversationId: undefined, runId: 'agent-2', onEvent: (event) => delivered.push(event.runId) })
