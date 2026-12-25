@@ -129,27 +129,25 @@ fn local_inspector_addr_accepts_ipv4_ipv6_and_localhost_only() {
 
 fn spawn_test_child() -> Child {
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd.exe")
-            .args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
+    let mut command = {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"]);
+        command
+    };
     #[cfg(not(windows))]
-    {
-        Command::new("/bin/sh")
-            .args(["-c", "sleep 5"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 5"]);
+        command
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    reaper::configure_std_process_group(&mut command);
+    let child = command.spawn().unwrap();
+    reaper::bind_std_child(&child);
+    child
 }
 
 fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
@@ -200,7 +198,9 @@ fn remove_session_only_evicts_matching_arc_instance() {
     remove_session(&first);
     let retained = sessions().lock().get(&key).cloned();
     assert!(
-        retained.as_ref().is_some_and(|entry| Arc::ptr_eq(entry, &second)),
+        retained
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(entry, &second)),
         "dying session must not evict a newer session with the same id"
     );
 

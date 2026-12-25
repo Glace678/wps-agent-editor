@@ -62,6 +62,7 @@ pub(super) fn is_same_process(expected: &ProcessIdentity) -> bool {
         && query_process_identity(expected.pid).is_ok_and(|actual| actual == *expected)
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
 pub(super) fn recursive_process_descendants(
     root_pid: u32,
     links: &[ProcessLink],

@@ -310,7 +310,10 @@ fn terminate_child(session: &DebugSession) -> Option<i32> {
     let status = match guard.child.kill() {
         Ok(()) => guard.child.wait().ok(),
         Err(error) => {
-            log::debug!("debug child kill failed for session {}: {error}", session.id);
+            log::debug!(
+                "debug child kill failed for session {}: {error}",
+                session.id
+            );
             guard.child.try_wait().ok().flatten()
         }
     };

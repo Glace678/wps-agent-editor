@@ -37,8 +37,10 @@ use hmac::{Hmac, Mac};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, windows, target_os = "linux"))]
+use std::collections::{BTreeSet, VecDeque};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
     io::Read,
@@ -680,12 +682,14 @@ fn validate_state(state: &HealthState) -> AppResult<()> {
 const MAX_PROCESS_TREE_PROCESSES: usize = 4_096;
 const MAX_PROCESS_TREE_PASSES: usize = 64;
 
+#[cfg(any(test, windows, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessLink {
     pid: u32,
     parent_pid: u32,
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessDescendant {
     pid: u32,
@@ -749,6 +753,7 @@ fn terminate_process_tree_if_same(_expected: &ProcessIdentity) -> AppResult<()> 
 }
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MacosProcBsdInfo {

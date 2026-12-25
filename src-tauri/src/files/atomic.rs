@@ -463,7 +463,10 @@ mod tests {
         drop(initial);
 
         let before = PreservedSecurity::capture(&target).expect("capture protected DACL");
-        assert!(before.dacl_protected, "fixture should have SE_DACL_PROTECTED");
+        assert!(
+            before.dacl_protected,
+            "fixture should have SE_DACL_PROTECTED"
+        );
         drop(before);
 
         write_atomic(&target, b"secret-v2").unwrap();

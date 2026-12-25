@@ -373,11 +373,7 @@ impl ConversationStore {
         // concurrent saves so a deleted record cannot be revived by an in-flight
         // save reading a stale summary snapshot.
         let _gate = self.write_gate.lock();
-        let present = self
-            .summaries
-            .read()
-            .iter()
-            .any(|summary| summary.id == id);
+        let present = self.summaries.read().iter().any(|summary| summary.id == id);
         if !present {
             return Ok(false);
         }

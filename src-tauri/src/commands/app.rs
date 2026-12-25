@@ -267,11 +267,7 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
 /// application menu, and the native macOS menu.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
     let windows = app.webview_windows();
-    let Some(generation) = state
-        .window_guard
-        .lock()
-        .arm_quit(windows.keys().cloned())
-    else {
+    let Some(generation) = state.window_guard.lock().arm_quit(windows.keys().cloned()) else {
         return Ok(success());
     };
     for window in windows.values() {

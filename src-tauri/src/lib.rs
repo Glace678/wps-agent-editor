@@ -76,7 +76,11 @@ pub fn run() {
                     state.revoke_window(window.label());
                     // An active quit flow waits for this window's ack that will
                     // now never arrive; release its label slot after cleanup.
-                    if state.window_guard.lock().note_window_destroyed(window.label()) {
+                    if state
+                        .window_guard
+                        .lock()
+                        .note_window_destroyed(window.label())
+                    {
                         window.app_handle().exit(0);
                     }
                 }

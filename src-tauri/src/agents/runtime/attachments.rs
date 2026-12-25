@@ -492,7 +492,13 @@ pub(super) fn attachment_signature(
     // must not be served to a later larger-budget request.
     digest.update([0]);
     digest.update(maximum_chars.to_le_bytes());
-    for (index, attachment) in message.attachments.as_deref().unwrap_or(&[]).iter().enumerate() {
+    for (index, attachment) in message
+        .attachments
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         digest.update([0]);
         digest.update(attachment.path.as_bytes());
         digest.update([0]);

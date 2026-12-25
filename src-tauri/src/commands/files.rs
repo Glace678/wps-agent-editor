@@ -974,7 +974,13 @@ mod tests {
         assert_eq!(error.code, "access-denied");
         assert_eq!(
             access
-                .resolve("main", &attachment.path, &attachment.grant_id, true, Some(false))
+                .resolve(
+                    "main",
+                    &attachment.path,
+                    &attachment.grant_id,
+                    true,
+                    Some(false)
+                )
                 .unwrap_err()
                 .code,
             "access-denied"
