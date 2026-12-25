@@ -1,8 +1,10 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
   AppApi,
   DesktopApi,
+  DesktopChannel,
   DesktopPlatform,
   DocumentsApi,
   FileClipboardResult,
@@ -20,6 +22,7 @@ import type {
   ProcessApi,
   ProvidersApi,
   SystemFontFace,
+  TerminalEvent,
 } from '@/types/desktop-api'
 import type { AgentConfig } from '@/types/agent'
 import type {
@@ -176,6 +179,23 @@ function successResult(value: unknown): { success: boolean } {
   return { success: value === true }
 }
 
+function invokeSafely<T>(
+  label: string,
+  handler: (payload: T) => unknown,
+  payload: T,
+): void {
+  try {
+    const result = handler(payload)
+    if (result !== undefined && result !== null && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        console.error(label, AppError.from(error))
+      })
+    }
+  } catch (error: unknown) {
+    console.error(label, AppError.from(error))
+  }
+}
+
 /**
  * Build a streaming channel that forwards only events matching `predicate`
  * (review R3). The chat / runTask / debugStart / terminalStart channel blocks
@@ -184,11 +204,38 @@ function successResult(value: unknown): { success: boolean } {
  */
 function filteredChannel<T>(
   predicate: (event: unknown) => boolean,
-  onEvent: (event: T) => void,
-) {
+  onEvent: (event: T) => unknown,
+  label = 'channel',
+): DesktopChannel<T> {
   return desktopTransport.channel<T>((event: unknown) => {
-    if (predicate(event)) onEvent(event as T)
+    let matched = false
+    try {
+      matched = predicate(event)
+    } catch (error: unknown) {
+      console.error(`[desktop-channel] ${label} predicate failed`, AppError.from(error))
+      return
+    }
+    if (!matched) return
+    invokeSafely(`[desktop-channel] ${label} handler failed`, onEvent, event as T)
   })
+}
+
+const activeDebugChannels = new Map<string, DesktopChannel<RoutedDebugEvent>>()
+const activeTerminalChannels = new Map<string, DesktopChannel<TerminalEvent>>()
+
+function detachTrackedChannel<T>(
+  registry: Map<string, DesktopChannel<T>>,
+  sessionId: string,
+  expectedChannel?: DesktopChannel<T>,
+): void {
+  if (expectedChannel) {
+    expectedChannel.onmessage = null
+  }
+  const current = registry.get(sessionId)
+  if (!current) return
+  if (expectedChannel && current !== expectedChannel) return
+  current.onmessage = null
+  registry.delete(sessionId)
 }
 
 /** Minimal guard for the { summary, messages } conversation record shape. */
@@ -651,24 +698,42 @@ const agents: AgentsApi = {
     },
   },
   async chat({ agentId, messages, conversationId, runId, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult | { error: string }>(DESKTOP_COMMANDS.agents.chat, {
-      request: { agentId, messages, conversationId, runId },
-      onEvent: filteredChannel<AgentCollaborationEvent>(
-        (event) => isRecord(event) && event.runId === runId,
-        onEvent,
-      ),
-    })
-    return { runId, result }
+    const channel = filteredChannel<AgentCollaborationEvent>(
+      (event) => isRecord(event) && event.runId === runId,
+      onEvent,
+      'agents.chat',
+    )
+    try {
+      const result = await desktopTransport.invoke<AgentTaskResult | { error: string }>(
+        DESKTOP_COMMANDS.agents.chat,
+        {
+          request: { agentId, messages, conversationId, runId },
+          onEvent: channel,
+        },
+      )
+      return { runId, result }
+    } finally {
+      channel.onmessage = null
+    }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult[] | { error: string }>(DESKTOP_COMMANDS.agents.runTask, {
-      request: { agentIds, task, runId, rootAgentId, mode },
-      onEvent: filteredChannel<AgentCollaborationEvent>(
-        (event) => isRecord(event) && event.runId === runId,
-        onEvent,
-      ),
-    })
-    return { runId, result }
+    const channel = filteredChannel<AgentCollaborationEvent>(
+      (event) => isRecord(event) && event.runId === runId,
+      onEvent,
+      'agents.runTask',
+    )
+    try {
+      const result = await desktopTransport.invoke<AgentTaskResult[] | { error: string }>(
+        DESKTOP_COMMANDS.agents.runTask,
+        {
+          request: { agentIds, task, runId, rootAgentId, mode },
+          onEvent: channel,
+        },
+      )
+      return { runId, result }
+    } finally {
+      channel.onmessage = null
+    }
   },
   async cancel(runId) {
     const result = await invokeDesktop<unknown>(
@@ -786,19 +851,50 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.runCode,
     accessArgs(filePath),
   ),
-  debugStart(sessionId, filePath, breakpoints, onEvent) {
-    return desktopTransport.invoke(DESKTOP_COMMANDS.process.debugStart, {
-      request: { sessionId, ...accessArgs(filePath), breakpoints },
-      onEvent: filteredChannel(
-        (event) => isRecord(event) && event.sessionId === sessionId,
-        onEvent,
-      ),
-    })
+  async debugStart(sessionId, filePath, breakpoints, onEvent) {
+    const fileAccess = accessArgs(filePath)
+    const channel = filteredChannel<RoutedDebugEvent>(
+      (event) => isRecord(event) && event.sessionId === sessionId,
+      (event) => {
+        try {
+          return onEvent(event)
+        } finally {
+          if (event.event === 'exit') {
+            detachTrackedChannel(activeDebugChannels, sessionId, channel)
+          }
+        }
+      },
+      'process.debugStart',
+    )
+    detachTrackedChannel(activeDebugChannels, sessionId)
+    activeDebugChannels.set(sessionId, channel)
+    try {
+      const result = await desktopTransport.invoke<DebugStartResult>(
+        DESKTOP_COMMANDS.process.debugStart,
+        {
+          request: { sessionId, ...fileAccess, breakpoints },
+          onEvent: channel,
+        },
+      )
+      if (!result?.ok) {
+        detachTrackedChannel(activeDebugChannels, sessionId, channel)
+      }
+      return result
+    } catch (error) {
+      detachTrackedChannel(activeDebugChannels, sessionId, channel)
+      throw error
+    }
   },
-  debugStop: (sessionId) => invokeDesktop(
-    DESKTOP_COMMANDS.process.debugStop,
-    { sessionId },
-  ),
+  async debugStop(sessionId) {
+    try {
+      return await invokeDesktop<{ success: boolean }>(
+        DESKTOP_COMMANDS.process.debugStop,
+        { sessionId },
+      )
+    } finally {
+      detachTrackedChannel(activeDebugChannels, sessionId)
+    }
+  },
   debugCommand: (sessionId, command) => invokeDesktop(
     DESKTOP_COMMANDS.process.debugCommand,
     { request: { sessionId, command } },
@@ -807,20 +903,44 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.debugEvaluate,
     { request: { sessionId, expression, id } },
   ),
-  terminalStart(sessionId, options, onEvent) {
+  async terminalStart(sessionId, options, onEvent) {
     const cwd = options?.cwd ? accessArgs(options.cwd) : undefined
-    return desktopTransport.invoke(DESKTOP_COMMANDS.process.terminalStart, {
-      request: {
-        sessionId,
-        cols: options?.cols,
-        rows: options?.rows,
-        ...(cwd ? { cwd: cwd.path, grantId: cwd.grantId } : {}),
+    const channel = filteredChannel<TerminalEvent>(
+      (event) => isRecord(event) && event.sessionId === sessionId,
+      (event) => {
+        try {
+          return onEvent(event)
+        } finally {
+          if (event.type === 'exit') {
+            detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+          }
+        }
       },
-      onEvent: filteredChannel(
-        (event) => isRecord(event) && event.sessionId === sessionId,
-        onEvent,
-      ),
-    })
+      'process.terminalStart',
+    )
+    detachTrackedChannel(activeTerminalChannels, sessionId)
+    activeTerminalChannels.set(sessionId, channel)
+    try {
+      const result = await desktopTransport.invoke<{ started: boolean; cwd: string; sessionId: string }>(
+        DESKTOP_COMMANDS.process.terminalStart,
+        {
+          request: {
+            sessionId,
+            cols: options?.cols,
+            rows: options?.rows,
+            ...(cwd ? { cwd: cwd.path, grantId: cwd.grantId } : {}),
+          },
+          onEvent: channel,
+        },
+      )
+      if (!result?.started) {
+        detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+      }
+      return result
+    } catch (error) {
+      detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+      throw error
+    }
   },
   terminalWrite: (sessionId, data) => invokeDesktop(
     DESKTOP_COMMANDS.process.terminalWrite,
@@ -830,10 +950,16 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.terminalResize,
     { request: { sessionId, cols, rows } },
   ),
-  terminalKill: (sessionId) => invokeDesktop(
-    DESKTOP_COMMANDS.process.terminalKill,
-    { sessionId },
-  ),
+  async terminalKill(sessionId) {
+    try {
+      return await invokeDesktop<{ success: boolean }>(
+        DESKTOP_COMMANDS.process.terminalKill,
+        { sessionId },
+      )
+    } finally {
+      detachTrackedChannel(activeTerminalChannels, sessionId)
+    }
+  },
 }
 
 async function appVoid(
@@ -867,12 +993,30 @@ function assertSafeExternalUrl(url: string): void {
   }
 }
 
+export interface AppListenOptions {
+  signal?: AbortSignal
+}
+
+function resolveAbortSignal(options?: AppListenOptions | AbortSignal): AbortSignal | undefined {
+  if (!options) return undefined
+  if (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) return options
+  return 'signal' in options ? options.signal : undefined
+}
+
+type HardenedAppApi = Omit<AppApi, 'listen'> & {
+  listen: <T>(
+    channel: string,
+    callback: (payload: T) => void,
+    options?: AppListenOptions | AbortSignal,
+  ) => Promise<() => void>
+}
+
 // setLanguage / setTheme / performMenuAction / openUrl resolve here as a
 // constant `{ success: true }`: these fire-and-forget mutating commands reject
 // on the Rust side (AppError transport), so a resolved call already means the
 // native action was acknowledged. Deliberately not routed through successResult
 // (review D2 tracks surfacing backend SuccessResult envelopes for these).
-const app: AppApi = {
+const app: HardenedAppApi = {
   platform,
   async setLanguage(language) {
     await invokeDesktop(
@@ -935,10 +1079,67 @@ const app: AppApi = {
     return values.map((value) => grantedPath(value, 'app.takeStartupFiles'))
   },
   takeRecoveryNotices: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.takeRecoveryNotices),
-  listen: (channel, callback) => desktopTransport.listen(channel, callback),
+  async listen<T>(
+    channel: string,
+    callback: (payload: T) => void,
+    options?: AppListenOptions | AbortSignal,
+  ): Promise<() => void> {
+    const signal = resolveAbortSignal(options)
+    let disposed = signal?.aborted === true
+    let rawUnlisten: (() => void) | undefined
+
+    const unlisten = (): void => {
+      if (disposed) {
+        if (rawUnlisten) {
+          const dispose = rawUnlisten
+          rawUnlisten = undefined
+          dispose()
+        }
+        return
+      }
+      disposed = true
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      const dispose = rawUnlisten
+      rawUnlisten = undefined
+      dispose?.()
+    }
+
+    const onAbort = (): void => {
+      unlisten()
+    }
+
+    if (disposed) {
+      return unlisten
+    }
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    try {
+      const dispose = await desktopTransport.listen<T>(channel, (payload) => {
+        if (disposed) return
+        invokeSafely(`[desktop-event] Handler failed for ${channel}`, callback, payload)
+      })
+      if (disposed) {
+        dispose()
+        return unlisten
+      }
+      rawUnlisten = dispose
+      return unlisten
+    } catch (error: unknown) {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      disposed = true
+      throw error
+    }
+  },
 }
 
-export const desktopApi: DesktopApi = {
+export const desktopApi: Omit<DesktopApi, 'app'> & { readonly app: HardenedAppApi } = {
   files,
   documents,
   agents,
