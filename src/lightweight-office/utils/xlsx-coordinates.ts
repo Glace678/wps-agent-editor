@@ -16,18 +16,26 @@ export function checkWorkbookRenderBudget(dimensions: Iterable<readonly [number,
   }
 }
 
+function stripEdgeQuotesAndSpace(value: string): string {
+  return value.replace(/^[\s']+|[\s']+$/g, '')
+}
+
 /** Drop illegal worksheet-name characters and guarantee uniqueness. */
 export function uniqueSheetName(name: string, index: number, used: Set<string>): string {
-  const cleaned = (name || `Sheet${index + 1}`)
-    .replace(/[\\/?*\[\]:]/g, ' ')
-    .trim()
-    .slice(0, 31) || `Sheet${index + 1}`
+  const fallback = `Sheet${index + 1}`
+  const cleaned = stripEdgeQuotesAndSpace(
+    stripEdgeQuotesAndSpace((name || fallback).replace(/[\\/?*\[\]:]/g, ' '))
+      .slice(0, 31),
+  ) || fallback
   let candidate = cleaned
   let suffix = 1
   while (used.has(candidate.toLowerCase())) {
     suffix += 1
     const suffixText = ` ${suffix}`
-    candidate = cleaned.slice(0, Math.max(1, 31 - suffixText.length)) + suffixText
+    const maxPrefixLength = Math.max(1, 31 - suffixText.length)
+    const prefix = stripEdgeQuotesAndSpace(cleaned.slice(0, maxPrefixLength))
+      || fallback.slice(0, maxPrefixLength)
+    candidate = prefix + suffixText
   }
   used.add(candidate.toLowerCase())
   return candidate
