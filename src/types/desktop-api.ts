@@ -213,6 +213,7 @@ export interface DocumentsApi {
     height: number
   }>
   setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  evictPrepareCache: (filePath: string) => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {

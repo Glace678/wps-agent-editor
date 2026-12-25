@@ -453,3 +453,47 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
     let fourth = prepare_word_with_metadata(&path).await.unwrap();
     assert_eq!(fourth.data.as_ref(), saved_bytes.as_slice());
 }
+
+#[tokio::test]
+async fn prepare_word_cache_replaces_on_seed_and_evicts_on_tab_close() {
+    let build_docx = |text: &str| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("evictable.docx");
+    let initial_bytes = build_docx("initial-content");
+    tokio::fs::write(&path, &initial_bytes).await.unwrap();
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data.as_ref(), initial_bytes.as_slice());
+    let (count_after_open, bytes_after_open) = prepare_cache_stats_for_path(&path);
+    assert_eq!(count_after_open, 1);
+    assert_eq!(bytes_after_open, initial_bytes.len());
+
+    // Saving & seeding replaces the prior entry for the same path instead of stacking.
+    let saved_bytes = build_docx("saved-content-much-longer-payload");
+    tokio::fs::write(&path, &saved_bytes).await.unwrap();
+    seed_word_cache(&path, &saved_bytes).await;
+    let (count_after_save, bytes_after_save) = prepare_cache_stats_for_path(&path);
+    assert_eq!(count_after_save, 1);
+    assert_eq!(bytes_after_save, saved_bytes.len());
+
+    // Tab-close eviction removes all cached entries for the closed path.
+    let evicted = evict_prepare_cache(&path).await;
+    assert_eq!(evicted, 1);
+    let (count_after_close, bytes_after_close) = prepare_cache_stats_for_path(&path);
+    assert_eq!(count_after_close, 0);
+    assert_eq!(bytes_after_close, 0);
+
+    // Subsequent eviction is an idempotent no-op.
+    assert_eq!(evict_prepare_cache(&path).await, 0);
+}

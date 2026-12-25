@@ -309,9 +309,16 @@ impl PrepareCache {
         if size > MAX_PREPARE_CACHE_ENTRY_BYTES {
             return;
         }
-        if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
-            if let Some((_, old)) = self.entries.remove(index) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+        // Evict any prior entry for the same (kind, path) so saves/reloads never
+        // stack multiple cached buffers for a single document path.
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].0.kind == key.kind && self.entries[idx].0.path == key.path {
+                if let Some((_, old)) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+                }
+            } else {
+                idx += 1;
             }
         }
         while !self.entries.is_empty()
@@ -324,6 +331,53 @@ impl PrepareCache {
         }
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.entries.push_back((key, value));
+    }
+
+    fn evict_path(&mut self, path: &Path, canonical: Option<&Path>) -> usize {
+        let mut evicted_count = 0;
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let entry_path = &self.entries[idx].0.path;
+            let matches = entry_path == path || canonical.is_some_and(|canon| entry_path == canon);
+            if matches {
+                if let Some((_, evicted)) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len());
+                    evicted_count += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        evicted_count
+    }
+}
+
+/// Evicts all cached prepared buffers for `path` (called when a document tab
+/// closes so process-lifetime cache entries do not persist after close).
+pub async fn evict_prepare_cache(path: &Path) -> usize {
+    let canonical = tokio::fs::canonicalize(path).await.ok();
+    if let Ok(mut guard) = prepare_cache().lock() {
+        guard.evict_path(path, canonical.as_deref())
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_cache_stats_for_path(path: &Path) -> (usize, usize) {
+    let canonical = std::fs::canonicalize(path).ok();
+    if let Ok(guard) = prepare_cache().lock() {
+        let mut count = 0;
+        let mut bytes = 0;
+        for (key, value) in &guard.entries {
+            if key.path == path || canonical.as_deref().is_some_and(|canon| key.path == canon) {
+                count += 1;
+                bytes += value.byte_len();
+            }
+        }
+        (count, bytes)
+    } else {
+        (0, 0)
     }
 }
 

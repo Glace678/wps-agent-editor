@@ -33,6 +33,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'app_window_toggle_fullscreen',
   'app_window_toggle_maximize',
   'documents_edit_presentation',
+  'documents_evict_prepare_cache',
   'documents_list_fonts',
   'documents_prepare_presentation',
   'documents_prepare_spreadsheet',

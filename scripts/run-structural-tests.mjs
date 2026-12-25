@@ -58,6 +58,7 @@ export const STRUCTURAL_TESTS = [
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
+  'test-word-memory-cleanup.ts',
   'test-word-toolbar-overflow.mjs',
 ]
 

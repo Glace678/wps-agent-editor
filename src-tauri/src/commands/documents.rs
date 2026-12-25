@@ -325,6 +325,26 @@ pub async fn documents_set_current_file(
     Ok(serde_json::json!({ "success": true }))
 }
 
+#[tauri::command]
+pub async fn documents_evict_prepare_cache(
+    path: String,
+    grant_id: Option<String>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    let target = if let Some(grant_id) = grant_id.as_deref() {
+        state
+            .files
+            .access
+            .resolve(window.label(), &path, grant_id, false, Some(false))
+            .unwrap_or_else(|_| PathBuf::from(&path))
+    } else {
+        PathBuf::from(&path)
+    };
+    converter::evict_prepare_cache(&target).await;
+    Ok(serde_json::json!({ "success": true }))
+}
+
 /// Bounds how many PNG clipboard decodes may run at once. Even with a pixel
 /// limit, decoding several near-limit images concurrently would stack the
 /// decoded and RGBA buffers; the semaphore caps that concurrency.

@@ -188,20 +188,9 @@ export interface WordFileBuffer {
 }
 
 export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> {
-  const key = preparedCacheKey('word', filePath)
-  if (preparedFileCache.has(key)) {
-    const stat = await tryStatFile(filePath)
-    const cached = getValidatedPreparedEntry<WordFileBuffer>(key, stat)
-    if (cached) {
-      return { ...cached, buffer: cached.buffer.slice(0) }
-    }
-  }
-  const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
   const result = await desktopApi.documents.prepareWord(filePath)
-  const buffer = toArrayBuffer(result.data)
-  const wordBuffer: WordFileBuffer = {
-    buffer,
+  return {
+    buffer: toArrayBuffer(result.data),
     convertedFromLegacy: result.convertedFromLegacy,
     converter: result.converter,
     nativeConversionFailed: result.nativeConversionFailed,
@@ -209,14 +198,6 @@ export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> 
     normalizedTableCount: result.normalizedTableCount,
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
-  const stat = await statPromise
-  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
-      ...wordBuffer,
-      buffer: buffer.slice(0),
-    })
-  }
-  return wordBuffer
 }
 
 export async function readPresentationBuffer(filePath: string): Promise<PresentationFileBuffer> {

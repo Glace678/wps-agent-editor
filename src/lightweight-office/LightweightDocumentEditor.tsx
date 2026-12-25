@@ -274,6 +274,11 @@ export function LightweightDocumentEditor() {
         setSessionDocuments(remaining.map((tab) => tab.path), nextActivePath)
       }
       if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) {
+        if (isTauriAvailable()) {
+          void desktopApi.documents.evictPrepareCache(closedPath).catch((error: unknown) => {
+            console.warn('[document] Failed to evict Rust prepare cache on tab close', error)
+          })
+        }
         releaseDocumentGrant(closedPath)
         invalidatePreparedFileCache(closedPath)
       }

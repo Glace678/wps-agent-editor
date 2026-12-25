@@ -205,12 +205,32 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
     reloadToken: number
-    file: File
+    name: string
+    size: number
+    handoff: {
+      type: string
+      name: string
+      data?: File
+    }
   } | null>(null)
-  const document = loadedDocument
+  const documentHandoffRef = useRef<{
+    type: string
+    name: string
+    data?: File
+  } | null>(null)
+  const releaseDocumentHandoff = useCallback((handoff?: { data?: File } | null) => {
+    const target = handoff ?? documentHandoffRef.current
+    if (target && 'data' in target) {
+      delete target.data
+    }
+    if (!handoff || documentHandoffRef.current === handoff) {
+      documentHandoffRef.current = null
+    }
+  }, [])
+  const activeDocument = loadedDocument
     && loadedDocument.path === filePath
     && loadedDocument.reloadToken === reloadToken
-    ? loadedDocument.file
+    ? loadedDocument
     : null
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
@@ -308,6 +328,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       refreshWordViewSnapshot()
     } else {
       clearViewSnapshotTimer()
+      setViewSnapshot((current) => (
+        current.html === '' && current.outline.length === 0
+          ? current
+          : { html: '', outline: [] }
+      ))
     }
   }, [clearViewSnapshotTimer, refreshWordViewSnapshot, viewMode])
 
@@ -525,6 +550,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     let cancelled = false
     const loadKey = `${filePath}:${reloadToken}`
     activeLoadKeyRef.current = loadKey
+    releaseDocumentHandoff()
     setLoadedDocument(null)
     setError(null)
     setErrorDetail('')
@@ -572,12 +598,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           prepared.bytes.byteOffset === 0 && prepared.bytes.byteLength === prepared.bytes.buffer.byteLength
             ? (prepared.bytes.buffer as ArrayBuffer)
             : prepared.bytes.slice().buffer
+        const handoff: { type: string; name: string; data?: File } = {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          name: prepared.displayName,
+          data: new File([filePart], prepared.displayName, {
+            type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          }),
+        }
+        documentHandoffRef.current = handoff
         setLoadedDocument({
           path: filePath,
           reloadToken,
-          file: new File([filePart], prepared.displayName, {
-            type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          }),
+          name: prepared.displayName,
+          size: prepared.bytes.byteLength,
+          handoff,
         })
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
@@ -602,12 +636,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         initGateTimerRef.current = null
       }
       clearViewSnapshotTimer()
+      releaseDocumentHandoff()
       cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
       instanceRef.current = null
       editorRef.current = null
       documentBridge.clear()
     }
-  }, [clearViewSnapshotTimer, filePath, reloadToken])
+  }, [clearViewSnapshotTimer, filePath, releaseDocumentHandoff, reloadToken])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
   const zoomRef = useRef(zoom)
@@ -967,7 +1002,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     )
   }
 
-  if (!document) {
+  if (!activeDocument) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
         <WaitingText
@@ -989,11 +1024,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     >
       <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
         <SuperDocEditor
-          key={`${filePath}:${reloadToken}:${document.name}:${document.size}`}
+          key={`${filePath}:${reloadToken}:${activeDocument.name}:${activeDocument.size}`}
           className="min-h-0 flex-1"
           style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}
           contained
-          document={document}
+          document={activeDocument.handoff}
           documentMode="editing"
           role="editor"
           telemetry={SUPERDOC_TELEMETRY_DISABLED}
@@ -1034,6 +1069,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               setEditorInstance(nextInst.activeEditor)
             }
             setSuperdocInstance(event.superdoc)
+            releaseDocumentHandoff(activeDocument.handoff)
             documentBridge.setWord(event.superdoc, savePathRef.current)
             isReadyRef.current = true
             onReady()

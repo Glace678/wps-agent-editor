@@ -163,6 +163,7 @@ pub fn run() {
             commands::documents::documents_save_binary,
             commands::documents::documents_save_text,
             commands::documents::documents_set_current_file,
+            commands::documents::documents_evict_prepare_cache,
             commands::documents::documents_edit_presentation,
             commands::documents::documents_list_fonts,
             commands::documents::documents_read_font,

@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type {
   AgentsApi,
   AppApi,
@@ -573,6 +573,17 @@ const documents: DocumentsApi = {
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
+    }
+    return { success: value.success }
+  },
+  async evictPrepareCache(filePath) {
+    const grantId = getFileGrantId(filePath)
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.documents.evictPrepareCache,
+      grantId ? { path: filePath, grantId } : { path: filePath, grantId: null },
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.evictPrepareCache returned invalid data', details: value })
     }
     return { success: value.success }
   },

@@ -33,6 +33,7 @@ export const DESKTOP_COMMANDS = {
     readFont: 'documents_read_font',
     copyImageToClipboard: 'documents_write_png_clipboard',
     setCurrentFile: 'documents_set_current_file',
+    evictPrepareCache: 'documents_evict_prepare_cache',
   },
   agents: {
     list: 'agents_list',
