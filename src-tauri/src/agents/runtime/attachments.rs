@@ -219,6 +219,7 @@ pub(super) fn format_extracted_attachment(
     )
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text(
     path: &PathBuf,
     extension: &str,
@@ -243,6 +244,7 @@ fn extract_zipped_document_text_with_cancel(
     extract_zipped_document_text_reader_with_cancel(file, extension, maximum_chars, cancel)
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text_bytes(
     bytes: &[u8],
     extension: &str,
@@ -270,6 +272,7 @@ fn extract_zipped_document_text_bytes_with_cancel(
     )
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
     reader: R,
     extension: &str,
@@ -422,6 +425,7 @@ pub(super) fn display_part_name(name: &str) -> String {
         .to_owned()
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
     extract_xml_text_with_cancel(bytes, &AtomicBool::new(false))
 }
