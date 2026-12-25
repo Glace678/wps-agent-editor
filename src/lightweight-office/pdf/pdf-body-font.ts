@@ -62,12 +62,17 @@ export function matchPdfBodyFont(eligible: SystemFontFace[], paragraph: PdfTextP
     if (match) return match
   }
   const preferred: string[] = []
+  const hasCjk = hasCjkCharacters(paragraph.text)
   if (paragraph.fontMono || parsed.monoHint) preferred.push('Courier New', 'Consolas')
-  if (hasCjkCharacters(paragraph.text)) preferred.push('DengXian', 'Microsoft YaHei', 'SimSun')
+  if (hasCjk) preferred.push('DengXian', 'Microsoft YaHei', 'SimSun')
   for (const name of preferred) {
     const key = normalizeFontMatchKey(name)
     const match = bestFace(eligible.filter(face => normalizeFontMatchKey(face.familyName) === key))
     if (match) return match
+  }
+  if (hasCjk) {
+    const cjkFallback = findPdfCjkFallbackFont(eligible, weight, italic)
+    if (cjkFallback) return cjkFallback
   }
   return bestFace(PDF_BASE_FONTS) ?? PDF_BASE_FONT
 }
