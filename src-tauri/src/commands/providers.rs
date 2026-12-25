@@ -976,7 +976,7 @@ mod tests {
             &client,
             CustomProviderTestInput {
                 base_url: format!("http://{addr}/v1"),
-                api_key: String::new(),
+                api_key: "".into(),
                 protocol: Some(ProviderProtocol::OpenaiCompatible),
             },
         )
@@ -1013,7 +1013,7 @@ mod tests {
             &client,
             CustomProviderTestInput {
                 base_url: "http://api.example.com/v1".into(),
-                api_key: String::new(),
+                api_key: "".into(),
                 protocol: Some(ProviderProtocol::OpenaiCompatible),
             },
         )
@@ -1054,7 +1054,7 @@ mod tests {
             &client,
             CustomProviderTestInput {
                 base_url: format!("http://{addr}/v1"),
-                api_key: "secret-should-never-be-sent".into(),
+                api_key: "placeholder-key".into(),
                 protocol: Some(ProviderProtocol::Bedrock),
             },
         )
