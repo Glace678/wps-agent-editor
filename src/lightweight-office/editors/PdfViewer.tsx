@@ -13,7 +13,7 @@ import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
-import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES } from '../pdf/pdf-viewer-utils'
+import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
@@ -337,13 +337,13 @@ export function PdfViewer({
       pagesLength: 0,
       targetsKey: '',
     }
-    for (const rendered of renderedPagesRef.current.values()) URL.revokeObjectURL(rendered.url)
+    for (const rendered of renderedPagesRef.current.values()) scheduleBlobUrlRevoke(rendered.url)
     renderedPagesRef.current.clear()
     setRenderRevision((value) => value + 1)
   }, [])
 
   const clearPreviewUrls = useCallback(() => {
-    for (const url of previewUrlsRef.current.values()) URL.revokeObjectURL(url)
+    for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
     previewUrlsRef.current.clear()
   }, [])
 
@@ -366,7 +366,7 @@ export function PdfViewer({
       }
     })
     for (const [id, url] of previousUrls) {
-      if (nextUrls.get(id) !== url) URL.revokeObjectURL(url)
+      if (nextUrls.get(id) !== url) scheduleBlobUrlRevoke(url)
     }
     previewUrlsRef.current = nextUrls
     // 未提交的“原文就地编辑”草稿仍在本地：mutation 回包里没有它，需保留以免闪烁丢失

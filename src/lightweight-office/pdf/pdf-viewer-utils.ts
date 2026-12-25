@@ -109,3 +109,42 @@ export function editedPdfName(path: string): string {
 export function errorMessage(error: unknown): string {
   return platformErrorMessage(error)
 }
+
+const pendingBlobUrlRevokes = new Set<string>()
+
+/**
+ * Defer `URL.revokeObjectURL` past React's DOM commit and the browser's async
+ * image pipeline so Chromium never hits `blob: net::ERR_FILE_NOT_FOUND` on a
+ * superseded `<img src>` during rapid render/save/unmount cycles.
+ *
+ * Uses `requestAnimationFrame` + a short grace timer, backed by a ceiling timer
+ * so backgrounded tabs (where rAF is paused) still release memory promptly.
+ */
+export function scheduleBlobUrlRevoke(url: string, delayMs = 250): void {
+  if (!url || pendingBlobUrlRevokes.has(url)) return
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return
+  pendingBlobUrlRevokes.add(url)
+  let done = false
+  let rafId: number | undefined
+  let graceTimer: ReturnType<typeof setTimeout> | undefined
+  let ceilingTimer: ReturnType<typeof setTimeout> | undefined
+  const revoke = () => {
+    if (done) return
+    done = true
+    pendingBlobUrlRevokes.delete(url)
+    if (rafId !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+    if (graceTimer !== undefined) clearTimeout(graceTimer)
+    if (ceilingTimer !== undefined) clearTimeout(ceilingTimer)
+    URL.revokeObjectURL(url)
+  }
+  const waitMs = Math.max(0, delayMs)
+  if (typeof requestAnimationFrame === 'function') {
+    ceilingTimer = setTimeout(revoke, Math.max(waitMs, 1000))
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined
+      graceTimer = setTimeout(revoke, waitMs)
+    })
+  } else {
+    graceTimer = setTimeout(revoke, waitMs)
+  }
+}

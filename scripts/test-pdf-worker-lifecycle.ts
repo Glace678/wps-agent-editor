@@ -18,6 +18,7 @@ import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-ima
 import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
 import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinates'
 import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
+import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
@@ -582,6 +583,22 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(splitColumns.length, 2)
     assert.equal(splitColumns[0]!.align, 'left')
     assert.equal(splitColumns[1]!.align, 'right')
+
+    // CI regression (#80/#81): scheduleBlobUrlRevoke must never revoke synchronously before React commits DOM updates,
+    // deduplicates repeated calls for the same URL, and completes revocation asynchronously.
+    const revokedUrls: string[] = []
+    const originalRevoke = URL.revokeObjectURL
+    URL.revokeObjectURL = (target: string) => { revokedUrls.push(target) }
+    try {
+      const testBlobUrl = 'blob:http://127.0.0.1/pdf-deferred-revoke-test'
+      scheduleBlobUrlRevoke(testBlobUrl, 10)
+      scheduleBlobUrlRevoke(testBlobUrl, 10)
+      assert.equal(revokedUrls.length, 0, 'blob URL must not be revoked synchronously before DOM commit')
+      await new Promise<void>((resolve) => realTimeout(resolve, 40))
+      assert.deepEqual(revokedUrls, [testBlobUrl], 'blob URL must be revoked exactly once after grace delay')
+    } finally {
+      URL.revokeObjectURL = originalRevoke
+    }
 
     // P1-3: Large multi-line styled paragraph (>250 JSON keys previously) survives commit + save + reopen.
     await deadline(client.open(makePdf()), 'open blank PDF for styled paragraph')

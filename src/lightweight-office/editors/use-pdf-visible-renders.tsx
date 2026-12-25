@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
+import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import type { RenderedPage } from './PdfViewer'
 
 interface PdfVisibleRendersOptions {
@@ -82,7 +83,7 @@ export function usePdfVisibleRenders({
     let changed = false
     for (const [index, rendered] of renderedPagesRef.current) {
       if (!targets.has(index)) {
-        URL.revokeObjectURL(rendered.url)
+        scheduleBlobUrlRevoke(rendered.url)
         renderedPagesRef.current.delete(index)
         changed = true
       }
@@ -157,7 +158,7 @@ export function usePdfVisibleRenders({
             rotation,
             deviceScale,
           })
-          if (previous) URL.revokeObjectURL(previous.url)
+          if (previous) scheduleBlobUrlRevoke(previous.url)
           setRenderRevision((value) => value + 1)
         })
         .catch((cause) => {
