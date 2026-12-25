@@ -66,6 +66,7 @@
     "postinstall": "patch-package",
     "test:agent-model-display": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-model-display.ts",
     "test:structural": "node scripts/run-structural-tests.mjs",
+    "test:pdf-worker-lifo-render": "node --import tsx scripts/test-pdf-worker-lifo-render.ts",
     "check:test-scripts": "node scripts/check-test-scripts-wired.mjs"
   },
   "dependencies": {

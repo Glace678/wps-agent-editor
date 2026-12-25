@@ -279,18 +279,20 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
   if (pendingQueue.length === 0) return undefined
   // Mutations, open/close, authenticate, and save act as strict FIFO barriers:
   // read-only requests before the first barrier may be prioritized, while no
-  // request may overtake a barrier.
+  // request may overtake a barrier. Equal-priority render requests use LIFO
+  // order so rapid scrolling renders the most recently requested page first;
+  // non-render read requests keep strict FIFO order.
   const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
   if (firstBarrier === 0) return pendingQueue.shift()
   const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
   let bestIndex = 0
   let bestPriority = readRequestPriority(pendingQueue[0])
   for (let i = 1; i < readWindowEnd; i += 1) {
-    const prio = readRequestPriority(pendingQueue[i])
-    if (prio < bestPriority) {
+    const candidate = pendingQueue[i]
+    const prio = readRequestPriority(candidate)
+    if (prio < bestPriority || (prio === bestPriority && candidate.type === 'render')) {
       bestPriority = prio
       bestIndex = i
-      if (bestPriority === 0) break
     }
   }
   return pendingQueue.splice(bestIndex, 1)[0]
