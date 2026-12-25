@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   csvBufferToSheets,
@@ -18,7 +19,11 @@ import {
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
 import { measureExcelPickerTextWidth } from '../src/lightweight-office/utils/excel-picker-width'
-import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
+import {
+  applyFortuneDataValidations,
+  collectFortuneDataVerification,
+} from '../src/lightweight-office/utils/xlsx-validation'
+import { parseCellAddress } from '../src/lightweight-office/utils/xlsx-coordinates'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
 const PNG_1X1_BASE64 =
@@ -185,7 +190,7 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   // AutoFilter imported into filter_select.
   assert.deepEqual(sheet.filter_select, { row: [0, 4], column: [0, 2] })
 
-  // Data validation (including non-aliased entries across ranges and space-separated multi-range import).
+  // Data validation (including shared frozen entries across ranges and space-separated multi-range import).
   assert.equal(sheet.dataVerification?.['2_0']?.type, 'dropdown')
   assert.equal(sheet.dataVerification?.['2_0']?.value1, 'x,y,z')
   assert.equal(sheet.dataVerification?.['2_1']?.type, 'number_integer')
@@ -194,7 +199,8 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.equal(sheet.dataVerification?.['2_1']?.value2, '10')
   assert.equal(sheet.dataVerification?.['0_3']?.value1, 'yes,no')
   assert.equal(sheet.dataVerification?.['1_3']?.value1, 'yes,no')
-  assert.notEqual(sheet.dataVerification?.['0_3'], sheet.dataVerification?.['1_3'])
+  assert.equal(sheet.dataVerification?.['0_3'], sheet.dataVerification?.['1_3'])
+  assert.ok(Object.isFrozen(sheet.dataVerification?.['0_3']))
 
   const multiRangeDv = collectFortuneDataVerification({
     dataValidations: {
@@ -206,7 +212,8 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.equal(multiRangeDv?.['0_3']?.value1, 'yes,no')
   assert.equal(multiRangeDv?.['1_3']?.value1, 'yes,no')
   assert.equal(multiRangeDv?.['2_5']?.value1, 'yes,no')
-  assert.notEqual(multiRangeDv?.['0_3'], multiRangeDv?.['2_5'])
+  assert.equal(multiRangeDv?.['0_3'], multiRangeDv?.['2_5'])
+  assert.ok(Object.isFrozen(multiRangeDv?.['0_3']))
 
   // Conditional formatting uses Fortune's live schema (`type: 'default'` + plain string/null format).
   const rules = sheet.luckysheet_conditionformat_save
@@ -787,12 +794,167 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function buildWorkbookWithPatchedSqref(sqref: string): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('ValidationRange')
+  ws.getCell('A1').value = 'Header'
+  ;(ws as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations.add('A2:A5', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"Red,Green,Blue"'],
+  })
+  const baseBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(baseBuf)
+  const sheetXmlPath = 'xl/worksheets/sheet1.xml'
+  const xml = await zip.file(sheetXmlPath)!.async('string')
+  const patched = xml.replace(/sqref="[^"]*"/, `sqref="${sqref}"`)
+  assert.notEqual(patched, xml, `expected sqref attribute to be patched to ${sqref}`)
+  zip.file(sheetXmlPath, patched)
+  const out = await zip.generateAsync({ type: 'uint8array' })
+  return Uint8Array.from(out).buffer
+}
+
+async function readSheetDataValidationsXml(buffer: ArrayBuffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer)
+  const xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const match = /<dataValidations\b[\s\S]*?<\/dataValidations>/.exec(xml)
+  return match ? match[0] : ''
+}
+
+async function assertBoundedValidationAndRangeCoalescing(): Promise<void> {
+  // 1. parseCellAddress stays strict for callers expecting explicit cell coordinates.
+  assert.equal(parseCellAddress('A:A'), null)
+  assert.equal(parseCellAddress('A:C'), null)
+  assert.equal(parseCellAddress('1:1'), null)
+  assert.equal(parseCellAddress('2:10'), null)
+
+  // 2. Direct collectFortuneDataVerification handles column-only & row-only ranges
+  //    bounded to rendered sheet dimensions, sharing frozen entries.
+  const colRowDv = collectFortuneDataVerification({
+    rowCount: 10,
+    columnCount: 5,
+    dataValidations: {
+      model: {
+        'A:A': { type: 'list', formulae: ['"alpha,beta"'] },
+        '2:3': { type: 'whole', operator: 'between', formulae: [1, 100] },
+      },
+    },
+  } as unknown as ExcelJS.Worksheet)
+  assert.ok(colRowDv)
+  // Rendered bounds: rows = max(10 + 49, 84) = 84 (0..83), cols = max(5 + 9, 60) = 60 (0..59).
+  assert.equal(colRowDv['0_0']?.value1, 'alpha,beta')
+  assert.equal(colRowDv['83_0']?.value1, 'alpha,beta')
+  assert.equal(colRowDv['84_0'], undefined)
+  assert.equal(colRowDv['0_0'], colRowDv['83_0'])
+  assert.ok(Object.isFrozen(colRowDv['0_0']))
+  // Row-only 2:3 -> 0-based rows 1..2 across cols 0..59.
+  assert.equal(colRowDv['1_59']?.type, 'number_integer')
+  assert.equal(colRowDv['2_59']?.value2, '100')
+  assert.equal(colRowDv['1_60'], undefined)
+  assert.equal(colRowDv['1_1'], colRowDv['2_59'])
+  assert.ok(Object.isFrozen(colRowDv['1_1']))
+
+  // 3. OOXML round-trip for sqref="A:A" (ExcelJS collapses A:A to A1 without recovery).
+  const wholeColBuf = await buildWorkbookWithPatchedSqref('A:A')
+  const [wholeColSheet] = await xlsxBufferToSheets(wholeColBuf)
+  const wholeColDv = wholeColSheet.dataVerification
+  assert.ok(wholeColDv)
+  assert.equal(Object.keys(wholeColDv).length, 84)
+  assert.equal(wholeColDv['0_0']?.value1, 'Red,Green,Blue')
+  assert.equal(wholeColDv['50_0']?.value1, 'Red,Green,Blue')
+  assert.equal(wholeColDv['83_0']?.value1, 'Red,Green,Blue')
+  assert.equal(wholeColDv['0_0'], wholeColDv['83_0'])
+  assert.ok(Object.isFrozen(wholeColDv['0_0']))
+
+  const wholeColExportBuf = await sheetsToXlsxBuffer([wholeColSheet])
+  const wholeColExportXml = await readSheetDataValidationsXml(wholeColExportBuf)
+  assert.match(wholeColExportXml, /<dataValidations count="1">/)
+  assert.match(wholeColExportXml, /sqref="A1:A84"/)
+
+  // 4. OOXML round-trip for A2:A50000: bounded to visible rows (2..84) and coalesced on export.
+  const largeRangeBuf = await buildWorkbookWithPatchedSqref('A2:A50000')
+  const [largeRangeSheet] = await xlsxBufferToSheets(largeRangeBuf)
+  const largeRangeDv = largeRangeSheet.dataVerification
+  assert.ok(largeRangeDv)
+  assert.equal(Object.keys(largeRangeDv).length, 83)
+  assert.equal(largeRangeDv['0_0'], undefined)
+  assert.equal(largeRangeDv['1_0']?.value1, 'Red,Green,Blue')
+  assert.equal(largeRangeDv['83_0']?.value1, 'Red,Green,Blue')
+  assert.equal(largeRangeDv['84_0'], undefined)
+  assert.equal(largeRangeDv['1_0'], largeRangeDv['83_0'])
+
+  const largeRangeExportBuf = await sheetsToXlsxBuffer([largeRangeSheet])
+  const largeRangeExportXml = await readSheetDataValidationsXml(largeRangeExportBuf)
+  assert.match(largeRangeExportXml, /<dataValidations count="1">/)
+  assert.match(largeRangeExportXml, /sqref="A2:A84"/)
+
+  // 5. OOXML round-trip for full-column A2:A1048576: no OOM, bounded to visible rows, compact export.
+  const maxRowBuf = await buildWorkbookWithPatchedSqref('A2:A1048576')
+  const [maxRowSheet] = await xlsxBufferToSheets(maxRowBuf)
+  const maxRowDv = maxRowSheet.dataVerification
+  assert.ok(maxRowDv)
+  assert.equal(Object.keys(maxRowDv).length, 83)
+  assert.equal(maxRowDv['1_0']?.value1, 'Red,Green,Blue')
+  assert.equal(maxRowDv['83_0']?.value1, 'Red,Green,Blue')
+  assert.equal(maxRowDv['84_0'], undefined)
+
+  const maxRowExportBuf = await sheetsToXlsxBuffer([maxRowSheet])
+  const maxRowExportXml = await readSheetDataValidationsXml(maxRowExportBuf)
+  assert.match(maxRowExportXml, /<dataValidations count="1">/)
+  assert.match(maxRowExportXml, /sqref="A2:A84"/)
+
+  // 6. Direct applyFortuneDataValidations coalesces A2:A50000 and 2D rectangles
+  //    into one validations.add call per maximal rectangle without mutating entries.
+  const sharedRule = Object.freeze({
+    type: 'dropdown',
+    type2: 0,
+    value1: 'Red,Green,Blue',
+    value2: '',
+    prohibitInput: true,
+    hintShow: false,
+  })
+  const blockRule = Object.freeze({
+    type: 'number_integer',
+    type2: 'between',
+    value1: '1',
+    value2: '10',
+    prohibitInput: true,
+    hintShow: false,
+  })
+  const bigDv: Record<string, Record<string, unknown>> = {}
+  for (let r = 1; r <= 49999; r += 1) {
+    bigDv[`${r}_0`] = sharedRule
+  }
+  for (let r = 0; r <= 2; r += 1) {
+    for (let c = 2; c <= 4; c += 1) {
+      bigDv[`${r}_${c}`] = blockRule
+    }
+  }
+  const addedAddresses: string[] = []
+  const fakeWs = {
+    dataValidations: {
+      add(address: string) {
+        addedAddresses.push(address)
+      },
+    },
+  } as unknown as ExcelJS.Worksheet
+  applyFortuneDataValidations(fakeWs, {
+    name: 'Coalesce',
+    id: 'coalesce',
+    dataVerification: bigDv,
+  } as Sheet)
+  assert.deepEqual(addedAddresses.sort(), ['A2:A50000', 'C1:E3'])
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertBoundedValidationAndRangeCoalescing()
   console.log('Excel features round-trip passed')
 }
 

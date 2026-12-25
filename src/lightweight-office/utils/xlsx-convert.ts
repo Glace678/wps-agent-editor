@@ -9,7 +9,11 @@ import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
 import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comments'
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
-import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
+import {
+  applyFortuneDataValidations,
+  collectFortuneDataVerification,
+  extractRawWorksheetDataValidations,
+} from './xlsx-validation'
 import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
@@ -25,6 +29,20 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   checkWorkbookRenderBudget(styledWorkbook.worksheets.map((sheet) => [
     Math.max(sheet.rowCount + 49, 84), Math.max(sheet.columnCount + 9, 60),
   ] as const))
+
+  const hasAnyDataValidation = styledWorkbook.worksheets.some((styledSheet) => {
+    const dvModel = (styledSheet as unknown as {
+      dataValidations?: { model?: Record<string, unknown> }
+    }).dataValidations?.model
+    if (!dvModel) return false
+    for (const key in dvModel) {
+      if (Object.prototype.hasOwnProperty.call(dvModel, key)) return true
+    }
+    return false
+  })
+  const rawValidationOverrides = hasAnyDataValidation
+    ? await extractRawWorksheetDataValidations(buffer)
+    : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
@@ -176,7 +194,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet, config),
-      dataVerification: collectFortuneDataVerification(styledSheet),
+      dataVerification: collectFortuneDataVerification(
+        styledSheet,
+        rawValidationOverrides?.get(order),
+      ),
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
       order,
       status: order === 0 ? 1 : 0,
