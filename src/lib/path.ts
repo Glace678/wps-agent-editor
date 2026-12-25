@@ -41,9 +41,22 @@ export function extensionOf(path: string): string {
   return name.slice(dot + 1).toLowerCase()
 }
 
-/** Backslashes → forward slashes; repeated separators collapsed to one. */
+/**
+ * Backslashes → forward slashes; repeated internal separators collapsed to one;
+ * leading Windows UNC `//` preserved; trailing slashes stripped except on roots
+ * (`/`, `C:/`, and `//server/share`).
+ */
 export function normalizePath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const slashed = path.replace(/\\/g, '/')
+  if (/^\/\/[^/]/.test(slashed)) {
+    const rest = slashed.slice(2).replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+    return `//${rest}`
+  }
+  const collapsed = slashed.replace(/\/{2,}/g, '/')
+  if (collapsed === '/' || /^[a-z]:\/$/i.test(collapsed)) {
+    return collapsed
+  }
+  return collapsed.replace(/\/+$/, '')
 }
 
 /**
