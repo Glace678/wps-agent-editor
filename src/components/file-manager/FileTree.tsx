@@ -5,12 +5,15 @@ import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { useFileStore } from '@/stores/file.store'
 import type { FileEntry } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
+const EMPTY_ENTRIES: FileEntry[] = []
+
 interface FileTreeProps {
-  entries: FileEntry[]
+  entries?: FileEntry[]
   onOpenFile: (path: string) => void
   onOpenDir: (path: string) => void
 }
@@ -97,8 +100,14 @@ const FileRow = memo(function FileRow({
   )
 })
 
-export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
+export const FileTree = memo(function FileTree({
+  entries: entriesProp,
+  onOpenFile,
+  onOpenDir,
+}: FileTreeProps) {
   const { t } = useTranslation()
+  const storeEntries = useFileStore((state) => (entriesProp === undefined ? state.entries : EMPTY_ENTRIES))
+  const entries = entriesProp ?? storeEntries
   const { dirs, files } = useMemo(() => {
     const nextDirs: FileEntry[] = []
     const nextFiles: FileEntry[] = []
@@ -124,4 +133,5 @@ export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
       )}
     </div>
   )
-}
+})
+FileTree.displayName = 'FileTree'
