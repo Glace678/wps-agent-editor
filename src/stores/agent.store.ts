@@ -7,6 +7,7 @@ import type {
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
+import { pathKey } from '@/lib/path'
 
 interface AgentState {
   agents: AgentConfig[]
@@ -238,14 +239,17 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       [agentId]: dedupeAgentAttachments(state.attachmentDrafts[agentId] || [], attachments),
     },
   })),
-  removeDraftAttachment: (agentId, path) => set((state) => ({
-    attachmentDrafts: {
-      ...state.attachmentDrafts,
-      [agentId]: (state.attachmentDrafts[agentId] || []).filter(
-        (attachment) => attachment.path !== path,
-      ),
-    },
-  })),
+  removeDraftAttachment: (agentId, path) => set((state) => {
+    const targetKey = pathKey(path)
+    return {
+      attachmentDrafts: {
+        ...state.attachmentDrafts,
+        [agentId]: (state.attachmentDrafts[agentId] || []).filter(
+          (attachment) => pathKey(attachment.path) !== targetKey,
+        ),
+      },
+    }
+  }),
   clearDraftAttachments: (agentId) => set((state) => ({
     attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
   })),

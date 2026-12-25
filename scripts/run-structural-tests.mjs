@@ -17,6 +17,7 @@ const assertRegister = pathToFileURL(
 ).href
 
 export const STRUCTURAL_TESTS = [
+  'test-agent-attachments.ts',
   'test-agent-config-dialog-scroll.mjs',
   'test-code-file-tab-visuals.ts',
   'test-ctrl-w-close-tab.mjs',
