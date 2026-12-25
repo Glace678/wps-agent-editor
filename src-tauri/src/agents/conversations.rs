@@ -417,8 +417,17 @@ impl ConversationStore {
             messages: request.messages,
         };
         self.write_record(&record)?;
-        self.upsert_summary(summary);
-        self.write_index()?;
+        let mut summaries = self.summaries.write();
+        let mut candidate = summaries.clone();
+        upsert_summary_into(&mut candidate, summary);
+        atomic_write_json(
+            &self.index_path,
+            &ConversationIndex {
+                version: DATA_SCHEMA_VERSION,
+                conversations: candidate.clone(),
+            },
+        )?;
+        *summaries = candidate;
         Ok(record)
     }
 
@@ -569,12 +578,7 @@ impl ConversationStore {
 
     fn upsert_summary(&self, summary: ConversationSummary) {
         let mut summaries = self.summaries.write();
-        if let Some(existing) = summaries.iter_mut().find(|item| item.id == summary.id) {
-            *existing = summary;
-        } else {
-            summaries.push(summary);
-        }
-        sort_summaries(&mut summaries);
+        upsert_summary_into(&mut summaries, summary);
     }
 
     fn write_index(&self) -> AppResult<()> {
@@ -658,6 +662,15 @@ fn record_import_failure(result: &mut CodexImportResult, path: &Path, error: &st
             error: error.to_owned(),
         });
     }
+}
+
+fn upsert_summary_into(summaries: &mut Vec<ConversationSummary>, summary: ConversationSummary) {
+    if let Some(existing) = summaries.iter_mut().find(|item| item.id == summary.id) {
+        *existing = summary;
+    } else {
+        summaries.push(summary);
+    }
+    sort_summaries(summaries);
 }
 
 fn sort_summaries(summaries: &mut [ConversationSummary]) {

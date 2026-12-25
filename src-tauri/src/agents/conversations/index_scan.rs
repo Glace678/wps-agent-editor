@@ -41,7 +41,12 @@ pub(super) fn scan_conversation_records(
     let mut summaries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path();
@@ -56,7 +61,11 @@ pub(super) fn scan_conversation_records(
         if validate_conversation_id(id).is_err() {
             continue;
         }
-        let data = fs::read(&path)?;
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
             Ok(file) if file.conversation.summary.id == id => {
                 summaries.push(file.conversation.summary)
