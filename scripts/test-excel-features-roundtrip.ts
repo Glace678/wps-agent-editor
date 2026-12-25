@@ -536,6 +536,17 @@ async function assertStrictFormatAndCellValues() {
   assert.equal(csv[0].celldata?.find(({ r, c }) => r === 2 && c === 1)?.v?.v, true)
   assert.equal(csv[0].celldata?.find(({ r, c }) => r === 3 && c === 1)?.v?.v, false)
 
+  // Quoted delimiters and RFC 4180 escaped quotes must not skew delimiter detection.
+  const quotedDelimCsv = csvBufferToSheets(
+    new TextEncoder().encode('"Tag;A;B",Amount\n"12"" pipe;x;y",100\n"Col1\tCol2\tCol3",200').buffer,
+  )
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 0 && c === 0)?.v?.v, 'Tag;A;B')
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 0 && c === 1)?.v?.v, 'Amount')
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 1 && c === 0)?.v?.v, '12" pipe;x;y')
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 1 && c === 1)?.v?.v, 100)
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 2 && c === 0)?.v?.v, 'Col1\tCol2\tCol3')
+  assert.equal(quotedDelimCsv[0].celldata?.find(({ r, c }) => r === 2 && c === 1)?.v?.v, 200)
+
   // inlineStr cells without m/v must still serialize to CSV.
   const richCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
     name: 'S1',
