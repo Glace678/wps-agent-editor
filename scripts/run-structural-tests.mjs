@@ -27,6 +27,7 @@ export const STRUCTURAL_TESTS = [
   'test-engine-cache.mjs',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-dirty-fingerprint.mjs',
+  'test-excel-empty-sheet-import.ts',
   'test-excel-features-roundtrip.ts',
   'test-excel-font-picker-search-pin.mjs',
   'test-excel-format-picker-width.mjs',
