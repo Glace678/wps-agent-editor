@@ -54,6 +54,7 @@ export const STRUCTURAL_TESTS = [
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
   'test-pdf-worker-lifecycle.ts',
+  'test-pointer-drag-raf.mjs',
   'test-presentation-prepare-race.ts',
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
