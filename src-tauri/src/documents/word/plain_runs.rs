@@ -322,10 +322,11 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
 }
 
 fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
-    const FORBIDDEN: [&str; 14] = [
+    const FORBIDDEN: [&str; 25] = [
         "w:tab",
         "w:br",
         "w:cr",
+        "w:ptab",
         "w:drawing",
         "w:object",
         "w:pict",
@@ -337,8 +338,24 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         "w:softHyphen",
         "w:pgNum",
         "w:lastRenderedPageBreak",
+        "m:oMath",
+        "m:oMathPara",
+        "w:footnoteReference",
+        "w:endnoteReference",
+        "w:commentReference",
+        "w:footnoteRef",
+        "w:endnoteRef",
+        "w:annotationRef",
+        "w:separator",
+        "w:continuationSeparator",
     ];
     if FORBIDDEN.iter().any(|name| has_descendant(paragraph, name)) {
+        return false;
+    }
+    if descendants(paragraph, "w:rPr")
+        .into_iter()
+        .any(has_visible_run_formatting)
+    {
         return false;
     }
     let texts = descendants(paragraph, "w:t");
@@ -346,6 +363,31 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         && texts
             .into_iter()
             .all(|text| element_text(text).is_some_and(|value| xml_whitespace_only(&value)))
+}
+
+fn has_visible_run_formatting(properties: &XmlElement) -> bool {
+    properties.children.iter().any(|child| {
+        let XmlNode::Element(element) = child else {
+            return false;
+        };
+        match element.name() {
+            b"w:highlight" => element.attribute("w:val") != Some("none"),
+            b"w:shd" => {
+                let val = element.attribute("w:val");
+                if val == Some("nil") {
+                    return false;
+                }
+                !(val == Some("clear")
+                    && matches!(element.attribute("w:fill"), None | Some("auto"))
+                    && matches!(element.attribute("w:color"), None | Some("auto")))
+            }
+            b"w:bdr" => !matches!(element.attribute("w:val"), Some("nil" | "none")),
+            b"w:strike" | b"w:dstrike" => {
+                !matches!(element.attribute("w:val"), Some("0" | "false"))
+            }
+            _ => false,
+        }
+    })
 }
 
 fn removable_underlined_run(run: &XmlElement) -> bool {
@@ -373,7 +415,7 @@ fn removable_underlined_run(run: &XmlElement) -> bool {
     let Some(properties) = run.direct_element("w:rPr") else {
         return false;
     };
-    if has_descendant(properties, "w:rPrChange") {
+    if has_descendant(properties, "w:rPrChange") || has_visible_run_formatting(properties) {
         return false;
     }
     let Some(underline) = properties.direct_element("w:u") else {

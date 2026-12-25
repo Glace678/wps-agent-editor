@@ -373,3 +373,87 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
     assert_eq!(shadowed_res.removed_underline_run_count, 0);
     assert_eq!(shadowed_res.data, shadowed_pkg);
 }
+
+#[test]
+fn preserves_visible_styled_and_non_empty_underlined_runs() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:strike/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:dstrike w:val="true"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>Visible text</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">Name: </w:t></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">     </w:t></w:r></w:p>
+<w:p><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:endnoteReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:commentReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 0);
+    assert_eq!(normalized.data, source);
+}
+
+#[test]
+fn removes_invisible_underlined_runs_with_disabled_formatting() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:highlight w:val="none"/><w:shd w:val="nil"/><w:bdr w:val="none"/><w:strike w:val="0"/><w:dstrike w:val="false"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 1);
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+}
+
+#[test]
+fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
+    // Standard modern Word document declares xmlns:v and xmlns:o on <w:document>
+    // without containing any VML elements; DrawingIds::for_package must skip scanning.
+    let modern_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:t>Modern DOCX</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let modern_pkg_bytes = minimal_package(
+        &modern_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"unused-image"),
+        ],
+    );
+    let modern_pkg = Package::open(&modern_pkg_bytes).unwrap();
+    assert!(
+        DrawingIds::for_package(&modern_pkg).unwrap().is_none(),
+        "boilerplate xmlns:v without VML element tags must skip VML scanning"
+    );
+    let modern_normalized = normalize_package(modern_pkg_bytes.clone()).unwrap();
+    assert_eq!(modern_normalized.normalized_legacy_image_count, 0);
+    assert_eq!(modern_normalized.data, modern_pkg_bytes);
+
+    // Document with actual <w:pict><v:shape> must trigger VML scanning and normalize.
+    let legacy_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:48pt;height:24pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"##,
+    );
+    let legacy_pkg_bytes = minimal_package(
+        &legacy_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"legacy-image"),
+        ],
+    );
+    let legacy_pkg = Package::open(&legacy_pkg_bytes).unwrap();
+    assert!(
+        DrawingIds::for_package(&legacy_pkg).unwrap().is_some(),
+        "document containing <w:pict>/<v:shape must enable VML drawing ID inventory"
+    );
+    let legacy_normalized = normalize_package(legacy_pkg_bytes).unwrap();
+    assert_eq!(legacy_normalized.normalized_legacy_image_count, 1);
+    let xml = String::from_utf8(read_part(&legacy_normalized.data, "word/document.xml")).unwrap();
+    assert!(xml.contains("<w:drawing"));
+    assert!(!xml.contains("<v:shape"));
+}
