@@ -6,7 +6,12 @@ import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId
 import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
 import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
-import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comments'
+import {
+  applyCommentsToCelldata,
+  applyFortuneCellComment,
+  extractFallbackXlsxComments,
+  extractFortuneCellComment,
+} from './xlsx-comments'
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
@@ -29,6 +34,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
+  const fallbackCommentsBySheet = await extractFallbackXlsxComments(buffer)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -153,6 +159,11 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         })
       })
     })
+
+    const fallbackComments = fallbackCommentsBySheet.get(order)
+    if (fallbackComments && fallbackComments.length > 0) {
+      applyCommentsToCelldata(celldata, fallbackComments)
+    }
 
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),

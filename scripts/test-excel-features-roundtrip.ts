@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   csvBufferToSheets,
@@ -7,6 +8,7 @@ import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { extractFallbackXlsxComments } from '../src/lightweight-office/utils/xlsx-comments'
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
@@ -787,12 +789,151 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertBlankCellCommentsFallback(): Promise<void> {
+  // 1. Build an XLSX archive with text + note in A1 and xl/comments1.xml notes
+  // on empty cells B2 and D5 that have NO <c> elements in <sheetData>.
+  const baseWorkbook = new ExcelJS.Workbook()
+  const ws = baseWorkbook.addWorksheet('BlankComments')
+  ws.getCell('A1').value = 'Only populated cell'
+  ws.getCell('A1').note = 'Populated A1 note'
+  const baseBuffer = Uint8Array.from(new Uint8Array(await baseWorkbook.xlsx.writeBuffer())).buffer
+
+  const zip = await JSZip.loadAsync(baseBuffer)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml, 'expected xl/worksheets/sheet1.xml in base archive')
+  assert.equal(sheetXml.includes('r="B2"'), false, 'sheetData must omit <c> for B2')
+  assert.equal(sheetXml.includes('r="D5"'), false, 'sheetData must omit <c> for D5')
+
+  const commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <authors><author>Reviewer</author></authors>
+  <commentList>
+    <comment ref="A1" authorId="0">
+      <text><t>Populated A1 note</t></text>
+    </comment>
+    <comment ref="B2" authorId="0">
+      <text><t>Blank B2 &amp; &lt;entities&gt; &quot;quoted&quot; &apos;ok&apos; &#x2605;</t></text>
+    </comment>
+    <comment ref="D5" authorId="0">
+      <text>
+        <r><rPr><b/></rPr><t xml:space="preserve">Blank D5 </t></r>
+        <r><t>rich-text&#10;line 2</t></r>
+      </text>
+    </comment>
+    <comment ref="INVALID" authorId="0">
+      <text><t>Ignored malformed ref</t></text>
+    </comment>
+    <comment ref="XFE1" authorId="0">
+      <text><t>Ignored out-of-bounds ref</t></text>
+    </comment>
+  </commentList>
+</comments>`
+  zip.file('xl/comments1.xml', commentsXml)
+
+  const sheetRelsPath = 'xl/worksheets/_rels/sheet1.xml.rels'
+  const existingRels = await zip.file(sheetRelsPath)?.async('string')
+  if (existingRels && existingRels.includes('comments1.xml')) {
+    // Already wired by ExcelJS for A1's note.
+  } else {
+    zip.file(
+      sheetRelsPath,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdComments1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>
+</Relationships>`,
+    )
+  }
+
+  const blankCommentBuffer = Uint8Array.from(await zip.generateAsync({ type: 'uint8array' })).buffer
+
+  // Verify ExcelJS alone drops B2 and D5 while xlsxBufferToSheets restores them.
+  const importedSheets = await xlsxBufferToSheets(blankCommentBuffer)
+  assert.equal(importedSheets.length, 1)
+  const importedSheet = importedSheets[0]
+  const a1Entries = importedSheet.celldata?.filter((cell) => cell.r === 0 && cell.c === 0) ?? []
+  assert.equal(a1Entries.length, 1, 'populated cell A1 must not be duplicated')
+  assert.equal(a1Entries[0].v?.v, 'Only populated cell')
+  assert.equal(a1Entries[0].v?.ps?.value, 'Populated A1 note')
+
+  const b2 = importedSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 1)
+  assert.ok(b2?.v?.ps, 'blank cell B2 comment must be imported')
+  assert.equal(b2.v.ps.value, 'Blank B2 & <entities> "quoted" \'ok\' \u2605')
+  assert.equal(b2.v.ps.isShow, false)
+
+  const d5 = importedSheet.celldata?.find((cell) => cell.r === 4 && cell.c === 3)
+  assert.ok(d5?.v?.ps, 'blank cell D5 rich-text comment must be imported')
+  assert.equal(d5.v.ps.value, 'Blank D5 rich-text\nline 2')
+
+  // Only A1, B2, and D5 should be present (malformed/out-of-bounds ignored).
+  assert.equal(importedSheet.celldata?.length, 3)
+
+  // 2. Export via sheetsToXlsxBuffer and re-import; verify all comments survive.
+  const exportedBuffer = await sheetsToXlsxBuffer(importedSheets)
+  const reimportedSheets = await xlsxBufferToSheets(exportedBuffer)
+  const reimportedSheet = reimportedSheets[0]
+  const reA1Entries = reimportedSheet.celldata?.filter((cell) => cell.r === 0 && cell.c === 0) ?? []
+  assert.equal(reA1Entries.length, 1)
+  assert.equal(reA1Entries[0].v?.v, 'Only populated cell')
+  assert.equal(reA1Entries[0].v?.ps?.value, 'Populated A1 note')
+  assert.equal(
+    reimportedSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 1)?.v?.ps?.value,
+    'Blank B2 & <entities> "quoted" \'ok\' \u2605',
+  )
+  assert.equal(
+    reimportedSheet.celldata?.find((cell) => cell.r === 4 && cell.c === 3)?.v?.ps?.value,
+    'Blank D5 rich-text\nline 2',
+  )
+
+  // 3. Workbooks without comments must bypass JSZip.loadAsync in the fallback reader.
+  const noCommentWb = new ExcelJS.Workbook()
+  noCommentWb.addWorksheet('Plain').getCell('A1').value = 'Plain text'
+  const noCommentBuf = Uint8Array.from(new Uint8Array(await noCommentWb.xlsx.writeBuffer())).buffer
+  const originalLoadAsync = JSZip.loadAsync
+  let loadAsyncCalls = 0
+  JSZip.loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+    loadAsyncCalls += 1
+    return originalLoadAsync.apply(JSZip, args)
+  }) as typeof JSZip.loadAsync
+  try {
+    const fallbackResult = await extractFallbackXlsxComments(noCommentBuf)
+    assert.equal(fallbackResult.size, 0)
+    assert.equal(loadAsyncCalls, 0, 'extractFallbackXlsxComments must not invoke JSZip.loadAsync when no comment parts exist')
+
+    const plainSheets = await xlsxBufferToSheets(noCommentBuf)
+    assert.equal(plainSheets[0].celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.v, 'Plain text')
+    // ExcelJS calls JSZip.loadAsync once internally; the fallback reader must add 0 extra calls.
+    assert.equal(loadAsyncCalls, 1, 'xlsxBufferToSheets must not invoke a second JSZip.loadAsync without comments')
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+  }
+
+  // 4. Corrupt comment XML or corrupt ZIP bytes must be swallowed gracefully without crashing.
+  const corruptWb = new ExcelJS.Workbook()
+  corruptWb.addWorksheet('Corrupt').getCell('A1').value = 'Safe cell'
+  const corruptBase = Uint8Array.from(new Uint8Array(await corruptWb.xlsx.writeBuffer())).buffer
+  const corruptZip = await JSZip.loadAsync(corruptBase)
+  corruptZip.file('xl/comments1.xml', '<comments><comment ref="B2"><text><t>unclosed')
+  corruptZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>
+</Relationships>`,
+  )
+  const corruptBuf = Uint8Array.from(await corruptZip.generateAsync({ type: 'uint8array' })).buffer
+  const corruptFallback = await extractFallbackXlsxComments(corruptBuf)
+  assert.equal(corruptFallback.size, 0)
+  const corruptBytes = new TextEncoder().encode('not-a-zip-but-has-comments-marker').buffer
+  assert.equal((await extractFallbackXlsxComments(corruptBytes)).size, 0)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertBlankCellCommentsFallback()
   console.log('Excel features round-trip passed')
 }
 
