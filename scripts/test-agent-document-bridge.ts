@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   documentBridge,
   type CodeEditorAdapter,
@@ -764,12 +766,117 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyPlainTextSystemSourceAndRevisionConflicts(): Promise<void> {
+  const events: DocumentEvent[] = []
+  const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+
+  try {
+    // Initial load via system source starts at revision 0.
+    documentBridge.setPlainText('Hello world', 'notes.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // Start an active agent run and perform an edit (revision 0 -> 1).
+    documentBridge.beginRun('text-system-run', 'notes.txt')
+    const firstEdit = await documentBridge.execute({
+      action: 'insertText',
+      text: '!',
+      runId: 'text-system-run',
+      operationId: 'text-op-1',
+      baseRevision: 0,
+    }) as { success: boolean; revision: number }
+    assert.equal(firstEdit.success, true)
+    assert.equal(documentBridge.getState().plainText, 'Hello world!')
+    assert.equal(documentBridge.getState().revision, 1)
+
+    // Save / reload reuse on the same document with source='system' must preserve
+    // revision and must not emit a revision-changed user-edit event.
+    const eventsBeforeSave = events.length
+    documentBridge.setPlainText('Hello world!', 'notes.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 1)
+    assert.equal(
+      events.slice(eventsBeforeSave).some((e) => e.type === 'revision-changed'),
+      false,
+    )
+
+    // Active run continues without false revision conflict after system save/reload.
+    const secondEdit = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'world',
+      replace: 'agent',
+      runId: 'text-system-run',
+      operationId: 'text-op-2',
+    }) as { success: boolean; revision: number }
+    assert.equal(secondEdit.success, true)
+    assert.equal(documentBridge.getState().plainText, 'Hello agent!')
+    assert.equal(documentBridge.getState().revision, 2)
+
+    // A genuine user edit (source='user') must bump revision and trigger a conflict
+    // for the active run.
+    documentBridge.setPlainText('Hello agent! (user typed)', 'notes.txt', 'user')
+    assert.equal(documentBridge.getState().revision, 3)
+
+    const conflictEdit = await documentBridge.execute({
+      action: 'insertText',
+      text: ' more',
+      runId: 'text-system-run',
+      operationId: 'text-op-conflict',
+    }) as { success: boolean; error?: string }
+    assert.equal(conflictEdit.success, false)
+    assert.match(conflictEdit.error ?? '', /Document revision conflict/)
+    assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'text-op-conflict'))
+
+    documentBridge.endRun('text-system-run')
+
+    // Save-As to a different path with source='system' preserves identity update (sameDocument === false).
+    documentBridge.setPlainText('Hello agent! (user typed)', 'notes-copy.txt', 'system')
+    assert.equal(documentBridge.getState().filePath, 'notes-copy.txt')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // Verify TextEditor.tsx passes 'system' on non-edit lifecycle calls (restoreTab,
+    // resetDocument, saveDocument, load reuse) and avoids echoing subscribePlainText
+    // updates back to documentBridge.setPlainText(..., 'user').
+    const textEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/TextEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(tab\.text,\s*tab\.path \|\| tab\.name,\s*'system'\)/,
+      'restoreTab must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(value,\s*path \|\| 'Untitled\.txt',\s*'system'\)/,
+      'resetDocument must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(textRef\.current,\s*target,\s*'system'\)/,
+      'saveDocument must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(textRef\.current,\s*filePath,\s*'system'\)/,
+      'file-load reuse must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /subscribePlainText\(\(value\)\s*=>\s*\{[\s\S]*?applyText\(value,\s*cursor,\s*cursor,\s*true,\s*false\)/,
+      'subscribePlainText callback must not echo back into documentBridge.setPlainText',
+    )
+  } finally {
+    unsubscribeEvents()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
+  await verifyPlainTextSystemSourceAndRevisionConflicts()
   console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
 }
 
