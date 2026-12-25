@@ -195,6 +195,52 @@ impl CredentialIndexState {
     }
 }
 
+#[derive(Default)]
+struct ApiKeyCacheState {
+    entries: HashMap<String, String>,
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
+}
+
+impl ApiKeyCacheState {
+    fn get_with_revision(&self, provider_id: &str) -> (Option<String>, u64) {
+        let cached = self.entries.get(provider_id).cloned();
+        let revision = self.revisions.get(provider_id).copied().unwrap_or(0);
+        (cached, revision)
+    }
+
+    fn bump_revision(&mut self, provider_id: &str) {
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.revisions
+            .insert(provider_id.to_owned(), self.next_revision);
+    }
+
+    fn insert(&mut self, provider_id: String, secret: String) {
+        self.bump_revision(&provider_id);
+        self.entries.insert(provider_id, secret);
+    }
+
+    fn remove(&mut self, provider_id: &str) {
+        self.bump_revision(provider_id);
+        self.entries.remove(provider_id);
+    }
+
+    fn insert_if_revision_matches(
+        &mut self,
+        provider_id: String,
+        expected_revision: u64,
+        secret: String,
+    ) -> bool {
+        let current = self.revisions.get(&provider_id).copied().unwrap_or(0);
+        if current == expected_revision {
+            self.entries.insert(provider_id, secret);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct ProviderStore {
     pub client: Client,
     custom_path: PathBuf,
@@ -203,7 +249,8 @@ pub struct ProviderStore {
     custom: RwLock<Vec<CustomProviderConfig>>,
     base_urls: RwLock<HashMap<String, String>>,
     credential_index: RwLock<CredentialIndexState>,
-    api_key_cache: RwLock<HashMap<String, String>>,
+    credential_index_write_lock: tokio::sync::Mutex<()>,
+    api_key_cache: RwLock<ApiKeyCacheState>,
 }
 
 impl ProviderStore {
@@ -240,7 +287,8 @@ impl ProviderStore {
             custom: RwLock::new(custom.providers),
             base_urls: RwLock::new(base_urls.overrides),
             credential_index: RwLock::new(CredentialIndexState::new(credentials.providers)),
-            api_key_cache: RwLock::new(HashMap::new()),
+            credential_index_write_lock: tokio::sync::Mutex::new(()),
+            api_key_cache: RwLock::new(ApiKeyCacheState::default()),
         })
     }
 
@@ -316,6 +364,13 @@ impl ProviderStore {
             validate_base_url(base_url)?
         };
         let mut overrides = self.base_urls.write();
+        if normalized.is_empty() {
+            if !overrides.contains_key(provider_id) {
+                return Ok(normalized);
+            }
+        } else if overrides.get(provider_id).map(String::as_str) == Some(normalized.as_str()) {
+            return Ok(normalized);
+        }
         let mut candidate = overrides.clone();
         if normalized.is_empty() {
             candidate.remove(provider_id);
@@ -356,27 +411,33 @@ impl ProviderStore {
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
         let current = if configured != indexed {
-            let mut index = self.credential_index.write();
-            let candidate =
-                index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
-            let removed_ids = index
-                .providers
-                .difference(&candidate)
-                .cloned()
-                .collect::<Vec<_>>();
-            if candidate != index.providers {
-                self.persist_credential_index(&candidate)?;
-                index.providers = candidate;
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let (candidate, removed_ids, needs_persist) = {
+                let index = self.credential_index.read();
+                let candidate =
+                    index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
+                let removed_ids = index
+                    .providers
+                    .difference(&candidate)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let needs_persist = candidate != index.providers;
+                (candidate, removed_ids, needs_persist)
+            };
+            if needs_persist {
+                self.persist_credential_index_async(candidate.clone())
+                    .await?;
+                let mut index = self.credential_index.write();
+                index.providers = candidate.clone();
             }
-            let current = index.providers.clone();
-            drop(index);
+            drop(_write_guard);
             if !removed_ids.is_empty() {
                 let mut cache = self.api_key_cache.write();
                 for stale_id in removed_ids {
                     cache.remove(&stale_id);
                 }
             }
-            current
+            candidate
         } else {
             self.credential_index.read().providers.clone()
         };
@@ -420,15 +481,17 @@ impl ProviderStore {
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
 
-        // Lock scope ends here so the parking_lot write guard (non-Send) is never held across
-        // the rollback `await` below. Persist-success commits the index inside the lock; on
-        // failure the index is left unchanged and the error is carried out for rollback.
+        // Serialize index writes across async tasks without holding `credential_index`
+        // across blocking disk flushes or the rollback `await` below. Persist-success
+        // commits the index under a brief write lock; on failure the index is left
+        // unchanged and the error is carried out for rollback.
         let rollback: Option<AppError> = {
-            let mut index = self.credential_index.write();
-            let mut candidate = index.providers.clone();
-            candidate.insert(provider_id.to_owned());
-            match self.persist_credential_index(&candidate) {
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let mut candidate = self.credential_index.read().providers.clone();
+            candidate.insert(provider_id.clone());
+            match self.persist_credential_index_async(candidate.clone()).await {
                 Ok(()) => {
+                    let mut index = self.credential_index.write();
                     index.providers = candidate;
                     index.record_mutation(&provider_id);
                     None
@@ -492,15 +555,17 @@ impl ProviderStore {
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
 
-        // Lock scope ends here so the non-Send write guard is never held across the rollback
-        // `await` below. Persist-success commits the index inside the lock; on failure the index
-        // is left unchanged and the error is carried out.
+        // Serialize index writes across async tasks without holding `credential_index`
+        // across blocking disk flushes or the rollback `await` below. Persist-success
+        // commits the index under a brief write lock; on failure the index is left
+        // unchanged and the error is carried out.
         let rollback: Option<AppError> = {
-            let mut index = self.credential_index.write();
-            let mut candidate = index.providers.clone();
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let mut candidate = self.credential_index.read().providers.clone();
             candidate.remove(&provider_id);
-            match self.persist_credential_index(&candidate) {
+            match self.persist_credential_index_async(candidate.clone()).await {
                 Ok(()) => {
+                    let mut index = self.credential_index.write();
                     index.providers = candidate;
                     index.record_mutation(&provider_id);
                     None
@@ -549,23 +614,34 @@ impl ProviderStore {
     }
 
     pub async fn api_key(&self, provider_id: &str) -> AppResult<String> {
-        let provider_id = validate_provider_id(provider_id)?.to_owned();
-        if let Some(cached) = self.api_key_cache.read().get(&provider_id).cloned() {
-            return Ok(cached);
-        }
-        // keyring get is a blocking system call; run it on the blocking thread pool so it
-        // never stalls a tokio worker inside the async completion path.
-        let blocking_provider_id = provider_id.clone();
-        let secret = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        self.api_key_with_loader(provider_id, |blocking_provider_id| {
             keyring::Entry::new(KEYRING_SERVICE, &blocking_provider_id)?
                 .get_password()
                 .map_err(Into::into)
         })
         .await
-        .map_err(|_| AppError::internal("credential store task panicked"))??;
-        self.api_key_cache
-            .write()
-            .insert(provider_id, secret.clone());
+    }
+
+    async fn api_key_with_loader<F>(&self, provider_id: &str, loader: F) -> AppResult<String>
+    where
+        F: FnOnce(String) -> AppResult<String> + Send + 'static,
+    {
+        let provider_id = validate_provider_id(provider_id)?.to_owned();
+        let (cached, observed_revision) = self.api_key_cache.read().get_with_revision(&provider_id);
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        // keyring get is a blocking system call; run it on the blocking thread pool so it
+        // never stalls a tokio worker inside the async completion path.
+        let blocking_provider_id = provider_id.clone();
+        let secret = tokio::task::spawn_blocking(move || loader(blocking_provider_id))
+            .await
+            .map_err(|_| AppError::internal("credential store task panicked"))??;
+        self.api_key_cache.write().insert_if_revision_matches(
+            provider_id,
+            observed_revision,
+            secret.clone(),
+        );
         Ok(secret)
     }
 
@@ -579,14 +655,19 @@ impl ProviderStore {
         )
     }
 
-    fn persist_credential_index(&self, providers: &HashSet<String>) -> AppResult<()> {
-        atomic_write_json(
-            &self.credential_index_path,
-            &CredentialIndexFile {
-                version: DATA_SCHEMA_VERSION,
-                providers: providers.clone(),
-            },
-        )
+    async fn persist_credential_index_async(&self, providers: HashSet<String>) -> AppResult<()> {
+        let path = self.credential_index_path.clone();
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json(
+                &path,
+                &CredentialIndexFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers,
+                },
+            )
+        })
+        .await
+        .map_err(|_| AppError::internal("credential index persist task panicked"))?
     }
 }
 
@@ -805,5 +886,378 @@ mod tests {
         assert_eq!(response["baseUrl"], "https://api.example.com/v1");
         assert!(response.get("baseURL").is_none());
         assert!(response["createdAt"].is_number());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_key_does_not_overwrite_concurrent_set_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ProviderStore::new(temp.path().to_path_buf()).unwrap());
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let store_for_read = std::sync::Arc::clone(&store);
+        let read_task = tokio::spawn(async move {
+            store_for_read
+                .api_key_with_loader("openai", move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok("sk-old".to_owned())
+                })
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        store
+            .api_key_cache
+            .write()
+            .insert("openai".to_owned(), "sk-new".to_owned());
+        release_tx.send(()).unwrap();
+
+        let in_flight_result = read_task.await.unwrap().unwrap();
+        assert_eq!(in_flight_result, "sk-old");
+
+        let cached_after = store
+            .api_key_with_loader("openai", |_| panic!("expected cache hit with sk-new"))
+            .await
+            .unwrap();
+        assert_eq!(cached_after, "sk-new");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_key_does_not_resurrect_concurrent_remove_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ProviderStore::new(temp.path().to_path_buf()).unwrap());
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let store_for_read = std::sync::Arc::clone(&store);
+        let read_task = tokio::spawn(async move {
+            store_for_read
+                .api_key_with_loader("openai", move |_| {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap();
+                    Ok("sk-old".to_owned())
+                })
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        store.api_key_cache.write().remove("openai");
+        release_tx.send(()).unwrap();
+
+        let in_flight_result = read_task.await.unwrap().unwrap();
+        assert_eq!(in_flight_result, "sk-old");
+
+        assert!(store
+            .api_key_cache
+            .read()
+            .get_with_revision("openai")
+            .0
+            .is_none());
+        let after_remove = store
+            .api_key_with_loader("openai", |_| {
+                Err(AppError::new(
+                    crate::error::codes::CREDENTIAL_NOT_FOUND,
+                    "No API key is stored",
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(after_remove.code, crate::error::codes::CREDENTIAL_NOT_FOUND);
+    }
+
+    #[test]
+    fn set_base_url_short_circuits_noop_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        let backup_path = temp.path().join("provider-base-urls.json.bak");
+
+        // Clearing a non-existent override must not touch disk.
+        assert_eq!(store.set_base_url("openai", "").unwrap(), "");
+        assert!(!base_url_path.exists());
+
+        // Deleting a custom provider with no base URL override must not touch provider-base-urls.json.
+        let saved = store
+            .custom_save(CustomProviderConfig {
+                id: String::new(),
+                name: "Test".to_owned(),
+                base_url: "https://api.example.com/v1".to_owned(),
+                default_model: "model-1".to_owned(),
+                models: Vec::new(),
+                protocol: ProviderProtocol::OpenaiCompatible,
+                created_at: 0,
+            })
+            .unwrap();
+        assert!(store.custom_delete(&saved.id).unwrap());
+        assert!(!base_url_path.exists());
+
+        // First real override creates the file (without a backup yet).
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v1/")
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert!(base_url_path.exists());
+        assert!(!backup_path.exists());
+
+        // Writing the same normalized URL again is a no-op and must not invoke atomic_write_json
+        // (which would create provider-base-urls.json.bak).
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v1")
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert!(!backup_path.exists());
+
+        // Writing a different URL does persist and creates the backup.
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v2")
+                .unwrap(),
+            "https://api.example.com/v2"
+        );
+        assert!(backup_path.exists());
+        assert_eq!(
+            store.base_url("openai").as_deref(),
+            Some("https://api.example.com/v2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credential_index_readers_stay_unblocked_during_async_persist() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProviderStore::new(temp.path().to_path_buf()).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_reads = Arc::new(AtomicUsize::new(0));
+
+        let reader_store = Arc::clone(&store);
+        let reader_done = Arc::clone(&done);
+        let reader_count = Arc::clone(&reader_reads);
+        let reader_task = tokio::spawn(async move {
+            while !reader_done.load(Ordering::Relaxed) {
+                let _ = reader_store.credential_index.read().providers.len();
+                reader_count.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for i in 0..8 {
+            let provider_id = format!("provider-{i}");
+            let _write_guard = store.credential_index_write_lock.lock().await;
+            let mut candidate = store.credential_index.read().providers.clone();
+            candidate.insert(provider_id.clone());
+            store
+                .persist_credential_index_async(candidate.clone())
+                .await
+                .unwrap();
+            let mut index = store.credential_index.write();
+            index.providers = candidate;
+            index.record_mutation(&provider_id);
+        }
+
+        done.store(true, Ordering::Relaxed);
+        reader_task.await.unwrap();
+
+        assert!(reader_reads.load(Ordering::Relaxed) > 0);
+        let persisted: CredentialIndexFile = read_versioned_json(
+            &temp.path().join("credential-index.json"),
+            "credential index",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted.providers.len(), 8);
+        assert_eq!(store.credential_index.read().providers, persisted.providers);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "paired A/B latency benchmark; run with -- --ignored --nocapture"]
+    async fn bench_credential_persist_and_noop_base_url_ab() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Instant;
+
+        fn percentile(sorted: &[f64], p: f64) -> f64 {
+            let idx = ((sorted.len().saturating_sub(1)) as f64 * p).round() as usize;
+            sorted[idx.min(sorted.len().saturating_sub(1))]
+        }
+
+        const ITERATIONS: usize = 7;
+        const WRITES_PER_ITER: usize = 8;
+
+        let mut base_reader_p95 = Vec::with_capacity(ITERATIONS);
+        let mut fixed_reader_p95 = Vec::with_capacity(ITERATIONS);
+        let mut base_timer_max_jitter = Vec::with_capacity(ITERATIONS);
+        let mut fixed_timer_max_jitter = Vec::with_capacity(ITERATIONS);
+        let mut base_noop_url_ms = Vec::with_capacity(ITERATIONS);
+        let mut fixed_noop_url_ms = Vec::with_capacity(ITERATIONS);
+
+        for iter in 0..ITERATIONS {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Arc::new(ProviderStore::new(temp.path().to_path_buf()).unwrap());
+
+            // Baseline: hold credential_index.write() across synchronous atomic_write_json on Tokio worker.
+            {
+                let done = Arc::new(AtomicBool::new(false));
+                let reader_store = Arc::clone(&store);
+                let reader_done = Arc::clone(&done);
+                let reader_handle = tokio::spawn(async move {
+                    let mut samples = Vec::new();
+                    while !reader_done.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        let _ = reader_store.credential_index.read().providers.len();
+                        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    samples
+                });
+
+                let timer_done = Arc::clone(&done);
+                let timer_handle = tokio::spawn(async move {
+                    let mut max_jitter_ms = 0.0_f64;
+                    while !timer_done.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        let jitter = (t0.elapsed().as_secs_f64() * 1000.0 - 1.0).max(0.0);
+                        if jitter > max_jitter_ms {
+                            max_jitter_ms = jitter;
+                        }
+                    }
+                    max_jitter_ms
+                });
+
+                for i in 0..WRITES_PER_ITER {
+                    let mut index = store.credential_index.write();
+                    let mut candidate = index.providers.clone();
+                    candidate.insert(format!("base-{iter}-{i}"));
+                    atomic_write_json(
+                        &store.credential_index_path,
+                        &CredentialIndexFile {
+                            version: DATA_SCHEMA_VERSION,
+                            providers: candidate.clone(),
+                        },
+                    )
+                    .unwrap();
+                    index.providers = candidate;
+                }
+
+                done.store(true, Ordering::Relaxed);
+                let mut reader_samples = reader_handle.await.unwrap();
+                let jitter_ms = timer_handle.await.unwrap();
+                reader_samples.sort_by(|a, b| a.total_cmp(b));
+                base_reader_p95.push(percentile(&reader_samples, 0.95));
+                base_timer_max_jitter.push(jitter_ms);
+            }
+
+            // Fixed: serialize via credential_index_write_lock and offload atomic_write_json via spawn_blocking.
+            {
+                let done = Arc::new(AtomicBool::new(false));
+                let reader_store = Arc::clone(&store);
+                let reader_done = Arc::clone(&done);
+                let reader_handle = tokio::spawn(async move {
+                    let mut samples = Vec::new();
+                    while !reader_done.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        let _ = reader_store.credential_index.read().providers.len();
+                        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    samples
+                });
+
+                let timer_done = Arc::clone(&done);
+                let timer_handle = tokio::spawn(async move {
+                    let mut max_jitter_ms = 0.0_f64;
+                    while !timer_done.load(Ordering::Relaxed) {
+                        let t0 = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        let jitter = (t0.elapsed().as_secs_f64() * 1000.0 - 1.0).max(0.0);
+                        if jitter > max_jitter_ms {
+                            max_jitter_ms = jitter;
+                        }
+                    }
+                    max_jitter_ms
+                });
+
+                for i in 0..WRITES_PER_ITER {
+                    let _write_guard = store.credential_index_write_lock.lock().await;
+                    let mut candidate = store.credential_index.read().providers.clone();
+                    candidate.insert(format!("fixed-{iter}-{i}"));
+                    store
+                        .persist_credential_index_async(candidate.clone())
+                        .await
+                        .unwrap();
+                    let mut index = store.credential_index.write();
+                    index.providers = candidate;
+                }
+
+                done.store(true, Ordering::Relaxed);
+                let mut reader_samples = reader_handle.await.unwrap();
+                let jitter_ms = timer_handle.await.unwrap();
+                reader_samples.sort_by(|a, b| a.total_cmp(b));
+                fixed_reader_p95.push(percentile(&reader_samples, 0.95));
+                fixed_timer_max_jitter.push(jitter_ms);
+            }
+
+            // No-op set_base_url: baseline unconditional disk write vs fixed short-circuit.
+            let t0 = Instant::now();
+            atomic_write_json(
+                &store.base_url_path,
+                &BaseUrlFile {
+                    version: DATA_SCHEMA_VERSION,
+                    overrides: HashMap::new(),
+                },
+            )
+            .unwrap();
+            base_noop_url_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            store.set_base_url("missing-provider", "").unwrap();
+            fixed_noop_url_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        for series in [
+            &mut base_reader_p95,
+            &mut fixed_reader_p95,
+            &mut base_timer_max_jitter,
+            &mut fixed_timer_max_jitter,
+            &mut base_noop_url_ms,
+            &mut fixed_noop_url_ms,
+        ] {
+            series.sort_by(|a, b| a.total_cmp(b));
+        }
+
+        println!(
+            "A/B Benchmark ({ITERATIONS} paired runs):\n\
+             - Concurrent reader p95: baseline median={:.4}ms (p95={:.4}ms) vs fixed median={:.4}ms (p95={:.4}ms)\n\
+             - Tokio 1ms timer max jitter: baseline median={:.4}ms (p95={:.4}ms) vs fixed median={:.4}ms (p95={:.4}ms)\n\
+             - No-op set_base_url: baseline median={:.4}ms (p95={:.4}ms) vs fixed median={:.4}ms (p95={:.4}ms)",
+            percentile(&base_reader_p95, 0.50),
+            percentile(&base_reader_p95, 0.95),
+            percentile(&fixed_reader_p95, 0.50),
+            percentile(&fixed_reader_p95, 0.95),
+            percentile(&base_timer_max_jitter, 0.50),
+            percentile(&base_timer_max_jitter, 0.95),
+            percentile(&fixed_timer_max_jitter, 0.50),
+            percentile(&fixed_timer_max_jitter, 0.95),
+            percentile(&base_noop_url_ms, 0.50),
+            percentile(&base_noop_url_ms, 0.95),
+            percentile(&fixed_noop_url_ms, 0.50),
+            percentile(&fixed_noop_url_ms, 0.95),
+        );
+
+        assert!(percentile(&fixed_reader_p95, 0.50) < 1.0);
+        assert!(percentile(&fixed_noop_url_ms, 0.50) < 1.0);
     }
 }
