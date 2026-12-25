@@ -335,7 +335,7 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
     let clean_doc = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>Hello World</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
     );
-    let (probe, _) = plain_runs::validate_and_probe_xml(clean_doc.as_bytes(), true, true, None)
+    let probe = plain_runs::validate_and_probe_xml(clean_doc.as_bytes(), true, true)
         .expect("clean document should pass streaming probe");
     assert!(probe.word_ns_stable);
     assert!(
@@ -347,9 +347,8 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
     let override_doc = format!(
         r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
     );
-    let (override_probe, _) =
-        plain_runs::validate_and_probe_xml(override_doc.as_bytes(), true, false, None)
-            .expect("override table should pass probe");
+    let override_probe = plain_runs::validate_and_probe_xml(override_doc.as_bytes(), true, false)
+        .expect("override table should pass probe");
     assert!(override_probe.maybe_table_border_override);
     assert!(override_probe.needs_dom());
 
@@ -375,71 +374,199 @@ fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invar
 }
 
 #[test]
-fn preserves_underlined_whitespace_runs_with_visible_decorations() {
-    let visible_decorations = [
-        r#"<w:highlight w:val="yellow"/>"#,
-        r#"<w:shd w:val="clear" w:fill="FFFF00"/>"#,
-        r#"<w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
-        r#"<w:strike/>"#,
-        r#"<w:strike w:val="1"/>"#,
-        r#"<w:dstrike/>"#,
-        r#"<w:dstrike w:val="true"/>"#,
-    ];
-    for decoration in visible_decorations {
-        let document = format!(
-            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/>{decoration}</w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+fn table_border_normalization_serializes_self_closing_tcpr_and_tcborders() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl>
+  <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>
+  <w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid>
+  <w:tr>
+    <w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+    <w:tc><w:tcPr xmlns:custom="urn:tcpr"/><w:p/></w:tc>
+    <w:tc><w:tcPr><w:tcBorders xmlns:custom="urn:tcborders"/></w:tcPr><w:p/></w:tc>
+  </w:tr>
+</w:tbl>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_table_count, 1);
+
+    let xml_bytes = read_part(&normalized.data, "word/document.xml");
+    let xml = String::from_utf8(xml_bytes.clone()).unwrap();
+    assert!(
+        !xml.contains("<w:tcPr xmlns:custom=\"urn:tcpr\"/>"),
+        "self-closing w:tcPr must become open/close element: {xml}"
+    );
+    assert!(
+        !xml.contains("<w:tcBorders xmlns:custom=\"urn:tcborders\"/>"),
+        "self-closing w:tcBorders must become open/close element: {xml}"
+    );
+    assert!(
+        xml.contains("<w:tcPr xmlns:custom=\"urn:tcpr\"><w:tcBorders>"),
+        "existing attributes on w:tcPr must be preserved: {xml}"
+    );
+    assert!(
+        xml.contains("<w:tcBorders xmlns:custom=\"urn:tcborders\"><w:top"),
+        "existing attributes on w:tcBorders must be preserved: {xml}"
+    );
+
+    let parsed = XmlDocument::parse(&xml_bytes).unwrap();
+    let table = descendants(parsed.root(), "w:tbl")[0];
+    let row = table.direct_element("w:tr").unwrap();
+    let cells = row.direct_elements("w:tc");
+    assert_eq!(cells.len(), 3);
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let tc_pr = cell
+            .direct_element("w:tcPr")
+            .unwrap_or_else(|| panic!("cell {idx} missing w:tcPr"));
+        assert!(tc_pr.end.is_some(), "cell {idx} w:tcPr must have end tag");
+        let tc_borders = tc_pr
+            .direct_element("w:tcBorders")
+            .unwrap_or_else(|| panic!("cell {idx} missing w:tcBorders"));
+        assert!(
+            tc_borders.end.is_some(),
+            "cell {idx} w:tcBorders must have end tag"
         );
-        let source = minimal_package(&document, &[]);
-        let normalized = normalize_package(source.clone()).unwrap();
-        assert_eq!(
-            normalized.removed_underline_run_count, 0,
-            "expected decoration {decoration} to preserve run"
-        );
-        assert_eq!(normalized.data, source);
+        for side in CELL_BORDER_SIDES {
+            assert!(
+                tc_borders.direct_element(&format!("w:{side}")).is_some(),
+                "cell {idx} missing w:{side}"
+            );
+        }
     }
 
-    let disabled_decorations = [
-        r#"<w:highlight w:val="none"/>"#,
-        r#"<w:shd w:val="nil"/>"#,
-        r#"<w:bdr w:val="none"/>"#,
-        r#"<w:strike w:val="0"/>"#,
-        r#"<w:dstrike w:val="false"/>"#,
-    ];
-    for decoration in disabled_decorations {
-        let document = format!(
-            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/>{decoration}</w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
-        );
-        let source = minimal_package(&document, &[]);
-        let normalized = normalize_package(source).unwrap();
-        assert_eq!(
-            normalized.removed_underline_run_count, 1,
-            "expected disabled decoration {decoration} to allow removal"
-        );
+    let cell0_borders = cells[0]
+        .direct_element("w:tcPr")
+        .unwrap()
+        .direct_element("w:tcBorders")
+        .unwrap();
+    assert_eq!(
+        cell0_borders
+            .direct_element("w:left")
+            .unwrap()
+            .attribute("w:val"),
+        Some("nil")
+    );
+    for cell in &cells[1..] {
+        let borders = cell
+            .direct_element("w:tcPr")
+            .unwrap()
+            .direct_element("w:tcBorders")
+            .unwrap();
+        for side in CELL_BORDER_SIDES {
+            assert_eq!(
+                borders
+                    .direct_element(&format!("w:{side}"))
+                    .unwrap()
+                    .attribute("w:val"),
+                Some("single")
+            );
+        }
     }
+
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.normalized_table_count, 0);
+    assert_eq!(second.data, normalized.data);
 }
 
 #[test]
-fn preserves_paragraphs_with_non_text_or_math_descendants() {
-    let forbidden_snippets = [
-        r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
-        r#"<m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara>"#,
-        r#"<mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback/></mc:AlternateContent>"#,
-        r#"<w:fldSimple w:instr="PAGE"/>"#,
-        r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
-        r#"<w:r><w:endnoteReference w:id="1"/></w:r>"#,
-    ];
-    for snippet in forbidden_snippets {
-        let document = format!(
-            r#"<w:document xmlns:w="{WORD_NS}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>{snippet}<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#,
-        );
-        let source = minimal_package(&document, &[]);
-        let normalized = normalize_package(source.clone()).unwrap();
-        assert_eq!(
-            normalized.removed_underline_run_count, 0,
-            "expected snippet {snippet} to preserve paragraph"
-        );
-        assert_eq!(normalized.data, source);
-    }
+fn table_border_normalization_preserves_ct_tcborders_xsd_order_with_diagonals() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:tbl>
+  <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>
+  <w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>
+  <w:tr>
+    <w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/><w:tl2br w:val="single" w:sz="6"/><w:tr2bl w:val="dashed" w:sz="6"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+    <w:tc><w:tcPr><w:tcBorders><w:top w:val="double" w:sz="8"/><w:insideH w:val="dotted"/><w:tl2br w:val="single"/></w:tcBorders></w:tcPr><w:p/></w:tc>
+  </w:tr>
+</w:tbl>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_table_count, 1);
+
+    let xml_bytes = read_part(&normalized.data, "word/document.xml");
+    let parsed = XmlDocument::parse(&xml_bytes).unwrap();
+    let table = descendants(parsed.root(), "w:tbl")[0];
+    let row = table.direct_element("w:tr").unwrap();
+    let cells = row.direct_elements("w:tc");
+
+    let child_names = |cell: &XmlElement| -> Vec<String> {
+        cell.direct_element("w:tcPr")
+            .unwrap()
+            .direct_element("w:tcBorders")
+            .unwrap()
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(element) => {
+                    Some(std::str::from_utf8(element.name()).unwrap().to_owned())
+                }
+                XmlNode::Raw(_) => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        child_names(cells[0]),
+        vec!["w:top", "w:left", "w:bottom", "w:right", "w:tl2br", "w:tr2bl"]
+    );
+    assert_eq!(
+        child_names(cells[1]),
+        vec![
+            "w:top",
+            "w:left",
+            "w:bottom",
+            "w:right",
+            "w:insideH",
+            "w:tl2br"
+        ]
+    );
+}
+
+#[test]
+fn preserves_visible_styled_and_non_empty_underlined_runs() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:strike/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:dstrike w:val="true"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>Visible text</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">Name: </w:t></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">     </w:t></w:r></w:p>
+<w:p><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><m:oMathPara><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></m:oMathPara><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback/></mc:AlternateContent><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:fldSimple w:instr="PAGE"/><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:endnoteReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:commentReference w:id="1"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 0);
+    assert_eq!(normalized.data, source);
+}
+
+#[test]
+fn removes_invisible_underlined_runs_with_disabled_formatting() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:highlight w:val="none"/><w:shd w:val="nil"/><w:bdr w:val="none"/><w:strike w:val="0"/><w:dstrike w:val="off"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/><w:shd w:val="clear" w:fill="auto" w:color="auto"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 2);
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
 }
 
 #[test]
@@ -476,6 +603,7 @@ fn respects_namespace_aware_ul_trail_space_and_on_off_values() {
     let non_preserving_settings = [
         format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace w:val="0"/></w:settings>"#),
         format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace w:val="false"/></w:settings>"#),
+        format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace w:val="off"/></w:settings>"#),
         format!(r#"<settings xmlns="{WORD_NS}"><ulTrailSpace val="0"/></settings>"#),
         format!(
             r#"<settings xmlns="urn:other"><wml:ulTrailSpace xmlns:wml="{WORD_NS}" wml:val="0"/></settings>"#
@@ -501,4 +629,47 @@ fn respects_namespace_aware_ul_trail_space_and_on_off_values() {
         normalize_package(dtd_source).unwrap_err().code,
         "invalid-document"
     );
+}
+
+#[test]
+fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
+    let modern_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:t>Modern DOCX</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let modern_pkg_bytes = minimal_package(
+        &modern_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"unused-image"),
+        ],
+    );
+    let modern_pkg = Package::open(&modern_pkg_bytes).unwrap();
+    assert!(
+        DrawingIds::for_package(&modern_pkg).unwrap().is_none(),
+        "boilerplate xmlns:v without VML element tags must skip VML scanning"
+    );
+    let modern_normalized = normalize_package(modern_pkg_bytes.clone()).unwrap();
+    assert_eq!(modern_normalized.normalized_legacy_image_count, 0);
+    assert_eq!(modern_normalized.data, modern_pkg_bytes);
+
+    let legacy_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:48pt;height:24pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"##,
+    );
+    let legacy_pkg_bytes = minimal_package(
+        &legacy_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"legacy-image"),
+        ],
+    );
+    let legacy_pkg = Package::open(&legacy_pkg_bytes).unwrap();
+    assert!(
+        DrawingIds::for_package(&legacy_pkg).unwrap().is_some(),
+        "document containing <w:pict>/<v:shape must enable VML drawing ID inventory"
+    );
+    let legacy_normalized = normalize_package(legacy_pkg_bytes).unwrap();
+    assert_eq!(legacy_normalized.normalized_legacy_image_count, 1);
+    let xml = String::from_utf8(read_part(&legacy_normalized.data, "word/document.xml")).unwrap();
+    assert!(xml.contains("<w:drawing"));
+    assert!(!xml.contains("<v:shape"));
 }

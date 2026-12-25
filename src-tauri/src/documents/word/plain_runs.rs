@@ -25,8 +25,7 @@ pub(super) fn validate_and_probe_xml(
     source: &[u8],
     check_underlines: bool,
     check_vml: bool,
-    target_element: Option<&[u8]>,
-) -> AppResult<(XmlProbe, bool)> {
+) -> AppResult<XmlProbe> {
     if source.len() > MAX_XML_BYTES {
         return Err(limit_error(
             "xml",
@@ -51,7 +50,6 @@ pub(super) fn validate_and_probe_xml(
     let mut has_tc_borders = false;
     let mut has_u = false;
     let mut has_vml = false;
-    let mut found_target = false;
 
     let validate_start = |start: &BytesStart<'_>,
                           is_root: bool,
@@ -121,11 +119,6 @@ pub(super) fn validate_and_probe_xml(
                 )?;
                 let name = start.name();
                 let name_bytes = name.as_ref();
-                if let Some(target) = target_element {
-                    if name_bytes == target {
-                        found_target = true;
-                    }
-                }
                 if check_underlines && name_bytes == b"w:u" {
                     has_u = true;
                 } else if name_bytes == b"w:tblBorders" {
@@ -150,11 +143,6 @@ pub(super) fn validate_and_probe_xml(
                 )?;
                 let name = start.name();
                 let name_bytes = name.as_ref();
-                if let Some(target) = target_element {
-                    if name_bytes == target {
-                        found_target = true;
-                    }
-                }
                 if check_underlines && name_bytes == b"w:u" {
                     has_u = true;
                 } else if name_bytes == b"w:tblBorders" {
@@ -204,15 +192,12 @@ pub(super) fn validate_and_probe_xml(
         return Err(invalid_word("OOXML contains multiple XML declarations"));
     }
     let word_ns_stable = has_root_word_ns && !word_ns_shadowed;
-    Ok((
-        XmlProbe {
-            word_ns_stable,
-            maybe_underline: has_u,
-            maybe_table_border_override: has_tbl_borders && has_tc_borders,
-            maybe_vml: has_vml,
-        },
-        word_ns_stable && found_target,
-    ))
+    Ok(XmlProbe {
+        word_ns_stable,
+        maybe_underline: has_u,
+        maybe_table_border_override: has_tbl_borders && has_tc_borders,
+        maybe_vml: has_vml,
+    })
 }
 
 pub(super) fn normalize_wordprocessing_xml(
@@ -221,11 +206,10 @@ pub(super) fn normalize_wordprocessing_xml(
     image_relationship_ids: &HashSet<String>,
     drawing_ids: Option<&mut DrawingIds>,
 ) -> AppResult<XmlNormalization> {
-    let (probe, _) = validate_and_probe_xml(
+    let probe = validate_and_probe_xml(
         source,
         remove_trailing_underline_spaces,
         drawing_ids.is_some(),
-        None,
     )?;
     if !probe.needs_dom() {
         return Ok(XmlNormalization::default());
@@ -466,10 +450,11 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
 }
 
 fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
-    const FORBIDDEN: [&str; 20] = [
+    const FORBIDDEN: [&str; 27] = [
         "w:tab",
         "w:br",
         "w:cr",
+        "w:ptab",
         "w:drawing",
         "w:object",
         "w:pict",
@@ -482,13 +467,25 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         "w:softHyphen",
         "w:pgNum",
         "w:lastRenderedPageBreak",
-        "w:footnoteReference",
-        "w:endnoteReference",
         "m:oMath",
         "m:oMathPara",
         "mc:AlternateContent",
+        "w:footnoteReference",
+        "w:endnoteReference",
+        "w:commentReference",
+        "w:footnoteRef",
+        "w:endnoteRef",
+        "w:annotationRef",
+        "w:separator",
+        "w:continuationSeparator",
     ];
     if FORBIDDEN.iter().any(|name| has_descendant(paragraph, name)) {
+        return false;
+    }
+    if descendants(paragraph, "w:rPr")
+        .into_iter()
+        .any(has_visible_run_formatting)
+    {
         return false;
     }
     let texts = descendants(paragraph, "w:t");
@@ -498,16 +495,26 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
             .all(|text| element_text(text).is_some_and(|value| xml_whitespace_only(&value)))
 }
 
-fn has_visible_run_decoration(properties: &XmlElement) -> bool {
-    properties.children.iter().any(|node| match node {
-        XmlNode::Element(element) => match element.name() {
-            b"w:highlight" | b"w:shd" | b"w:bdr" => {
-                !matches!(element.attribute("w:val"), Some("none" | "nil"))
+fn has_visible_run_formatting(properties: &XmlElement) -> bool {
+    properties.children.iter().any(|child| {
+        let XmlNode::Element(element) = child else {
+            return false;
+        };
+        match element.name() {
+            b"w:highlight" => element.attribute("w:val") != Some("none"),
+            b"w:shd" => {
+                let val = element.attribute("w:val");
+                if val == Some("nil") {
+                    return false;
+                }
+                !(val == Some("clear")
+                    && matches!(element.attribute("w:fill"), None | Some("auto"))
+                    && matches!(element.attribute("w:color"), None | Some("auto")))
             }
+            b"w:bdr" => !matches!(element.attribute("w:val"), Some("nil" | "none")),
             b"w:strike" | b"w:dstrike" => !element.attribute("w:val").is_some_and(on_off_disabled),
             _ => false,
-        },
-        XmlNode::Raw(_) => false,
+        }
     })
 }
 
@@ -536,7 +543,7 @@ fn removable_underlined_run(run: &XmlElement) -> bool {
     let Some(properties) = run.direct_element("w:rPr") else {
         return false;
     };
-    if has_descendant(properties, "w:rPrChange") || has_visible_run_decoration(properties) {
+    if has_descendant(properties, "w:rPrChange") || has_visible_run_formatting(properties) {
         return false;
     }
     let Some(underline) = properties.direct_element("w:u") else {

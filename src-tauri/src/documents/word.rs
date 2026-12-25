@@ -635,7 +635,7 @@ impl XmlDocument {
                     .write_event(event.borrow())
                     .map_err(|error| invalid_word(format!("Cannot serialize OOXML: {error}")))?,
                 XmlNode::Element(element) => {
-                    if let Some(end) = &element.end {
+                    if element.end.is_some() || !element.children.is_empty() {
                         writer
                             .write_event(Event::Start(element.start.borrow()))
                             .map_err(|error| {
@@ -644,11 +644,14 @@ impl XmlDocument {
                         for child in &element.children {
                             write_node(writer, child)?;
                         }
-                        writer
-                            .write_event(Event::End(end.borrow()))
-                            .map_err(|error| {
-                                invalid_word(format!("Cannot serialize OOXML: {error}"))
-                            })?;
+                        let end = element
+                            .end
+                            .as_ref()
+                            .map(BytesEnd::borrow)
+                            .unwrap_or_else(|| element.start.to_end());
+                        writer.write_event(Event::End(end)).map_err(|error| {
+                            invalid_word(format!("Cannot serialize OOXML: {error}"))
+                        })?;
                     } else {
                         writer
                             .write_event(Event::Empty(element.start.borrow()))
