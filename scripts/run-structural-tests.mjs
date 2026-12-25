@@ -57,6 +57,7 @@ export const STRUCTURAL_TESTS = [
   'test-presentation-prepare-race.ts',
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
+  'test-resizable-layout-drag-race.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-word-toolbar-overflow.mjs',
 ]
