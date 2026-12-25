@@ -77,7 +77,8 @@ for (const chunk of layoutChunks) {
       && source.includes('assignInitialBlockNodeMetadata')
       && source.includes('isActiveDragSelection')
       && source.includes('this.#painter?.dispose();')
-      && source.includes('registerSetValueDelegate(listsSetValueWrapper);'),
+      && source.includes('registerSetValueDelegate(listsSetValueWrapper);')
+      && source.includes('#syncHiddenHostToCaret'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

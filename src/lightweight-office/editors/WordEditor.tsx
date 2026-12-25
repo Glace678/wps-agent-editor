@@ -181,6 +181,15 @@ const NON_EDIT_KEYS = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
 ])
 
+function isImeComposingKeyEvent(event: KeyboardEvent): boolean {
+  return Boolean(
+    event.isComposing
+    || event.keyCode === 229
+    || event.key === 'Process'
+    || event.key === 'Dead',
+  )
+}
+
 // Start fetching & parsing the lazy SuperDoc engine chunk as soon as WordEditor
 // loads so it overlaps with Rust document preparation and font enumeration
 // instead of waiting serially until <SuperDocEditor> mounts.
@@ -198,6 +207,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [superdocInstance, setSuperdocInstance] = useState<SuperDocInstance | null>(null)
   const [totalPages, setTotalPages] = useState<number | null>(null)
   const savePathRef = useRef(filePath)
+  const isComposingRef = useRef(false)
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
@@ -460,8 +470,18 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const onDirectEdit = (event: Event) => {
       if (isEditorDomTarget(event.target)) armDirtyTracking()
     }
+    const onCompositionStart = (event: Event) => {
+      if (isEditorDomTarget(event.target)) isComposingRef.current = true
+    }
+    const onCompositionEnd = () => {
+      isComposingRef.current = false
+    }
+    const onBlur = (event: Event) => {
+      if (isEditorDomTarget(event.target)) isComposingRef.current = false
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isEditorDomTarget(event.target)) return
+      if (isComposingRef.current || isImeComposingKeyEvent(event)) return
       if (NON_EDIT_KEYS.has(event.key)) return
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const key = event.key.toLowerCase()
@@ -478,13 +498,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     globalThis.document.addEventListener('paste', onDirectEdit, true)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
+    globalThis.document.addEventListener('compositionstart', onCompositionStart, true)
+    globalThis.document.addEventListener('compositionend', onCompositionEnd, true)
+    globalThis.document.addEventListener('blur', onBlur, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
     globalThis.document.addEventListener('pointerdown', onToolbarAction, true)
     return () => {
+      isComposingRef.current = false
       globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
+      globalThis.document.removeEventListener('compositionstart', onCompositionStart, true)
+      globalThis.document.removeEventListener('compositionend', onCompositionEnd, true)
+      globalThis.document.removeEventListener('blur', onBlur, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
       globalThis.document.removeEventListener('pointerdown', onToolbarAction, true)
     }
@@ -839,7 +866,26 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       return Boolean(layout && layout.contains(target))
     }
 
+    let isComposing = isComposingRef.current
+    const onCompositionStart = (e: Event) => {
+      if (isInsideWordCanvas(e.target)) {
+        isComposing = true
+        isComposingRef.current = true
+      }
+    }
+    const onCompositionEnd = () => {
+      isComposing = false
+      isComposingRef.current = false
+    }
+    const onBlur = (e: Event) => {
+      if (isInsideWordCanvas(e.target)) {
+        isComposing = false
+        isComposingRef.current = false
+      }
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposing || isComposingRef.current || isImeComposingKeyEvent(e)) return
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
       if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return
       if (!isInsideWordCanvas(e.target)) return
@@ -852,6 +898,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (!isUndo && !isRedo) return
 
       const activeEditor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
+      if ((activeEditor as { view?: { composing?: boolean } } | null)?.view?.composing) return
       const cmds = (activeEditor as { commands?: Record<string, unknown> } | null)?.commands
 
       if (cmds && typeof cmds === 'object') {
@@ -875,8 +922,16 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       globalThis.document.execCommand(isUndo ? 'undo' : 'redo')
     }
 
+    window.addEventListener('compositionstart', onCompositionStart, true)
+    window.addEventListener('compositionend', onCompositionEnd, true)
+    window.addEventListener('blur', onBlur, true)
     window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('compositionstart', onCompositionStart, true)
+      window.removeEventListener('compositionend', onCompositionEnd, true)
+      window.removeEventListener('blur', onBlur, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
   }, [editorInstance, superdocInstance])
 
   useEffect(() => {
