@@ -368,6 +368,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     const right = fortuneSideToExcel(sides.r)
     if (!top && !left && !bottom && !right) continue
     const excelCell = worksheet.getCell(r + 1, c + 1)
-    excelCell.border = { top, left, bottom, right }
+    // Copy-on-write so setting a border never mutates a shared cell.style object.
+    excelCell.style = { ...excelCell.style, border: { top, left, bottom, right } }
   }
 }

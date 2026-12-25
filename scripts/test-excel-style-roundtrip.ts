@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
+import { performance } from 'node:perf_hooks'
 import ExcelJS from 'exceljs'
 import type { Cell, Sheet } from '@fortune-sheet/core'
+import {
+  applyFortuneCellStyle,
+  fortuneStyleToExcelFont,
+  resolveExcelColor,
+} from '../src/lightweight-office/utils/xlsx-cell-formats'
+import { applyFortuneBorders } from '../src/lightweight-office/utils/xlsx-borders'
 import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
@@ -213,7 +220,247 @@ async function main() {
   assert.equal(importedB3?.vt, 2)
   assert.equal(importedB3?.tr, '3')
 
+  verifyIndexedColorsAndTint()
+  verifySharedExportStyleIdentity()
+  await runExportStyleBenchmark()
+
   console.log('Excel style round-trip passed')
+}
+
+function verifyIndexedColorsAndTint(): void {
+  const themeColors: string[] = []
+
+  // All 64 standard OOXML indexed colors (0..63), including legacy indices 24..63.
+  for (let index = 0; index <= 63; index += 1) {
+    const resolved = resolveExcelColor({ indexed: index }, themeColors)
+    assert.match(
+      resolved ?? '',
+      /^#[0-9A-F]{6}$/,
+      `OOXML indexed color ${index} should resolve to a #RRGGBB hex string`,
+    )
+  }
+
+  // Spot-check legacy indices 24..63 per ECMA-376 §18.8.27.
+  assert.equal(resolveExcelColor({ indexed: 24 }, themeColors), '#9999FF')
+  assert.equal(resolveExcelColor({ indexed: 44 }, themeColors), '#99CCFF')
+  assert.equal(resolveExcelColor({ indexed: 47 }, themeColors), '#FFCC99')
+  assert.equal(resolveExcelColor({ indexed: 63 }, themeColors), '#333333')
+
+  // System color indices 64 (system foreground) and 65 (system background) stay implicit.
+  assert.equal(resolveExcelColor({ indexed: 64 }, themeColors), undefined)
+  assert.equal(resolveExcelColor({ indexed: 65 }, themeColors), undefined)
+  // Out-of-range indices resolve to undefined.
+  assert.equal(resolveExcelColor({ indexed: -1 }, themeColors), undefined)
+  assert.equal(resolveExcelColor({ indexed: 66 }, themeColors), undefined)
+
+  // OOXML HSL luminance tinting.
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: -0.25 }, themeColors),
+    '#2F5597',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: 0.4 }, themeColors),
+    '#8FAADC',
+  )
+  // Achromatic color (r === g === b) must not divide by zero.
+  assert.equal(
+    resolveExcelColor({ argb: 'FF808080', tint: -0.25 }, themeColors),
+    '#606060',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: -1 }, themeColors),
+    '#000000',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: 1 }, themeColors),
+    '#FFFFFF',
+  )
+}
+
+function verifySharedExportStyleIdentity(): void {
+  const sampleStyleA: Cell = {
+    v: 'A',
+    ff: 'Segoe UI',
+    fs: 11,
+    fc: '#1F497D',
+    bg: '#D9E1F2',
+    bl: 1,
+    ht: 0,
+    vt: 0,
+    tb: '2',
+  }
+  const sampleStyleB: Cell = {
+    v: 'B',
+    ff: 'Segoe UI',
+    fs: 11,
+    fc: '#1F497D',
+    bg: '#D9E1F2',
+    bl: 1,
+    ht: 0,
+    vt: 0,
+    tb: '2',
+  }
+  const distinctStyle: Cell = {
+    v: 'C',
+    ff: 'Segoe UI',
+    fs: 12,
+    fc: '#000000',
+    bg: '#FCE4D6',
+    ht: 2,
+    vt: 2,
+  }
+
+  const wb1 = new ExcelJS.Workbook()
+  const ws1 = wb1.addWorksheet('S1')
+  const ws2 = wb1.addWorksheet('S2')
+  const c1 = ws1.getCell('A1')
+  const c2 = ws1.getCell('A2')
+  const c3 = ws2.getCell('B1')
+  const c4 = ws1.getCell('A3')
+
+  applyFortuneCellStyle(c1, sampleStyleA)
+  applyFortuneCellStyle(c2, sampleStyleB)
+  applyFortuneCellStyle(c3, sampleStyleB)
+  applyFortuneCellStyle(c4, distinctStyle)
+
+  // Identical styles within the same workbook share style, font, fill, and alignment references.
+  assert.equal(c1.style, c2.style)
+  assert.equal(c1.font, c2.font)
+  assert.equal(c1.fill, c2.fill)
+  assert.equal(c1.alignment, c2.alignment)
+  assert.equal(c1.style, c3.style)
+  assert.equal(c1.font, c3.font)
+  assert.equal(c1.fill, c3.fill)
+  assert.equal(c1.alignment, c3.alignment)
+  assert.notEqual(c1.style, c4.style)
+  assert.notEqual(c1.font, c4.font)
+  assert.notEqual(c1.fill, c4.fill)
+  assert.notEqual(c1.alignment, c4.alignment)
+
+  // Applying a border to A1 must copy-on-write without mutating A2's shared style.
+  applyFortuneBorders(ws1, {
+    name: 'S1',
+    config: {
+      borderInfo: [
+        {
+          rangeType: 'cell',
+          value: {
+            row_index: 0,
+            col_index: 0,
+            t: { style: 1, color: '#000000' },
+          },
+        },
+      ],
+    },
+  } as Sheet)
+  assert.ok(c1.border?.top)
+  assert.equal(c2.border, undefined)
+  assert.notEqual(c1.style, c2.style)
+
+  // Separate workbooks do not share style object instances.
+  const wb2 = new ExcelJS.Workbook()
+  const wsOther = wb2.addWorksheet('S1')
+  const otherCell = wsOther.getCell('A1')
+  applyFortuneCellStyle(otherCell, sampleStyleA)
+  assert.notEqual(c1.font, otherCell.font)
+  assert.notEqual(c1.fill, otherCell.fill)
+  assert.notEqual(c1.alignment, otherCell.alignment)
+
+  // Mock cell without a worksheet/workbook gracefully falls back to fresh objects.
+  const mockCellA = {} as ExcelJS.Cell
+  const mockCellB = {} as ExcelJS.Cell
+  applyFortuneCellStyle(mockCellA, sampleStyleA)
+  applyFortuneCellStyle(mockCellB, sampleStyleB)
+  assert.deepEqual(mockCellA.font, mockCellB.font)
+  assert.notEqual(mockCellA.font, mockCellB.font)
+  assert.notEqual(mockCellA.fill, mockCellB.fill)
+  assert.notEqual(mockCellA.alignment, mockCellB.alignment)
+}
+
+function percentile(sorted: number[], p: number): number {
+  const index = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)
+  return sorted[Math.max(0, index)]
+}
+
+async function runExportStyleBenchmark(): Promise<void> {
+  const rows = 3000
+  const cols = 10
+  const palette: Cell[] = [
+    { v: 'Header', ff: 'Segoe UI', fs: 11, fc: '#FFFFFF', bg: '#4472C4', bl: 1, ht: 0, vt: 0 },
+    { v: 'Even', ff: 'Segoe UI', fs: 11, fc: '#1F497D', bg: '#D9E1F2', ht: 1, vt: 0 },
+    { v: 'Odd', ff: 'Segoe UI', fs: 11, fc: '#000000', bg: '#FFFFFF', ht: 2, vt: 0 },
+    { v: 'Accent', ff: 'Segoe UI', fs: 11, fc: '#2F5597', bg: '#FCE4D6', it: 1, ht: 0, vt: 2 },
+  ]
+
+  const celldata: NonNullable<Sheet['celldata']> = []
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const template = palette[(r + c) % palette.length]
+      celldata.push({ r, c, v: { ...template, v: `R${r}C${c}` } })
+    }
+  }
+  const sheet: Sheet = {
+    name: 'Bench30k',
+    id: 'bench-30k',
+    order: 0,
+    status: 1,
+    row: rows,
+    column: cols,
+    celldata,
+  }
+
+  const runs = 5
+  const unsharedMs: number[] = []
+  const sharedMs: number[] = []
+
+  for (let run = 0; run < runs; run += 1) {
+    // Baseline A: allocate fresh font/fill/alignment per cell without workbook memoization.
+    const t0 = performance.now()
+    const wbUnshared = new ExcelJS.Workbook()
+    const wsUnshared = wbUnshared.addWorksheet('Bench30k')
+    for (const entry of celldata) {
+      const cell = wsUnshared.getCell(entry.r + 1, entry.c + 1)
+      cell.value = entry.v?.v ?? null
+      cell.font = fortuneStyleToExcelFont(entry.v!)
+      const bg = entry.v?.bg?.replace('#', '')
+      if (bg) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: `FF${bg}` },
+          bgColor: { argb: `FF${bg}` },
+        }
+      }
+      cell.alignment = {
+        horizontal: entry.v?.ht === 0 ? 'center' : entry.v?.ht === 1 ? 'left' : 'right',
+        vertical: entry.v?.vt === 0 ? 'middle' : 'bottom',
+      }
+    }
+    await wbUnshared.xlsx.writeBuffer()
+    unsharedMs.push(performance.now() - t0)
+
+    // Candidate B: production sheetsToXlsxBuffer using memoized applyFortuneCellStyle.
+    const t1 = performance.now()
+    await sheetsToXlsxBuffer([sheet])
+    sharedMs.push(performance.now() - t1)
+  }
+
+  const sortedUnshared = [...unsharedMs].sort((a, b) => a - b)
+  const sortedShared = [...sharedMs].sort((a, b) => a - b)
+  const unsharedMedian = percentile(sortedUnshared, 50)
+  const unsharedP95 = percentile(sortedUnshared, 95)
+  const sharedMedian = percentile(sortedShared, 50)
+  const sharedP95 = percentile(sortedShared, 95)
+  const speedup = unsharedMedian / sharedMedian
+
+  console.log(
+    `export30kStyleAB (5 runs): unshared median=${unsharedMedian.toFixed(2)}ms p95=${unsharedP95.toFixed(2)}ms | `
+    + `shared median=${sharedMedian.toFixed(2)}ms p95=${sharedP95.toFixed(2)}ms (${speedup.toFixed(2)}x faster)`,
+  )
+  assert.ok(
+    sharedMedian < unsharedMedian,
+    `Expected memoized export median (${sharedMedian.toFixed(2)}ms) to be faster than unshared (${unsharedMedian.toFixed(2)}ms)`,
+  )
 }
 
 main().catch((error) => {

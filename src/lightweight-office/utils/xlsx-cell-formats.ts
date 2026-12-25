@@ -1,4 +1,4 @@
-import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, Font as ExcelFont } from 'exceljs'
+import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, Style as ExcelStyle } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
 import type { Cell, Context } from '@fortune-sheet/core'
 import { DEFAULT_OFFICE_FONT_FAMILY } from './system-fonts'
@@ -14,11 +14,18 @@ const DEFAULT_THEME_COLORS = [
   '9BBB59', '8064A2', '4BACC6', 'F79646', '0000FF', '800080',
 ]
 
+// Standard 64-entry OOXML indexed color palette (ECMA-376 Part 1, §18.8.27).
+// Indices 64 and 65 are system foreground/background colors and remain implicit.
 const INDEXED_COLORS = [
   '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
   '000000', 'FFFFFF', 'FF0000', '00FF00', '0000FF', 'FFFF00', 'FF00FF', '00FFFF',
   '800000', '008000', '000080', '808000', '800080', '008080', 'C0C0C0', '808080',
-]
+  '9999FF', '993366', 'FFFFCC', 'CCFFFF', '660066', 'FF8080', '0066CC', 'CCCCFF',
+  '000080', 'FF00FF', 'FFFF00', '00FFFF', '800080', '800000', '008080', '0000FF',
+  '00CCFF', 'CCFFFF', 'CCFFCC', 'FFFF99', '99CCFF', 'FF99CC', 'CC99FF', 'FFCC99',
+  '3366FF', '33CCCC', '99CC00', 'FFCC00', 'FF9900', 'FF6600', '666699', '969696',
+  '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333',
+] as const
 
 /* Fortune Sheet falls back to 10pt Times New Roman when a workbook cell has
    no explicit font metadata. Segoe UI at 11pt has much stronger Windows
@@ -61,16 +68,59 @@ export function fortuneColorToArgb(value: string | undefined): string | undefine
   return rgb ? `FF${rgb}` : undefined
 }
 
+function hueToRgb(p: number, q: number, t: number): number {
+  let wrapped = t
+  if (wrapped < 0) wrapped += 1
+  if (wrapped > 1) wrapped -= 1
+  if (wrapped < 1 / 6) return p + (q - p) * 6 * wrapped
+  if (wrapped < 1 / 2) return q
+  if (wrapped < 2 / 3) return p + (q - p) * (2 / 3 - wrapped) * 6
+  return p
+}
+
 function applyTint(rgb: string, tint = 0): string {
   if (!Number.isFinite(tint) || tint === 0) return rgb
   const amount = Math.max(-1, Math.min(1, tint))
-  const channels = [0, 2, 4].map((offset) => Number.parseInt(rgb.slice(offset, offset + 2), 16))
-  return channels.map((channel) => {
-    const adjusted = amount < 0
-      ? channel * (1 + amount)
-      : channel + (255 - channel) * amount
-    return Math.round(adjusted).toString(16).padStart(2, '0')
-  }).join('').toUpperCase()
+  const r = Number.parseInt(rgb.slice(0, 2), 16) / 255
+  const g = Number.parseInt(rgb.slice(2, 4), 16) / 255
+  const b = Number.parseInt(rgb.slice(4, 6), 16) / 255
+
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  let h = 0
+  let s = 0
+  let l = (max + min) / 2
+
+  if (max !== min) {
+    const d = max - min
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6
+    else if (max === g) h = ((b - r) / d + 2) / 6
+    else h = ((r - g) / d + 4) / 6
+  }
+
+  l = amount < 0 ? l * (1 + amount) : l * (1 - amount) + amount
+  l = Math.max(0, Math.min(1, l))
+
+  let outR: number
+  let outG: number
+  let outB: number
+  if (s === 0) {
+    outR = l
+    outG = l
+    outB = l
+  } else {
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s
+    const p = 2 * l - q
+    outR = hueToRgb(p, q, h + 1 / 3)
+    outG = hueToRgb(p, q, h)
+    outB = hueToRgb(p, q, h - 1 / 3)
+  }
+
+  return [outR, outG, outB]
+    .map((channel) => Math.round(Math.max(0, Math.min(1, channel)) * 255).toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase()
 }
 
 function getThemeXml(themes: unknown): string | undefined {
@@ -126,7 +176,14 @@ export function resolveExcelColor(
   if (!color || color.auto) return undefined
   const direct = normalizeRgb(color.argb)
   const themed = color.theme !== undefined ? themeColors[color.theme] : undefined
-  const indexed = color.indexed !== undefined ? INDEXED_COLORS[color.indexed] : undefined
+  // OOXML system color indices 64 (system foreground) and 65 (system background)
+  // and out-of-range values resolve to undefined so automatic colors stay implicit.
+  const indexed = color.indexed !== undefined
+    && Number.isInteger(color.indexed)
+    && color.indexed >= 0
+    && color.indexed < INDEXED_COLORS.length
+    ? INDEXED_COLORS[color.indexed]
+    : undefined
   const rgb = direct ?? themed ?? indexed
   return rgb ? `#${applyTint(rgb, color.tint)}` : undefined
 }
@@ -320,10 +377,36 @@ function resolveExcelTextRotation(
   return undefined
 }
 
-export function fortuneStyleToExcelFont(
+interface ExportStyleCache {
+  fonts: Map<string, Partial<ExcelFont>>
+  fills: Map<string, ExcelFillPattern>
+  alignments: Map<string, Partial<ExcelAlignment>>
+  styles: Map<string, Partial<ExcelStyle>>
+}
+
+const exportStyleCacheByWorkbook = new WeakMap<object, ExportStyleCache>()
+
+function getExportStyleCache(excelCell: ExcelCell): ExportStyleCache | undefined {
+  const workbook = (excelCell as { worksheet?: { workbook?: object } }).worksheet?.workbook
+  if (!workbook || typeof workbook !== 'object') return undefined
+  let cache = exportStyleCacheByWorkbook.get(workbook)
+  if (!cache) {
+    cache = {
+      fonts: new Map(),
+      fills: new Map(),
+      alignments: new Map(),
+      styles: new Map(),
+    }
+    exportStyleCacheByWorkbook.set(workbook, cache)
+  }
+  return cache
+}
+
+function resolveExcelFontWithKey(
   style: Partial<Cell>,
   fallback?: Partial<Cell>,
-): Partial<ExcelFont> {
+  fontCache?: Map<string, Partial<ExcelFont>>,
+): { font: Partial<ExcelFont>; key: string } {
   const fontName = resolveFortuneFontFamily(style.ff ?? fallback?.ff)
     || DEFAULT_SPREADSHEET_FONT
   const fontColor = fortuneColorToArgb(style.fc ?? fallback?.fc)
@@ -336,30 +419,67 @@ export function fortuneStyleToExcelFont(
   const fontSize = Number.isFinite(parsedSize) && parsedSize > 0
     ? parsedSize
     : DEFAULT_SPREADSHEET_FONT_SIZE
+  const bold = isFortuneFlagOn(style.bl ?? fallback?.bl)
+  const italic = isFortuneFlagOn(style.it ?? fallback?.it)
+  const underline = isFortuneFlagOn(style.un ?? fallback?.un) || undefined
+  const strike = isFortuneFlagOn(style.cl ?? fallback?.cl)
+  const key = `${fontName}\u0000${fontSize}\u0000${fontColor ?? ''}\u0000${bold ? 1 : 0}${italic ? 1 : 0}${underline ? 1 : 0}${strike ? 1 : 0}`
+
+  if (fontCache) {
+    const cached = fontCache.get(key)
+    if (cached) return { font: cached, key }
+    const font: Partial<ExcelFont> = {
+      name: fontName,
+      size: fontSize,
+      color: fontColor ? { argb: fontColor } : undefined,
+      bold,
+      italic,
+      underline,
+      strike,
+    }
+    fontCache.set(key, font)
+    return { font, key }
+  }
 
   return {
-    name: fontName,
-    size: fontSize,
-    color: fontColor ? { argb: fontColor } : undefined,
-    bold: isFortuneFlagOn(style.bl ?? fallback?.bl),
-    italic: isFortuneFlagOn(style.it ?? fallback?.it),
-    underline: isFortuneFlagOn(style.un ?? fallback?.un) || undefined,
-    strike: isFortuneFlagOn(style.cl ?? fallback?.cl),
+    font: {
+      name: fontName,
+      size: fontSize,
+      color: fontColor ? { argb: fontColor } : undefined,
+      bold,
+      italic,
+      underline,
+      strike,
+    },
+    key,
   }
+}
+
+export function fortuneStyleToExcelFont(
+  style: Partial<Cell>,
+  fallback?: Partial<Cell>,
+): Partial<ExcelFont> {
+  return resolveExcelFontWithKey(style, fallback).font
 }
 
 export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | undefined): void {
   if (!cell) return
 
-  excelCell.font = fortuneStyleToExcelFont(cell)
+  const cache = getExportStyleCache(excelCell)
+  const { font, key: fontKey } = resolveExcelFontWithKey(cell, undefined, cache?.fonts)
 
   const fillColor = fortuneColorToArgb(cell.bg)
+  let fill: ExcelFillPattern | undefined
   if (fillColor) {
-    excelCell.fill = {
-      type: 'pattern',
-      pattern: 'solid',
-      fgColor: { argb: fillColor },
-      bgColor: { argb: fillColor },
+    fill = cache?.fills.get(fillColor)
+    if (!fill) {
+      fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: fillColor },
+        bgColor: { argb: fillColor },
+      }
+      cache?.fills.set(fillColor, fill)
     }
   }
 
@@ -368,19 +488,48 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
   const wrapText = toOptionalInt(cell.tb) === 2 ? true : undefined
   const textRotation = resolveExcelTextRotation(cell.tr, cell.rt)
 
+  let alignment: Partial<ExcelAlignment> | undefined
+  let alignmentKey = ''
   if (horizontal || vertical || wrapText || textRotation !== undefined) {
-    excelCell.alignment = {
-      horizontal,
-      vertical,
-      wrapText,
-      textRotation,
+    alignmentKey = `${horizontal ?? ''}\u0000${vertical ?? ''}\u0000${wrapText ? 1 : 0}\u0000${textRotation ?? ''}`
+    alignment = cache?.alignments.get(alignmentKey)
+    if (!alignment) {
+      alignment = {
+        horizontal,
+        vertical,
+        wrapText,
+        textRotation,
+      }
+      cache?.alignments.set(alignmentKey, alignment)
     }
   }
 
-  const numberFormat = cell.ct?.fa?.trim()
-  if (numberFormat && numberFormat !== 'General') {
-    excelCell.numFmt = numberFormat
+  const rawNumberFormat = cell.ct?.fa?.trim()
+  const numberFormat = rawNumberFormat && rawNumberFormat !== 'General'
+    ? rawNumberFormat
+    : undefined
+
+  // Share the composite `cell.style` object per workbook pass so ExcelJS's
+  // StylesXform WeakMap hits in O(1) during serialization.
+  if (cache && !excelCell.border) {
+    const dateDiscriminator = !numberFormat && excelCell.value instanceof Date ? 'D' : ''
+    const styleKey = `${fontKey}\u0001${fillColor ?? ''}\u0001${alignmentKey}\u0001${numberFormat ?? ''}\u0001${dateDiscriminator}`
+    let sharedStyle = cache.styles.get(styleKey)
+    if (!sharedStyle) {
+      sharedStyle = { font }
+      if (fill) sharedStyle.fill = fill
+      if (alignment) sharedStyle.alignment = alignment
+      if (numberFormat) sharedStyle.numFmt = numberFormat
+      cache.styles.set(styleKey, sharedStyle)
+    }
+    excelCell.style = sharedStyle
+    return
   }
+
+  excelCell.font = font
+  if (fill) excelCell.fill = fill
+  if (alignment) excelCell.alignment = alignment
+  if (numberFormat) excelCell.numFmt = numberFormat
 }
 
 /** True when an empty cell carries formatting visible on its blank background. */
