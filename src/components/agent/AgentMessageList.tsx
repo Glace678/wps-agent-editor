@@ -9,18 +9,22 @@ import { AgentMarkdown } from './AgentMarkdown'
 type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
 type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
 
-export function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
+export const AgentMessageList = memo(function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
   const { t } = useTranslation()
-  return messages.map((msg, index) => (
-    <MessageBubble
-      key={`${msg.role}:${msg.id ?? `idx:${index}`}`}
-      msg={msg}
-      agentName={agentName}
-      agentColor={agentColor}
-      t={t}
-    />
-  ))
-}
+  return (
+    <>
+      {messages.map((msg, index) => (
+        <MessageBubble
+          key={`${msg.role}:${msg.id ?? `idx:${index}`}`}
+          msg={msg}
+          agentName={agentName}
+          agentColor={agentColor}
+          t={t}
+        />
+      ))}
+    </>
+  )
+})
 
 // Stream updates replace just their target message. Finished rows retain their object identity.
 const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {

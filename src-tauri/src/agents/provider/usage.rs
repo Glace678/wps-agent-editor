@@ -64,6 +64,7 @@ pub(super) fn openai_usage(value: Option<&Value>) -> AgentCacheUsage {
 pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &Value) {
     let incoming = openai_usage(Some(reported));
     let explicit_miss = uint(reported.get("prompt_cache_miss_tokens"));
+    let explicit_total = uint(reported.get("total_tokens"));
     usage.measured |= incoming.measured;
     if incoming.prompt_tokens > 0 {
         usage.prompt_tokens = incoming.prompt_tokens;
@@ -80,9 +81,6 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
     if incoming.reasoning_tokens > 0 {
         usage.reasoning_tokens = incoming.reasoning_tokens;
     }
-    if incoming.total_tokens > 0 {
-        usage.total_tokens = incoming.total_tokens;
-    }
     if usage.measured {
         usage.cache_miss_tokens = explicit_miss.unwrap_or_else(|| {
             usage
@@ -91,8 +89,10 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
                 .saturating_sub(usage.cache_write_tokens)
         });
     }
-    if usage.total_tokens == 0 {
-        usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+    let computed_total = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+    match explicit_total {
+        Some(total) if total > 0 => usage.total_tokens = total,
+        _ => usage.total_tokens = usage.total_tokens.max(computed_total),
     }
     usage.refresh_hit_rate();
 }
