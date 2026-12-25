@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 import { desktopApi } from '@/platform'
 import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
 import { findPdfCjkFallbackFont, hasCjkCharacters } from '../pdf/pdf-body-font'
@@ -14,7 +14,42 @@ const readCachedSystemFont = createCachedFontReader(id => desktopApi.documents.r
   maxBytes: 64 * 1024 * 1024,
 })
 
+let activePdfViewerCount = 0
+
+/** Clear all cached raw system font bytes held for PDF worker transfers. */
+export function clearCachedSystemFonts(): void {
+  readCachedSystemFont.clear()
+}
+
+/** Diagnostic snapshot of the module-level PDF system font byte cache. */
+export function getCachedSystemFontStats(): { size: number; totalBytes: number; activeViewers: number } {
+  return {
+    size: readCachedSystemFont.size,
+    totalBytes: readCachedSystemFont.totalBytes,
+    activeViewers: activePdfViewerCount,
+  }
+}
+
+/**
+ * Reference-count active PDF viewer mounts so the shared system font cache
+ * stays warm across PDF-to-PDF tab switches and is cleared once the last
+ * active PDF viewer unmounts.
+ */
+export function retainPdfFontCache(): () => void {
+  activePdfViewerCount += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activePdfViewerCount = Math.max(0, activePdfViewerCount - 1)
+    if (activePdfViewerCount === 0) {
+      clearCachedSystemFonts()
+    }
+  }
+}
+
 export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {
+  useEffect(() => retainPdfFontCache(), [])
   const withWorkerFont = useMemo(() => createWorkerFontTransfer(readCachedSystemFont), [])
 
   const selectFontFace = useCallback((family: string, bold: boolean, italic: boolean): SystemFontFace => {

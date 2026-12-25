@@ -78,7 +78,7 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'documents_read_file') {
         readCount += 1
         ;(window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__ = readCount
-        return currentPdf
+        return currentPdf.slice()
       }
       if (command === 'documents_save_binary') {
         const bytes = binaryBytes(args)
@@ -117,7 +117,10 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     }
     const invoke = async (command: string, args?: unknown): Promise<unknown> => {
       const result = await handleInvoke(command, args)
-      mockResponses.push({ command, result })
+      mockResponses.push({
+        command,
+        result: result instanceof Uint8Array ? result.slice() : result,
+      })
       return result
     }
 

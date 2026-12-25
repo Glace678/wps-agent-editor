@@ -51,6 +51,46 @@ export interface RenderedPage {
   rotation: PdfRotation
   /** devicePixelRatio the bitmap was rasterized at (F14). */
   deviceScale: number
+  /** Rasterized bitmap dimensions in pixels (used for RGBA byte budgeting). */
+  width?: number
+  height?: number
+  /** Decoded RGBA memory footprint in bytes (width * height * 4). */
+  decodedBytes?: number
+}
+
+/**
+ * Compute the set of page indices allowed to mount live `<img>` elements:
+ * active viewport pages plus a bounded 1-page to 2-page overscan band.
+ */
+export function computeMountedPdfPages(
+  visiblePages: readonly number[],
+  renderTargets: readonly number[],
+  totalPages: number,
+  overscan = 2,
+): Set<number> {
+  const mounted = new Set<number>()
+  if (totalPages <= 0) return mounted
+  if (visiblePages.length > 0) {
+    let minPage = totalPages - 1
+    let maxPage = 0
+    for (const index of visiblePages) {
+      if (index >= 0 && index < totalPages) {
+        mounted.add(index)
+        if (index < minPage) minPage = index
+        if (index > maxPage) maxPage = index
+      }
+    }
+    if (mounted.size > 0) {
+      const start = Math.max(0, minPage - overscan)
+      const end = Math.min(totalPages - 1, maxPage + overscan)
+      for (let index = start; index <= end; index += 1) mounted.add(index)
+      return mounted
+    }
+  }
+  for (const index of renderTargets) {
+    if (index >= 0 && index < totalPages) mounted.add(index)
+  }
+  return mounted
 }
 
 export interface DragState {
@@ -214,7 +254,7 @@ export function PdfViewer({
   const renderedPagesRef = useRef(new Map<number, RenderedPage>())
   // 正文替换后这些页需要无视缓存强制重绘（redaction 已改变页面内容）
   const forcedRerenderRef = useRef(new Set<number>())
-  const previewUrlsRef = useRef(new Map<string, string>())
+  const previewUrlsRef = useRef(new Map<string, { url: string; pageIndex: number }>())
   const pagesRef = useRef<PdfPageInfo[]>([])
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
@@ -345,20 +385,26 @@ export function PdfViewer({
   }, [])
 
   const clearPreviewUrls = useCallback(() => {
-    for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
+    for (const entry of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(entry.url)
     previewUrlsRef.current.clear()
   }, [])
 
   const installAnnotations = useCallback((records: PdfAnnotationRecord[]) => {
     const previousUrls = previewUrlsRef.current
-    const nextUrls = new Map<string, string>()
+    const nextUrls = new Map<string, { url: string; pageIndex: number }>()
+    const activePages = renderTargetsRef.current
+    const selectedId = selectedAnnotIdRef.current
     const nextRecords: PdfUiAnnotation[] = records.map((record) => {
       if (record.type === 'text') return record
-      let previewUrl = previousUrls.get(record.id)
-      if (record.previewPng) {
-        previewUrl = URL.createObjectURL(new Blob([record.previewPng], { type: 'image/png' }))
+      const isPageActive = activePages.size === 0 || activePages.has(record.pageIndex) || record.id === selectedId
+      if (isPageActive) {
+        const previous = previousUrls.get(record.id)
+        let previewUrl = previous?.url
+        if (record.previewPng) {
+          previewUrl = URL.createObjectURL(new Blob([record.previewPng], { type: 'image/png' }))
+        }
+        if (previewUrl) nextUrls.set(record.id, { url: previewUrl, pageIndex: record.pageIndex })
       }
-      if (previewUrl) nextUrls.set(record.id, previewUrl)
       return {
         id: record.id,
         type: record.type,
@@ -367,8 +413,8 @@ export function PdfViewer({
         mimeType: record.mimeType,
       }
     })
-    for (const [id, url] of previousUrls) {
-      if (nextUrls.get(id) !== url) scheduleBlobUrlRevoke(url)
+    for (const [id, entry] of previousUrls) {
+      if (nextUrls.get(id)?.url !== entry.url) scheduleBlobUrlRevoke(entry.url)
     }
     previewUrlsRef.current = nextUrls
     // 未提交的“原文就地编辑”草稿仍在本地：mutation 回包里没有它，需保留以免闪烁丢失
@@ -559,7 +605,6 @@ export function PdfViewer({
     ready(result, stat) {
       pagesRef.current = result.pages
       setPages(result.pages)
-      installAnnotations(result.annotations)
       setCanAnnotate(result.canAnnotate)
       setHasSignatures(result.hasSignatures)
       setCanUndoEdit(result.canUndo)
@@ -579,6 +624,7 @@ export function PdfViewer({
           if (activeIdx + delta < result.pages.length) targets.push(activeIdx + delta)
           if (activeIdx - delta >= 0) targets.push(activeIdx - delta)
         }
+        renderTargetsRef.current = new Set(targets)
         setRenderTargets(targets)
         requestAnimationFrame(() => {
           const scroller = scrollRef.current
@@ -588,9 +634,12 @@ export function PdfViewer({
           }
         })
       } else {
+        const initialTargets = result.pages.slice(0, 3).map((page) => page.index)
         setVisiblePages(result.pages.length > 0 ? [0] : [])
-        setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
+        renderTargetsRef.current = new Set(initialTargets)
+        setRenderTargets(initialTargets)
       }
+      installAnnotations(result.annotations)
       baselineRef.current = stat
       setLoading(false)
       onReady()
@@ -658,6 +707,23 @@ export function PdfViewer({
     renderEpochRef, inFlightRendersRef, renderedPagesRef, setRenderRevision, devicePixelRatio,
     forcedRerenderRef, renderSequenceRef, renderDispatchTick
   })
+
+  // Keep Stamp preview Blob URLs bounded to active/visible pages so scrolling
+  // past image-heavy pages releases off-screen preview Blobs promptly.
+  const mountedPages = useMemo(
+    () => computeMountedPdfPages(visiblePages, renderTargets, pages.length),
+    [pages.length, renderTargets, visiblePages],
+  )
+
+  useEffect(() => {
+    if (mountedPages.size === 0 || previewUrlsRef.current.size === 0) return
+    const selectedId = selectedAnnotIdRef.current
+    for (const [id, entry] of previewUrlsRef.current) {
+      if (mountedPages.has(entry.pageIndex) || id === selectedId) continue
+      scheduleBlobUrlRevoke(entry.url)
+      previewUrlsRef.current.delete(id)
+    }
+  }, [mountedPages])
 
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
@@ -1720,7 +1786,9 @@ export function PdfViewer({
               const canonicalHeight = rotation === 90 || rotation === 270 ? displayWidth : pageHeight
               // 缓存按当前 rotation 命中；旋转瞬间若新位图未就绪，直接复用
               // 已缓存的同页旧图（配合 CSS rotate 立即显示），避免卡顿。
-              const rendered = renderedPagesRef.current.get(pageIndex)
+              // 离屏页（视口 + 1~2 页缓冲带之外）卸载 <img>，保留定高占位容器以维持精确滚动几何。
+              const isPageMounted = mountedPages.has(pageIndex)
+              const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
               const textLayer = textLayersRef.current.get(pageIndex)
               const pageAnnotations = annotations.filter((record) => record.pageIndex === pageIndex)
               // F10: virtualize the transparent text layer's line nodes — a
@@ -1738,7 +1806,13 @@ export function PdfViewer({
                   className="relative w-full overflow-hidden bg-white shadow-md"
                   style={{ height: pageHeight }}
                 >
-                  {rendered ? (
+                  {!isPageMounted ? (
+                    <div
+                      data-pdf-page-placeholder={pageIndex + 1}
+                      className="h-full w-full"
+                      aria-hidden="true"
+                    />
+                  ) : rendered ? (
                     (() => {
                       const delta = (((rotation - rendered.rotation) % 360) + 360) % 360 as PdfRotation
                       return (
@@ -1819,8 +1893,8 @@ export function PdfViewer({
                       )}
                       {pageAnnotations.map((annotation) => {
                         const selected = selectedAnnotId === annotation.id
-                        const previewUrl = annotation.type === 'image'
-                          ? previewUrlsRef.current.get(annotation.id)
+                        const previewUrl = annotation.type === 'image' && isPageMounted
+                          ? previewUrlsRef.current.get(annotation.id)?.url
                           : undefined
                         const fontScale = canonicalWidth / page.width
                         const bodyDraft = bodyDraftsRef.current.get(annotation.id)
@@ -1862,7 +1936,7 @@ export function PdfViewer({
                             ) : previewUrl ? (
                               <img src={previewUrl} alt="" className="h-full w-full object-fill" draggable={false} />
                             ) : (
-                              <div className="h-full w-full bg-muted/40" />
+                              <div className="h-full w-full" />
                             )}
 
                             {selected && !isBodyDraft && (

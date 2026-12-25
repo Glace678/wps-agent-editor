@@ -208,7 +208,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { previewImageIds: new Set([request.annotation.id]) })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -218,7 +218,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Move or resize PDF annotation', () => {
       updateAnnotationGeometry(state, request.annotation)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(
+      state,
+      request.annotation.type === 'image'
+        ? { previewImageIds: new Set([request.annotation.id]) }
+        : undefined,
+    )
     return {
       result,
       transfer: mutationTransfer(result),
@@ -248,7 +253,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state)
+    const result = mutationResult(state, { previewImageIds: 'all' })
     return {
       result,
       transfer: mutationTransfer(result),

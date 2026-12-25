@@ -1,12 +1,14 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import type { RenderedPage } from './PdfViewer'
 
-// Retain up to 20 rendered page bitmaps in LRU order so scrolling back and
-// forth or toggling Single/Two-page layout serves cached pages in 0ms.
-const MAX_RENDERED_PAGES = 20
+// Retain rendered page bitmaps in LRU order bounded by both page count and a
+// decoded RGBA byte ceiling (default 96 MiB) so scrolling stays crisp without
+// pinning hundreds of MiB of decoded bitmaps in Chromium image/GPU caches.
+export const MAX_RENDERED_PAGES = 20
+export const DEFAULT_MAX_RENDERED_RGBA_BYTES = 96 * 1024 * 1024
 // Debounce re-rasterization during continuous Ctrl+Wheel zoom / sidebar drag
 // resize while CSS smoothly scales the existing crisp 2x bitmap at 60fps.
 const WIDTH_CHANGE_DEBOUNCE_MS = 100
@@ -35,20 +37,59 @@ interface PdfVisibleRendersOptions {
   forcedRerenderRef: React.MutableRefObject<Set<number>>
   renderSequenceRef: React.MutableRefObject<Map<number, number>>
   renderDispatchTick: number
+  maxRenderedBytes?: number
 }
 
-function evictRenderedLru(
+export function computeRenderedRgbaBytes(width: number, height: number): number {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0
+  return Math.round(width) * Math.round(height) * 4
+}
+
+export function totalRenderedRgbaBytes(renderedPages: Map<number, RenderedPage>): number {
+  let total = 0
+  for (const rendered of renderedPages.values()) {
+    total += rendered.decodedBytes ?? 0
+  }
+  return total
+}
+
+export function evictRenderedLru(
   renderedPages: Map<number, RenderedPage>,
   protectedTargets: Set<number>,
+  options?: {
+    maxPages?: number
+    maxBytes?: number
+    visibleTargets?: Set<number>
+  },
 ): boolean {
+  const maxPages = Math.max(1, options?.maxPages ?? MAX_RENDERED_PAGES)
+  const maxBytes = Math.max(0, options?.maxBytes ?? DEFAULT_MAX_RENDERED_RGBA_BYTES)
+  let totalBytes = totalRenderedRgbaBytes(renderedPages)
+  if (renderedPages.size <= maxPages && totalBytes <= maxBytes) return false
+
   let changed = false
-  if (renderedPages.size <= MAX_RENDERED_PAGES) return false
+  // Pass 1: evict LRU pages outside the active renderTargets (visible + overscan).
   for (const [index, rendered] of renderedPages) {
-    if (renderedPages.size <= MAX_RENDERED_PAGES) break
+    if (renderedPages.size <= maxPages && totalBytes <= maxBytes) break
     if (protectedTargets.has(index)) continue
     scheduleBlobUrlRevoke(rendered.url)
     renderedPages.delete(index)
+    totalBytes -= rendered.decodedBytes ?? 0
     changed = true
+  }
+
+  // Pass 2: if high zoom still pushes overscan bitmaps above the RGBA byte cap,
+  // evict non-visible overscan pages while always protecting currently visible pages.
+  const visibleTargets = options?.visibleTargets
+  if (visibleTargets && (renderedPages.size > maxPages || totalBytes > maxBytes)) {
+    for (const [index, rendered] of renderedPages) {
+      if (renderedPages.size <= maxPages && totalBytes <= maxBytes) break
+      if (visibleTargets.has(index)) continue
+      scheduleBlobUrlRevoke(rendered.url)
+      renderedPages.delete(index)
+      totalBytes -= rendered.decodedBytes ?? 0
+      changed = true
+    }
   }
   return changed
 }
@@ -56,8 +97,9 @@ function evictRenderedLru(
 export function usePdfVisibleRenders({
     clientRef, pages, visiblePages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
     renderEpochRef, inFlightRendersRef, renderedPagesRef, setRenderRevision, devicePixelRatio,
-    forcedRerenderRef, renderSequenceRef, renderDispatchTick
+    forcedRerenderRef, renderSequenceRef, renderDispatchTick, maxRenderedBytes = DEFAULT_MAX_RENDERED_RGBA_BYTES
 }: PdfVisibleRendersOptions) {
+  const visiblePagesRef = useRef<Set<number>>(new Set())
   useEffect(() => {
     const client = clientRef.current
     if (!client || pages.length === 0) {
@@ -74,9 +116,10 @@ export function usePdfVisibleRenders({
     }
     const targets = new Set(renderTargets)
     const visibleSet = new Set(visiblePages && visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
-    // Live target set consulted when renders resolve; the closure `targets`
+    // Live target sets consulted when renders resolve; the closure `targets`
     // above is stale by then (F8).
     renderTargetsRef.current = targets
+    visiblePagesRef.current = visibleSet
 
     const targetsKey = renderTargets.join(',')
     const previousConfig = prevRenderConfigRef.current
@@ -122,7 +165,10 @@ export function usePdfVisibleRenders({
           renderedPagesRef.current.set(pageIndex, hit)
         }
       }
-      if (evictRenderedLru(renderedPagesRef.current, targets)) {
+      if (evictRenderedLru(renderedPagesRef.current, targets, {
+        maxBytes: maxRenderedBytes,
+        visibleTargets: visibleSet,
+      })) {
         setRenderRevision((value) => value + 1)
       }
 
@@ -185,6 +231,14 @@ export function usePdfVisibleRenders({
             inFlightRendersRef.current.delete(pageIndex)
             if (!renderTargetsRef.current.has(pageIndex)) return
             const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
+            const pageInfo = pages[pageIndex]
+            const swapped = rotation === 90 || rotation === 270
+            const fallbackHeight = pageInfo && pageInfo.width > 0 && pageInfo.height > 0
+              ? Math.max(1, Math.round(requiredWidth * (swapped ? pageInfo.width / pageInfo.height : pageInfo.height / pageInfo.width)))
+              : requiredWidth
+            const renderedWidth = Number.isFinite(result.width) && result.width > 0 ? result.width : requiredWidth
+            const renderedHeight = Number.isFinite(result.height) && result.height > 0 ? result.height : fallbackHeight
+            const decodedBytes = computeRenderedRgbaBytes(renderedWidth, renderedHeight)
             const previous = renderedPagesRef.current.get(pageIndex)
             if (previous) renderedPagesRef.current.delete(pageIndex)
             renderedPagesRef.current.set(pageIndex, {
@@ -192,9 +246,15 @@ export function usePdfVisibleRenders({
               targetWidth: requiredWidth,
               rotation,
               deviceScale,
+              width: renderedWidth,
+              height: renderedHeight,
+              decodedBytes,
             })
             if (previous) scheduleBlobUrlRevoke(previous.url)
-            evictRenderedLru(renderedPagesRef.current, renderTargetsRef.current)
+            evictRenderedLru(renderedPagesRef.current, renderTargetsRef.current, {
+              maxBytes: maxRenderedBytes,
+              visibleTargets: visiblePagesRef.current,
+            })
             setRenderRevision((value) => value + 1)
           })
           .catch((cause) => {
@@ -213,5 +273,5 @@ export function usePdfVisibleRenders({
       return () => window.clearTimeout(timer)
     }
     dispatch()
-  }, [devicePixelRatio, displayWidth, pages.length, renderDispatchTick, renderTargets, rotation, visiblePages])
+  }, [devicePixelRatio, displayWidth, maxRenderedBytes, pages.length, renderDispatchTick, renderTargets, rotation, visiblePages])
 }
