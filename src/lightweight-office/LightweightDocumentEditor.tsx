@@ -20,6 +20,15 @@ import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } fro
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
 
+function clearMuPdfWarmPool(shouldClear?: () => boolean): void {
+  void import('./pdf/mupdf-client')
+    .then(({ MuPdfWorkerClient }) => {
+      if (shouldClear && !shouldClear()) return
+      MuPdfWorkerClient.clearWarmPool()
+    })
+    .catch(() => undefined)
+}
+
 const WordEditor = lazy(async () => {
   const module = await import('./editors/WordEditor')
   return { default: module.WordEditor }
@@ -257,11 +266,12 @@ export function LightweightDocumentEditor() {
   const setIsDirty = useEditorStore((s) => s.setIsDirty)
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
-  const restoredOpenFiles = useFileSessionStore((state) => state.openFiles)
-  const restoredActiveFile = useFileSessionStore((state) => state.activeFile)
+  const workspaceDirectory = useFileSessionStore((state) => state.currentDirectory ?? state.mainDirectory)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
+  const printRef = useRef<(() => void) | null>(null)
+  const printPathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const shellRootRef = useRef<HTMLDivElement>(null)
   const editorHostRef = useRef<HTMLDivElement>(null)
@@ -380,20 +390,24 @@ export function LightweightDocumentEditor() {
         pendingFocusRestorePathRef.current = pathKey(tab.path)
       }
       setCurrentFile(tab.path, tab.name)
+      const nextFile = useEditorStore.getState().currentFile
+      if (nextFile && sameDocumentPath(nextFile, tab.path)) {
+        activateTab(tab.id)
+      }
     },
-    [setCurrentFile],
+    [activateTab, setCurrentFile],
   )
 
   const switchTabByOffset = useCallback(
     (offset: 1 | -1) => {
       const list = tabsRef.current
       if (list.length === 0) return
-      const currentIndex = list.findIndex((tab) => tab.id === activeTabId)
+      const currentIndex = list.findIndex((tab) => tab.id === activeTabIdRef.current)
       const nextIndex = tabIndexByOffset(list.length, currentIndex, offset)
       const next = list[nextIndex]
       if (next) switchTab(next.id)
     },
-    [activeTabId, switchTab],
+    [switchTab],
   )
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -692,9 +706,9 @@ export function LightweightDocumentEditor() {
   }, [finishGuardPrompt])
 
   const closeActiveTab = useCallback(() => {
-    const id = activeTabId || tabsRef.current[0]?.id
+    const id = activeTabIdRef.current || tabsRef.current[0]?.id
     if (id) closeTab(id)
-  }, [activeTabId, closeTab])
+  }, [closeTab])
 
   const newDocument = useCallback(() => {
     void (async () => {
@@ -786,8 +800,9 @@ export function LightweightDocumentEditor() {
     if (!sessionHydrated || sessionRestoreAppliedRef.current) return
     sessionRestoreAppliedRef.current = true
 
+    const { openFiles, activeFile } = useFileSessionStore.getState()
     const currentPath = useEditorStore.getState().currentFile
-    const paths = [...restoredOpenFiles]
+    const paths = [...openFiles]
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
@@ -797,7 +812,7 @@ export function LightweightDocumentEditor() {
 
     const targetPath = currentPath
       ?? restoredTabs.find((tab) => (
-        restoredActiveFile && sameDocumentPath(tab.path, restoredActiveFile)
+        activeFile && sameDocumentPath(tab.path, activeFile)
       ))?.path
       ?? restoredTabs.at(-1)?.path
       ?? null
@@ -812,8 +827,6 @@ export function LightweightDocumentEditor() {
     setSessionReadyToPersist(true)
   }, [
     activateTab,
-    restoredActiveFile,
-    restoredOpenFiles,
     sessionHydrated,
     setCurrentFile,
   ])
@@ -827,11 +840,11 @@ export function LightweightDocumentEditor() {
         tabsRef.current = nextTabs
         setTabs(nextTabs)
         activateTab(newTab.id)
-      } else if (activeTabId !== existing.id) {
+      } else if (activeTabIdRef.current !== existing.id) {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile, activeTabId])
+  }, [activateTab, currentFile])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -856,6 +869,17 @@ export function LightweightDocumentEditor() {
     } else if (!fn && currentFile && savePathRef.current && sameDocumentPath(savePathRef.current, currentFile)) {
       saveRef.current = null
       savePathRef.current = null
+    }
+  }, [currentFile])
+
+  const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      printRef.current = fn
+      printPathRef.current = currentFile
+    } else if (!fn && currentFile && printPathRef.current && sameDocumentPath(printPathRef.current, currentFile)) {
+      printRef.current = null
+      printPathRef.current = null
     }
   }, [currentFile])
 
@@ -887,6 +911,13 @@ export function LightweightDocumentEditor() {
       savePathRef.current = null
       setEditorReady(false)
     }
+    const samePrintPath = currentFile && printPathRef.current
+      ? sameDocumentPath(printPathRef.current, currentFile)
+      : printPathRef.current === currentFile
+    if (!samePrintPath) {
+      printRef.current = null
+      printPathRef.current = null
+    }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
     if (isTauriAvailable()) {
@@ -900,6 +931,41 @@ export function LightweightDocumentEditor() {
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
 
   const kind = currentFile ? getDocKind(currentFile) : null
+  const hasPdfTabs = useMemo(() => tabs.some((tab) => tab.kind === 'pdf'), [tabs])
+  const hasPdfTabsRef = useRef(hasPdfTabs)
+  hasPdfTabsRef.current = hasPdfTabs
+  const hadPdfTabsRef = useRef(false)
+  const previousWorkspaceRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (hasPdfTabs) {
+      hadPdfTabsRef.current = true
+      return
+    }
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool(() => !hasPdfTabsRef.current)
+    }
+  }, [hasPdfTabs])
+
+  useEffect(() => {
+    const previous = previousWorkspaceRef.current
+    previousWorkspaceRef.current = workspaceDirectory
+    if (previous !== null && workspaceDirectory !== previous && kind !== 'pdf' && hadPdfTabsRef.current) {
+      clearMuPdfWarmPool(() => {
+        const active = useEditorStore.getState().currentFile
+        return !active || getDocKind(active) !== 'pdf'
+      })
+    }
+  }, [kind, workspaceDirectory])
+
+  useEffect(() => () => {
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool()
+    }
+  }, [])
+
   // PDF 也要注册外壳快捷键（Ctrl+Tab/W/O/P），否则 PDF 标签激活时它们全部失效
   const binaryKind = kind === 'word' || kind === 'excel' || kind === 'slide' || kind === 'pdf'
     ? kind
@@ -912,7 +978,7 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav)
+  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef)
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
     save: () => {
@@ -1002,6 +1068,7 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />

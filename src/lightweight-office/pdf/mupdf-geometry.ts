@@ -18,15 +18,19 @@ export function normalizeRect(
   const bounds = pageBounds(page)
   const pageWidth = bounds[2] - bounds[0]
   const pageHeight = bounds[3] - bounds[1]
-  const x = (rect[0] - bounds[0]) / pageWidth
-  const y = (rect[1] - bounds[1]) / pageHeight
-  const width = (rect[2] - rect[0]) / pageWidth
-  const height = (rect[3] - rect[1]) / pageHeight
+  const rawX0 = (Math.min(rect[0], rect[2]) - bounds[0]) / pageWidth
+  const rawY0 = (Math.min(rect[1], rect[3]) - bounds[1]) / pageHeight
+  const rawX1 = (Math.max(rect[0], rect[2]) - bounds[0]) / pageWidth
+  const rawY1 = (Math.max(rect[1], rect[3]) - bounds[1]) / pageHeight
+  const x0 = Math.min(Math.max(rawX0, 0), 1)
+  const y0 = Math.min(Math.max(rawY0, 0), 1)
+  const x1 = Math.min(Math.max(rawX1, 0), 1)
+  const y1 = Math.min(Math.max(rawY1, 0), 1)
   return {
-    x: Math.min(Math.max(x, 0), 1),
-    y: Math.min(Math.max(y, 0), 1),
-    width: Math.min(Math.max(width, 0), 1),
-    height: Math.min(Math.max(height, 0), 1),
+    x: x0,
+    y: y0,
+    width: Math.max(0, x1 - x0),
+    height: Math.max(0, y1 - y0),
   }
 }
 

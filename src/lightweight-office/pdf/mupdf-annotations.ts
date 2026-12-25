@@ -4,11 +4,13 @@ import { destroyObject, withPdfHandles } from './worker/handles'
 import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds } from './mupdf-geometry'
 
+export type ImagePreviewSelection = boolean | ReadonlySet<string>
+
 export function readWaeRecord(
   page: InstanceType<typeof mupdf.PDFPage>,
   pageIndex: number,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  includeImagePreview: boolean,
+  includeImagePreview: ImagePreviewSelection,
 ): PdfAnnotationRecord | null {
   const match = WAE_NAME_PATTERN.exec(annotation.getName())
   if (!match) return null
@@ -73,7 +75,9 @@ export function readWaeRecord(
           rect,
           mimeType,
         }
-        if (includeImagePreview) {
+        const shouldIncludePreview = includeImagePreview === true
+          || (includeImagePreview !== false && includeImagePreview.has(match[1]))
+        if (shouldIncludePreview) {
           const annotationRect = annotation.getRect()
           const width = Math.max(1, annotationRect[2] - annotationRect[0])
           const height = Math.max(1, annotationRect[3] - annotationRect[1])
@@ -117,7 +121,10 @@ export function pageTextAnnotations(
   return records
 }
 
-function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
+function listAnnotations(
+  state: OpenDocumentState,
+  includeImagePreview: ImagePreviewSelection = false,
+): PdfAnnotationRecord[] {
   const records: PdfAnnotationRecord[] = []
   for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
@@ -125,7 +132,7 @@ function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
       const annotations = page.getAnnotations()
       try {
         for (const annotation of annotations) {
-          const record = readWaeRecord(page, pageIndex, annotation, true)
+          const record = readWaeRecord(page, pageIndex, annotation, includeImagePreview)
           if (record) records.push(record)
         }
       } finally {
@@ -219,9 +226,26 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
   }
 }
 
-export function mutationResult(state: OpenDocumentState): PdfMutationResult {
+export interface MutationResultOptions {
+  /**
+   * Stamp image annotation IDs whose previewPng should be rasterized, or
+   * `'all'` when history transitions (undo/redo) may resurrect previously
+   * removed Stamp annotations. Defaults to no Stamp re-rasterization.
+   */
+  previewImageIds?: ReadonlySet<string> | 'all'
+}
+
+export function mutationResult(
+  state: OpenDocumentState,
+  options?: MutationResultOptions,
+): PdfMutationResult {
+  const previewSelection: ImagePreviewSelection = options?.previewImageIds === 'all'
+    ? true
+    : (options?.previewImageIds && options.previewImageIds.size > 0
+        ? options.previewImageIds
+        : false)
   return {
-    annotations: listAnnotations(state),
+    annotations: listAnnotations(state, previewSelection),
     ...journalState(state),
   }
 }
