@@ -1,14 +1,17 @@
 import { PDF_MESSAGES, pdfMessage, type PdfMessageKey } from '../src/lightweight-office/pdf/pdf-messages'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mock } from 'node:test'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
-import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
   PdfMutationResult,
   PdfOpenResult,
   PdfTextAnnotationRecord,
   PdfTextLayer,
+  PdfTextParagraph,
   PdfWorkerRequest,
   PdfWorkerResponse,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
@@ -20,7 +23,12 @@ import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinate
 import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
 import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
-import { replacePdfBridgeText } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import {
+  createPdfBridgeAdapter,
+  replacePdfBridgeText,
+  type UsePdfBridgeAdapterOptions,
+} from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
@@ -807,6 +815,57 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(freshRender.pageIndex, 0)
     assert.equal(loadedLayer.pageIndex, 2)
     assert.equal(order[0], 'high-render', `expected high-priority render ahead of low-priority textLayer, got ${order.join(' -> ')}`)
+
+    // 3. Viewport-scoped cancelRenders + cancelTextLayers evict off-screen queued jobs
+    // before WASM execution, preserve center-out FIFO within equal priority/epoch,
+    // and preserve FIFO barriers.
+    client.invalidateTextLayer(2)
+    const burstOrder: string[] = []
+    const burstBlocker = client.render(0, 200, 0, { priority: 'high', epoch: 3 })
+    const offscreenRender = client.render(1, 200, 0, { priority: 'high', epoch: 3 })
+    const offscreenLayer = client.loadTextLayer(1, 'high')
+    client.cancelRenders({ keepPages: [2], minEpoch: 3 })
+    client.cancelTextLayers({ pages: [1] })
+    const finalVisibleRender = client.render(2, 200, 0, { priority: 'high', epoch: 3 }).then((res) => {
+      burstOrder.push('render-2')
+      return res
+    })
+    const finalVisibleLayer = client.loadTextLayer(2, 'high').then((layer) => {
+      burstOrder.push('layer-2')
+      return layer
+    })
+    const barrierSave = client.save().then((saved) => {
+      burstOrder.push('save')
+      return saved
+    })
+    await assert.rejects(offscreenRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(offscreenLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+    await burstBlocker.catch((err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'render-superseded')
+    })
+    const [finalRes, finalLayer, savedAfterBurst] = await deadline(
+      Promise.all([finalVisibleRender, finalVisibleLayer, barrierSave]),
+      'final visible page + barrier save after scroll burst',
+    )
+    assert.equal(finalRes.pageIndex, 2)
+    assert.equal(finalLayer.pageIndex, 2)
+    assert.ok(savedAfterBurst.data.byteLength > 0)
+    assert.equal(burstOrder[0], 'render-2', `expected active visible render first, got ${burstOrder.join(' -> ')}`)
+    assert.equal(burstOrder[burstOrder.length - 1], 'save', `expected FIFO barrier save last, got ${burstOrder.join(' -> ')}`)
+    // Revisiting canceled page 1 text layer must retry cleanly (textLayerCache not poisoned).
+    const retriedLayer = await deadline(client.loadTextLayer(1, 'high'), 'retry canceled text layer')
+    assert.equal(retriedLayer.pageIndex, 1)
+    assert.equal(client.isDegraded, false, 'cancellation must never degrade the worker')
+
+    // 4. Equal-priority, equal-epoch renders keep FIFO order so center-out renderTargets
+    // ([visible0, visible1, +1, -1]) are not inverted.
+    const sameEpochOrder: number[] = []
+    await deadline(Promise.all([
+      client.render(0, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(0) }),
+      client.render(1, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(1) }),
+      client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
+    ]), 'same-epoch FIFO render order')
+    assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -921,6 +980,243 @@ async function warmWorkerPoolAndFontLru(): Promise<void> {
   assert.equal(recovered.byteLength, 6, 'failed font read must not be cached')
 }
 
+async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  let degradedEvents = 0
+  const client = new MuPdfWorkerClient('cancel-timers-doc')
+  const worker = WorkerPort.latest!
+  client.onDegraded(() => { degradedEvents += 1 })
+  try {
+    const resolvedPromise = client.loadTextLayer(0, 'high')
+    const resolvedReq = worker.requests.at(-1)!
+    worker.reply(resolvedReq, { pageIndex: 0, lines: [{ text: 'page 0', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
+    await resolvedPromise
+
+    const canceledRender = client.render(5, 300, 0, { priority: 'high', epoch: 1 })
+    const canceledLayer = client.loadTextLayer(5, 'high')
+    client.cancelRenders({ keepPages: [20], minEpoch: 1 })
+    client.cancelTextLayers({ pages: [0, 5] })
+
+    await assert.rejects(canceledRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(canceledLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+
+    mock.timers.tick(150_000)
+    assert.equal(degradedEvents, 0, 'canceled requests must never degrade the worker')
+    assert.equal(client.isDegraded, false)
+
+    const requestCountBefore = worker.requests.length
+    assert.equal((await client.loadTextLayer(0)).lines[0]?.text, 'page 0')
+    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer should remain cached')
+
+    const retryLayer = client.loadTextLayer(5, 'high')
+    assert.equal(worker.requests.length, requestCountBefore + 1)
+    const retryReq = worker.requests.at(-1)!
+    assert.equal(retryReq.type, 'loadTextLayer')
+    worker.reply(retryReq, { pageIndex: 5, lines: [{ text: 'page 5 retry', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
+    assert.equal((await retryLayer).lines[0]?.text, 'page 5 retry')
+  } finally {
+    client.dispose()
+    mock.timers.reset()
+  }
+}
+
+async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
+  // 1. Source guard: PdfViewer.tsx queueMutation must wire documentBridge.markUserEdit()
+  //    guarded by !documentBridge.isAgentMutating().
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const pdfViewerSource = fs.readFileSync(
+    path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.match(pdfViewerSource, /import\s+\{\s*documentBridge\s*\}\s+from\s+['"]\.\.\/agent\/document-bridge['"]/)
+  const queueMutationMatch = pdfViewerSource.match(/const queueMutation = useCallback\([\s\S]*?\n  \}, \[/)
+  assert.ok(queueMutationMatch, 'expected queueMutation callback in PdfViewer.tsx')
+  assert.match(
+    queueMutationMatch[0],
+    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'queueMutation must call documentBridge.markUserEdit() when not agent-mutating',
+  )
+
+  const makeParagraph = (text: string, y = 0.1): PdfTextParagraph => ({
+    x: 0.1,
+    y,
+    width: 0.8,
+    height: 0.05,
+    text,
+    fontSize: 12,
+    baseline: y + 0.04,
+    lineHeight: 14,
+    firstLineIndent: 0,
+    align: 'left',
+    fontMono: false,
+    color: '#000000',
+    lines: [{ x: 0.1, y, width: 0.8, height: 0.05, text, spans: [] }],
+  })
+  const makeLayer = (pageIndex: number, paragraphs: PdfTextParagraph[]): PdfTextLayer => ({
+    pageIndex,
+    lines: paragraphs.flatMap((p) => p.lines),
+    paragraphs,
+    images: [],
+  })
+  const makeAnnotation = (id: string, pageIndex: number, text: string): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.05 },
+    text,
+    font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  })
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const createHarness = (config: {
+    layers: PdfTextLayer[]
+    annotations?: PdfTextAnnotationRecord[]
+    failBodyOnCall?: number
+    cancelLayerOncePage?: number
+    swapClientAfterUpsert?: boolean
+  }) => {
+    const upsertCalls: PdfTextAnnotationRecord[] = []
+    const bodyCalls: Array<{ pageIndex: number; text: string }> = []
+    let undoCalls = 0
+    let cancelTriggered = false
+    let annotations = [...(config.annotations ?? [])]
+    const makeRes = (): PdfMutationResult => ({
+      annotations: [...annotations],
+      canUndo: true,
+      canRedo: false,
+      dirty: true,
+    })
+    const client = {
+      async extractText() { return '' },
+      async loadTextLayer(pageIndex: number) {
+        if (config.cancelLayerOncePage === pageIndex && !cancelTriggered) {
+          cancelTriggered = true
+          throw new MuPdfClientError('text-layer-cancelled', 'Cancelled by a newer viewport')
+        }
+        return config.layers[pageIndex] ?? makeLayer(pageIndex, [])
+      },
+      invalidateTextLayer() {},
+      async replaceBodyText(pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) {
+        bodyCalls.push({ pageIndex, text: record.text })
+        if (config.failBodyOnCall === bodyCalls.length) {
+          throw new Error('simulated worker replaceBodyText failure')
+        }
+        annotations.push(record)
+        return makeRes()
+      },
+      async undo() {
+        undoCalls += 1
+        annotations.pop()
+        return makeRes()
+      },
+    } as unknown as MuPdfWorkerClient
+    const replacementClient = { ...client } as unknown as MuPdfWorkerClient
+    const clientRef = { current: client as MuPdfWorkerClient | null }
+    const editEpochRef = { current: 10 }
+    const options: UsePdfBridgeAdapterOptions = {
+      filePath: 'sample.pdf',
+      pages: config.layers.map((l) => ({ index: l.pageIndex, width: 612, height: 792 })),
+      canAnnotate: true,
+      clientRef,
+      pagesRef: { current: config.layers.map((l) => ({ index: l.pageIndex, width: 612, height: 792 })) },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: annotations },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: (res) => {
+        annotations = res.annotations.filter((r): r is PdfTextAnnotationRecord => r.type === 'text')
+        options.annotationsRef.current = annotations
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        upsertCalls.push(record)
+        annotations = annotations.map((a) => (a.id === record.id ? record : a))
+        if (config.swapClientAfterUpsert) {
+          clientRef.current = replacementClient
+          editEpochRef.current = 100
+        }
+        return makeRes()
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }
+    return {
+      adapter: createPdfBridgeAdapter(() => options),
+      upsertCalls,
+      bodyCalls,
+      getUndoCalls: () => undoCalls,
+      editEpochRef,
+    }
+  }
+
+  // 2. Ambiguous match rejects with zero mutations when all=false.
+  const ambig = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Total due: $100')],
+    layers: [makeLayer(0, [makeParagraph('Total due: $200')])],
+  })
+  const ambigRes = await ambig.adapter.replaceText!('Total due', 'Paid', false)
+  assert.equal(ambigRes.success, false)
+  assert.equal(ambigRes.error, 'AMBIGUOUS_MATCH')
+  assert.equal(ambigRes.matchCount, 2)
+  assert.equal(ambig.upsertCalls.length, 0)
+  assert.equal(ambig.bodyCalls.length, 0)
+
+  // 3. Mid-batch failure rolls back prior applied steps via client.undo().
+  const rollback = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Target one')],
+    layers: [
+      makeLayer(0, [makeParagraph('Target two')]),
+      makeLayer(1, [makeParagraph('Target three')]),
+    ],
+    failBodyOnCall: 2,
+  })
+  const rbRes = await rollback.adapter.replaceText!('Target', 'Updated', true)
+  assert.equal(rbRes.success, false)
+  assert.equal(rbRes.changed, false)
+  assert.equal(rbRes.rolledBack, true)
+  assert.equal(rollback.getUndoCalls(), 2, 'must undo both previously applied mutations on failure')
+
+  // 4. Mid-edit client swap must NOT mutate the replacement document's editEpochRef.
+  const swap = createHarness({
+    annotations: [makeAnnotation('a1', 0, 'Swap token')],
+    layers: [makeLayer(0, [])],
+    swapClientAfterUpsert: true,
+  })
+  const swapRes = await swap.adapter.replaceText!('Swap token', 'Next', false)
+  assert.equal(swapRes.success, false)
+  assert.equal(swap.editEpochRef.current, 100, 'rollback after client swap must not bump replacement document editEpochRef')
+
+  // 5. Concurrent scroll cancel (text-layer-cancelled) during Phase 1 retries cleanly.
+  const retry = createHarness({
+    layers: [makeLayer(0, [makeParagraph('Retryable text')])],
+    cancelLayerOncePage: 0,
+  })
+  const retryRes = await retry.adapter.replaceText!('Retryable', 'Replaced', false)
+  assert.equal(retryRes.success, true)
+  assert.equal(retryRes.replaced, 1)
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -929,6 +1225,8 @@ async function main(): Promise<void> {
     await readTimeoutKeepsAllPostedEditResults()
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
+    await cancelRendersAndTextLayersClearTimersAndCache()
+    await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()

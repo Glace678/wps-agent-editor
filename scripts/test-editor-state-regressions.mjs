@@ -480,6 +480,20 @@ async function openedDocumentSurvivesRecentRefresh() {
     assert.equal(desktopApi.files.getGrantId(path), undefined)
     await desktopApi.files.getRecent()
     await assert.rejects(desktopApi.documents.saveText(path, 'only recent now'), /read-only/)
+    // UNC vs POSIX grant isolation (kept after desktop.ts loads so tsx shares one grants module instance).
+    const platform = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    try {
+      Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true })
+      desktopApi.files.registerGrant({ path: '\\\\fileserver\\shared\\budget.xlsx', grantId: 'unc-grant' }, 'document')
+      desktopApi.files.registerGrant({ path: '/fileserver/shared/budget.xlsx', grantId: 'posix-grant' }, 'document')
+      assert.equal(desktopApi.files.getGrantId('//FILESERVER/Shared/Budget.xlsx'), 'unc-grant')
+      assert.equal(desktopApi.files.getGrantId('/fileserver/shared/budget.xlsx'), 'posix-grant')
+    } finally {
+      desktopApi.files.forgetGrant('\\\\fileserver\\shared\\budget.xlsx')
+      desktopApi.files.forgetGrant('/fileserver/shared/budget.xlsx')
+      if (platform) Object.defineProperty(globalThis, 'navigator', platform)
+      else delete globalThis.navigator
+    }
   } finally {
     desktopApi.files.forgetGrant(path)
     desktopApi.files.forgetGrant(neighbor)
@@ -563,14 +577,18 @@ function notepadUndoSnapshotsShareNoMutableEdits() {
   model.record('first', 1, 2, 1000)
   const parked = model.snapshot
   model.record('second', 2, 3, 1030)
-  assert.equal(parked.entries[1].text, 'first')
+  assert.equal(parked.currentText, 'first')
+  assert.equal(parked.deltas[0].inserted, 'first')
   assert.deepEqual(model.current, { text: 'second', start: 1, end: 2, at: 1000 })
-  assert.equal(model.snapshot.entries[0], parked.entries[0])
+  assert.equal(model.snapshot.baseMeta, parked.baseMeta)
   model.record('third', 2, 4, 2000)
   assert.equal(model.move(-1).text, 'second')
   model.record('branch', 1, 1, 3000)
   assert.equal(model.canRedo, false)
-  assert.equal(model.snapshot.characters, model.snapshot.entries.reduce((n, e) => n + e.text.length, 0))
+  assert.equal(
+    model.snapshot.characters,
+    model.snapshot.deltas.reduce((n, d) => n + d.removed.length + d.inserted.length, 0),
+  )
   model.restore(parked)
   assert.equal(model.current.text, 'first')
   assert.equal(model.move(-1).text, 'base')
@@ -578,8 +596,10 @@ function notepadUndoSnapshotsShareNoMutableEdits() {
   assert.equal(model.move(1).text, 'first')
   const huge = '字'.repeat(20)
   model.record(huge, 1, 1, 4000)
-  assert.equal(model.snapshot.entries.length, 1)
-  assert.equal(model.snapshot.characters, 20)
+  assert.equal(model.snapshot.deltas.length, 0)
+  assert.equal(model.snapshot.characters, 0)
+  assert.equal(model.current.text, huge)
+  assert.equal(model.canUndo, false)
   model.restore(initialNotepadHistory('new'))
   assert.equal(model.canUndo, false)
   assert.equal(model.canRedo, false)
