@@ -1,4 +1,18 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
+
+const CANCELLATION_CHECK_INTERVAL: usize = 256;
+
+fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_TIMEOUT,
+            "Attachment text extraction exceeded 20 seconds",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) async fn render_attachment(
     owner: &str,
@@ -40,10 +54,17 @@ pub(super) async fn render_attachment(
     if matches!(extension.as_str(), "docx" | "pptx" | "xlsx" | "ods") {
         let path = path.clone();
         let extension_for_task = extension.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text(&path, &extension_for_task, MAX_ATTACHMENT_CHARS_PER_FILE)
+            extract_zipped_document_text_with_cancel(
+                &path,
+                &extension_for_task,
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancel_for_task,
+            )
         });
-        let extracted = await_attachment_extraction(task).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
         let content_limit = MAX_ATTACHMENT_CHARS_PER_FILE
             .min(maximum_chars.saturating_sub(160))
             .max(1);
@@ -70,7 +91,7 @@ pub(super) async fn render_attachment(
                 )
             })
         });
-        let extracted = await_attachment_extraction(task).await?;
+        let extracted = await_attachment_extraction(task, None).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -94,14 +115,17 @@ pub(super) async fn render_attachment(
             ),
             _ => unreachable!("legacy extension checked"),
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text_bytes(
+            extract_zipped_document_text_bytes_with_cancel(
                 &converted,
                 target_extension,
                 MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -145,13 +169,25 @@ pub(super) async fn render_attachment(
 }
 
 pub(super) async fn await_attachment_extraction(
-    mut task: tokio::task::JoinHandle<AppResult<String>>,
+    task: tokio::task::JoinHandle<AppResult<String>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> AppResult<String> {
-    match tokio::time::timeout(MAX_ATTACHMENT_EXTRACTION_TIME, &mut task).await {
+    await_attachment_extraction_with_timeout(task, cancel, MAX_ATTACHMENT_EXTRACTION_TIME).await
+}
+
+async fn await_attachment_extraction_with_timeout(
+    mut task: tokio::task::JoinHandle<AppResult<String>>,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Duration,
+) -> AppResult<String> {
+    match tokio::time::timeout(timeout, &mut task).await {
         Ok(result) => result.map_err(|error| {
             AppError::internal(format!("Attachment extraction task failed: {error}"))
         })?,
         Err(_) => {
+            if let Some(cancel) = cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
             task.abort();
             Err(AppError::new(
                 crate::error::codes::ATTACHMENT_TIMEOUT,
@@ -188,8 +224,23 @@ pub(super) fn extract_zipped_document_text(
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
+    extract_zipped_document_text_with_cancel(
+        path,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
+}
+
+fn extract_zipped_document_text_with_cancel(
+    path: &PathBuf,
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
     let file = std::fs::File::open(path)?;
-    extract_zipped_document_text_reader(file, extension, maximum_chars)
+    extract_zipped_document_text_reader_with_cancel(file, extension, maximum_chars, cancel)
 }
 
 pub(super) fn extract_zipped_document_text_bytes(
@@ -197,7 +248,26 @@ pub(super) fn extract_zipped_document_text_bytes(
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
-    extract_zipped_document_text_reader(Cursor::new(bytes), extension, maximum_chars)
+    extract_zipped_document_text_bytes_with_cancel(
+        bytes,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
+}
+
+fn extract_zipped_document_text_bytes_with_cancel(
+    bytes: &[u8],
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    extract_zipped_document_text_reader_with_cancel(
+        Cursor::new(bytes),
+        extension,
+        maximum_chars,
+        cancel,
+    )
 }
 
 pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
@@ -205,6 +275,21 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
+    extract_zipped_document_text_reader_with_cancel(
+        reader,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
+}
+
+fn extract_zipped_document_text_reader_with_cancel<R: Read + Seek>(
+    reader: R,
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
     let mut archive = zip::ZipArchive::new(reader).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_ATTACHMENT,
@@ -218,19 +303,28 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
         ));
     }
     if extension == "xlsx" {
-        return extract_xlsx_structured_reader(&mut archive, maximum_chars);
+        return extract_xlsx_structured_reader(&mut archive, maximum_chars, cancel);
     }
-    let mut selected = (0..archive.len())
-        .filter_map(|index| {
-            let name = archive.by_index(index).ok()?.name().replace('\\', "/");
-            selected_attachment_part(extension, &name).then_some((index, name))
-        })
-        .collect::<Vec<_>>();
+    let mut selected = Vec::new();
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        let Some(raw_name) = archive.name_for_index(index) else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        if selected_attachment_part(extension, &name) {
+            selected.push((index, name));
+        }
+    }
     selected.sort_by(|left, right| natural_part_order(&left.1, &right.1));
 
     let mut text = String::new();
+    let mut text_chars = 0usize;
     let mut total_uncompressed = 0u64;
     for (index, name) in selected {
+        check_extraction_cancelled(cancel)?;
         let mut entry = archive.by_index(index).map_err(|error| {
             AppError::new(
                 crate::error::codes::INVALID_ATTACHMENT,
@@ -250,18 +344,22 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
             .by_ref()
             .take(entry_size.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        let part_text = extract_xml_text(&bytes)?;
+        let part_text = extract_xml_text_with_cancel(&bytes, cancel)?;
         if !part_text.is_empty() {
             if !text.is_empty() {
                 text.push_str("\n\n");
+                text_chars = text_chars.saturating_add(2);
             }
             if (extension == "pptx" && name.contains("/slides/slide"))
                 || (extension == "xlsx" && name.contains("/worksheets/"))
             {
-                text.push_str(&format!("[{}]\n", display_part_name(&name)));
+                let header = format!("[{}]\n", display_part_name(&name));
+                text_chars = text_chars.saturating_add(header.chars().count());
+                text.push_str(&header);
             }
+            text_chars = text_chars.saturating_add(part_text.chars().count());
             text.push_str(&part_text);
-            if text.chars().count() >= maximum_chars {
+            if text_chars >= maximum_chars {
                 break;
             }
         }
@@ -325,12 +423,21 @@ pub(super) fn display_part_name(name: &str) -> String {
 }
 
 pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
+    extract_xml_text_with_cancel(bytes, &AtomicBool::new(false))
+}
+
+fn extract_xml_text_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> AppResult<String> {
     use quick_xml::{escape::unescape, events::Event, Reader};
 
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(true);
     let mut output = String::new();
+    let mut event_count = 0usize;
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Text(event)) => {
                 let decoded = event.decode().map_err(|error| {
@@ -592,7 +699,7 @@ fn normalize_xlsx_target(target: &str) -> String {
     segments.join("/").to_ascii_lowercase()
 }
 
-fn parse_xlsx_shared_strings(bytes: &[u8]) -> AppResult<Vec<String>> {
+fn parse_xlsx_shared_strings(bytes: &[u8], cancel: &AtomicBool) -> AppResult<Vec<String>> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_reader(bytes);
     let mut strings = Vec::new();
@@ -600,8 +707,13 @@ fn parse_xlsx_shared_strings(bytes: &[u8]) -> AppResult<Vec<String>> {
     let mut in_t = false;
     let mut phonetic_depth = 0usize;
     let mut current = String::new();
+    let mut event_count = 0usize;
 
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
                 b"si" => {
@@ -720,12 +832,16 @@ fn sanitize_markdown_cell(value: &str) -> String {
 fn parse_xlsx_worksheet(
     bytes: &[u8],
     shared_strings: &[String],
+    max_chars: usize,
+    cancel: &AtomicBool,
 ) -> AppResult<std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, String>>> {
     use quick_xml::{events::Event, Reader};
     use std::collections::BTreeMap;
 
     let mut reader = Reader::from_reader(bytes);
     let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut estimated_chars = 0usize;
+    let mut event_count = 0usize;
     let mut current_row_num = 0usize;
     let mut next_col_in_row = 0usize;
     let mut in_cell = false;
@@ -741,6 +857,10 @@ fn parse_xlsx_worksheet(
     let mut inline_buf = String::new();
 
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
                 b"row" => {
@@ -832,11 +952,32 @@ fn parse_xlsx_worksheet(
                     };
                     let sanitized = sanitize_markdown_cell(&formatted);
                     if !sanitized.is_empty() {
-                        rows.entry(cell_row)
-                            .or_default()
-                            .insert(cell_col, sanitized);
+                        let cell_chars = sanitized.chars().count();
+                        let row_entry = rows.entry(cell_row).or_default();
+                        let was_empty = row_entry.is_empty();
+                        let prev_chars = row_entry
+                            .insert(cell_col, sanitized)
+                            .map(|previous| previous.chars().count());
+                        if was_empty {
+                            // Minimum per-row overhead ("| 1 |\n" = 6 chars) is a strict lower
+                            // bound for both Markdown table mode and wide row mode.
+                            estimated_chars = estimated_chars.saturating_add(6);
+                        }
+                        match prev_chars {
+                            Some(prev) => {
+                                estimated_chars = estimated_chars
+                                    .saturating_sub(prev)
+                                    .saturating_add(cell_chars);
+                            }
+                            None => {
+                                // Minimum per-cell overhead (" {val} |" or "A1={val}" = 3 + cell_chars).
+                                estimated_chars =
+                                    estimated_chars.saturating_add(cell_chars.saturating_add(3));
+                            }
+                        }
                     }
                 }
+                b"row" if estimated_chars > max_chars => break,
                 _ => {}
             },
             Ok(Event::Text(ref e)) if in_cell => {
@@ -902,26 +1043,33 @@ fn parse_xlsx_worksheet(
 fn extract_xlsx_structured_reader<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     maximum_chars: usize,
+    cancel: &AtomicBool,
 ) -> AppResult<String> {
     use std::collections::BTreeSet;
 
+    check_extraction_cancelled(cancel)?;
     let mut by_lower_name: HashMap<String, (usize, String)> = HashMap::with_capacity(archive.len());
     for index in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(index) {
-            let normalized = entry.name().replace('\\', "/");
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        if let Some(name) = archive.name_for_index(index) {
+            let normalized = name.replace('\\', "/");
             by_lower_name.insert(normalized.to_ascii_lowercase(), (index, normalized));
         }
     }
 
     let mut total_uncompressed = 0u64;
     let shared_strings = if let Some(&(index, _)) = by_lower_name.get("xl/sharedstrings.xml") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
-        parse_xlsx_shared_strings(&bytes)?
+        parse_xlsx_shared_strings(&bytes, cancel)?
     } else {
         Vec::new()
     };
 
     let workbook_rels = if let Some(&(index, _)) = by_lower_name.get("xl/_rels/workbook.xml.rels") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
         parse_xlsx_workbook_rels(&bytes)?
     } else {
@@ -930,6 +1078,7 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
 
     let mut sheets_to_read: Vec<(String, usize)> = Vec::new();
     if let Some(&(index, _)) = by_lower_name.get("xl/workbook.xml") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
         for (sheet_name, rel_id) in parse_xlsx_workbook_sheets(&bytes)? {
             if let Some(target_lower) = workbook_rels.get(&rel_id) {
@@ -956,16 +1105,29 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
     }
 
     let mut output = String::new();
+    let mut output_chars = 0usize;
+    let push_str = |buf: &mut String, count: &mut usize, value: &str| {
+        buf.push_str(value);
+        *count = count.saturating_add(value.chars().count());
+    };
+    let push_char = |buf: &mut String, count: &mut usize, ch: char| {
+        buf.push(ch);
+        *count = count.saturating_add(1);
+    };
+
     for (sheet_name, index) in sheets_to_read {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
-        let rows = parse_xlsx_worksheet(&bytes, &shared_strings)?;
+        let remaining_chars = maximum_chars.saturating_sub(output_chars);
+        let rows = parse_xlsx_worksheet(&bytes, &shared_strings, remaining_chars, cancel)?;
         if rows.is_empty() {
             continue;
         }
         if !output.is_empty() {
-            output.push_str("\n\n");
+            push_str(&mut output, &mut output_chars, "\n\n");
         }
-        output.push_str(&format!("[Sheet: {sheet_name}]\n"));
+        let sheet_header = format!("[Sheet: {sheet_name}]\n");
+        push_str(&mut output, &mut output_chars, &sheet_header);
 
         let mut active_cols: BTreeSet<usize> = BTreeSet::new();
         for cells in rows.values() {
@@ -974,48 +1136,58 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
         let cols: Vec<usize> = active_cols.into_iter().collect();
 
         if cols.len() <= 26 {
-            output.push_str("| Row |");
+            push_str(&mut output, &mut output_chars, "| Row |");
             for &col in &cols {
-                output.push(' ');
-                output.push_str(&col_index_to_letters(col));
-                output.push_str(" |");
+                push_char(&mut output, &mut output_chars, ' ');
+                let letters = col_index_to_letters(col);
+                push_str(&mut output, &mut output_chars, &letters);
+                push_str(&mut output, &mut output_chars, " |");
             }
-            output.push_str("\n| --- |");
+            push_str(&mut output, &mut output_chars, "\n| --- |");
             for _ in &cols {
-                output.push_str(" --- |");
+                push_str(&mut output, &mut output_chars, " --- |");
             }
-            output.push('\n');
-            for (row_num, cells) in &rows {
-                output.push_str(&format!("| {row_num} |"));
-                for &col in &cols {
-                    output.push(' ');
-                    if let Some(val) = cells.get(&col) {
-                        output.push_str(val);
-                    }
-                    output.push_str(" |");
+            push_char(&mut output, &mut output_chars, '\n');
+            for (row_idx, (row_num, cells)) in rows.iter().enumerate() {
+                if row_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                    check_extraction_cancelled(cancel)?;
                 }
-                output.push('\n');
-                if output.chars().count() >= maximum_chars {
+                let row_prefix = format!("| {row_num} |");
+                push_str(&mut output, &mut output_chars, &row_prefix);
+                for &col in &cols {
+                    push_char(&mut output, &mut output_chars, ' ');
+                    if let Some(val) = cells.get(&col) {
+                        push_str(&mut output, &mut output_chars, val);
+                    }
+                    push_str(&mut output, &mut output_chars, " |");
+                }
+                push_char(&mut output, &mut output_chars, '\n');
+                if output_chars >= maximum_chars {
                     break;
                 }
             }
         } else {
-            for (row_num, cells) in &rows {
-                output.push_str(&format!("Row {row_num}: "));
+            for (row_idx, (row_num, cells)) in rows.iter().enumerate() {
+                if row_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                    check_extraction_cancelled(cancel)?;
+                }
+                let row_prefix = format!("Row {row_num}: ");
+                push_str(&mut output, &mut output_chars, &row_prefix);
                 for (pos, (&col, val)) in cells.iter().enumerate() {
                     if pos > 0 {
-                        output.push_str(" | ");
+                        push_str(&mut output, &mut output_chars, " | ");
                     }
-                    output.push_str(&format!("{}{row_num}={val}", col_index_to_letters(col)));
+                    let cell_text = format!("{}{row_num}={val}", col_index_to_letters(col));
+                    push_str(&mut output, &mut output_chars, &cell_text);
                 }
-                output.push('\n');
-                if output.chars().count() >= maximum_chars {
+                push_char(&mut output, &mut output_chars, '\n');
+                if output_chars >= maximum_chars {
                     break;
                 }
             }
         }
 
-        if output.chars().count() >= maximum_chars {
+        if output_chars >= maximum_chars {
             break;
         }
     }
@@ -1346,6 +1518,166 @@ mod tests {
         assert!(
             extracted.contains("| 3 | Total | 250 [=SUM(B2:B2)] |"),
             "got:\n{extracted}"
+        );
+    }
+
+    fn build_large_xlsx_sheet_xml(num_rows: usize, num_cols: usize) -> String {
+        let mut xml = String::with_capacity(num_rows * num_cols * 32);
+        xml.push_str(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for row in 1..=num_rows {
+            xml.push_str(&format!(r#"<row r="{row}">"#));
+            for col in 0..num_cols {
+                let col_letters = col_index_to_letters(col);
+                xml.push_str(&format!(
+                    r#"<c r="{col_letters}{row}" t="inlineStr"><is><t>R{row}C{col}_val</t></is></c>"#
+                ));
+            }
+            xml.push_str("</row>");
+        }
+        xml.push_str("</sheetData></worksheet>");
+        xml
+    }
+
+    fn build_large_xlsx_bytes(num_rows: usize, num_cols: usize) -> Vec<u8> {
+        use std::io::Write as _;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let sheet_xml = build_large_xlsx_sheet_xml(num_rows, num_cols);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        for (name, content) in [
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="LargeSheet" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_str()),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn xlsx_stream_budget_matches_unbounded_output_parity_on_large_workbook() {
+        let bytes = build_large_xlsx_bytes(2_000, 10);
+        let bounded =
+            extract_zipped_document_text_bytes(&bytes, "xlsx", MAX_ATTACHMENT_CHARS_PER_FILE)
+                .unwrap();
+        let unbounded = extract_zipped_document_text_bytes(&bytes, "xlsx", usize::MAX).unwrap();
+        let expected = truncate_chars(&unbounded, MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1));
+        assert_eq!(bounded, expected);
+        assert_eq!(
+            bounded.chars().count(),
+            MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1)
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_exits_early_under_24kib_cap() {
+        let sheet_xml = build_large_xlsx_sheet_xml(5_000, 10);
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &[],
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.len() < 500,
+            "expected early exit well before 5000 rows, parsed {} rows",
+            rows.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn await_attachment_extraction_cooperatively_cancels_spawn_blocking_task() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
+        let steps_completed = Arc::new(AtomicUsize::new(0));
+        let steps_for_task = Arc::clone(&steps_completed);
+        let total_steps = 40usize;
+
+        let task = tokio::task::spawn_blocking(move || {
+            for _ in 0..total_steps {
+                if cancel_for_task.load(Ordering::Relaxed) {
+                    return Err(AppError::new(
+                        crate::error::codes::ATTACHMENT_TIMEOUT,
+                        "Attachment text extraction exceeded 20 seconds",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                steps_for_task.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok("completed".to_owned())
+        });
+
+        let error = await_attachment_extraction_with_timeout(
+            task,
+            Some(Arc::clone(&cancel)),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+        assert!(cancel.load(Ordering::Relaxed));
+
+        // Give the blocking worker a moment to observe the cancel flag and exit.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let completed = steps_completed.load(Ordering::Relaxed);
+        assert!(
+            completed < total_steps,
+            "expected cooperative cancellation before all {total_steps} steps, ran {completed}"
+        );
+    }
+
+    #[test]
+    fn cancelled_extraction_helpers_return_attachment_timeout() {
+        let cancelled = AtomicBool::new(true);
+        let bytes = build_large_xlsx_bytes(10, 4);
+        assert_eq!(
+            extract_zipped_document_text_bytes_with_cancel(
+                &bytes,
+                "xlsx",
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancelled,
+            )
+            .unwrap_err()
+            .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        assert_eq!(
+            extract_xml_text_with_cancel(b"<root><t>hello</t></root>", &cancelled)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        assert_eq!(
+            parse_xlsx_shared_strings(b"<sst><si><t>a</t></si></sst>", &cancelled)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        let sheet_xml = build_large_xlsx_sheet_xml(5, 2);
+        assert_eq!(
+            parse_xlsx_worksheet(
+                sheet_xml.as_bytes(),
+                &[],
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancelled,
+            )
+            .unwrap_err()
+            .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
         );
     }
 }
