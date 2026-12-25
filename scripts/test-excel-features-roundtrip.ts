@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   csvBufferToSheets,
@@ -787,12 +788,152 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
+  // Build a real OOXML workbook with native Excel DXF bgColor-only fills,
+  // SEARCH-formula containsText (with escaped quotes), non-standard containsText
+  // fallback, and a duplicateValues rule.
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('CfEdgeCases')
+  ws.getCell('A1').value = 10
+  ws.getCell('E3').value = 'say "hi" there'
+  ws.getCell('G1').value = 'dup'
+  ws.getCell('G2').value = 'dup'
+  ws.addConditionalFormatting({
+    ref: 'A1:A5',
+    rules: [{
+      type: 'cellIs',
+      operator: 'greaterThan',
+      priority: 1,
+      formulae: [5],
+      style: {
+        font: { color: { argb: 'FF9C0006' } },
+        fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } },
+      },
+    }],
+  })
+  const baseBuf = await workbook.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(baseBuf)
+
+  // Replace <dxfs> with native Excel DXFs:
+  //   dxf 0: patternFill with ONLY bgColor (no fgColor)
+  //   dxf 1: patternFill with auto fgColor + explicit bgColor
+  //   dxf 2: font + bgColor-only fill for duplicateValues
+  const stylesXml = await zip.file('xl/styles.xml')!.async('string')
+  const patchedStylesXml = stylesXml.replace(
+    /<dxfs\b[^>]*>[\s\S]*?<\/dxfs>/,
+    '<dxfs count="3">'
+      + '<dxf><font><color rgb="FF9C0006"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>'
+      + '<dxf><fill><patternFill patternType="solid"><fgColor auto="1"/><bgColor rgb="FFE2EFDA"/></patternFill></fill></dxf>'
+      + '<dxf><font><color rgb="FF006100"/></font><fill><patternFill><bgColor rgb="FFC6EFCE"/></patternFill></fill></dxf>'
+      + '</dxfs>',
+  )
+  assert.notEqual(patchedStylesXml, stylesXml, 'styles.xml must contain dxfs block')
+  zip.file('xl/styles.xml', patchedStylesXml)
+
+  // Replace <conditionalFormatting> with native OOXML rules covering all 3 defects.
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const patchedSheetXml = sheetXml.replace(
+    /<conditionalFormatting\b[^>]*>[\s\S]*?<\/conditionalFormatting>/,
+    '<conditionalFormatting sqref="A1:A5">'
+      + '<cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>5</formula></cfRule>'
+      + '</conditionalFormatting>'
+      + '<conditionalFormatting sqref="B1:B5">'
+      + '<cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>20</formula></cfRule>'
+      + '</conditionalFormatting>'
+      + '<conditionalFormatting sqref="E3:E10">'
+      + '<cfRule type="containsText" dxfId="2" priority="3" operator="containsText" text="say &quot;hi&quot;">'
+      + '<formula>NOT(ISERROR(SEARCH("say ""hi""",E3)))</formula>'
+      + '</cfRule>'
+      + '</conditionalFormatting>'
+      + '<conditionalFormatting sqref="F3:F10">'
+      + '<cfRule type="containsText" dxfId="1" priority="4" operator="containsText">'
+      + '<formula>LEFT(F3,2)="ok"</formula>'
+      + '</cfRule>'
+      + '</conditionalFormatting>'
+      + '<conditionalFormatting sqref="G1:G5">'
+      + '<cfRule type="duplicateValues" dxfId="0" priority="5"/>'
+      + '</conditionalFormatting>',
+  )
+  assert.notEqual(patchedSheetXml, sheetXml, 'sheet1.xml must contain conditionalFormatting block')
+  zip.file('xl/worksheets/sheet1.xml', patchedSheetXml)
+
+  const ooxmlBuf = await zip.generateAsync({ type: 'arraybuffer' })
+
+  // 1. Verify import from native OOXML.
+  const importedSheets = await xlsxBufferToSheets(ooxmlBuf)
+  const cfRules = (importedSheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+  }>
+  assert.equal(cfRules.length, 5)
+
+  const gtBgOnly = cfRules.find((r) => r.conditionName === 'greaterThan' && r.conditionValue?.[0] === '5')
+  assert.ok(gtBgOnly, 'greaterThan rule with bgColor-only dxf must import')
+  assert.equal(gtBgOnly.format?.textColor, '#9C0006')
+  assert.equal(gtBgOnly.format?.cellColor, '#FFC7CE')
+
+  const gtAutoFg = cfRules.find((r) => r.conditionName === 'greaterThan' && r.conditionValue?.[0] === '20')
+  assert.ok(gtAutoFg, 'greaterThan rule with auto fgColor + bgColor must import')
+  assert.equal(gtAutoFg.format?.cellColor, '#E2EFDA')
+
+  const textRule = cfRules.find((r) => r.conditionName === 'textContains')
+  assert.ok(textRule, 'containsText rule with SEARCH formula must import as textContains')
+  assert.deepEqual(textRule.conditionValue, ['say "hi"'])
+  assert.equal(textRule.format?.textColor, '#006100')
+  assert.equal(textRule.format?.cellColor, '#C6EFCE')
+
+  const fallbackFormulaRule = cfRules.find((r) => r.conditionName === 'formula')
+  assert.ok(fallbackFormulaRule, 'non-standard containsText formula must fall back to formula')
+  assert.deepEqual(fallbackFormulaRule.conditionValue, ['LEFT(F3,2)="ok"'])
+
+  const dupRule = cfRules.find((r) => r.conditionName === 'duplicateValue')
+  assert.ok(dupRule, 'duplicateValues rule must import as duplicateValue')
+  assert.equal(dupRule.type, 'default')
+  assert.deepEqual(dupRule.conditionValue, ['0'])
+  assert.equal(dupRule.format?.textColor, '#9C0006')
+  assert.equal(dupRule.format?.cellColor, '#FFC7CE')
+
+  // 2. Export back to XLSX and verify raw OOXML + re-import round-trip.
+  const exportedBuf = await sheetsToXlsxBuffer(importedSheets)
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const exportedSheetXml = await exportedZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.ok(
+    exportedSheetXml.includes('NOT(ISERROR(SEARCH(&quot;say &quot;&quot;hi&quot;&quot;&quot;,E3)))')
+      || exportedSheetXml.includes('NOT(ISERROR(SEARCH("say ""hi""",E3)))'),
+    `exported containsText must emit a valid SEARCH formula, got: ${exportedSheetXml}`,
+  )
+  assert.ok(
+    exportedSheetXml.includes('type="duplicateValues"'),
+    `exported sheet XML must serialize duplicateValues cfRule, got: ${exportedSheetXml}`,
+  )
+
+  const reimportedSheets = await xlsxBufferToSheets(exportedBuf)
+  const reimportedRules = (reimportedSheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+  }>
+  assert.equal(reimportedRules.length, 5)
+  const reTextRule = reimportedRules.find((r) => r.conditionName === 'textContains')
+  assert.deepEqual(reTextRule?.conditionValue, ['say "hi"'])
+  assert.equal(reTextRule?.format?.cellColor, '#C6EFCE')
+  const reDupRule = reimportedRules.find((r) => r.conditionName === 'duplicateValue')
+  assert.ok(reDupRule, 'duplicateValue rule must survive full XLSX round-trip')
+  assert.deepEqual(reDupRule.conditionValue, ['0'])
+  assert.equal(reDupRule.format?.textColor, '#9C0006')
+  assert.equal(reDupRule.format?.cellColor, '#FFC7CE')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertConditionalFormatDxfAndRulesRoundtrip()
   console.log('Excel features round-trip passed')
 }
 

@@ -10,7 +10,7 @@ import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comme
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
-import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
+import { applyFortuneConditionalFormats, collectFortuneConditionalFormats, patchDuplicateValueRulesInXlsxBuffer } from './xlsx-conditional-format'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
@@ -265,5 +265,8 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  return asArrayBuffer(buffer as ArrayBuffer | Uint8Array)
+  return patchDuplicateValueRulesInXlsxBuffer(
+    workbook,
+    asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
+  )
 }
