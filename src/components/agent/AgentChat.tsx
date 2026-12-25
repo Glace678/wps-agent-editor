@@ -25,6 +25,11 @@ import {
   readAgentAttachmentDragData,
 } from '@/lib/agent-attachments'
 import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
+import {
+  parseSessionCacheSummary,
+  summarizeSessionCacheKey,
+  type SessionCacheTone,
+} from '@/lib/agent-session-cache'
 import { AgentModelPicker } from './AgentModelPicker'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
 import { AgentChatTranscript } from './AgentChatTranscript'
@@ -34,45 +39,28 @@ const AgentChatHistory = lazy(() =>
   import('./AgentChatHistory').then((mod) => ({ default: mod.AgentChatHistory })),
 )
 
+const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
+  high: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  partial: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  warmed: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400',
+  neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
+}
+
 const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: string }) {
   const { t } = useTranslation()
   // Return a primitive key so stream deltas with no cacheUsage update never re-render this pill.
-  const summaryKey = useAgentStore((state) => {
-    const list = state.messages[agentId]
-    if (!list || list.length === 0) return ''
-    let read = 0
-    let write = 0
-    let miss = 0
-    let requests = 0
-    for (const msg of list) {
-      if (msg.role !== 'assistant' || !msg.cacheUsage?.measured) continue
-      read += msg.cacheUsage.cacheReadTokens
-      write += msg.cacheUsage.cacheWriteTokens
-      miss += msg.cacheUsage.cacheMissTokens
-      requests += Math.max(1, msg.cacheUsage.requests)
-    }
-    if (requests === 0) return ''
-    return `${read}|${write}|${miss}|${requests}`
-  })
+  const summaryKey = useAgentStore((state) => summarizeSessionCacheKey(state.messages[agentId]))
+  const metrics = parseSessionCacheSummary(summaryKey)
+  if (!metrics) return null
 
-  if (!summaryKey) return null
-  const [read, write, miss, requests] = summaryKey.split('|').map(Number)
-  const total = read + miss
-  const hitRate = total > 0 ? read / total : 0
-  const rateText = `${(hitRate * 100).toFixed(0)}%`
+  const { read, total, requests, rateText, tooltipRateText, isWarmedOnly, tone } = metrics
   const tooltip = t('agentUi.sessionCacheTooltip', {
-    rate: `${(hitRate * 100).toFixed(1)}%`,
+    rate: tooltipRateText,
     read,
-    total: read + write + miss,
+    total,
     requests,
   })
-  const toneClass = hitRate >= 0.5
-    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-    : hitRate > 0
-      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
-      : write > 0
-        ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
-        : 'border-border/70 bg-muted/50 text-muted-foreground'
+  const toneClass = SESSION_CACHE_TONE_CLASS[tone]
 
   return (
     <span
@@ -85,7 +73,7 @@ const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: 
       data-testid="agent-session-cache-rate"
     >
       <Database className="h-2.5 w-2.5 shrink-0" />
-      <span>{hitRate === 0 && write > 0 ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
+      <span>{isWarmedOnly ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
     </span>
   )
 })
