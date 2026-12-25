@@ -21,6 +21,7 @@ export const STRUCTURAL_TESTS = [
   'test-code-file-tab-visuals.ts',
   'test-ctrl-w-close-tab.mjs',
   'test-dev-server-port.mjs',
+  'test-document-tab-bar-layers-focus.mjs',
   'test-document-tab-displacement.ts',
   'test-document-tab-reorder.mjs',
   'test-editor-state-regressions.mjs',
