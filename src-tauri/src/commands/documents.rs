@@ -502,7 +502,12 @@ fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
         "utf-16le" => Ok([&[0xff, 0xfe][..], &utf16_bytes(text, true)].concat()),
         "utf-16be" => Ok([&[0xfe, 0xff][..], &utf16_bytes(text, false)].concat()),
         "gbk" => {
-            let (encoded, _, _) = encoding_rs::GBK.encode(text);
+            let (encoded, _, had_errors) = encoding_rs::GBK.encode(text);
+            if had_errors {
+                return Err(AppError::invalid(
+                    "Document contains characters that cannot be represented in GBK; save as UTF-8 instead",
+                ));
+            }
             Ok(encoded.into_owned())
         }
         other => Err(AppError::invalid(format!(
@@ -590,5 +595,42 @@ mod tests {
 
         let error = raw_binary_body(&InvokeBody::Json(Value::Null)).unwrap_err();
         assert_eq!(error.code, "invalid-argument");
+    }
+
+    #[test]
+    fn encode_text_gbk_encodes_valid_ascii_and_chinese_text() {
+        for text in ["", "hello world 123", "你好，世界", "Hello 你好 2026"] {
+            let bytes = encode_text(text, "gbk").expect("valid GBK text should encode");
+            let (expected, _, had_errors) = encoding_rs::GBK.encode(text);
+            assert!(!had_errors);
+            assert_eq!(bytes, expected.as_ref());
+
+            let (decoded, _, decode_errors) = encoding_rs::GBK.decode(&bytes);
+            assert!(!decode_errors);
+            assert_eq!(decoded, text);
+        }
+
+        let upper_bytes =
+            encode_text("中文测试", "GBK").expect("encoding name is case-insensitive");
+        let (expected, _, _) = encoding_rs::GBK.encode("中文测试");
+        assert_eq!(upper_bytes, expected.as_ref());
+    }
+
+    #[test]
+    fn encode_text_gbk_rejects_unmappable_characters() {
+        for text in ["hello 😀✅", "你好 🚀", "한국어", "扩展汉字 𠀀"] {
+            let error = encode_text(text, "gbk")
+                .expect_err("unmappable GBK text must return an error instead of HTML entities");
+            assert_eq!(error.code, crate::error::codes::INVALID_ARGUMENT);
+            assert!(
+                error.message.contains("GBK") && error.message.contains("UTF-8"),
+                "unexpected error message: {}",
+                error.message
+            );
+
+            // The same content still encodes cleanly as UTF-8.
+            let utf8 = encode_text(text, "utf-8").expect("UTF-8 should encode all Unicode text");
+            assert_eq!(utf8, text.as_bytes());
+        }
     }
 }
