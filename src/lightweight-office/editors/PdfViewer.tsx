@@ -992,6 +992,7 @@ export function PdfViewer({
     const selection = window.getSelection()
     if (selection && element.contains(selection.anchorNode)) selection.removeAllRanges()
     const client = clientRef.current
+    if (cancel && !unchangedPlaceholder && annotation.text.trim()) return false
     if (isEmpty || unchangedPlaceholder) {
       if (client) {
         queueMutation(client, () => client.deleteAnnotation(annotation.id), 'discard empty annotation')
@@ -1469,18 +1470,24 @@ export function PdfViewer({
   }, [queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
+    discardFreshAnnotations()
+    blurActiveTextEditor()
+    flushBodyDrafts()
     const client = clientRef.current
     if (client) {
       queueMutation(client, () => client.undo(), 'undo', true, () => refreshPagesAfterHistory(client))
     }
-  }, [queueMutation, refreshPagesAfterHistory])
+  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
 
   const redoEdit = useCallback(() => {
+    discardFreshAnnotations()
+    blurActiveTextEditor()
+    flushBodyDrafts()
     const client = clientRef.current
     if (client) {
       queueMutation(client, () => client.redo(), 'redo', true, () => refreshPagesAfterHistory(client))
     }
-  }, [queueMutation, refreshPagesAfterHistory])
+  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
 
   const startAnnotationDrag = usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
