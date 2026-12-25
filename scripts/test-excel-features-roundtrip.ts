@@ -19,6 +19,7 @@ import {
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
 import { measureExcelPickerTextWidth } from '../src/lightweight-office/utils/excel-picker-width'
 import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
+import { collectFortuneColumnConfig } from '../src/lightweight-office/utils/xlsx-layout'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
 const PNG_1X1_BASE64 =
@@ -787,12 +788,44 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertEmptyWorksheetAndNullColumns(): Promise<void> {
+  // Direct unit checks: null, undefined, and sparse worksheet.columns arrays.
+  assert.deepEqual(
+    collectFortuneColumnConfig({ columns: null } as unknown as ExcelJS.Worksheet),
+    {},
+  )
+  assert.deepEqual(
+    collectFortuneColumnConfig({ columns: undefined } as unknown as ExcelJS.Worksheet),
+    {},
+  )
+  const sparseConfig = collectFortuneColumnConfig({
+    columns: [undefined, { hidden: true, width: 20 }],
+  } as unknown as ExcelJS.Worksheet)
+  assert.deepEqual(sparseConfig.colhidden, { '1': 1 })
+  assert.ok((sparseConfig.columnlen?.['1'] ?? 0) > 0)
+
+  // End-to-end import: ExcelJS sets worksheet.columns = null on empty worksheets.
+  const emptyWb = new ExcelJS.Workbook()
+  emptyWb.addWorksheet('Empty')
+  const dataWs = emptyWb.addWorksheet('Data')
+  dataWs.getCell('A1').value = 'ok'
+  const emptyBuf = Uint8Array.from(new Uint8Array(await emptyWb.xlsx.writeBuffer())).buffer
+  const imported = await xlsxBufferToSheets(emptyBuf)
+  assert.equal(imported.length, 2)
+  assert.equal(imported[0].name, 'Empty')
+  assert.deepEqual(imported[0].celldata, [])
+  assert.equal(imported[0].config, undefined)
+  assert.equal(imported[1].name, 'Data')
+  assert.equal(imported[1].celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.v, 'ok')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertEmptyWorksheetAndNullColumns()
   console.log('Excel features round-trip passed')
 }
 

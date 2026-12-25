@@ -200,14 +200,16 @@ export function collectFortuneColumnConfig(
 ): Pick<NonNullable<Sheet['config']>, 'columnlen' | 'colhidden'> {
   const columnlen: Record<string, number> = {}
   const colhidden: Record<string, number> = {}
-  worksheet.columns.forEach((column, index) => {
-    if (!column) return
-    if (column.hidden) colhidden[String(index)] = 1
-    const width = Number(column.width)
-    if (Number.isFinite(width) && width > 0) {
-      columnlen[String(index)] = excelColumnWidthToPixels(width)
-    }
-  })
+  if (Array.isArray(worksheet.columns)) {
+    worksheet.columns.forEach((column, index) => {
+      if (!column) return
+      if (column.hidden) colhidden[String(index)] = 1
+      const width = Number(column.width)
+      if (Number.isFinite(width) && width > 0) {
+        columnlen[String(index)] = excelColumnWidthToPixels(width)
+      }
+    })
+  }
   return {
     ...(Object.keys(columnlen).length > 0 ? { columnlen } : {}),
     ...(Object.keys(colhidden).length > 0 ? { colhidden } : {}),
