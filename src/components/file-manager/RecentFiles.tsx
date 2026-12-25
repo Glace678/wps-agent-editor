@@ -20,6 +20,7 @@ import {
 } from './RecentFileDialogs'
 import type { FileStatInfo, RecentFile } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
 interface RecentFilesProps {
   files: RecentFile[]
@@ -220,6 +221,8 @@ export function RecentFiles({ files, onOpen }: RecentFilesProps) {
             selectedPaths.has(file.path) && 'bg-accent',
           )}
           onClick={() => onOpen(file.path)}
+          onPointerEnter={() => scheduleHoverEditorPreload(file.path)}
+          onPointerLeave={cancelHoverEditorPreload}
           onDragStart={(event) => {
             const selected = selectedPaths.has(file.path)
               ? files.filter((candidate) => selectedPaths.has(candidate.path))

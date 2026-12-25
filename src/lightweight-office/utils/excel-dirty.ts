@@ -1,5 +1,4 @@
-import type { Cell, Sheet } from '@fortune-sheet/core'
-import { authoredCells } from './excel-cell-data'
+import type { Cell, CellMatrix, Sheet } from '@fortune-sheet/core'
 
 /**
  * Pure dirty-detection helpers for Excel (Fortune Sheet).
@@ -55,6 +54,27 @@ const CONTENT_SCALAR_KEYS = [
   'isPivotTable',
 ] as const
 
+/** Extra sheet properties hashed in sorted key order for deterministic output. */
+const EXTRA_CONTENT_KEYS = [
+  'calcChain',
+  'chart',
+  'config',
+  'dataVerification',
+  'filter',
+  'filter_select',
+  'frozen',
+  'hyperlink',
+  'images',
+  'isPivotTable',
+  'luckysheet_conditionformat_save',
+  'pivotTable',
+] as const
+
+const STYLE_CELL_KEYS = [
+  'bg', 'ff', 'fc', 'bl', 'it', 'fs', 'cl', 'un', 'vt', 'ht',
+  'tb', 'tr', 'rt', 'mc', 'qp', 'ct', 'ps', 'bd',
+] as const
+
 /**
  * Fast path for Fortune UI-only updates. Immer preserves nested content
  * references when selection or viewport state changes, so scrolling can skip
@@ -80,60 +100,284 @@ export function excelSheetsShareContentReferences(
   return true
 }
 
-/** Drop undefined keys so {} and missing fields compare equal. */
-function stabilizeJson(value: unknown): unknown {
-  if (value === null || value === undefined) return null
-  if (typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(stabilizeJson)
-  const out: Record<string, unknown> = {}
-  for (const key of Object.keys(value as object).sort()) {
-    const entry = (value as Record<string, unknown>)[key]
-    if (entry === undefined) continue
-    out[key] = stabilizeJson(entry)
+function isAuthoredCell(cell: Cell): boolean {
+  const c = cell as Cell & Record<string, unknown>
+  if (c.v != null || c.m != null || c.f) return true
+  for (let i = 0; i < STYLE_CELL_KEYS.length; i += 1) {
+    if (c[STYLE_CELL_KEYS[i]] != null) return true
   }
-  return out
+  return false
 }
 
-function normalizeCellValue(cell: Cell | undefined | null): unknown {
-  if (cell == null) return null
-  // Keep formula / display / style fields that constitute document content.
-  const {
-    v, m, f, ct, bg, ff, fc, bl, it, fs, cl, un, vt, ht, tb, tr, rt, mc, qp, ps, bd,
-  } = cell as Cell & Record<string, unknown>
-  return stabilizeJson({
-    v: v ?? null,
-    m: m ?? null,
-    f: f ?? null,
-    ct: ct ?? null,
-    bg: bg ?? null,
-    ff: ff ?? null,
-    fc: fc ?? null,
-    bl: bl ?? null,
-    it: it ?? null,
-    fs: fs ?? null,
-    cl: cl ?? null,
-    un: un ?? null,
-    vt: vt ?? null,
-    ht: ht ?? null,
-    tb: tb ?? null,
-    tr: tr ?? null,
-    rt: rt ?? null,
-    mc: mc ?? null,
-    qp: qp ?? null,
-    // The exporter persists note text, not popover position or visibility.
-    note: (ps as Cell['ps'])?.value ?? null,
-    bd: bd ?? null,
-  })
+/**
+ * Dual-lane 64-bit streaming hash (two independent FNV-1a + Murmur-mix lanes)
+ * so fingerprinting produces zero multi-MB JSON strings and zero per-cell
+ * intermediate objects.
+ */
+interface HashState {
+  h1: number
+  h2: number
 }
 
-function normalizeCells(sheet: Sheet): unknown[] {
-  return authoredCells(sheet)
-    .map((cell) => ({
-      r: cell.r,
-      c: cell.c,
-      v: normalizeCellValue(cell.v),
-    }))
-    .sort((a, b) => (a.r - b.r) || (a.c - b.c))
+interface RowHashEntry {
+  hasAuthored: boolean
+  h1: number
+  h2: number
+}
+
+const FNV_OFFSET_1 = 0x811c9dc5
+const FNV_OFFSET_2 = 0x9e3779b9
+const FNV_PRIME_1 = 0x01000193
+const FNV_PRIME_2 = 0x85ebca6b
+
+// Reusable 8-byte float64 -> uint32[2] buffer for exact IEEE-754 number hashing.
+const FLOAT_BUF = new ArrayBuffer(8)
+const FLOAT_F64 = new Float64Array(FLOAT_BUF)
+const FLOAT_U32 = new Uint32Array(FLOAT_BUF)
+
+// Immer auto-freezes all produced rows and sub-objects in Fortune Sheet, so
+// untouched rows after a single-cell edit hit this WeakMap in O(1) without any
+// risk of stale hashes on unfrozen mutable arrays.
+const frozenRowHashCache = new WeakMap<object, RowHashEntry>()
+const frozenObjectHashCache = new WeakMap<object, HashState>()
+
+function createHashState(): HashState {
+  return { h1: FNV_OFFSET_1, h2: FNV_OFFSET_2 }
+}
+
+function mixU32(state: HashState, value: number): void {
+  const v = value >>> 0
+  state.h1 = Math.imul(state.h1 ^ v, FNV_PRIME_1) >>> 0
+  state.h2 = Math.imul((state.h2 ^ ((v << 13) | (v >>> 19))) >>> 0, FNV_PRIME_2) >>> 0
+}
+
+function mixString(state: HashState, text: string): void {
+  const len = text.length
+  mixU32(state, len)
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i)
+    state.h1 = Math.imul(state.h1 ^ code, FNV_PRIME_1) >>> 0
+    state.h2 = Math.imul((state.h2 ^ (code + i)) >>> 0, FNV_PRIME_2) >>> 0
+  }
+}
+
+function mixNumber(state: HashState, value: number): void {
+  if (!Number.isFinite(value)) {
+    // Match JSON.stringify: NaN / Infinity serialize as null.
+    mixU32(state, 0x10)
+    return
+  }
+  // Normalize -0 to +0 to match JSON.stringify.
+  FLOAT_F64[0] = value === 0 ? 0 : value
+  mixU32(state, 0x30)
+  mixU32(state, FLOAT_U32[0])
+  mixU32(state, FLOAT_U32[1])
+}
+
+/** Stream any JSON-like value deterministically (undefined object keys skipped). */
+function hashJsonValue(state: HashState, value: unknown): void {
+  if (value === null || value === undefined) {
+    mixU32(state, 0x10)
+    return
+  }
+  const kind = typeof value
+  if (kind === 'boolean') {
+    mixU32(state, value ? 0x21 : 0x20)
+    return
+  }
+  if (kind === 'number') {
+    mixNumber(state, value as number)
+    return
+  }
+  if (kind === 'string') {
+    mixU32(state, 0x40)
+    mixString(state, value as string)
+    return
+  }
+  if (kind !== 'object') {
+    mixU32(state, 0x10)
+    return
+  }
+
+  const obj = value as object
+  if (Array.isArray(obj)) {
+    mixU32(state, 0x50)
+    mixU32(state, obj.length)
+    for (let i = 0; i < obj.length; i += 1) {
+      hashJsonValue(state, obj[i])
+    }
+    mixU32(state, 0x51)
+  } else {
+    const record = obj as Record<string, unknown>
+    const keys = Object.keys(record)
+    if (keys.length > 1) keys.sort()
+    mixU32(state, 0x60)
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i]
+      const entry = record[key]
+      if (entry === undefined) continue
+      mixU32(state, 0x62)
+      mixString(state, key)
+      hashJsonValue(state, entry)
+    }
+    mixU32(state, 0x61)
+  }
+}
+
+/**
+ * Hash a top-level sheet extra object (e.g. `config`, `hyperlink`, `images`)
+ * with O(1) WeakMap memoization when Immer-frozen so single-cell edits never
+ * re-hash thousands of unchanged borderInfo / validation entries.
+ */
+function hashSheetExtraValue(state: HashState, value: unknown): void {
+  if (value !== null && typeof value === 'object' && Object.isFrozen(value)) {
+    const cached = frozenObjectHashCache.get(value)
+    if (cached) {
+      mixU32(state, 0x70)
+      mixU32(state, cached.h1)
+      mixU32(state, cached.h2)
+      return
+    }
+    const sub = createHashState()
+    hashJsonValue(sub, value)
+    frozenObjectHashCache.set(value, sub)
+    mixU32(state, 0x70)
+    mixU32(state, sub.h1)
+    mixU32(state, sub.h2)
+    return
+  }
+  const sub = createHashState()
+  hashJsonValue(sub, value)
+  mixU32(state, 0x70)
+  mixU32(state, sub.h1)
+  mixU32(state, sub.h2)
+}
+
+/** Hash the 21 document-content fields of one cell without allocating objects. */
+function hashCellContent(state: HashState, cell: Cell | null | undefined): void {
+  if (cell == null) {
+    mixU32(state, 0x10)
+    return
+  }
+  const c = cell as Cell & Record<string, unknown>
+  mixU32(state, 0x80)
+  hashJsonValue(state, c.bd ?? null)
+  hashJsonValue(state, c.bg ?? null)
+  hashJsonValue(state, c.bl ?? null)
+  hashJsonValue(state, c.cl ?? null)
+  hashJsonValue(state, c.ct ?? null)
+  hashJsonValue(state, c.f ?? null)
+  hashJsonValue(state, c.fc ?? null)
+  hashJsonValue(state, c.ff ?? null)
+  hashJsonValue(state, c.fs ?? null)
+  hashJsonValue(state, c.ht ?? null)
+  hashJsonValue(state, c.it ?? null)
+  hashJsonValue(state, c.m ?? null)
+  hashJsonValue(state, c.mc ?? null)
+  // The exporter persists note text, not popover position or visibility.
+  hashJsonValue(state, (c.ps as Cell['ps'])?.value ?? null)
+  hashJsonValue(state, c.qp ?? null)
+  hashJsonValue(state, c.rt ?? null)
+  hashJsonValue(state, c.tb ?? null)
+  hashJsonValue(state, c.tr ?? null)
+  hashJsonValue(state, c.un ?? null)
+  hashJsonValue(state, c.v ?? null)
+  hashJsonValue(state, c.vt ?? null)
+  mixU32(state, 0x81)
+}
+
+function hashRowEntry(state: HashState, col: number, cell: Cell): void {
+  mixU32(state, 0x92)
+  mixU32(state, col)
+  hashCellContent(state, cell)
+}
+
+function hashDenseRow(row: readonly (Cell | null | undefined)[]): RowHashEntry {
+  const frozen = Object.isFrozen(row)
+  if (frozen) {
+    const cached = frozenRowHashCache.get(row)
+    if (cached) return cached
+  }
+
+  const rowState = createHashState()
+  let hasAuthored = false
+  for (let c = 0; c < row.length; c += 1) {
+    const cell = row[c]
+    if (cell != null && isAuthoredCell(cell)) {
+      hasAuthored = true
+      hashRowEntry(rowState, c, cell)
+    }
+  }
+  const entry: RowHashEntry = {
+    hasAuthored,
+    h1: rowState.h1,
+    h2: rowState.h2,
+  }
+  if (frozen) frozenRowHashCache.set(row, entry)
+  return entry
+}
+
+function mixRowIntoSheet(state: HashState, rowIndex: number, rowHash: RowHashEntry): void {
+  mixU32(state, 0x90)
+  mixU32(state, rowIndex)
+  mixU32(state, rowHash.h1)
+  mixU32(state, rowHash.h2)
+  mixU32(state, 0x91)
+}
+
+function hashSheetCells(state: HashState, sheet: Sheet): void {
+  mixU32(state, 0xa0)
+  if (Array.isArray(sheet.data)) {
+    const data: CellMatrix = sheet.data
+    for (let r = 0; r < data.length; r += 1) {
+      const row = data[r]
+      if (!row || row.length === 0) continue
+      const rowHash = hashDenseRow(row)
+      if (rowHash.hasAuthored) {
+        mixRowIntoSheet(state, r, rowHash)
+      }
+    }
+    mixU32(state, 0xa1)
+    return
+  }
+
+  const rawCelldata = sheet.celldata
+  if (!rawCelldata || rawCelldata.length === 0) {
+    mixU32(state, 0xa1)
+    return
+  }
+
+  // Filter authored entries and check if already sorted in a single scan.
+  const authored: Array<{ r: number; c: number; v: Cell }> = []
+  let sorted = true
+  let prevR = -1
+  let prevC = -1
+  for (let i = 0; i < rawCelldata.length; i += 1) {
+    const entry = rawCelldata[i]
+    if (!entry?.v || !isAuthoredCell(entry.v)) continue
+    if (entry.r < prevR || (entry.r === prevR && entry.c < prevC)) {
+      sorted = false
+    }
+    prevR = entry.r
+    prevC = entry.c
+    authored.push({ r: entry.r, c: entry.c, v: entry.v })
+  }
+  if (!sorted) {
+    authored.sort((a, b) => (a.r - b.r) || (a.c - b.c))
+  }
+
+  // Group by row index so `celldata` and dense `data` produce identical hashes.
+  let i = 0
+  while (i < authored.length) {
+    const r = authored[i].r
+    const rowState = createHashState()
+    while (i < authored.length && authored[i].r === r) {
+      hashRowEntry(rowState, authored[i].c, authored[i].v)
+      i += 1
+    }
+    mixRowIntoSheet(state, r, { hasAuthored: true, h1: rowState.h1, h2: rowState.h2 })
+  }
+  mixU32(state, 0xa1)
 }
 
 /**
@@ -142,41 +386,38 @@ function normalizeCells(sheet: Sheet): unknown[] {
  */
 export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefined): string {
   if (!sheets?.length) return '[]'
-  const payload = sheets.map((sheet, order) => {
+
+  const state = createHashState()
+  mixU32(state, 0xb0)
+  mixU32(state, sheets.length)
+
+  for (let order = 0; order < sheets.length; order += 1) {
+    const sheet = sheets[order]
     const record = sheet as Sheet & Record<string, unknown>
-    const contentExtras: Record<string, unknown> = {}
-    for (const key of [
-      'config',
-      'calcChain',
-      'images',
-      'chart',
-      'hyperlink',
-      'filter',
-      'filter_select',
-      'dataVerification',
-      'frozen',
-      'luckysheet_conditionformat_save',
-      'pivotTable',
-      'isPivotTable',
-    ]) {
-      if (record[key] !== undefined) contentExtras[key] = record[key]
+
+    mixU32(state, 0xc0)
+    mixString(state, sheet.name ?? `Sheet${order + 1}`)
+    mixString(state, sheet.id ?? `order_${order}`)
+    hashJsonValue(state, sheet.order ?? order)
+    hashJsonValue(state, sheet.row ?? null)
+    hashJsonValue(state, sheet.column ?? null)
+    hashJsonValue(state, sheet.hide ?? 0)
+    hashSheetCells(state, sheet)
+
+    for (let k = 0; k < EXTRA_CONTENT_KEYS.length; k += 1) {
+      const key = EXTRA_CONTENT_KEYS[k]
+      if (VOLATILE_SHEET_KEYS.has(key)) continue
+      const extra = record[key]
+      if (extra === undefined) continue
+      mixU32(state, 0xc2)
+      mixString(state, key)
+      hashSheetExtraValue(state, extra)
     }
-    // Explicitly skip volatile keys even if they appear on the object.
-    for (const volatile of VOLATILE_SHEET_KEYS) {
-      delete contentExtras[volatile]
-    }
-    return stabilizeJson({
-      name: sheet.name ?? `Sheet${order + 1}`,
-      id: sheet.id ?? `order_${order}`,
-      order: sheet.order ?? order,
-      row: sheet.row ?? null,
-      column: sheet.column ?? null,
-      hide: sheet.hide ?? 0,
-      cells: normalizeCells(sheet),
-      ...contentExtras,
-    })
-  })
-  return JSON.stringify(payload)
+    mixU32(state, 0xc1)
+  }
+
+  mixU32(state, 0xb1)
+  return `h64:${state.h1.toString(16).padStart(8, '0')}:${state.h2.toString(16).padStart(8, '0')}`
 }
 
 export function excelSheetsContentEqual(

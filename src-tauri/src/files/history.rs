@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
@@ -50,6 +51,10 @@ pub struct HistoryStore {
     // thread, so blocking-IO contention cannot stall async workers
     // (wps_02 D-8).
     lock: Arc<parking_lot::Mutex<()>>,
+    /// Tracks detached background open-time snapshots per canonical path key so
+    /// subsequent saves, history listings, restores, renames, and deletes drain
+    /// any in-flight snapshot first and preserve strict ordering with zero race.
+    pending_snapshots: Arc<parking_lot::Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>>,
     notices: RecoveryNotices,
 }
 
@@ -62,7 +67,43 @@ impl HistoryStore {
         Self {
             root,
             lock: Arc::new(parking_lot::Mutex::new(())),
+            pending_snapshots: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             notices,
+        }
+    }
+
+    /// Schedules a non-forced snapshot off the `files_open` critical path while
+    /// tracking its handle per path so `write_with_snapshot`, `list`, `restore`,
+    /// `move_history`, and `delete_history` observe strict happens-before order.
+    pub fn snapshot_background(&self, path: &Path) {
+        let key = path_key(path);
+        let mut pending = self.pending_snapshots.lock();
+        pending.retain(|_, handles| {
+            handles.retain(|handle| !handle.is_finished());
+            !handles.is_empty()
+        });
+        if pending
+            .get(&key)
+            .is_some_and(|handles| handles.iter().any(|handle| !handle.is_finished()))
+        {
+            return;
+        }
+        let this = self.clone();
+        let path_owned = path.to_owned();
+        let handle = tokio::spawn(async move {
+            let _ = this.snapshot(&path_owned, false).await;
+        });
+        pending.entry(key).or_default().push(handle);
+    }
+
+    async fn drain_pending(&self, path: &Path) {
+        let handles = self
+            .pending_snapshots
+            .lock()
+            .remove(&path_key(path))
+            .unwrap_or_default();
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 
@@ -78,6 +119,7 @@ impl HistoryStore {
     }
 
     pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<()> {
+        self.drain_pending(path).await;
         let this = self.clone();
         let path = path.to_owned();
         let data = data.to_vec();
@@ -91,6 +133,7 @@ impl HistoryStore {
     }
 
     pub async fn list(&self, path: &Path) -> AppResult<Vec<FileVersion>> {
+        self.drain_pending(path).await;
         let this = self.clone();
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -102,6 +145,7 @@ impl HistoryStore {
     }
 
     pub async fn restore(&self, path: &Path, version_id: &str) -> AppResult<bool> {
+        self.drain_pending(path).await;
         let this = self.clone();
         let path = path.to_owned();
         let version_id = version_id.to_owned();
@@ -114,6 +158,8 @@ impl HistoryStore {
     }
 
     pub async fn move_history(&self, old_path: &Path, new_path: &Path) -> AppResult<()> {
+        self.drain_pending(old_path).await;
+        self.drain_pending(new_path).await;
         let this = self.clone();
         let old_path = old_path.to_owned();
         let new_path = new_path.to_owned();
@@ -126,6 +172,7 @@ impl HistoryStore {
     }
 
     pub async fn delete_history(&self, path: &Path) -> AppResult<()> {
+        self.drain_pending(path).await;
         let this = self.clone();
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -320,7 +367,7 @@ fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
     if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE {
         return Ok(None);
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_SNAPSHOT_SIZE + 1).read_to_end(&mut data)?;
     if data.len() as u64 > MAX_SNAPSHOT_SIZE {
         return Ok(None);
@@ -432,6 +479,21 @@ mod tests {
         assert_eq!(
             store.list(&document).await.unwrap_err().code,
             "unsupported-data-version"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_snapshot_is_drained_before_history_list_and_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("background.txt");
+        std::fs::write(&document, b"initial contents").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+        store.snapshot_background(&document);
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            b"initial contents"
         );
     }
 }

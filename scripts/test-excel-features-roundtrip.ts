@@ -7,6 +7,17 @@ import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
+import {
+  clearWorkbookSheetsCache,
+  getCachedWorkbookEntry,
+  getCachedWorkbookSheets,
+  getWorkbookSheetsCacheStats,
+  hasCachedWorkbookSheets,
+  invalidateCachedWorkbookSheets,
+  setCachedWorkbookSheets,
+} from '../src/lightweight-office/utils/xlsx-workbook-cache'
+import { measureExcelPickerTextWidth } from '../src/lightweight-office/utils/excel-picker-width'
 import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
@@ -614,11 +625,165 @@ async function assertStrictFormatAndCellValues() {
   }
 }
 
+async function assertSinglePassMemoizationAndCaches(): Promise<void> {
+  // 1. Worker/Node-safe regex XML theme color parser (no DOMParser required).
+  const themeXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <a:themeElements>
+        <a:clrScheme name="Custom">
+          <a:dk1><a:sysClr val="windowText" lastClr="101010"/></a:dk1>
+          <a:lt1><a:sysClr val="window" lastClr="FEFEFE"/></a:lt1>
+          <a:dk2><a:srgbClr val="223344"/></a:dk2>
+          <a:lt2><a:srgbClr val="DDEEFF"/></a:lt2>
+          <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+          <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+        </a:clrScheme>
+      </a:themeElements>
+    </a:theme>`
+  const parsedTheme = parseThemeColors({ theme1: themeXml })
+  assert.equal(parsedTheme[0], 'FEFEFE')
+  assert.equal(parsedTheme[1], '101010')
+  assert.equal(parsedTheme[2], 'DDEEFF')
+  assert.equal(parsedTheme[3], '223344')
+  assert.equal(parsedTheme[4], '4472C4')
+  assert.equal(parsedTheme[5], 'ED7D31')
+
+  // 2. Single-pass import: blank-only comments, styled blank comments, and
+  // non-aliased memoized styles/borders across repeated cells.
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('SinglePass')
+  const sharedBorder: Partial<ExcelJS.Borders> = {
+    top: { style: 'thin', color: { argb: 'FF336699' } },
+    bottom: { style: 'thin', color: { argb: 'FF336699' } },
+  }
+  const sharedFill: ExcelJS.Fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFFFF2CC' },
+  }
+  for (let row = 1; row <= 4; row += 1) {
+    const cell = ws.getCell(row, 1)
+    cell.value = `Item ${row}`
+    cell.fill = sharedFill
+    cell.border = sharedBorder
+  }
+  // Blank cell with explicit default (non-visible) font carrying ONLY a note.
+  ws.getCell('C3').font = { name: 'Segoe UI', size: 11 }
+  ws.getCell('C3').note = 'note on empty cell'
+  // Blank cell carrying BOTH visible fill and a note.
+  ws.getCell('D3').fill = sharedFill
+  ws.getCell('D3').note = 'note on styled blank cell'
+
+  const buf = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+  const imported = await xlsxBufferToSheets(buf)
+  const sheet = imported[0]
+  assert.equal(sheet.config?.borderInfo?.length, 4)
+
+  // Verify non-aliasing of memoized style & border side objects.
+  const c0 = sheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)
+  const c1 = sheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)
+  assert.ok(c0?.v && c1?.v)
+  assert.notEqual(c0.v, c1.v)
+  c0.v.bg = '#000000'
+  assert.equal(c1.v.bg, '#FFF2CC')
+  const b0 = sheet.config?.borderInfo?.[0] as { value?: { t?: { color?: string } } } | undefined
+  const b1 = sheet.config?.borderInfo?.[1] as { value?: { t?: { color?: string } } } | undefined
+  assert.ok(b0?.value?.t && b1?.value?.t)
+  assert.notEqual(b0.value.t, b1.value.t)
+  b0.value.t.color = '#123456'
+  assert.equal(b1.value.t.color, '#336699')
+
+  const noteOnly = sheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)
+  assert.equal(noteOnly?.v?.ps?.value, 'note on empty cell')
+  const styledNote = sheet.celldata?.find((cell) => cell.r === 2 && cell.c === 3)
+  assert.equal(styledNote?.v?.bg, '#FFF2CC')
+  assert.equal(styledNote?.v?.ps?.value, 'note on styled blank cell')
+
+  // 3. Stat-validated LRU workbook cache returns isolated clones, caches
+  // provisional fingerprints, and evicts cleanly.
+  clearWorkbookSheetsCache()
+  const statV1 = { size: 1024, modifiedAt: 1700000000000 }
+  assert.equal(hasCachedWorkbookSheets('D:\\Work\\Book.xlsx'), false)
+  setCachedWorkbookSheets('D:\\Work\\Book.xlsx', statV1, imported, 'h64:deadbeef:cafebabe')
+  assert.equal(hasCachedWorkbookSheets('d:/work/book.xlsx'), true)
+  const hitEntry = getCachedWorkbookEntry('d:/work/book.xlsx', statV1)
+  assert.ok(hitEntry && hitEntry.sheets.length === 1)
+  assert.equal(hitEntry.fingerprint, 'h64:deadbeef:cafebabe')
+  // Mutating the returned clone must not corrupt the cached clean snapshot.
+  hitEntry.sheets[0].name = 'MUTATED_IN_MEMORY'
+  const hit2 = getCachedWorkbookSheets('D:\\Work\\Book.xlsx', statV1)
+  assert.equal(hit2?.[0]?.name, 'SinglePass')
+  // Different mtime or size must miss and drop stale entry.
+  assert.equal(getCachedWorkbookSheets('D:\\Work\\Book.xlsx', { size: 1024, modifiedAt: 1700000005000 }), null)
+  assert.equal(getWorkbookSheetsCacheStats().entries, 0)
+
+  // LRU capacity cap (max 8 workbooks).
+  for (let i = 0; i < 10; i += 1) {
+    setCachedWorkbookSheets(`D:\\Work\\Sheet${i}.xlsx`, statV1, imported)
+  }
+  assert.equal(getWorkbookSheetsCacheStats().entries, 8)
+  assert.equal(getCachedWorkbookSheets('D:\\Work\\Sheet0.xlsx', statV1), null)
+  assert.ok(getCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx', statV1))
+  invalidateCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx')
+  assert.equal(getCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx', statV1), null)
+  clearWorkbookSheetsCache()
+
+  // 5. Canvas-backed measureExcelPickerTextWidth caches measurements with zero DOM reflows.
+  const prevDocument = (globalThis as Record<string, unknown>).document
+  const prevWindow = (globalThis as Record<string, unknown>).window
+  try {
+    let measureCalls = 0
+    let bodyAppends = 0
+    const fakeCtx = {
+      font: '',
+      measureText(text: string) {
+        measureCalls += 1
+        return { width: text.length * 7.2 }
+      },
+    }
+    ;(globalThis as Record<string, unknown>).document = {
+      createElement(tag: string) {
+        assert.equal(tag, 'canvas', 'must create offscreen canvas, never a DOM span probe')
+        return { getContext: () => fakeCtx }
+      },
+      body: {
+        appendChild() {
+          bodyAppends += 1
+        },
+      },
+    }
+    ;(globalThis as Record<string, unknown>).window = {
+      getComputedStyle() {
+        return {
+          fontStyle: 'normal',
+          fontWeight: '400',
+          fontFamily: 'Segoe UI',
+          letterSpacing: '0.5px',
+        }
+      },
+    }
+    const fakeInput = {} as HTMLElement
+    const w1 = measureExcelPickerTextWidth('Microsoft YaHei UI', fakeInput, '12px')
+    const w2 = measureExcelPickerTextWidth('Microsoft YaHei UI', fakeInput, '12px')
+    assert.equal(w1, w2)
+    // 18 chars * 7.2 + 17 * 0.5 = 129.6 + 8.5 = 138.1 -> ceil 139
+    assert.equal(w1, 139)
+    assert.equal(measureCalls, 1, 'second call must hit text-width cache')
+    assert.equal(bodyAppends, 0, 'must never append DOM probe nodes to document.body')
+  } finally {
+    if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document
+    else (globalThis as Record<string, unknown>).document = prevDocument
+    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window
+    else (globalThis as Record<string, unknown>).window = prevWindow
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
+  await assertSinglePassMemoizationAndCaches()
   console.log('Excel features round-trip passed')
 }
 

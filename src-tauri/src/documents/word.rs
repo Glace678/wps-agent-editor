@@ -88,6 +88,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
     };
 
     let mut drawing_ids = DrawingIds::for_package(&package)?;
+    let empty_image_rels = HashSet::new();
     let mut replacements = BTreeMap::new();
     let mut normalized_legacy_image_count = 0_usize;
     let mut normalized_table_count = 0_usize;
@@ -101,11 +102,18 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
         if !is_utf8_xml(&source_xml) {
             continue;
         }
-        let image_relationship_ids = package.image_relationship_ids(&part_name)?;
+        // Only parse word/_rels/*.rels when VML images exist in the package.
+        let owned_rels;
+        let image_relationship_ids = if drawing_ids.is_some() {
+            owned_rels = package.image_relationship_ids(&part_name)?;
+            &owned_rels
+        } else {
+            &empty_image_rels
+        };
         let normalized = normalize_wordprocessing_xml(
             &source_xml,
             !preserve_trailing_underline_spaces,
-            &image_relationship_ids,
+            image_relationship_ids,
             drawing_ids.as_mut(),
         )?;
         if normalized.legacy_images == 0 && normalized.tables == 0 && normalized.underline_runs == 0

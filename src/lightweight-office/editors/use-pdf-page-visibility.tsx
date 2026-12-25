@@ -8,6 +8,7 @@ interface PdfPageVisibilityOptions {
   currentPageRef: React.MutableRefObject<number>
   setCurrentPage: React.Dispatch<React.SetStateAction<number>>
   setTextViewport: React.Dispatch<React.SetStateAction<{ top: number; bottom: number; }>>
+  setVisiblePages: React.Dispatch<React.SetStateAction<number[]>>
   setRenderTargets: React.Dispatch<React.SetStateAction<number[]>>
   displayWidth: number
   viewportHeight: number
@@ -16,7 +17,7 @@ interface PdfPageVisibilityOptions {
 }
 
 export function usePdfPageVisibility({
-    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setRenderTargets, displayWidth,
+    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation
 }: PdfPageVisibilityOptions) {
   useEffect(() => {
@@ -54,9 +55,22 @@ export function usePdfPageVisibility({
       ))
       const first = visible.length > 0 ? Math.min(...visible) : nearest
       const last = visible.length > 0 ? Math.max(...visible) : nearest
+      const activeVisible = visible.length > 0 ? visible : [nearest]
+      setVisiblePages((previous) => sameNumberArray(previous, activeVisible) ? previous : activeVisible)
+      // Order render targets center-out: visible pages first, then ±1, then ±2
+      // so off-screen lookahead never blocks the page the user is looking at.
       const targets: number[] = []
-      for (let index = Math.max(0, first - 2); index <= Math.min(pages.length - 1, last + 2); index += 1) {
-        targets.push(index)
+      const seen = new Set<number>()
+      const addTarget = (index: number) => {
+        if (index >= 0 && index < pages.length && !seen.has(index)) {
+          seen.add(index)
+          targets.push(index)
+        }
+      }
+      for (const index of activeVisible) addTarget(index)
+      for (let delta = 1; delta <= 2; delta += 1) {
+        addTarget(last + delta)
+        addTarget(first - delta)
       }
       setRenderTargets((previous) => sameNumberArray(previous, targets) ? previous : targets)
     }

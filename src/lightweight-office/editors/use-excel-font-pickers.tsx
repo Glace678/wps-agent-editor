@@ -672,7 +672,38 @@ export function useExcelFontPickers({
       schedulePickerDecoration()
     }
 
-    const pickerObserver = new MutationObserver(schedulePickerDecoration)
+    const isPickerRelevantNode = (node: Node): boolean => {
+      if (!(node instanceof Element)) return false
+      return node.matches(
+        '.fortune-toolbar, .fortune-toolbar-more-container, .fortune-toobar-combo-container, .fortune-toolbar-combo-popup, #fortune-custom-color, #fortune-change-color',
+      )
+        || Boolean(node.closest(
+          '.fortune-toolbar, .fortune-toolbar-more-container, .fortune-toobar-combo-container, .fortune-toolbar-combo-popup, #fortune-custom-color, #fortune-change-color',
+        ))
+        || Boolean(node.querySelector(
+          '.fortune-toolbar-combo-popup, .fortune-toobar-combo-container, #fortune-custom-color, #fortune-change-color',
+        ))
+    }
+    const pickerObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (isPickerRelevantNode(record.target)) {
+          schedulePickerDecoration()
+          return
+        }
+        for (const added of record.addedNodes) {
+          if (isPickerRelevantNode(added)) {
+            schedulePickerDecoration()
+            return
+          }
+        }
+        for (const removed of record.removedNodes) {
+          if (mountedColorPickers.size > 0 && isPickerRelevantNode(removed)) {
+            schedulePickerDecoration()
+            return
+          }
+        }
+      }
+    })
     pickerObserver.observe(shell, { childList: true, subtree: true })
     shell.addEventListener('mousedown', handleFontSizeButtonPointerDown, true)
     shell.addEventListener('click', handleFontSizeButtonClick, true)

@@ -63,19 +63,92 @@ export const FULL_WORD_TOOLBAR_GROUPS = {
 const HORIZONTAL_OVERFLOW_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><path d="M8 256a56 56 0 1 1 112 0A56 56 0 1 1 8 256zm160 0a56 56 0 1 1 112 0 56 56 0 1 1-112 0zm160 0a56 56 0 1 1 112 0 56 56 0 1 1-112 0z"/></svg>'
 
-export function createFullWordEditorModules(
-  fontFaces: SystemFontFace[],
-  language: LanguageCode,
-) {
+export interface WordToolbarFontOption {
+  label: string
+  key: string
+  props: {
+    style: { fontFamily: string }
+    'data-item'?: string
+  }
+}
+
+export function buildWordToolbarFonts(fontFaces: readonly SystemFontFace[]): WordToolbarFontOption[] {
   // Shared menu order: Chinese families first (pinyin), then Western A→Z.
-  const fonts = getOrderedFontFamilyEntries(fontFaces).map(({ familyName, displayName }) => ({
+  return getOrderedFontFamilyEntries(fontFaces).map(({ familyName, displayName }) => ({
     // SuperDoc applies `label` to the document. Localized display names (宋体 /
     // 黑体…) are valid CSS font-family names on Windows and standard in DOCX,
     // so the menu shows what Excel shows while `key`/preview stay canonical.
     label: displayName || familyName,
     key: familyName,
-    props: { style: { fontFamily: familyName } },
+    props: {
+      style: { fontFamily: familyName },
+      'data-item': 'btn-fontFamily-option',
+    },
   }))
+}
+
+interface SuperdocFontToolbarLike {
+  config?: { fonts?: unknown }
+  toolbarItems?: unknown[]
+  overflowItems?: unknown[]
+  allItems?: unknown[]
+  emit?: (event: string, ...args: unknown[]) => void
+}
+
+function readItemName(item: unknown): string {
+  if (!item || typeof item !== 'object') return ''
+  const raw = (item as { name?: unknown }).name
+  if (typeof raw === 'string') return raw
+  if (raw && typeof raw === 'object' && 'value' in raw && typeof (raw as { value?: unknown }).value === 'string') {
+    return (raw as { value: string }).value
+  }
+  return ''
+}
+
+/**
+ * Hot-patch SuperDoc's reactive `fontFamily` dropdown options in-place when
+ * async system font enumeration resolves, avoiding any `<SuperDocEditor>`
+ * remount or blocking initial document render behind the font IPC.
+ */
+export function syncWordToolbarFonts(
+  toolbar: SuperdocFontToolbarLike | null | undefined,
+  fontFaces: readonly SystemFontFace[],
+): boolean {
+  if (!toolbar) return false
+  const nextFonts = buildWordToolbarFonts(fontFaces)
+  if (toolbar.config) {
+    toolbar.config.fonts = nextFonts
+  }
+  const collections = [toolbar.toolbarItems, toolbar.overflowItems, toolbar.allItems]
+  const seen = new Set<object>()
+  let updated = false
+  for (const list of collections) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || seen.has(item)) continue
+      seen.add(item)
+      if (readItemName(item) !== 'fontFamily') continue
+      const nested = (item as { nestedOptions?: { value?: unknown } | unknown[] }).nestedOptions
+      if (nested && typeof nested === 'object' && 'value' in nested) {
+        nested.value = nextFonts
+        updated = true
+      } else if (Array.isArray(nested)) {
+        nested.splice(0, nested.length, ...nextFonts)
+        updated = true
+      }
+    }
+  }
+  if (updated) {
+    toolbar.emit?.('toolbar-items-changed')
+  }
+  return updated
+}
+
+export function createFullWordEditorModules(
+  fontFaces: readonly SystemFontFace[],
+  language: LanguageCode,
+) {
+  const fonts = buildWordToolbarFonts(fontFaces)
 
   return {
     toolbar: {

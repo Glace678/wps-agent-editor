@@ -1,8 +1,11 @@
 use crate::{
     error::{AppError, AppResult},
-    providers::store::{
-        validate_base_url, AuthStatus, CustomProviderConfig, ProviderDefinition, ProviderModel,
-        ProviderProtocol,
+    providers::{
+        catalog::{builtin_provider, builtin_providers},
+        store::{
+            validate_base_url, AuthStatus, CustomProviderConfig, ProviderDefinition, ProviderModel,
+            ProviderProtocol,
+        },
     },
     state::AppState,
 };
@@ -37,6 +40,8 @@ pub struct AuthInput {
 pub struct CustomProviderTestInput {
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub protocol: Option<ProviderProtocol>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,10 +84,15 @@ pub async fn providers_get(
     provider_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<Option<ProviderDefinition>> {
-    Ok(providers_list(Some(false), state)
-        .await?
-        .into_iter()
-        .find(|provider| provider.id == provider_id))
+    let mut provider = if let Some(custom) = state.providers.custom_get(&provider_id) {
+        Some(custom_definition(custom))
+    } else {
+        builtin_provider(&provider_id).cloned()
+    };
+    if let Some(ref mut definition) = provider {
+        apply_base_url_override(definition, state.providers.base_url(&definition.id));
+    }
+    Ok(provider)
 }
 
 #[tauri::command]
@@ -224,11 +234,49 @@ pub async fn providers_custom_test(
             })
         }
     };
-    let response = state
-        .providers
-        .client
-        .get(format!("{base_url}/models"))
-        .bearer_auth(input.api_key)
+    let protocol = resolve_test_protocol(&base_url, input.protocol.as_ref());
+    let (url, request) = match protocol {
+        ProviderProtocol::Anthropic => {
+            let root = base_url.trim_end_matches('/');
+            let url = if root.ends_with("/v1") {
+                format!("{root}/models")
+            } else {
+                format!("{root}/v1/models")
+            };
+            let request = state
+                .providers
+                .client
+                .get(&url)
+                .header("x-api-key", input.api_key.trim())
+                .header("anthropic-version", "2023-06-01");
+            (url, request)
+        }
+        ProviderProtocol::Google => {
+            let root = base_url.trim_end_matches('/');
+            let url = if root.ends_with("/v1") || root.ends_with("/v1beta") {
+                format!("{root}/models")
+            } else {
+                format!("{root}/v1beta/models")
+            };
+            let request = state
+                .providers
+                .client
+                .get(&url)
+                .header("x-goog-api-key", input.api_key.trim());
+            (url, request)
+        }
+        _ => {
+            let url = format!("{}/models", base_url.trim_end_matches('/'));
+            let request = state
+                .providers
+                .client
+                .get(&url)
+                .bearer_auth(input.api_key.trim());
+            (url, request)
+        }
+    };
+    let _ = url;
+    let response = request
         // Bounded JSON call (wps_06 A1); a timeout lands in the error arm
         // below and is reported as a failed connection.
         .timeout(Duration::from_secs(60))
@@ -244,18 +292,42 @@ pub async fn providers_custom_test(
             })
         }
     };
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(CustomProviderTestResult {
             success: false,
             models: vec![],
             error: Some("unauthorized"),
         });
     }
-    if !response.status().is_success() {
+    if !status.is_success() {
+        let error_code = if matches!(
+            protocol,
+            ProviderProtocol::Google | ProviderProtocol::Anthropic
+        ) && (status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::BAD_REQUEST)
+        {
+            match crate::agents::provider::read_bounded_json(response).await {
+                Ok(value) => {
+                    let text = value.to_string().to_ascii_lowercase();
+                    if text.contains("api_key_invalid")
+                        || text.contains("invalid api key")
+                        || text.contains("authentication_error")
+                    {
+                        "unauthorized"
+                    } else {
+                        "connection-failed"
+                    }
+                }
+                Err(_) => "connection-failed",
+            }
+        } else {
+            "connection-failed"
+        };
         return Ok(CustomProviderTestResult {
             success: false,
             models: vec![],
-            error: Some("connection-failed"),
+            error: Some(error_code),
         });
     }
     let value = match crate::agents::provider::read_bounded_json(response).await {
@@ -268,18 +340,7 @@ pub async fn providers_custom_test(
             })
         }
     };
-    let models = value["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|model| model["id"].as_str())
-        .map(|id| ProviderModel {
-            id: id.to_owned(),
-            name: id.to_owned(),
-            family: None,
-            reasoning: None,
-        })
-        .collect::<Vec<_>>();
+    let models = parse_test_models(&protocol, &value);
     let success = !models.is_empty();
     Ok(CustomProviderTestResult {
         success,
@@ -288,101 +349,74 @@ pub async fn providers_custom_test(
     })
 }
 
-fn builtin_providers() -> Vec<ProviderDefinition> {
-    let snapshot = serde_json::from_str::<Vec<ProviderDefinition>>(include_str!(
-        "../../resources/provider-catalog.json"
-    ));
-    let mut providers: HashMap<String, ProviderDefinition> = snapshot
-        .unwrap_or_default()
-        .into_iter()
-        .map(|provider| (provider.id.clone(), provider))
-        .collect();
+fn resolve_test_protocol(base_url: &str, explicit: Option<&ProviderProtocol>) -> ProviderProtocol {
+    if let Some(protocol) = explicit {
+        if !matches!(protocol, ProviderProtocol::Unknown) {
+            return protocol.clone();
+        }
+    }
+    let lower = base_url.to_ascii_lowercase();
+    if let Ok(parsed) = url::Url::parse(&lower) {
+        if let Some(host) = parsed.host_str() {
+            if host == "api.anthropic.com" || host.ends_with(".anthropic.com") {
+                return ProviderProtocol::Anthropic;
+            }
+            if host == "generativelanguage.googleapis.com" {
+                return ProviderProtocol::Google;
+            }
+        }
+    }
+    ProviderProtocol::OpenaiCompatible
+}
 
-    for fallback in fallback_providers() {
-        providers
-            .entry(fallback.id.clone())
-            .and_modify(|provider| {
-                if provider.api.is_empty() {
-                    provider.api.clone_from(&fallback.api);
+fn parse_test_models(protocol: &ProviderProtocol, value: &Value) -> Vec<ProviderModel> {
+    if matches!(protocol, ProviderProtocol::Google) {
+        return value["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| {
+                let raw = model["name"].as_str()?;
+                let id = raw.strip_prefix("models/").unwrap_or(raw).trim();
+                if id.is_empty() {
+                    return None;
                 }
-                if provider.env.is_empty() {
-                    provider.env.clone_from(&fallback.env);
-                }
-                if matches!(provider.protocol, ProviderProtocol::Unknown) {
-                    provider.protocol = fallback.protocol.clone();
-                }
-                provider.is_local |= fallback.is_local;
+                let name = model["displayName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|display| !display.is_empty())
+                    .unwrap_or(id);
+                Some(ProviderModel {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    family: None,
+                    reasoning: None,
+                })
             })
-            .or_insert(fallback);
+            .collect();
     }
-
-    let mut providers = providers.into_values().collect::<Vec<_>>();
-    providers.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
-    providers
-}
-
-fn fallback_providers() -> Vec<ProviderDefinition> {
-    vec![
-        builtin(
-            "ollama",
-            "Ollama",
-            "http://127.0.0.1:11434/v1",
-            ProviderProtocol::OpenaiCompatible,
-            true,
-        ),
-        builtin(
-            "openai",
-            "OpenAI",
-            "https://api.openai.com/v1",
-            ProviderProtocol::Openai,
-            false,
-        ),
-        builtin(
-            "anthropic",
-            "Anthropic",
-            "https://api.anthropic.com",
-            ProviderProtocol::Anthropic,
-            false,
-        ),
-        builtin(
-            "google",
-            "Google",
-            "https://generativelanguage.googleapis.com",
-            ProviderProtocol::Google,
-            false,
-        ),
-        builtin(
-            "deepseek",
-            "DeepSeek",
-            "https://api.deepseek.com",
-            ProviderProtocol::OpenaiCompatible,
-            false,
-        ),
-    ]
-}
-
-fn builtin(
-    id: &str,
-    name: &str,
-    api: &str,
-    protocol: ProviderProtocol,
-    is_local: bool,
-) -> ProviderDefinition {
-    ProviderDefinition {
-        id: id.into(),
-        name: name.into(),
-        api: api.into(),
-        npm: String::new(),
-        doc: None,
-        env: vec![],
-        protocol,
-        models: vec![],
-        default_model: None,
-        default_api: Some(api.into()),
-        is_api_overridden: false,
-        is_custom: false,
-        is_local,
-    }
+    value["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = model["display_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|display| !display.is_empty())
+                .unwrap_or(id);
+            Some(ProviderModel {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                family: None,
+                reasoning: None,
+            })
+        })
+        .collect()
 }
 
 fn custom_definition(provider: CustomProviderConfig) -> ProviderDefinition {
@@ -540,6 +574,7 @@ fn apply_base_url_override(provider: &mut ProviderDefinition, override_url: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::catalog::builtin;
 
     #[test]
     fn merge_keeps_bundled_local_flag_when_remote_has_none() {

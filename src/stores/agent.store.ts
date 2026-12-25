@@ -28,6 +28,9 @@ interface AgentState {
   setActiveAgentId: (id: string | null) => void
   addMessage: (agentId: string, message: ChatMessage) => void
   appendAssistantStream: (agentId: string, streamKey: string, runId: string, content: string) => void
+  appendAssistantStreamBatch: (
+    entries: ReadonlyArray<{ agentId: string; streamKey: string; runId: string; content: string }>,
+  ) => void
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
   /**
    * Finalizes every streaming bubble belonging to `runId` (or all runs when
@@ -98,6 +101,33 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       next[index] = { ...next[index], content: `${next[index].content}${content}` }
     }
     return { messages: { ...state.messages, [agentId]: next } }
+  }),
+  appendAssistantStreamBatch: (entries) => set((state) => {
+    if (entries.length === 0) return {}
+    let nextMessages: Record<string, ChatMessage[]> | null = null
+    const now = Date.now()
+    for (const entry of entries) {
+      if (!entry.content) continue
+      const sourceMessages = nextMessages ?? state.messages
+      const current = sourceMessages[entry.agentId] || []
+      const index = current.findIndex((message) => message.streamingRunId === entry.streamKey)
+      const nextList = [...current]
+      if (index < 0) {
+        nextList.push({
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: entry.content,
+          timestamp: now,
+          streamingRunId: entry.streamKey,
+          streamingOwnerRunId: entry.runId,
+        })
+      } else {
+        nextList[index] = { ...nextList[index], content: `${nextList[index].content}${entry.content}` }
+      }
+      if (!nextMessages) nextMessages = { ...state.messages }
+      nextMessages[entry.agentId] = nextList
+    }
+    return nextMessages ? { messages: nextMessages } : {}
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []

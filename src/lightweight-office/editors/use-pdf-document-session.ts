@@ -48,11 +48,12 @@ export function usePdfDocumentSession(
   latest.current = view
   const recovery = useRef({ path: filePath, attempts: 0 })
   useEffect(() => {
-    const client = new MuPdfWorkerClient(crypto.randomUUID())
+    // Release any prior healthy worker back to the warm standby slot BEFORE
+    // acquiring so tab switches and Ctrl+S reloads immediately reuse warm WASM.
     clientRef.current?.dispose()
+    const client = MuPdfWorkerClient.acquire(crypto.randomUUID())
     clientRef.current = client
     let active = true
-    let extractTimer: number | undefined
     const current = () => active && clientRef.current === client
     if (recovery.current.path !== filePath) recovery.current = { path: filePath, attempts: 0 }
     documentBridge.clear()
@@ -83,13 +84,6 @@ export function usePdfDocumentSession(
     void readPdf(filePath, client, current, () => latest.current.language).then(opened => {
       if (!opened || !current()) return
       latest.current.ready(opened.result, opened.stat)
-      extractTimer = window.setTimeout(() => {
-        void client.extractText().then(text => {
-          if (current()) documentBridge.setPdf(text, filePath)
-        }, cause => {
-          if (current()) console.warn('[PdfViewer] text extraction failed:', cause)
-        })
-      }, 750)
     }).catch(cause => {
       if (!current()) return
       console.error('[PdfViewer] load error:', cause)
@@ -102,7 +96,6 @@ export function usePdfDocumentSession(
       stopLate()
       stopRecovered()
       stopDegraded()
-      if (extractTimer !== undefined) window.clearTimeout(extractTimer)
       if (clientRef.current === client) clientRef.current = null
       client.dispose()
       latest.current.release()

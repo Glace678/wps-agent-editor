@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bug,
   ChevronDown,
@@ -10,15 +10,28 @@ import {
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { usePanelStore, type BottomPanelTab, PANEL_MAX_HEIGHT_RATIO, PANEL_MIN_HEIGHT } from '@/stores/panel.store'
 import { useDebugStore } from '@/stores/debug.store'
 import { useDocumentDrag } from '@/hooks/use-pointer-drag'
-import { ProblemsView } from './panel/ProblemsView'
-import { DebugConsoleView } from './panel/DebugConsoleView'
-import { TERMINAL_KILL_ACTIVE_EVENT, TerminalView } from './panel/TerminalView'
-import { ReferencesView } from './panel/ReferencesView'
+
+// Must stay in sync with TERMINAL_KILL_ACTIVE_EVENT in ./panel/TerminalView.tsx
+// without statically importing TerminalView into the initial boot chunk.
+const TERMINAL_KILL_ACTIVE_EVENT = 'wae:terminal-kill-active'
+
+const ProblemsView = lazy(() =>
+  import('./panel/ProblemsView').then((mod) => ({ default: mod.ProblemsView })),
+)
+const DebugConsoleView = lazy(() =>
+  import('./panel/DebugConsoleView').then((mod) => ({ default: mod.DebugConsoleView })),
+)
+const TerminalView = lazy(() =>
+  import('./panel/TerminalView').then((mod) => ({ default: mod.TerminalView })),
+)
+const ReferencesView = lazy(() =>
+  import('./panel/ReferencesView').then((mod) => ({ default: mod.ReferencesView })),
+)
 
 function OutputView() {
   const { t } = useTranslation()
@@ -29,6 +42,17 @@ function OutputView() {
       {outputText || t('bottomPanel.noOutput')}
     </pre>
   )
+}
+
+// Mount lazy TerminalView initially inactive and flip `active` on the next
+// commit so React 18 StrictMode's mount -> unmount -> remount cycle completes
+// with 0 sessions instead of spawning and killing a transient PTY session.
+function LazyTerminalHost({ active }: { active: boolean }) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => {
+    setMounted(true)
+  }, [])
+  return <TerminalView active={mounted && active} />
 }
 
 export function BottomPanel() {
@@ -46,7 +70,14 @@ export function BottomPanel() {
   const debugStatus = useDebugStore((s) => s.status)
   const [problemCount, setProblemCount] = useState(0)
   const [copyOutputFailed, setCopyOutputFailed] = useState(false)
+  const [hasOpenedTerminal, setHasOpenedTerminal] = useState(() => open && tab === 'terminal')
   const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    if (open && tab === 'terminal') {
+      setHasOpenedTerminal(true)
+    }
+  }, [open, tab])
   const onResizeMove = useCallback((event: MouseEvent) => {
     const next = window.innerHeight - event.clientY
     // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
@@ -108,13 +139,22 @@ export function BottomPanel() {
     return items
   }, [t, references.length])
 
-  return (
-    <TooltipProvider delayDuration={450}>
+  if (!open && !hasOpenedTerminal) {
+    return (
       <div
-        className={`${open ? 'flex' : 'hidden'} shrink-0 flex-col border-t bg-card text-foreground`}
-        style={{ height: open ? height : 0 }}
+        className="hidden shrink-0 flex-col border-t bg-card text-foreground"
+        style={{ height: 0 }}
         data-testid="bottom-panel"
-      >
+      />
+    )
+  }
+
+  return (
+    <div
+      className={`${open ? 'flex' : 'hidden'} shrink-0 flex-col border-t bg-card text-foreground`}
+      style={{ height: open ? height : 0 }}
+      data-testid="bottom-panel"
+    >
         <div
           className="h-[4px] shrink-0 cursor-ns-resize bg-transparent hover:bg-primary/40 active:bg-primary/60"
           onMouseDown={(event) => {
@@ -253,15 +293,30 @@ export function BottomPanel() {
           </div>
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {tab === 'problems' && <ProblemsView onCountChange={setProblemCount} />}
-          {tab === 'output' && <OutputView />}
-          {tab === 'debug-console' && <DebugConsoleView />}
-          <div className={tab === 'terminal' ? 'flex min-h-0 flex-1' : 'hidden'}>
-            <TerminalView active={open && tab === 'terminal'} />
-          </div>
-          {tab === 'references' && <ReferencesView />}
+          {open && tab === 'problems' && (
+            <Suspense fallback={<div className="flex-1" />}>
+              <ProblemsView onCountChange={setProblemCount} />
+            </Suspense>
+          )}
+          {open && tab === 'output' && <OutputView />}
+          {open && tab === 'debug-console' && (
+            <Suspense fallback={<div className="flex-1" />}>
+              <DebugConsoleView />
+            </Suspense>
+          )}
+          {hasOpenedTerminal && (
+            <div className={tab === 'terminal' ? 'flex min-h-0 flex-1' : 'hidden'}>
+              <Suspense fallback={<div className="flex-1" />}>
+                <LazyTerminalHost active={open && tab === 'terminal'} />
+              </Suspense>
+            </div>
+          )}
+          {open && tab === 'references' && (
+            <Suspense fallback={<div className="flex-1" />}>
+              <ReferencesView />
+            </Suspense>
+          )}
         </div>
       </div>
-    </TooltipProvider>
   )
 }

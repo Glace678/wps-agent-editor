@@ -4,11 +4,18 @@ import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord } fr
 import { findPdfCjkFallbackFont, hasCjkCharacters } from '../pdf/pdf-body-font'
 import { PDF_BASE_FONT } from '../pdf/pdf-messages'
 import { fontDescriptor } from '../pdf/pdf-viewer-utils'
-import { createWorkerFontTransfer } from '../pdf/worker-font-transfer'
+import { createCachedFontReader, createWorkerFontTransfer } from '../pdf/worker-font-transfer'
 import { isChineseFontFamily, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 
+// Module-level bounded LRU (4 fonts / 64 MiB): eliminates repeated 10–24 MiB CJK
+// font IPC reads across PDF tab switches, reopens, and post-save reloads.
+const readCachedSystemFont = createCachedFontReader(id => desktopApi.documents.readFont(id), {
+  maxEntries: 4,
+  maxBytes: 64 * 1024 * 1024,
+})
+
 export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {
-  const withWorkerFont = useMemo(() => createWorkerFontTransfer(id => desktopApi.documents.readFont(id)), [])
+  const withWorkerFont = useMemo(() => createWorkerFontTransfer(readCachedSystemFont), [])
 
   const selectFontFace = useCallback((family: string, bold: boolean, italic: boolean): SystemFontFace => {
     const key = normalizeSystemFontFamilyName(family)
@@ -53,12 +60,19 @@ export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {
     return extras
   }, [eligibleFontFaces, selectFontFace])
 
-  const withWorkerTextFonts = useCallback(<T,>(
+  const withWorkerTextFonts = useCallback(async <T,>(
     owner: object,
     record: PdfTextAnnotationRecord,
     apply: (primaryBytes?: ArrayBuffer, auxFonts?: PdfAuxFontPayload[]) => Promise<T>,
   ): Promise<T> => {
     const extras = collectAuxFonts(record)
+    // Pre-fetch primary + auxiliary system fonts concurrently into the shared LRU
+    // before handing off to per-worker installation tracking.
+    const toPreload = [record.font.fontId, ...extras.map((item) => item.fontId)]
+      .filter((fontId) => !fontId.startsWith('builtin:'))
+    if (toPreload.length > 1) {
+      await Promise.allSettled(toPreload.map((fontId) => readCachedSystemFont(fontId)))
+    }
     return withWorkerFont(owner, record.font.fontId, (primaryBytes) => {
       if (extras.length === 0) return apply(primaryBytes)
       const collected: PdfAuxFontPayload[] = []

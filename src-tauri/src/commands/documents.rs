@@ -109,8 +109,14 @@ pub async fn documents_read_file(
     // the open handle closes the metadata/read TOCTOU window, and the actual
     // number of bytes read is what is enforced.
     let mut file = tokio::fs::File::open(&path).await?;
+    let initial_capacity = file
+        .metadata()
+        .await
+        .ok()
+        .map(|metadata| metadata.len().min(MAX_READ_FILE_BYTES) as usize)
+        .unwrap_or(0);
     let mut reader = (&mut file).take(MAX_READ_FILE_BYTES.saturating_add(1));
-    let mut buffered = Vec::new();
+    let mut buffered = Vec::with_capacity(initial_capacity);
     reader.read_to_end(&mut buffered).await?;
     if buffered.len() as u64 > MAX_READ_FILE_BYTES {
         return Err(AppError::new(
@@ -252,6 +258,7 @@ pub async fn documents_save_binary(
     let data = raw_binary_body(request.body())?;
     let path = raw_request_path(&request, &state, window.label(), true)?;
     state.files.history.write_with_snapshot(&path, data).await?;
+    converter::seed_word_cache(&path, data).await;
     Ok(serde_json::json!({ "success": true }))
 }
 

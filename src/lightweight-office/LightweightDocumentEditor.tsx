@@ -9,7 +9,8 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
-import { getDocKind, isImageFile } from './utils/file-io'
+import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
+import { preloadEditorForPath } from './utils/editor-preload'
 import { tabIndexByOffset } from './document-tabs'
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
@@ -84,6 +85,84 @@ function createTab(path: string): TabItem {
  * Word �?DocumentZoom 缩放正文，Excel / 记事�?/ PDF 自管缩放
  * （data-manages-document-zoom）�?
  */
+function DocumentLoadingSkeleton({
+  kind,
+  label,
+}: {
+  kind: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
+  label: string
+}) {
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-background text-sm text-muted-foreground">
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b bg-card/60 px-3">
+        <div className="h-4 w-16 animate-pulse rounded bg-muted" />
+        <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
+        <div className="h-4 w-12 animate-pulse rounded bg-muted/60" />
+        <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
+          <WaitingText text={label} />
+        </div>
+      </div>
+
+      {kind === 'excel' ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
+          <div className="mb-1.5 grid grid-cols-6 gap-1">
+            {Array.from({ length: 6 }, (_, idx) => (
+              <div key={idx} className="h-6 animate-pulse rounded-sm bg-muted/70" />
+            ))}
+          </div>
+          <div className="grid flex-1 grid-cols-6 gap-1">
+            {Array.from({ length: 30 }, (_, idx) => (
+              <div key={idx} className="h-7 animate-pulse rounded-sm bg-muted/35" />
+            ))}
+          </div>
+        </div>
+      ) : kind === 'slide' ? (
+        <div className="flex min-h-0 flex-1 gap-4 overflow-hidden p-4">
+          <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
+            <div className="aspect-video w-full animate-pulse rounded-md border border-border/60 bg-muted/60" />
+            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/40" />
+            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/30" />
+          </div>
+          <div className="flex min-w-0 flex-1 items-center justify-center">
+            <div className="aspect-video w-full max-w-3xl animate-pulse rounded-lg border border-border/50 bg-card shadow-sm" />
+          </div>
+        </div>
+      ) : kind === 'code' ? (
+        <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono">
+          <div className="flex w-8 shrink-0 flex-col gap-2.5">
+            {Array.from({ length: 12 }, (_, idx) => (
+              <div key={idx} className="h-3.5 w-6 animate-pulse rounded bg-muted/50" />
+            ))}
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+            {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
+              <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/45`} />
+            ))}
+          </div>
+        </div>
+      ) : kind === 'text' ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5">
+          {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
+            <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/50`} />
+          ))}
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
+          <div className="flex h-full w-full max-w-[740px] flex-col gap-3.5 rounded-md border border-border/50 bg-card p-8 shadow-sm">
+            <div className="h-6 w-2/5 animate-pulse rounded bg-muted/70" />
+            <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-muted/45" />
+            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/45" />
+            <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/45" />
+            <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-muted/40" />
+            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/40" />
+            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/35" />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function EditorPanel({ children }: { children: ReactNode }) {
   return (
     <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden">
@@ -194,7 +273,10 @@ export function LightweightDocumentEditor() {
       if (sessionReadyToPersistRef.current) {
         setSessionDocuments(remaining.map((tab) => tab.path), nextActivePath)
       }
-      if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) releaseDocumentGrant(closedPath)
+      if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) {
+        releaseDocumentGrant(closedPath)
+        invalidatePreparedFileCache(closedPath)
+      }
 
       if (!closingActive) return
 
@@ -399,6 +481,7 @@ export function LightweightDocumentEditor() {
         await desktopApi.files.openExternal(target)
         return
       }
+      preloadEditorForPath(target)
       await desktopApi.files.open(target)
       setCurrentFile(target)
     })().catch((error: unknown) => {
@@ -422,7 +505,10 @@ export function LightweightDocumentEditor() {
   }, [currentFile, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
-  const handleSaveSuccess = useCallback(() => updateDirty(false), [updateDirty])
+  const handleSaveSuccess = useCallback(() => {
+    if (currentFile) invalidatePreparedFileCache(currentFile)
+    updateDirty(false)
+  }, [currentFile, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0
@@ -494,6 +580,7 @@ export function LightweightDocumentEditor() {
       ? restoredTabs.find((tab) => sameDocumentPath(tab.path, targetPath))
       : undefined
     activateTab(targetTab?.id ?? '')
+    if (targetTab) preloadEditorForPath(targetTab.path)
     if (targetTab && (!currentPath || !sameDocumentPath(currentPath, targetTab.path))) {
       setCurrentFile(targetTab.path, targetTab.name)
     }
@@ -624,6 +711,7 @@ export function LightweightDocumentEditor() {
             return
           }
           // 立即切换文件渲染编辑器，最近文件记录后台完�?
+          preloadEditorForPath(target)
           await desktopApi.files.open(target)
           setCurrentFile(target)
         })().catch((error: unknown) => {
@@ -668,11 +756,7 @@ export function LightweightDocumentEditor() {
       return (
         <div className="relative flex h-full min-h-0 flex-1 flex-col">
           <Suspense
-            fallback={(
-              <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-                <WaitingText text={t('wordEditor.loading')} />
-              </div>
-            )}
+            fallback={<DocumentLoadingSkeleton kind="word" label={t('wordEditor.loading')} />}
           >
             <WordEditor
               filePath={currentFile}
@@ -691,11 +775,7 @@ export function LightweightDocumentEditor() {
       return (
         <div className="relative flex h-full min-h-0 flex-1 flex-col">
           <Suspense
-            fallback={(
-              <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-                <WaitingText text={t('excelEditor.loading')} />
-              </div>
-            )}
+            fallback={<DocumentLoadingSkeleton kind="excel" label={t('excelEditor.loading')} />}
           >
             <ExcelEditor
               filePath={currentFile}
@@ -716,11 +796,7 @@ export function LightweightDocumentEditor() {
       return (
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense
-            fallback={(
-              <div className="flex h-full min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-                <WaitingText text={t('pdfViewer.loadingPdf')} />
-              </div>
-            )}
+            fallback={<DocumentLoadingSkeleton kind="pdf" label={t('pdfViewer.loadingPdf')} />}
           >
             <PdfViewer
               filePath={currentFile}
@@ -737,11 +813,7 @@ export function LightweightDocumentEditor() {
     if (kind === 'slide') {
       return (
         <Suspense
-          fallback={(
-            <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-              <WaitingText text={t('presentationViewer.loading')} />
-            </div>
-          )}
+          fallback={<DocumentLoadingSkeleton kind="slide" label={t('presentationViewer.loading')} />}
         >
           <PresentationViewer
             filePath={currentFile}
@@ -757,11 +829,7 @@ export function LightweightDocumentEditor() {
     if (kind === 'code') {
       return (
         <Suspense
-          fallback={(
-            <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-              <WaitingText text={t('codeEditor.loading')} />
-            </div>
-          )}
+          fallback={<DocumentLoadingSkeleton kind="code" label={t('codeEditor.loading')} />}
         >
           <CodeEditor
             filePath={currentFile}
@@ -779,11 +847,7 @@ export function LightweightDocumentEditor() {
 
     return (
       <Suspense
-        fallback={(
-          <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-sm text-muted-foreground">
-            <WaitingText text={t('notepad.loadingTextFile')} />
-          </div>
-        )}
+        fallback={<DocumentLoadingSkeleton kind="text" label={t('notepad.loadingTextFile')} />}
       >
         <TextEditor
           filePath={currentFile}

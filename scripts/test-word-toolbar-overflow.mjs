@@ -184,6 +184,16 @@ test('SuperDoc history mustPreserveItems uses WeakMap cache (no closed-editor re
   assert.match(wordEditor, /superdoc-image-resize-overlay[\s\S]*?new MouseEvent\('mouseleave'/)
 })
 
+test('WordEditor unblocks cold mount from async font IPC, hot-patches toolbar fonts, and filters waeAgentEdit transactions', () => {
+  assert.match(toolbar, /export function syncWordToolbarFonts\(/)
+  assert.match(wordEditor, /syncWordToolbarFonts\(inst\.toolbar,\s*wordFontFaces\)/)
+  assert.match(wordEditor, /createFallbackSystemFontFaces\(language\)/)
+  assert.doesNotMatch(wordEditor, /if\s*\(!document\s*\|\|\s*!wordEditorModules\)/)
+  assert.match(wordEditor, /onTransaction=/)
+  assert.match(wordEditor, /AGENT_EDIT_META_KEY/)
+  assert.match(wordEditor, /coordsAtPos/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)

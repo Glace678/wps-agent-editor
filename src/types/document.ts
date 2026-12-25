@@ -6,7 +6,12 @@ export interface AgentEditCommand {
     | 'replaceText'
     | 'readDocument'
     | 'appendParagraph'
+    | 'formatText'
+    | 'editTable'
+    | 'deleteBlock'
+    | 'batchEdits'
     | 'setCellValue'
+    | 'setCells'
     | 'insertCodeText'
     | 'replaceCodeRange'
     | 'deleteCodeRange'
@@ -14,9 +19,49 @@ export interface AgentEditCommand {
   search?: string
   replace?: string
   all?: boolean
+  blockIndex?: number
+  occurrence?: number
+  before?: string
+  after?: string
+  afterBlock?: number
+  beforeBlock?: number
+  startBlock?: number
+  endBlock?: number
+  startPage?: number
+  endPage?: number
+  format?: 'plain' | 'markdown'
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  strike?: boolean
+  color?: string
+  highlight?: string
+  fontFamily?: string
+  fontSize?: number
+  align?: 'left' | 'center' | 'right' | 'justify'
+  headingLevel?: number
+  operation?: string
+  rows?: number
+  cols?: number
+  headers?: string[]
+  data?: string[][]
+  tableIndex?: number
+  edits?: Array<Record<string, unknown>>
+  ref?: string
+  sheet?: string
+  maxRows?: number
+  allowOverwriteFormula?: boolean
+  cells?: Array<{
+    ref?: string
+    row?: number
+    col?: number
+    sheet?: string
+    value?: unknown
+    allowOverwriteFormula?: boolean
+  }>
   row?: number
   col?: number
-  value?: string
+  value?: unknown
   position?: 'cursor' | 'end' | 'start'
   line?: number
   column?: number
@@ -34,7 +79,12 @@ export type DocumentOperationKind =
   | 'replace-text'
   | 'delete-text'
   | 'append-paragraph'
+  | 'format-text'
+  | 'edit-table'
+  | 'delete-block'
+  | 'batch-edits'
   | 'set-cell'
+  | 'set-cells'
   | 'read-document'
 
 export interface DocumentPosition {
@@ -106,4 +156,23 @@ export interface DocumentOperationResult {
   content?: string
   error?: string
   [key: string]: unknown
+}
+
+export type DocumentEditResult = DocumentOperationResult
+
+export interface PdfDocumentBridgeAdapter {
+  readDocument: (options?: {
+    startPage?: number
+    endPage?: number
+    search?: string
+  }) => Promise<string> | string
+  replaceText?: (
+    search: string,
+    replace: string,
+    all?: boolean,
+  ) => Promise<DocumentEditResult> | DocumentEditResult
+  insertText?: (
+    text: string,
+    position?: 'cursor' | 'start' | 'end',
+  ) => Promise<DocumentEditResult> | DocumentEditResult
 }

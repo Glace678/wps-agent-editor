@@ -1,4 +1,38 @@
 use super::*;
+use std::collections::HashSet;
+
+/// Cheap directory-entry check used on startup to verify that the set of
+/// `{id}.json` record filenames matches `index.json` without reading or parsing
+/// any individual conversation file.
+pub(super) fn directory_ids_match_index(
+    root: &Path,
+    indexed: &[ConversationSummary],
+) -> AppResult<bool> {
+    let mut disk_ids = HashSet::with_capacity(indexed.len());
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json")
+            || path.file_name().and_then(|value| value.to_str()) == Some("index.json")
+        {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if validate_conversation_id(id).is_err() {
+            continue;
+        }
+        disk_ids.insert(id.to_owned());
+    }
+    if disk_ids.len() != indexed.len() {
+        return Ok(false);
+    }
+    Ok(indexed.iter().all(|summary| disk_ids.contains(&summary.id)))
+}
 
 pub(super) fn scan_conversation_records(
     root: &Path,

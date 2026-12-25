@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from 'react'
+import { ensureLocaleLoaded, isLocaleLoaded } from './locale-loader'
 import { t as translate } from './translate'
 import { desktopApi } from '@/platform'
 import {
@@ -64,28 +65,9 @@ function syncNativeMenu(language: LanguageCode): void {
 }
 
 let initialized = false
+let languageSwitchSeq = 0
 
-export function initializeLanguage(): LanguageCode {
-  if (!initialized) {
-    initialized = true
-    setLanguage(detectInitialLanguage())
-    syncNativeMenu(getLanguage())
-  }
-  const language = getLanguage()
-  applyDocumentLanguage(language)
-  return language
-}
-
-export function getAppLanguage(): LanguageCode {
-  // #4: must stay pure — useSyncExternalStore calls this during render.
-  // initializeLanguage() (DOM lang/dir writes + native menu IPC) runs once at
-  // startup (renderer/main.tsx); setAppLanguage keeps the DOM in sync after.
-  return getLanguage()
-}
-
-export function setAppLanguage(language: LanguageCode): void {
-  if (!languageCodes.has(language)) return
-
+function commitLanguageChange(language: LanguageCode): void {
   const changed = getLanguage() !== language
   setLanguage(language)
   applyDocumentLanguage(language)
@@ -104,6 +86,55 @@ export function setAppLanguage(language: LanguageCode): void {
     syncNativeMenu(language)
     subscribers.forEach((subscriber) => subscriber())
   }
+}
+
+export function initializeLanguage(): LanguageCode {
+  if (!initialized) {
+    initialized = true
+    const detected = detectInitialLanguage()
+    setLanguage(detected)
+    syncNativeMenu(detected)
+    if (!isLocaleLoaded(detected)) {
+      const seq = ++languageSwitchSeq
+      void ensureLocaleLoaded(detected).then(() => {
+        if (seq !== languageSwitchSeq) return
+        subscribers.forEach((subscriber) => subscriber())
+      })
+    }
+  }
+  const language = getLanguage()
+  applyDocumentLanguage(language)
+  return language
+}
+
+export async function initializeLanguageAsync(): Promise<LanguageCode> {
+  const language = initializeLanguage()
+  if (!isLocaleLoaded(language)) {
+    await ensureLocaleLoaded(language)
+  }
+  return language
+}
+
+export function getAppLanguage(): LanguageCode {
+  // #4: must stay pure — useSyncExternalStore calls this during render.
+  // initializeLanguage() (DOM lang/dir writes + native menu IPC) runs once at
+  // startup (renderer/main.tsx); setAppLanguage keeps the DOM in sync after.
+  return getLanguage()
+}
+
+export function setAppLanguage(language: LanguageCode): void {
+  if (!languageCodes.has(language)) return
+
+  const seq = ++languageSwitchSeq
+  if (isLocaleLoaded(language)) {
+    commitLanguageChange(language)
+    return
+  }
+
+  void ensureLocaleLoaded(language).then(() => {
+    if (seq !== languageSwitchSeq) return
+    commitLanguageChange(language)
+  })
 }
 
 function subscribe(subscriber: () => void): () => void {

@@ -441,6 +441,12 @@ export const de = {
     codexImportFailed: 'Codex-Unterhaltungen konnten nicht importiert werden.',
     conversationLoaded: 'Geladen: {title}',
     newChat: 'Neuer Chat',
+    cacheBadge: '{rate} Cache',
+    cacheWarmedBadge: 'Cache gefüllt',
+    cacheDetails: 'Prompt-Cache {rate} · Gelesen {read} · Geschrieben {write} · Verfehlt {miss} Token',
+    sessionCacheTooltip: 'Prompt-Cache dieser Unterhaltung: {rate} ({read}/{total} Token, {requests} Anfragen)',
+    copyCode: 'Code kopieren',
+    copiedCode: 'Kopiert',
   },
   providerSettings: {
     title: 'Anbietereinstellungen',

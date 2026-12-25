@@ -98,7 +98,18 @@ export interface PdfAuxFontPayload {
   data?: ArrayBuffer
 }
 
+export interface PdfExtractTextOptions {
+  startPage?: number
+  endPage?: number
+  search?: string
+}
+
 export type PdfWorkerRequest =
+  | {
+      type: 'warmup'
+      requestId: string
+      documentId: string
+    }
   | {
       type: 'open'
       requestId: string
@@ -118,17 +129,23 @@ export type PdfWorkerRequest =
       pageIndex: number
       targetWidth: number
       rotation: PdfRotation
+      priority?: 'high' | 'low'
+      epoch?: number
     }
   | {
       type: 'extractText'
       requestId: string
       documentId: string
+      startPage?: number
+      endPage?: number
+      search?: string
     }
   | {
       type: 'loadTextLayer'
       requestId: string
       documentId: string
       pageIndex: number
+      priority?: 'high' | 'low'
     }
   | {
       type: 'upsertText'
@@ -326,6 +343,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))
       && value.lines.every(textLine) && Array.isArray(value.paragraphs) && value.paragraphs.every((paragraph: unknown) =>
         record(paragraph) && textLine(paragraph) && Array.isArray(paragraph.lines) && paragraph.lines.every(textLine))
+    case 'warmup': return record(value) && value.ready === true
     case 'close': return record(value) && value.closed === true
     default: return isPdfMutationResult(value)
   }

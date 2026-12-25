@@ -270,10 +270,7 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     let completion = complete_streaming(
         &provider_store,
         &agent,
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "stream".to_owned(),
-        }],
+        &[ProviderMessage::new("user", "stream")],
         "runtime-smoke",
         &CancellationToken::new(),
         Some(&observer),

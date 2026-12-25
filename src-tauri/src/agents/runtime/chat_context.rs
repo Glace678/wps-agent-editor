@@ -1,5 +1,11 @@
 use super::*;
 
+const PORTABLE_CONTINUATION_MARKER: &str = "This is a portable continuation of a longer saved conversation. The host retained the original request and the most recent context while omitting older messages to stay compatible with external model limits. Continue the current task from the retained context. Do not claim to remember omitted details; ask for a specific missing detail only when it is essential.";
+const PORTABLE_LOW_WATERMARK_NUM: usize = 65;
+const PORTABLE_LOW_WATERMARK_DEN: usize = 100;
+const MAX_BATCH_EDITS: usize = 64;
+const MAX_SET_CELLS: usize = 500;
+
 pub(super) async fn build_provider_messages(
     runtime: &AgentRuntime,
     files: &FileServices,
@@ -9,21 +15,15 @@ pub(super) async fn build_provider_messages(
     conversation_id: &str,
     delegation_protocol: Option<&str>,
 ) -> AppResult<Vec<ProviderMessage>> {
-    let mut provider_messages = vec![ProviderMessage {
-        role: "system".to_owned(),
-        content: DOCUMENT_PROTOCOL.to_owned(),
-    }];
-    if let Some(protocol) = delegation_protocol {
-        provider_messages.push(ProviderMessage {
-            role: "system".to_owned(),
-            content: protocol.to_owned(),
-        });
-    }
+    // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
+    // very beginning of every turn (before any optional delegation roster or
+    // synthesis directive) to maximize LLM prefix-cache reuse.
+    let mut provider_messages = vec![ProviderMessage::new("system", DOCUMENT_PROTOCOL)];
     if !agent.system_prompt.trim().is_empty() {
-        provider_messages.push(ProviderMessage {
-            role: "system".to_owned(),
-            content: agent.system_prompt.clone(),
-        });
+        provider_messages.push(ProviderMessage::new("system", agent.system_prompt.clone()));
+    }
+    if let Some(protocol) = delegation_protocol {
+        provider_messages.push(ProviderMessage::new("system", protocol));
     }
     let mut attachment_budget = MAX_ATTACHMENT_CONTEXT_CHARS;
     for message in messages {
@@ -38,10 +38,7 @@ pub(super) async fn build_provider_messages(
         } else {
             format!("{}\n\n{}", message.content, context)
         };
-        provider_messages.push(ProviderMessage {
-            role: message.role.as_str().to_owned(),
-            content,
-        });
+        provider_messages.push(ProviderMessage::new(message.role.as_str(), content));
     }
     Ok(provider_messages)
 }
@@ -94,6 +91,15 @@ pub(super) fn validate_messages(messages: &[ChatMessage]) -> AppResult<()> {
     Ok(())
 }
 
+/// Bounds a conversation to portable context limits using deterministic
+/// high/low watermark compaction.
+///
+/// Unlike a per-turn sliding window (which drops 1-2 messages on every turn and
+/// invalidates the LLM prompt cache every turn), walking forward with a 100%
+/// high watermark and 65% low watermark keeps the compaction boundary pinned at
+/// the exact same message index across ~15-20 consecutive appended turns,
+/// preserving byte-identical prefixes for OpenAI / Anthropic / Gemini / DeepSeek
+/// prompt caching.
 pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let total_chars = messages
         .iter()
@@ -109,7 +115,6 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
         return messages;
     }
 
-    let original_count = messages.len();
     let first_user = messages
         .iter()
         .find(|message| message.role == ChatRole::User && !message.content.trim().is_empty())
@@ -120,34 +125,61 @@ pub(super) fn portable_chat_context(messages: Vec<ChatMessage>) -> Vec<ChatMessa
         });
     let marker = ChatMessage {
         role: ChatRole::System,
-        content: format!(
-            "This is a portable continuation of a longer saved conversation. The host retained the original request and the most recent context while omitting older messages to stay compatible with external model limits (original message count: {original_count}). Continue the current task from the retained context. Do not claim to remember omitted details; ask for a specific missing detail only when it is essential."
-        ),
+        content: PORTABLE_CONTINUATION_MARKER.to_owned(),
         attachments: None,
     };
+    let marker_chars = marker.content.chars().count();
     let first_user_chars = first_user
         .as_ref()
         .map(|message| message.content.chars().count())
         .unwrap_or(0);
-    // wps_06 D1: the budget is measured in characters; the marker content is
-    // English today but the units must match the per-message chars().count().
-    let mut remaining_chars = PORTABLE_CONTEXT_CHARS
-        .saturating_sub(marker.content.chars().count())
-        .saturating_sub(first_user_chars);
-    let mut selected = Vec::new();
-    for mut message in messages.into_iter().rev() {
-        if selected.len() >= PORTABLE_CONTEXT_MESSAGES.saturating_sub(2) || remaining_chars < 256 {
-            break;
+    let max_tail_msgs = PORTABLE_CONTEXT_MESSAGES.saturating_sub(2).max(1);
+    let max_tail_chars = PORTABLE_CONTEXT_CHARS
+        .saturating_sub(marker_chars)
+        .saturating_sub(first_user_chars)
+        .max(256);
+    let low_tail_msgs = (max_tail_msgs * PORTABLE_LOW_WATERMARK_NUM / PORTABLE_LOW_WATERMARK_DEN)
+        .max(1)
+        .min(max_tail_msgs);
+    let low_tail_chars = (max_tail_chars * PORTABLE_LOW_WATERMARK_NUM / PORTABLE_LOW_WATERMARK_DEN)
+        .max(256)
+        .min(max_tail_chars);
+
+    let normalized: Vec<(ChatMessage, usize)> = messages
+        .into_iter()
+        .filter_map(|mut message| {
+            let trimmed = portable_message_text(&message.content, max_tail_chars);
+            if trimmed.trim().is_empty() {
+                return None;
+            }
+            let chars = trimmed.chars().count();
+            message.content = trimmed;
+            Some((message, chars))
+        })
+        .collect();
+
+    let mut window_start = 0usize;
+    let mut window_chars = 0usize;
+    let mut window_count = 0usize;
+    for index in 0..normalized.len() {
+        window_chars = window_chars.saturating_add(normalized[index].1);
+        window_count += 1;
+        if window_count > max_tail_msgs || window_chars > max_tail_chars {
+            while window_start < index
+                && (window_count > low_tail_msgs || window_chars > low_tail_chars)
+            {
+                window_chars = window_chars.saturating_sub(normalized[window_start].1);
+                window_count = window_count.saturating_sub(1);
+                window_start += 1;
+            }
         }
-        message.content = portable_message_text(&message.content, remaining_chars);
-        let length = message.content.chars().count();
-        if message.content.trim().is_empty() || length > remaining_chars {
-            continue;
-        }
-        remaining_chars = remaining_chars.saturating_sub(length);
-        selected.push(message);
     }
-    selected.reverse();
+
+    let mut selected: Vec<ChatMessage> = normalized
+        .into_iter()
+        .skip(window_start)
+        .map(|(message, _)| message)
+        .collect();
 
     if let Some(first_user) = first_user {
         let already_retained = selected
@@ -302,8 +334,111 @@ pub(super) fn strip_tool_blocks(content: &str) -> String {
 pub(super) fn is_document_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "read_document" | "insert_text" | "append_paragraph" | "replace_text"
+        "read_document"
+            | "insert_text"
+            | "append_paragraph"
+            | "replace_text"
+            | "format_text"
+            | "edit_table"
+            | "delete_block"
+            | "batch_edits"
+            | "set_cell_value"
+            | "set_cells"
     )
+}
+
+fn copy_optional_u64(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+    field: &str,
+) -> AppResult<()> {
+    if let Some(raw) = args.get(field) {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let value = raw.as_u64().ok_or_else(|| {
+            AppError::invalid(format!(
+                "Tool argument {field} must be a non-negative integer"
+            ))
+        })?;
+        command.insert(field.to_owned(), Value::from(value));
+    }
+    Ok(())
+}
+
+fn copy_optional_bool(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+    field: &str,
+) -> AppResult<()> {
+    if let Some(raw) = args.get(field) {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let value = raw
+            .as_bool()
+            .ok_or_else(|| AppError::invalid(format!("Tool argument {field} must be a boolean")))?;
+        command.insert(field.to_owned(), Value::Bool(value));
+    }
+    Ok(())
+}
+
+fn copy_optional_string(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+    field: &str,
+) -> AppResult<()> {
+    if let Some(raw) = args.get(field) {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let value = raw
+            .as_str()
+            .ok_or_else(|| AppError::invalid(format!("Tool argument {field} must be a string")))?;
+        if value.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+            return Err(AppError::new(
+                crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                format!("Tool argument {field} exceeded the 64 KiB character limit"),
+            ));
+        }
+        command.insert(field.to_owned(), Value::String(value.to_owned()));
+    }
+    Ok(())
+}
+
+fn copy_optional_format(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    if let Some(raw) = args.get("format") {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let format = raw
+            .as_str()
+            .filter(|value| matches!(*value, "plain" | "markdown"))
+            .ok_or_else(|| AppError::invalid("Tool argument format must be plain or markdown"))?;
+        command.insert("format".to_owned(), Value::String(format.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_cell_scalar(value: &Value) -> AppResult<()> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+        Value::String(text) => {
+            if text.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                return Err(AppError::new(
+                    crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                    "Tool argument value exceeded the 64 KiB character limit",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(AppError::invalid(
+            "Cell value must be a string, number, boolean, or null",
+        )),
+    }
 }
 
 pub(super) fn build_document_command(
@@ -314,7 +449,15 @@ pub(super) fn build_document_command(
 ) -> AppResult<Value> {
     let mut command = Map::new();
     let action = match call.tool.as_str() {
-        "read_document" => "readDocument",
+        "read_document" => {
+            for field in ["startBlock", "endBlock", "startPage", "endPage", "maxRows"] {
+                copy_optional_u64(&call.args, &mut command, field)?;
+            }
+            for field in ["search", "sheet"] {
+                copy_optional_string(&call.args, &mut command, field)?;
+            }
+            "readDocument"
+        }
         "insert_text" => {
             let text = required_string(&call.args, "text", false)?;
             command.insert("text".to_owned(), Value::String(text));
@@ -329,6 +472,9 @@ pub(super) fn build_document_command(
                 ));
             }
             command.insert("position".to_owned(), Value::String(position.to_owned()));
+            copy_optional_u64(&call.args, &mut command, "afterBlock")?;
+            copy_optional_u64(&call.args, &mut command, "beforeBlock")?;
+            copy_optional_format(&call.args, &mut command)?;
             "insertText"
         }
         "append_paragraph" => {
@@ -336,6 +482,7 @@ pub(super) fn build_document_command(
                 "text".to_owned(),
                 Value::String(required_string(&call.args, "text", false)?),
             );
+            copy_optional_format(&call.args, &mut command)?;
             "appendParagraph"
         }
         "replace_text" => {
@@ -356,7 +503,186 @@ pub(super) fn build_document_command(
                         .unwrap_or(false),
                 ),
             );
+            copy_optional_u64(&call.args, &mut command, "blockIndex")?;
+            copy_optional_u64(&call.args, &mut command, "occurrence")?;
+            copy_optional_string(&call.args, &mut command, "before")?;
+            copy_optional_string(&call.args, &mut command, "after")?;
             "replaceText"
+        }
+        "format_text" => {
+            for field in ["search", "color", "highlight", "fontFamily"] {
+                copy_optional_string(&call.args, &mut command, field)?;
+            }
+            for field in ["blockIndex", "occurrence", "headingLevel"] {
+                copy_optional_u64(&call.args, &mut command, field)?;
+            }
+            for field in ["bold", "italic", "underline", "strike"] {
+                copy_optional_bool(&call.args, &mut command, field)?;
+            }
+            if let Some(raw) = call.args.get("fontSize") {
+                if !raw.is_null() {
+                    let size = raw
+                        .as_f64()
+                        .filter(|number| number.is_finite() && *number > 0.0 && *number <= 400.0)
+                        .ok_or_else(|| {
+                            AppError::invalid("format_text fontSize must be a positive number")
+                        })?;
+                    command.insert("fontSize".to_owned(), Value::from(size));
+                }
+            }
+            if let Some(raw) = call.args.get("align") {
+                if !raw.is_null() {
+                    let align = raw
+                        .as_str()
+                        .filter(|value| matches!(*value, "left" | "center" | "right" | "justify"))
+                        .ok_or_else(|| {
+                            AppError::invalid(
+                                "format_text align must be left, center, right, or justify",
+                            )
+                        })?;
+                    command.insert("align".to_owned(), Value::String(align.to_owned()));
+                }
+            }
+            "formatText"
+        }
+        "edit_table" => {
+            let operation = required_string(&call.args, "operation", true)?;
+            command.insert("operation".to_owned(), Value::String(operation));
+            for field in ["rows", "cols", "tableIndex", "row", "col", "afterBlock"] {
+                copy_optional_u64(&call.args, &mut command, field)?;
+            }
+            copy_optional_string(&call.args, &mut command, "text")?;
+            if let Some(raw) = call.args.get("position") {
+                if !raw.is_null() {
+                    let position = raw
+                        .as_str()
+                        .filter(|value| matches!(*value, "cursor" | "start" | "end"))
+                        .ok_or_else(|| {
+                            AppError::invalid("edit_table position must be cursor, start, or end")
+                        })?;
+                    command.insert("position".to_owned(), Value::String(position.to_owned()));
+                }
+            }
+            if let Some(headers) = call.args.get("headers") {
+                if !headers.is_null() {
+                    let items = headers.as_array().ok_or_else(|| {
+                        AppError::invalid("edit_table headers must be an array of strings")
+                    })?;
+                    if !items.iter().all(Value::is_string) {
+                        return Err(AppError::invalid(
+                            "edit_table headers entries must be strings",
+                        ));
+                    }
+                    command.insert("headers".to_owned(), Value::Array(items.clone()));
+                }
+            }
+            if let Some(data) = call.args.get("data") {
+                if !data.is_null() {
+                    let rows = data.as_array().ok_or_else(|| {
+                        AppError::invalid("edit_table data must be a 2D array of strings")
+                    })?;
+                    if !rows.iter().all(|row| {
+                        row.as_array()
+                            .is_some_and(|cells| cells.iter().all(Value::is_string))
+                    }) {
+                        return Err(AppError::invalid(
+                            "edit_table data must be an array of string arrays",
+                        ));
+                    }
+                    command.insert("data".to_owned(), Value::Array(rows.clone()));
+                }
+            }
+            "editTable"
+        }
+        "delete_block" => {
+            let block_index = call
+                .args
+                .get("blockIndex")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    AppError::invalid("delete_block requires a non-negative integer blockIndex")
+                })?;
+            command.insert("blockIndex".to_owned(), Value::from(block_index));
+            "deleteBlock"
+        }
+        "batch_edits" => {
+            let edits = call
+                .args
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::invalid("batch_edits requires an edits array"))?;
+            if edits.is_empty() || edits.len() > MAX_BATCH_EDITS {
+                return Err(AppError::invalid(format!(
+                    "batch_edits requires between 1 and {MAX_BATCH_EDITS} edit entries"
+                )));
+            }
+            if !edits.iter().all(Value::is_object) {
+                return Err(AppError::invalid(
+                    "Each entry in batch_edits.edits must be an object",
+                ));
+            }
+            command.insert("edits".to_owned(), Value::Array(edits.clone()));
+            "batchEdits"
+        }
+        "set_cell_value" => {
+            let has_ref = call
+                .args
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty());
+            let has_rc = call.args.get("row").and_then(Value::as_u64).is_some()
+                && call.args.get("col").and_then(Value::as_u64).is_some();
+            if !has_ref && !has_rc {
+                return Err(AppError::invalid(
+                    "set_cell_value requires either a non-empty ref or integer row and col",
+                ));
+            }
+            let value = call
+                .args
+                .get("value")
+                .ok_or_else(|| AppError::invalid("set_cell_value requires a value argument"))?;
+            validate_cell_scalar(value)?;
+            copy_optional_string(&call.args, &mut command, "ref")?;
+            copy_optional_u64(&call.args, &mut command, "row")?;
+            copy_optional_u64(&call.args, &mut command, "col")?;
+            copy_optional_string(&call.args, &mut command, "sheet")?;
+            copy_optional_bool(&call.args, &mut command, "allowOverwriteFormula")?;
+            command.insert("value".to_owned(), value.clone());
+            "setCellValue"
+        }
+        "set_cells" => {
+            let cells = call
+                .args
+                .get("cells")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::invalid("set_cells requires a cells array"))?;
+            if cells.is_empty() || cells.len() > MAX_SET_CELLS {
+                return Err(AppError::invalid(format!(
+                    "set_cells requires between 1 and {MAX_SET_CELLS} cell entries"
+                )));
+            }
+            for cell in cells {
+                let object = cell
+                    .as_object()
+                    .ok_or_else(|| AppError::invalid("Each set_cells entry must be an object"))?;
+                let has_ref = object
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty());
+                let has_rc = object.get("row").and_then(Value::as_u64).is_some()
+                    && object.get("col").and_then(Value::as_u64).is_some();
+                if !has_ref && !has_rc {
+                    return Err(AppError::invalid(
+                        "Each set_cells entry requires ref or row and col",
+                    ));
+                }
+                if let Some(value) = object.get("value") {
+                    validate_cell_scalar(value)?;
+                }
+            }
+            copy_optional_string(&call.args, &mut command, "sheet")?;
+            command.insert("cells".to_owned(), Value::Array(cells.clone()));
+            "setCells"
         }
         _ => return Err(AppError::invalid("Unsupported document tool")),
     };
@@ -397,6 +723,21 @@ pub(super) fn required_string(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_agent() -> AgentConfig {
+        AgentConfig {
+            id: "a".to_owned(),
+            name: "A".to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: "openai".to_owned(),
+            model: "model".to_owned(),
+            reasoning: None,
+            color: String::new(),
+            enabled: true,
+            description: None,
+        }
+    }
 
     #[test]
     fn parses_strict_tool_blocks() {
@@ -460,19 +801,137 @@ mod tests {
             }))
             .unwrap(),
         };
-        let agent = AgentConfig {
-            id: "a".to_owned(),
-            name: "A".to_owned(),
-            role: String::new(),
-            system_prompt: String::new(),
-            provider_id: "openai".to_owned(),
-            model: "model".to_owned(),
-            reasoning: None,
-            color: String::new(),
-            enabled: true,
-            description: None,
-        };
-        assert!(build_document_command(&call, "run", &agent, "op").is_err());
+        assert!(build_document_command(&call, "run", &test_agent(), "op").is_err());
+    }
+
+    #[test]
+    fn builds_expanded_word_and_excel_document_commands() {
+        let agent = test_agent();
+
+        let read_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "read_document".into(),
+                args: serde_json::from_value(json!({
+                    "startBlock": 1,
+                    "endBlock": 20,
+                    "sheet": "Summary",
+                    "maxRows": 50
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(read_cmd["action"], "readDocument");
+        assert_eq!(read_cmd["startBlock"], 1);
+        assert_eq!(read_cmd["sheet"], "Summary");
+
+        let cell_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "set_cell_value".into(),
+                args: serde_json::from_value(json!({
+                    "ref": "B5",
+                    "sheet": "Sheet1",
+                    "value": 42,
+                    "allowOverwriteFormula": true
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(cell_cmd["action"], "setCellValue");
+        assert_eq!(cell_cmd["ref"], "B5");
+        assert_eq!(cell_cmd["value"], 42);
+
+        let cells_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "set_cells".into(),
+                args: serde_json::from_value(json!({
+                    "sheet": "Sheet1",
+                    "cells": [{"ref": "A1", "value": "Total"}, {"row": 0, "col": 1, "value": "=SUM(B2:B5)"}]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(cells_cmd["action"], "setCells");
+        assert_eq!(cells_cmd["cells"].as_array().unwrap().len(), 2);
+
+        let fmt_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "format_text".into(),
+                args: serde_json::from_value(json!({
+                    "blockIndex": 2,
+                    "bold": true,
+                    "align": "center",
+                    "headingLevel": 2
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(fmt_cmd["action"], "formatText");
+        assert_eq!(fmt_cmd["bold"], true);
+        assert_eq!(fmt_cmd["align"], "center");
+
+        let table_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "edit_table".into(),
+                args: serde_json::from_value(json!({
+                    "operation": "insert",
+                    "rows": 2,
+                    "cols": 2,
+                    "headers": ["Item", "Cost"],
+                    "data": [["Pen", "3"]]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(table_cmd["action"], "editTable");
+        assert_eq!(table_cmd["operation"], "insert");
+
+        let delete_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "delete_block".into(),
+                args: serde_json::from_value(json!({ "blockIndex": 3 })).unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(delete_cmd["action"], "deleteBlock");
+        assert_eq!(delete_cmd["blockIndex"], 3);
+
+        let batch_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "batch_edits".into(),
+                args: serde_json::from_value(json!({
+                    "edits": [{"action": "replaceText", "search": "a", "replace": "b"}]
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .unwrap();
+        assert_eq!(batch_cmd["action"], "batchEdits");
     }
 
     #[test]
@@ -496,7 +955,9 @@ mod tests {
         let portable = portable_chat_context(messages);
         assert!(portable.len() <= PORTABLE_CONTEXT_MESSAGES);
         assert!(portable.first().is_some_and(|message| {
-            message.role == ChatRole::System && message.content.contains("portable continuation")
+            message.role == ChatRole::System
+                && message.content.contains("portable continuation")
+                && !message.content.contains("original message count")
         }));
         assert!(portable
             .iter()
@@ -511,5 +972,49 @@ mod tests {
                 .sum::<usize>()
                 <= PORTABLE_CONTEXT_CHARS
         );
+    }
+
+    #[test]
+    fn portable_context_preserves_byte_identical_prefix_across_consecutive_turns() {
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "original task".to_owned(),
+            attachments: None,
+        }];
+        // Push past the 96 KiB high watermark once to trigger a compaction epoch.
+        for index in 0..55 {
+            messages.push(ChatMessage {
+                role: if index % 2 == 0 {
+                    ChatRole::Assistant
+                } else {
+                    ChatRole::User
+                },
+                content: format!("turn-{index} {}", "a".repeat(2_000)),
+                attachments: None,
+            });
+        }
+        let baseline = portable_chat_context(messages.clone());
+        let baseline_len = baseline.len();
+        // Appending 10 more short turns must keep every baseline message at
+        // indices 0..baseline_len byte-for-byte identical for prompt caching!
+        for extra in 0..10 {
+            messages.push(ChatMessage {
+                role: if extra % 2 == 0 {
+                    ChatRole::User
+                } else {
+                    ChatRole::Assistant
+                },
+                content: format!("followup-{extra} {}", "b".repeat(500)),
+                attachments: None,
+            });
+            let next = portable_chat_context(messages.clone());
+            assert_eq!(next.len(), baseline_len + extra + 1);
+            for idx in 0..baseline_len {
+                assert_eq!(
+                    next[idx].content, baseline[idx].content,
+                    "prefix diverged at index {idx} on followup {extra}"
+                );
+            }
+        }
     }
 }

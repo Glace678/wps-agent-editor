@@ -73,33 +73,71 @@ function toFortuneBorderSide(
   return { style: code, color }
 }
 
+type FortuneBorderSides = {
+  l: FortuneBorderSide | null
+  r: FortuneBorderSide | null
+  t: FortuneBorderSide | null
+  b: FortuneBorderSide | null
+}
+
+export type FortuneBorderInfoEntry = NonNullable<NonNullable<Sheet['config']>['borderInfo']>[number]
+
+/**
+ * Create a per-workbook memoized border converter keyed by ExcelJS's shared
+ * `cell.border` object reference so large tables avoid repeating border/color
+ * conversions on every cell.
+ */
+export function createFortuneBorderConverter(
+  themeColors: string[],
+): (
+  borders: ExcelBordersShape | undefined,
+  rowIndex: number,
+  colIndex: number,
+) => FortuneBorderInfoEntry | undefined {
+  const cache = new WeakMap<object, FortuneBorderSides | null>()
+
+  return (borders, rowIndex, colIndex) => {
+    if (!borders || typeof borders !== 'object') return undefined
+    let sides = cache.get(borders)
+    if (sides === undefined) {
+      const l = toFortuneBorderSide(borders.left, themeColors)
+      const r = toFortuneBorderSide(borders.right, themeColors)
+      const t = toFortuneBorderSide(borders.top, themeColors)
+      const b = toFortuneBorderSide(borders.bottom, themeColors)
+      sides = (l || r || t || b) ? { l, r, t, b } : null
+      cache.set(borders, sides)
+    }
+    if (!sides) return undefined
+    return {
+      rangeType: 'cell',
+      value: {
+        row_index: rowIndex,
+        col_index: colIndex,
+        l: sides.l ? { ...sides.l } : null,
+        r: sides.r ? { ...sides.r } : null,
+        t: sides.t ? { ...sides.t } : null,
+        b: sides.b ? { ...sides.b } : null,
+      },
+    }
+  }
+}
+
 /** F2: per-cell borderInfo entries from cell borders. */
 export function collectFortuneBorderInfo(
   worksheet: ExcelJS.Worksheet,
   themeColors: string[],
 ): NonNullable<NonNullable<Sheet['config']>['borderInfo']> {
   const borderInfo: NonNullable<NonNullable<Sheet['config']>['borderInfo']> = []
+  const convertBorder = createFortuneBorderConverter(themeColors)
   // Coordinates come from the callback numbers; Cell.row/col are strings.
   worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
     row.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
-      const borders = cell.border as ExcelBordersShape | undefined
-      if (!borders) return
-      const l = toFortuneBorderSide(borders.left, themeColors)
-      const r = toFortuneBorderSide(borders.right, themeColors)
-      const t = toFortuneBorderSide(borders.top, themeColors)
-      const b = toFortuneBorderSide(borders.bottom, themeColors)
-      if (!l && !r && !t && !b) return
-      borderInfo.push({
-        rangeType: 'cell',
-        value: {
-          row_index: rowNumber - 1,
-          col_index: columnNumber - 1,
-          l,
-          r,
-          t,
-          b,
-        },
-      })
+      const entry = convertBorder(
+        cell.border as ExcelBordersShape | undefined,
+        rowNumber - 1,
+        columnNumber - 1,
+      )
+      if (entry) borderInfo.push(entry)
     })
   })
   return borderInfo

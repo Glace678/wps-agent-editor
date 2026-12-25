@@ -1,12 +1,20 @@
 import { useEffect } from 'react'
-import { MuPdfWorkerClient } from '../pdf/mupdf-client'
+import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import type { RenderedPage } from './PdfViewer'
 
+// Retain up to 20 rendered page bitmaps in LRU order so scrolling back and
+// forth or toggling Single/Two-page layout serves cached pages in 0ms.
+const MAX_RENDERED_PAGES = 20
+// Debounce re-rasterization during continuous Ctrl+Wheel zoom / sidebar drag
+// resize while CSS smoothly scales the existing crisp 2x bitmap at 60fps.
+const WIDTH_CHANGE_DEBOUNCE_MS = 100
+
 interface PdfVisibleRendersOptions {
   clientRef: React.MutableRefObject<MuPdfWorkerClient | null>
   pages: PdfPageInfo[]
+  visiblePages?: number[]
   renderTargets: number[]
   renderTargetsRef: React.MutableRefObject<Set<number>>
   prevRenderConfigRef: React.MutableRefObject<{
@@ -29,8 +37,24 @@ interface PdfVisibleRendersOptions {
   renderDispatchTick: number
 }
 
+function evictRenderedLru(
+  renderedPages: Map<number, RenderedPage>,
+  protectedTargets: Set<number>,
+): boolean {
+  let changed = false
+  if (renderedPages.size <= MAX_RENDERED_PAGES) return false
+  for (const [index, rendered] of renderedPages) {
+    if (renderedPages.size <= MAX_RENDERED_PAGES) break
+    if (protectedTargets.has(index)) continue
+    scheduleBlobUrlRevoke(rendered.url)
+    renderedPages.delete(index)
+    changed = true
+  }
+  return changed
+}
+
 export function usePdfVisibleRenders({
-    clientRef, pages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
+    clientRef, pages, visiblePages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
     renderEpochRef, inFlightRendersRef, renderedPagesRef, setRenderRevision, devicePixelRatio,
     forcedRerenderRef, renderSequenceRef, renderDispatchTick
 }: PdfVisibleRendersOptions) {
@@ -49,125 +73,145 @@ export function usePdfVisibleRenders({
       return
     }
     const targets = new Set(renderTargets)
+    const visibleSet = new Set(visiblePages && visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
     // Live target set consulted when renders resolve; the closure `targets`
     // above is stale by then (F8).
     renderTargetsRef.current = targets
 
-    // Only a real change of the document-level render inputs invalidates
-    // in-flight renders. Scrolling (targetsKey) used to bump the epoch too,
-    // discarding renders of pages that stayed visible and re-requesting
-    // them (F8). A forced-page tick also reuses the current epoch.
     const targetsKey = renderTargets.join(',')
     const previousConfig = prevRenderConfigRef.current
-    const configChanged =
-      previousConfig.client !== client
-      || previousConfig.devicePixelRatio !== devicePixelRatio
-      || previousConfig.displayWidth !== displayWidth
-      || previousConfig.rotation !== rotation
-      || previousConfig.pagesLength !== pages.length
-    prevRenderConfigRef.current = {
-      client,
-      devicePixelRatio,
-      displayWidth,
-      rotation,
-      pagesLength: pages.length,
-      targetsKey,
-    }
-    if (configChanged) {
-      renderEpochRef.current += 1
-      // In-flight results belong to the old geometry; they resolve stale.
-      inFlightRendersRef.current.clear()
-    }
-    const epoch = renderEpochRef.current
+    const widthOnlyChange =
+      renderedPagesRef.current.size > 0
+      && forcedRerenderRef.current.size === 0
+      && previousConfig.client === client
+      && previousConfig.devicePixelRatio === devicePixelRatio
+      && previousConfig.rotation === rotation
+      && previousConfig.pagesLength === pages.length
+      && previousConfig.displayWidth > 0
+      && previousConfig.displayWidth !== displayWidth
 
-    let changed = false
-    for (const [index, rendered] of renderedPagesRef.current) {
-      if (!targets.has(index)) {
-        scheduleBlobUrlRevoke(rendered.url)
-        renderedPagesRef.current.delete(index)
-        changed = true
-      }
-    }
-    if (changed) setRenderRevision((value) => value + 1)
-
-    // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
-    // 避免提交后出现空白帧（点击外部时的闪烁）。
-    // 1K / 100% DPI 屏幕下默认 1x 栅格化发糊；使用 >=2x 超采样并严格对齐像素宽度，
-    // 避免 ±10% 旧图拉伸造成的双线性模糊。
-    const deviceScale = Math.min(Math.max(devicePixelRatio * 1.5, 2), 3)
-    const targetWidthAll = Math.max(64, Math.round(displayWidth * deviceScale))
-    const staleWidths = new Map<number, number>()
-    if (forcedRerenderRef.current.size > 0) {
-      for (const pageIndex of forcedRerenderRef.current) {
-        staleWidths.set(pageIndex, targetWidthAll)
-      }
-      forcedRerenderRef.current.clear()
-    }
-
-    for (const pageIndex of renderTargets) {
-      const forced = staleWidths.has(pageIndex)
-      const requiredWidth = targetWidthAll
-      const currentRendered = renderedPagesRef.current.get(pageIndex)
-      if (
-        !forced
-        && currentRendered
-        && currentRendered.rotation === rotation
-        && currentRendered.deviceScale === deviceScale
-        && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
-      ) continue
-
-      // F8: de-duplicate in-flight requests. Every scroll tick re-runs this
-      // effect; without this gate pages already rendering were requested a
-      // second time. The sequence makes stale responses (older request
-      // resolving after a newer one) drop instead of overwriting a fresh
-      // bitmap.
-      const inFlight = inFlightRendersRef.current.get(pageIndex)
-      if (
-        !forced
-        && inFlight
-        && inFlight.width === requiredWidth
-        && inFlight.rotation === rotation
-      ) continue
-      const sequence = inFlight?.sequence !== undefined
-        ? inFlight.sequence + 1
-        : (renderSequenceRef.current.get(pageIndex) ?? 0) + 1
-      renderSequenceRef.current.set(pageIndex, sequence)
-      inFlightRendersRef.current.set(pageIndex, {
-        width: requiredWidth,
+    const dispatch = () => {
+      if (clientRef.current !== client) return
+      const currentPrev = prevRenderConfigRef.current
+      const configChanged =
+        currentPrev.client !== client
+        || currentPrev.devicePixelRatio !== devicePixelRatio
+        || currentPrev.displayWidth !== displayWidth
+        || currentPrev.rotation !== rotation
+        || currentPrev.pagesLength !== pages.length
+      prevRenderConfigRef.current = {
+        client,
+        devicePixelRatio,
+        displayWidth,
         rotation,
-        sequence,
-      })
-      // The success and failure paths must agree on ownership. In particular
-      // an unmounted worker cannot report an error for the replacement view.
-      const ownsRequest = () => clientRef.current === client
-        && renderEpochRef.current === epoch
-        && inFlightRendersRef.current.get(pageIndex)?.sequence === sequence
-      void client.render(pageIndex, requiredWidth, rotation)
-        .then((result) => {
-          if (!ownsRequest()) return
-          if (!renderTargetsRef.current.has(pageIndex)) {
+        pagesLength: pages.length,
+        targetsKey,
+      }
+      if (configChanged) {
+        renderEpochRef.current += 1
+        // In-flight results belong to the old geometry; they resolve stale.
+        inFlightRendersRef.current.clear()
+      }
+      const epoch = renderEpochRef.current
+
+      // Touch active target pages in LRU order and only evict beyond MAX_RENDERED_PAGES.
+      for (const pageIndex of renderTargets) {
+        const hit = renderedPagesRef.current.get(pageIndex)
+        if (hit) {
+          renderedPagesRef.current.delete(pageIndex)
+          renderedPagesRef.current.set(pageIndex, hit)
+        }
+      }
+      if (evictRenderedLru(renderedPagesRef.current, targets)) {
+        setRenderRevision((value) => value + 1)
+      }
+
+      // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
+      // 避免提交后出现空白帧（点击外部时的闪烁）。
+      // 1K / 100% DPI 屏幕下默认 1x 栅格化发糊；使用 >=2x 超采样并严格对齐像素宽度，
+      // 避免 ±10% 旧图拉伸造成的双线性模糊。
+      const deviceScale = Math.min(Math.max(devicePixelRatio * 1.5, 2), 3)
+      const targetWidthAll = Math.max(64, Math.round(displayWidth * deviceScale))
+      const staleWidths = new Map<number, number>()
+      if (forcedRerenderRef.current.size > 0) {
+        for (const pageIndex of forcedRerenderRef.current) {
+          staleWidths.set(pageIndex, targetWidthAll)
+        }
+        forcedRerenderRef.current.clear()
+      }
+
+      for (const pageIndex of renderTargets) {
+        const forced = staleWidths.has(pageIndex)
+        const requiredWidth = targetWidthAll
+        const currentRendered = renderedPagesRef.current.get(pageIndex)
+        if (
+          !forced
+          && currentRendered
+          && currentRendered.rotation === rotation
+          && currentRendered.deviceScale === deviceScale
+          && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
+        ) continue
+
+        // F8: de-duplicate in-flight requests. Every scroll tick re-runs this
+        // effect; without this gate pages already rendering were requested a
+        // second time. The sequence makes stale responses (older request
+        // resolving after a newer one) drop instead of overwriting a fresh
+        // bitmap.
+        const inFlight = inFlightRendersRef.current.get(pageIndex)
+        if (
+          !forced
+          && inFlight
+          && inFlight.width === requiredWidth
+          && inFlight.rotation === rotation
+        ) continue
+        const sequence = inFlight?.sequence !== undefined
+          ? inFlight.sequence + 1
+          : (renderSequenceRef.current.get(pageIndex) ?? 0) + 1
+        renderSequenceRef.current.set(pageIndex, sequence)
+        inFlightRendersRef.current.set(pageIndex, {
+          width: requiredWidth,
+          rotation,
+          sequence,
+        })
+        const priority = visibleSet.has(pageIndex) ? 'high' : 'low'
+        // The success and failure paths must agree on ownership. In particular
+        // an unmounted worker cannot report an error for the replacement view.
+        const ownsRequest = () => clientRef.current === client
+          && renderEpochRef.current === epoch
+          && inFlightRendersRef.current.get(pageIndex)?.sequence === sequence
+        void client.render(pageIndex, requiredWidth, rotation, { priority, epoch })
+          .then((result) => {
+            if (!ownsRequest()) return
             inFlightRendersRef.current.delete(pageIndex)
-            return
-          }
-          inFlightRendersRef.current.delete(pageIndex)
-          const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-          const previous = renderedPagesRef.current.get(pageIndex)
-          renderedPagesRef.current.set(pageIndex, {
-            url,
-            targetWidth: requiredWidth,
-            rotation,
-            deviceScale,
+            if (!renderTargetsRef.current.has(pageIndex)) return
+            const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
+            const previous = renderedPagesRef.current.get(pageIndex)
+            if (previous) renderedPagesRef.current.delete(pageIndex)
+            renderedPagesRef.current.set(pageIndex, {
+              url,
+              targetWidth: requiredWidth,
+              rotation,
+              deviceScale,
+            })
+            if (previous) scheduleBlobUrlRevoke(previous.url)
+            evictRenderedLru(renderedPagesRef.current, renderTargetsRef.current)
+            setRenderRevision((value) => value + 1)
           })
-          if (previous) scheduleBlobUrlRevoke(previous.url)
-          setRenderRevision((value) => value + 1)
-        })
-        .catch((cause) => {
-          if (!ownsRequest()) return
-          inFlightRendersRef.current.delete(pageIndex)
-          if (renderTargetsRef.current.has(pageIndex)) {
-            console.error('[PdfViewer] page render failed:', pageIndex + 1, cause)
-          }
-        })
+          .catch((cause) => {
+            if (!ownsRequest()) return
+            inFlightRendersRef.current.delete(pageIndex)
+            if (cause instanceof MuPdfClientError && cause.code === 'render-superseded') return
+            if (renderTargetsRef.current.has(pageIndex)) {
+              console.error('[PdfViewer] page render failed:', pageIndex + 1, cause)
+            }
+          })
+      }
     }
-  }, [devicePixelRatio, displayWidth, pages.length, renderDispatchTick, renderTargets, rotation])
+
+    if (widthOnlyChange) {
+      const timer = window.setTimeout(dispatch, WIDTH_CHANGE_DEBOUNCE_MS)
+      return () => window.clearTimeout(timer)
+    }
+    dispatch()
+  }, [devicePixelRatio, displayWidth, pages.length, renderDispatchTick, renderTargets, rotation, visiblePages])
 }

@@ -1,15 +1,20 @@
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi, isTauriAvailable } from '@/platform'
-import { lazy, Suspense, useEffect, useState, useCallback } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Key, PanelRightClose, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useAgentStore } from '@/stores/agent.store'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
+import {
+  getCachedProviderCatalog,
+  invalidateProviderCatalog,
+  loadProviderCatalog,
+} from '@/lib/provider-catalog-cache'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
@@ -17,15 +22,15 @@ import {
 import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
-import { CollaborationChat } from './CollaborationChat'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 import type { ConversationMessage } from '@/types/generated'
 
-// Settings are not part of the first workspace paint. Only their own overlay suspends.
+// Settings and multi-agent collaboration UI are not part of the first workspace paint.
 const AgentConfigDialog = lazy(() => import('./AgentConfigDialog').then((m) => ({ default: m.AgentConfigDialog })))
 const ProviderSettings = lazy(() => import('./ProviderSettings').then((m) => ({ default: m.ProviderSettings })))
 const CollaborationConfigDialog = lazy(() => import('./CollaborationConfigDialog').then((m) => ({ default: m.CollaborationConfigDialog })))
+const CollaborationChat = lazy(() => import('./CollaborationChat').then((m) => ({ default: m.CollaborationChat })))
 
 const emptyEvents: AgentCollaborationEvent[] = []
 let codexAutoImportStarted = false
@@ -52,8 +57,10 @@ interface AgentSidebarProps {
 export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const { language, t } = useTranslation()
   const [collaborationMode, setCollaborationMode] = useState<CollaborationMode | null>(null)
+  const collaborationModeRef = useRef<CollaborationMode | null>(null)
+  collaborationModeRef.current = collaborationMode
   const {
-    setAgents, setActiveAgentId, addMessage, appendAssistantStream, completeAssistantStream, settleStreamingMessages,
+    setAgents, setActiveAgentId, addMessage, appendAssistantStreamBatch, completeAssistantStream, settleStreamingMessages,
     setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
@@ -76,9 +83,46 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const [showProviderSettings, setShowProviderSettings] = useState(false)
   const [resumeAgentConfig, setResumeAgentConfig] = useState(false)
   const [showCollaborationConfig, setShowCollaborationConfig] = useState(false)
-  const [providers, setProviders] = useState<ProviderDefinition[]>([])
+  const [providers, setProviders] = useState<ProviderDefinition[]>(() => getCachedProviderCatalog() ?? [])
+  const pendingStreamDeltasRef = useRef<Map<string, {
+    agentId: string
+    streamKey: string
+    runId: string
+    content: string
+  }>>(new Map())
+  const streamFlushRafRef = useRef<number | null>(null)
+  const conversationsLoadedRef = useRef(false)
+
+  const flushPendingStreamDeltas = useCallback(() => {
+    if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamFlushRafRef.current)
+    }
+    streamFlushRafRef.current = null
+    if (pendingStreamDeltasRef.current.size === 0) return
+    const batch = [...pendingStreamDeltasRef.current.values()]
+    pendingStreamDeltasRef.current.clear()
+    appendAssistantStreamBatch(batch)
+  }, [appendAssistantStreamBatch])
+
+  useEffect(() => () => {
+    if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamFlushRafRef.current)
+      streamFlushRafRef.current = null
+    }
+    pendingStreamDeltasRef.current.clear()
+  }, [])
+
+  const ensureProvidersLoaded = useCallback((force = false) => {
+    if (!isTauriAvailable()) return
+    void loadProviderCatalog({ force }).then((list) => {
+      setProviders(list)
+    }).catch(() => {
+      // Keep previously loaded providers on transient IPC failures.
+    })
+  }, [])
 
   const refreshConversations = useCallback(async () => {
+    conversationsLoadedRef.current = true
     const summaries = await desktopApi.agents.conversations.list()
     setConversationSummaries(summaries)
     return summaries
@@ -95,6 +139,24 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setIsImportingCodex(false)
     }
   }, [refreshConversations, setCodexImportResult, setIsImportingCodex])
+
+  const triggerAutoCodexImport = useCallback(() => {
+    if (!isTauriAvailable() || codexAutoImportStarted) return
+    codexAutoImportStarted = true
+    void handleImportCodex().catch((error) => {
+      console.error('[AgentSidebar] Automatic Codex import failed:', error)
+    })
+  }, [handleImportCodex])
+
+  const handleOpenHistory = useCallback(() => {
+    if (!isTauriAvailable()) return
+    if (!conversationsLoadedRef.current) {
+      void refreshConversations().catch((error) => {
+        console.error('[AgentSidebar] Failed to load conversations:', error)
+      })
+    }
+    triggerAutoCodexImport()
+  }, [refreshConversations, triggerAutoCodexImport])
 
   const persistConversation = useCallback(async (
     conversationId: string,
@@ -119,34 +181,80 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     return () => { cancelled = true }
   }, [language, setAgents])
 
+  // Defer conversation list until after initial shell paint (or immediately when
+  // the user opens Chat History). Codex disk import runs strictly on demand when
+  // Chat History is opened (or triggered manually), avoiding idle disk scans.
   useEffect(() => {
     if (!isTauriAvailable()) return
     let cancelled = false
-    void refreshConversations().catch((error) => {
-      if (!cancelled) console.error('[AgentSidebar] Failed to load conversations:', error)
-    })
-    if (!codexAutoImportStarted) {
-      codexAutoImportStarted = true
-      void handleImportCodex().catch((error) => {
-        if (!cancelled) console.error('[AgentSidebar] Automatic Codex import failed:', error)
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+
+    let listIdleId: number | null = null
+    let listTimer: number | null = null
+    const runList = () => {
+      if (cancelled || conversationsLoadedRef.current) return
+      void refreshConversations().catch((error) => {
+        if (!cancelled) console.error('[AgentSidebar] Failed to load conversations:', error)
       })
     }
-    return () => { cancelled = true }
-  }, [handleImportCodex, refreshConversations])
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      listIdleId = idleWindow.requestIdleCallback(runList, { timeout: 1500 })
+    } else {
+      listTimer = window.setTimeout(runList, 400)
+    }
 
+    return () => {
+      cancelled = true
+      if (listIdleId !== null) idleWindow.cancelIdleCallback?.(listIdleId)
+      if (listTimer !== null) window.clearTimeout(listTimer)
+    }
+  }, [refreshConversations])
+
+  // Defer the full 5,485-model provider catalog IPC off the cold-start critical
+  // path; load lazily on idle or immediately when collaboration/dialogs need it.
   useEffect(() => {
     if (!isTauriAvailable()) return
     let cancelled = false
-    void desktopApi.providers.list().then((list) => {
-      if (!cancelled) setProviders(list)
-    }).catch(() => {
-      if (!cancelled) setProviders([])
-    })
-    return () => { cancelled = true }
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    const load = () => {
+      if (cancelled) return
+      void loadProviderCatalog().then((list) => {
+        if (!cancelled) setProviders(list)
+      }).catch(() => {
+        if (!cancelled) setProviders([])
+      })
+    }
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const id = idleWindow.requestIdleCallback(load, { timeout: 3500 })
+      return () => {
+        cancelled = true
+        idleWindow.cancelIdleCallback?.(id)
+      }
+    }
+    const timer = window.setTimeout(load, 2500)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [])
 
+  useEffect(() => {
+    if (showCollaborationConfig || collaborationMode) {
+      ensureProvidersLoaded()
+    }
+  }, [collaborationMode, ensureProvidersLoaded, showCollaborationConfig])
+
   const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
-    addCollaborationEvent(event)
+    // Skip storing collaboration timeline frames during single-agent chats.
+    if (collaborationModeRef.current !== null) {
+      addCollaborationEvent(event)
+    }
     if (event.type === 'agent-stream' && event.agentId && event.content) {
       // wps_06 E1: key per invocation so concurrent delegations to the same
       // peer do not interleave into one bubble. operationId form:
@@ -155,9 +263,27 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const streamKey = parts && parts.length >= 3 && parts[2]
         ? `inv:${parts[1]}:${parts[2]}`
         : event.runId
-      appendAssistantStream(event.agentId, streamKey, event.runId, event.content)
+      const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
+      const existing = pendingStreamDeltasRef.current.get(bucketKey)
+      if (existing) {
+        existing.content += event.content
+      } else {
+        pendingStreamDeltasRef.current.set(bucketKey, {
+          agentId: event.agentId,
+          streamKey,
+          runId: event.runId,
+          content: event.content,
+        })
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        if (streamFlushRafRef.current === null) {
+          streamFlushRafRef.current = requestAnimationFrame(flushPendingStreamDeltas)
+        }
+      } else {
+        flushPendingStreamDeltas()
+      }
     }
-  }, [addCollaborationEvent, appendAssistantStream])
+  }, [addCollaborationEvent, flushPendingStreamDeltas])
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
@@ -234,12 +360,19 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
 
     try {
-      await persistConversation(conversationId, history)
+      // Overlap initial user-turn disk write with the model request to cut TTFT,
+      // awaiting it before writing the completed turn so disk ordering holds.
+      const initialPersist = persistConversation(conversationId, history).catch((persistError) => {
+        console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
+      })
       const turn = await resolveTurn()
+      flushPendingStreamDeltas()
       if (useAgentStore.getState().isStopping) {
+        await initialPersist
         setTaskStatus(t('codeEditor.stopDebug'))
       } else if (turn) {
         completeAssistantStream(activeAgentId, runId, turn.message)
+        await initialPersist
         await persistConversation(conversationId, [...history, turn.message])
         if (turn.failed) {
           setTaskStatus(t('agentUi.failed'))
@@ -248,6 +381,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         } else {
           setTaskStatus(t('agentUi.completed'))
         }
+      } else {
+        await initialPersist
       }
     } catch (err) {
       console.error('[AgentSidebar] chat send failed:', err)
@@ -257,6 +392,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         setTaskStatus(t('agentUi.failed'))
       }
     } finally {
+      flushPendingStreamDeltas()
       documentBridge.endRun(runId)
       // wps_06 A4: settle any streaming placeholder the result paths did
       // not — user stop and the outer catch used to leave it spinning.
@@ -266,7 +402,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
     if (!activeAgentId || isRunning) return
@@ -301,6 +437,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setActiveRunId(runId)
     setIsStopping(false)
     clearCollaborationEvents()
+    collaborationModeRef.current = mode
     setCollaborationMode(mode)
     setTaskStatus(t('agentUi.collaborating'))
 
@@ -313,6 +450,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         mode,
         onEvent: handleAgentEvent,
       })
+      flushPendingStreamDeltas()
       if (!Array.isArray(results)) {
         setTaskStatus(useAgentStore.getState().isStopping
           ? t('codeEditor.stopDebug')
@@ -343,6 +481,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         ? t('codeEditor.stopDebug')
         : t('agentUi.collaborationFailed', { error: t('agentUi.requestFailedGeneric') }))
     } finally {
+      flushPendingStreamDeltas()
       documentBridge.endRun(runId)
       // wps_06 A4: agents missing from the results (cancelled, failed, or
       // never reached) keep their streaming bubble until this safety net.
@@ -352,9 +491,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [clearCollaborationEvents, completeAssistantStream, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [clearCollaborationEvents, completeAssistantStream, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleCloseCollaboration = useCallback(() => {
+    collaborationModeRef.current = null
     setCollaborationMode(null)
     clearCollaborationEvents()
     setTaskStatus('')
@@ -418,9 +558,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [activeAgent, handleSaveAgent])
 
   return (
-    <TooltipProvider delayDuration={350}>
-      <aside className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-sidebar">
-        {collaborationMode ? (
+    <aside className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-sidebar">
+      {collaborationMode ? (
+        <Suspense fallback={<div className="flex flex-1" />}>
           <CollaborationChat
             events={collaborationEvents}
             agents={agents}
@@ -431,7 +571,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             onStop={handleStop}
             onClose={handleCloseCollaboration}
           />
-        ) : (
+        </Suspense>
+      ) : (
         <>
         {/* Top Header Bar */}
         <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-border/50 bg-background/40 px-2.5 backdrop-blur-xs">
@@ -533,6 +674,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           onNewConversation={handleNewConversation}
           onImportCodex={handleImportCodex}
           onLoadConversation={handleLoadConversation}
+          onOpenHistory={handleOpenHistory}
           beforeComposer={(
             <TaskStatus status={taskStatus} isRunning={isRunning} />
           )}
@@ -557,6 +699,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         {showProviderSettings && (
           <ProviderSettings onClose={() => {
             setShowProviderSettings(false)
+            invalidateProviderCatalog()
+            ensureProvidersLoaded(true)
             if (resumeAgentConfig) {
               setResumeAgentConfig(false)
               setShowConfig(true)
@@ -578,6 +722,5 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         )}
         </Suspense>
       </aside>
-    </TooltipProvider>
   )
 }

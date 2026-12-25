@@ -161,6 +161,26 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       input: resolve(__dirname, 'src/renderer/index.html'),
+      output: {
+        manualChunks(id) {
+          const normalized = id.replaceAll('\\', '/')
+          if (!normalized.includes('/node_modules/')) return undefined
+          if (
+            normalized.includes('/node_modules/react/')
+            || normalized.includes('/node_modules/react-dom/')
+            || normalized.includes('/node_modules/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          if (normalized.includes('/node_modules/@radix-ui/')) {
+            return 'vendor-radix'
+          }
+          if (normalized.includes('/node_modules/lucide-react/')) {
+            return 'vendor-lucide'
+          }
+          return undefined
+        },
+      },
     },
   },
 })

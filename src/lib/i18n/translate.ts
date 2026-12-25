@@ -1,9 +1,10 @@
-import { getLanguage, translations } from './index'
-import type {
-  LanguageCode,
-  Translation,
-  TranslationKey,
-  TranslationParams,
+import { getFallbackTranslation, getLoadedTranslation } from './locale-loader'
+import {
+  getLanguage,
+  type LanguageCode,
+  type Translation,
+  type TranslationKey,
+  type TranslationParams,
 } from './types'
 
 function findTranslation(root: Translation, key: TranslationKey): string | undefined {
@@ -46,8 +47,9 @@ export function t(
       ? paramsOrLanguage
       : language ?? getLanguage()
 
-  const localized = findTranslation(translations[activeLanguage], key)
-  const fallback = findTranslation(translations.en, key)
+  const activeTranslation = getLoadedTranslation(activeLanguage)
+  const localized = activeTranslation ? findTranslation(activeTranslation, key) : undefined
+  const fallback = findTranslation(getFallbackTranslation(), key)
 
   return interpolate(localized ?? fallback ?? key, params)
 }

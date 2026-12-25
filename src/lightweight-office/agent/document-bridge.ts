@@ -2,16 +2,32 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { SuperDocInstance } from '@superdoc-dev/react'
 import type {
   AgentEditCommand,
+  DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
   DocumentOperationResult,
   DocumentPosition,
+  PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
-import { escapeHtmlText } from '../editors/notepad-tables'
+import {
+  deleteWordBlockEnhanced,
+  editWordTableEnhanced,
+  formatWordTextEnhanced,
+  insertWordContentEnhanced,
+  readWordDocument,
+  replaceWordTextEnhanced,
+} from './word-document-ops'
+import {
+  readExcelDocument,
+  setExcelCellsBatch,
+  setExcelCellValue,
+} from './excel-document-ops'
+
+export type { DocumentEditResult, PdfDocumentBridgeAdapter }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'text' | 'none'
 export interface CodeEditorAdapter {
@@ -33,6 +49,7 @@ interface BridgeState {
   superdoc: SuperDocInstance | null
   workbook: WorkbookInstance | null
   codeEditor: CodeEditorAdapter | null
+  pdfAdapter: PdfDocumentBridgeAdapter | null
   pdfText: string
   plainText: string
   revision: number
@@ -47,6 +64,7 @@ const state: BridgeState = {
   superdoc: null,
   workbook: null,
   codeEditor: null,
+  pdfAdapter: null,
   pdfText: '',
   plainText: '',
   revision: 0,
@@ -143,6 +161,7 @@ export const documentBridge = {
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
+    state.pdfAdapter = null
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
@@ -152,16 +171,38 @@ export const documentBridge = {
     state.workbook = workbook
     state.superdoc = null
     state.codeEditor = null
+    state.pdfAdapter = null
   },
 
   setPdf(text: string, filePath: string) {
+    const sameDoc = state.kind === 'pdf' && state.filePath !== null && isSamePath(state.filePath, filePath)
     changeIdentity('pdf', filePath)
     state.kind = 'pdf'
     state.filePath = filePath
     state.pdfText = text
+    if (!sameDoc) state.pdfAdapter = null
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
+  },
+
+  setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
+    if (adapter === null) {
+      if (!filePath || (state.filePath !== null && isSamePath(state.filePath, filePath))) {
+        state.pdfAdapter = null
+      }
+      return
+    }
+    const targetPath = filePath ?? state.filePath
+    if (targetPath) {
+      changeIdentity('pdf', targetPath)
+      state.kind = 'pdf'
+      state.filePath = targetPath
+      state.superdoc = null
+      state.workbook = null
+      state.codeEditor = null
+    }
+    state.pdfAdapter = adapter
   },
 
   setPlainText(text: string, filePath: string, source: 'user' | 'system' = 'user') {
@@ -172,6 +213,7 @@ export const documentBridge = {
     state.plainText = text
     state.superdoc = null
     state.workbook = null
+    state.pdfAdapter = null
     if (!sameDocument) state.codeEditor = null
     if (sameDocument && source === 'user' && !suppressUserRevision) {
       state.revision += 1
@@ -190,6 +232,7 @@ export const documentBridge = {
     state.codeEditor = editor
     state.superdoc = null
     state.workbook = null
+    state.pdfAdapter = null
     state.plainText = editor.getValue()
     notifyPlainTextListeners()
   },
@@ -211,8 +254,13 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
+    state.pdfAdapter = null
     state.pdfText = ''
     state.plainText = ''
+  },
+
+  isAgentMutating(): boolean {
+    return suppressUserRevision
   },
 
   beginRun(runId: string, filePath: string | null): void {
@@ -277,14 +325,27 @@ export const documentBridge = {
             ? result as DocumentOperationResult
             : { success: true, result } as DocumentOperationResult
           if (!normalized.success) {
+            // A partially failed batch (e.g. Edit #1 mutated, Edit #2 missed) still
+            // changed the document: advance revision, sync runRevisions, and arm echo
+            // absorption so a delayed editor update cannot trigger a false conflict.
+            if (operation.action !== 'readDocument' && normalized.changed === true) {
+              appliedMutation = true
+              state.revision += 1
+              emitDocumentEvent('revision-changed', operation, { revision: state.revision })
+              if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
+                runRevisions.set(operation.runId, state.revision)
+              }
+            }
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
           if (appliedMutation) state.revision += 1
+          const appliedPosition = positionForCommand(operation)
+            ?? (typeof normalized.offset === 'number' ? { offset: normalized.offset } : undefined)
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
-            position: positionForCommand(operation),
+            position: appliedPosition,
           })
           if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
           if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
@@ -338,7 +399,124 @@ export const documentBridge = {
   },
 }
 
+const TOOL_NAME_TO_ACTION: Record<string, AgentEditCommand['action']> = {
+  read_document: 'readDocument',
+  readDocument: 'readDocument',
+  insert_text: 'insertText',
+  insertText: 'insertText',
+  append_paragraph: 'appendParagraph',
+  appendParagraph: 'appendParagraph',
+  replace_text: 'replaceText',
+  replaceText: 'replaceText',
+  format_text: 'formatText',
+  formatText: 'formatText',
+  edit_table: 'editTable',
+  editTable: 'editTable',
+  delete_block: 'deleteBlock',
+  deleteBlock: 'deleteBlock',
+  set_cell_value: 'setCellValue',
+  setCellValue: 'setCellValue',
+  set_cells: 'setCells',
+  setCells: 'setCells',
+  insert_code_text: 'insertCodeText',
+  insertCodeText: 'insertCodeText',
+  replace_code_range: 'replaceCodeRange',
+  replaceCodeRange: 'replaceCodeRange',
+  delete_code_range: 'deleteCodeRange',
+  deleteCodeRange: 'deleteCodeRange',
+}
+
+function normalizeBatchSubCommand(raw: Record<string, unknown>, parent: AgentEditCommand): AgentEditCommand | null {
+  const toolOrAction = typeof raw.action === 'string'
+    ? raw.action
+    : typeof raw.tool === 'string'
+      ? raw.tool
+      : ''
+  const action = TOOL_NAME_TO_ACTION[toolOrAction]
+  if (!action) return null
+  const payload = raw.args && typeof raw.args === 'object' && !Array.isArray(raw.args)
+    ? raw.args as Record<string, unknown>
+    : raw
+  return {
+    ...payload,
+    action,
+    operationId: parent.operationId,
+    runId: parent.runId,
+    agentId: parent.agentId,
+    agentName: parent.agentName,
+  } as AgentEditCommand
+}
+
+async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOperationResult> {
+  const items = Array.isArray(command.edits) ? command.edits : []
+  if (items.length === 0) {
+    return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
+  }
+  const results: Array<Record<string, unknown>> = []
+  let anyChanged = false
+  let appliedCount = 0
+  let lastOffset: number | undefined
+
+  for (let i = 0; i < items.length; i++) {
+    const rawItem = items[i]
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return {
+        success: false,
+        changed: anyChanged,
+        appliedCount,
+        failedIndex: i,
+        error: `Edit #${i + 1} must be an object`,
+        results,
+      }
+    }
+    const sub = normalizeBatchSubCommand(rawItem, command)
+    if (!sub || sub.action === 'batchEdits') {
+      return {
+        success: false,
+        changed: anyChanged,
+        appliedCount,
+        failedIndex: i,
+        error: `Edit #${i + 1} has unsupported action`,
+        results,
+      }
+    }
+    const res = await executeVisibleCommand(sub)
+    const normalized = (res && typeof res === 'object')
+      ? res as DocumentOperationResult
+      : { success: true, result: res } as DocumentOperationResult
+    results.push({ index: i, action: sub.action, ...normalized })
+    if (!normalized.success) {
+      return {
+        success: false,
+        changed: anyChanged,
+        appliedCount,
+        failedIndex: i,
+        error: normalized.error ?? `Edit #${i + 1} failed`,
+        results,
+      }
+    }
+    if (normalized.changed !== false && sub.action !== 'readDocument') {
+      anyChanged = true
+      appliedCount += 1
+    }
+    if (typeof normalized.offset === 'number') {
+      lastOffset = normalized.offset
+    }
+  }
+
+  return {
+    success: true,
+    changed: anyChanged,
+    appliedCount,
+    offset: lastOffset,
+    results,
+  }
+}
+
 async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown> {
+  if (command.action === 'batchEdits') {
+    return executeBatchEdits(command)
+  }
   if (command.action === 'insertCodeText' || command.action === 'replaceCodeRange' || command.action === 'deleteCodeRange') {
     return executeCodeCommand(command)
   }
@@ -351,13 +529,21 @@ async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown
   switch (command.action) {
     case 'insertText':
     case 'appendParagraph':
-      return insertWordText(command.text || '', command.action === 'appendParagraph')
+      return insertDocumentText(command)
     case 'replaceText':
-      return replaceWordText(command.search || '', command.replace || '', command.all)
+      return replaceDocumentText(command)
     case 'readDocument':
-      return readDocument()
+      return readDocument(command)
+    case 'formatText':
+      return formatDocumentText(command)
+    case 'editTable':
+      return editDocumentTable(command)
+    case 'deleteBlock':
+      return deleteDocumentBlock(command)
     case 'setCellValue':
-      return setCell(command.row ?? 0, command.col ?? 0, command.value ?? command.text ?? '')
+      return setCell(command)
+    case 'setCells':
+      return setCells(command)
     default:
       return { success: false, error: `Unknown action: ${command.action}` }
   }
@@ -496,92 +682,125 @@ function executeCodeReplaceSearch(command: AgentEditCommand): DocumentOperationR
   return { success: true, changed: true, replaced: matches.length, content: state.plainText }
 }
 
-async function insertWordText(text: string, append: boolean): Promise<unknown> {
+async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
+  const text = command.text || ''
+  const append = command.action === 'appendParagraph'
+  const position = append ? 'end' : (command.position ?? 'cursor')
+
   if (state.kind === 'text') {
     const before = state.plainText
-    state.plainText = append
-      ? `${before}${before.endsWith('\n') || !before ? '' : '\n'}${text}`
-      : `${before}${text}`
+    if (position === 'start') {
+      state.plainText = `${text}${before.startsWith('\n') || !before || !text ? '' : '\n'}${before}`
+    } else if (append) {
+      state.plainText = `${before}${before.endsWith('\n') || !before ? '' : '\n'}${text}`
+    } else {
+      state.plainText = `${before}${text}`
+    }
     if (state.plainText !== before) notifyPlainTextListeners()
     return { success: true, kind: 'text', content: state.plainText, changed: state.plainText !== before }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  if (!editor) return { success: false, error: 'Word editor not ready' }
-  try {
-    // Agent text is model output and may contain HTML metacharacters, and
-    // SuperDoc parses insertContent as HTML. Escape before inserting, and keep
-    // newlines as separate paragraphs so multi-line replies stay readable.
-    const paragraphs = text
-      .split(/\r?\n/)
-      .map((line) => `<p>${escapeHtmlText(line)}</p>`)
-      .join('')
-    if (append) editor.commands.insertContentAt(editor.state.doc.content.size, paragraphs)
-    else editor.commands.insertContent(paragraphs)
-    return { success: true }
-  } catch (error) {
-    return { success: false, error: String(error) }
+  if (state.kind === 'pdf') {
+    if (state.pdfAdapter?.insertText) {
+      return await state.pdfAdapter.insertText(text, position)
+    }
+    return { success: false, changed: false, error: 'PDF text insertion is not available for this document' }
   }
+
+  if (state.kind === 'excel') {
+    return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
+  }
+
+  const editor = state.superdoc?.activeEditor as any
+  return insertWordContentEnhanced(editor, command)
 }
 
-async function replaceWordText(search: string, replace: string, all?: boolean): Promise<unknown> {
+async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> {
+  const search = command.search || ''
+  const replace = command.replace || ''
+  const all = command.all
   if (!search) return { success: false, error: 'Empty search' }
+
   if (state.kind === 'text') {
     const before = state.plainText
     state.plainText = all ? before.split(search).join(replace) : before.replace(search, () => replace)
     const changed = before !== state.plainText
     if (changed) notifyPlainTextListeners()
+    if (!changed) {
+      return { success: false, kind: 'text', replaced: 0, changed: false, error: 'MATCH_NOT_FOUND' }
+    }
     return { success: true, kind: 'text', replaced: search, changed, content: state.plainText }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  if (!editor?.state?.doc || !editor?.view) return { success: false, error: 'Word editor not ready' }
-  const matches: Array<{ from: number; to: number }> = []
-  editor.state.doc.descendants((node: any, pos: number) => {
-    if (!node.isText || typeof node.text !== 'string') return
-    let offset = 0
-    while (offset < node.text.length) {
-      const index = node.text.indexOf(search, offset)
-      if (index < 0) break
-      matches.push({ from: pos + index, to: pos + index + search.length })
-      if (!all) break
-      offset = index + Math.max(1, search.length)
+  if (state.kind === 'pdf') {
+    if (state.pdfAdapter?.replaceText) {
+      return await state.pdfAdapter.replaceText(search, replace, all)
     }
-  })
-  if (matches.length === 0) return { success: true, replaced: 0, changed: false }
-  if (!all && matches.length > 1) matches.splice(1)
-  const transaction = editor.state.tr
-  for (const match of [...matches].reverse()) {
-    transaction.insertText(replace, match.from, match.to)
+    return { success: false, changed: false, error: 'PDF text replacement is not available for this document' }
   }
-  editor.view.dispatch(transaction)
-  return { success: true, replaced: matches.length, changed: true }
+
+  if (state.kind === 'excel') {
+    return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
+  }
+
+  const editor = state.superdoc?.activeEditor as any
+  return replaceWordTextEnhanced(editor, command)
 }
 
-async function readDocument(): Promise<unknown> {
+function formatDocumentText(command: AgentEditCommand): unknown {
+  if (state.kind !== 'word') {
+    return { success: false, changed: false, error: 'format_text is only supported for Word documents' }
+  }
+  const editor = state.superdoc?.activeEditor as any
+  return formatWordTextEnhanced(editor, command)
+}
+
+function editDocumentTable(command: AgentEditCommand): unknown {
+  if (state.kind !== 'word') {
+    return { success: false, changed: false, error: 'edit_table is only supported for Word documents' }
+  }
+  const editor = state.superdoc?.activeEditor as any
+  return editWordTableEnhanced(editor, command)
+}
+
+function deleteDocumentBlock(command: AgentEditCommand): unknown {
+  if (state.kind !== 'word') {
+    return { success: false, changed: false, error: 'delete_block is only supported for Word documents' }
+  }
+  const editor = state.superdoc?.activeEditor as any
+  return deleteWordBlockEnhanced(editor, command)
+}
+
+async function readDocument(command: AgentEditCommand = { action: 'readDocument' }): Promise<unknown> {
   if (state.codeEditor) return { success: true, content: state.codeEditor.getValue() }
 
-  // Snapshot the active document identity up front. The import / file read /
-  // mammoth parse below are async; if the user switches documents while they are
-  // in flight we must discard the result instead of reading back a mix of the
-  // old and new document (cross-document leak / wrong sync).
+  // Snapshot the active document identity up front. Async reads (mammoth / PDF
+  // adapter) must discard stale results if the user switched tabs in flight.
   const snapshot = {
     kind: state.kind,
     filePath: state.filePath,
     superdoc: state.superdoc,
     workbook: state.workbook,
+    pdfAdapter: state.pdfAdapter,
     revision: state.revision,
   }
   const identityStale = () =>
     state.kind !== snapshot.kind ||
     state.filePath !== snapshot.filePath ||
     state.superdoc !== snapshot.superdoc ||
-    state.workbook !== snapshot.workbook
+    state.workbook !== snapshot.workbook ||
+    state.pdfAdapter !== snapshot.pdfAdapter
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const doc = (snapshot.superdoc?.activeEditor as any)?.state?.doc
+    const editor = snapshot.superdoc?.activeEditor as any
     // Live content is authoritative, even when empty or the disk file moved.
-    if (doc) return { success: true, content: doc.textContent ?? '' }
+    if (editor?.state?.doc) {
+      return readWordDocument(editor, {
+        startBlock: command.startBlock,
+        endBlock: command.endBlock,
+        search: command.search,
+      })
+    }
     const { default: mammoth } = await import('mammoth')
     const arrayBuffer = await readFileBuffer(snapshot.filePath)
     const result = await mammoth.extractRawText({ arrayBuffer })
@@ -591,18 +810,36 @@ async function readDocument(): Promise<unknown> {
     return { success: true, content: result.value }
   }
   if (state.kind === 'excel' && state.workbook) {
-    const sheet = state.workbook.getSheet()
-    const lines: string[] = []
-    for (const cell of sheet?.celldata || []) lines.push(`${cell.r},${cell.c}: ${cell.v?.m ?? cell.v?.v ?? ''}`)
-    return { success: true, content: lines.join('\n') }
+    return readExcelDocument(state.workbook, {
+      sheet: command.sheet,
+      maxRows: command.maxRows,
+      search: command.search,
+    })
   }
-  if (state.kind === 'pdf') return { success: true, content: state.pdfText }
+  if (snapshot.kind === 'pdf') {
+    if (snapshot.pdfAdapter) {
+      const content = await snapshot.pdfAdapter.readDocument({
+        startPage: command.startPage,
+        endPage: command.endPage,
+        search: command.search,
+      })
+      if (identityStale()) {
+        return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+      }
+      return { success: true, content }
+    }
+    return { success: true, content: state.pdfText }
+  }
   if (state.kind === 'text') return { success: true, content: state.plainText }
   return { success: false, error: 'No document open' }
 }
 
-function setCell(row: number, col: number, value: string): unknown {
+function setCell(command: AgentEditCommand): unknown {
   if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
-  state.workbook.setCellValue(row, col, value)
-  return { success: true, row, col, value }
+  return setExcelCellValue(state.workbook, command)
+}
+
+function setCells(command: AgentEditCommand): unknown {
+  if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
+  return setExcelCellsBatch(state.workbook, command)
 }

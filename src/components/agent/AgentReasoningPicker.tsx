@@ -1,8 +1,8 @@
-import { desktopApi } from '@/platform'
 import { useEffect, useMemo, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Check, ChevronDown, Loader2 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { getCachedProvider, loadProviderById } from '@/lib/provider-catalog-cache'
 import {
   normalizeAgentReasoningSelection,
   normalizeReasoningForProfile,
@@ -37,7 +37,10 @@ export function AgentReasoningPicker({
   onSelect,
 }: AgentReasoningPickerProps) {
   const { language, t } = useTranslation()
-  const [profile, setProfile] = useState<AgentReasoningProfile | null>(null)
+  const [profile, setProfile] = useState<AgentReasoningProfile | null>(() => {
+    const cached = getCachedProvider(providerId)
+    return cached ? resolveAgentReasoningProfile(cached, model) : null
+  })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const configuredSelection = normalizeAgentReasoningSelection(value)
@@ -47,9 +50,11 @@ export function AgentReasoningPicker({
 
   useEffect(() => {
     let cancelled = false
-    setProfile(null)
+    const cached = getCachedProvider(providerId)
+    setProfile(cached ? resolveAgentReasoningProfile(cached, model) : null)
     setError(null)
-    void desktopApi.providers.get(providerId).then((provider) => {
+    if (cached) return () => { cancelled = true }
+    void loadProviderById(providerId).then((provider) => {
       if (!cancelled) setProfile(resolveAgentReasoningProfile(provider, model))
     }).catch(() => {
       if (!cancelled) setProfile({

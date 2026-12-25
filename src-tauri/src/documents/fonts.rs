@@ -1,14 +1,19 @@
 use crate::error::{AppError, AppResult};
+use crate::files::path_key;
 use fontdb::{Language, Source};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
-    io::Read,
-    sync::OnceLock,
+    collections::{BTreeMap, HashMap, VecDeque},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FONT_CACHE_ENTRIES: usize = 8;
+const MAX_FONT_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -47,6 +52,49 @@ struct CachedFontFace {
 struct FontCatalog {
     faces: Vec<CachedFontFace>,
     by_id: HashMap<String, CachedFontFace>,
+}
+
+#[derive(Default)]
+struct FontBytesCache {
+    entries: VecDeque<(String, Arc<[u8]>)>,
+    total_bytes: usize,
+}
+
+impl FontBytesCache {
+    fn get(&mut self, font_id: &str) -> Option<Arc<[u8]>> {
+        let index = self.entries.iter().position(|(id, _)| id == font_id)?;
+        let entry = self.entries.remove(index)?;
+        let bytes = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(bytes)
+    }
+
+    fn insert(&mut self, font_id: String, data: Arc<[u8]>) {
+        let size = data.len();
+        if size > MAX_FONT_CACHE_TOTAL_BYTES {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|(id, _)| id == &font_id) {
+            if let Some((_, evicted)) = self.entries.remove(index) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_FONT_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(size) > MAX_FONT_CACHE_TOTAL_BYTES)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.push_back((font_id, data));
+    }
+}
+
+fn font_bytes_cache() -> &'static parking_lot::Mutex<FontBytesCache> {
+    static CACHE: OnceLock<parking_lot::Mutex<FontBytesCache>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(FontBytesCache::default()))
 }
 
 const ENGLISH_FONT_LANGUAGES: &[Language] = &[Language::English_UnitedStates];
@@ -104,10 +152,28 @@ fn catalog() -> &'static FontCatalog {
     CATALOG.get_or_init(build_catalog)
 }
 
+/// Pre-warms the system font catalog on a low-overhead background thread right
+/// after app setup so the first document open hits a warm `OnceLock` in 0ms.
+pub fn prewarm_catalog() {
+    static PREWARM_STARTED: OnceLock<()> = OnceLock::new();
+    PREWARM_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("wae-font-prewarm".to_owned())
+            .spawn(|| {
+                let _ = catalog();
+            });
+    });
+}
+
 fn build_catalog() -> FontCatalog {
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
     let mut faces = BTreeMap::new();
+    // Keep a small open-file handle cache for multi-face `.ttc` collections
+    // during catalog build so each collection file is opened once and only its
+    // ~512-byte SFNT/TTC table directory + 10-byte `OS/2` header is read.
+    let mut open_files: HashMap<PathBuf, File> = HashMap::new();
+
     for face in database.faces() {
         let Some((family_name, _)) = face.families.first() else {
             continue;
@@ -126,9 +192,16 @@ fn build_catalog() -> FontCatalog {
             (false, fontdb::Style::Italic | fontdb::Style::Oblique) => "Italic",
             _ => "Regular",
         };
-        let (embedding, subset_allowed, outline_embedding_allowed) = database
-            .with_face_data(face.id, font_permissions)
-            .unwrap_or(("unknown", false, false));
+        let (embedding, subset_allowed, outline_embedding_allowed) = match &face.source {
+            Source::File(path) | Source::SharedFile(path, _) => {
+                read_font_permissions_fast(path, face.index, &mut open_files).unwrap_or_else(|| {
+                    database
+                        .with_face_data(face.id, font_permissions)
+                        .unwrap_or(("unknown", false, false))
+                })
+            }
+            Source::Binary(data) => font_permissions(data.as_ref().as_ref(), face.index),
+        };
         let font_id = opaque_font_id(&face.source, face.index, &face.post_script_name);
         let item = CachedFontFace {
             font_id,
@@ -164,6 +237,109 @@ fn build_catalog() -> FontCatalog {
     FontCatalog { faces, by_id }
 }
 
+/// Reads `OS/2.fsType` directly via SFNT/TTC table directory seeks (~512 bytes)
+/// instead of reading entire 15-30 MiB CJK `.ttc` font files into RAM.
+/// Returns `None` if the file cannot be read as SFNT/TTC so callers fall back
+/// to full `ttf_parser::Face::parse`.
+fn read_font_permissions_fast(
+    path: &Path,
+    face_index: u32,
+    open_files: &mut HashMap<PathBuf, File>,
+) -> Option<(&'static str, bool, bool)> {
+    // Keep handle count bounded on systems with thousands of font files.
+    if open_files.len() >= 32 && !open_files.contains_key(path) {
+        open_files.clear();
+    }
+    let file = match open_files.entry(path.to_path_buf()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(File::open(path).ok()?),
+    };
+    read_sfnt_os2_permissions(file, face_index)
+}
+
+fn read_sfnt_os2_permissions<R: Read + Seek>(
+    reader: &mut R,
+    face_index: u32,
+) -> Option<(&'static str, bool, bool)> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic).ok()?;
+
+    let sfnt_offset: u64 = if &magic == b"ttcf" {
+        let mut ttc_head = [0u8; 8];
+        reader.read_exact(&mut ttc_head).ok()?;
+        let num_fonts = u32::from_be_bytes(ttc_head[4..8].try_into().ok()?);
+        if face_index >= num_fonts {
+            return None;
+        }
+        let table_pos = 12_u64.checked_add(u64::from(face_index).checked_mul(4)?)?;
+        reader.seek(SeekFrom::Start(table_pos)).ok()?;
+        let mut offset_bytes = [0u8; 4];
+        reader.read_exact(&mut offset_bytes).ok()?;
+        u64::from(u32::from_be_bytes(offset_bytes))
+    } else if face_index == 0 {
+        0
+    } else {
+        return None;
+    };
+
+    reader.seek(SeekFrom::Start(sfnt_offset)).ok()?;
+    let mut sfnt_header = [0u8; 12];
+    reader.read_exact(&mut sfnt_header).ok()?;
+    let sfnt_tag = &sfnt_header[0..4];
+    if !matches!(sfnt_tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes(sfnt_header[4..6].try_into().ok()?) as usize;
+    if num_tables == 0 || num_tables > 512 {
+        return None;
+    }
+
+    let mut directory = vec![0u8; num_tables * 16];
+    reader.read_exact(&mut directory).ok()?;
+    let mut os2_record: Option<(u64, u32)> = None;
+    for chunk in directory.chunks_exact(16) {
+        if &chunk[0..4] == b"OS/2" {
+            let offset = u32::from_be_bytes(chunk[8..12].try_into().ok()?);
+            let length = u32::from_be_bytes(chunk[12..16].try_into().ok()?);
+            os2_record = Some((u64::from(offset), length));
+            break;
+        }
+    }
+
+    let Some((os2_offset, os2_length)) = os2_record else {
+        return Some(("unknown", false, false));
+    };
+    if os2_length < 10 {
+        return Some(("unknown", false, false));
+    }
+    reader.seek(SeekFrom::Start(os2_offset)).ok()?;
+    let mut os2_head = [0u8; 10];
+    reader.read_exact(&mut os2_head).ok()?;
+    let fs_type = u16::from_be_bytes([os2_head[8], os2_head[9]]);
+    Some(permissions_from_fs_type(fs_type))
+}
+
+fn permissions_from_fs_type(fs_type: u16) -> (&'static str, bool, bool) {
+    // Matches `ttf_parser::os2::Table::permissions()`, `is_subsetting_allowed()`,
+    // and `is_outline_embedding_allowed()` bit-for-bit.
+    let embedding = match fs_type & 0x000F {
+        0x0000 => "installable",
+        0x0002 => "restricted",
+        0x0004 => "preview-print",
+        0x0008 => "editable",
+        _ => "unknown",
+    };
+    let editable = matches!(embedding, "installable" | "editable");
+    let subset_allowed = (fs_type & 0x0100) == 0;
+    let outline_embedding_allowed = (fs_type & 0x0200) == 0;
+    (
+        embedding,
+        editable && subset_allowed,
+        editable && outline_embedding_allowed,
+    )
+}
+
 fn font_permissions(data: &[u8], face_index: u32) -> (&'static str, bool, bool) {
     let Ok(face) = ttf_parser::Face::parse(data, face_index) else {
         return ("unknown", false, false);
@@ -194,12 +370,6 @@ fn opaque_font_id(source: &Source, face_index: u32, post_script_name: &str) -> S
     hash.update(post_script_name.as_bytes());
     hex::encode(hash.finalize())
 }
-
-// Font identity reuses the single path-key implementation from the file
-// services (wps_09 C-1 / wps_10 C2): no case folding here either — system
-// font paths are stored as fontdb reports them and the same face always
-// reports the same string, which is all the hash requires.
-use crate::files::path_key;
 
 pub fn list_system_fonts(language: Option<String>) -> Vec<SystemFont> {
     catalog()
@@ -240,6 +410,9 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             "This font does not permit editable outline subset embedding",
         ));
     }
+    if let Some(cached) = font_bytes_cache().lock().get(font_id) {
+        return Ok(cached.to_vec());
+    }
     let data = match &face.source {
         Source::Binary(data) => {
             // Check the underlying slice length before copying so an over-large
@@ -254,12 +427,17 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             slice.to_vec()
         }
         Source::File(path) | Source::SharedFile(path, _) => {
-            // Open once and read at most MAX_FONT_BYTES + 1 bytes from the handle,
-            // so a file that grew after metadata probing is aborted immediately
-            // instead of fully read into memory.
-            let mut file = std::fs::File::open(path)?;
+            // Open once, pre-size from the open handle's metadata, and read at
+            // most MAX_FONT_BYTES + 1 bytes so a file that grows mid-read is
+            // still rejected cleanly.
+            let mut file = File::open(path)?;
+            let capacity = file
+                .metadata()
+                .ok()
+                .map(|meta| meta.len().min(MAX_FONT_BYTES) as usize)
+                .unwrap_or(0);
             let mut reader = (&mut file).take(MAX_FONT_BYTES.saturating_add(1));
-            let mut data = Vec::new();
+            let mut data = Vec::with_capacity(capacity);
             reader.read_to_end(&mut data)?;
             if data.len() as u64 > MAX_FONT_BYTES {
                 return Err(AppError::new(
@@ -270,6 +448,9 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             data
         }
     };
+    font_bytes_cache()
+        .lock()
+        .insert(font_id.to_owned(), Arc::from(data.as_slice()));
     Ok(data)
 }
 
@@ -337,5 +518,34 @@ mod tests {
             return;
         };
         assert_eq!(sim_sun.display_name, "宋体");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn fast_sfnt_os2_permissions_match_ttf_parser_on_system_fonts() {
+        let mut checked = 0usize;
+        let mut open_files = HashMap::new();
+        for face in catalog().faces.iter().take(25) {
+            let (Source::File(path) | Source::SharedFile(path, _)) = &face.source else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let expected = font_permissions(&bytes, face.face_index);
+            let actual = read_font_permissions_fast(path, face.face_index, &mut open_files);
+            assert_eq!(
+                actual,
+                Some(expected),
+                "fast SFNT/TTC OS/2 permissions diverged for {} face {}",
+                path.display(),
+                face.face_index
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "expected at least one system font face to verify"
+        );
     }
 }

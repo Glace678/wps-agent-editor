@@ -94,10 +94,7 @@ async fn consumes_real_openai_compatible_sse_response() {
     let result = complete(
         &store,
         &test_agent(),
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        }],
+        &[ProviderMessage::new("user", "hi")],
         "conversation",
         &CancellationToken::new(),
     )
@@ -124,10 +121,7 @@ async fn retains_last_delta_and_usage_when_provider_ends_without_a_separator() {
     let result = complete(
         &store,
         &test_agent(),
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        }],
+        &[ProviderMessage::new("user", "hi")],
         "conversation",
         &CancellationToken::new(),
     )
@@ -154,10 +148,7 @@ async fn reports_openai_deltas_before_returning_the_completion() {
     let result = complete_streaming(
         &store,
         &test_agent(),
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        }],
+        &[ProviderMessage::new("user", "hi")],
         "conversation",
         &CancellationToken::new(),
         Some(&observe),
@@ -186,10 +177,7 @@ async fn cancellation_interrupts_an_open_sse_response() {
     let error = complete(
         &store,
         &test_agent(),
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        }],
+        &[ProviderMessage::new("user", "hi")],
         "conversation",
         &cancellation,
     )
@@ -200,13 +188,16 @@ async fn cancellation_interrupts_an_open_sse_response() {
 
 #[test]
 fn official_openai_uses_developer_messages_without_changing_compatible_providers() {
-    let messages = vec![ProviderMessage {
-        role: "system".to_owned(),
-        content: "rules".to_owned(),
-    }];
+    let messages = vec![ProviderMessage::new("system", "rules")];
     let official = ResolvedProvider {
         id: "openai".to_owned(),
         api: "https://api.openai.com/v1".to_owned(),
+        protocol: ProviderProtocol::Openai,
+        is_local: false,
+    };
+    let overridden_openai_proxy = ResolvedProvider {
+        id: "openai".to_owned(),
+        api: "https://proxy.corp.example/v1".to_owned(),
         protocol: ProviderProtocol::Openai,
         is_local: false,
     };
@@ -217,6 +208,10 @@ fn official_openai_uses_developer_messages_without_changing_compatible_providers
         is_local: true,
     };
     assert_eq!(openai_messages(&official, &messages)[0].role, "developer");
+    assert_eq!(
+        openai_messages(&overridden_openai_proxy, &messages)[0].role,
+        "system"
+    );
     assert_eq!(openai_messages(&compatible, &messages)[0].role, "system");
 }
 
@@ -236,7 +231,7 @@ fn extracts_openai_cache_usage() {
 
 #[test]
 fn assembles_openai_sse_deltas_and_final_usage() {
-    let (text, usage) = parse_openai_events(vec![
+    let (text, reasoning, usage) = parse_openai_events(vec![
         (
             "message".to_owned(),
             json!({ "choices": [{ "delta": { "content": "Hel" } }] }),
@@ -260,6 +255,7 @@ fn assembles_openai_sse_deltas_and_final_usage() {
     ])
     .unwrap();
     assert_eq!(text, "Hello");
+    assert_eq!(reasoning, None);
     assert_eq!(usage.total_tokens, 12);
     assert_eq!(usage.cache_read_tokens, 4);
 }
@@ -298,35 +294,21 @@ fn assembles_anthropic_sse_and_cache_usage() {
     assert_eq!(usage.prompt_tokens, 12);
     assert_eq!(usage.completion_tokens, 4);
     assert!(usage.measured);
+    // Hit rate denominator includes cache_write_tokens (7 / (7 + 3 + 2) = 7/12).
+    assert!((usage.hit_rate - (7.0 / 12.0)).abs() < 1e-9);
 }
 
 #[test]
 fn anthropic_body_anchors_the_system_prefix_and_the_conversation_tail() {
+    // Realistic static system prompt above Anthropic's 1024-token cache threshold.
+    let large_system = "System rule detail. ".repeat(240);
     let messages = vec![
-        ProviderMessage {
-            role: "system".to_owned(),
-            content: "rules".to_owned(),
-        },
-        ProviderMessage {
-            role: "user".to_owned(),
-            content: "first".to_owned(),
-        },
-        ProviderMessage {
-            role: "assistant".to_owned(),
-            content: "second".to_owned(),
-        },
-        ProviderMessage {
-            role: "user".to_owned(),
-            content: "third".to_owned(),
-        },
-        ProviderMessage {
-            role: "assistant".to_owned(),
-            content: "fourth".to_owned(),
-        },
-        ProviderMessage {
-            role: "user".to_owned(),
-            content: "fifth".to_owned(),
-        },
+        ProviderMessage::new("system", large_system),
+        ProviderMessage::new("user", "first"),
+        ProviderMessage::new("assistant", "second"),
+        ProviderMessage::new("user", "third"),
+        ProviderMessage::new("assistant", "fourth"),
+        ProviderMessage::new("user", "fifth"),
     ];
     let body = anthropic_request_body("claude", &None, &messages);
 
@@ -336,14 +318,9 @@ fn anthropic_body_anchors_the_system_prefix_and_the_conversation_tail() {
 
     let conversation = body["messages"].as_array().unwrap();
     assert_eq!(conversation.len(), 5);
-    // Every turn of the history is lowered to a text content block so the
-    // trailing blocks can carry a cache breakpoint.
     assert!(conversation
         .iter()
         .all(|message| message["content"][0]["type"] == "text"));
-    // The rolling window marks the tail and nothing older, and it never
-    // exceeds Anthropic's four-breakpoint request cap once the system
-    // prefix is counted.
     let breakpoints = conversation
         .iter()
         .filter(|message| message["content"][0]["cache_control"].is_object())
@@ -352,16 +329,37 @@ fn anthropic_body_anchors_the_system_prefix_and_the_conversation_tail() {
     assert!(breakpoints < ANTHROPIC_CACHE_BREAKPOINT_CAP);
     assert!(conversation[0]["content"][0]["cache_control"].is_null());
     assert!(conversation[1]["content"][0]["cache_control"].is_null());
+    assert!(conversation[2]["content"][0]["cache_control"].is_null());
     assert!(conversation[3]["content"][0]["cache_control"].is_object());
     assert!(conversation[4]["content"][0]["cache_control"].is_object());
 }
 
 #[test]
+fn anthropic_body_skips_sub_threshold_system_breakpoint_and_coalesces_roles() {
+    let messages = vec![
+        ProviderMessage::new("system", "short rules"),
+        ProviderMessage::new("user", "first part"),
+        ProviderMessage::new("user", "second part"),
+        ProviderMessage::new("assistant", "reply 1"),
+        ProviderMessage::new("assistant", "reply 2"),
+    ];
+    let body = anthropic_request_body("claude", &None, &messages);
+    assert!(body["system"][0]["cache_control"].is_null());
+    let conversation = body["messages"].as_array().unwrap();
+    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation[0]["role"], "user");
+    assert_eq!(conversation[0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(conversation[1]["role"], "assistant");
+    assert_eq!(conversation[1]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        conversation[1]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[test]
 fn anthropic_body_marks_every_conversation_turn_below_the_cap() {
-    let messages = vec![ProviderMessage {
-        role: "user".to_owned(),
-        content: "only".to_owned(),
-    }];
+    let messages = vec![ProviderMessage::new("user", "only")];
     let body = anthropic_request_body("claude", &None, &messages);
     let conversation = body["messages"].as_array().unwrap();
     assert!(conversation
@@ -371,10 +369,7 @@ fn anthropic_body_marks_every_conversation_turn_below_the_cap() {
 
 #[test]
 fn anthropic_body_omits_an_empty_system_block() {
-    let messages = vec![ProviderMessage {
-        role: "user".to_owned(),
-        content: "hi".to_owned(),
-    }];
+    let messages = vec![ProviderMessage::new("user", "hi")];
     let body = anthropic_request_body("claude", &None, &messages);
     assert!(body.get("system").is_none());
     assert_eq!(
@@ -384,7 +379,7 @@ fn anthropic_body_omits_an_empty_system_block() {
 }
 
 #[test]
-fn prompt_cache_keys_are_stable_and_provider_scoped() {
+fn prompt_cache_keys_are_stable_and_provider_and_model_scoped() {
     let openai = ResolvedProvider {
         id: "openai".to_owned(),
         api: "https://api.openai.com/v1".to_owned(),
@@ -398,20 +393,23 @@ fn prompt_cache_keys_are_stable_and_provider_scoped() {
         is_local: false,
     };
     assert!(provider_supports_prompt_cache_key(&openai));
-    // An unknown field is a hard 400 on strict compatible endpoints.
     assert!(!provider_supports_prompt_cache_key(&gateway));
 
     assert_eq!(
-        prompt_cache_key("openai", "conversation"),
-        prompt_cache_key("openai", "conversation")
+        prompt_cache_key("openai", "gpt-5", "conversation"),
+        prompt_cache_key("openai", "gpt-5", "conversation")
     );
     assert_ne!(
-        prompt_cache_key("openai", "conversation"),
-        prompt_cache_key("anthropic", "conversation")
+        prompt_cache_key("openai", "gpt-5", "conversation"),
+        prompt_cache_key("openai", "gpt-4o", "conversation")
     );
     assert_ne!(
-        prompt_cache_key("openai", "conversation"),
-        prompt_cache_key("openai", "other")
+        prompt_cache_key("openai", "gpt-5", "conversation"),
+        prompt_cache_key("anthropic", "gpt-5", "conversation")
+    );
+    assert_ne!(
+        prompt_cache_key("openai", "gpt-5", "conversation"),
+        prompt_cache_key("openai", "gpt-5", "other")
     );
 }
 
@@ -459,31 +457,212 @@ fn anthropic_event_delta_skips_empty_text_chunks() {
 }
 
 #[test]
-fn google_request_body_omits_empty_system_instruction() {
-    let without_system = google_request_body(
-        &[ProviderMessage {
-            role: "user".to_owned(),
-            content: "hi".to_owned(),
-        }],
-        &None,
-    );
+fn google_request_body_omits_empty_system_instruction_and_coalesces_roles() {
+    let without_system = google_request_body(&[ProviderMessage::new("user", "hi")], &None);
     assert!(without_system.get("systemInstruction").is_none());
 
     let with_system = google_request_body(
         &[
-            ProviderMessage {
-                role: "system".to_owned(),
-                content: "be concise".to_owned(),
-            },
-            ProviderMessage {
-                role: "user".to_owned(),
-                content: "hi".to_owned(),
-            },
+            ProviderMessage::new("system", "be concise"),
+            ProviderMessage::new("user", "part 1"),
+            ProviderMessage::new("user", "part 2"),
         ],
-        &None,
+        &Some(json!({ "kind": "effort", "value": "high" })),
     );
     assert_eq!(
         with_system.pointer("/systemInstruction/parts/0/text"),
         Some(&json!("be concise"))
     );
+    assert_eq!(with_system["contents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        with_system["contents"][0]["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        with_system.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+        Some(&json!("high"))
+    );
+}
+
+#[test]
+fn google_text_filters_internal_thought_parts() {
+    let payload = json!({
+        "candidates": [{
+            "content": {
+                "parts": [
+                    { "thought": true, "text": "```tool\n{\"tool\":\"replace_text\"}\n```" },
+                    { "text": "Visible answer" }
+                ]
+            }
+        }]
+    });
+    assert_eq!(google_text(&payload), "Visible answer");
+}
+
+#[test]
+fn dispatches_per_dialect_reasoning_and_openrouter_claude_cache() {
+    let msgs = vec![
+        ProviderMessage::new("system", "Rule text. ".repeat(400)),
+        ProviderMessage::new("user", "hello"),
+    ];
+
+    let deepseek = ResolvedProvider {
+        id: "deepseek".into(),
+        api: "https://api.deepseek.com".into(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let ds_body = openai_request_body(
+        &deepseek,
+        "deepseek-chat",
+        &Some(json!({ "kind": "enabled" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(ds_body["thinking"], json!({ "type": "enabled" }));
+
+    let qwen = ResolvedProvider {
+        id: "alibaba-cn".into(),
+        api: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let qwen_body = openai_request_body(
+        &qwen,
+        "qwen3.6-plus",
+        &Some(json!({ "kind": "budget", "tokens": 8192 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(qwen_body["enable_thinking"], json!(true));
+    assert_eq!(qwen_body["thinking_budget"], json!(8192));
+
+    let openrouter = ResolvedProvider {
+        id: "openrouter".into(),
+        api: "https://openrouter.ai/api/v1".into(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let or_body = openai_request_body(
+        &openrouter,
+        "anthropic/claude-sonnet-4.6",
+        &Some(json!({ "kind": "effort", "value": "high" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(or_body["reasoning"], json!({ "effort": "high" }));
+    assert_eq!(
+        or_body["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        or_body["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+
+    let anth = anthropic_request_body(
+        "claude-sonnet-4-6",
+        &Some(json!({ "kind": "effort", "value": "high" })),
+        &msgs,
+    );
+    assert_eq!(anth["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(anth["output_config"], json!({ "effort": "high" }));
+
+    let anth_budget = anthropic_request_body(
+        "claude-haiku-4-5",
+        &Some(json!({ "kind": "budget", "tokens": 32_768 })),
+        &msgs,
+    );
+    assert_eq!(anth_budget["thinking"]["budget_tokens"], json!(32_768));
+}
+
+#[test]
+fn streaming_usage_merge_recomputes_misses_and_extracts_cache_writes() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({
+            "prompt_tokens": 1000,
+            "prompt_tokens_details": { "cached_tokens": 0 }
+        }),
+    );
+    assert_eq!(usage.cache_miss_tokens, 1000);
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": { "cached_tokens": 800, "cache_write_tokens": 100 }
+        }),
+    );
+    assert_eq!(usage.cache_read_tokens, 800);
+    assert_eq!(usage.cache_write_tokens, 100);
+    assert_eq!(usage.cache_miss_tokens, 100);
+    assert!((usage.hit_rate - 0.8).abs() < 1e-9);
+}
+
+#[test]
+fn resolves_builtin_catalog_providers_beyond_initial_five() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+    for id in [
+        "openrouter",
+        "xai",
+        "groq",
+        "mistral",
+        "alibaba-cn",
+        "zhipuai",
+    ] {
+        let resolved = resolve_provider(&store, id).unwrap();
+        assert_eq!(resolved.id, id);
+        assert!(
+            resolved.api.starts_with("https://"),
+            "id={id} api={}",
+            resolved.api
+        );
+    }
+}
+
+#[tokio::test]
+async fn retries_transient_429_and_downgrades_400_stream_options() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let responses: &[&[u8]] = &[
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 53\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"unknown field: stream_options\"}}",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n",
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply).unwrap();
+            let _ = stream.flush();
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+    let url = format!("http://{address}/v1");
+    store.set_base_url("ollama", &url).unwrap();
+    let result = complete(
+        &store,
+        &test_agent(),
+        &[ProviderMessage::new("user", "hi")],
+        "conv",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    handle.join().unwrap();
+    assert_eq!(result.text, "recovered");
 }

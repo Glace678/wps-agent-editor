@@ -27,12 +27,24 @@ export function resolveDarkTheme(preference: ThemePreference): boolean {
     || (preference === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
 }
 
+export function applyDocumentTheme(
+  preference: ThemePreference = getThemePreference(),
+): boolean {
+  const isDark = resolveDarkTheme(preference)
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.toggle('dark', isDark)
+    document.documentElement.classList.toggle('light', !isDark)
+  }
+  return isDark
+}
+
 export function setThemePreference(preference: ThemePreference): void {
   try {
     localStorage.setItem(APP_THEME_KEY, preference)
   } catch {
     // Keep the in-memory preference and native sync even if persistence fails.
   }
+  applyDocumentTheme(preference)
   syncNativeTheme(preference)
   window.dispatchEvent(new CustomEvent<ThemePreference>(APP_THEME_EVENT, { detail: preference }))
 }
@@ -54,6 +66,7 @@ if (typeof window !== 'undefined' && !themeStorageBridgeInitialized) {
       event.newValue === 'light' || event.newValue === 'dark' || event.newValue === 'system'
         ? event.newValue
         : 'system'
+    applyDocumentTheme(preference)
     syncNativeTheme(preference)
     window.dispatchEvent(new CustomEvent<ThemePreference>(APP_THEME_EVENT, { detail: preference }))
   })

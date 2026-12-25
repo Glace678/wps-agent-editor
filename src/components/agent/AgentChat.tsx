@@ -1,17 +1,18 @@
 import { desktopApi } from '@/platform'
-import { useRef, useEffect, useState, type DragEvent, type ReactNode } from 'react'
+import { lazy, memo, Suspense, useRef, useEffect, useState, type DragEvent, type ReactNode } from 'react'
 import {
   AlertCircle,
   ArrowUp,
   Bot,
   Clock,
+  Database,
   Loader2,
   Plus,
   Square,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AgentAttachment, AgentReasoningSelection } from '@/types/agent'
@@ -26,9 +27,68 @@ import {
 import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
 import { AgentModelPicker } from './AgentModelPicker'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
-import { AgentChatHistory } from './AgentChatHistory'
 import { AgentChatTranscript } from './AgentChatTranscript'
 import { STARTER_PROMPTS } from './starter-prompts'
+
+const AgentChatHistory = lazy(() =>
+  import('./AgentChatHistory').then((mod) => ({ default: mod.AgentChatHistory })),
+)
+
+const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: string }) {
+  const { t } = useTranslation()
+  // Return a primitive key so stream deltas with no cacheUsage update never re-render this pill.
+  const summaryKey = useAgentStore((state) => {
+    const list = state.messages[agentId]
+    if (!list || list.length === 0) return ''
+    let read = 0
+    let write = 0
+    let miss = 0
+    let requests = 0
+    for (const msg of list) {
+      if (msg.role !== 'assistant' || !msg.cacheUsage?.measured) continue
+      read += msg.cacheUsage.cacheReadTokens
+      write += msg.cacheUsage.cacheWriteTokens
+      miss += msg.cacheUsage.cacheMissTokens
+      requests += Math.max(1, msg.cacheUsage.requests)
+    }
+    if (requests === 0) return ''
+    return `${read}|${write}|${miss}|${requests}`
+  })
+
+  if (!summaryKey) return null
+  const [read, write, miss, requests] = summaryKey.split('|').map(Number)
+  const total = read + miss
+  const hitRate = total > 0 ? read / total : 0
+  const rateText = `${(hitRate * 100).toFixed(0)}%`
+  const tooltip = t('agentUi.sessionCacheTooltip', {
+    rate: `${(hitRate * 100).toFixed(1)}%`,
+    read,
+    total: read + write + miss,
+    requests,
+  })
+  const toneClass = hitRate >= 0.5
+    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+    : hitRate > 0
+      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+      : write > 0
+        ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+        : 'border-border/70 bg-muted/50 text-muted-foreground'
+
+  return (
+    <span
+      className={cn(
+        'inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[10px] font-medium tabular-nums',
+        toneClass,
+      )}
+      title={tooltip}
+      aria-label={tooltip}
+      data-testid="agent-session-cache-rate"
+    >
+      <Database className="h-2.5 w-2.5 shrink-0" />
+      <span>{hitRate === 0 && write > 0 ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
+    </span>
+  )
+})
 
 const STARTER_PROMPTS_LOOKUP = new Map(STARTER_PROMPTS.map((item) => [item.id, item]))
 
@@ -55,6 +115,7 @@ interface AgentChatProps {
   onNewConversation: () => void
   onImportCodex: () => Promise<void> | void
   onLoadConversation: (conversationId: string) => Promise<void> | void
+  onOpenHistory?: () => void
   beforeComposer?: ReactNode
 }
 
@@ -79,6 +140,7 @@ export function AgentChat({
   onNewConversation,
   onImportCodex,
   onLoadConversation,
+  onOpenHistory,
   beforeComposer,
 }: AgentChatProps) {
   const { language, t } = useTranslation()
@@ -188,10 +250,10 @@ export function AgentChat({
   }
 
   return (
-    <TooltipProvider delayDuration={350}>
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-        {/* History Panel Overlay */}
-        {showHistory && (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
+      {/* History Panel Overlay */}
+      {showHistory && (
+        <Suspense fallback={<div className="absolute inset-0 z-30 bg-background/80" />}>
           <AgentChatHistory
             conversations={conversations}
             activeConversationId={activeConversationId}
@@ -204,7 +266,8 @@ export function AgentChat({
             onImportCodex={onImportCodex}
             onSelect={onLoadConversation}
           />
-        )}
+        </Suspense>
+      )}
 
         {/* Main Chat Conversation Area */}
         <AgentChatTranscript agentId={agentId} conversationId={activeConversationId} agentName={agentName}
@@ -342,7 +405,13 @@ export function AgentChat({
                         'h-6 w-6 shrink-0 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground',
                         showHistory && 'bg-accent text-foreground',
                       )}
-                      onClick={() => setShowHistory((prev) => !prev)}
+                      onClick={() => {
+                        setShowHistory((prev) => {
+                          const next = !prev
+                          if (next) onOpenHistory?.()
+                          return next
+                        })
+                      }}
                       aria-label={t('agentUi.chatHistory')}
                       data-testid="agent-history-toggle"
                     >
@@ -355,8 +424,9 @@ export function AgentChat({
                 </Tooltip>
               </div>
 
-              {/* Action Button (Send / Stop) */}
-              <div className="flex shrink-0 items-center gap-1">
+              {/* Action Button (Send / Stop) + Conversation Cache Pill */}
+              <div className="flex shrink-0 items-center gap-1.5">
+                <SessionCachePill agentId={agentId} />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
@@ -396,6 +466,5 @@ export function AgentChat({
           )}
         </div>
       </div>
-    </TooltipProvider>
   )
 }

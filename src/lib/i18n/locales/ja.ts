@@ -441,6 +441,12 @@ export const ja = {
     codexImportFailed: 'Codex の会話をインポートできませんでした。',
     conversationLoaded: '読み込み済み: {title}',
     newChat: '新しいチャット',
+    cacheBadge: 'キャッシュ {rate}',
+    cacheWarmedBadge: 'キャッシュ作成済み',
+    cacheDetails: 'プロンプトキャッシュ {rate} · 読取 {read} · 書込 {write} · 未命中 {miss} トークン',
+    sessionCacheTooltip: 'この会話のプロンプトキャッシュ: {rate}（{read}/{total} トークン、{requests} 回リクエスト）',
+    copyCode: 'コードをコピー',
+    copiedCode: 'コピー済み',
   },
   providerSettings: {
     title: 'プロバイダー設定',

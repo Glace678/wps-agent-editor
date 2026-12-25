@@ -26,7 +26,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
@@ -69,7 +69,7 @@ pub enum PreparedOfficeConverter {
     Wps,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DocumentKind {
     Word,
     Presentation,
@@ -223,7 +223,7 @@ impl CapturedOutput {
 /// renderer. The byte-only wrapper below is retained for agent extraction.
 #[derive(Debug, Clone)]
 pub struct PreparedWord {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub converted_from_legacy: bool,
     pub converter: Option<PreparedOfficeConverter>,
     pub native_conversion_failed: bool,
@@ -233,9 +233,9 @@ pub struct PreparedWord {
 }
 
 /// Prepared presentation bytes plus converter/normalization metadata.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedPresentation {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub converted_from_legacy: bool,
     pub converter: Option<PreparedOfficeConverter>,
     /// Historical wire name retained for compatibility; counts both WMF and
@@ -260,25 +260,43 @@ struct MetafileManifestItem {
     target: PathBuf,
 }
 
-const MAX_WORD_CACHE_ENTRIES: usize = 16;
-const MAX_WORD_CACHE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_WORD_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREPARE_CACHE_ENTRIES: usize = 24;
+const MAX_PREPARE_CACHE_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PREPARE_CACHE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WordCacheKey {
+struct PrepareCacheKey {
+    kind: DocumentKind,
     path: PathBuf,
     len: u64,
     modified_nanos: i128,
 }
 
+#[derive(Clone)]
+enum CachedPreparedDocument {
+    Word(PreparedWord),
+    Presentation(PreparedPresentation),
+    Spreadsheet(Arc<[u8]>),
+}
+
+impl CachedPreparedDocument {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Word(word) => word.data.len(),
+            Self::Presentation(pres) => pres.data.len(),
+            Self::Spreadsheet(bytes) => bytes.len(),
+        }
+    }
+}
+
 #[derive(Default)]
-struct WordPrepareCache {
-    entries: VecDeque<(WordCacheKey, PreparedWord)>,
+struct PrepareCache {
+    entries: VecDeque<(PrepareCacheKey, CachedPreparedDocument)>,
     total_bytes: usize,
 }
 
-impl WordPrepareCache {
-    fn get(&mut self, key: &WordCacheKey) -> Option<PreparedWord> {
+impl PrepareCache {
+    fn get(&mut self, key: &PrepareCacheKey) -> Option<CachedPreparedDocument> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index)?;
         let value = entry.1.clone();
@@ -286,22 +304,22 @@ impl WordPrepareCache {
         Some(value)
     }
 
-    fn insert(&mut self, key: WordCacheKey, value: PreparedWord) {
-        let size = value.data.len();
-        if size > MAX_WORD_CACHE_ENTRY_BYTES {
+    fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
+        let size = value.byte_len();
+        if size > MAX_PREPARE_CACHE_ENTRY_BYTES {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(k, _)| k == &key) {
             if let Some((_, old)) = self.entries.remove(index) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
             }
         }
         while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_WORD_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(size) > MAX_WORD_CACHE_TOTAL_BYTES)
+            && (self.entries.len() >= MAX_PREPARE_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(size) > MAX_PREPARE_CACHE_TOTAL_BYTES)
         {
             if let Some((_, evicted)) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len());
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(size);
@@ -310,14 +328,41 @@ impl WordPrepareCache {
 }
 
 pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
-    Ok(prepare_word_with_metadata(path).await?.data)
+    Ok(prepare_word_with_metadata(path).await?.data.to_vec())
+}
+
+/// Pre-seeds the bounded Word preparation cache after saving a `.docx` file so
+/// an immediate close/reopen or tab reload hits the zero-copy `Arc<[u8]>` cache
+/// without re-running ZIP + XML normalization.
+pub async fn seed_word_cache(path: &Path, data: &[u8]) {
+    if extension(path) != "docx"
+        || data.len() > MAX_PREPARE_CACHE_ENTRY_BYTES
+        || !looks_like_ooxml(data)
+    {
+        return;
+    }
+    let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
+        return;
+    };
+    let prepared = PreparedWord {
+        data: Arc::from(data),
+        converted_from_legacy: false,
+        converter: None,
+        native_conversion_failed: false,
+        normalized_legacy_image_count: 0,
+        normalized_table_count: 0,
+        removed_underline_run_count: 0,
+    };
+    if let Ok(mut guard) = prepare_cache().lock() {
+        guard.insert(key, CachedPreparedDocument::Word(prepared));
+    }
 }
 
 pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> {
-    let cache_key = word_cache_key(path).await;
+    let cache_key = prepare_cache_key(DocumentKind::Word, path).await;
     if let Some(ref key) = cache_key {
-        if let Ok(mut guard) = word_prepare_cache().lock() {
-            if let Some(hit) = guard.get(key) {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            if let Some(CachedPreparedDocument::Word(hit)) = guard.get(key) {
                 return Ok(hit);
             }
         }
@@ -327,7 +372,7 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
         "docx" => {
             let normalized = normalize_word(read_limited(path, "input").await?).await?;
             PreparedWord {
-                data: normalized.data,
+                data: Arc::from(normalized.data),
                 converted_from_legacy: false,
                 converter: None,
                 native_conversion_failed: false,
@@ -343,7 +388,7 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
             })?;
             let normalized = normalize_word(converted.data).await?;
             PreparedWord {
-                data: normalized.data,
+                data: Arc::from(normalized.data),
                 converted_from_legacy: true,
                 converter: Some(converter),
                 // Conversion failures are surfaced as structured errors; this
@@ -358,15 +403,18 @@ pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> 
     };
 
     if let Some(key) = cache_key {
-        if let Ok(mut guard) = word_prepare_cache().lock() {
-            guard.insert(key, prepared.clone());
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.insert(key, CachedPreparedDocument::Word(prepared.clone()));
         }
     }
     Ok(prepared)
 }
 
 pub async fn prepare_presentation(path: &Path) -> AppResult<Vec<u8>> {
-    Ok(prepare_presentation_with_metadata(path).await?.data)
+    Ok(prepare_presentation_with_metadata(path)
+        .await?
+        .data
+        .to_vec())
 }
 
 /// Keeps modern PPTX media untouched until slide dependency copying finishes.
@@ -383,16 +431,25 @@ pub(crate) async fn prepare_presentation_for_reuse(path: &Path) -> AppResult<Vec
 }
 
 pub async fn prepare_presentation_with_metadata(path: &Path) -> AppResult<PreparedPresentation> {
-    match extension(path).as_str() {
+    let cache_key = prepare_cache_key(DocumentKind::Presentation, path).await;
+    if let Some(ref key) = cache_key {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            if let Some(CachedPreparedDocument::Presentation(hit)) = guard.get(key) {
+                return Ok(hit);
+            }
+        }
+    }
+
+    let prepared = match extension(path).as_str() {
         "pptx" => {
             let (data, normalized_wmf_count) =
                 normalize_presentation_media(read_limited(path, "input").await?).await?;
-            Ok(PreparedPresentation {
-                data,
+            PreparedPresentation {
+                data: Arc::from(data),
                 converted_from_legacy: false,
                 converter: None,
                 normalized_wmf_count,
-            })
+            }
         }
         "ppt" | "odp" => {
             let converted = convert(path, PPTX_TARGET).await?;
@@ -402,17 +459,26 @@ pub async fn prepare_presentation_with_metadata(path: &Path) -> AppResult<Prepar
                 )
             })?;
             let (data, normalized_wmf_count) = normalize_presentation_media(converted.data).await?;
-            Ok(PreparedPresentation {
-                data,
+            PreparedPresentation {
+                data: Arc::from(data),
                 converted_from_legacy: true,
                 converter: Some(converter),
                 normalized_wmf_count,
-            })
+            }
         }
-        _ => Err(AppError::invalid(
-            "Expected a PPT, PPTX, or ODP presentation",
-        )),
+        _ => {
+            return Err(AppError::invalid(
+                "Expected a PPT, PPTX, or ODP presentation",
+            ))
+        }
+    };
+
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.insert(key, CachedPreparedDocument::Presentation(prepared.clone()));
+        }
     }
+    Ok(prepared)
 }
 
 #[cfg(not(windows))]
@@ -536,15 +602,34 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
 /// Converts legacy/ODF workbooks to XLSX while preserving modern XLSX bytes unchanged.
 /// CSV stays on the renderer's text path and is intentionally not transcoded here.
 pub async fn prepare_spreadsheet(path: &Path) -> AppResult<Vec<u8>> {
-    match extension(path).as_str() {
-        "xlsx" => read_limited(path, "input").await,
-        "xls" | "ods" => Ok(convert(path, XLSX_TARGET).await?.data),
-        _ => Err(AppError::invalid("Expected an XLS, XLSX, or ODS workbook")),
+    let cache_key = prepare_cache_key(DocumentKind::Spreadsheet, path).await;
+    if let Some(ref key) = cache_key {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            if let Some(CachedPreparedDocument::Spreadsheet(hit)) = guard.get(key) {
+                return Ok(hit.to_vec());
+            }
+        }
     }
+    let data = match extension(path).as_str() {
+        "xlsx" => read_limited(path, "input").await?,
+        "xls" | "ods" => convert(path, XLSX_TARGET).await?.data,
+        _ => return Err(AppError::invalid("Expected an XLS, XLSX, or ODS workbook")),
+    };
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.insert(
+                key,
+                CachedPreparedDocument::Spreadsheet(Arc::from(data.as_slice())),
+            );
+        }
+    }
+    Ok(data)
 }
 
 /// Reports only converters that can be used non-interactively by this module.
 pub async fn probe_office_converters() -> Vec<OfficeConverterStatus> {
+    // Explicit dependency probe always bypasses and refreshes the discovery TTL cache.
+    invalidate_backend_cache();
     let mut statuses = Vec::new();
     let libreoffice = find_libreoffice();
     let libreoffice_version = match libreoffice.as_deref() {

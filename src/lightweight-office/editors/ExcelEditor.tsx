@@ -15,7 +15,13 @@ import { configureFortuneRendering } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
-import { createFallbackSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
+import {
+  getCachedWorkbookEntry,
+  hasCachedWorkbookSheets,
+  invalidateCachedWorkbookSheets,
+  setCachedWorkbookSheets,
+} from '../utils/xlsx-workbook-cache'
+import { createFallbackSystemFontFaces, getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { attachExcelLiveResize, type FortuneWorkbookApiLike } from '../utils/excel-live-resize'
 import { attachExcelFrameScroll } from '../utils/excel-frame-scroll'
 import { attachExcelToolbarPopupBoundary } from '../utils/excel-toolbar-popup-boundary'
@@ -77,7 +83,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
   const mountedWorkbookRef = useRef(false)
-  const hasLoadedFontsOnceRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   /** Ignore Fortune churn until the workbook has settled after open. */
@@ -97,8 +102,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
   const [watchInitialEdits, setWatchInitialEdits] = useState(true)
   const [error, setError] = useState(false)
-  const [fontLibraryReady, setFontLibraryReady] = useState(false)
-  const [fontFaces, setFontFaces] = useState<SystemFontFace[]>([])
+  // Unblock initial <Workbook> mount: initialize synchronously from cached system
+  // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
+  // when async system font discovery finishes — zero remount, zero flicker.
+  const fontLibraryReady = true
+  const [fontFaces, setFontFaces] = useState<SystemFontFace[]>(() => {
+    const initialFaces = getCachedSystemFontFaces(language) ?? createFallbackSystemFontFaces(language)
+    configureFortuneRendering(initialFaces)
+    return initialFaces
+  })
 
   onDirtyRef.current = onDirty
   onReadyRef.current = onReady
@@ -150,32 +162,28 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   useEffect(() => {
     let cancelled = false
-    const fallbackFonts = createFallbackSystemFontFaces(language)
-
-    // Word and Notepad already use this shared, cached system-font provider.
-    // Configure Fortune before mounting its toolbar so Excel receives the
-    // exact same family inventory rather than its built-in short list.
-    // Only gate mounting on the initial cold load; subsequent UI language
-    // changes must update the catalog without unmounting the live workbook.
-    if (!hasLoadedFontsOnceRef.current) {
-      setFontLibraryReady(false)
+    const cachedFonts = getCachedSystemFontFaces(language)
+    if (cachedFonts) {
+      configureFortuneRendering(cachedFonts)
+      setFontFaces(cachedFonts)
+      return () => {
+        cancelled = true
+      }
     }
-    setFontFaces(fallbackFonts)
+
+    const fallbackFonts = createFallbackSystemFontFaces(language)
     configureFortuneRendering(fallbackFonts)
+    setFontFaces(fallbackFonts)
     void loadSystemFontFaces(language)
       .then((loadedFaces) => {
         if (cancelled) return
-        hasLoadedFontsOnceRef.current = true
         configureFortuneRendering(loadedFaces)
         setFontFaces(loadedFaces)
-        setFontLibraryReady(true)
       })
       .catch(() => {
         if (cancelled) return
-        hasLoadedFontsOnceRef.current = true
         configureFortuneRendering(fallbackFonts)
         setFontFaces(fallbackFonts)
-        setFontLibraryReady(true)
       })
 
     return () => {
@@ -208,21 +216,49 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
     async function load() {
       try {
-        // Baseline stat before edits (F5 external-change detection).
-        const openStat = await desktopApi.files.stat(filePath)
-        const buffer = await readSpreadsheetBuffer(filePath)
+        // On a cold miss, overlap `stat` and `readSpreadsheetBuffer` IPCs in
+        // parallel. When a cached workbook exists, `stat` first so a valid hit
+        // skips reading and parsing the file completely.
+        const mayHitCache = reloadToken === 0 && hasCachedWorkbookSheets(filePath)
+        let openStat
+        let prefetchedBuffer: ArrayBuffer | null = null
+        if (mayHitCache) {
+          openStat = await desktopApi.files.stat(filePath)
+        } else {
+          ;[openStat, prefetchedBuffer] = await Promise.all([
+            desktopApi.files.stat(filePath),
+            readSpreadsheetBuffer(filePath),
+          ])
+        }
         if (cancelled) return
         if (openStat.exists) baselineStatRef.current = openStat
-        const loaded = sourceExtension === 'csv'
-          ? csvBufferToSheets(buffer)
-          : await xlsxBufferToSheets(buffer)
-        // The parse await can span a file switch; discard a stale result so it
-        // cannot overwrite the newly requested workbook / baseline / state.
-        if (cancelled) return
+
+        const cachedHit = mayHitCache && openStat.exists
+          ? getCachedWorkbookEntry(filePath, openStat)
+          : null
+        let loaded: Sheet[]
+        let provisionalFingerprint: string
+        if (cachedHit) {
+          loaded = cachedHit.sheets
+          provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
+        } else {
+          const buffer = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
+          if (cancelled) return
+          loaded = sourceExtension === 'csv'
+            ? csvBufferToSheets(buffer)
+            : await xlsxBufferToSheets(buffer)
+          // The parse await can span a file switch; discard a stale result so it
+          // cannot overwrite the newly requested workbook / baseline / state.
+          if (cancelled) return
+          provisionalFingerprint = fingerprintExcelSheets(loaded)
+          if (openStat.exists) {
+            setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint)
+          }
+        }
         sheetsRef.current = loaded
         lastContentSnapshotRef.current = loaded
         // Provisional baseline until Fortune expands the model after mount.
-        baselineFingerprintRef.current = fingerprintExcelSheets(loaded)
+        baselineFingerprintRef.current = provisionalFingerprint
         setSheets(loaded)
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
@@ -281,6 +317,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           : await sheetsToXlsxBuffer(snapshot)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         await saveFileBuffer(target, buffer)
+        invalidateCachedWorkbookSheets(filePath)
+        if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         savePathRef.current = target
         try {
@@ -293,7 +331,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         }
         baselineFingerprintRef.current = writtenFingerprint
         const latest = workbookRef.current?.getAllSheets()
-        const changed = !latest || fingerprintExcelSheets(latest) !== writtenFingerprint
+        const changed = !latest
+          || (!excelSheetsShareContentReferences(snapshot, latest)
+            && fingerprintExcelSheets(latest) !== writtenFingerprint)
         cancelPendingDirtyCheck()
         dirtyReportedRef.current = changed
         if (changed) {
@@ -371,7 +411,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       data,
     )
     lastContentSnapshotRef.current = data
-    if (suppressDirtyRef.current || dirtyReportedRef.current) return
+    if (suppressDirtyRef.current) return
+    if (!contentReferencesUnchanged) {
+      // Notify the AI document bridge of genuine user content edits so
+      // concurrent agent writes detect revision conflicts on spreadsheets.
+      documentBridge.markUserEdit()
+    }
+    if (dirtyReportedRef.current) return
     if (contentReferencesUnchanged && dirtyCheckTimerRef.current === null) return
     scheduleDirtyCheck()
   }, [scheduleDirtyCheck])
@@ -385,6 +431,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       || INITIAL_CONTENT_OPS.has(op),
     )) return
 
+    documentBridge.markUserEdit()
     // The engine emits operations inside its state updater. Keep the close
     // probe authoritative immediately, but notify the shell after the updater
     // returns instead of updating a separate React component from render.
@@ -514,12 +561,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     )
   }
 
-  if (!workbookData || !fontLibraryReady) {
+  if (!workbookData) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-        <WaitingText
-          text={sheets ? t('appShell.loadingSystemFonts') : t('excelEditor.loading')}
-        />
+        <WaitingText text={t('excelEditor.loading')} />
       </div>
     )
   }

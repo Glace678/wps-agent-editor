@@ -1,11 +1,11 @@
-import type { PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfExtractTextOptions, PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
 import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { readWaeRecord } from './mupdf-annotations'
+import { pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
 
 export function renderPage(
   state: OpenDocumentState,
@@ -145,6 +145,15 @@ export function textLayerForPage(
       })
     }
     const structuredText = page.toStructuredText('preserve-images')
+    // Cache parsed font metadata per unique MuPDF font name on this page
+    // (avoids 3k–10k redundant regex parses & WASM property lookups per page).
+    const fontMetaCache = new Map<string, {
+      rawFont: string
+      bold: boolean
+      italic: boolean
+      mono: boolean
+      weight: number
+    }>()
     try {
       structuredText.walk({
         beginTextBlock() {
@@ -170,13 +179,20 @@ export function textLayerForPage(
               return
             }
             active.text += normalized
-            const rawFont = stripSubsetFontPrefix(font.getName())
-            const parsedFont = parsePdfFontName(rawFont)
+            const fontKey = font.getName()
+            let meta = fontMetaCache.get(fontKey)
+            if (!meta) {
+              const rawFont = stripSubsetFontPrefix(fontKey)
+              const parsedFont = parsePdfFontName(rawFont)
+              const bold = font.isBold() || (parsedFont.weightHint ?? 400) >= 600
+              const italic = font.isItalic() || Boolean(parsedFont.italicHint)
+              const mono = Boolean(font.isMono?.() || parsedFont.monoHint)
+              const weight = parsedFont.weightHint ?? (bold ? 700 : 400)
+              meta = { rawFont, bold, italic, mono, weight }
+              fontMetaCache.set(fontKey, meta)
+            }
+            const { rawFont, bold, italic, mono, weight } = meta
             const hexColor = colorToHex(color)
-            const bold = font.isBold() || (parsedFont.weightHint ?? 400) >= 600
-            const italic = font.isItalic() || Boolean(parsedFont.italicHint)
-            const mono = Boolean(font.isMono?.() || parsedFont.monoHint)
-            const weight = parsedFont.weightHint ?? (bold ? 700 : 400)
             const isBodyChar = !LEADING_BULLET_OR_SPACE_RE.test(normalized)
             if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
               active.fontFamily = rawFont
@@ -247,22 +263,81 @@ export function textLayerForPage(
   }
 }
 
-export function extractText(state: OpenDocumentState): string {
-  const pages: string[] = []
-  for (let index = 0; index < state.document.countPages(); index += 1) {
+export function extractText(
+  state: OpenDocumentState,
+  options?: PdfExtractTextOptions,
+): string {
+  const totalPages = state.document.countPages()
+  if (totalPages <= 0) return '[PDF Document: 0 pages]'
+  const startPage = Math.min(
+    Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
+    totalPages,
+  )
+  const endPage = Math.min(
+    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+    totalPages,
+  )
+  const searchQuery = options?.search?.trim() ?? ''
+  const searchLower = searchQuery.toLowerCase()
+  const flags: string[] = []
+  if (state.encrypted) flags.push('encrypted')
+  if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
+  const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
+  const sections: string[] = []
+  for (let index = startPage - 1; index < endPage; index += 1) {
+    const pageNum = index + 1
     const page = state.document.loadPage(index)
     try {
-      const structuredText = page.toStructuredText({})
+      const structuredText = page.toStructuredText('preserve-images')
+      let bodyText = ''
+      let hasImages = false
       try {
-        pages.push(structuredText.asText())
+        bodyText = structuredText.asText().trim()
+        if (!bodyText) {
+          structuredText.walk({
+            onImageBlock(_bbox, _matrix, image) {
+              hasImages = true
+              destroyObject(image)
+            },
+          })
+        }
       } finally {
         destroyObject(structuredText)
       }
+      const annotations = pageTextAnnotations(page, index)
+      const bodyEdits = annotations.filter((a) => a.baseline !== undefined)
+      const freeNotes = annotations.filter((a) => a.baseline === undefined)
+      const parts: string[] = []
+      if (bodyText) {
+        parts.push(bodyText)
+      } else if (bodyEdits.length === 0 && freeNotes.length === 0) {
+        parts.push(
+          hasImages
+            ? `[Page ${pageNum}: no selectable text; image-only/scanned]`
+            : `[Page ${pageNum}: blank page]`,
+        )
+      }
+      if (bodyEdits.length > 0) {
+        parts.push(`[Edited Body Text on Page ${pageNum}]\n${bodyEdits.map((a) => a.text).join('\n')}`)
+      }
+      if (freeNotes.length > 0) {
+        parts.push(`[Annotations on Page ${pageNum}]\n${freeNotes.map((a) => `- ${a.text}`).join('\n')}`)
+      }
+      const pageContent = parts.join('\n\n')
+      if (searchLower && !pageContent.toLowerCase().includes(searchLower)) continue
+      sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
     } finally {
       destroyObject(page)
     }
   }
-  return pages.join('\n\n')
+  if (searchQuery) {
+    const header = `[PDF Search "${searchQuery}": ${sections.length} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
+    return sections.length > 0 ? `${header}\n\n${sections.join('\n\n')}` : header
+  }
+  const rangeLabel = startPage === 1 && endPage === totalPages
+    ? `${totalPages} page${totalPages === 1 ? '' : 's'}`
+    : `pages ${startPage}-${endPage} of ${totalPages}`
+  return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${sections.join('\n\n')}`
 }
 
 export function saveDocument(state: OpenDocumentState): PdfSaveResult {

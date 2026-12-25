@@ -1,4 +1,4 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
@@ -99,6 +99,24 @@ export function readWaeRecord(
   }
 }
 
+/** Collect active WAE text annotations for a single already-loaded page (no image previews). */
+export function pageTextAnnotations(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+): PdfTextAnnotationRecord[] {
+  const records: PdfTextAnnotationRecord[] = []
+  const annotations = page.getAnnotations()
+  try {
+    for (const annotation of annotations) {
+      const record = readWaeRecord(page, pageIndex, annotation, false)
+      if (record?.type === 'text' && record.text.trim().length > 0) records.push(record)
+    }
+  } finally {
+    annotations.forEach(destroyObject)
+  }
+  return records
+}
+
 function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
   const records: PdfAnnotationRecord[] = []
   for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
@@ -120,39 +138,52 @@ function listAnnotations(state: OpenDocumentState): PdfAnnotationRecord[] {
   return records
 }
 
-function pageInfos(state: OpenDocumentState): PdfPageInfo[] {
+/**
+ * Inspect page bounds, signature fields, and WAE annotations in a single pass
+ * over the document (1×N `loadPage` WASM crossings instead of 3×N).
+ */
+function inspectDocumentPages(state: OpenDocumentState): {
+  pages: PdfPageInfo[]
+  annotations: PdfAnnotationRecord[]
+  hasSignatures: boolean
+} {
   const pages: PdfPageInfo[] = []
-  for (let index = 0; index < state.document.countPages(); index += 1) {
-    const page = state.document.loadPage(index)
+  const annotations: PdfAnnotationRecord[] = []
+  let hasSignatures = false
+  const count = state.document.countPages()
+  for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
     try {
       const bounds = pageBounds(page)
       pages.push({
-        index,
+        index: pageIndex,
         width: bounds[2] - bounds[0],
         height: bounds[3] - bounds[1],
       })
-    } finally {
-      destroyObject(page)
-    }
-  }
-  return pages
-}
-
-function hasSignatureFields(state: OpenDocumentState): boolean {
-  for (let index = 0; index < state.document.countPages(); index += 1) {
-    const page = state.document.loadPage(index)
-    try {
-      const widgets = page.getWidgets()
+      if (!hasSignatures) {
+        const widgets = page.getWidgets()
+        try {
+          if (widgets.some((widget) => widget.getFieldType() === 'signature')) {
+            hasSignatures = true
+          }
+        } finally {
+          widgets.forEach(destroyObject)
+        }
+      }
+      const pageAnnots = page.getAnnotations()
       try {
-        if (widgets.some((widget) => widget.getFieldType() === 'signature')) return true
+        for (const annotation of pageAnnots) {
+          const record = readWaeRecord(page, pageIndex, annotation, true)
+          if (record) annotations.push(record)
+        }
       } finally {
-        widgets.forEach(destroyObject)
+        pageAnnots.forEach(destroyObject)
       }
     } finally {
       destroyObject(page)
     }
   }
-  return false
+  return { pages, annotations, hasSignatures }
 }
 
 function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
@@ -176,13 +207,14 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
     }
   }
   const journal = journalState(state)
+  const inspected = inspectDocumentPages(state)
   return {
     needsPassword: false,
     encrypted: state.encrypted,
     canAnnotate: state.journalEnabled && state.document.hasPermission('annotate'),
-    hasSignatures: hasSignatureFields(state),
-    pages: pageInfos(state),
-    annotations: listAnnotations(state),
+    hasSignatures: inspected.hasSignatures,
+    pages: inspected.pages,
+    annotations: inspected.annotations,
     ...journal,
   }
 }

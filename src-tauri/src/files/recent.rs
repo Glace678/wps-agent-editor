@@ -1,5 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
+use parking_lot::RwLock;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -31,9 +35,21 @@ impl Default for RecentFileStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct CachedRecent {
+    stamp: Option<FileStamp>,
+    entries: Vec<StoredRecentFile>,
+}
+
 pub struct RecentStore {
     store_path: PathBuf,
     lock: Mutex<()>,
+    cache: RwLock<Option<CachedRecent>>,
     notices: RecoveryNotices,
 }
 
@@ -46,11 +62,18 @@ impl RecentStore {
         Self {
             store_path,
             lock: Mutex::new(()),
+            cache: RwLock::new(None),
             notices,
         }
     }
 
     pub async fn list(&self) -> AppResult<Vec<StoredRecentFile>> {
+        let current_stamp = file_stamp(&self.store_path);
+        if let Some(cached) = self.cache.read().as_ref() {
+            if cached.stamp == current_stamp {
+                return Ok(cached.entries.clone());
+            }
+        }
         let _guard = self.lock.lock().await;
         self.read_unlocked()
     }
@@ -108,9 +131,23 @@ impl RecentStore {
     }
 
     fn read_unlocked(&self) -> AppResult<Vec<StoredRecentFile>> {
+        let current_stamp = file_stamp(&self.store_path);
+        if let Some(cached) = self.cache.read().as_ref() {
+            if cached.stamp == current_stamp {
+                return Ok(cached.entries.clone());
+            }
+        }
         let file: RecentFileStore =
             read_versioned_json(&self.store_path, "recent files", &self.notices)?;
-        Ok(file.entries.into_iter().take(MAX_RECENT).collect())
+        let entries: Vec<StoredRecentFile> = file.entries.into_iter().take(MAX_RECENT).collect();
+        // Refresh the stamp after read_versioned_json because recovery may have
+        // quarantined a corrupt file or restored a backup.
+        let post_stamp = file_stamp(&self.store_path);
+        *self.cache.write() = Some(CachedRecent {
+            stamp: post_stamp,
+            entries: entries.clone(),
+        });
+        Ok(entries)
     }
 
     fn write_unlocked(&self, entries: &[StoredRecentFile]) -> AppResult<()> {
@@ -120,8 +157,21 @@ impl RecentStore {
                 version: DATA_SCHEMA_VERSION,
                 entries: entries.to_vec(),
             },
-        )
+        )?;
+        *self.cache.write() = Some(CachedRecent {
+            stamp: file_stamp(&self.store_path),
+            entries: entries.to_vec(),
+        });
+        Ok(())
     }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
 }
 
 fn now_ms() -> u64 {

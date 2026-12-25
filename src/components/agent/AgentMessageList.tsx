@@ -1,9 +1,10 @@
 import { memo } from 'react'
-import { Bot, Database, Wrench } from 'lucide-react'
+import { Bot, Brain, Database, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
 import type { ChatMessage } from '@/types/agent'
+import { AgentMarkdown } from './AgentMarkdown'
 
 type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
 type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
@@ -57,7 +58,15 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
         )}
 
         {content && (
-          <p className="whitespace-pre-wrap break-words">{content}</p>
+          isUser ? (
+            <p className="whitespace-pre-wrap break-words">{content}</p>
+          ) : (
+            <AgentMarkdown
+              content={content}
+              copyLabel={t('agentUi.copyCode')}
+              copiedLabel={t('agentUi.copiedCode')}
+            />
+          )
         )}
 
         {/* Attachments within message */}
@@ -93,26 +102,54 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
           </div>
         )}
 
-        {/* Token cache hit rate badge */}
-        {!isUser && msg.cacheUsage?.measured && (
-          <div
-            className="mt-2 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400"
-            title={t('agentUi.cacheRate', {
-              rate: `${(msg.cacheUsage.hitRate * 100).toFixed(1)}%`,
-              read: msg.cacheUsage.cacheReadTokens,
-              total: msg.cacheUsage.cacheReadTokens + msg.cacheUsage.cacheMissTokens,
-            })}
-            aria-label={t('agentUi.cacheRate', {
-              rate: `${(msg.cacheUsage.hitRate * 100).toFixed(1)}%`,
-              read: msg.cacheUsage.cacheReadTokens,
-              total: msg.cacheUsage.cacheReadTokens + msg.cacheUsage.cacheMissTokens,
-            })}
-            data-testid="agent-cache-rate"
-          >
-            <Database className="h-2.5 w-2.5" />
-            <span>{(msg.cacheUsage.hitRate * 100).toFixed(1)}% Cache</span>
-          </div>
-        )}
+        {/* Token cache hit rate & reasoning token badges */}
+        {!isUser && msg.cacheUsage?.measured && (() => {
+          const { hitRate, cacheReadTokens, cacheWriteTokens, cacheMissTokens, reasoningTokens } = msg.cacheUsage
+          const rateText = `${(hitRate * 100).toFixed(1)}%`
+          const detailsLabel = t('agentUi.cacheDetails', {
+            rate: rateText,
+            read: cacheReadTokens,
+            write: cacheWriteTokens,
+            miss: cacheMissTokens,
+          })
+          const badgeTone = hitRate >= 0.5
+            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+            : hitRate > 0
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+              : cacheWriteTokens > 0
+                ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+                : 'border-border/70 bg-muted/50 text-muted-foreground'
+          const badgeText = hitRate === 0 && cacheWriteTokens > 0
+            ? t('agentUi.cacheWarmedBadge')
+            : t('agentUi.cacheBadge', { rate: rateText })
+
+          return (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <div
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium tabular-nums',
+                  badgeTone,
+                )}
+                title={detailsLabel}
+                aria-label={detailsLabel}
+                data-testid="agent-cache-rate"
+              >
+                <Database className="h-2.5 w-2.5 shrink-0" />
+                <span>{badgeText}</span>
+              </div>
+              {reasoningTokens > 0 && (
+                <div
+                  className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium tabular-nums text-violet-700 dark:text-violet-400"
+                  title={t('agentUi.reasoningTokens', { count: reasoningTokens })}
+                  aria-label={t('agentUi.reasoningTokens', { count: reasoningTokens })}
+                >
+                  <Brain className="h-2.5 w-2.5 shrink-0" />
+                  <span>{reasoningTokens}</span>
+                </div>
+              )}
+            </div>
+          )
+        })()}
       </div>
     </div>
   )

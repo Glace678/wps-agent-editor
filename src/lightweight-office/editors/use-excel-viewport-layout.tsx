@@ -430,8 +430,8 @@ export function useExcelViewportLayout({
       closeControl.click()
     }
 
-    // Dialogs are rare, but this observer also sees every sheet mutation. Run
-    // the decoration at most once per frame instead of once per record.
+    // Dialogs are rare, but this observer also sees every sheet mutation. Filter
+    // records so routine cell-edit / selection mutations never schedule a scan.
     let dialogFrame: number | null = null
     const scheduleDialogDecoration = () => {
       if (dialogFrame !== null) return
@@ -440,7 +440,33 @@ export function useExcelViewportLayout({
         decorateFortuneDialogs()
       })
     }
-    const dialogObserver = new MutationObserver(scheduleDialogDecoration)
+    const isDialogRelevantNode = (node: Node): boolean => {
+      if (!(node instanceof Element)) return false
+      return node.matches('.fortune-modal-container, .fortune-dialog, img')
+        || Boolean(node.closest('.fortune-modal-container, .fortune-dialog'))
+        || Boolean(node.querySelector('.fortune-modal-container, .fortune-dialog'))
+    }
+    const dialogObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (record.target instanceof Element && record.target.closest('.fortune-dialog')) {
+            scheduleDialogDecoration()
+            return
+          }
+          continue
+        }
+        if (record.target instanceof Element && record.target.closest('.fortune-modal-container, .fortune-dialog')) {
+          scheduleDialogDecoration()
+          return
+        }
+        for (const added of record.addedNodes) {
+          if (isDialogRelevantNode(added)) {
+            scheduleDialogDecoration()
+            return
+          }
+        }
+      }
+    })
     dialogObserver.observe(shell, {
       childList: true,
       subtree: true,
@@ -459,7 +485,26 @@ export function useExcelViewportLayout({
         decorateExcelToolbarShortcuts(shell)
       }, 0)
     }
-    const toolbarShortcutObserver = new MutationObserver(scheduleToolbarShortcutDecoration)
+    const isToolbarRelevantElement = (node: Node): boolean => {
+      if (!(node instanceof Element)) return false
+      return node.matches('.fortune-toolbar, .fortune-toolbar-more-container')
+        || Boolean(node.closest('.fortune-toolbar, .fortune-toolbar-more-container'))
+        || Boolean(node.querySelector('.fortune-toolbar, .fortune-toolbar-more-container'))
+    }
+    const toolbarShortcutObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (isToolbarRelevantElement(record.target)) {
+          scheduleToolbarShortcutDecoration()
+          return
+        }
+        for (const added of record.addedNodes) {
+          if (isToolbarRelevantElement(added)) {
+            scheduleToolbarShortcutDecoration()
+            return
+          }
+        }
+      }
+    })
     toolbarShortcutObserver.observe(shell, {
       childList: true,
       subtree: true,

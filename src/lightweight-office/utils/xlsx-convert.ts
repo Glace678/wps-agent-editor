@@ -3,12 +3,12 @@ import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
-import { applyFortuneCellStyle, hasVisibleExplicitStyle, parseThemeColors, toFortuneInlineStringRuns, toFortuneStyle } from './xlsx-cell-formats'
+import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
 import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
-import { applyCommentsToCelldata, applyFortuneCellComment, collectFortuneComments } from './xlsx-comments'
+import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comments'
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
-import { applyFortuneBorders, collectFortuneBorderInfo } from './xlsx-borders'
+import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
 import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
@@ -27,6 +27,8 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   ] as const))
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
+  const convertStyle = createFortuneStyleConverter(themeColors)
+  const convertBorder = createFortuneBorderConverter(themeColors)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -34,52 +36,84 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
   return styledWorkbook.worksheets.map((styledSheet, order) => {
     const celldata: NonNullable<Sheet['celldata']> = []
+    const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
-    // F2: includeEmpty so cells carrying style only (fill, border-backed
-    // formatting, alignment) are not dropped on import.
+    // F2: single-pass traversal over includeEmpty rows/cells collects values,
+    // styles, hyperlinks, comments, and borders together without 3x scans.
     const rowlen: Record<string, number> = {}
     const rowhidden: Record<string, number> = {}
     styledSheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
-      if (row.hidden) rowhidden[String(rowNumber - 1)] = 1
+      const r = rowNumber - 1
+      if (row.hidden) rowhidden[String(r)] = 1
       const rowHeight = Number(row.height)
       if (Number.isFinite(rowHeight) && rowHeight > 0) {
-        rowlen[String(rowNumber - 1)] = Math.max(
+        rowlen[String(r)] = Math.max(
           Math.round(rowHeight * POINT_TO_PIXEL),
           1,
         )
       }
       row.eachCell({ includeEmpty: true }, (styledCell, columnNumber) => {
-        const formula = styledCell.formula
-          ? '=' + styledCell.formula.replace(/^=/, '')
-          : undefined
+        const c = columnNumber - 1
+        const borderEntry = convertBorder(
+          styledCell.border as Parameters<typeof convertBorder>[0],
+          r,
+          c,
+        )
+        if (borderEntry) borderInfo.push(borderEntry)
+
+        const ps = extractFortuneCellComment(styledCell)
         const rawValue = styledCell.value
-        if (rawValue && typeof rawValue === 'object' && 'hyperlink' in rawValue) {
-          const link = importHyperlink(rawValue.hyperlink)
-          if (link) hyperlink[(rowNumber - 1) + '_' + (columnNumber - 1)] = link
+        const isObjectValue = rawValue !== null && typeof rawValue === 'object'
+        let formula: string | undefined
+        if (isObjectValue) {
+          const rawFormula = styledCell.formula
+          if (rawFormula) {
+            formula = rawFormula.charCodeAt(0) === 61 ? rawFormula : '=' + rawFormula
+          }
+          if ('hyperlink' in rawValue) {
+            const rawHyperlink = (rawValue as { hyperlink?: unknown }).hyperlink
+            if (typeof rawHyperlink === 'string') {
+              const link = importHyperlink(rawHyperlink)
+              if (link) hyperlink[`${r}_${c}`] = link
+            }
+          }
         }
-        const cachedValue = formula && rawValue && typeof rawValue === 'object'
-          ? 'result' in rawValue ? rawValue.result : undefined
+        const cachedValue = formula && isObjectValue
+          ? ('result' in rawValue ? (rawValue as { result?: unknown }).result : undefined)
           : rawValue
-        const value = normalizeExcelValue(cachedValue)
-        const style = toFortuneStyle(styledCell, themeColors)
+        const value = (
+          typeof cachedValue === 'string'
+          || typeof cachedValue === 'number'
+          || typeof cachedValue === 'boolean'
+        )
+          ? cachedValue
+          : normalizeExcelValue(cachedValue)
+        const { style, visible } = convertStyle(styledCell)
         if (value === undefined && formula === undefined) {
-          // Blank cell: keep it only when its own formatting is visible.
-          if (hasVisibleExplicitStyle(style)) {
+          // Blank cell: keep it only when its own formatting is visible or it carries a comment.
+          if (visible) {
             celldata.push({
-              r: rowNumber - 1,
-              c: columnNumber - 1,
-              v: style,
+              r,
+              c,
+              v: ps ? { ...style, ps } : { ...style },
             })
+          } else if (ps) {
+            celldata.push({ r, c, v: { ps } })
           }
           return
         }
 
-        const richTextRuns = toFortuneInlineStringRuns(styledCell, themeColors)
+        const richTextRuns = isObjectValue && 'richText' in rawValue
+          ? toFortuneInlineStringRuns(styledCell, themeColors, style)
+          : undefined
         const richTextValue = richTextRuns?.map((run) => String(run.v ?? '')).join('')
         const normalizedValue = richTextValue ?? value
-        const errorValue = cachedValue && typeof cachedValue === 'object' && 'error' in cachedValue
+        const errorValue = cachedValue !== null
+          && typeof cachedValue === 'object'
+          && 'error' in cachedValue
         const numberFormat = styledCell.numFmt?.trim() || 'General'
-        const cellType = normalizedValue instanceof Date
+        const isDate = normalizedValue instanceof Date
+        const cellType = isDate
           ? 'd'
           : errorValue
             ? 'e'
@@ -89,33 +123,36 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
                 ? 'b'
                 : 'g'
 
-        const cellValue = normalizedValue instanceof Date
+        const cellValue = isDate
           ? normalizedValue.toISOString().slice(0, -1)
           : normalizedValue
+        const displayText = cellValue === undefined
+          ? undefined
+          : (isDate || errorValue)
+            ? String(cellValue)
+            : typeof rawValue === 'string'
+              ? rawValue
+              : (typeof rawValue === 'number' || typeof rawValue === 'boolean')
+                ? String(rawValue)
+                : richTextValue !== undefined
+                  ? richTextValue
+                  : (styledCell.text || String(cellValue))
         celldata.push({
-          r: rowNumber - 1,
-          c: columnNumber - 1,
+          r,
+          c,
           v: {
             v: cellValue,
-            m: cellValue === undefined
-              ? undefined
-              : (normalizedValue instanceof Date || errorValue)
-                ? String(cellValue)
-                : styledCell.text || String(cellValue),
+            m: displayText,
             f: formula,
             ct: richTextRuns
               ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
               : { fa: numberFormat, t: cellType },
             ...style,
+            ...(ps ? { ps } : {}),
           },
         })
       })
     })
-
-    // wps_04 F2: comments attach to celldata entries (adding blank entries
-    // for cells that only carry a note).
-    const comments = collectFortuneComments(styledSheet)
-    applyCommentsToCelldata(celldata, comments)
 
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),
@@ -127,8 +164,6 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     }
     if (Object.keys(rowlen).length > 0) config.rowlen = rowlen
     if (Object.keys(rowhidden).length > 0) config.rowhidden = rowhidden
-    // wps_04 F2: cell borders.
-    const borderInfo = collectFortuneBorderInfo(styledSheet, themeColors)
     if (borderInfo.length > 0) config.borderInfo = borderInfo
 
     return {

@@ -100,8 +100,13 @@ pub fn run() {
             },
         ))
         .setup(|app| {
-            // Reap PTY process groups orphaned by a crashed previous instance.
-            process::terminal::reap_orphan_sessions(app.handle());
+            // Reap PTY process groups orphaned by a crashed previous instance
+            // off the startup critical path so Unix process inspection never
+            // delays initial window paint.
+            let orphan_handle = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("wae-orphan-reap".to_owned())
+                .spawn(move || process::terminal::reap_orphan_sessions(&orphan_handle));
             update_health::record_startup(app.handle())?;
             let updater_smoke = updater_smoke::SmokeSpec::from_process()?;
             let runtime_smoke = runtime_smoke::SmokeSpec::from_process()?;
@@ -127,6 +132,7 @@ pub fn run() {
             }
             register_initial_file(&state, "main");
             app.manage(state);
+            documents::fonts::prewarm_catalog();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -1,0 +1,1528 @@
+import type { AgentEditCommand, DocumentOperationResult } from '@/types/document'
+import { escapeHtmlText } from '../editors/notepad-tables'
+
+export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
+
+export interface WordRunSpan {
+  text: string
+  from: number
+  to: number
+  charStart: number
+  charEnd: number
+  marks: readonly unknown[]
+}
+
+export interface WordTableCellInfo {
+  row: number // 1-based
+  col: number // 1-based
+  nodePos: number
+  nodeSize: number
+  contentFrom: number
+  contentTo: number
+  text: string
+  runs: WordRunSpan[]
+}
+
+export interface WordBlockInfo {
+  blockIndex: number // 1-based
+  kind: 'heading' | 'paragraph' | 'listItem' | 'table'
+  headingLevel?: number
+  listMarker?: string
+  tableIndex?: number // 1-based for kind === 'table'
+  nodePos: number
+  nodeSize: number
+  contentFrom: number
+  contentTo: number
+  text: string
+  runs: WordRunSpan[]
+  cells?: WordTableCellInfo[]
+  rowCount?: number
+  colCount?: number
+}
+
+interface TextMatchCandidate {
+  from: number
+  to: number
+  blockIndex: number
+  charStart: number
+  charEnd: number
+  blockText: string
+  snippet: string
+  matchMode: 'exact' | 'normalized'
+  runs: WordRunSpan[]
+  matchedText: string
+}
+
+/** Normalized text along with exact character-index mapping back to raw text. */
+interface NormalizedMapping {
+  normalized: string
+  /** For each index i in `normalized`, original start char offset (inclusive). */
+  rawStarts: number[]
+  /** For each index i in `normalized`, original end char offset (exclusive). */
+  rawEnds: number[]
+}
+
+function normalizeCharForMatch(ch: string): string | null {
+  switch (ch) {
+    case '\u201C': // “
+    case '\u201D': // ”
+    case '\u201E': // „
+    case '\u201F': // ‟
+    case '\u00AB': // «
+    case '\u00BB': // »
+      return '"'
+    case '\u2018': // ‘
+    case '\u2019': // ’
+    case '\u201A': // ‚
+    case '\u201B': // ‛
+      return "'"
+    case '\u2013': // –
+    case '\u2014': // —
+    case '\u2212': // −
+      return '-'
+    case '\u00A0': // NBSP
+    case '\u2002':
+    case '\u2003':
+    case '\u2009':
+    case '\u202F':
+    case '\u3000':
+    case '\t':
+      return ' '
+    case '\u200B': // ZWSP
+    case '\u200C':
+    case '\u200D':
+    case '\uFEFF':
+      return null // strip invisible zero-width formatting characters
+    default:
+      return ch
+  }
+}
+
+export function buildNormalizedMapping(raw: string): NormalizedMapping {
+  let normalized = ''
+  const rawStarts: number[] = []
+  const rawEnds: number[] = []
+  let i = 0
+  while (i < raw.length) {
+    const mapped = normalizeCharForMatch(raw[i])
+    if (mapped === null) {
+      i += 1
+      continue
+    }
+    if (mapped === ' ') {
+      const runStart = i
+      i += 1
+      while (i < raw.length) {
+        const next = normalizeCharForMatch(raw[i])
+        if (next === ' ' || next === null) i += 1
+        else break
+      }
+      normalized += ' '
+      rawStarts.push(runStart)
+      rawEnds.push(i)
+      continue
+    }
+    normalized += mapped
+    rawStarts.push(i)
+    rawEnds.push(i + 1)
+    i += 1
+  }
+  return { normalized, rawStarts, rawEnds }
+}
+
+function normalizeSearchNeedle(raw: string): string {
+  return buildNormalizedMapping(raw).normalized
+}
+
+function isStructuredPmDoc(doc: any): boolean {
+  return Boolean(
+    doc
+    && typeof doc.childCount === 'number'
+    && typeof doc.forEach === 'function',
+  )
+}
+
+function nodeTypeName(node: any): string {
+  return String(node?.type?.name ?? '')
+}
+
+function detectHeadingLevel(node: any): number | undefined {
+  const name = nodeTypeName(node).toLowerCase()
+  if (name === 'heading') {
+    const level = Number(node?.attrs?.level ?? node?.attrs?.headingLevel ?? 1)
+    return Number.isFinite(level) && level >= 1 && level <= 6 ? Math.floor(level) : 1
+  }
+  const styleId = String(
+    node?.attrs?.paragraphProperties?.pStyle
+    ?? node?.attrs?.pStyle
+    ?? node?.attrs?.styleId
+    ?? node?.attrs?.style
+    ?? '',
+  )
+  const headingMatch = styleId.match(/^heading\s*([1-6])$/i) || styleId.match(/^Heading([1-6])$/i)
+  if (headingMatch) return Number(headingMatch[1])
+  if (/^title$/i.test(styleId)) return 1
+  return undefined
+}
+
+function detectListMarker(node: any, listContext?: { ordered: boolean; index: number }): string | undefined {
+  if (listContext) return listContext.ordered ? `${listContext.index}.` : '-'
+  const numPr = node?.attrs?.paragraphProperties?.numPr ?? node?.attrs?.numPr
+  if (numPr && (numPr.numId !== undefined || numPr.ilvl !== undefined)) {
+    return '-'
+  }
+  return undefined
+}
+
+function collectRunsFromNode(node: any, basePos: number): { text: string; runs: WordRunSpan[] } {
+  const runs: WordRunSpan[] = []
+  let text = ''
+  const visit = (child: any, pos: number) => {
+    if (!child) return
+    if (child.isText && typeof child.text === 'string') {
+      const charStart = text.length
+      text += child.text
+      runs.push({
+        text: child.text,
+        from: pos,
+        to: pos + child.text.length,
+        charStart,
+        charEnd: text.length,
+        marks: Array.isArray(child.marks) ? child.marks : [],
+      })
+      return
+    }
+    const name = nodeTypeName(child).toLowerCase()
+    if (name === 'hardbreak' || name === 'hard_break' || name === 'br') {
+      const charStart = text.length
+      text += '\n'
+      runs.push({
+        text: '\n',
+        from: pos,
+        to: pos + (typeof child.nodeSize === 'number' ? child.nodeSize : 1),
+        charStart,
+        charEnd: text.length,
+        marks: [],
+      })
+      return
+    }
+    if (name === 'tab') {
+      const charStart = text.length
+      text += '\t'
+      runs.push({
+        text: '\t',
+        from: pos,
+        to: pos + (typeof child.nodeSize === 'number' ? child.nodeSize : 1),
+        charStart,
+        charEnd: text.length,
+        marks: [],
+      })
+      return
+    }
+    if (typeof child.forEach === 'function') {
+      child.forEach((grand: any, offset: number) => {
+        visit(grand, pos + 1 + offset)
+      })
+    }
+  }
+  if (typeof node.forEach === 'function') {
+    node.forEach((child: any, offset: number) => {
+      visit(child, basePos + 1 + offset)
+    })
+  }
+  return { text, runs }
+}
+
+function collectTableCells(tableNode: any, tablePos: number): {
+  cells: WordTableCellInfo[]
+  rowCount: number
+  colCount: number
+} {
+  const cells: WordTableCellInfo[] = []
+  let rowIndex = 0
+  let maxCols = 0
+
+  const walkRows = (container: any, containerPos: number) => {
+    if (typeof container?.forEach !== 'function') return
+    container.forEach((rowNode: any, rowOffset: number) => {
+      const rName = nodeTypeName(rowNode).toLowerCase()
+      const rowPos = containerPos + 1 + rowOffset
+      if (rName === 'tablerow' || rName === 'table_row' || rName === 'tr') {
+        rowIndex += 1
+        let colIndex = 0
+        if (typeof rowNode.forEach === 'function') {
+          rowNode.forEach((cellNode: any, cellOffset: number) => {
+            const cName = nodeTypeName(cellNode).toLowerCase()
+            if (
+              cName === 'tablecell'
+              || cName === 'table_cell'
+              || cName === 'tableheader'
+              || cName === 'table_header'
+              || cName === 'tc'
+            ) {
+              colIndex += 1
+              const cellPos = rowPos + 1 + cellOffset
+              const cellSize = typeof cellNode.nodeSize === 'number' ? cellNode.nodeSize : 2
+              const paragraphs: string[] = []
+              const cellRuns: WordRunSpan[] = []
+              let cellText = ''
+              const appendNodeText = (child: any, childPos: number) => {
+                const { text, runs } = collectRunsFromNode(child, childPos)
+                if (paragraphs.length > 0 && (text.length > 0 || runs.length > 0)) {
+                  cellText += '\n'
+                }
+                const shift = cellText.length
+                for (const run of runs) {
+                  cellRuns.push({
+                    ...run,
+                    charStart: run.charStart + shift,
+                    charEnd: run.charEnd + shift,
+                  })
+                }
+                cellText += text
+                paragraphs.push(text)
+              }
+              if (typeof cellNode.forEach === 'function') {
+                cellNode.forEach((child: any, childOffset: number) => {
+                  appendNodeText(child, cellPos + 1 + childOffset)
+                })
+              }
+              cells.push({
+                row: rowIndex,
+                col: colIndex,
+                nodePos: cellPos,
+                nodeSize: cellSize,
+                contentFrom: cellPos + 1,
+                contentTo: cellPos + Math.max(1, cellSize - 1),
+                text: cellText,
+                runs: cellRuns,
+              })
+            }
+          })
+        }
+        if (colIndex > maxCols) maxCols = colIndex
+      } else if (typeof rowNode.forEach === 'function') {
+        walkRows(rowNode, rowPos)
+      }
+    })
+  }
+
+  walkRows(tableNode, tablePos)
+  return { cells, rowCount: rowIndex, colCount: maxCols }
+}
+
+export function collectWordBlocks(doc: any): WordBlockInfo[] {
+  const blocks: WordBlockInfo[] = []
+  let tableCounter = 0
+
+  if (isStructuredPmDoc(doc)) {
+    const pushLeafBlock = (
+      node: any,
+      pos: number,
+      listContext?: { ordered: boolean; index: number },
+    ) => {
+      const nodeSize = typeof node.nodeSize === 'number' ? node.nodeSize : 2
+      const { text, runs } = collectRunsFromNode(node, pos)
+      const headingLevel = detectHeadingLevel(node)
+      const listMarker = headingLevel ? undefined : detectListMarker(node, listContext)
+      const kind: WordBlockInfo['kind'] = headingLevel
+        ? 'heading'
+        : listMarker
+          ? 'listItem'
+          : 'paragraph'
+      blocks.push({
+        blockIndex: blocks.length + 1,
+        kind,
+        headingLevel,
+        listMarker,
+        nodePos: pos,
+        nodeSize,
+        contentFrom: pos + 1,
+        contentTo: pos + Math.max(1, nodeSize - 1),
+        text,
+        runs,
+      })
+    }
+
+    const walk = (container: any, basePos: number, isRoot: boolean) => {
+      container.forEach((node: any, offset: number) => {
+        const pos = isRoot ? offset : basePos + 1 + offset
+        const name = nodeTypeName(node).toLowerCase()
+        if (name === 'table') {
+          tableCounter += 1
+          const nodeSize = typeof node.nodeSize === 'number' ? node.nodeSize : 2
+          const { cells, rowCount, colCount } = collectTableCells(node, pos)
+          const rowGroups = new Map<number, WordTableCellInfo[]>()
+          for (const cell of cells) {
+            const list = rowGroups.get(cell.row) ?? []
+            list.push(cell)
+            rowGroups.set(cell.row, list)
+          }
+          const tableText = [...rowGroups.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, rowCells]) => rowCells.map((c) => c.text.replace(/\n/g, ' ')).join(' | '))
+            .join('\n')
+          blocks.push({
+            blockIndex: blocks.length + 1,
+            kind: 'table',
+            tableIndex: tableCounter,
+            nodePos: pos,
+            nodeSize,
+            contentFrom: pos + 1,
+            contentTo: pos + Math.max(1, nodeSize - 1),
+            text: tableText,
+            runs: cells.flatMap((c) => c.runs),
+            cells,
+            rowCount,
+            colCount,
+          })
+          return
+        }
+        if (name === 'bulletlist' || name === 'bullet_list' || name === 'orderedlist' || name === 'ordered_list') {
+          const ordered = name.includes('ordered')
+          let idx = 0
+          if (typeof node.forEach === 'function') {
+            node.forEach((item: any, itemOffset: number) => {
+              idx += 1
+              const itemPos = pos + 1 + itemOffset
+              if (typeof item.forEach === 'function') {
+                let emitted = false
+                item.forEach((inner: any, innerOffset: number) => {
+                  const innerPos = itemPos + 1 + innerOffset
+                  const innerName = nodeTypeName(inner).toLowerCase()
+                  if (innerName === 'paragraph' || innerName === 'heading') {
+                    pushLeafBlock(inner, innerPos, emitted ? undefined : { ordered, index: idx })
+                    emitted = true
+                  } else {
+                    walk(inner, innerPos, false)
+                  }
+                })
+                if (!emitted) pushLeafBlock(item, itemPos, { ordered, index: idx })
+              } else {
+                pushLeafBlock(item, itemPos, { ordered, index: idx })
+              }
+            })
+          }
+          return
+        }
+        if (name === 'paragraph' || name === 'heading' || node.isTextblock) {
+          pushLeafBlock(node, pos)
+          return
+        }
+        if (typeof node.forEach === 'function' && node.childCount > 0) {
+          walk(node, pos, false)
+          return
+        }
+        pushLeafBlock(node, pos)
+      })
+    }
+
+    walk(doc, 0, true)
+    return blocks
+  }
+
+  // Fallback for lightweight mock docs (e.g. unit tests exposing only `descendants`).
+  if (typeof doc?.descendants === 'function') {
+    const runs: WordRunSpan[] = []
+    let text = ''
+    let minPos = Number.POSITIVE_INFINITY
+    let maxPos = 0
+    doc.descendants((node: any, pos: number) => {
+      if (!node?.isText || typeof node.text !== 'string') return
+      const charStart = text.length
+      text += node.text
+      const to = pos + node.text.length
+      if (pos < minPos) minPos = pos
+      if (to > maxPos) maxPos = to
+      runs.push({
+        text: node.text,
+        from: pos,
+        to,
+        charStart,
+        charEnd: text.length,
+        marks: Array.isArray(node.marks) ? node.marks : [],
+      })
+    })
+    if (runs.length > 0) {
+      blocks.push({
+        blockIndex: 1,
+        kind: 'paragraph',
+        nodePos: Number.isFinite(minPos) ? Math.max(0, minPos - 1) : 0,
+        nodeSize: Math.max(2, maxPos - (Number.isFinite(minPos) ? Math.max(0, minPos - 1) : 0) + 1),
+        contentFrom: Number.isFinite(minPos) ? minPos : 1,
+        contentTo: maxPos,
+        text,
+        runs,
+      })
+    }
+  }
+  return blocks
+}
+
+function formatBlockLine(block: WordBlockInfo): string {
+  if (block.kind === 'table' && block.cells) {
+    const tIdx = block.tableIndex ?? 1
+    const byRow = new Map<number, WordTableCellInfo[]>()
+    for (const cell of block.cells) {
+      const list = byRow.get(cell.row) ?? []
+      list.push(cell)
+      byRow.set(cell.row, list)
+    }
+    const header = `[P${block.blockIndex} | Table T${tIdx} (${block.rowCount ?? byRow.size}x${block.colCount ?? 0})]`
+    const rows = [...byRow.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, rowCells]) =>
+        rowCells
+          .map((c) => `[T${tIdx} R${c.row}C${c.col}] ${c.text.replace(/\n/g, ' / ')}`)
+          .join(' | '),
+      )
+    return [header, ...rows].join('\n')
+  }
+  if (block.kind === 'heading') {
+    return `[P${block.blockIndex} | H${block.headingLevel ?? 1}] ${block.text}`
+  }
+  if (block.kind === 'listItem') {
+    return `[P${block.blockIndex} | list:${block.listMarker ?? '-'}] ${block.text}`
+  }
+  return `[P${block.blockIndex}] ${block.text}`
+}
+
+function resolveSelectionSummary(editor: any, blocks: WordBlockInfo[]): {
+  blockIndex?: number
+  from: number
+  to: number
+  selectedText?: string
+} | null {
+  const sel = editor?.state?.selection
+  if (!sel || typeof sel.from !== 'number' || typeof sel.to !== 'number') return null
+  const block = blocks.find((b) => sel.from >= b.nodePos && sel.from <= b.nodePos + b.nodeSize)
+  let selectedText: string | undefined
+  if (sel.to > sel.from && typeof editor?.state?.doc?.textBetween === 'function') {
+    try {
+      selectedText = String(editor.state.doc.textBetween(sel.from, sel.to, '\n') ?? '').slice(0, 200)
+    } catch {
+      selectedText = undefined
+    }
+  }
+  return {
+    blockIndex: block?.blockIndex,
+    from: sel.from,
+    to: sel.to,
+    selectedText,
+  }
+}
+
+export function readWordDocument(
+  editor: any,
+  options?: { startBlock?: number; endBlock?: number; search?: string },
+): DocumentOperationResult {
+  const doc = editor?.state?.doc
+  if (!doc) return { success: false, error: 'Word editor not ready' }
+
+  // Lightweight unit-test mocks expose only `textContent` + `descendants` without
+  // ProseMirror `childCount`/`forEach`; preserve their exact raw text contract.
+  if (!isStructuredPmDoc(doc) && !editor?.doc?.blocks?.list) {
+    return { success: true, content: doc.textContent ?? '' }
+  }
+
+  const allBlocks = collectWordBlocks(doc)
+  const totalBlocks = allBlocks.length
+  const tableCount = allBlocks.filter((b) => b.kind === 'table').length
+  const paragraphCount = totalBlocks - tableCount
+  const outline = allBlocks
+    .filter((b) => b.kind === 'heading')
+    .map((b) => ({ blockIndex: b.blockIndex, level: b.headingLevel ?? 1, text: b.text }))
+  const selection = resolveSelectionSummary(editor, allBlocks)
+
+  let filtered = allBlocks
+  const searchNeedle = options?.search?.trim()
+  if (searchNeedle) {
+    const normNeedle = normalizeSearchNeedle(searchNeedle).toLowerCase()
+    filtered = filtered.filter((b) => {
+      if (b.text.toLowerCase().includes(searchNeedle.toLowerCase())) return true
+      return normalizeSearchNeedle(b.text).toLowerCase().includes(normNeedle)
+    })
+  }
+  const startBlock = typeof options?.startBlock === 'number' && Number.isFinite(options.startBlock)
+    ? Math.max(1, Math.floor(options.startBlock))
+    : 1
+  const endBlock = typeof options?.endBlock === 'number' && Number.isFinite(options.endBlock)
+    ? Math.max(startBlock, Math.floor(options.endBlock))
+    : totalBlocks
+  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+    filtered = filtered.filter((b) => b.blockIndex >= startBlock && b.blockIndex <= endBlock)
+  }
+
+  const headerParts = [
+    `[Word Document: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
+  ]
+  if (selection?.blockIndex) {
+    headerParts.push(
+      selection.selectedText
+        ? `[Selection: P${selection.blockIndex} "${selection.selectedText}"]`
+        : `[Cursor: P${selection.blockIndex}]`,
+    )
+  }
+  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+    headerParts.push(`[Range: P${startBlock}-P${Math.min(endBlock, totalBlocks)}]`)
+  }
+  if (searchNeedle) {
+    headerParts.push(`[Filter: "${searchNeedle}" (${filtered.length} matching blocks)]`)
+  }
+
+  const MAX_READ_CHARS = 48_000
+  const lines: string[] = [headerParts.join(' ')]
+  let charCount = lines[0].length
+  let truncated = false
+  let lastShownBlock = 0
+  for (const block of filtered) {
+    const line = formatBlockLine(block)
+    if (lines.length > 1 && charCount + line.length + 1 > MAX_READ_CHARS) {
+      truncated = true
+      break
+    }
+    lines.push(line)
+    charCount += line.length + 1
+    lastShownBlock = block.blockIndex
+  }
+  if (truncated) {
+    lines.push(
+      `[Truncated after P${lastShownBlock} of ${totalBlocks} blocks. Call read_document with {"startBlock": ${lastShownBlock + 1}, "endBlock": ${Math.min(totalBlocks, lastShownBlock + 80)}} to read more.]`,
+    )
+  }
+
+  return {
+    success: true,
+    content: lines.join('\n'),
+    totalBlocks,
+    paragraphCount,
+    tableCount,
+    outline,
+    selection,
+    truncated,
+    blocks: filtered.slice(0, 200).map((b) => ({
+      blockIndex: b.blockIndex,
+      kind: b.kind,
+      headingLevel: b.headingLevel,
+      tableIndex: b.tableIndex,
+      text: b.text.slice(0, 400),
+    })),
+  }
+}
+
+function charOffsetToPmPos(runs: WordRunSpan[], charOffset: number, isEnd: boolean): number | null {
+  if (runs.length === 0) return null
+  for (const run of runs) {
+    if (isEnd) {
+      if (charOffset > run.charStart && charOffset <= run.charEnd) {
+        return run.from + (charOffset - run.charStart)
+      }
+    } else if (charOffset >= run.charStart && charOffset < run.charEnd) {
+      return run.from + (charOffset - run.charStart)
+    }
+  }
+  const last = runs[runs.length - 1]
+  if (charOffset === last.charEnd) return last.to
+  const first = runs[0]
+  if (charOffset === first.charStart) return first.from
+  return null
+}
+
+function makeSnippet(text: string, start: number, end: number): string {
+  const left = Math.max(0, start - 32)
+  const right = Math.min(text.length, end + 32)
+  const prefix = left > 0 ? '...' : ''
+  const suffix = right < text.length ? '...' : ''
+  return `${prefix}${text.slice(left, right)}${suffix}`
+}
+
+function findMatchesInSegment(
+  blockIndex: number,
+  text: string,
+  runs: WordRunSpan[],
+  search: string,
+  mode: 'exact' | 'normalized',
+): TextMatchCandidate[] {
+  const results: TextMatchCandidate[] = []
+  if (!text || runs.length === 0) return results
+
+  if (mode === 'exact') {
+    let idx = 0
+    while (idx <= text.length - search.length) {
+      const found = text.indexOf(search, idx)
+      if (found < 0) break
+      const charEnd = found + search.length
+      const from = charOffsetToPmPos(runs, found, false)
+      const to = charOffsetToPmPos(runs, charEnd, true)
+      if (from !== null && to !== null && to >= from) {
+        results.push({
+          from,
+          to,
+          blockIndex,
+          charStart: found,
+          charEnd,
+          blockText: text,
+          snippet: makeSnippet(text, found, charEnd),
+          matchMode: 'exact',
+          runs,
+          matchedText: text.slice(found, charEnd),
+        })
+      }
+      idx = found + Math.max(1, search.length)
+    }
+    return results
+  }
+
+  const normNeedle = normalizeSearchNeedle(search)
+  if (!normNeedle) return results
+  const map = buildNormalizedMapping(text)
+  let idx = 0
+  while (idx <= map.normalized.length - normNeedle.length) {
+    const found = map.normalized.indexOf(normNeedle, idx)
+    if (found < 0) break
+    const rawStart = map.rawStarts[found]
+    const rawEnd = map.rawEnds[found + normNeedle.length - 1]
+    const from = charOffsetToPmPos(runs, rawStart, false)
+    const to = charOffsetToPmPos(runs, rawEnd, true)
+    if (from !== null && to !== null && to >= from) {
+      results.push({
+        from,
+        to,
+        blockIndex,
+        charStart: rawStart,
+        charEnd: rawEnd,
+        blockText: text,
+        snippet: makeSnippet(text, rawStart, rawEnd),
+        matchMode: 'normalized',
+        runs,
+        matchedText: text.slice(rawStart, rawEnd),
+      })
+    }
+    idx = found + Math.max(1, normNeedle.length)
+  }
+  return results
+}
+
+function findCrossBlockMatches(
+  blocks: WordBlockInfo[],
+  search: string,
+  mode: 'exact' | 'normalized',
+): TextMatchCandidate[] {
+  // Only bridge contiguous non-table leaf blocks so a multi-line replace can
+  // never span across and silently delete an intervening table or empty block.
+  const segments: WordBlockInfo[][] = []
+  let current: WordBlockInfo[] = []
+  for (const b of blocks) {
+    const isLeafWithRuns = b.kind !== 'table' && b.runs.length > 0
+    if (!isLeafWithRuns) {
+      if (current.length >= 2) segments.push(current)
+      current = []
+      continue
+    }
+    const prev = current[current.length - 1]
+    if (prev && b.blockIndex !== prev.blockIndex + 1) {
+      if (current.length >= 2) segments.push(current)
+      current = [b]
+    } else {
+      current.push(b)
+    }
+  }
+  if (current.length >= 2) segments.push(current)
+
+  const allMatches: TextMatchCandidate[] = []
+  for (const segment of segments) {
+    const combinedRuns: WordRunSpan[] = []
+    let combinedText = ''
+    const blockBoundaries: Array<{ blockIndex: number; start: number; end: number }> = []
+    for (let i = 0; i < segment.length; i++) {
+      const b = segment[i]
+      if (i > 0) combinedText += '\n'
+      const shift = combinedText.length
+      for (const run of b.runs) {
+        combinedRuns.push({
+          ...run,
+          charStart: run.charStart + shift,
+          charEnd: run.charEnd + shift,
+        })
+      }
+      combinedText += b.text
+      blockBoundaries.push({ blockIndex: b.blockIndex, start: shift, end: combinedText.length })
+    }
+
+    const rawMatches = findMatchesInSegment(segment[0].blockIndex, combinedText, combinedRuns, search, mode)
+    for (const m of rawMatches) {
+      const owner = blockBoundaries.find((bb) => m.charStart >= bb.start && m.charStart <= bb.end)
+      allMatches.push({
+        ...m,
+        blockIndex: owner?.blockIndex ?? m.blockIndex,
+      })
+    }
+  }
+  return allMatches
+}
+
+function collectCandidates(
+  blocks: WordBlockInfo[],
+  search: string,
+  blockIndexFilter?: number,
+): { candidates: TextMatchCandidate[]; matchMode: 'exact' | 'normalized' } {
+  const targetBlocks = typeof blockIndexFilter === 'number'
+    ? blocks.filter((b) => b.blockIndex === blockIndexFilter)
+    : blocks
+
+  const searchInMode = (mode: 'exact' | 'normalized'): TextMatchCandidate[] => {
+    const out: TextMatchCandidate[] = []
+    if (search.includes('\n')) {
+      return findCrossBlockMatches(targetBlocks, search, mode)
+    }
+    for (const block of targetBlocks) {
+      if (block.kind === 'table' && block.cells) {
+        for (const cell of block.cells) {
+          out.push(...findMatchesInSegment(block.blockIndex, cell.text, cell.runs, search, mode))
+        }
+      } else {
+        out.push(...findMatchesInSegment(block.blockIndex, block.text, block.runs, search, mode))
+      }
+    }
+    return out
+  }
+
+  const exact = searchInMode('exact')
+  if (exact.length > 0) return { candidates: exact, matchMode: 'exact' }
+  const normalized = searchInMode('normalized')
+  return { candidates: normalized, matchMode: 'normalized' }
+}
+
+function scoreSimilarity(needle: string, haystack: string): number {
+  const a = normalizeSearchNeedle(needle).toLowerCase().trim()
+  const b = normalizeSearchNeedle(haystack).toLowerCase().trim()
+  if (!a || !b) return 0
+  if (b.includes(a)) return 1
+  const bigrams = (s: string): Set<string> => {
+    const set = new Set<string>()
+    if (s.length < 2) {
+      set.add(s)
+      return set
+    }
+    for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2))
+    return set
+  }
+  const setA = bigrams(a)
+  const setB = bigrams(b)
+  let overlap = 0
+  for (const g of setA) {
+    if (setB.has(g)) overlap += 1
+  }
+  const denom = Math.max(1, setA.size)
+  return Number((overlap / denom).toFixed(3))
+}
+
+function findNearestBlocks(blocks: WordBlockInfo[], search: string, limit = 3) {
+  return blocks
+    .filter((b) => b.text.trim().length > 0)
+    .map((b) => ({
+      blockIndex: b.blockIndex,
+      kind: b.kind,
+      score: scoreSimilarity(search, b.text),
+      snippet: b.text.slice(0, 160),
+    }))
+    .filter((entry) => entry.score > 0.15)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+}
+
+function filterByAnchors(
+  candidates: TextMatchCandidate[],
+  before?: string,
+  after?: string,
+): TextMatchCandidate[] {
+  if (!before && !after) return candidates
+  const normBefore = before ? normalizeSearchNeedle(before) : ''
+  const normAfter = after ? normalizeSearchNeedle(after) : ''
+  return candidates.filter((c) => {
+    if (before) {
+      const left = c.blockText.slice(Math.max(0, c.charStart - before.length - 48), c.charStart)
+      if (!left.includes(before) && !normalizeSearchNeedle(left).includes(normBefore)) return false
+    }
+    if (after) {
+      const right = c.blockText.slice(c.charEnd, Math.min(c.blockText.length, c.charEnd + after.length + 48))
+      if (!right.includes(after) && !normalizeSearchNeedle(right).includes(normAfter)) return false
+    }
+    return true
+  })
+}
+
+function applyMarkPreservingReplacement(
+  editor: any,
+  tr: any,
+  match: TextMatchCandidate,
+  replaceText: string,
+): void {
+  const schema = editor?.state?.schema
+
+  // Multi-paragraph replacement: insert text with proper paragraph splits when schema supports it.
+  if (replaceText.includes('\n') && typeof tr.split === 'function' && schema?.text) {
+    const lines = replaceText.split(/\r?\n/)
+    const anchorRun = match.runs.find((r) => match.charStart >= r.charStart && match.charStart < r.charEnd)
+    const marks = anchorRun?.marks ?? []
+    tr.delete(match.from, match.to)
+    let cursor = match.from
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        tr.split(cursor)
+        cursor += 2
+      }
+      if (lines[i].length > 0) {
+        const textNode = schema.text(lines[i], marks)
+        tr.insert(cursor, textNode)
+        cursor += lines[i].length
+      }
+    }
+    return
+  }
+
+  // When the matched span crosses multiple runs, trim whole unchanged prefix
+  // and suffix runs so untouched styled runs keep their exact marks intact
+  // without splitting words mid-run.
+  const touchedRuns = match.runs.filter(
+    (r) => r.charEnd > match.charStart && r.charStart < match.charEnd,
+  )
+  let targetFrom = match.from
+  let targetTo = match.to
+  let replacementChunk = replaceText
+  let anchorChar = match.charStart
+
+  if (touchedRuns.length > 1) {
+    const oldText = match.matchedText
+    let prefixLen = 0
+    for (let i = 0; i < touchedRuns.length - 1; i++) {
+      const runEndInMatch = Math.min(touchedRuns[i].charEnd, match.charEnd) - match.charStart
+      if (runEndInMatch > replaceText.length) break
+      if (oldText.slice(prefixLen, runEndInMatch) === replaceText.slice(prefixLen, runEndInMatch)) {
+        prefixLen = runEndInMatch
+      } else {
+        break
+      }
+    }
+    let suffixLen = 0
+    for (let i = touchedRuns.length - 1; i > 0; i--) {
+      const runStartInMatch = Math.max(touchedRuns[i].charStart, match.charStart) - match.charStart
+      if (runStartInMatch < prefixLen) break
+      const candidateSuffix = oldText.length - runStartInMatch
+      if (prefixLen + candidateSuffix > replaceText.length) break
+      if (
+        oldText.slice(oldText.length - candidateSuffix, oldText.length - suffixLen)
+        === replaceText.slice(replaceText.length - candidateSuffix, replaceText.length - suffixLen)
+      ) {
+        suffixLen = candidateSuffix
+      } else {
+        break
+      }
+    }
+    const innerOldStart = match.charStart + prefixLen
+    const innerOldEnd = match.charEnd - suffixLen
+    const innerReplace = replaceText.slice(prefixLen, replaceText.length - suffixLen)
+    const innerFrom = charOffsetToPmPos(match.runs, innerOldStart, false)
+    const innerTo = innerOldEnd === innerOldStart
+      ? innerFrom
+      : charOffsetToPmPos(match.runs, innerOldEnd, true)
+    if (innerFrom !== null && innerTo !== null && innerTo >= innerFrom) {
+      targetFrom = innerFrom
+      targetTo = innerTo
+      replacementChunk = innerReplace
+      anchorChar = innerOldStart
+    }
+  }
+
+  // Preserve marks of the anchor run when ProseMirror schema + replaceWith are available.
+  const anchorRun = match.runs.find((r) => anchorChar >= r.charStart && anchorChar < r.charEnd)
+    ?? match.runs.find((r) => anchorChar >= r.charStart && anchorChar <= r.charEnd)
+
+  if (schema?.text && typeof tr.replaceWith === 'function' && anchorRun && anchorRun.marks.length > 0) {
+    if (replacementChunk.length === 0) {
+      if (typeof tr.delete === 'function') tr.delete(targetFrom, targetTo)
+      else tr.insertText('', targetFrom, targetTo)
+    } else {
+      tr.replaceWith(targetFrom, targetTo, schema.text(replacementChunk, anchorRun.marks))
+    }
+    return
+  }
+
+  tr.insertText(replacementChunk, targetFrom, targetTo)
+}
+
+export function replaceWordTextEnhanced(
+  editor: any,
+  command: AgentEditCommand,
+): DocumentOperationResult {
+  const search = command.search ?? ''
+  const replace = command.replace ?? ''
+  const all = Boolean(command.all)
+  if (!search) return { success: false, error: 'Empty search' }
+  if (!editor?.state?.doc || !editor?.view) {
+    return { success: false, error: 'Word editor not ready' }
+  }
+
+  const blocks = collectWordBlocks(editor.state.doc)
+  const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+    ? Math.floor(command.blockIndex)
+    : undefined
+  const { candidates: rawCandidates, matchMode } = collectCandidates(blocks, search, blockFilter)
+  const anchored = filterByAnchors(rawCandidates, command.before, command.after)
+
+  if (anchored.length === 0) {
+    const nearestMatches = findNearestBlocks(blocks, search, 3)
+    return {
+      success: false,
+      changed: false,
+      replaced: 0,
+      error: 'MATCH_NOT_FOUND',
+      nearestMatches,
+    }
+  }
+
+  let selected: TextMatchCandidate[]
+  if (all) {
+    selected = anchored
+  } else if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
+    const occ = Math.floor(command.occurrence)
+    if (occ < 1 || occ > anchored.length) {
+      return {
+        success: false,
+        changed: false,
+        replaced: 0,
+        error: 'OCCURRENCE_OUT_OF_RANGE',
+        matchCount: anchored.length,
+        requestedOccurrence: occ,
+      }
+    }
+    selected = [anchored[occ - 1]]
+  } else if (anchored.length > 1) {
+    return {
+      success: false,
+      changed: false,
+      replaced: 0,
+      error: 'AMBIGUOUS_MATCH',
+      matchCount: anchored.length,
+      candidates: anchored.slice(0, 8).map((c, idx) => ({
+        occurrence: idx + 1,
+        blockIndex: c.blockIndex,
+        snippet: c.snippet,
+      })),
+    }
+  } else {
+    selected = [anchored[0]]
+  }
+
+  // Record before-snippets per touched block.
+  const touchedBlockIndexes = new Set(selected.map((m) => m.blockIndex))
+  const beforeByBlock = new Map<number, string>()
+  for (const b of blocks) {
+    if (touchedBlockIndexes.has(b.blockIndex)) {
+      beforeByBlock.set(b.blockIndex, b.text.slice(0, 240))
+    }
+  }
+
+  const transaction = editor.state.tr
+  transaction.setMeta?.(AGENT_EDIT_META_KEY, true)
+  for (const match of [...selected].sort((a, b) => b.from - a.from)) {
+    applyMarkPreservingReplacement(editor, transaction, match, replace)
+  }
+  editor.view.dispatch(transaction)
+
+  // Read back updated blocks for verification receipt.
+  const afterBlocks = isStructuredPmDoc(editor.state.doc) ? collectWordBlocks(editor.state.doc) : []
+  const updatedBlocks = [...touchedBlockIndexes].sort((a, b) => a - b).map((idx) => {
+    const after = afterBlocks.find((b) => b.blockIndex === idx)
+    return {
+      blockIndex: idx,
+      before: beforeByBlock.get(idx) ?? '',
+      after: after ? after.text.slice(0, 240) : undefined,
+    }
+  })
+
+  return {
+    success: true,
+    replaced: selected.length,
+    changed: true,
+    matchMode,
+    offset: selected[0].from,
+    updatedBlocks,
+  }
+}
+
+function renderInlineMarkdownSafe(line: string): string {
+  // Strictly HTML-escape first so raw HTML tags in model output can never execute.
+  let html = escapeHtmlText(line)
+  // Protect inline code spans before bold/italic/strike regexes so `*foo*` stays literal.
+  const codeSpans: string[] = []
+  html = html.replace(/`([^`]+)`/g, (_match, code: string) => {
+    const idx = codeSpans.push(`<code>${code}</code>`) - 1
+    return `\uE000WAE_CODE_${idx}\uE001`
+  })
+  // Bold+italic, bold, italic, strikethrough
+  html = html.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  html = html.replace(/~~([^~]+)~~/g, '<s>$1</s>')
+  html = html.replace(/(^|[^\w*])\*([^*]+)\*(?!\*)/g, '$1<em>$2</em>')
+  html = html.replace(/\uE000WAE_CODE_(\d+)\uE001/g, (_match, idx: string) => codeSpans[Number(idx)] ?? '')
+  return html
+}
+
+export function markdownToSafeWordHtml(markdown: string): string {
+  const lines = markdown.split(/\r?\n/)
+  const out: string[] = []
+  let listMode: 'ul' | 'ol' | null = null
+
+  const closeList = () => {
+    if (listMode) {
+      out.push(`</${listMode}>`)
+      listMode = null
+    }
+  }
+
+  for (const rawLine of lines) {
+    const headingMatch = rawLine.match(/^(#{1,6})\s+(.*)$/)
+    if (headingMatch) {
+      closeList()
+      const level = headingMatch[1].length
+      out.push(`<h${level}>${renderInlineMarkdownSafe(headingMatch[2])}</h${level}>`)
+      continue
+    }
+    const ulMatch = rawLine.match(/^\s*[-*+]\s+(.*)$/)
+    if (ulMatch) {
+      if (listMode !== 'ul') {
+        closeList()
+        listMode = 'ul'
+        out.push('<ul>')
+      }
+      out.push(`<li><p>${renderInlineMarkdownSafe(ulMatch[1])}</p></li>`)
+      continue
+    }
+    const olMatch = rawLine.match(/^\s*\d+\.\s+(.*)$/)
+    if (olMatch) {
+      if (listMode !== 'ol') {
+        closeList()
+        listMode = 'ol'
+        out.push('<ol>')
+      }
+      out.push(`<li><p>${renderInlineMarkdownSafe(olMatch[1])}</p></li>`)
+      continue
+    }
+    closeList()
+    out.push(`<p>${renderInlineMarkdownSafe(rawLine)}</p>`)
+  }
+  closeList()
+  return out.join('')
+}
+
+function buildInsertHtml(text: string, format: 'plain' | 'markdown' = 'plain'): string {
+  if (format === 'markdown') return markdownToSafeWordHtml(text)
+  return text
+    .split(/\r?\n/)
+    .map((line) => `<p>${escapeHtmlText(line)}</p>`)
+    .join('')
+}
+
+export function insertWordContentEnhanced(
+  editor: any,
+  command: AgentEditCommand,
+): DocumentOperationResult {
+  if (!editor) return { success: false, error: 'Word editor not ready' }
+  const text = command.text ?? ''
+  const format = command.format === 'markdown' ? 'markdown' : 'plain'
+  const isAppend = command.action === 'appendParagraph'
+  const position = isAppend ? 'end' : (command.position ?? 'cursor')
+
+  try {
+    const html = buildInsertHtml(text, format)
+    const doc = editor.state?.doc
+    const blocks = doc ? collectWordBlocks(doc) : []
+
+    if (typeof command.afterBlock === 'number' && Number.isFinite(command.afterBlock)) {
+      const idx = Math.floor(command.afterBlock)
+      const target = blocks.find((b) => b.blockIndex === idx)
+      if (!target) {
+        return { success: false, error: `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})` }
+      }
+      const insertPos = Math.min(target.nodePos + target.nodeSize, doc?.content?.size ?? target.nodePos + target.nodeSize)
+      editor.commands.insertContentAt(insertPos, html)
+      return { success: true, changed: true, position: `after:P${idx}`, offset: insertPos }
+    }
+
+    if (typeof command.beforeBlock === 'number' && Number.isFinite(command.beforeBlock)) {
+      const idx = Math.floor(command.beforeBlock)
+      const target = blocks.find((b) => b.blockIndex === idx)
+      if (!target) {
+        return { success: false, error: `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})` }
+      }
+      const insertPos = Math.max(0, target.nodePos)
+      editor.commands.insertContentAt(insertPos, html)
+      return { success: true, changed: true, position: `before:P${idx}`, offset: insertPos }
+    }
+
+    if (position === 'end') {
+      const endPos = doc?.content?.size ?? 0
+      editor.commands.insertContentAt(endPos, html)
+      return { success: true, changed: true, position: 'end', offset: endPos }
+    }
+
+    if (position === 'start') {
+      editor.commands.insertContentAt(0, html)
+      return { success: true, changed: true, position: 'start', offset: 0 }
+    }
+
+    // position === 'cursor'
+    editor.commands.insertContent(html)
+    const selFrom = editor.state?.selection?.from
+    return {
+      success: true,
+      changed: true,
+      position: 'cursor',
+      offset: typeof selFrom === 'number' ? selFrom : undefined,
+    }
+  } catch (error) {
+    return { success: false, error: String(error) }
+  }
+}
+
+export function formatWordTextEnhanced(
+  editor: any,
+  command: AgentEditCommand,
+): DocumentOperationResult {
+  if (!editor?.state?.doc) return { success: false, error: 'Word editor not ready' }
+
+  const blocks = collectWordBlocks(editor.state.doc)
+  let from: number | null = null
+  let to: number | null = null
+  let targetBlockIndex: number | undefined
+
+  if (command.search) {
+    const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+      ? Math.floor(command.blockIndex)
+      : undefined
+    const { candidates } = collectCandidates(blocks, command.search, blockFilter)
+    if (candidates.length === 0) {
+      return {
+        success: false,
+        changed: false,
+        error: 'MATCH_NOT_FOUND',
+        nearestMatches: findNearestBlocks(blocks, command.search, 3),
+      }
+    }
+    if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
+      const occ = Math.floor(command.occurrence)
+      if (occ < 1 || occ > candidates.length) {
+        return { success: false, changed: false, error: 'OCCURRENCE_OUT_OF_RANGE', matchCount: candidates.length }
+      }
+      from = candidates[occ - 1].from
+      to = candidates[occ - 1].to
+      targetBlockIndex = candidates[occ - 1].blockIndex
+    } else if (candidates.length > 1) {
+      return {
+        success: false,
+        changed: false,
+        error: 'AMBIGUOUS_MATCH',
+        matchCount: candidates.length,
+        candidates: candidates.slice(0, 8).map((c, idx) => ({
+          occurrence: idx + 1,
+          blockIndex: c.blockIndex,
+          snippet: c.snippet,
+        })),
+      }
+    } else {
+      from = candidates[0].from
+      to = candidates[0].to
+      targetBlockIndex = candidates[0].blockIndex
+    }
+  } else if (typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)) {
+    const idx = Math.floor(command.blockIndex)
+    const block = blocks.find((b) => b.blockIndex === idx)
+    if (!block) {
+      return { success: false, changed: false, error: `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})` }
+    }
+    from = block.contentFrom
+    to = block.contentTo
+    targetBlockIndex = block.blockIndex
+  } else if (typeof editor.state?.selection?.from === 'number' && typeof editor.state?.selection?.to === 'number') {
+    from = editor.state.selection.from
+    to = editor.state.selection.to
+  }
+
+  if (from === null || to === null) {
+    return { success: false, changed: false, error: 'No target range specified for format_text' }
+  }
+
+  const applied: string[] = []
+  const cmds = editor.commands ?? {}
+
+  // Position editor selection on target range if command-based formatting is used.
+  if (typeof cmds.setTextSelection === 'function') {
+    cmds.setTextSelection({ from, to })
+  }
+
+  const runToggle = (want: boolean | undefined, setCmd: string, unsetCmd: string, toggleCmd: string, markName: string) => {
+    if (want === undefined) return
+    if (want && typeof cmds[setCmd] === 'function') {
+      cmds[setCmd]()
+      applied.push(markName)
+    } else if (!want && typeof cmds[unsetCmd] === 'function') {
+      cmds[unsetCmd]()
+      applied.push(`unset:${markName}`)
+    } else if (typeof cmds[toggleCmd] === 'function') {
+      const active = typeof editor.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
+      if (active !== want) cmds[toggleCmd]()
+      applied.push(want ? markName : `unset:${markName}`)
+    }
+  }
+
+  runToggle(command.bold, 'setBold', 'unsetBold', 'toggleBold', 'bold')
+  runToggle(command.italic, 'setItalic', 'unsetItalic', 'toggleItalic', 'italic')
+  runToggle(command.underline, 'setUnderline', 'unsetUnderline', 'toggleUnderline', 'underline')
+  runToggle(command.strike, 'setStrike', 'unsetStrike', 'toggleStrike', 'strike')
+
+  if (typeof command.color === 'string' && command.color.trim()) {
+    if (typeof cmds.setColor === 'function') {
+      cmds.setColor(command.color.trim())
+      applied.push(`color:${command.color.trim()}`)
+    }
+  }
+  if (typeof command.highlight === 'string' && command.highlight.trim()) {
+    if (typeof cmds.setHighlight === 'function') {
+      cmds.setHighlight({ color: command.highlight.trim() })
+      applied.push(`highlight:${command.highlight.trim()}`)
+    }
+  }
+  if (typeof command.fontFamily === 'string' && command.fontFamily.trim()) {
+    if (typeof cmds.setFontFamily === 'function') {
+      cmds.setFontFamily(command.fontFamily.trim())
+      applied.push(`fontFamily:${command.fontFamily.trim()}`)
+    }
+  }
+  if (typeof command.fontSize === 'number' && Number.isFinite(command.fontSize) && command.fontSize > 0) {
+    if (typeof cmds.setFontSize === 'function') {
+      cmds.setFontSize(`${command.fontSize}pt`)
+      applied.push(`fontSize:${command.fontSize}pt`)
+    }
+  }
+  if (command.align && ['left', 'center', 'right', 'justify'].includes(command.align)) {
+    if (typeof cmds.setTextAlign === 'function') {
+      cmds.setTextAlign(command.align)
+      applied.push(`align:${command.align}`)
+    }
+  }
+  if (typeof command.headingLevel === 'number' && Number.isFinite(command.headingLevel)) {
+    const level = Math.floor(command.headingLevel)
+    if (level === 0 && typeof cmds.setParagraph === 'function') {
+      cmds.setParagraph()
+      applied.push('paragraph')
+    } else if (level >= 1 && level <= 6 && typeof cmds.setHeading === 'function') {
+      cmds.setHeading({ level })
+      applied.push(`heading:${level}`)
+    }
+  }
+
+  if (applied.length === 0) {
+    return { success: false, changed: false, error: 'No supported formatting attributes were applied' }
+  }
+
+  return {
+    success: true,
+    changed: true,
+    applied,
+    blockIndex: targetBlockIndex,
+    offset: from,
+  }
+}
+
+function buildSafeTableHtml(rows: number, cols: number, headers?: string[], data?: string[][]): string {
+  const safeRows = Math.max(1, Math.min(50, Math.floor(rows)))
+  const safeCols = Math.max(1, Math.min(20, Math.floor(cols)))
+  const htmlRows: string[] = []
+  let dataStartIdx = 0
+  if (Array.isArray(headers) && headers.length > 0) {
+    const cells = Array.from({ length: safeCols }, (_, c) =>
+      `<th><p><strong>${escapeHtmlText(String(headers[c] ?? ''))}</strong></p></th>`,
+    ).join('')
+    htmlRows.push(`<tr>${cells}</tr>`)
+    dataStartIdx = 1
+  }
+  for (let r = dataStartIdx; r < safeRows; r++) {
+    const rowData = Array.isArray(data) ? data[r - dataStartIdx] : undefined
+    const cells = Array.from({ length: safeCols }, (_, c) =>
+      `<td><p>${escapeHtmlText(String(rowData?.[c] ?? ''))}</p></td>`,
+    ).join('')
+    htmlRows.push(`<tr>${cells}</tr>`)
+  }
+  return `<table><tbody>${htmlRows.join('')}</tbody></table>`
+}
+
+export function editWordTableEnhanced(
+  editor: any,
+  command: AgentEditCommand,
+): DocumentOperationResult {
+  if (!editor?.state?.doc) return { success: false, error: 'Word editor not ready' }
+  const op = String(command.operation ?? '').trim().toLowerCase()
+  const blocks = collectWordBlocks(editor.state.doc)
+
+  if (op === 'insert' || op === 'create' || op === 'insert_table') {
+    const dataRows = Array.isArray(command.data) ? command.data.length : 0
+    const hasHeaders = Array.isArray(command.headers) && command.headers.length > 0
+    const rows = command.rows ?? Math.max(1, dataRows + (hasHeaders ? 1 : 0))
+    const cols = command.cols
+      ?? Math.max(
+        1,
+        command.headers?.length ?? 0,
+        ...(command.data?.map((r) => r.length) ?? [0]),
+      )
+
+    let insertPos: number | null = null
+    if (typeof command.afterBlock === 'number' && Number.isFinite(command.afterBlock)) {
+      const target = blocks.find((b) => b.blockIndex === Math.floor(command.afterBlock!))
+      if (!target) return { success: false, error: `BLOCK_NOT_FOUND: block ${command.afterBlock}` }
+      insertPos = Math.min(target.nodePos + target.nodeSize, editor.state.doc.content.size)
+    } else if (command.position === 'start') {
+      insertPos = 0
+    } else if (command.position === 'end') {
+      insertPos = editor.state.doc.content.size
+    }
+
+    if (!hasHeaders && dataRows === 0 && typeof editor.commands?.insertTable === 'function' && insertPos === null) {
+      editor.commands.insertTable({ rows, cols })
+      return { success: true, changed: true, operation: 'insert', rows, cols }
+    }
+
+    const html = buildSafeTableHtml(rows, cols, command.headers, command.data)
+    if (insertPos !== null && typeof editor.commands?.insertContentAt === 'function') {
+      editor.commands.insertContentAt(insertPos, html)
+    } else if (typeof editor.commands?.insertContent === 'function') {
+      editor.commands.insertContent(html)
+    } else {
+      return { success: false, error: 'Word editor does not support table insertion' }
+    }
+    return { success: true, changed: true, operation: 'insert', rows, cols, offset: insertPos ?? undefined }
+  }
+
+  const tables = blocks.filter((b) => b.kind === 'table')
+  const tableIdx = typeof command.tableIndex === 'number' && Number.isFinite(command.tableIndex)
+    ? Math.floor(command.tableIndex)
+    : 1
+  const table = tables.find((t) => t.tableIndex === tableIdx)
+  if (!table || !table.cells) {
+    return {
+      success: false,
+      changed: false,
+      error: `TABLE_NOT_FOUND: table T${tableIdx} does not exist (document has ${tables.length} tables)`,
+    }
+  }
+
+  if (op === 'set_cell' || op === 'setcell' || op === 'update_cell') {
+    const targetRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1
+    const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1
+    // Accept 1-based coordinates matching `[T1 R1C1]` from `read_document`.
+    const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
+    if (!cell) {
+      return {
+        success: false,
+        changed: false,
+        error: `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`,
+      }
+    }
+    const newText = command.text ?? (typeof command.value === 'string' ? command.value : String(command.value ?? ''))
+    const tr = editor.state.tr
+    tr.setMeta?.(AGENT_EDIT_META_KEY, true)
+    const replaceFrom = cell.runs.length > 0 ? cell.runs[0].from : Math.min(cell.contentFrom + 1, cell.contentTo)
+    const replaceTo = cell.runs.length > 0 ? cell.runs[cell.runs.length - 1].to : replaceFrom
+    tr.insertText(newText, replaceFrom, replaceTo)
+    editor.view.dispatch(tr)
+    return {
+      success: true,
+      changed: true,
+      operation: 'set_cell',
+      tableIndex: tableIdx,
+      row: targetRow,
+      col: targetCol,
+      before: cell.text,
+      after: newText,
+      offset: replaceFrom,
+    }
+  }
+
+  // Structural table actions: move cursor to targeted cell (or first cell) and invoke command.
+  const anchorRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
+  const anchorCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
+  const anchorCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol) ?? table.cells[0]
+  if (anchorCell && typeof editor.commands?.setTextSelection === 'function') {
+    editor.commands.setTextSelection(Math.min(anchorCell.contentFrom + 1, anchorCell.contentTo))
+  }
+
+  const commandMap: Record<string, string> = {
+    add_row: 'addRowAfter',
+    add_row_after: 'addRowAfter',
+    add_row_before: 'addRowBefore',
+    delete_row: 'deleteRow',
+    add_col: 'addColumnAfter',
+    add_col_after: 'addColumnAfter',
+    add_col_before: 'addColumnBefore',
+    add_column: 'addColumnAfter',
+    add_column_after: 'addColumnAfter',
+    add_column_before: 'addColumnBefore',
+    delete_col: 'deleteColumn',
+    delete_column: 'deleteColumn',
+    delete_table: 'deleteTable',
+  }
+  const cmdName = commandMap[op]
+  if (cmdName && typeof editor.commands?.[cmdName] === 'function') {
+    editor.commands[cmdName]()
+    return {
+      success: true,
+      changed: true,
+      operation: op,
+      tableIndex: tableIdx,
+      offset: anchorCell?.contentFrom,
+    }
+  }
+
+  return { success: false, changed: false, error: `Unsupported edit_table operation: ${command.operation}` }
+}
+
+export function deleteWordBlockEnhanced(
+  editor: any,
+  command: AgentEditCommand,
+): DocumentOperationResult {
+  if (!editor?.state?.doc || !editor?.view) {
+    return { success: false, error: 'Word editor not ready' }
+  }
+  const blocks = collectWordBlocks(editor.state.doc)
+  const idx = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+    ? Math.floor(command.blockIndex)
+    : -1
+  const target = blocks.find((b) => b.blockIndex === idx)
+  if (!target) {
+    return {
+      success: false,
+      changed: false,
+      error: `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})`,
+    }
+  }
+
+  const tr = editor.state.tr
+  tr.setMeta?.(AGENT_EDIT_META_KEY, true)
+  if (blocks.length === 1) {
+    // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
+    const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
+    const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
+    if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
+    else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+  } else {
+    tr.delete(target.nodePos, target.nodePos + target.nodeSize)
+  }
+  editor.view.dispatch(tr)
+  return {
+    success: true,
+    changed: true,
+    deletedBlock: idx,
+    deletedText: target.text.slice(0, 160),
+    offset: target.nodePos,
+  }
+}

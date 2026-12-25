@@ -26,10 +26,27 @@ export function useExcelInputStyle({
     let syncFrame: number | null = null
     let isSyncingEditor = false
     let observedInputBox: HTMLElement | null = null
+    let shellObserverActive = false
+    const ensureShellObserver = () => {
+      if (shellObserverActive) return
+      shellObserverActive = true
+      editorObserver.observe(shell, { childList: true, subtree: true })
+    }
+    const stopShellObserver = () => {
+      if (!shellObserverActive) return
+      shellObserverActive = false
+      editorObserver.disconnect()
+    }
     const syncActiveCellColors = () => {
       syncFrame = null
       if (isSyncingEditor) return
-      const editor = shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
+      if (observedInputBox && !observedInputBox.isConnected) {
+        observedInputBox = null
+        inputBoxStyleObserver.disconnect()
+        ensureShellObserver()
+      }
+      const editor = observedInputBox?.querySelector<HTMLElement>('.luckysheet-input-box-inner')
+        ?? shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
       const input = editor?.querySelector<HTMLElement>('.luckysheet-cell-input')
       const inputBox = editor?.closest<HTMLElement>('.luckysheet-input-box') ?? null
       if (inputBox && inputBox !== observedInputBox) {
@@ -38,8 +55,12 @@ export function useExcelInputStyle({
         inputBoxStyleObserver.observe(inputBox, {
           attributes: true,
           attributeFilter: ['style'],
+          childList: true,
           subtree: true,
         })
+        // Once the input box is mounted and observed directly, drop the
+        // full-shell subtree observer to avoid waking on unrelated sheet DOM churn.
+        stopShellObserver()
       }
       const api = workbookRef.current
       const selection = api?.getSelection?.()?.[0] as
@@ -97,7 +118,7 @@ export function useExcelInputStyle({
       if (!isSyncingEditor) syncActiveCellColors()
     })
     const editorObserver = new MutationObserver(scheduleActiveCellColorSync)
-    editorObserver.observe(shell, { childList: true, subtree: true })
+    ensureShellObserver()
     const editorThemeObserver = new MutationObserver(scheduleActiveCellColorSync)
     editorThemeObserver.observe(document.documentElement, {
       attributes: true,
@@ -112,7 +133,7 @@ export function useExcelInputStyle({
     return () => {
       activeCellColorSyncRef.current = () => {}
       inputBoxStyleObserver.disconnect()
-      editorObserver.disconnect()
+      stopShellObserver()
       editorThemeObserver.disconnect()
       shell.removeEventListener('mousedown', scheduleActiveCellColorSync, true)
       shell.removeEventListener('dblclick', scheduleActiveCellColorSync, true)

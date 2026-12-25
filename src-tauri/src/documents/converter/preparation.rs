@@ -1,11 +1,11 @@
 use super::*;
 
-pub(super) fn word_prepare_cache() -> &'static Mutex<WordPrepareCache> {
-    static CACHE: OnceLock<Mutex<WordPrepareCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(WordPrepareCache::default()))
+pub(super) fn prepare_cache() -> &'static Mutex<PrepareCache> {
+    static CACHE: OnceLock<Mutex<PrepareCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PrepareCache::default()))
 }
 
-pub(super) async fn word_cache_key(path: &Path) -> Option<WordCacheKey> {
+pub(super) async fn prepare_cache_key(kind: DocumentKind, path: &Path) -> Option<PrepareCacheKey> {
     let metadata = tokio::fs::metadata(path).await.ok()?;
     if !metadata.is_file() {
         return None;
@@ -18,7 +18,8 @@ pub(super) async fn word_cache_key(path: &Path) -> Option<WordCacheKey> {
     let canonical = tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.to_path_buf());
-    Some(WordCacheKey {
+    Some(PrepareCacheKey {
+        kind,
         path: canonical,
         len: metadata.len(),
         modified_nanos,

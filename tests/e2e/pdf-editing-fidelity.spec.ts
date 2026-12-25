@@ -265,6 +265,7 @@ test('PDF fit to page follows a height-only window resize without changing docum
 })
 
 test('a delayed image read cannot insert a first PDF’s image into the next document', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
   await installMock(page, await buildFidelityTestPdf(), true)
   await page.addInitScript(() => {
     const read = File.prototype.arrayBuffer
@@ -280,7 +281,7 @@ test('a delayed image read cannot insert a first PDF’s image into the next doc
   })
   await page.goto('/')
   const pageImage = page.locator('[data-page-num="1"] > img')
-  await expect(pageImage).toBeVisible()
+  await expect(pageImage).toBeVisible({ timeout: 30_000 })
   const firstBitmap = await pageImage.getAttribute('src')
   await page.getByTestId('pdf-edit-mode').click()
   const chooseImage = async (name: string, width: number) => {

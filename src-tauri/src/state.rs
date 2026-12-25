@@ -6,7 +6,6 @@ use crate::{
 };
 use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -178,14 +177,21 @@ where
     }
 }
 
+#[derive(serde::Deserialize)]
+struct VersionHeader {
+    #[serde(default)]
+    version: Option<u64>,
+}
+
 pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
     bytes: &[u8],
     resource: &str,
 ) -> AppResult<T> {
-    let value: Value = serde_json::from_slice(bytes)?;
-    let version = value
-        .get("version")
-        .and_then(Value::as_u64)
+    // Validate the envelope version in a lightweight pass without materializing
+    // a full `serde_json::Value` DOM tree for potentially large payloads.
+    let header: VersionHeader = serde_json::from_slice(bytes)?;
+    let version = header
+        .version
         .and_then(|version| u32::try_from(version).ok())
         .ok_or_else(|| {
             AppError::new(
@@ -194,7 +200,7 @@ pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
             )
         })?;
     ensure_data_version(resource, version)?;
-    serde_json::from_value(value).map_err(Into::into)
+    serde_json::from_slice(bytes).map_err(Into::into)
 }
 
 fn recover_versioned_json<T: DeserializeOwned + Default>(
@@ -309,9 +315,9 @@ pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
     if let Ok(existing) = std::fs::read(path) {
-        let current = serde_json::from_slice::<Value>(&existing)
+        let current = serde_json::from_slice::<VersionHeader>(&existing)
             .ok()
-            .and_then(|value| value.get("version").and_then(Value::as_u64))
+            .and_then(|header| header.version)
             == Some(u64::from(DATA_SCHEMA_VERSION));
         if current {
             crate::files::atomic::write_atomic(&backup_path(path), &existing)?;

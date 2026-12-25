@@ -2,31 +2,46 @@ use super::*;
 
 pub(super) fn openai_usage(value: Option<&Value>) -> AgentCacheUsage {
     let value = value.unwrap_or(&Value::Null);
-    let prompt_tokens = uint(value.get("prompt_tokens")).unwrap_or(0);
-    let cache_read_tokens = uint(value.pointer("/prompt_tokens_details/cached_tokens"))
-        .or_else(|| uint(value.get("prompt_cache_hit_tokens")))
+    let prompt_tokens = uint(value.get("prompt_tokens"))
+        .or_else(|| uint(value.get("input_tokens")))
         .unwrap_or(0);
-    let explicit_miss = uint(value.get("prompt_cache_miss_tokens"));
-    let measured = value
+    let cache_read_node = value
         .pointer("/prompt_tokens_details/cached_tokens")
-        .is_some()
-        || value.get("prompt_cache_hit_tokens").is_some()
-        || explicit_miss.is_some();
+        .or_else(|| value.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| value.get("prompt_cache_hit_tokens"))
+        .or_else(|| value.get("cache_read_input_tokens"));
+    let cache_write_node = value
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .or_else(|| value.get("cache_creation_input_tokens"))
+        .or_else(|| value.get("prompt_cache_creation_tokens"));
+    let cache_read_tokens = uint(cache_read_node).unwrap_or(0);
+    let cache_write_tokens = uint(cache_write_node).unwrap_or(0);
+    let explicit_miss = uint(value.get("prompt_cache_miss_tokens"));
+    let measured =
+        cache_read_node.is_some() || cache_write_node.is_some() || explicit_miss.is_some();
+    let completion_tokens = uint(value.get("completion_tokens"))
+        .or_else(|| uint(value.get("output_tokens")))
+        .unwrap_or(0);
     let mut usage = AgentCacheUsage {
         measured,
         requests: 1,
         prompt_tokens,
         cache_read_tokens,
         cache_miss_tokens: if measured {
-            explicit_miss.unwrap_or(prompt_tokens.saturating_sub(cache_read_tokens))
+            explicit_miss.unwrap_or_else(|| {
+                prompt_tokens
+                    .saturating_sub(cache_read_tokens)
+                    .saturating_sub(cache_write_tokens)
+            })
         } else {
             0
         },
-        cache_write_tokens: 0,
-        completion_tokens: uint(value.get("completion_tokens")).unwrap_or(0),
+        cache_write_tokens,
+        completion_tokens,
         // wps_06 F2: o-series reasoning detail (already included in completion).
         reasoning_tokens: value
             .pointer("/completion_tokens_details/reasoning_tokens")
+            .or_else(|| value.pointer("/output_tokens_details/reasoning_tokens"))
             .and_then(|detail| uint(Some(detail)))
             .unwrap_or(0),
         total_tokens: uint(value.get("total_tokens")).unwrap_or(0),
@@ -41,13 +56,14 @@ pub(super) fn openai_usage(value: Option<&Value>) -> AgentCacheUsage {
 
 /// Merges a usage object carried on an OpenAI streaming chunk into the running
 /// totals instead of replacing it (wps_06 F3). Some compatible gateways emit
-/// usage on more than one chunk — an earlier chunk carrying cache detail and a
-/// later one omitting it — so fields are updated only when the incoming chunk
-/// actually reports a (non-zero) value, and `measured` is set-only/never
-/// cleared. All chunks of one stream belong to one request, so `requests` is
-/// not incremented here.
+/// usage on more than one chunk — an earlier chunk carrying prompt totals
+/// before cache detail settles, or a later one omitting cache detail — so
+/// fields are updated without latching stale pre-cache miss counts, and
+/// `measured` is set-only/never cleared. All chunks of one stream belong to
+/// one request, so `requests` is not incremented here.
 pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &Value) {
     let incoming = openai_usage(Some(reported));
+    let explicit_miss = uint(reported.get("prompt_cache_miss_tokens"));
     usage.measured |= incoming.measured;
     if incoming.prompt_tokens > 0 {
         usage.prompt_tokens = incoming.prompt_tokens;
@@ -55,8 +71,8 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
     if incoming.cache_read_tokens > 0 {
         usage.cache_read_tokens = incoming.cache_read_tokens;
     }
-    if incoming.cache_miss_tokens > 0 {
-        usage.cache_miss_tokens = incoming.cache_miss_tokens;
+    if incoming.cache_write_tokens > 0 {
+        usage.cache_write_tokens = incoming.cache_write_tokens;
     }
     if incoming.completion_tokens > 0 {
         usage.completion_tokens = incoming.completion_tokens;
@@ -68,10 +84,12 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
         usage.total_tokens = incoming.total_tokens;
     }
     if usage.measured {
-        // Derive the miss side from prompt/read when the chunk did not state it.
-        usage.cache_miss_tokens = usage
-            .cache_miss_tokens
-            .max(usage.prompt_tokens.saturating_sub(usage.cache_read_tokens));
+        usage.cache_miss_tokens = explicit_miss.unwrap_or_else(|| {
+            usage
+                .prompt_tokens
+                .saturating_sub(usage.cache_read_tokens)
+                .saturating_sub(usage.cache_write_tokens)
+        });
     }
     if usage.total_tokens == 0 {
         usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);

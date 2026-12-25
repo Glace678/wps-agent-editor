@@ -33,8 +33,16 @@ impl FileServices {
     ) -> AppResult<Self> {
         std::fs::create_dir_all(&app_data_dir)?;
         // wps_10 B4: a previous instance killed by crash/power loss can leave
-        // atomic-write `.{name}.{uuid}.tmp` files behind; sweep before startup.
-        sweep_stale_temp_files(&app_data_dir);
+        // atomic-write `.{name}.{uuid}.tmp` files behind. Sweep off the startup
+        // critical path while skipping any file modified within the grace window
+        // so concurrent in-process atomic writes are never touched.
+        let sweep_root = app_data_dir.clone();
+        let sweep_cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let _ = std::thread::Builder::new()
+            .name("wae-temp-sweep".to_owned())
+            .spawn(move || sweep_stale_temp_files(&sweep_root, sweep_cutoff));
         Ok(Self {
             access: access::AccessRegistry::default(),
             history: history::HistoryStore::new_with_recovery(
@@ -140,7 +148,7 @@ pub(crate) fn path_key(path: &std::path::Path) -> String {
 /// written dotfile-style by [`crate::files::atomic::write_atomic`]) left over
 /// when a previous instance crashed or lost power. Bounded in depth and file
 /// count so an unexpectedly huge data tree cannot stall startup (wps_10 B4).
-fn sweep_stale_temp_files(root: &std::path::Path) {
+fn sweep_stale_temp_files(root: &std::path::Path, cutoff: std::time::SystemTime) {
     const MAX_DEPTH: u8 = 6;
     const MAX_ENTRIES: usize = 10_000;
 
@@ -216,6 +224,13 @@ fn sweep_stale_temp_files(root: &std::path::Path) {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if is_ours(&name) {
+                    let is_stale = entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|mtime| mtime <= cutoff);
+                    if !is_stale {
+                        continue;
+                    }
                     match std::fs::remove_file(&path) {
                         Ok(()) => log::info!("removed stale temporary file {}", path.display()),
                         Err(error) => log::warn!(

@@ -130,6 +130,56 @@ test('freeze, sheet visibility, conditional formats and note text are document c
   assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, value: 'Changed' })), false)
 })
 
+test('frozen Immer-style rows hit WeakMap cache while unfrozen in-place edits never go stale', () => {
+  const frozenRows = Array.from({ length: 200 }, (_, r) =>
+    Object.freeze([
+      Object.freeze({ v: `R${r}`, m: `R${r}`, ct: Object.freeze({ fa: 'General', t: 'g' }) }),
+      Object.freeze({ v: r * 10, m: String(r * 10), ct: Object.freeze({ fa: '0', t: 'n' }) }),
+    ]),
+  )
+  const celldata = []
+  // Push in reverse order (unfrozen!) to verify sorting + frozen/unfrozen equivalence.
+  for (let r = 199; r >= 0; r -= 1) {
+    celldata.push({ r, c: 1, v: { v: r * 10, m: String(r * 10), ct: { fa: '0', t: 'n' } } })
+    celldata.push({ r, c: 0, v: { v: `R${r}`, m: `R${r}`, ct: { fa: 'General', t: 'g' } } })
+  }
+  const frozenConfig = Object.freeze({ columnlen: Object.freeze({ 0: 120 }) })
+  const unfrozenConfig = { columnlen: { 0: 120 } }
+  const sheetFromData = [{ name: 'Big', id: 'b1', order: 0, data: frozenRows, config: frozenConfig }]
+  const sheetFromCelldata = [{ name: 'Big', id: 'b1', order: 0, celldata, config: unfrozenConfig }]
+  assert.equal(fingerprintExcelSheets(sheetFromData), fingerprintExcelSheets(sheetFromCelldata))
+
+  // Replacing 1 frozen row changes the fingerprint while reusing 199 cached row hashes.
+  const modifiedRows = frozenRows.slice()
+  modifiedRows[123] = Object.freeze([
+    Object.freeze({ v: 'EDITED', m: 'EDITED' }),
+    Object.freeze({ v: 1230, m: '1230' }),
+  ])
+  assert.notEqual(
+    fingerprintExcelSheets(sheetFromData),
+    fingerprintExcelSheets([{ name: 'Big', id: 'b1', order: 0, data: modifiedRows }]),
+  )
+
+  // Mutable (unfrozen) rows mutated in-place must still recompute cleanly.
+  const mutableData = [[{ v: 'v1', m: 'v1' }]]
+  const mutableSheet = [{ name: 'Mut', id: 'm1', order: 0, data: mutableData }]
+  const beforeMut = fingerprintExcelSheets(mutableSheet)
+  mutableData[0][0].v = 'v2'
+  mutableData[0][0].m = 'v2'
+  const afterMut = fingerprintExcelSheets(mutableSheet)
+  assert.notEqual(beforeMut, afterMut)
+})
+
+test('type discrimination and undefined key skipping match canonical JSON semantics', () => {
+  const numCell = [{ ...baseSheet, celldata: [{ r: 0, c: 0, v: { v: 1, m: '1' } }] }]
+  const strCell = [{ ...baseSheet, celldata: [{ r: 0, c: 0, v: { v: '1', m: '1' } }] }]
+  assert.notEqual(fingerprintExcelSheets(numCell), fingerprintExcelSheets(strCell))
+
+  const withUndefined = [{ ...baseSheet, config: { columnlen: { 0: 100 }, rowlen: undefined } }]
+  const withoutUndefined = [{ ...baseSheet, config: { columnlen: { 0: 100 } } }]
+  assert.equal(fingerprintExcelSheets(withUndefined), fingerprintExcelSheets(withoutUndefined))
+})
+
 test('ExcelEditor wires content fingerprint for dirty (not bare onDirty)', () => {
   assert.match(excelSrc, /fingerprintExcelSheets/)
   assert.match(excelSrc, /baselineFingerprintRef/)

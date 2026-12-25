@@ -11,8 +11,9 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
-import { loadSystemFontFaces } from '@/lightweight-office/utils/system-fonts'
+import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
+import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
@@ -78,10 +79,8 @@ export default function App() {
       .catch((error) => console.error('[state-recovery] Failed to read recovery notices', error))
   }, [])
 
-  // 应用启动时即预热系统字体，避免第一次打开 Word/Excel 时等待 PowerShell 枚举
-  useEffect(() => {
-    void loadSystemFontFaces(language)
-  }, [language])
+  // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
+  useEffect(() => prewarmSystemFonts(language), [language])
 
   useEffect(() => {
     if (!isTauriAvailable()) return
@@ -137,8 +136,11 @@ export default function App() {
         await desktopApi.files.openExternal(filePath)
         return
       }
-      await desktopApi.files.open(filePath)
+      preloadEditorForPath(filePath)
+      const opened = await desktopApi.files.open(filePath)
+      if (disposed) return
       useEditorStore.getState().setCurrentFile(filePath)
+      setRecentFiles(opened.recent)
     }
 
     const drainStartupFiles = async (): Promise<number> => {
@@ -159,11 +161,18 @@ export default function App() {
 
     let startupHydrated = false
     void (async () => {
-      // Register first, then drain. A second-instance notification only signals
-      // that this window's one-shot native queue has work; no absolute path is
-      // exposed in a WebView URL or low-trust event payload.
-      try {
-        unlisten = await desktopApi.app.listen('app:open-file', () => {
+      // Register listener and load persisted workspace session in parallel.
+      // Because `startupHydrated` stays false until `hydrate()` runs, any early
+      // `app:open-file` notification is safely deferred to `drainStartupFiles()`.
+      const emptySession: FileSessionState = {
+        mainDirectory: null,
+        currentDirectory: null,
+        recentDirectories: [],
+        openFiles: [],
+        activeFile: null,
+      }
+      const [registeredUnlisten, restoredSession] = await Promise.all([
+        desktopApi.app.listen('app:open-file', () => {
           // #5: before hydrate, draining here races loadSession — the opened
           // file would be clobbered by the stale openFiles from disk. The
           // native one-shot queue retains the paths; the drain after hydrate
@@ -172,28 +181,25 @@ export default function App() {
           void drainStartupFiles().catch((error) => {
             console.error('[startup-files] Failed to consume additional files', error)
           })
-        })
-      } catch (error) {
-        console.error('[startup-files] Failed to listen for additional files', error)
-      }
+        }).catch((error) => {
+          console.error('[startup-files] Failed to listen for additional files', error)
+          return undefined
+        }),
+        desktopApi.files.loadSession().catch((error) => {
+          console.error('[file-session] Failed to restore the workspace session', error)
+          return emptySession
+        }),
+      ])
+      unlisten = registeredUnlisten
       if (disposed) {
         unlisten?.()
         return
       }
 
-      let restoredSession: FileSessionState = {
-        mainDirectory: null,
-        currentDirectory: null,
-        recentDirectories: [],
-        openFiles: [],
-        activeFile: null,
-      }
-      try {
-        restoredSession = await desktopApi.files.loadSession()
-      } catch (error) {
-        console.error('[file-session] Failed to restore the workspace session', error)
-      }
       const restoreDocuments = localStorage.getItem('notepad-startup-behavior') !== 'new'
+      if (restoreDocuments && restoredSession.activeFile) {
+        preloadEditorForPath(restoredSession.activeFile)
+      }
       useFileSessionStore.getState().hydrate(restoreDocuments
         ? restoredSession
         : { ...restoredSession, openFiles: [], activeFile: null })
@@ -241,11 +247,11 @@ export default function App() {
         setRecentFiles(recent)
         return
       }
-      // 立即切换文件并渲染编辑器，最近文件/快照在后台记录
-      await desktopApi.files.open(filePath)
+      // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
+      preloadEditorForPath(filePath)
+      const opened = await desktopApi.files.open(filePath)
       useEditorStore.getState().setCurrentFile(filePath)
-      const recent = await desktopApi.files.getRecent()
-      setRecentFiles(recent)
+      setRecentFiles(opened.recent)
       // 同步文件树到该文件所在目录，便于继续浏览
       const dir = parentDirectory(filePath, desktopApi.app.platform === 'win32')
       // A file-dialog grant authorizes the selected file, not its parent.

@@ -32,6 +32,8 @@ export function usePresentationSlides({
   const viewerRef = useRef<PptxViewer | null>(null)
   const animationFrameRef = useRef<number | null>(null)
   const presentationSlideXmlRef = useRef<string[]>([])
+  const openedBufferRef = useRef<ArrayBuffer | null>(null)
+  const extractingSlidesRef = useRef<Set<number>>(new Set())
   const desiredSlideIndexRef = useRef(0)
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
@@ -43,8 +45,46 @@ export function usePresentationSlides({
 
   useEffect(() => {
     presentationSlideXmlRef.current = []
+    openedBufferRef.current = null
+    extractingSlidesRef.current.clear()
     desiredSlideIndexRef.current = 0
   }, [filePath])
+
+  const ensureSlideXmlLoaded = useCallback((
+    activeViewer: PptxViewer,
+    slideIndex: number,
+  ) => {
+    if (slideIndex < 0) return
+    if (presentationSlideXmlRef.current[slideIndex]) return
+    if (extractingSlidesRef.current.has(slideIndex)) return
+    const openedBuffer = openedBufferRef.current
+    if (!openedBuffer) return
+
+    extractingSlidesRef.current.add(slideIndex)
+    void extractPresentationSlideXml(openedBuffer, [slideIndex])
+      .then((sources) => {
+        if (viewerRef.current !== activeViewer) return
+        const source = sources[slideIndex]
+        if (!source) return
+        presentationSlideXmlRef.current[slideIndex] = source
+        if (activeViewer.currentSlideIndex === slideIndex) {
+          motion.prepare(
+            activeViewer,
+            slideIndex,
+            mainSlideElement(slideHostRef.current),
+            isPresentingRef.current,
+            source,
+            false,
+          )
+        }
+      })
+      .catch((error) => {
+        console.warn('[PresentationViewer] Unable to read slide animation metadata:', error)
+      })
+      .finally(() => {
+        extractingSlidesRef.current.delete(slideIndex)
+      })
+  }, [isPresentingRef, motion])
 
   const prepareSlideRuntime = useCallback((
     activeViewer: PptxViewer,
@@ -52,14 +92,19 @@ export function usePresentationSlides({
     active = isPresentingRef.current,
     repainted = false,
   ) => {
+    const slideXml = presentationSlideXmlRef.current[slideIndex]
+    if (active && !slideXml) {
+      ensureSlideXmlLoaded(activeViewer, slideIndex)
+    }
     motion.prepare(
       activeViewer,
       slideIndex,
       mainSlideElement(slideHostRef.current),
       active,
-      presentationSlideXmlRef.current[slideIndex], repainted,
+      slideXml,
+      repainted,
     )
-  }, [isPresentingRef, motion])
+  }, [ensureSlideXmlLoaded, isPresentingRef, motion])
 
   const animateSlide = useCallback((
     direction: SlideDirection,
@@ -89,20 +134,24 @@ export function usePresentationSlides({
     if (viewerRef.current !== activeViewer) return
     desiredSlideIndexRef.current = next
     setCurrentSlide(next)
+    ensureSlideXmlLoaded(activeViewer, next)
     prepareSlideRuntime(activeViewer, next)
     animateSlide(
       next > previous ? 'next' : 'previous',
       getPresentationTransition(activeViewer, next, presentationSlideXmlRef.current[next]),
     )
-  }, [animateSlide, prepareSlideRuntime])
+  }, [animateSlide, ensureSlideXmlLoaded, prepareSlideRuntime])
 
   useEffect(() => {
     const host = slideHostRef.current
     if (!host) return
 
     let cancelled = false
-    let animationSourceFrame: number | null = null
+    let animationIdleHandle: number | null = null
+    let animationIdleUsesRic = false
     const abortController = new AbortController()
+    openedBufferRef.current = null
+    extractingSlidesRef.current.clear()
     documentBridge.clear()
     viewerRef.current?.destroy()
     viewerRef.current = null
@@ -175,31 +224,27 @@ export function usePresentationSlides({
         setLoading(false)
         onReady?.()
 
-        const missingIndexes = presentationSlideXmlRef.current
-          .map((source, index) => (source ? -1 : index))
-          .filter((index) => index >= 0)
-        if (missingIndexes.length > 0) {
-          const openedBuffer = buffer
-          animationSourceFrame = requestAnimationFrame(() => {
-            animationSourceFrame = null
-            void extractPresentationSlideXml(openedBuffer, missingIndexes)
-              .then((sources) => {
-                if (cancelled || viewerRef.current !== nextViewer) return
-                let updatedCurrent = false
-                for (const slideIndex of missingIndexes) {
-                  const source = sources[slideIndex]
-                  if (!source) continue
-                  presentationSlideXmlRef.current[slideIndex] = source
-                  if (nextViewer.currentSlideIndex === slideIndex) updatedCurrent = true
-                }
-                if (updatedCurrent) {
-                  prepareSlideRuntime(nextViewer, nextViewer.currentSlideIndex)
-                }
-              })
-              .catch((error) => {
-                console.warn('[PresentationViewer] Unable to read slide animation metadata:', error)
-              })
-          })
+        openedBufferRef.current = buffer
+        // Extract XML metadata only for the active slide lazily during idle
+        // (other slides load on demand during goToSlide or presentation mode)
+        // instead of unzipping every slide in large decks on initial open.
+        if (!presentationSlideXmlRef.current[desiredSlide]) {
+          const scheduleCurrentSlideXml = () => {
+            animationIdleHandle = null
+            if (cancelled || viewerRef.current !== nextViewer) return
+            ensureSlideXmlLoaded(nextViewer, desiredSlide)
+          }
+          const idleWindow = window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+          }
+          if (typeof idleWindow.requestIdleCallback === 'function') {
+            animationIdleUsesRic = true
+            animationIdleHandle = idleWindow.requestIdleCallback(scheduleCurrentSlideXml, {
+              timeout: 400,
+            })
+          } else {
+            animationIdleHandle = window.setTimeout(scheduleCurrentSlideXml, 120)
+          }
         }
       } catch (error) {
         if (cancelled || (error instanceof DOMException && error.name === 'AbortError')) return
@@ -219,14 +264,23 @@ export function usePresentationSlides({
 
     return () => {
       cancelled = true
-      if (animationSourceFrame !== null) cancelAnimationFrame(animationSourceFrame)
+      if (animationIdleHandle !== null) {
+        if (animationIdleUsesRic) {
+          (window as Window & { cancelIdleCallback?: (id: number) => void })
+            .cancelIdleCallback?.(animationIdleHandle)
+        } else {
+          window.clearTimeout(animationIdleHandle)
+        }
+      }
+      openedBufferRef.current = null
+      extractingSlidesRef.current.clear()
       abortController.abort()
       nextViewer.destroy()
       motion.clear()
       if (viewerRef.current === nextViewer) viewerRef.current = null
       documentBridge.clear()
     }
-  }, [contentRevision, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
+  }, [contentRevision, ensureSlideXmlLoaded, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
 
   useEffect(() => () => {
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)

@@ -40,8 +40,10 @@ pub(super) fn anthropic_event_delta<'a>(event_name: &str, value: &'a Value) -> O
 
 pub(super) fn parse_openai_events(
     events: Vec<(String, Value)>,
-) -> AppResult<(String, AgentCacheUsage)> {
+) -> AppResult<(String, Option<String>, AgentCacheUsage)> {
     let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason: Option<String> = None;
     let mut usage = AgentCacheUsage {
         requests: 1,
         ..AgentCacheUsage::default()
@@ -53,6 +55,23 @@ pub(super) fn parse_openai_events(
         } else if let Some(content) = value.pointer("/choices/0/message/content") {
             append_content(&mut text, content)?;
         }
+        if let Some(delta_reasoning) = value
+            .pointer("/choices/0/delta/reasoning_content")
+            .or_else(|| value.pointer("/choices/0/delta/reasoning"))
+            .or_else(|| value.pointer("/choices/0/message/reasoning_content"))
+            .and_then(Value::as_str)
+        {
+            if reasoning.len().saturating_add(delta_reasoning.len()) <= MAX_RESPONSE_TEXT_BYTES {
+                reasoning.push_str(delta_reasoning);
+            }
+        }
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            finish_reason = Some(reason.to_owned());
+        }
         if let Some(reported) = value.get("usage") {
             // wps_06 F3: merge field-by-field; a later partial usage chunk must
             // not erase cache numbers or the measured flag from an earlier one.
@@ -61,12 +80,17 @@ pub(super) fn parse_openai_events(
         validate_response_text(&text)?;
     }
     if text.is_empty() {
+        let message = if finish_reason.as_deref() == Some("length") && !reasoning.is_empty() {
+            "Model exhausted its output token limit while reasoning and produced no final answer; try lowering reasoning effort or budget"
+        } else {
+            "OpenAI-compatible SSE response did not contain assistant text"
+        };
         return Err(AppError::new(
             crate::error::codes::INVALID_PROVIDER_RESPONSE,
-            "OpenAI-compatible SSE response did not contain assistant text",
+            message,
         ));
     }
-    Ok((text, usage))
+    Ok((text, (!reasoning.is_empty()).then_some(reasoning), usage))
 }
 
 pub(super) fn parse_anthropic_events(
@@ -209,6 +233,9 @@ pub(super) fn anthropic_text(value: &Value) -> String {
         .join("\n")
 }
 
+/// Extracts only user-visible answer text from Gemini candidates, filtering out
+/// Gemini 2.5/3 internal reasoning summaries marked with `"thought": true` so
+/// chain-of-thought never leaks into the reply or triggers accidental tool calls.
 pub(super) fn google_text(value: &Value) -> String {
     value["candidates"]
         .as_array()
@@ -216,6 +243,7 @@ pub(super) fn google_text(value: &Value) -> String {
         .and_then(|candidate| candidate["content"]["parts"].as_array())
         .into_iter()
         .flatten()
+        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
         .filter_map(|part| part["text"].as_str())
         .collect::<Vec<_>>()
         .join("")
@@ -254,13 +282,23 @@ pub(super) fn provider_error_message(body: &[u8]) -> String {
 pub(super) fn openai_text(value: &Value) -> Option<String> {
     let content = value.pointer("/choices/0/message/content")?;
     if let Some(text) = content.as_str() {
-        return Some(text.to_owned());
+        return (!text.is_empty()).then(|| text.to_owned());
     }
-    content.as_array().map(|parts| {
-        parts
+    content.as_array().and_then(|parts| {
+        let joined = parts
             .iter()
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        (!joined.is_empty()).then_some(joined)
     })
+}
+
+pub(super) fn openai_reasoning_text(value: &Value) -> Option<String> {
+    value
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| value.pointer("/choices/0/message/reasoning"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(text, MAX_RESPONSE_TEXT_BYTES))
 }

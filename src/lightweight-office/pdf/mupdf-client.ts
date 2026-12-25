@@ -1,6 +1,7 @@
 import type {
   PdfAnnotationRecord,
   PdfAuxFontPayload,
+  PdfExtractTextOptions,
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfOpenResult,
@@ -31,6 +32,57 @@ export interface LateMutation {
 // 每请求超时看门狗：worker 串行队列一旦在畸形 PDF 上卡住，UI 不应无限 loading。
 // 取宽裕值，只兜“worker 无响应”，不误杀大文档渲染。
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
+const WARM_WORKER_IDLE_TTL_MS = 60_000
+
+interface WarmWorkerEntry {
+  worker: Worker
+  idleTimer: ReturnType<typeof setTimeout>
+  onError: () => void
+}
+
+// Single-slot warm MuPDF worker recycler: eliminates 300–900ms cold WASM
+// re-instantiation across PDF tab switches, reopens, and post-save reloads.
+// Only strictly healthy, non-degraded workers with zero unsettled edits are
+// ever recycled; crashed/timed-out workers always terminate immediately.
+let warmWorker: WarmWorkerEntry | null = null
+
+function createMuPdfWorker(name: string): Worker {
+  return new Worker(new URL('./mupdf.worker.ts', import.meta.url), {
+    type: 'module',
+    name,
+  })
+}
+
+function clearWarmWorker(terminate: boolean): Worker | null {
+  const entry = warmWorker
+  if (!entry) return null
+  warmWorker = null
+  clearTimeout(entry.idleTimer)
+  entry.worker.removeEventListener('error', entry.onError)
+  entry.worker.removeEventListener('messageerror', entry.onError)
+  if (terminate) {
+    entry.worker.terminate()
+    return null
+  }
+  return entry.worker
+}
+
+function parkWarmWorker(worker: Worker): void {
+  if (warmWorker) {
+    worker.terminate()
+    return
+  }
+  const onError = () => {
+    if (warmWorker?.worker === worker) clearWarmWorker(true)
+  }
+  worker.addEventListener('error', onError)
+  worker.addEventListener('messageerror', onError)
+  const idleTimer = setTimeout(() => {
+    if (warmWorker?.worker === worker) clearWarmWorker(true)
+  }, WARM_WORKER_IDLE_TTL_MS)
+  ;(idleTimer as { unref?: () => void }).unref?.()
+  warmWorker = { worker, idleTimer, onError }
+}
 
 type PdfWorkerRequestInput = PdfWorkerRequest extends infer Request
   ? Request extends PdfWorkerRequest
@@ -49,6 +101,8 @@ export class MuPdfClientError extends Error {
 
 export class MuPdfWorkerClient {
   private readonly worker: Worker
+  private readonly pooled: boolean
+  private opened = false
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -75,14 +129,43 @@ export class MuPdfWorkerClient {
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<(fatal: boolean) => void>()
 
-  constructor(readonly documentId: string) {
-    this.worker = new Worker(new URL('./mupdf.worker.ts', import.meta.url), {
-      type: 'module',
-      name: `wae-pdf-${documentId}`,
-    })
+  constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
+    this.pooled = options?.pooled === true
+    this.worker = options?.worker ?? createMuPdfWorker(`wae-pdf-${documentId}`)
     this.worker.addEventListener('message', this.handleMessage)
     this.worker.addEventListener('error', this.handleWorkerError)
     this.worker.addEventListener('messageerror', this.handleMessageError)
+  }
+
+  /** Acquire a client backed by the warm standby MuPDF worker when available. */
+  static acquire(documentId: string): MuPdfWorkerClient {
+    const reused = clearWarmWorker(false)
+    return new MuPdfWorkerClient(documentId, { worker: reused ?? undefined, pooled: true })
+  }
+
+  /** Pre-instantiate MuPDF WASM into the 1-slot warm standby worker during idle time. */
+  static warmup(): void {
+    if (warmWorker || typeof Worker === 'undefined') return
+    const worker = createMuPdfWorker('wae-pdf-warm')
+    parkWarmWorker(worker)
+    try {
+      worker.postMessage({
+        type: 'warmup',
+        requestId: crypto.randomUUID(),
+        documentId: 'warmup',
+      } satisfies PdfWorkerRequest)
+    } catch {
+      clearWarmWorker(true)
+    }
+  }
+
+  /** Terminate any parked warm worker (used by tests and shutdown hooks). */
+  static clearWarmPool(): void {
+    clearWarmWorker(true)
+  }
+
+  static get hasWarmWorker(): boolean {
+    return warmWorker !== null
   }
 
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
@@ -288,6 +371,7 @@ export class MuPdfWorkerClient {
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
     // A read posted after open belongs to that new operation, even while the
     // previous document's page promise has not settled. Worker requests are FIFO.
+    this.opened = true
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
@@ -299,22 +383,39 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'authenticate', password })
   }
 
-  render(pageIndex: number, targetWidth: number, rotation: PdfRotation): Promise<PdfRenderResult> {
-    return this.request({ type: 'render', pageIndex, targetWidth, rotation })
+  render(
+    pageIndex: number,
+    targetWidth: number,
+    rotation: PdfRotation,
+    options?: { priority?: 'high' | 'low'; epoch?: number },
+  ): Promise<PdfRenderResult> {
+    return this.request({
+      type: 'render',
+      pageIndex,
+      targetWidth,
+      rotation,
+      priority: options?.priority,
+      epoch: options?.epoch,
+    })
   }
 
-  extractText(): Promise<string> {
-    return this.request({ type: 'extractText' })
+  extractText(options?: PdfExtractTextOptions): Promise<string> {
+    return this.request({
+      type: 'extractText',
+      startPage: options?.startPage,
+      endPage: options?.endPage,
+      search: options?.search,
+    })
   }
 
-  loadTextLayer(pageIndex: number): Promise<PdfTextLayer> {
+  loadTextLayer(pageIndex: number, priority?: 'high' | 'low'): Promise<PdfTextLayer> {
     const cached = this.textLayerCache.get(pageIndex)
     if (cached) {
       this.textLayerCache.delete(pageIndex)
       this.textLayerCache.set(pageIndex, cached)
       return cached
     }
-    const promise = this.request<PdfTextLayer>({ type: 'loadTextLayer', pageIndex })
+    const promise = this.request<PdfTextLayer>({ type: 'loadTextLayer', pageIndex, priority })
     this.textLayerCache.set(pageIndex, promise)
     if (this.textLayerCache.size > MuPdfWorkerClient.MAX_TEXT_LAYER_PAGES) {
       const oldest = this.textLayerCache.keys().next()
@@ -405,15 +506,37 @@ export class MuPdfWorkerClient {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    const canRecycle = this.pooled
+      && !this.workerFailed
+      && !this.degraded
+      && !this.fatal
+      && !this.hasUnsettledEdits
+      && this.pending.size === 0
+      && warmWorker === null
     this.worker.removeEventListener('message', this.handleMessage)
     this.worker.removeEventListener('error', this.handleWorkerError)
     this.worker.removeEventListener('messageerror', this.handleMessageError)
-    this.worker.terminate()
     const error = new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
     this.rejectAllPending(error)
     this.textLayerCache.clear()
     this.degradedListeners.clear()
     this.recoveredListeners.clear()
     this.lateMutationListeners.clear()
+    if (canRecycle) {
+      try {
+        if (this.opened) {
+          this.worker.postMessage({
+            type: 'close',
+            requestId: crypto.randomUUID(),
+            documentId: this.documentId,
+          } satisfies PdfWorkerRequest)
+        }
+        parkWarmWorker(this.worker)
+        return
+      } catch {
+        // Fall through to terminate if the worker channel is no longer usable.
+      }
+    }
+    this.worker.terminate()
   }
 }

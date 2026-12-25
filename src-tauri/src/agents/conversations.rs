@@ -211,38 +211,54 @@ impl ConversationStore {
     ) -> AppResult<Self> {
         fs::create_dir_all(&root)?;
         let index_path = root.join("index.json");
+        let index_existed = index_path.is_file();
         let index: ConversationIndex =
             read_versioned_json(&index_path, "conversation index", &notices)?;
-        let scanned = scan_conversation_records(&root, &notices)?;
         let index_was_quarantined = notices.lock().iter().any(|notice| {
             notice.resource == "conversation index" && notice.action == "quarantined"
         });
-        let index_matches_records = summaries_match(&index.conversations, &scanned);
-        let summaries = if index_matches_records {
-            index.conversations.clone()
+
+        // Startup fast-path: when `index.json` is valid and the set of record
+        // filenames on disk matches its entries, avoid synchronously reading
+        // and parsing every conversation JSON file during app boot. Verify and
+        // reconcile record contents on a background thread instead.
+        let can_fast_path = index_existed
+            && !index_was_quarantined
+            && directory_ids_match_index(&root, &index.conversations)?;
+
+        let summaries = if can_fast_path {
+            index.conversations
         } else {
-            scanned
+            let scanned = scan_conversation_records(&root, &notices)?;
+            let index_matches_records = summaries_match(&index.conversations, &scanned);
+            let resolved = if index_matches_records {
+                index.conversations
+            } else {
+                scanned
+            };
+            if index_was_quarantined || !index_matches_records {
+                atomic_write_json(
+                    &index_path,
+                    &ConversationIndex {
+                        version: DATA_SCHEMA_VERSION,
+                        conversations: resolved.clone(),
+                    },
+                )?;
+                push_recovery_notice(
+                    &notices,
+                    "conversation index",
+                    "rebuilt-index",
+                    &index_path,
+                    format!(
+                        "Rebuilt the conversation index from {} valid record(s)",
+                        resolved.len()
+                    ),
+                );
+            }
+            resolved
         };
-        if index_was_quarantined || !index_matches_records {
-            atomic_write_json(
-                &index_path,
-                &ConversationIndex {
-                    version: DATA_SCHEMA_VERSION,
-                    conversations: summaries.clone(),
-                },
-            )?;
-            push_recovery_notice(
-                &notices,
-                "conversation index",
-                "rebuilt-index",
-                &index_path,
-                format!(
-                    "Rebuilt the conversation index from {} valid record(s)",
-                    summaries.len()
-                ),
-            );
-        }
-        Ok(Self {
+
+        let store = Self {
             root: Arc::new(root),
             index_path: Arc::new(index_path),
             codex_home: Arc::new(codex_home),
@@ -250,7 +266,46 @@ impl ConversationStore {
             import_gate: Arc::new(Mutex::new(())),
             write_gate: Arc::new(Mutex::new(())),
             notices,
-        })
+        };
+        if can_fast_path {
+            store.spawn_background_reconcile();
+        }
+        Ok(store)
+    }
+
+    fn spawn_background_reconcile(&self) {
+        let store = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("wae-conv-reconcile".to_owned())
+            .spawn(move || {
+                // Scan outside the write gate first so normal saves/deletes are
+                // never stalled by cold disk reads; re-check under `write_gate`
+                // only if a mismatch is observed.
+                let Ok(scanned) = scan_conversation_records(&store.root, &store.notices) else {
+                    return;
+                };
+                if summaries_match(&store.summaries.read(), &scanned) {
+                    return;
+                }
+                let _gate = store.write_gate.lock();
+                let Ok(rescanned) = scan_conversation_records(&store.root, &store.notices) else {
+                    return;
+                };
+                if summaries_match(&store.summaries.read(), &rescanned) {
+                    return;
+                }
+                if atomic_write_json(
+                    &store.index_path,
+                    &ConversationIndex {
+                        version: DATA_SCHEMA_VERSION,
+                        conversations: rescanned.clone(),
+                    },
+                )
+                .is_ok()
+                {
+                    *store.summaries.write() = rescanned;
+                }
+            });
     }
 
     pub fn list(&self) -> Vec<ConversationSummary> {

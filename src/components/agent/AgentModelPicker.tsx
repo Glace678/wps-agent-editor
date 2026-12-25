@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { searchProviders } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
@@ -48,7 +49,7 @@ export function AgentModelPicker({
     setError(null)
 
     void Promise.all([
-      desktopApi.providers.list(),
+      loadProviderCatalog(),
       desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
     ]).then(async ([list, authStatus]) => {
       let configured = list.filter(

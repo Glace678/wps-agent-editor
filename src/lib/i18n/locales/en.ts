@@ -439,6 +439,12 @@ export const en = {
     codexImportFailed: 'Could not import Codex conversations.',
     conversationLoaded: 'Loaded: {title}',
     newChat: 'New chat',
+    cacheBadge: '{rate} cache',
+    cacheWarmedBadge: 'Cache primed',
+    cacheDetails: 'Prompt cache {rate} · Read {read} · Write {write} · Miss {miss} tokens',
+    sessionCacheTooltip: 'Conversation prompt cache: {rate} ({read}/{total} tokens, {requests} requests)',
+    copyCode: 'Copy code',
+    copiedCode: 'Copied',
   },
   providerSettings: {
     title: 'Provider settings',

@@ -16,12 +16,18 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { documentBridge } from '../agent/document-bridge'
+import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { desktopApi } from '@/platform'
-import { getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
-import { createFullWordEditorModules } from '../word-toolbar'
+import {
+  createFallbackSystemFontFaces,
+  getCachedSystemFontFaces,
+  loadSystemFontFaces,
+  type SystemFontFace,
+} from '../utils/system-fonts'
+import { createFullWordEditorModules, syncWordToolbarFonts } from '../word-toolbar'
 import {
   installWordToolbarTooltipLocalization,
   syncWordToolbarLanguage,
@@ -210,15 +216,18 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
   const [wordFontFaces, setWordFontFaces] = useState<SystemFontFace[]>(
-    () => getCachedSystemFontFaces(language) ?? [],
+    () => getCachedSystemFontFaces(language) ?? createFallbackSystemFontFaces(language),
   )
-  const [wordEditorModules, setWordEditorModules] = useState<ReturnType<typeof createFullWordEditorModules> | null>(() => {
-    const cached = getCachedSystemFontFaces(language)
-    return cached ? createFullWordEditorModules(cached, language) : null
+  const [wordEditorModules, setWordEditorModules] = useState<ReturnType<typeof createFullWordEditorModules>>(() => {
+    const initialFaces = getCachedSystemFontFaces(language) ?? createFallbackSystemFontFaces(language)
+    return createFullWordEditorModules(initialFaces, language)
   })
-  const modulesLanguageRef = useRef<LanguageCode | null>(
-    getCachedSystemFontFaces(language) ? language : null,
-  )
+  const modulesLanguageRef = useRef<LanguageCode>(language)
+  const lastTransactionRef = useRef<{
+    docChanged: boolean
+    isAgent: boolean
+    addToHistory: unknown
+  } | null>(null)
   const languageRef = useRef<LanguageCode>(language)
   languageRef.current = language
   const userRef = useRef({ name: t('wordEditor.user'), email: 'user@local' })
@@ -327,12 +336,49 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return null
   }
 
+  const locateAgentOffset = (offset: number | undefined): { left: number; top: number } | null => {
+    if (typeof offset !== 'number' || !Number.isFinite(offset)) return null
+    const root = editorRootRef.current
+    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+    const view = (activeEditor as {
+      view?: {
+        coordsAtPos?: (pos: number) => { left: number; top: number; bottom: number }
+        state?: { doc?: { content?: { size?: number } } }
+      }
+    } | null)?.view
+    if (!root || !view?.coordsAtPos) return null
+    try {
+      const maxPos = view.state?.doc?.content?.size ?? offset
+      const clamped = Math.max(0, Math.min(Math.floor(offset), maxPos))
+      const coords = view.coordsAtPos(clamped)
+      const rootRect = root.getBoundingClientRect()
+      if (Number.isFinite(coords.left) && Number.isFinite(coords.top)) {
+        const scrollEl = findWordScrollContainer(root)
+        if (scrollEl) {
+          const scrollRect = scrollEl.getBoundingClientRect()
+          if (coords.top < scrollRect.top + 24 || coords.bottom > scrollRect.bottom - 24) {
+            const delta = coords.top - scrollRect.top - scrollEl.clientHeight / 3
+            scrollEl.scrollTop = Math.max(0, Math.round(scrollEl.scrollTop + delta))
+          }
+        }
+        const refreshed = view.coordsAtPos(clamped)
+        return {
+          left: Math.max(8, refreshed.left - rootRect.left),
+          top: Math.max(8, refreshed.top - rootRect.top),
+        }
+      }
+    } catch {
+      /* Fall back to text lookup when PM coords cannot be computed. */
+    }
+    return null
+  }
+
   useEffect(() => {
     let timer: number | null = null
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
       if (event.engine !== 'superdoc' || !event.operationId) return
       if (event.type !== 'operation-prepared' && event.type !== 'operation-applied') return
-      const located = locateAgentText(event.text)
+      const located = locateAgentOffset(event.position?.offset) ?? locateAgentText(event.text)
       const root = editorRootRef.current
       setAgentPointer({
         label: event.agentName || 'Agent',
@@ -355,31 +401,25 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const cached = getCachedSystemFontFaces(language)
     if (cached) {
       setWordFontFaces(cached)
-      setWordEditorModules((prev) => {
-        // Never replace modules while a live SuperDoc instance is mounted:
-        // @superdoc-dev/react destroys & recreates SuperDoc on modules change,
-        // discarding unsaved edits. Live tooltips are synced in-place below.
-        if (prev && instanceRef.current) return prev
-        if (prev && modulesLanguageRef.current === language) return prev
-        modulesLanguageRef.current = language
-        return createFullWordEditorModules(cached, language)
-      })
       return
     }
     let cancelled = false
     void loadSystemFontFaces(language).then((fontFaces) => {
       if (cancelled) return
       setWordFontFaces(fontFaces)
-      setWordEditorModules((prev) => {
-        if (prev && instanceRef.current) return prev
-        modulesLanguageRef.current = language
-        return createFullWordEditorModules(fontFaces, language)
-      })
     })
     return () => {
       cancelled = true
     }
   }, [language])
+
+  // Hot-patch SuperDoc toolbar font options in-place when system fonts finish
+  // loading or UI language changes (zero <SuperDocEditor> remount).
+  useEffect(() => {
+    if (!superdocInstance || wordFontFaces.length === 0) return
+    const inst = superdocInstance as WordSuperdocWithCleanups
+    syncWordToolbarFonts(inst.toolbar, wordFontFaces)
+  }, [superdocInstance, wordFontFaces])
 
   useEffect(
     () => installWordToolbarTooltipLocalization(language),
@@ -927,15 +967,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     )
   }
 
-  if (!document || !wordEditorModules) {
+  if (!document) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
         <WaitingText
-          text={
-            document
-              ? t('appShell.loadingSystemFonts')
-              : t(loadingMode === 'legacy' ? 'wordEditor.parsingDoc' : 'wordEditor.loading')
-          }
+          text={t(loadingMode === 'legacy' ? 'wordEditor.parsingDoc' : 'wordEditor.loading')}
         />
       </div>
     )
@@ -1055,12 +1091,31 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               }
             }
           }}
+          onTransaction={(event: { transaction?: { docChanged?: boolean; getMeta?: (key: string) => unknown } }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+            const tr = event?.transaction
+            lastTransactionRef.current = {
+              docChanged: Boolean(tr?.docChanged ?? true),
+              isAgent: Boolean(tr?.getMeta?.(AGENT_EDIT_META_KEY) || documentBridge.isAgentMutating()),
+              addToHistory: tr?.getMeta?.('addToHistory'),
+            }
+          }}
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
+            const lastTx = lastTransactionRef.current
+            lastTransactionRef.current = null
             if (isInitializedRef.current) {
-              documentBridge.markUserEdit()
-              onDirty()
+              const isNonUserUpdate = Boolean(
+                documentBridge.isAgentMutating()
+                || (lastTx && (lastTx.isAgent || !lastTx.docChanged || lastTx.addToHistory === false)),
+              )
+              if (!isNonUserUpdate) {
+                documentBridge.markUserEdit()
+              }
+              if (!lastTx || lastTx.docChanged) {
+                onDirty()
+              }
             }
           }}
           onException={(event) => {

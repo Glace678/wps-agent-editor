@@ -45,8 +45,15 @@ export function ensureSheetId(order: number, existing?: string): string {
 }
 
 export function asArrayBuffer(value: ArrayBuffer | Uint8Array): ArrayBuffer {
-  if (value instanceof ArrayBuffer) return value.slice(0)
-  return Uint8Array.from(value).buffer
+  if (value instanceof ArrayBuffer) return value
+  if (
+    value.byteOffset === 0
+    && value.byteLength === value.buffer.byteLength
+    && value.buffer instanceof ArrayBuffer
+  ) {
+    return value.buffer
+  }
+  return value.slice().buffer
 }
 
 // Excel character-width → pixel conversion assumes Calibri 11 (max digit width

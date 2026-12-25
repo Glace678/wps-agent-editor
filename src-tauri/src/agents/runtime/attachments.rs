@@ -217,6 +217,9 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
             "Document attachment contains too many archive entries",
         ));
     }
+    if extension == "xlsx" {
+        return extract_xlsx_structured_reader(&mut archive, maximum_chars);
+    }
     let mut selected = (0..archive.len())
         .filter_map(|index| {
             let name = archive.by_index(index).ok()?.name().replace('\\', "/");
@@ -418,6 +421,615 @@ pub(super) fn resolve_xml_reference(reference: &str) -> AppResult<char> {
     })
 }
 
+fn read_archive_entry_limited<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+    total_uncompressed: &mut u64,
+) -> AppResult<Vec<u8>> {
+    let mut entry = archive.by_index(index).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot read document attachment part: {error}"),
+        )
+    })?;
+    let entry_size = entry.size();
+    *total_uncompressed = total_uncompressed.saturating_add(entry_size);
+    if *total_uncompressed > MAX_ATTACHMENT_XML_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_DECOMPRESSION_LIMIT,
+            "Document attachment exceeded the 16 MiB XML extraction limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(entry_size.min(1024 * 1024) as usize);
+    entry
+        .by_ref()
+        .take(entry_size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_XML_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_DECOMPRESSION_LIMIT,
+            "Document attachment exceeded the 16 MiB XML extraction limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn local_xml_name(name: &[u8]) -> &[u8] {
+    name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+}
+
+fn decode_xml_text_event(event: &quick_xml::events::BytesText<'_>) -> AppResult<String> {
+    let decoded = event.decode().map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Invalid XML text: {error}"),
+        )
+    })?;
+    quick_xml::escape::unescape(&decoded)
+        .map(|value| value.into_owned())
+        .map_err(|error| {
+            AppError::new(
+                crate::error::codes::INVALID_ATTACHMENT,
+                format!("Invalid XML escape: {error}"),
+            )
+        })
+}
+
+fn decode_xml_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> AppResult<String> {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .map(|value| value.into_owned())
+        .map_err(|error| {
+            AppError::new(
+                crate::error::codes::INVALID_ATTACHMENT,
+                format!("Invalid XML attribute: {error}"),
+            )
+        })
+}
+
+fn parse_xlsx_workbook_sheets(bytes: &[u8]) -> AppResult<Vec<(String, String)>> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut sheets = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == b"sheet" =>
+            {
+                let mut name = String::new();
+                let mut rel_id = String::new();
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key == b"name" {
+                        name = decode_xml_attr(&attr)?;
+                    } else if local_xml_name(key) == b"id" {
+                        rel_id = decode_xml_attr(&attr)?;
+                    }
+                }
+                if !name.is_empty() && !rel_id.is_empty() {
+                    sheets.push((name, rel_id));
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse XLSX workbook XML: {error}"),
+                ))
+            }
+        }
+    }
+    Ok(sheets)
+}
+
+fn parse_xlsx_workbook_rels(bytes: &[u8]) -> AppResult<HashMap<String, String>> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut rels = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == b"Relationship" =>
+            {
+                let mut id = String::new();
+                let mut target = String::new();
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key == b"Id" {
+                        id = decode_xml_attr(&attr)?;
+                    } else if key == b"Target" {
+                        target = decode_xml_attr(&attr)?;
+                    }
+                }
+                if !id.is_empty() && !target.is_empty() {
+                    let normalized = normalize_xlsx_target(&target);
+                    rels.insert(id, normalized);
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse XLSX relationships XML: {error}"),
+                ))
+            }
+        }
+    }
+    Ok(rels)
+}
+
+fn normalize_xlsx_target(target: &str) -> String {
+    let cleaned = target.replace('\\', "/");
+    let stripped = cleaned.trim_start_matches('/');
+    let prefixed = if stripped.to_ascii_lowercase().starts_with("xl/") {
+        stripped.to_owned()
+    } else {
+        format!("xl/{stripped}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in prefixed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    segments.join("/").to_ascii_lowercase()
+}
+
+fn parse_xlsx_shared_strings(bytes: &[u8]) -> AppResult<Vec<String>> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut strings = Vec::new();
+    let mut in_si = false;
+    let mut in_t = false;
+    let mut phonetic_depth = 0usize;
+    let mut current = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"si" => {
+                    in_si = true;
+                    current.clear();
+                }
+                b"rPh" if in_si => phonetic_depth += 1,
+                b"t" if in_si && phonetic_depth == 0 => in_t = true,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if local_xml_name(e.name().as_ref()) == b"si" {
+                    strings.push(String::new());
+                }
+            }
+            Ok(Event::End(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"si" => {
+                    if in_si {
+                        strings.push(std::mem::take(&mut current));
+                        in_si = false;
+                        in_t = false;
+                        phonetic_depth = 0;
+                    }
+                }
+                b"rPh" if phonetic_depth > 0 => phonetic_depth -= 1,
+                b"t" => in_t = false,
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_si && in_t && phonetic_depth == 0 => {
+                current.push_str(&decode_xml_text_event(e)?);
+            }
+            Ok(Event::CData(ref e)) if in_si && in_t && phonetic_depth == 0 => {
+                let decoded = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML CDATA: {error}"),
+                    )
+                })?;
+                current.push_str(&decoded);
+            }
+            Ok(Event::GeneralRef(ref e)) if in_si && in_t && phonetic_depth == 0 => {
+                let reference = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML reference: {error}"),
+                    )
+                })?;
+                current.push(resolve_xml_reference(&reference)?);
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse XLSX sharedStrings XML: {error}"),
+                ))
+            }
+        }
+    }
+    Ok(strings)
+}
+
+fn col_index_to_letters(mut col_zero_based: usize) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push((b'A' + (col_zero_based % 26) as u8) as char);
+        if col_zero_based < 26 {
+            break;
+        }
+        col_zero_based = col_zero_based / 26 - 1;
+    }
+    letters.into_iter().rev().collect()
+}
+
+fn parse_cell_ref(cell_ref: &str) -> Option<(usize, usize)> {
+    let bytes = cell_ref.as_bytes();
+    let mut split = 0usize;
+    while split < bytes.len() && bytes[split].is_ascii_alphabetic() {
+        split += 1;
+    }
+    if split == 0 || split == bytes.len() {
+        return None;
+    }
+    let mut col = 0usize;
+    for &byte in &bytes[..split] {
+        let upper = byte.to_ascii_uppercase();
+        if !upper.is_ascii_uppercase() {
+            return None;
+        }
+        col = col
+            .checked_mul(26)?
+            .checked_add((upper - b'A') as usize + 1)?;
+    }
+    let row = cell_ref[split..].parse::<usize>().ok()?;
+    if row == 0 || col == 0 {
+        return None;
+    }
+    Some((row, col - 1))
+}
+
+fn sanitize_markdown_cell(value: &str) -> String {
+    value
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+        .replace('|', "\\|")
+        .trim()
+        .to_owned()
+}
+
+fn parse_xlsx_worksheet(
+    bytes: &[u8],
+    shared_strings: &[String],
+) -> AppResult<std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, String>>> {
+    use quick_xml::{events::Event, Reader};
+    use std::collections::BTreeMap;
+
+    let mut reader = Reader::from_reader(bytes);
+    let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut current_row_num = 0usize;
+    let mut next_col_in_row = 0usize;
+    let mut in_cell = false;
+    let mut cell_row = 0usize;
+    let mut cell_col = 0usize;
+    let mut cell_type = String::new();
+    let mut in_v = false;
+    let mut in_f = false;
+    let mut in_is = false;
+    let mut in_is_t = false;
+    let mut value_buf = String::new();
+    let mut formula_buf = String::new();
+    let mut inline_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"row" => {
+                    current_row_num = current_row_num.saturating_add(1);
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"r" {
+                            if let Ok(text) = decode_xml_attr(&attr) {
+                                if let Ok(parsed) = text.parse::<usize>() {
+                                    if parsed > 0 {
+                                        current_row_num = parsed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    next_col_in_row = 0;
+                }
+                b"c" => {
+                    in_cell = true;
+                    cell_row = current_row_num.max(1);
+                    cell_col = next_col_in_row;
+                    cell_type.clear();
+                    value_buf.clear();
+                    formula_buf.clear();
+                    inline_buf.clear();
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        if key == b"r" {
+                            if let Ok(reference) = decode_xml_attr(&attr) {
+                                if let Some((r, c)) = parse_cell_ref(&reference) {
+                                    cell_row = r;
+                                    cell_col = c;
+                                }
+                            }
+                        } else if key == b"t" {
+                            if let Ok(t) = decode_xml_attr(&attr) {
+                                cell_type = t;
+                            }
+                        }
+                    }
+                    next_col_in_row = cell_col.saturating_add(1);
+                }
+                b"v" if in_cell => in_v = true,
+                b"f" if in_cell => in_f = true,
+                b"is" if in_cell => in_is = true,
+                b"t" if in_cell && in_is => in_is_t = true,
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"v" => in_v = false,
+                b"f" => in_f = false,
+                b"is" => {
+                    in_is = false;
+                    in_is_t = false;
+                }
+                b"t" => in_is_t = false,
+                b"c" if in_cell => {
+                    in_cell = false;
+                    in_v = false;
+                    in_f = false;
+                    in_is = false;
+                    in_is_t = false;
+                    let resolved_value = match cell_type.as_str() {
+                        "s" => value_buf
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|idx| shared_strings.get(idx))
+                            .cloned()
+                            .unwrap_or_default(),
+                        "inlineStr" => inline_buf.clone(),
+                        "b" => match value_buf.trim() {
+                            "1" => "TRUE".to_owned(),
+                            "0" => "FALSE".to_owned(),
+                            other => other.to_owned(),
+                        },
+                        _ => value_buf.trim().to_owned(),
+                    };
+                    let formula = formula_buf.trim();
+                    let formatted = if !formula.is_empty() {
+                        let clean_val = resolved_value.trim();
+                        if clean_val.is_empty() {
+                            format!("[={formula}]")
+                        } else {
+                            format!("{clean_val} [={formula}]")
+                        }
+                    } else {
+                        resolved_value
+                    };
+                    let sanitized = sanitize_markdown_cell(&formatted);
+                    if !sanitized.is_empty() {
+                        rows.entry(cell_row)
+                            .or_default()
+                            .insert(cell_col, sanitized);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_cell => {
+                let text = decode_xml_text_event(e)?;
+                if in_v {
+                    value_buf.push_str(&text);
+                } else if in_f {
+                    formula_buf.push_str(&text);
+                } else if in_is_t {
+                    inline_buf.push_str(&text);
+                }
+            }
+            Ok(Event::CData(ref e)) if in_cell => {
+                let decoded = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML CDATA: {error}"),
+                    )
+                })?;
+                if in_v {
+                    value_buf.push_str(&decoded);
+                } else if in_f {
+                    formula_buf.push_str(&decoded);
+                } else if in_is_t {
+                    inline_buf.push_str(&decoded);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_cell => {
+                let reference = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML reference: {error}"),
+                    )
+                })?;
+                let ch = resolve_xml_reference(&reference)?;
+                if in_v {
+                    value_buf.push(ch);
+                } else if in_f {
+                    formula_buf.push(ch);
+                } else if in_is_t {
+                    inline_buf.push(ch);
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse XLSX worksheet XML: {error}"),
+                ))
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn extract_xlsx_structured_reader<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    maximum_chars: usize,
+) -> AppResult<String> {
+    use std::collections::BTreeSet;
+
+    let mut by_lower_name: HashMap<String, (usize, String)> = HashMap::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(index) {
+            let normalized = entry.name().replace('\\', "/");
+            by_lower_name.insert(normalized.to_ascii_lowercase(), (index, normalized));
+        }
+    }
+
+    let mut total_uncompressed = 0u64;
+    let shared_strings = if let Some(&(index, _)) = by_lower_name.get("xl/sharedstrings.xml") {
+        let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
+        parse_xlsx_shared_strings(&bytes)?
+    } else {
+        Vec::new()
+    };
+
+    let workbook_rels = if let Some(&(index, _)) = by_lower_name.get("xl/_rels/workbook.xml.rels") {
+        let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
+        parse_xlsx_workbook_rels(&bytes)?
+    } else {
+        HashMap::new()
+    };
+
+    let mut sheets_to_read: Vec<(String, usize)> = Vec::new();
+    if let Some(&(index, _)) = by_lower_name.get("xl/workbook.xml") {
+        let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
+        for (sheet_name, rel_id) in parse_xlsx_workbook_sheets(&bytes)? {
+            if let Some(target_lower) = workbook_rels.get(&rel_id) {
+                if let Some(&(sheet_idx, _)) = by_lower_name.get(target_lower) {
+                    sheets_to_read.push((sheet_name, sheet_idx));
+                }
+            }
+        }
+    }
+
+    // Fallback when workbook.xml or relationships are absent.
+    if sheets_to_read.is_empty() {
+        let mut fallback: Vec<(usize, String)> = by_lower_name
+            .iter()
+            .filter_map(|(lower, (index, orig))| {
+                (lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml"))
+                    .then_some((*index, orig.clone()))
+            })
+            .collect();
+        fallback.sort_by(|left, right| natural_part_order(&left.1, &right.1));
+        for (index, orig) in fallback {
+            sheets_to_read.push((display_part_name(&orig), index));
+        }
+    }
+
+    let mut output = String::new();
+    for (sheet_name, index) in sheets_to_read {
+        let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
+        let rows = parse_xlsx_worksheet(&bytes, &shared_strings)?;
+        if rows.is_empty() {
+            continue;
+        }
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&format!("[Sheet: {sheet_name}]\n"));
+
+        let mut active_cols: BTreeSet<usize> = BTreeSet::new();
+        for cells in rows.values() {
+            active_cols.extend(cells.keys().copied());
+        }
+        let cols: Vec<usize> = active_cols.into_iter().collect();
+
+        if cols.len() <= 26 {
+            output.push_str("| Row |");
+            for &col in &cols {
+                output.push(' ');
+                output.push_str(&col_index_to_letters(col));
+                output.push_str(" |");
+            }
+            output.push_str("\n| --- |");
+            for _ in &cols {
+                output.push_str(" --- |");
+            }
+            output.push('\n');
+            for (row_num, cells) in &rows {
+                output.push_str(&format!("| {row_num} |"));
+                for &col in &cols {
+                    output.push(' ');
+                    if let Some(val) = cells.get(&col) {
+                        output.push_str(val);
+                    }
+                    output.push_str(" |");
+                }
+                output.push('\n');
+                if output.chars().count() >= maximum_chars {
+                    break;
+                }
+            }
+        } else {
+            for (row_num, cells) in &rows {
+                output.push_str(&format!("Row {row_num}: "));
+                for (pos, (&col, val)) in cells.iter().enumerate() {
+                    if pos > 0 {
+                        output.push_str(" | ");
+                    }
+                    output.push_str(&format!("{}{row_num}={val}", col_index_to_letters(col)));
+                }
+                output.push('\n');
+                if output.chars().count() >= maximum_chars {
+                    break;
+                }
+            }
+        }
+
+        if output.chars().count() >= maximum_chars {
+            break;
+        }
+    }
+
+    if output.trim().is_empty() {
+        Ok("The document contained no extractable text.".to_owned())
+    } else {
+        Ok(truncate_chars(
+            output.trim_end(),
+            maximum_chars.saturating_add(1),
+        ))
+    }
+}
+
 pub(super) fn is_known_binary_extension(extension: &str) -> bool {
     matches!(
         extension,
@@ -558,7 +1170,7 @@ impl AgentRuntime {
                 Some(false),
             )?;
             ensure_file_can_be_opened(&path)?;
-            let metadata = std::fs::metadata(&path)?;
+            let metadata = tokio::fs::metadata(&path).await?;
             let modified_nanos = metadata
                 .modified()
                 .ok()
@@ -686,5 +1298,54 @@ mod tests {
             "ppt/slides/_rels/slide2.xml.rels"
         ));
         assert!(!selected_attachment_part("docx", "../outside.xml"));
+    }
+
+    #[test]
+    fn extracts_structured_a1_markdown_tables_and_formulas_from_xlsx() {
+        use std::io::Write as _;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        for (name, content) in [
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Budget Q1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Item</t></si><si><t>Amount</t></si><si><r><t>Cloud </t></r><r><t>Hosting</t></r></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>250</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c><c r="B3"><f>SUM(B2:B2)</f><v>250</v></c></row></sheetData></worksheet>"#,
+            ),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let extracted = extract_zipped_document_text_bytes(&bytes, "xlsx", 8192).unwrap();
+        assert!(
+            extracted.contains("[Sheet: Budget Q1]"),
+            "got:\n{extracted}"
+        );
+        assert!(extracted.contains("| Row | A | B |"), "got:\n{extracted}");
+        assert!(
+            extracted.contains("| 1 | Item | Amount |"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("| 2 | Cloud Hosting | 250 |"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("| 3 | Total | 250 [=SUM(B2:B2)] |"),
+            "got:\n{extracted}"
+        );
     }
 }

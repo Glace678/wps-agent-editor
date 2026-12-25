@@ -1,9 +1,74 @@
 import type { AgentConfig } from '../../types/agent'
-import { translations } from './index'
+import { getLoadedTranslation } from './locale-loader'
 import type { LanguageCode } from './types'
 
 type LocalizedAgentField = 'name' | 'role' | 'systemPrompt'
 type AgentTranslationKey = 'newAgent' | 'customAssistant' | 'customAssistantPrompt'
+
+// Keep only the 3 shipped default agent strings per locale here so startup does
+// not statically import all 9 full translation dictionaries (456 KB raw).
+const SHIPPED_AGENT_DEFAULTS: Record<LanguageCode, Record<AgentTranslationKey, string>> = {
+  'zh-CN': {
+    newAgent: '新建 Agent',
+    customAssistant: '自定义助手',
+    customAssistantPrompt: '你是一名实用的 AI 助手。请遵循用户指示，准确、高效地协助编辑文档。',
+  },
+  en: {
+    newAgent: 'New Agent',
+    customAssistant: 'Custom Assistant',
+    customAssistantPrompt:
+      "You are a helpful AI assistant. Follow the user's instructions and help them edit documents accurately and efficiently.",
+  },
+  ja: {
+    newAgent: '新しい Agent',
+    customAssistant: 'カスタムアシスタント',
+    customAssistantPrompt:
+      'あなたは有用な AI アシスタントです。ユーザーの指示に従い、文書を正確かつ効率的に編集できるよう支援してください。',
+  },
+  es: {
+    newAgent: 'Nuevo Agent',
+    customAssistant: 'Asistente personalizado',
+    customAssistantPrompt:
+      'Eres un asistente de IA útil. Sigue las instrucciones del usuario y ayúdale a editar documentos con precisión y eficiencia.',
+  },
+  pt: {
+    newAgent: 'Novo Agent',
+    customAssistant: 'Assistente Personalizado',
+    customAssistantPrompt:
+      'Você é um assistente de IA prestativo. Siga as instruções do usuário e ajude a editar documentos com precisão e eficiência.',
+  },
+  de: {
+    newAgent: 'Neuer Agent',
+    customAssistant: 'Benutzerdefinierter Assistent',
+    customAssistantPrompt:
+      'Sie sind ein hilfreicher KI-Assistent. Befolgen Sie die Anweisungen des Benutzers und unterstützen Sie ihn dabei, Dokumente präzise und effizient zu bearbeiten.',
+  },
+  fr: {
+    newAgent: 'Nouvel Agent',
+    customAssistant: 'Assistant personnalisé',
+    customAssistantPrompt:
+      'Vous êtes un assistant IA utile. Suivez les instructions de l’utilisateur et aidez-le à modifier ses documents avec précision et efficacité.',
+  },
+  ru: {
+    newAgent: 'Новый Agent',
+    customAssistant: 'Настраиваемый помощник',
+    customAssistantPrompt:
+      'Вы полезный ИИ-помощник. Следуйте инструкциям пользователя и помогайте точно и эффективно редактировать документы.',
+  },
+  ar: {
+    newAgent: 'Agent جديد',
+    customAssistant: 'مساعد مخصص',
+    customAssistantPrompt:
+      'أنت مساعد ذكاء اصطناعي مفيد. اتبع تعليمات المستخدم وساعده على تحرير المستندات بدقة وكفاءة.',
+  },
+}
+
+function getAgentDefaultsForLanguage(
+  code: LanguageCode,
+): Record<AgentTranslationKey, string> {
+  const loaded = getLoadedTranslation(code)?.agents
+  return loaded ?? SHIPPED_AGENT_DEFAULTS[code]
+}
 
 const DEFAULT_AGENT_FIELDS: ReadonlyArray<{
   field: LocalizedAgentField
@@ -35,8 +100,8 @@ function detectOriginLanguage(
   value: string,
   key: AgentTranslationKey,
 ): LanguageCode | null {
-  for (const code of Object.keys(translations) as LanguageCode[]) {
-    if (translations[code].agents[key] === value) return code
+  for (const code of Object.keys(SHIPPED_AGENT_DEFAULTS) as LanguageCode[]) {
+    if (getAgentDefaultsForLanguage(code)[key] === value) return code
   }
   return null
 }
@@ -50,7 +115,7 @@ export function localizeAgentDefaults<T extends Pick<AgentConfig, LocalizedAgent
   language: LanguageCode,
 ): T {
   const localized = { ...agent }
-  const target = translations[language].agents
+  const target = getAgentDefaultsForLanguage(language)
   const agentId = (agent as Partial<AgentConfig>).id
 
   for (const { field, key } of DEFAULT_AGENT_FIELDS) {
@@ -63,7 +128,7 @@ export function localizeAgentDefaults<T extends Pick<AgentConfig, LocalizedAgent
     if (origin) {
       // Already tracked: only re-localise while the field still holds the
       // shipped default of the origin language. Any user edit breaks equality.
-      if (translations[origin].agents[key] === value) {
+      if (getAgentDefaultsForLanguage(origin)[key] === value) {
         localized[field] = target[key]
         originRecord![field] = language
       }

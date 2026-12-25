@@ -1,6 +1,42 @@
 use super::*;
+use std::collections::HashMap;
 
-pub(super) fn discover_backends(_kind: DocumentKind) -> Vec<ConverterBackend> {
+const BACKEND_DISCOVERY_TTL: Duration = Duration::from_secs(300);
+
+struct CachedBackends {
+    discovered_at: std::time::Instant,
+    backends: Vec<ConverterBackend>,
+}
+
+fn backend_cache() -> &'static parking_lot::Mutex<HashMap<DocumentKind, CachedBackends>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<DocumentKind, CachedBackends>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+pub(super) fn invalidate_backend_cache() {
+    backend_cache().lock().clear();
+}
+
+pub(super) fn discover_backends(kind: DocumentKind) -> Vec<ConverterBackend> {
+    let now = std::time::Instant::now();
+    if let Some(cached) = backend_cache().lock().get(&kind) {
+        if now.duration_since(cached.discovered_at) < BACKEND_DISCOVERY_TTL {
+            return cached.backends.clone();
+        }
+    }
+    let backends = discover_backends_uncached(kind);
+    backend_cache().lock().insert(
+        kind,
+        CachedBackends {
+            discovered_at: now,
+            backends: backends.clone(),
+        },
+    );
+    backends
+}
+
+fn discover_backends_uncached(_kind: DocumentKind) -> Vec<ConverterBackend> {
     let mut backends = Vec::new();
     if let Some(executable) = find_libreoffice() {
         backends.push(ConverterBackend::LibreOffice { executable });

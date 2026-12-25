@@ -441,6 +441,12 @@ export const zhCN = {
     codexImportFailed: '无法导入 Codex 对话。',
     conversationLoaded: '已载入：{title}',
     newChat: '新对话',
+    cacheBadge: '缓存 {rate}',
+    cacheWarmedBadge: '已写入缓存',
+    cacheDetails: '提示词缓存 {rate} · 命中读取 {read} · 写入 {write} · 未命中 {miss} token',
+    sessionCacheTooltip: '当前会话提示词缓存：{rate}（命中 {read}/{total} token，{requests} 次请求）',
+    copyCode: '复制代码',
+    copiedCode: '已复制',
   },
   providerSettings: {
     title: '模型服务设置',

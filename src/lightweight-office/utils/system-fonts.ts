@@ -1,6 +1,6 @@
 import { desktopApi } from '@/platform'
 import { t } from '@/lib/i18n/translate'
-import type { LanguageCode } from '@/lib/i18n'
+import type { LanguageCode } from '@/lib/i18n/types'
 
 export interface SystemFontFace {
   fontId: string
@@ -91,6 +91,43 @@ export function loadSystemFontFaces(language: LanguageCode): Promise<SystemFontF
     systemFontFacesPromises.set(language, request)
   }
   return request
+}
+
+/**
+ * Defer system font enumeration until the browser is idle after initial shell
+ * paint so cold boot stays responsive while fonts are ready before editors open.
+ */
+export function prewarmSystemFonts(language: LanguageCode): () => void {
+  if (resolvedSystemFontFaces.has(language) || systemFontFacesPromises.has(language)) {
+    return () => {}
+  }
+  if (typeof window === 'undefined') {
+    void loadSystemFontFaces(language)
+    return () => {}
+  }
+
+  let cancelled = false
+  const run = () => {
+    if (!cancelled) void loadSystemFontFaces(language)
+  }
+
+  const idleWindow = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+    cancelIdleCallback?: (id: number) => void
+  }
+  if (typeof idleWindow.requestIdleCallback === 'function') {
+    const id = idleWindow.requestIdleCallback(run, { timeout: 2500 })
+    return () => {
+      cancelled = true
+      idleWindow.cancelIdleCallback?.(id)
+    }
+  }
+
+  const timer = window.setTimeout(run, 1200)
+  return () => {
+    cancelled = true
+    window.clearTimeout(timer)
+  }
 }
 
 export function normalizeSystemFontFamilyName(familyName: string): string {

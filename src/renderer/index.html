@@ -5,6 +5,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Office Agentic</title>
+    <style>
+      html, body {
+        margin: 0;
+        background-color: hsl(0 0% 100%);
+        color: hsl(220 13% 18%);
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not(.light) {
+          background-color: hsl(220 13% 12%);
+          color: hsl(220 14% 90%);
+        }
+        html:not(.light) body {
+          background-color: hsl(220 13% 12%);
+          color: hsl(220 14% 90%);
+        }
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

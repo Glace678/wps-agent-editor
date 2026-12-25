@@ -228,7 +228,7 @@ async fn modern_document_bytes_are_not_rewritten() {
     assert_eq!(prepare_word(&path).await.unwrap(), expected);
 
     let prepared = prepare_word_with_metadata(&path).await.unwrap();
-    assert_eq!(prepared.data, expected);
+    assert_eq!(prepared.data.as_ref(), expected.as_slice());
     assert!(!prepared.converted_from_legacy);
     assert_eq!(prepared.converter, None);
     assert!(!prepared.native_conversion_failed);
@@ -245,7 +245,7 @@ async fn failed_metafile_rasterization_is_a_byte_exact_safe_fallback() {
     tokio::fs::write(&path, &expected).await.unwrap();
 
     let prepared = prepare_presentation_with_metadata(&path).await.unwrap();
-    assert_eq!(prepared.data, expected);
+    assert_eq!(prepared.data.as_ref(), expected.as_slice());
     assert_eq!(prepared.normalized_wmf_count, 0);
     assert!(!prepared.converted_from_legacy);
     assert_eq!(prepared.converter, None);
@@ -435,12 +435,21 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
     tokio::fs::write(&path, &first_bytes).await.unwrap();
 
     let first = prepare_word_with_metadata(&path).await.unwrap();
-    assert_eq!(first.data, first_bytes);
+    assert_eq!(first.data.as_ref(), first_bytes.as_slice());
     let second = prepare_word_with_metadata(&path).await.unwrap();
-    assert_eq!(second.data, first_bytes);
+    assert_eq!(second.data.as_ref(), first_bytes.as_slice());
+    // Zero-copy Arc<[u8]> hit shares the exact underlying buffer allocation.
+    assert!(Arc::ptr_eq(&first.data, &second.data));
 
     let updated_bytes = build_docx("beta-longer-content");
     tokio::fs::write(&path, &updated_bytes).await.unwrap();
     let third = prepare_word_with_metadata(&path).await.unwrap();
-    assert_eq!(third.data, updated_bytes);
+    assert_eq!(third.data.as_ref(), updated_bytes.as_slice());
+
+    // Pre-seeding after save yields an immediate cache hit.
+    let saved_bytes = build_docx("saved-by-editor-content");
+    tokio::fs::write(&path, &saved_bytes).await.unwrap();
+    seed_word_cache(&path, &saved_bytes).await;
+    let fourth = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(fourth.data.as_ref(), saved_bytes.as_slice());
 }

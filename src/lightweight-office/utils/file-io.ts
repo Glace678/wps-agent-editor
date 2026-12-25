@@ -1,5 +1,5 @@
 import { desktopApi, toUint8Array } from '@/platform'
-import { extensionOf } from '@/lib/path'
+import { extensionOf, pathKey } from '@/lib/path'
 import {
   CODE_FILE_EXTENSIONS,
   CODE_SPECIAL_FILE_NAMES,
@@ -34,10 +34,140 @@ export const SUPPORTED_SPECIAL_FILE_NAMES = CODE_SPECIAL_FILE_NAMES
 
 function toArrayBuffer(data: Uint8Array): ArrayBuffer {
   const bytes = toUint8Array(data)
-  // 拷贝为独立 ArrayBuffer，避免 shared/detached/worker transfer 问题。
+  // Zero-copy fast path when the view owns a standalone ArrayBuffer (never a SharedArrayBuffer).
+  if (
+    bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+    && bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes.buffer
+  }
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer
+}
+
+type PreparedCacheKind = 'word' | 'presentation' | 'spreadsheet' | 'binary'
+
+interface FileStatSignature {
+  size: number
+  modifiedAt: number
+}
+
+interface PreparedCacheEntry {
+  pathId: string
+  size: number
+  modifiedAt: number
+  bytes: number
+  value: unknown
+}
+
+const MAX_PREPARED_CACHE_ENTRIES = 6
+const MAX_PREPARED_CACHE_BYTES = 48 * 1024 * 1024
+const MAX_PREPARED_ENTRY_BYTES = 24 * 1024 * 1024
+
+const preparedFileCache = new Map<string, PreparedCacheEntry>()
+let preparedFileCacheBytes = 0
+let invalidationEpoch = 0
+
+function preparedCacheKey(kind: PreparedCacheKind, filePath: string): string {
+  return `${kind}:${pathKey(filePath)}`
+}
+
+async function tryStatFile(filePath: string): Promise<FileStatSignature | null> {
+  try {
+    const stat = await desktopApi.files.stat(filePath)
+    if (
+      !stat?.exists
+      || typeof stat.size !== 'number'
+      || typeof stat.modifiedAt !== 'number'
+    ) {
+      return null
+    }
+    return { size: stat.size, modifiedAt: stat.modifiedAt }
+  } catch {
+    return null
+  }
+}
+
+function deletePreparedEntry(key: string): void {
+  const existing = preparedFileCache.get(key)
+  if (!existing) return
+  preparedFileCache.delete(key)
+  preparedFileCacheBytes = Math.max(0, preparedFileCacheBytes - existing.bytes)
+}
+
+function getValidatedPreparedEntry<T>(
+  key: string,
+  stat: FileStatSignature | null,
+): T | null {
+  const entry = preparedFileCache.get(key)
+  if (!entry) return null
+  if (!stat || entry.size !== stat.size || entry.modifiedAt !== stat.modifiedAt) {
+    deletePreparedEntry(key)
+    return null
+  }
+  // Refresh LRU recency.
+  preparedFileCache.delete(key)
+  preparedFileCache.set(key, entry)
+  return entry.value as T
+}
+
+function putPreparedEntry(
+  key: string,
+  filePath: string,
+  stat: FileStatSignature | null,
+  bytes: number,
+  value: unknown,
+): void {
+  if (!stat || bytes <= 0 || bytes > MAX_PREPARED_ENTRY_BYTES) return
+  deletePreparedEntry(key)
+  while (
+    preparedFileCache.size >= MAX_PREPARED_CACHE_ENTRIES
+    || preparedFileCacheBytes + bytes > MAX_PREPARED_CACHE_BYTES
+  ) {
+    const oldestKey = preparedFileCache.keys().next().value
+    if (oldestKey === undefined) break
+    deletePreparedEntry(oldestKey)
+  }
+  preparedFileCache.set(key, {
+    pathId: pathKey(filePath),
+    size: stat.size,
+    modifiedAt: stat.modifiedAt,
+    bytes,
+    value,
+  })
+  preparedFileCacheBytes += bytes
+}
+
+type PreparedFileCacheInvalidateListener = (filePath?: string) => void
+const preparedFileCacheInvalidateListeners = new Set<PreparedFileCacheInvalidateListener>()
+
+export function onPreparedFileCacheInvalidate(
+  listener: PreparedFileCacheInvalidateListener,
+): () => void {
+  preparedFileCacheInvalidateListeners.add(listener)
+  return () => {
+    preparedFileCacheInvalidateListeners.delete(listener)
+  }
+}
+
+export function invalidatePreparedFileCache(filePath?: string): void {
+  invalidationEpoch += 1
+  if (!filePath) {
+    preparedFileCache.clear()
+    preparedFileCacheBytes = 0
+  } else {
+    const target = pathKey(filePath)
+    for (const [key, entry] of [...preparedFileCache.entries()]) {
+      if (entry.pathId === target) {
+        deletePreparedEntry(key)
+      }
+    }
+  }
+  for (const listener of preparedFileCacheInvalidateListeners) {
+    listener(filePath)
+  }
 }
 
 export interface PresentationFileBuffer {
@@ -58,9 +188,20 @@ export interface WordFileBuffer {
 }
 
 export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> {
+  const key = preparedCacheKey('word', filePath)
+  if (preparedFileCache.has(key)) {
+    const stat = await tryStatFile(filePath)
+    const cached = getValidatedPreparedEntry<WordFileBuffer>(key, stat)
+    if (cached) {
+      return { ...cached, buffer: cached.buffer.slice(0) }
+    }
+  }
+  const epoch = invalidationEpoch
+  const statPromise = tryStatFile(filePath)
   const result = await desktopApi.documents.prepareWord(filePath)
-  return {
-    buffer: toArrayBuffer(result.data),
+  const buffer = toArrayBuffer(result.data)
+  const wordBuffer: WordFileBuffer = {
+    buffer,
     convertedFromLegacy: result.convertedFromLegacy,
     converter: result.converter,
     nativeConversionFailed: result.nativeConversionFailed,
@@ -68,16 +209,43 @@ export async function readWordBuffer(filePath: string): Promise<WordFileBuffer> 
     normalizedTableCount: result.normalizedTableCount,
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
+  const stat = await statPromise
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
+      ...wordBuffer,
+      buffer: buffer.slice(0),
+    })
+  }
+  return wordBuffer
 }
 
 export async function readPresentationBuffer(filePath: string): Promise<PresentationFileBuffer> {
+  const key = preparedCacheKey('presentation', filePath)
+  if (preparedFileCache.has(key)) {
+    const stat = await tryStatFile(filePath)
+    const cached = getValidatedPreparedEntry<PresentationFileBuffer>(key, stat)
+    if (cached) {
+      return { ...cached, buffer: cached.buffer.slice(0) }
+    }
+  }
+  const epoch = invalidationEpoch
+  const statPromise = tryStatFile(filePath)
   const result = await desktopApi.documents.preparePresentation(filePath)
-  return {
-    buffer: toArrayBuffer(result.data),
+  const buffer = toArrayBuffer(result.data)
+  const presentationBuffer: PresentationFileBuffer = {
+    buffer,
     convertedFromLegacy: result.convertedFromLegacy,
     converter: result.converter,
     normalizedWmfCount: result.normalizedWmfCount,
   }
+  const stat = await statPromise
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, {
+      ...presentationBuffer,
+      buffer: buffer.slice(0),
+    })
+  }
+  return presentationBuffer
 }
 
 /**
@@ -102,26 +270,62 @@ export async function prepareCurrentPresentation(
 export async function readSpreadsheetBuffer(filePath: string): Promise<ArrayBuffer> {
   const extension = getExtension(filePath)
   if (extension === 'csv') return readFileBuffer(filePath)
-  return toArrayBuffer(await desktopApi.documents.prepareSpreadsheet(filePath))
+  const key = preparedCacheKey('spreadsheet', filePath)
+  if (preparedFileCache.has(key)) {
+    const stat = await tryStatFile(filePath)
+    const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
+    if (cached) return cached.slice(0)
+  }
+  const epoch = invalidationEpoch
+  const statPromise = tryStatFile(filePath)
+  const buffer = toArrayBuffer(await desktopApi.documents.prepareSpreadsheet(filePath))
+  const stat = await statPromise
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  }
+  return buffer
 }
 
 /** 读取文件为 ArrayBuffer（主进程已改为二进制传输，不再走 base64） */
 export async function readFileBuffer(filePath: string): Promise<ArrayBuffer> {
-  return toArrayBuffer(await desktopApi.documents.readFile(filePath))
+  const key = preparedCacheKey('binary', filePath)
+  if (preparedFileCache.has(key)) {
+    const stat = await tryStatFile(filePath)
+    const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
+    if (cached) return cached.slice(0)
+  }
+  const epoch = invalidationEpoch
+  const statPromise = tryStatFile(filePath)
+  const buffer = toArrayBuffer(await desktopApi.documents.readFile(filePath))
+  const stat = await statPromise
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  }
+  return buffer
 }
 
-/** 读取为 Uint8Array，适合直接交给 pdf.js 等库 */
+/** 读取为 Uint8Array，适合直接交给 pdf.js / MuPDF 等库 */
 export async function readFileBytes(filePath: string): Promise<Uint8Array> {
+  const key = preparedCacheKey('binary', filePath)
+  if (preparedFileCache.has(key)) {
+    const stat = await tryStatFile(filePath)
+    const cached = getValidatedPreparedEntry<ArrayBuffer>(key, stat)
+    if (cached) return new Uint8Array(cached.slice(0))
+  }
+  const epoch = invalidationEpoch
+  const statPromise = tryStatFile(filePath)
   const data = await desktopApi.documents.readFile(filePath)
-  // 再拷贝一份，防止 worker transfer 弄脏原始缓冲
-  const bytes = toUint8Array(data)
-  const copy = new Uint8Array(bytes.byteLength)
-  copy.set(bytes)
-  return copy
+  const buffer = toArrayBuffer(data)
+  const stat = await statPromise
+  if (epoch === invalidationEpoch && stat && buffer.byteLength <= MAX_PREPARED_ENTRY_BYTES) {
+    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer.slice(0))
+  }
+  return new Uint8Array(buffer)
 }
 
 export async function saveFileBuffer(filePath: string, buffer: ArrayBuffer): Promise<void> {
   await desktopApi.documents.saveBinary(filePath, new Uint8Array(buffer))
+  invalidatePreparedFileCache(filePath)
 }
 
 /** 从完整路径安全提取扩展名（不含点、小写）；逻辑单一出处在 @/lib/path。extensionOf 对无扩展名/隐藏文件返回 ''。 */

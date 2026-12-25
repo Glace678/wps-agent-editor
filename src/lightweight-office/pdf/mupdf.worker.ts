@@ -7,7 +7,46 @@ import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyTe
 
 let current: OpenDocumentState | null = null
 
-let requestQueue = Promise.resolve()
+const pendingQueue: PdfWorkerRequest[] = []
+let draining = false
+
+function isBarrierRequest(request: PdfWorkerRequest): boolean {
+  return request.type !== 'render'
+    && request.type !== 'loadTextLayer'
+    && request.type !== 'extractText'
+    && request.type !== 'warmup'
+}
+
+function readRequestPriority(request: PdfWorkerRequest): number {
+  if (request.type === 'render') return request.priority === 'low' ? 2 : 0
+  if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'extractText') return 4
+  return 5
+}
+
+const isDedicatedBrowserWorker = typeof self !== 'undefined'
+  && typeof window === 'undefined'
+  && typeof process === 'undefined'
+
+let yieldChannel: MessageChannel | null = null
+let pendingYieldCallback: (() => void) | null = null
+
+function scheduleMacrotask(callback: () => void): void {
+  if (isDedicatedBrowserWorker && typeof MessageChannel !== 'undefined') {
+    if (!yieldChannel) {
+      yieldChannel = new MessageChannel()
+      yieldChannel.port1.onmessage = () => {
+        const next = pendingYieldCallback
+        pendingYieldCallback = null
+        next?.()
+      }
+    }
+    pendingYieldCallback = callback
+    yieldChannel.port2.postMessage(null)
+    return
+  }
+  setTimeout(callback, 0)
+}
 
 function disposeCurrent(): void {
   if (!current) return
@@ -29,7 +68,13 @@ function requireDocument(documentId: string): OpenDocumentState {
 }
 
 async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
+  if (request.type === 'close' && !current) {
+    return { result: { closed: true } }
+  }
   await initializeMuPdf()
+  if (request.type === 'warmup') {
+    return { result: { ready: true } }
+  }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening
     // fails we must not have already destroyed the (possibly dirty) previous doc.
@@ -112,7 +157,15 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     )
     return { result, transfer: [result.png] }
   }
-  if (request.type === 'extractText') return { result: extractText(state) }
+  if (request.type === 'extractText') {
+    return {
+      result: extractText(state, {
+        startPage: request.startPage,
+        endPage: request.endPage,
+        search: request.search,
+      }),
+    }
+  }
   if (request.type === 'loadTextLayer') {
     if (
       !Number.isInteger(request.pageIndex)
@@ -213,27 +266,92 @@ function postResponse(response: PdfWorkerResponse, transfer: Transferable[] = []
   self.postMessage(response, { transfer })
 }
 
+function postError(request: PdfWorkerRequest, code: string, message: string): void {
+  postResponse({
+    requestId: request.requestId,
+    documentId: request.documentId,
+    ok: false,
+    error: { code, message },
+  })
+}
+
+function dequeueNextRequest(): PdfWorkerRequest | undefined {
+  if (pendingQueue.length === 0) return undefined
+  // Mutations, open/close, authenticate, and save act as strict FIFO barriers:
+  // read-only requests before the first barrier may be prioritized, while no
+  // request may overtake a barrier.
+  const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
+  if (firstBarrier === 0) return pendingQueue.shift()
+  const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
+  let bestIndex = 0
+  let bestPriority = readRequestPriority(pendingQueue[0])
+  for (let i = 1; i < readWindowEnd; i += 1) {
+    const prio = readRequestPriority(pendingQueue[i])
+    if (prio < bestPriority) {
+      bestPriority = prio
+      bestIndex = i
+      if (bestPriority === 0) break
+    }
+  }
+  return pendingQueue.splice(bestIndex, 1)[0]
+}
+
+async function runNextStep(): Promise<void> {
+  const request = dequeueNextRequest()
+  if (!request) {
+    draining = false
+    return
+  }
+  try {
+    const response = await handleRequest(request)
+    postResponse({
+      requestId: request.requestId,
+      documentId: request.documentId,
+      ok: true,
+      result: response.result,
+    }, response.transfer)
+  } catch (error) {
+    postError(
+      request,
+      error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+  if (pendingQueue.length > 0) {
+    // Cooperative macrotask yield so newly arrived high-priority renders,
+    // zoom supersessions, or edits are ingested before starting the next op.
+    scheduleMacrotask(() => { void runNextStep() })
+  } else {
+    draining = false
+  }
+}
+
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
-  requestQueue = requestQueue.then(async () => {
-    try {
-      const response = await handleRequest(request)
-      postResponse({
-        requestId: request.requestId,
-        documentId: request.documentId,
-        ok: true,
-        result: response.result,
-      }, response.transfer)
-    } catch (error) {
-      postResponse({
-        requestId: request.requestId,
-        documentId: request.documentId,
-        ok: false,
-        error: {
-          code: error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
-          message: error instanceof Error ? error.message : String(error),
-        },
-      })
+  if (request.type === 'render') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
+      const staleEpoch = request.epoch !== undefined
+        && existing.epoch !== undefined
+        && existing.epoch < request.epoch
+      if (existing.pageIndex === request.pageIndex || staleEpoch) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'render-superseded', 'Superseded by a newer render request')
+      }
     }
-  })
+  } else if (request.type === 'close') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (existing.documentId === request.documentId && !isBarrierRequest(existing)) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'stale-document', 'The PDF request belongs to a closed document')
+      }
+    }
+  }
+  pendingQueue.push(request)
+  if (!draining) {
+    draining = true
+    void Promise.resolve().then(() => runNextStep())
+  }
 })

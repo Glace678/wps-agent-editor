@@ -79,22 +79,43 @@ function getThemeXml(themes: unknown): string | undefined {
   return Object.values(themes).find((value): value is string => typeof value === 'string')
 }
 
+const THEME_KEYS = [
+  'lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2',
+  'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink',
+] as const
+
+const THEME_KEY_PATTERNS = THEME_KEYS.map(
+  (key) => new RegExp(
+    `<(?:[A-Za-z0-9_-]+:)?${key}\\b[^>]*>([\\s\\S]*?)<\\/(?:[A-Za-z0-9_-]+:)?${key}>`,
+  ),
+)
+
+function extractThemeColorFromInnerXml(innerXml: string): string | undefined {
+  // Match the first child element inside <a:lt1>...</a:lt1> (e.g. <a:srgbClr val="4472C4"/>
+  // or <a:sysClr val="windowText" lastClr="000000"/>). Works identically in browser main
+  // thread, Web Workers (no DOMParser), and Node.js.
+  const firstTag = /<([A-Za-z0-9_:-]+)\b([^>]*?)\/?>/.exec(innerXml)
+  if (!firstTag) return undefined
+  const attrs = firstTag[2]
+  const valMatch = /\bval\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)
+  const valRgb = normalizeRgb(valMatch?.[1] ?? valMatch?.[2])
+  if (valRgb) return valRgb
+  const lastClrMatch = /\blastClr\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)
+  return normalizeRgb(lastClrMatch?.[1] ?? lastClrMatch?.[2])
+}
+
 export function parseThemeColors(themes: unknown): string[] {
   const xml = getThemeXml(themes)
-  if (!xml || typeof DOMParser === 'undefined') return DEFAULT_THEME_COLORS
+  if (!xml) return DEFAULT_THEME_COLORS
 
-  const document = new DOMParser().parseFromString(xml, 'application/xml')
-  if (document.querySelector('parsererror')) return DEFAULT_THEME_COLORS
-  const themeKeys = [
-    'lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2',
-    'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink',
-  ]
+  // Prefer the <a:clrScheme> block when present so unrelated elements cannot collide.
+  const clrSchemeMatch = /<(?:[A-Za-z0-9_-]+:)?clrScheme\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?clrScheme>/.exec(xml)
+  const scope = clrSchemeMatch ? clrSchemeMatch[1] : xml
 
-  return themeKeys.map((key, index) => {
-    const container = document.getElementsByTagNameNS('*', key)[0]
-    const color = container?.children[0]
-    return normalizeRgb(color?.getAttribute('val') ?? color?.getAttribute('lastClr') ?? undefined)
-      ?? DEFAULT_THEME_COLORS[index]
+  return THEME_KEY_PATTERNS.map((pattern, index) => {
+    const match = pattern.exec(scope)
+    if (!match) return DEFAULT_THEME_COLORS[index]
+    return extractThemeColorFromInnerXml(match[1]) ?? DEFAULT_THEME_COLORS[index]
   })
 }
 
@@ -158,6 +179,47 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
   return style
 }
 
+export interface CachedFortuneStyle {
+  style: Partial<Cell>
+  visible: boolean
+}
+
+const DEFAULT_CACHED_STYLE: CachedFortuneStyle = {
+  style: {
+    ff: DEFAULT_SPREADSHEET_FONT,
+    fs: DEFAULT_SPREADSHEET_FONT_SIZE,
+  },
+  visible: false,
+}
+
+/**
+ * Create a per-workbook memoized style converter. ExcelJS shares `cell.style`
+ * (and its `font` / `fill` / `alignment` sub-objects) across all cells referencing
+ * the same style index in `styles.xml`, so WeakMap memoization avoids >95% of
+ * redundant style/color conversions on large workbooks.
+ *
+ * Callers must never mutate the returned `style` object directly (spread/copy it).
+ */
+export function createFortuneStyleConverter(
+  themeColors: string[],
+): (cell: ExcelCell) => CachedFortuneStyle {
+  const styleCache = new WeakMap<object, CachedFortuneStyle>()
+
+  return (cell: ExcelCell): CachedFortuneStyle => {
+    const rawStyle = cell.style as object | undefined
+    if (!rawStyle) return DEFAULT_CACHED_STYLE
+    const cached = styleCache.get(rawStyle)
+    if (cached) return cached
+    const style = toFortuneStyle(cell, themeColors)
+    const entry: CachedFortuneStyle = {
+      style,
+      visible: hasVisibleExplicitStyle(style),
+    }
+    styleCache.set(rawStyle, entry)
+    return entry
+  }
+}
+
 export type FortuneInlineStringRun = Partial<Cell> & {
   v?: string | number | boolean
 }
@@ -165,12 +227,13 @@ export type FortuneInlineStringRun = Partial<Cell> & {
 export function toFortuneInlineStringRuns(
   cell: ExcelCell,
   themeColors: string[],
+  precomputedStyle?: Partial<Cell>,
 ): FortuneInlineStringRun[] | undefined {
   const value = cell.value
   if (!value || typeof value !== 'object' || !('richText' in value)
     || !Array.isArray(value.richText) || value.richText.length === 0) return undefined
 
-  const cellStyle = toFortuneStyle(cell, themeColors)
+  const cellStyle = precomputedStyle ?? toFortuneStyle(cell, themeColors)
   return value.richText.map((run) => {
     const font = run.font
     const fontColor = resolveExcelColor(

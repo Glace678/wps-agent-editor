@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
-import { documentBridge, type CodeEditorAdapter } from '../src/lightweight-office/agent/document-bridge'
+import {
+  documentBridge,
+  type CodeEditorAdapter,
+  type PdfDocumentBridgeAdapter,
+} from '../src/lightweight-office/agent/document-bridge'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -230,11 +234,543 @@ async function verifyDocumentTargetAcrossTabChanges(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyEnhancedWordOperations(): Promise<void> {
+  interface MockTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface MockBlockNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: any[]
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: any, offset: number, idx: number) => void) => void
+  }
+
+  const makeText = (text: string, marks: Array<{ type: string }> = []): MockTextNode => ({
+    isText: true,
+    text,
+    marks,
+    nodeSize: text.length,
+  })
+
+  const makeContainer = (name: string, children: any[], attrs?: Record<string, unknown>, isTextblock = false): MockBlockNode => {
+    const innerSize = children.reduce((acc, c) => acc + (c.nodeSize ?? 1), 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: innerSize + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i++) {
+          fn(this.children[i], offset, i)
+          offset += this.children[i].nodeSize ?? 1
+        }
+      },
+    }
+  }
+
+  const makeDoc = (topBlocks: MockBlockNode[]) => {
+    const contentSize = topBlocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    return {
+      childCount: topBlocks.length,
+      content: { size: contentSize },
+      textContent: '',
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < topBlocks.length; i++) {
+          fn(topBlocks[i], offset, i)
+          offset += topBlocks[i].nodeSize
+        }
+      },
+      textBetween() {
+        return 'quick brown'
+      },
+    }
+  }
+
+  // Build realistic structured Word doc:
+  // P1: H1 "Quarterly Report"
+  // P2: Paragraph with split styled runs: "The " + [bold]"quick" + " " + [italic]"brown" + " fox says \u201Chello\u201D\u00A0world"
+  // P3: Paragraph with duplicate term: "Review the clause and update the clause."
+  // P4: Table T1 (2x2): R1C1="Item", R1C2="Amount", R2C1="Alpha", R2C2="100"
+  const heading = makeContainer('heading', [makeText('Quarterly Report')], { level: 1 }, true)
+  const splitPara = makeContainer('paragraph', [
+    makeText('The '),
+    makeText('quick', [{ type: 'bold' }]),
+    makeText(' '),
+    makeText('brown', [{ type: 'italic' }]),
+    makeText(' fox says \u201Chello\u201D\u00A0world'),
+  ], {}, true)
+  const dupPara = makeContainer('paragraph', [
+    makeText('Review the clause and update the clause.'),
+  ], {}, true)
+  const table = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Item')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Amount')], {}, true)]),
+    ]),
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Alpha')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('100')], {}, true)]),
+    ]),
+  ])
+
+  const doc = makeDoc([heading, splitPara, dupPara, table])
+  const recordedOps: Array<{ kind: string; args: unknown[] }> = []
+  const recordedMeta: Array<[string, unknown]> = []
+
+  const makeTr = () => {
+    const tr = {
+      setMeta(k: string, v: unknown) {
+        recordedMeta.push([k, v])
+        return tr
+      },
+      insertText(text: string, from: number, to: number) {
+        recordedOps.push({ kind: 'insertText', args: [text, from, to] })
+        return tr
+      },
+      replaceWith(from: number, to: number, node: unknown) {
+        recordedOps.push({ kind: 'replaceWith', args: [from, to, node] })
+        return tr
+      },
+      delete(from: number, to: number) {
+        recordedOps.push({ kind: 'delete', args: [from, to] })
+        return tr
+      },
+    }
+    return tr
+  }
+
+  const commandCalls: Array<{ cmd: string; args: unknown[] }> = []
+  const activeEditor = {
+    state: {
+      doc,
+      selection: { from: heading.nodeSize + 5, to: heading.nodeSize + 16 },
+      schema: {
+        text(value: string, marks: unknown[]) {
+          return { text: value, marks }
+        },
+      },
+      get tr() {
+        return makeTr()
+      },
+    },
+    view: {
+      dispatch() {
+        recordedOps.push({ kind: 'dispatch', args: [] })
+      },
+    },
+    commands: {
+      insertContent(html: string) { commandCalls.push({ cmd: 'insertContent', args: [html] }) },
+      insertContentAt(pos: number, html: string) { commandCalls.push({ cmd: 'insertContentAt', args: [pos, html] }) },
+      setTextSelection(sel: unknown) { commandCalls.push({ cmd: 'setTextSelection', args: [sel] }) },
+      setBold() { commandCalls.push({ cmd: 'setBold', args: [] }) },
+      setTextAlign(align: string) { commandCalls.push({ cmd: 'setTextAlign', args: [align] }) },
+      insertTable(opts: unknown) { commandCalls.push({ cmd: 'insertTable', args: [opts] }) },
+    },
+  }
+
+  documentBridge.setWord({ activeEditor } as never, 'structured-word.docx')
+
+  // 1. Structured read_document
+  const readRes = await documentBridge.execute({ action: 'readDocument' }) as {
+    success: boolean
+    content: string
+    totalBlocks: number
+    tableCount: number
+  }
+  assert.equal(readRes.success, true)
+  assert.equal(readRes.totalBlocks, 4)
+  assert.equal(readRes.tableCount, 1)
+  assert.match(readRes.content, /\[P1 \| H1\] Quarterly Report/)
+  assert.match(readRes.content, /\[P2\] The quick brown fox/)
+  assert.match(readRes.content, /\[T1 R1C1\] Item \| \[T1 R1C2\] Amount/)
+  assert.match(readRes.content, /\[Selection: P2 "quick brown"\]/)
+
+  // Paginated & filtered read_document
+  const rangeRead = await documentBridge.execute({ action: 'readDocument', startBlock: 1, endBlock: 2 }) as { content: string }
+  assert.match(rangeRead.content, /\[P1 \| H1\]/)
+  assert.doesNotMatch(rangeRead.content, /\[T1 R1C1\]/)
+
+  // 2. Cross-run mark-preserving replace ("quick brown" spans bold + normal + italic runs)
+  recordedOps.length = 0
+  recordedMeta.length = 0
+  const crossRunRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'quick brown',
+    replace: 'quick golden',
+  }) as { success: boolean; replaced: number; matchMode: string }
+  assert.equal(crossRunRes.success, true)
+  assert.equal(crossRunRes.replaced, 1)
+  assert.equal(crossRunRes.matchMode, 'exact')
+  assert.ok(recordedMeta.some(([k, v]) => k === 'waeAgentEdit' && v === true))
+  // Minimal diff leaves "quick " untouched and replaces only "brown" preserving italic mark!
+  const replaceWithOp = recordedOps.find((o) => o.kind === 'replaceWith')
+  assert.ok(replaceWithOp, 'expected mark-preserving replaceWith for styled run')
+  assert.deepEqual(replaceWithOp!.args[2], { text: 'golden', marks: [{ type: 'italic' }] })
+
+  // 3. Smart-quote & NBSP normalized fallback
+  recordedOps.length = 0
+  const smartRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'says "hello" world',
+    replace: 'says "hi" world',
+  }) as { success: boolean; matchMode: string; replaced: number }
+  assert.equal(smartRes.success, true)
+  assert.equal(smartRes.matchMode, 'normalized')
+  assert.equal(smartRes.replaced, 1)
+
+  // 4. Ambiguous match returns structured candidates instead of blindly editing #1
+  const ambigRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'the clause',
+    replace: 'this section',
+  }) as { success: boolean; error: string; matchCount: number; candidates: unknown[] }
+  assert.equal(ambigRes.success, false)
+  assert.equal(ambigRes.error, 'AMBIGUOUS_MATCH')
+  assert.equal(ambigRes.matchCount, 2)
+  assert.equal(ambigRes.candidates.length, 2)
+
+  // Disambiguating with `before` anchor succeeds
+  const anchoredRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'the clause',
+    replace: 'this section',
+    before: 'update ',
+  }) as { success: boolean; replaced: number }
+  assert.equal(anchoredRes.success, true)
+  assert.equal(anchoredRes.replaced, 1)
+
+  // 5. Honest miss returns success:false + nearestMatches
+  const missRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Quarterly Repotr',
+    replace: 'Annual Report',
+  }) as { success: boolean; changed: boolean; error: string; nearestMatches: Array<{ blockIndex: number }> }
+  assert.equal(missRes.success, false)
+  assert.equal(missRes.changed, false)
+  assert.equal(missRes.error, 'MATCH_NOT_FOUND')
+  assert.ok(missRes.nearestMatches.length >= 1)
+  assert.equal(missRes.nearestMatches[0].blockIndex, 1)
+
+  // 6. insert_text honors position:'start', afterBlock, and format:'markdown' (with XSS escape)
+  commandCalls.length = 0
+  const startIns = await documentBridge.execute({
+    action: 'insertText',
+    text: '## Intro\n- **Safe** <script>bad()</script>',
+    position: 'start',
+    format: 'markdown',
+  }) as { success: boolean; position: string }
+  assert.equal(startIns.success, true)
+  assert.equal(startIns.position, 'start')
+  assert.equal(commandCalls[0].cmd, 'insertContentAt')
+  assert.equal(commandCalls[0].args[0], 0)
+  assert.equal(
+    commandCalls[0].args[1],
+    '<h2>Intro</h2><ul><li><p><strong>Safe</strong> &lt;script&gt;bad()&lt;/script&gt;</p></li></ul>',
+  )
+
+  commandCalls.length = 0
+  const afterRes = await documentBridge.execute({
+    action: 'insertText',
+    text: 'After P1',
+    afterBlock: 1,
+  }) as { success: boolean; position: string }
+  assert.equal(afterRes.success, true)
+  assert.equal(afterRes.position, 'after:P1')
+  assert.equal(commandCalls[0].cmd, 'insertContentAt')
+  assert.equal(commandCalls[0].args[0], heading.nodeSize)
+
+  // 7. format_text, edit_table, delete_block, batch_edits
+  commandCalls.length = 0
+  const fmtRes = await documentBridge.execute({
+    action: 'formatText',
+    blockIndex: 1,
+    bold: true,
+    align: 'center',
+  }) as { success: boolean; applied: string[] }
+  assert.equal(fmtRes.success, true)
+  assert.deepEqual(fmtRes.applied, ['bold', 'align:center'])
+
+  recordedOps.length = 0
+  const cellRes = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 2,
+    col: 2,
+    text: '250',
+  }) as { success: boolean; before: string; after: string }
+  assert.equal(cellRes.success, true)
+  assert.equal(cellRes.before, '100')
+  assert.equal(cellRes.after, '250')
+
+  recordedOps.length = 0
+  const delRes = await documentBridge.execute({
+    action: 'deleteBlock',
+    blockIndex: 3,
+  }) as { success: boolean; deletedBlock: number }
+  assert.equal(delRes.success, true)
+  assert.equal(delRes.deletedBlock, 3)
+  assert.ok(recordedOps.some((o) => o.kind === 'delete'))
+
+  const batchRes = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'insert_text', args: { text: 'Batch Line', position: 'end' } },
+      { action: 'formatText', blockIndex: 1, align: 'left' },
+    ],
+  }) as { success: boolean; appliedCount: number }
+  assert.equal(batchRes.success, true)
+  assert.equal(batchRes.appliedCount, 2)
+
+  // 8. Regression checks (#125/#131):
+  // (a) Inline code spans preserve literal `*` and `~` in Markdown insert
+  commandCalls.length = 0
+  const codeMdRes = await documentBridge.execute({
+    action: 'insertText',
+    text: 'Use `*foo*` and `~~bar~~` with **bold**',
+    format: 'markdown',
+  }) as { success: boolean }
+  assert.equal(codeMdRes.success, true)
+  assert.equal(
+    commandCalls[0].args[0],
+    '<p>Use <code>*foo*</code> and <code>~~bar~~</code> with <strong>bold</strong></p>',
+  )
+
+  // (b) Cross-block replace_text must NOT bridge across an intervening table
+  const afterTablePara = makeContainer('paragraph', [makeText('Conclusion paragraph.')], {}, true)
+  const docWithTableGap = makeDoc([heading, dupPara, table, afterTablePara])
+  activeEditor.state.doc = docWithTableGap
+  const blockedCrossTable = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'update the clause.\nConclusion paragraph.',
+    replace: 'merged',
+  }) as { success: boolean; error: string }
+  assert.equal(blockedCrossTable.success, false)
+  assert.equal(blockedCrossTable.error, 'MATCH_NOT_FOUND')
+
+  // Contiguous non-table paragraphs DO still match across newline
+  recordedOps.length = 0
+  const validCrossBlock = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Quarterly Report\nReview the clause',
+    replace: 'Annual Report\nReview the clause',
+  }) as { success: boolean; replaced: number }
+  assert.equal(validCrossBlock.success, true)
+  assert.equal(validCrossBlock.replaced, 1)
+
+  // (c) Partial batch_edits failure after mutating step advances revision & absorbs echo
+  documentBridge.beginRun('partial-batch-run', 'structured-word.docx')
+  const revBeforePartial = documentBridge.getState().revision
+  const partialBatch = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'partial-batch-run',
+    edits: [
+      { tool: 'insert_text', args: { text: 'Mutated before miss', position: 'end' } },
+      { tool: 'replace_text', args: { search: 'NON_EXISTENT_NEEDLE', replace: 'X' } },
+    ],
+  }) as { success: boolean; changed: boolean; revision: number }
+  assert.equal(partialBatch.success, false)
+  assert.equal(partialBatch.changed, true)
+  assert.equal(partialBatch.revision, revBeforePartial + 1)
+  // Immediate echo from Edit #1 must be absorbed so the next tool call does NOT conflict
+  documentBridge.markUserEdit()
+  const followUp = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'partial-batch-run',
+    text: 'After echo',
+    position: 'end',
+  }) as { success: boolean }
+  assert.equal(followUp.success, true)
+  documentBridge.endRun('partial-batch-run')
+
+  // (d) Empty table cell (nodeSize <= 2) clamps insert position safely
+  const emptyCellTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', []),
+    ]),
+  ])
+  activeEditor.state.doc = makeDoc([emptyCellTable])
+  recordedOps.length = 0
+  const emptyCellRes = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 1,
+    col: 1,
+    text: 'Filled',
+  }) as { success: boolean; offset: number }
+  assert.equal(emptyCellRes.success, true)
+  const insertOp = recordedOps.find((o) => o.kind === 'insertText')
+  assert.ok(insertOp, 'expected insertText for empty cell')
+  assert.equal(insertOp!.args[1], insertOp!.args[2])
+  assert.ok((insertOp!.args[1] as number) <= activeEditor.state.doc.content.size)
+
+  documentBridge.clear()
+}
+
+async function verifyExcelAndPdfAdapters(): Promise<void> {
+  // Excel mock WorkbookInstance with formulas, inlineStr, merges, frozen row, batchCallApis
+  const sheet1Data: any[][] = [
+    [{ v: 'Product', m: 'Product' }, { v: 'Price', m: 'Price' }],
+    [{ ct: { s: [{ v: 'Widget' }, { v: ' Pro' }] } }, { v: 120, m: '120' }],
+    [{ v: 'Total', m: 'Total' }, { v: 120, m: '120', f: '=SUM(B2:B2)' }],
+  ]
+  const sheet2Data: any[][] = [[{ v: 'Notes', m: 'Notes' }]]
+  const sheets = [
+    {
+      id: 's1',
+      name: 'Sales',
+      status: 1,
+      data: sheet1Data,
+      frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } },
+      config: { merge: { '0_0': { r: 0, c: 0, rs: 1, cs: 1 } } },
+    },
+    { id: 's2', name: 'Summary', status: 0, data: sheet2Data },
+  ]
+  const batchCalls: Array<{ name: string; args: unknown[] }> = []
+  let recalcCount = 0
+  const mockWorkbook = {
+    getAllSheets: () => sheets,
+    getSheet: () => sheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+      const cell = target[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+      while (target.length <= r) target.push([])
+      target[r][c] = typeof v === 'string' && v.startsWith('=')
+        ? { f: v, v: 999, m: '999' }
+        : { v, m: String(v) }
+    },
+    batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
+      batchCalls.push(...calls)
+      for (const call of calls) {
+        if (call.name === 'setCellValue') {
+          mockWorkbook.setCellValue(call.args[0], call.args[1], call.args[2], call.args[3])
+        }
+      }
+    },
+    calculateFormula: () => { recalcCount += 1 },
+  }
+
+  documentBridge.setExcel(mockWorkbook as never, 'budget.xlsx')
+  const excelRead = await documentBridge.execute({ action: 'readDocument' }) as {
+    success: boolean
+    content: string
+    activeSheet: string
+  }
+  assert.equal(excelRead.success, true)
+  assert.equal(excelRead.activeSheet, 'Sales')
+  assert.match(excelRead.content, /\[Workbook: 2 sheets\]/)
+  assert.match(excelRead.content, /- Sales \[active\] \| used: A1:B3/)
+  assert.match(excelRead.content, /Widget Pro/)
+  assert.match(excelRead.content, /120 \[=SUM\(B2:B2\)\]/)
+
+  // Formula overwrite guard blocks overwriting B3 (=SUM) without allowOverwriteFormula
+  const blocked = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'B3',
+    value: '999',
+  }) as { success: boolean; error: string }
+  assert.equal(blocked.success, false)
+  assert.match(blocked.error, /FORMULA_OVERWRITE_BLOCKED/)
+
+  // Explicit allowOverwriteFormula succeeds
+  const allowed = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'B3',
+    value: '500',
+    allowOverwriteFormula: true,
+  }) as { success: boolean; ref: string; display: string }
+  assert.equal(allowed.success, true)
+  assert.equal(allowed.ref, 'B3')
+  assert.equal(allowed.display, '500')
+
+  // Batch set_cells supports cross-sheet A1 refs and uses batchCallApis
+  const batchExcel = await documentBridge.execute({
+    action: 'setCells',
+    cells: [
+      { ref: 'B2', value: 250 },
+      { ref: 'Summary!A2', value: 'Updated' },
+    ],
+  }) as { success: boolean; count: number; updated: Array<{ sheet: string; ref: string }> }
+  assert.equal(batchExcel.success, true)
+  assert.equal(batchExcel.count, 2)
+  assert.equal(batchCalls.length, 2)
+  assert.equal(batchExcel.updated[1].sheet, 'Summary')
+  assert.equal(batchExcel.updated[1].ref, 'A2')
+  assert.ok(recalcCount >= 2)
+
+  // Calling Word-only action on Excel returns helpful error (not "Word editor not ready")
+  const wrongAction = await documentBridge.execute({ action: 'replaceText', search: 'x', replace: 'y' }) as {
+    success: boolean
+    error: string
+  }
+  assert.equal(wrongAction.success, false)
+  assert.match(wrongAction.error, /set_cell_value/)
+
+  // PDF adapter routing
+  const pdfReadOpts: unknown[] = []
+  const pdfAdapter: PdfDocumentBridgeAdapter = {
+    async readDocument(options) {
+      pdfReadOpts.push(options)
+      return '[PDF: 2 pages]\n--- Page 1 / 2 ---\nContract Alpha'
+    },
+    async replaceText(search, replace) {
+      return { success: true, changed: true, replaced: 1, content: `${search}->${replace}` }
+    },
+  }
+  documentBridge.setPdfAdapter(pdfAdapter, 'contract.pdf')
+  const pdfRead = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 1,
+    endPage: 1,
+  }) as { success: boolean; content: string }
+  assert.equal(pdfRead.success, true)
+  assert.match(pdfRead.content, /Contract Alpha/)
+  assert.deepEqual(pdfReadOpts[0], { startPage: 1, endPage: 1, search: undefined })
+
+  const pdfReplace = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Alpha',
+    replace: 'Beta',
+  }) as { success: boolean; replaced: number }
+  assert.equal(pdfReplace.success, true)
+  assert.equal(pdfReplace.replaced, 1)
+
+  // Missing optional insertText returns clear PDF message (never "Word editor not ready")
+  const pdfInsert = await documentBridge.execute({
+    action: 'insertText',
+    text: 'Note',
+  }) as { success: boolean; error: string }
+  assert.equal(pdfInsert.success, false)
+  assert.match(pdfInsert.error, /PDF text insertion/)
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
+  await verifyEnhancedWordOperations()
+  await verifyExcelAndPdfAdapters()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
-  console.log('PASS visible Word and code Agent document operations')
+  console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
 }
 
 void main().catch((error) => {

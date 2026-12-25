@@ -1,13 +1,19 @@
 import { desktopApi } from '@/platform'
-import { useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
-import { ShortcutSettingsPanel } from '@/components/shortcuts/ShortcutSettingsPanel'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImageFile } from './utils/file-io'
+import { preloadEditorForPath } from './utils/editor-preload'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+
+const ShortcutSettingsPanel = lazy(() =>
+  import('@/components/shortcuts/ShortcutSettingsPanel').then((mod) => ({
+    default: mod.ShortcutSettingsPanel,
+  })),
+)
 
 export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation()
@@ -45,7 +51,9 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
           </button>
         </header>
         <div className="min-h-0 overflow-y-auto px-5 pb-5">
-          <ShortcutSettingsPanel onClose={onClose} />
+          <Suspense fallback={<div className="h-48 animate-pulse rounded-lg bg-muted/40" />}>
+            <ShortcutSettingsPanel onClose={onClose} />
+          </Suspense>
         </div>
       </section>
     </div>
@@ -95,6 +103,7 @@ export function useBinaryDocShortcuts(
             return
           }
           // 立即切换文件渲染编辑器，最近文件记录后台完�?
+          preloadEditorForPath(target)
           await desktopApi.files.open(target)
           setCurrentFile(target)
         })().catch((error: unknown) => {
@@ -231,39 +240,37 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
   }
 
   return (
-    <TooltipProvider delayDuration={300}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            ref={buttonRef}
-            type="button"
-            className="absolute z-20 flex h-8 items-center gap-1.5 rounded-md border border-black/10 bg-white/95 px-2.5 text-[12px] shadow-sm hover:bg-white dark:border-white/10 dark:bg-[#2a2a2a]/95 dark:hover:bg-[#2a2a2a] touch-none"
-            style={position
-              ? { left: position.x, top: position.y, right: 'auto', bottom: 'auto' }
-              : { right: 12, bottom: 48 }}
-            onClick={(event) => {
-              if (suppressClickRef.current) {
-                suppressClickRef.current = false
-                event.preventDefault()
-                return
-              }
-              onClick()
-            }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            data-testid="open-shortcut-settings"
-          >
-            <Keyboard className="h-3.5 w-3.5" />
-            {t('appShell.shortcuts')}
-          </button>
-        </TooltipTrigger>
-        <TooltipContent side="top" className="max-w-[260px]">
-          <p className="text-[13px] font-semibold leading-tight">{t('appShell.shortcutSettings')}</p>
-          <p className="mt-1 text-[12px] leading-snug opacity-75">{t('appShell.shortcuts')}</p>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          ref={buttonRef}
+          type="button"
+          className="absolute z-20 flex h-8 items-center gap-1.5 rounded-md border border-black/10 bg-white/95 px-2.5 text-[12px] shadow-sm hover:bg-white dark:border-white/10 dark:bg-[#2a2a2a]/95 dark:hover:bg-[#2a2a2a] touch-none"
+          style={position
+            ? { left: position.x, top: position.y, right: 'auto', bottom: 'auto' }
+            : { right: 12, bottom: 48 }}
+          onClick={(event) => {
+            if (suppressClickRef.current) {
+              suppressClickRef.current = false
+              event.preventDefault()
+              return
+            }
+            onClick()
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          data-testid="open-shortcut-settings"
+        >
+          <Keyboard className="h-3.5 w-3.5" />
+          {t('appShell.shortcuts')}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-[260px]">
+        <p className="text-[13px] font-semibold leading-tight">{t('appShell.shortcutSettings')}</p>
+        <p className="mt-1 text-[12px] leading-snug opacity-75">{t('appShell.shortcuts')}</p>
+      </TooltipContent>
+    </Tooltip>
   )
 }

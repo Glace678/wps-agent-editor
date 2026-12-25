@@ -62,6 +62,13 @@ test('format option heuristic covers ru and es workbook locales', () => {
   assert.match(labelSource, /personalizado/, 'hint regex must include Spanish tokens')
 })
 
+test('measureExcelPickerTextWidth uses cached offscreen canvas without DOM layout reflows', async () => {
+  assert.match(widthSource, /getContext\('2d'\)/)
+  assert.match(widthSource, /measureText/)
+  assert.doesNotMatch(widthSource, /document\.body\.appendChild\(probe\)/)
+  assert.doesNotMatch(widthSource, /probe\.getBoundingClientRect\(\)/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)

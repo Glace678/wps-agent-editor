@@ -511,6 +511,48 @@ function withOpaqueWorksheetDraw(
   }
 }
 
+interface CachedCanvasContainerOrigin {
+  dpr: number
+  epoch: number
+  left: string
+  top: string
+  overlay: HTMLElement | null
+  dirty: boolean
+}
+
+const containerOriginCache = new WeakMap<HTMLElement, CachedCanvasContainerOrigin>()
+const observedContainers = new WeakSet<HTMLElement>()
+let containerResizeObserver: ResizeObserver | null = null
+let containerViewportEpoch = 0
+let containerResizeListenerInstalled = false
+
+function ensureContainerOriginInvalidation(container: HTMLElement): void {
+  if (!containerResizeListenerInstalled && typeof window !== 'undefined') {
+    containerResizeListenerInstalled = true
+    window.addEventListener('resize', () => {
+      containerViewportEpoch += 1
+    }, { passive: true })
+  }
+  if (observedContainers.has(container) || typeof ResizeObserver === 'undefined') return
+  observedContainers.add(container)
+  if (!containerResizeObserver) {
+    containerResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cached = containerOriginCache.get(entry.target as HTMLElement)
+        if (cached) cached.dirty = true
+      }
+      // Also bump epoch so child canvas containers inside an observed shell re-measure.
+      containerViewportEpoch += 1
+    })
+  }
+  containerResizeObserver.observe(container)
+  const shell = container.closest<HTMLElement>('.excel-editor-shell')
+  if (shell && !observedContainers.has(shell)) {
+    observedContainers.add(shell)
+    containerResizeObserver.observe(shell)
+  }
+}
+
 function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement) {
   if (canvas.width === 0 || canvas.height === 0) return
   const dpr = window.devicePixelRatio || 1
@@ -525,19 +567,31 @@ function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement) {
   // (125% / 150%) never forces compositor bilinear resampling over ClearType glyphs.
   const container = canvas.parentElement
   if (container && canvas.offsetParent === container) {
-    const rect = container.getBoundingClientRect()
-    const originX = rect.left + container.clientLeft
-    const originY = rect.top + container.clientTop
-    const dx = (Math.round(originX * dpr) - originX * dpr) / dpr
-    const dy = (Math.round(originY * dpr) - originY * dpr) / dpr
-    const left = Math.abs(dx) < 0.0005 ? '0px' : `${Math.round(dx * 10000) / 10000}px`
-    const top = Math.abs(dy) < 0.0005 ? '0px' : `${Math.round(dy * 10000) / 10000}px`
-    if (canvas.style.left !== left) canvas.style.left = left
-    if (canvas.style.top !== top) canvas.style.top = top
-    const overlay = container.querySelector<HTMLElement>(':scope > .fortune-sheet-overlay')
-    if (overlay) {
-      if (overlay.style.left !== left) overlay.style.left = left
-      if (overlay.style.top !== top) overlay.style.top = top
+    ensureContainerOriginInvalidation(container)
+    let cached = containerOriginCache.get(container)
+    if (
+      !cached
+      || cached.dirty
+      || cached.dpr !== dpr
+      || cached.epoch !== containerViewportEpoch
+      || (cached.overlay && !cached.overlay.isConnected)
+    ) {
+      const rect = container.getBoundingClientRect()
+      const originX = rect.left + container.clientLeft
+      const originY = rect.top + container.clientTop
+      const dx = (Math.round(originX * dpr) - originX * dpr) / dpr
+      const dy = (Math.round(originY * dpr) - originY * dpr) / dpr
+      const left = Math.abs(dx) < 0.0005 ? '0px' : `${Math.round(dx * 10000) / 10000}px`
+      const top = Math.abs(dy) < 0.0005 ? '0px' : `${Math.round(dy * 10000) / 10000}px`
+      const overlay = container.querySelector<HTMLElement>(':scope > .fortune-sheet-overlay')
+      cached = { dpr, epoch: containerViewportEpoch, left, top, overlay, dirty: false }
+      containerOriginCache.set(container, cached)
+    }
+    if (canvas.style.left !== cached.left) canvas.style.left = cached.left
+    if (canvas.style.top !== cached.top) canvas.style.top = cached.top
+    if (cached.overlay) {
+      if (cached.overlay.style.left !== cached.left) cached.overlay.style.left = cached.left
+      if (cached.overlay.style.top !== cached.top) cached.overlay.style.top = cached.top
     }
   } else {
     if (canvas.style.left && !Number.isNaN(Number.parseFloat(canvas.style.left))) {
@@ -704,13 +758,57 @@ function getSharedSpreadsheetFontFamilies(
   })
 }
 
+let lastInstalledFontFacesRef: readonly SystemFontFace[] | null = null
+let lastInstalledFontSignature = ''
+
+function computeFontFacesSignature(fontFaces: readonly SystemFontFace[]): string {
+  const parts: string[] = new Array(fontFaces.length)
+  for (let i = 0; i < fontFaces.length; i += 1) {
+    const face = fontFaces[i]
+    parts[i] = `${face.familyName}\x01${face.displayName}`
+  }
+  return parts.join('\x02')
+}
+
 /**
  * Fortune Sheet only exposes a short locale-specific font list by default.
  * Replace it with the same system-family inventory consumed by Word and
  * Notepad, while retaining the stable spreadsheet default at index zero.
  */
 function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[]) {
+  if (fontFaces === lastInstalledFontFacesRef) return
+  const signature = computeFontFacesSignature(fontFaces)
+  if (signature === lastInstalledFontSignature) {
+    lastInstalledFontFacesRef = fontFaces
+    return
+  }
+
   const fontFamilies = getSharedSpreadsheetFontFamilies(fontFaces)
+
+  // Precompute family/menu lookup maps once outside the 6-locale loop.
+  const desiredByFamilyKey = new Map<string, SpreadsheetFontMenuItem>()
+  const desiredByMenuKey = new Map<string, SpreadsheetFontMenuItem>()
+  const menuNameByFamilyName = new Map<string, string>()
+  const normalizedFontFamilies = fontFamilies.map((entry) => {
+    const familyKey = normalizeSystemFontFamilyName(entry.familyName)
+    const menuKey = normalizeSystemFontFamilyName(entry.menuName)
+    desiredByFamilyKey.set(familyKey, entry)
+    desiredByMenuKey.set(menuKey, entry)
+    menuNameByFamilyName.set(entry.familyName, entry.menuName)
+    return { entry, familyKey, menuKey }
+  })
+
+  // Deduplicate display-name aliases once in O(F) instead of an O(F*M) scan per locale.
+  const displayAliases: Array<{ displayNameKey: string; menuName: string }> = []
+  const seenDisplayAliasKeys = new Set<string>()
+  for (const face of fontFaces) {
+    const menuName = menuNameByFamilyName.get(face.familyName)
+    if (!menuName) continue
+    const displayNameKey = normalizeSystemFontFamilyName(face.displayName)
+    if (!displayNameKey || seenDisplayAliasKeys.has(displayNameKey)) continue
+    seenDisplayAliasKeys.add(displayNameKey)
+    displayAliases.push({ displayNameKey, menuName })
+  }
 
   for (const lang of FORTUNE_LANGUAGES) {
     const localeData = locale({ lang } as unknown as Context)
@@ -724,13 +822,6 @@ function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[
     // every index that already existed keeps pointing at the SAME family, and
     // genuinely new families are appended afterwards. This makes index drift
     // impossible for pre-existing workbooks instead of silently corrupting them.
-    const desiredByFamilyKey = new Map<string, typeof fontFamilies[number]>()
-    const desiredByMenuKey = new Map<string, typeof fontFamilies[number]>()
-    for (const entry of fontFamilies) {
-      desiredByFamilyKey.set(normalizeSystemFontFamilyName(entry.familyName), entry)
-      desiredByMenuKey.set(normalizeSystemFontFamilyName(entry.menuName), entry)
-    }
-
     const nextFamilies: string[] = new Array(previousFamilies.length)
     const placedKeys = new Set<string>()
     for (let index = 0; index < previousFamilies.length; index += 1) {
@@ -751,9 +842,7 @@ function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[
         placedKeys.add(oldKey)
       }
     }
-    for (const entry of fontFamilies) {
-      const menuKey = normalizeSystemFontFamilyName(entry.menuName)
-      const familyKey = normalizeSystemFontFamilyName(entry.familyName)
+    for (const { entry, menuKey, familyKey } of normalizedFontFamilies) {
       if (!placedKeys.has(menuKey) && !placedKeys.has(familyKey)) {
         nextFamilies.push(entry.menuName)
         placedKeys.add(menuKey)
@@ -764,16 +853,13 @@ function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[
     // Rebuild the alias table against the final (position-preserved) array so
     // name lookups resolve to the correct stable index.
     const aliases = new Map<string, number>()
-    nextFamilies.forEach((menuName, index) => {
-      const key = normalizeSystemFontFamilyName(menuName)
-      if (key) aliases.set(key, index)
-    })
     const familyIndex = new Map<string, number>()
     nextFamilies.forEach((menuName, index) => {
       familyIndex.set(menuName, index)
+      const key = normalizeSystemFontFamilyName(menuName)
+      if (key) aliases.set(key, index)
     })
-    for (const entry of fontFamilies) {
-      const familyKey = normalizeSystemFontFamilyName(entry.familyName)
+    for (const { entry, familyKey } of normalizedFontFamilies) {
       const index = familyIndex.get(entry.menuName)
       if (familyKey && index !== undefined && !aliases.has(familyKey)) {
         aliases.set(familyKey, index)
@@ -781,12 +867,10 @@ function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[
     }
     // Accept both canonical and localized family names from imported HTML,
     // existing workbooks, and the localized menu labels.
-    for (const face of fontFaces) {
-      const entry = fontFamilies.find((f) => f.familyName === face.familyName)
-      const index = entry ? familyIndex.get(entry.menuName) : undefined
-      const displayName = normalizeSystemFontFamilyName(face.displayName)
-      if (index !== undefined && displayName && !aliases.has(displayName)) {
-        aliases.set(displayName, index)
+    for (const { displayNameKey, menuName } of displayAliases) {
+      const index = familyIndex.get(menuName)
+      if (index !== undefined && !aliases.has(displayNameKey)) {
+        aliases.set(displayNameKey, index)
       }
     }
 
@@ -800,6 +884,9 @@ function installSharedSpreadsheetFontLibrary(fontFaces: readonly SystemFontFace[
       fontMap[alias] = index
     }
   }
+
+  lastInstalledFontFacesRef = fontFaces
+  lastInstalledFontSignature = signature
 }
 
 function fillMissingLocaleKeys(

@@ -203,6 +203,7 @@ pub struct ProviderStore {
     custom: RwLock<Vec<CustomProviderConfig>>,
     base_urls: RwLock<HashMap<String, String>>,
     credential_index: RwLock<CredentialIndexState>,
+    api_key_cache: RwLock<HashMap<String, String>>,
 }
 
 impl ProviderStore {
@@ -239,6 +240,7 @@ impl ProviderStore {
             custom: RwLock::new(custom.providers),
             base_urls: RwLock::new(base_urls.overrides),
             credential_index: RwLock::new(CredentialIndexState::new(credentials.providers)),
+            api_key_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -357,11 +359,24 @@ impl ProviderStore {
             let mut index = self.credential_index.write();
             let candidate =
                 index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
+            let removed_ids = index
+                .providers
+                .difference(&candidate)
+                .cloned()
+                .collect::<Vec<_>>();
             if candidate != index.providers {
                 self.persist_credential_index(&candidate)?;
                 index.providers = candidate;
             }
-            index.providers.clone()
+            let current = index.providers.clone();
+            drop(index);
+            if !removed_ids.is_empty() {
+                let mut cache = self.api_key_cache.write();
+                for stale_id in removed_ids {
+                    cache.remove(&stale_id);
+                }
+            }
+            current
         } else {
             self.credential_index.read().providers.clone()
         };
@@ -387,6 +402,7 @@ impl ProviderStore {
         }
         let provider_id = provider_id.to_owned();
         let api_key = api_key.to_owned();
+        let cached_api_key = api_key.clone();
         // Blocking keyring FFI on the blocking pool: read the previous secret, then write the
         // new one. We return `previous` so a later index-persist failure can roll the credential
         // back. Clone `provider_id` for the closure so the original stays usable for the index.
@@ -421,6 +437,7 @@ impl ProviderStore {
             }
         };
         if let Some(error) = rollback {
+            self.api_key_cache.write().remove(&provider_id);
             let pid = provider_id.clone();
             let prev = previous.clone();
             // wps_10 D1: a failed rollback means the on-disk index (no key) and
@@ -447,6 +464,9 @@ impl ProviderStore {
             }
             return Err(error);
         }
+        self.api_key_cache
+            .write()
+            .insert(provider_id, cached_api_key);
         Ok(())
     }
 
@@ -489,6 +509,7 @@ impl ProviderStore {
             }
         };
         if let Some(error) = rollback {
+            self.api_key_cache.write().remove(&provider_id);
             log::warn!(
                 "credential index persist failed for provider {provider_id} after key deletion, \
                  attempting credential rollback: {error}"
@@ -523,20 +544,29 @@ impl ProviderStore {
             }
             return Err(error);
         }
+        self.api_key_cache.write().remove(&provider_id);
         Ok(())
     }
 
     pub async fn api_key(&self, provider_id: &str) -> AppResult<String> {
         let provider_id = validate_provider_id(provider_id)?.to_owned();
+        if let Some(cached) = self.api_key_cache.read().get(&provider_id).cloned() {
+            return Ok(cached);
+        }
         // keyring get is a blocking system call; run it on the blocking thread pool so it
         // never stalls a tokio worker inside the async completion path.
-        tokio::task::spawn_blocking(move || -> AppResult<String> {
-            keyring::Entry::new(KEYRING_SERVICE, &provider_id)?
+        let blocking_provider_id = provider_id.clone();
+        let secret = tokio::task::spawn_blocking(move || -> AppResult<String> {
+            keyring::Entry::new(KEYRING_SERVICE, &blocking_provider_id)?
                 .get_password()
                 .map_err(Into::into)
         })
         .await
-        .map_err(|_| AppError::internal("credential store task panicked"))?
+        .map_err(|_| AppError::internal("credential store task panicked"))??;
+        self.api_key_cache
+            .write()
+            .insert(provider_id, secret.clone());
+        Ok(secret)
     }
 
     fn persist_custom(&self, providers: &[CustomProviderConfig]) -> AppResult<()> {

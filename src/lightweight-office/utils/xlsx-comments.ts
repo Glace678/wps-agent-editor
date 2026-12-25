@@ -18,6 +18,20 @@ function noteText(note: unknown): string {
 
 type FortuneCommentEntry = { r: number; c: number; value: string }
 
+/** Extract a Fortune `ps` comment descriptor for a single cell (single-pass import). */
+export function extractFortuneCellComment(cell: ExcelCell): Cell['ps'] | undefined {
+  const value = noteText((cell as { note?: unknown }).note)
+  if (!value) return undefined
+  return {
+    left: null,
+    top: null,
+    width: null,
+    height: null,
+    value,
+    isShow: false,
+  }
+}
+
 /** F2: collect notes/threads comments as Fortune `ps` descriptors. */
 export function collectFortuneComments(
   worksheet: ExcelJS.Worksheet,

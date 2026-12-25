@@ -1,9 +1,9 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Check, Globe } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { languages, type LanguageCode } from '@/lib/i18n'
+import { languages, type LanguageCode } from '@/lib/i18n/types'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 export function LanguageMenu() {
   const { language, setLanguage, t } = useTranslation()
@@ -12,8 +12,7 @@ export function LanguageMenu() {
   const triggerWasOpenRef = useRef<boolean | null>(null)
 
   return (
-    <TooltipProvider delayDuration={450}>
-      <DropdownMenu.Root modal={false} dir={direction} open={open} onOpenChange={setOpen}>
+    <DropdownMenu.Root modal={false} dir={direction} open={open} onOpenChange={setOpen}>
         <Tooltip>
           <TooltipTrigger asChild>
             <DropdownMenu.Trigger asChild>
@@ -87,6 +86,5 @@ export function LanguageMenu() {
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
-    </TooltipProvider>
   )
 }

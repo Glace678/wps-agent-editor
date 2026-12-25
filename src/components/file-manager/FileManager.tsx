@@ -7,7 +7,7 @@ import { Check, FolderOpen, Home, PanelLeftClose } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useFileStore } from '@/stores/file.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useEditorStore } from '@/stores/editor.store'
@@ -16,6 +16,7 @@ import { FileTree } from './FileTree'
 import { RecentFiles } from './RecentFiles'
 import { FileSearch } from './FileSearch'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
+import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 
 // 鼠标侧键中的「后退」键（X1）。X2（前进）为 4。
 const MOUSE_BACK_BUTTON = 3
@@ -53,6 +54,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const loadRequestRef = useRef(0)
   const openFileRequestRef = useRef(0)
   const searchRequestRef = useRef(0)
+  const initialBootstrapRef = useRef<Promise<{ homePath: string }> | null>(null)
   const [activeTab, setActiveTab] = useState<'browse' | 'recent'>('browse')
   const [systemHome, setSystemHome] = useState<string | null>(null)
   const [homeMenuOpen, setHomeMenuOpen] = useState(false)
@@ -74,17 +76,28 @@ export function FileManager({ onCollapse }: FileManagerProps) {
     return t('recentFiles.errorOperationFailed')
   }, [t])
 
+  // Fetch home directory and recent files once in parallel on mount so they
+  // overlap with workspace session hydration instead of duplicating getHome().
   useEffect(() => {
     let cancelled = false
-    void desktopApi.files.getHome().then((home) => {
-      if (!cancelled) setSystemHome(home.path)
-    }).catch(() => {
+    const bootstrap = Promise.all([
+      desktopApi.files.getHome(),
+      desktopApi.files.getRecent(),
+    ]).then(([home, recent]) => {
+      if (!cancelled) {
+        setSystemHome(home.path)
+        setRecentFiles(recent)
+      }
+      return { homePath: home.path }
+    })
+    initialBootstrapRef.current = bootstrap
+    void bootstrap.catch(() => {
       if (!cancelled) setOperationError(t('recentFiles.errorOperationFailed'))
     })
     return () => {
       cancelled = true
     }
-  }, [t])
+  }, [setRecentFiles, t])
 
   const loadDir = useCallback(async (dir: string) => {
     const requestId = ++loadRequestRef.current
@@ -115,13 +128,12 @@ export function FileManager({ onCollapse }: FileManagerProps) {
         setRecentFiles(recent)
         return
       }
-      // 立即切换文件渲染编辑器，最近文件/快照在后台记录
-      await desktopApi.files.open(filePath)
+      // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
+      preloadEditorForPath(filePath)
+      const opened = await desktopApi.files.open(filePath)
       if (requestId !== openFileRequestRef.current) return
       setCurrentFile(filePath)
-      const recent = await desktopApi.files.getRecent()
-      if (requestId !== openFileRequestRef.current) return
-      setRecentFiles(recent)
+      setRecentFiles(opened.recent)
     } catch (error) {
       // 打开失败：不推进编辑器/最近文件状态，仅提示；旧响应不再覆盖新结果。
       if (requestId !== openFileRequestRef.current) return
@@ -136,19 +148,20 @@ export function FileManager({ onCollapse }: FileManagerProps) {
 
     async function init() {
       try {
-        const home = await desktopApi.files.getHome()
-        const recent = await desktopApi.files.getRecent()
+        const { homePath } = await (
+          initialBootstrapRef.current
+          ?? desktopApi.files.getHome().then((home) => ({ homePath: home.path }))
+        )
         if (cancelled) return
-        setRecentFiles(recent)
         if (
           loadRequestRef.current !== initialRequestId
           || useFileStore.getState().currentDir
         ) return
         const session = useFileSessionStore.getState()
-        const targetDir = [session.currentDirectory, session.mainDirectory, home.path]
+        const targetDir = [session.currentDirectory, session.mainDirectory, homePath]
           .find((directory): directory is string => (
             Boolean(directory && desktopApi.files.getGrantId(directory))
-          )) ?? home.path
+          )) ?? homePath
         await loadDir(targetDir)
       } catch (error) {
         if (!cancelled) setOperationError(describeFileError(error))
@@ -244,12 +257,11 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   }, [applyMainDirectory, describeFileError])
 
   return (
-    <TooltipProvider delayDuration={450}>
-      <aside
-        className="flex h-full min-h-0 w-full flex-col"
-        onMouseDown={activeTab === 'browse' ? handleBrowseSideBack : undefined}
-        onAuxClick={activeTab === 'browse' ? handleBrowseSideBack : undefined}
-      >
+    <aside
+      className="flex h-full min-h-0 w-full flex-col"
+      onMouseDown={activeTab === 'browse' ? handleBrowseSideBack : undefined}
+      onAuxClick={activeTab === 'browse' ? handleBrowseSideBack : undefined}
+    >
         <div className="flex items-center justify-between gap-1 px-1.5 py-1.5">
           <div className="flex min-w-0 items-center gap-0.5">
             {onCollapse && (
@@ -474,6 +486,5 @@ export function FileManager({ onCollapse }: FileManagerProps) {
         </TabsContent>
       </Tabs>
     </aside>
-    </TooltipProvider>
   )
 }

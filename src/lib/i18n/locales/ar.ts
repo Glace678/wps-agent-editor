@@ -441,6 +441,12 @@ export const ar = {
     codexImportFailed: 'تعذر استيراد محادثات Codex.',
     conversationLoaded: 'تم التحميل: {title}',
     newChat: 'دردشة جديدة',
+    cacheBadge: 'التخزين المؤقت {rate}',
+    cacheWarmedBadge: 'تم تجهيز التخزين المؤقت',
+    cacheDetails: 'ذاكرة المطالبة {rate} · قراءة {read} · كتابة {write} · إخفاق {miss} رمزًا',
+    sessionCacheTooltip: 'ذاكرة التخزين المؤقت للمحادثة: {rate} ({read}/{total} رمزًا، {requests} طلبات)',
+    copyCode: 'نسخ التعليمات البرمجية',
+    copiedCode: 'تم النسخ',
   },
   providerSettings: {
     title: 'إعدادات الموفر',

@@ -64,8 +64,10 @@ export function useExcelToolbarColors({
         )
         if (command.color === undefined && editorStillActive && !correctingEditorCommit) {
           pendingResetAfterEdit = command
+          startEditorStateWatch()
         } else if (command.color !== undefined || correctingEditorCommit) {
           pendingResetAfterEdit = null
+          stopEditorStateWatch()
         }
         activeCellColorSyncRef.current()
       }, 0)
@@ -148,36 +150,54 @@ export function useExcelToolbarColors({
       const resetCommand = pendingResetAfterEdit
       if (!resetCommand) return
       pendingResetAfterEdit = null
+      stopEditorStateWatch()
       scheduleFallback(resetCommand, true)
     }
 
-    let editorWasActive = getActiveExcelCellEditor(shell) !== null
-    // The probe reads getComputedStyle, so running it on every Fortune mutation
-    // forces a style recalculation per DOM change while typing or scrolling.
-    // Coalesce into one probe per frame; the active/inactive transition is only
-    // needed within a frame of it happening.
+    let editorWasActive = false
+    let editorStateWatching = false
     let editorStateFrame: number | null = null
+    const stopEditorStateWatch = () => {
+      if (!editorStateWatching) return
+      editorStateWatching = false
+      editorStateObserver.disconnect()
+      if (editorStateFrame !== null) {
+        cancelAnimationFrame(editorStateFrame)
+        editorStateFrame = null
+      }
+    }
     const probeEditorState = () => {
       editorStateFrame = null
+      if (!pendingResetAfterEdit) {
+        stopEditorStateWatch()
+        return
+      }
       const editorIsActive = getActiveExcelCellEditor(shell) !== null
-      if (editorWasActive && !editorIsActive && pendingResetAfterEdit) {
+      if (editorWasActive && !editorIsActive) {
         const resetCommand = pendingResetAfterEdit
         pendingResetAfterEdit = null
+        stopEditorStateWatch()
         scheduleFallback(resetCommand, true)
       }
       editorWasActive = editorIsActive
     }
     const scheduleEditorStateProbe = () => {
-      if (editorStateFrame !== null) return
+      if (!pendingResetAfterEdit || editorStateFrame !== null) return
       editorStateFrame = requestAnimationFrame(probeEditorState)
     }
     const editorStateObserver = new MutationObserver(scheduleEditorStateProbe)
-    editorStateObserver.observe(shell, {
-      attributes: true,
-      attributeFilter: ['style'],
-      childList: true,
-      subtree: true,
-    })
+    const startEditorStateWatch = () => {
+      editorWasActive = true
+      if (editorStateWatching) return
+      editorStateWatching = true
+      const target = shell.querySelector<HTMLElement>('.luckysheet-input-box') ?? shell
+      editorStateObserver.observe(target, {
+        attributes: true,
+        attributeFilter: ['style'],
+        childList: true,
+        subtree: true,
+      })
+    }
 
     shell.addEventListener('mousedown', handleFontColorPointer, true)
     shell.addEventListener('click', handleFontColorPointer, true)
@@ -187,8 +207,7 @@ export function useExcelToolbarColors({
       shell.removeEventListener('mousedown', handleFontColorPointer, true)
       shell.removeEventListener('click', handleFontColorPointer, true)
       shell.removeEventListener('focusout', handleEditorFocusOut, true)
-      editorStateObserver.disconnect()
-      if (editorStateFrame !== null) cancelAnimationFrame(editorStateFrame)
+      stopEditorStateWatch()
       for (const timer of pendingTimers) window.clearTimeout(timer)
       pendingTimers.clear()
     }

@@ -1,32 +1,259 @@
 use super::*;
 
+#[derive(Debug, Default)]
+pub(super) struct XmlProbe {
+    pub(super) word_ns_stable: bool,
+    pub(super) maybe_underline: bool,
+    pub(super) maybe_table_border_override: bool,
+    pub(super) maybe_vml: bool,
+}
+
+impl XmlProbe {
+    pub(super) fn needs_dom(&self) -> bool {
+        self.word_ns_stable
+            && (self.maybe_underline || self.maybe_table_border_override || self.maybe_vml)
+    }
+}
+
+/// Single-pass zero-DOM XML validator and capability probe.
+/// Enforces 100% of `XmlDocument::parse` structural & security invariants
+/// (UTF-8, well-formed end tags, DTD ban, depth/event/attribute bounds,
+/// attribute entity checks, single root, at most one XML decl) in O(depth)
+/// memory, allocating a full `XmlDocument` DOM only when a normalization rule
+/// can actually apply.
+pub(super) fn validate_and_probe_xml(
+    source: &[u8],
+    check_underlines: bool,
+    check_vml: bool,
+    target_element: Option<&[u8]>,
+) -> AppResult<(XmlProbe, bool)> {
+    if source.len() > MAX_XML_BYTES {
+        return Err(limit_error(
+            "xml",
+            source.len() as u64,
+            MAX_XML_BYTES as u64,
+        ));
+    }
+    std::str::from_utf8(source)
+        .map_err(|_| invalid_word("Only UTF-8 OOXML parts can be normalized"))?;
+
+    let mut reader = Reader::from_reader(source);
+    reader.config_mut().check_end_names = true;
+    let mut buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut roots = 0_usize;
+    let mut declarations = 0_usize;
+    let mut events = 0_usize;
+
+    let mut has_root_word_ns = false;
+    let mut word_ns_shadowed = false;
+    let mut has_tbl_borders = false;
+    let mut has_tc_borders = false;
+    let mut has_u = false;
+    let mut has_vml = false;
+    let mut found_target = false;
+
+    let validate_start = |start: &BytesStart<'_>,
+                          is_root: bool,
+                          has_root_word_ns: &mut bool,
+                          word_ns_shadowed: &mut bool|
+     -> AppResult<()> {
+        for (attr_count, attribute) in start.attributes().with_checks(true).enumerate() {
+            let attribute = attribute
+                .map_err(|error| invalid_word(format!("Invalid OOXML attribute: {error}")))?;
+            if attr_count >= MAX_XML_ATTRIBUTES {
+                return Err(limit_error(
+                    "xml-attributes",
+                    (attr_count + 1) as u64,
+                    MAX_XML_ATTRIBUTES as u64,
+                ));
+            }
+            let key = std::str::from_utf8(attribute.key.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute name is not UTF-8"))?;
+            let raw_value = std::str::from_utf8(attribute.value.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute value is not UTF-8"))?;
+            let value = unescape(raw_value)
+                .map_err(|error| invalid_word(format!("Invalid OOXML entity: {error}")))?;
+            if key == "xmlns:w" {
+                if is_root {
+                    *has_root_word_ns = value.as_ref() == WORD_NS;
+                }
+                if value.as_ref() != WORD_NS {
+                    *word_ns_shadowed = true;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    loop {
+        let event = reader
+            .read_event_into(&mut buffer)
+            .map_err(|error| invalid_word(format!("Invalid WordprocessingML XML: {error}")))?;
+        events = events
+            .checked_add(1)
+            .ok_or_else(|| invalid_word("XML event count overflow"))?;
+        if events > MAX_XML_EVENTS {
+            return Err(limit_error(
+                "xml-events",
+                events as u64,
+                MAX_XML_EVENTS as u64,
+            ));
+        }
+        match event {
+            Event::Start(start) => {
+                if depth >= MAX_XML_DEPTH {
+                    return Err(limit_error(
+                        "xml-depth",
+                        (depth + 1) as u64,
+                        MAX_XML_DEPTH as u64,
+                    ));
+                }
+                let is_root = depth == 0;
+                if is_root {
+                    roots += 1;
+                }
+                validate_start(
+                    &start,
+                    is_root,
+                    &mut has_root_word_ns,
+                    &mut word_ns_shadowed,
+                )?;
+                let name = start.name();
+                let name_bytes = name.as_ref();
+                if let Some(target) = target_element {
+                    if name_bytes == target {
+                        found_target = true;
+                    }
+                }
+                if check_underlines && name_bytes == b"w:u" {
+                    has_u = true;
+                } else if name_bytes == b"w:tblBorders" {
+                    has_tbl_borders = true;
+                } else if name_bytes == b"w:tcBorders" {
+                    has_tc_borders = true;
+                } else if check_vml && matches!(name_bytes, b"w:pict" | b"w:object") {
+                    has_vml = true;
+                }
+                depth += 1;
+            }
+            Event::Empty(start) => {
+                let is_root = depth == 0;
+                if is_root {
+                    roots += 1;
+                }
+                validate_start(
+                    &start,
+                    is_root,
+                    &mut has_root_word_ns,
+                    &mut word_ns_shadowed,
+                )?;
+                let name = start.name();
+                let name_bytes = name.as_ref();
+                if let Some(target) = target_element {
+                    if name_bytes == target {
+                        found_target = true;
+                    }
+                }
+                if check_underlines && name_bytes == b"w:u" {
+                    has_u = true;
+                } else if name_bytes == b"w:tblBorders" {
+                    has_tbl_borders = true;
+                } else if name_bytes == b"w:tcBorders" {
+                    has_tc_borders = true;
+                } else if check_vml && matches!(name_bytes, b"w:pict" | b"w:object") {
+                    has_vml = true;
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(invalid_word("Unexpected XML end element"));
+                }
+                depth -= 1;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_word("DTD declarations are not allowed in OOXML"))
+            }
+            Event::Eof => break,
+            other => {
+                if depth == 0 {
+                    match &other {
+                        Event::Decl(_) => declarations += 1,
+                        Event::Comment(_) | Event::PI(_) => {}
+                        _ if raw_event_is_whitespace(&other) => {}
+                        _ => {
+                            return Err(invalid_word(
+                                "OOXML contains non-whitespace data outside the root element",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        buffer.clear();
+    }
+    if depth != 0 {
+        return Err(invalid_word("Unclosed XML element"));
+    }
+    if roots != 1 {
+        return Err(invalid_word(
+            "OOXML part must contain exactly one root element",
+        ));
+    }
+    if declarations > 1 {
+        return Err(invalid_word("OOXML contains multiple XML declarations"));
+    }
+    let word_ns_stable = has_root_word_ns && !word_ns_shadowed;
+    Ok((
+        XmlProbe {
+            word_ns_stable,
+            maybe_underline: has_u,
+            maybe_table_border_override: has_tbl_borders && has_tc_borders,
+            maybe_vml: has_vml,
+        },
+        word_ns_stable && found_target,
+    ))
+}
+
 pub(super) fn normalize_wordprocessing_xml(
     source: &[u8],
     remove_trailing_underline_spaces: bool,
     image_relationship_ids: &HashSet<String>,
     drawing_ids: Option<&mut DrawingIds>,
 ) -> AppResult<XmlNormalization> {
+    let (probe, _) = validate_and_probe_xml(
+        source,
+        remove_trailing_underline_spaces,
+        drawing_ids.is_some(),
+        None,
+    )?;
+    if !probe.needs_dom() {
+        return Ok(XmlNormalization::default());
+    }
+
     let mut document = XmlDocument::parse(source)?;
     if document.root().attribute("xmlns:w") != Some(WORD_NS)
         || !namespace_binding_is_stable(&document, "xmlns:w", WORD_NS)
     {
-        return Ok(XmlNormalization {
-            data: source.to_vec(),
-            ..XmlNormalization::default()
-        });
+        return Ok(XmlNormalization::default());
     }
-    let has_vml_namespaces = document.root().attribute("xmlns:v") == Some(VML_NS)
+    let has_vml_namespaces = probe.maybe_vml
+        && document.root().attribute("xmlns:v") == Some(VML_NS)
         && document.root().attribute("xmlns:o") == Some(OFFICE_NS)
         && document.root().attribute("xmlns:r") == Some(RELATIONSHIPS_NS)
         && namespace_binding_is_stable(&document, "xmlns:v", VML_NS)
         && namespace_binding_is_stable(&document, "xmlns:o", OFFICE_NS)
         && namespace_binding_is_stable(&document, "xmlns:r", RELATIONSHIPS_NS);
-    let underline_runs = if remove_trailing_underline_spaces {
+    let underline_runs = if remove_trailing_underline_spaces && probe.maybe_underline {
         normalize_underlines(&mut document.nodes)
     } else {
         0
     };
-    let tables = normalize_tables(&mut document.nodes);
+    let tables = if probe.maybe_table_border_override {
+        normalize_tables(&mut document.nodes)
+    } else {
+        0
+    };
     let legacy_images = match drawing_ids {
         Some(ids) if has_vml_namespaces => {
             normalize_vml_images(&mut document.nodes, image_relationship_ids, ids)?
@@ -35,10 +262,7 @@ pub(super) fn normalize_wordprocessing_xml(
     };
 
     if legacy_images == 0 && tables == 0 && underline_runs == 0 {
-        return Ok(XmlNormalization {
-            data: source.to_vec(),
-            ..XmlNormalization::default()
-        });
+        return Ok(XmlNormalization::default());
     }
     Ok(XmlNormalization {
         data: document.serialize()?,
@@ -49,14 +273,7 @@ pub(super) fn normalize_wordprocessing_xml(
 }
 
 pub(super) fn contains_element(source: &[u8], name: &str) -> AppResult<bool> {
-    let document = XmlDocument::parse(source)?;
-    if document.root().attribute("xmlns:w") != Some(WORD_NS)
-        || !namespace_binding_is_stable(&document, "xmlns:w", WORD_NS)
-    {
-        return Ok(false);
-    }
-    let mut found = false;
-    document.visit_elements(&mut |element| found |= element.is(name));
+    let (_, found) = validate_and_probe_xml(source, false, false, Some(name.as_bytes()))?;
     Ok(found)
 }
 

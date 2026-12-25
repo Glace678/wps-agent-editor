@@ -46,14 +46,18 @@ pub async fn run_agent_chat(
     )
     .await?;
     if !allow_document_tools {
+        // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
+        // front of the prompt so synthesis passes reuse the warm prefix cache.
+        let insert_index = provider_messages
+            .iter()
+            .take_while(|message| message.role == "system")
+            .count();
         provider_messages.insert(
-            1,
-            ProviderMessage {
-                role: "system".to_owned(),
-                content:
-                    "This is a synthesis pass. Return prose only and do not emit any tool block."
-                        .to_owned(),
-            },
+            insert_index,
+            ProviderMessage::new(
+                "system",
+                "This is a synthesis pass. Return prose only and do not emit any tool block.",
+            ),
         );
     }
 
@@ -86,6 +90,7 @@ pub async fn run_agent_chat(
         )
         .await?;
         total_usage.add_assign(&response.usage);
+        let round_reasoning = response.reasoning_content;
         response_text = response.text;
 
         let mut message_event =
@@ -224,13 +229,14 @@ pub async fn run_agent_chat(
         provider_messages.push(ProviderMessage {
             role: "assistant".to_owned(),
             content: response_text.clone(),
+            reasoning_content: round_reasoning,
         });
-        provider_messages.push(ProviderMessage {
-            role: "user".to_owned(),
-            content: format!(
+        provider_messages.push(ProviderMessage::new(
+            "user",
+            format!(
                 "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
             ),
-        });
+        ));
     }
 
     let result = AgentTaskResult::from_agent(

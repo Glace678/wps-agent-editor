@@ -2,8 +2,9 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from '@/App'
 import '@/index.css'
+import { ensureLocaleLoaded, isLocaleLoaded } from '@/lib/i18n/locale-loader'
 import { initializeLanguage } from '@/lib/i18n/runtime'
-import { syncNativeThemePreference } from '@/lib/theme'
+import { applyDocumentTheme, syncNativeThemePreference } from '@/lib/theme'
 import { AppErrorBoundary } from '@/components/ErrorBoundary'
 
 // 白屏排查依据：未捕获异常与 promise 拒绝统一落到控制台，
@@ -17,13 +18,25 @@ window.addEventListener('unhandledrejection', (event) => {
   console.error('[renderer] unhandled rejection:', event.reason)
 })
 
-initializeLanguage()
+// Apply the resolved light/dark class synchronously before first React paint to
+// eliminate any white flash when booting in dark mode.
+applyDocumentTheme()
 syncNativeThemePreference()
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <AppErrorBoundary>
-      <App />
-    </AppErrorBoundary>
-  </React.StrictMode>,
-)
+const initialLanguage = initializeLanguage()
+
+function mountApp(): void {
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <AppErrorBoundary>
+        <App />
+      </AppErrorBoundary>
+    </React.StrictMode>,
+  )
+}
+
+if (isLocaleLoaded(initialLanguage)) {
+  mountApp()
+} else {
+  void ensureLocaleLoaded(initialLanguage).finally(mountApp)
+}

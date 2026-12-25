@@ -441,6 +441,12 @@ export const ru = {
     codexImportFailed: 'Не удалось импортировать диалоги Codex.',
     conversationLoaded: 'Загружено: {title}',
     newChat: 'Новый чат',
+    cacheBadge: 'Кэш {rate}',
+    cacheWarmedBadge: 'Кэш прогрет',
+    cacheDetails: 'Кэш промпта {rate} · Чтение {read} · Запись {write} · Промах {miss} токенов',
+    sessionCacheTooltip: 'Кэш диалога: {rate} ({read}/{total} токенов, {requests} запросов)',
+    copyCode: 'Копировать код',
+    copiedCode: 'Скопировано',
   },
   providerSettings: {
     title: 'Настройки провайдера',

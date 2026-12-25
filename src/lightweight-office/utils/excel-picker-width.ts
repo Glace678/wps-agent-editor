@@ -142,39 +142,89 @@ export function orderExcelFontPickerOptions(
     .forEach(({ option }) => select.append(option))
 }
 
+interface ResolvedPickerTextFont {
+  font: string
+  letterSpacingPx: number
+}
+
+const MAX_TEXT_WIDTH_CACHE_ENTRIES = 4096
+let sharedMeasureContext: CanvasRenderingContext2D | null | undefined
+const pickerTextWidthCache = new Map<string, number>()
+
+function getPickerMeasureContext(): CanvasRenderingContext2D | null {
+  if (sharedMeasureContext !== undefined) return sharedMeasureContext
+  if (typeof document === 'undefined') {
+    sharedMeasureContext = null
+    return null
+  }
+  try {
+    const canvas = document.createElement('canvas')
+    sharedMeasureContext = canvas.getContext('2d')
+  } catch {
+    sharedMeasureContext = null
+  }
+  return sharedMeasureContext
+}
+
+function resolvePickerTextFont(
+  reference: HTMLElement,
+  fontSize = '12px',
+): ResolvedPickerTextFont {
+  const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+    ? window.getComputedStyle(reference)
+    : null
+  const fontStyle = style?.fontStyle || 'normal'
+  const fontWeight = style?.fontWeight || '400'
+  const fontFamily = style?.fontFamily || "'Segoe UI','Microsoft YaHei UI',Arial,sans-serif"
+  const rawSpacing = style?.letterSpacing
+  const parsedSpacing = rawSpacing && rawSpacing !== 'normal'
+    ? Number.parseFloat(rawSpacing)
+    : 0
+  return {
+    font: `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`,
+    letterSpacingPx: Number.isFinite(parsedSpacing) ? parsedSpacing : 0,
+  }
+}
+
 /**
- * Measure text with a real DOM node using the same font metrics as the search
- * input / option list (more accurate than canvas for CJK / localized UI fonts).
+ * Measure picker label width using a cached offscreen Canvas 2D context with the
+ * reference element's exact font metrics — zero DOM mutations and zero forced
+ * synchronous layout reflows even across 500+ installed system fonts.
  */
-function measureExcelPickerTextWidth(
+export function measureExcelPickerTextWidth(
   text: string,
   reference: HTMLElement,
   fontSize = '12px',
+  precomputedFont?: ResolvedPickerTextFont,
 ): number {
   if (!text) return 0
-  const style = window.getComputedStyle(reference)
-  const probe = document.createElement('span')
-  probe.setAttribute('aria-hidden', 'true')
-  probe.textContent = text
-  probe.style.cssText = [
-    'position:absolute',
-    'left:-99999px',
-    'top:0',
-    'visibility:hidden',
-    'pointer-events:none',
-    'white-space:nowrap',
-    `font-style:${style.fontStyle || 'normal'}`,
-    `font-weight:${style.fontWeight || '400'}`,
-    `font-size:${fontSize}`,
-    `font-family:${style.fontFamily || "'Segoe UI','Microsoft YaHei UI',Arial,sans-serif"}`,
-    `letter-spacing:${style.letterSpacing || 'normal'}`,
-    'padding:0',
-    'margin:0',
-    'border:0',
-  ].join(';')
-  document.body.appendChild(probe)
-  const width = Math.ceil(probe.getBoundingClientRect().width)
-  probe.remove()
+  const resolved = precomputedFont ?? resolvePickerTextFont(reference, fontSize)
+  const cacheKey = `${resolved.font}\0${resolved.letterSpacingPx}\0${text}`
+  const cached = pickerTextWidthCache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  let width: number
+  const ctx = getPickerMeasureContext()
+  if (ctx) {
+    if (ctx.font !== resolved.font) ctx.font = resolved.font
+    const baseWidth = ctx.measureText(text).width
+    const spacingExtra = resolved.letterSpacingPx !== 0 && text.length > 1
+      ? (text.length - 1) * resolved.letterSpacingPx
+      : 0
+    width = Math.ceil(Math.max(0, baseWidth + spacingExtra))
+  } else {
+    // Headless / mock environment fallback without 2D canvas support.
+    let units = 0
+    for (let i = 0; i < text.length; i += 1) {
+      units += text.charCodeAt(i) > 0x2e7f ? 12 : 7
+    }
+    width = Math.ceil(units)
+  }
+
+  if (pickerTextWidthCache.size >= MAX_TEXT_WIDTH_CACHE_ENTRIES) {
+    pickerTextWidthCache.clear()
+  }
+  pickerTextWidthCache.set(cacheKey, width)
   return width
 }
 
@@ -198,14 +248,16 @@ export function fitExcelToolbarPickerWidth(
     ? EXCEL_FONT_SIZE_OPTION_PAD_X
     : EXCEL_PICKER_OPTION_PAD_X
 
-  const placeholderWidth = measureExcelPickerTextWidth(placeholder, input)
+  // Resolve computed font once per picker open instead of per label.
+  const measuredFont = resolvePickerTextFont(input)
+  const placeholderWidth = measureExcelPickerTextWidth(placeholder, input, '12px', measuredFont)
 
   // Pure text metrics only (no scrollWidth — it mirrors the current panel width).
   let longestLabelWidth = 0
   let longestLabel = ''
   const considerName = (name: string, trailingWidth = 0) => {
     if (!name) return
-    const textWidth = measureExcelPickerTextWidth(name, input) + trailingWidth
+    const textWidth = measureExcelPickerTextWidth(name, input, '12px', measuredFont) + trailingWidth
     if (textWidth > longestLabelWidth) {
       longestLabelWidth = textWidth
       longestLabel = name

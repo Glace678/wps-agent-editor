@@ -19,6 +19,8 @@ import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
 import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinates'
 import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
+import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { replacePdfBridgeText } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
@@ -737,6 +739,74 @@ async function productionWorkerRoundTrip(): Promise<void> {
     const imgReopened = await deadline(client.open(imgSaved.data), 'reopen image PDF')
     assert.equal(imgReopened.annotations.length, 1)
     assert.ok(lastTransferCount >= 1, `expected open() to transfer previewPng buffers, got transfer count ${lastTransferCount}`)
+
+    // Phase 2 optimization regressions:
+    // 1. Single-pass openResult() + structured page-marked extractText() w/ scanned-page flag + WAE annotations + search/range.
+    const multiPageBuf = withPdfHandles((own) => {
+      const outBuf = own(new module.Buffer())
+      const writer = own(new module.DocumentWriter(outBuf, 'pdf', 'compress'))
+      const helv = own(new module.Font('Helvetica'))
+      // Page 1: selectable text
+      const d1 = writer.beginPage([0, 0, 400, 500])
+      const t1 = own(new module.Text())
+      t1.showString(helv, [14, 0, 0, -14, 40, 60], 'Chapter One Overview')
+      d1.fillText(t1, module.Matrix.identity, module.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+      writer.endPage()
+      // Page 2: image-only scanned page (no selectable text)
+      const d2 = writer.beginPage([0, 0, 400, 500])
+      const img = own(new module.Image(png1x1))
+      d2.fillImage(img, [200, 0, 0, 200, 50, 50], 1)
+      writer.endPage()
+      // Page 3: selectable text with search needle
+      const d3 = writer.beginPage([0, 0, 400, 500])
+      const t3 = own(new module.Text())
+      t3.showString(helv, [14, 0, 0, -14, 40, 60], 'Quarterly Needle Metric 42')
+      d3.fillText(t3, module.Matrix.identity, module.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+      writer.endPage()
+      writer.close()
+      return Uint8Array.from(outBuf.asUint8Array()).buffer
+    })
+    const openedMulti = await deadline(client.open(multiPageBuf), 'open 3-page PDF single-pass')
+    assert.equal(openedMulti.pages.length, 3)
+    assert.equal(openedMulti.hasSignatures, false)
+    await deadline(client.upsertText({
+      id: crypto.randomUUID(),
+      type: 'text',
+      pageIndex: 2,
+      rect: { x: 0.1, y: 0.3, width: 0.6, height: 0.1 },
+      text: 'Reviewer Note On Page 3',
+      font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 12,
+      underline: false,
+      color: '#000000',
+    }), 'add annotation on page 3 for extractText')
+    const fullStructured = await deadline(client.extractText(), 'structured extractText')
+    assert.ok(fullStructured.includes('[PDF Document: 3 pages]'), `missing PDF header: ${fullStructured}`)
+    assert.ok(fullStructured.includes('--- Page 1 / 3 ---') && fullStructured.includes('Chapter One Overview'))
+    assert.ok(fullStructured.includes('[Page 2: no selectable text; image-only/scanned]'), `missing scanned flag: ${fullStructured}`)
+    assert.ok(fullStructured.includes('--- Page 3 / 3 ---') && fullStructured.includes('Reviewer Note On Page 3'))
+    const page1Only = await deadline(client.extractText({ startPage: 1, endPage: 1 }), 'page-range extractText')
+    assert.ok(page1Only.includes('Chapter One Overview') && !page1Only.includes('Quarterly Needle Metric'))
+    const searchOnly = await deadline(client.extractText({ search: 'needle' }), 'search extractText')
+    assert.ok(searchOnly.includes('1 matching page(s)') && searchOnly.includes('Page 3 / 3') && !searchOnly.includes('Chapter One'))
+
+    // 2. Cooperative priority queue & stale render supersession in mupdf.worker.ts.
+    const order: string[] = []
+    const blocker = client.render(1, 220, 0, { priority: 'low', epoch: 1 })
+    const staleSamePage = client.render(0, 220, 0, { priority: 'low', epoch: 1 })
+    const staleOldEpoch = client.render(2, 220, 0, { priority: 'low', epoch: 1 })
+    const lowLayer = client.loadTextLayer(2, 'low').then((layer) => { order.push('low-layer'); return layer })
+    const highRender = client.render(0, 260, 0, { priority: 'high', epoch: 2 }).then((res) => { order.push('high-render'); return res })
+    await assert.rejects(staleSamePage, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(staleOldEpoch, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    // blocker may either complete (already started) or be superseded depending on tick; handle both cleanly.
+    await blocker.catch((err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'render-superseded')
+    })
+    const [freshRender, loadedLayer] = await deadline(Promise.all([highRender, lowLayer]), 'priority render + layer')
+    assert.equal(freshRender.pageIndex, 0)
+    assert.equal(loadedLayer.pageIndex, 2)
+    assert.equal(order[0], 'high-render', `expected high-priority render ahead of low-priority textLayer, got ${order.join(' -> ')}`)
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -758,6 +828,99 @@ async function productionWorkerRoundTrip(): Promise<void> {
   }
 }
 
+async function warmWorkerPoolAndFontLru(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  // 1. Healthy pooled client recycles its worker and sends close() when opened; next acquire() reuses it without spawning a 2nd Worker.
+  const c1 = MuPdfWorkerClient.acquire('pool-doc-1')
+  const w1 = WorkerPort.latest!
+  const open1 = c1.open(new ArrayBuffer(8))
+  w1.reply(w1.requests.at(-1)!, {
+    needsPassword: false, encrypted: false, canAnnotate: true, hasSignatures: false,
+    pages: [{ index: 0, width: 300, height: 400 }], annotations: [], canUndo: false, canRedo: false, dirty: false,
+  })
+  await open1
+  c1.dispose()
+  assert.equal(w1.terminated, false, 'healthy pooled worker must be recycled, not terminated')
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, true)
+  assert.equal(w1.requests.at(-1)?.type, 'close')
+
+  const c2 = MuPdfWorkerClient.acquire('pool-doc-2')
+  assert.equal(WorkerPort.latest, w1, 'second acquire() must reuse the warm standby worker')
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+  // 2. Unsettled mutation or crash MUST terminate immediately (never recycle dirty/degraded worker).
+  const unsettled = c2.undo()
+  c2.dispose()
+  await assert.rejects(unsettled, /closed/)
+  assert.equal(w1.terminated, true, 'worker with unsettled mutation must be terminated, never recycled')
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+
+  const c3 = MuPdfWorkerClient.acquire('pool-doc-3')
+  const w3 = WorkerPort.latest!
+  assert.notEqual(w3, w1)
+  w3.dispatchEvent(new Event('error'))
+  c3.dispose()
+  assert.equal(w3.terminated, true, 'crashed worker must be terminated, never recycled')
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+
+  // 2b. In-flight non-cancellable request (e.g. pending open) MUST terminate, never park busy worker.
+  const c4 = MuPdfWorkerClient.acquire('pool-doc-4')
+  const w4 = WorkerPort.latest!
+  const pendingOpen = c4.open(new ArrayBuffer(8))
+  c4.dispose()
+  await assert.rejects(pendingOpen, /closed/)
+  assert.equal(w4.terminated, true, 'worker with in-flight open must be terminated, never recycled')
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+
+  // 2c. Fuzzy PDF bridge replacement maps offsets back to raw indices, preserving untouched typography.
+  const fuzzyPreserved = replacePdfBridgeText('“Hello” — draft\u00A0\u00A0text & “footer”', 'draft text', 'final copy', false)
+  assert.equal(fuzzyPreserved.count, 1)
+  assert.equal(fuzzyPreserved.next, '“Hello” — final copy & “footer”')
+  const fuzzyAll = replacePdfBridgeText('“A” — “B” — “A”', '"A"', 'X', true)
+  assert.equal(fuzzyAll.count, 2)
+  assert.equal(fuzzyAll.next, 'X — “B” — X')
+
+  // 3. warmup() creates standby worker and posts warmup; clearWarmPool() terminates cleanly.
+  MuPdfWorkerClient.warmup()
+  const warm = WorkerPort.latest!
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, true)
+  assert.equal(warm.requests[0]?.type, 'warmup')
+  MuPdfWorkerClient.clearWarmPool()
+  assert.equal(warm.terminated, true)
+  assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+
+  // 4. createCachedFontReader enforces bounded LRU eviction, concurrent dedup, and non-caching of failures.
+  let reads = 0
+  let failOnce = true
+  const readFont = createCachedFontReader(async (fontId) => {
+    reads += 1
+    if (fontId === 'flaky' && failOnce) {
+      failOnce = false
+      throw new Error('transient font read failure')
+    }
+    return new Uint8Array(6).fill(fontId.charCodeAt(0))
+  }, { maxEntries: 2, maxBytes: 12 })
+  const [a1, a2] = await Promise.all([readFont('A'), readFont('A')])
+  assert.equal(reads, 1, 'concurrent reads for same fontId must deduplicate')
+  assert.equal(a1.byteLength, 6)
+  assert.equal(a2.byteLength, 6)
+  await readFont('B')
+  assert.equal(reads, 2)
+  assert.equal(readFont.size, 2)
+  // Touch A so B is LRU, then insert C -> B evicted, A stays cached!
+  await readFont('A')
+  assert.equal(reads, 2)
+  await readFont('C')
+  assert.equal(reads, 3)
+  assert.equal(readFont.size, 2)
+  await readFont('A')
+  assert.equal(reads, 3, 'MRU font A should still be cached')
+  await readFont('B')
+  assert.equal(reads, 4, 'evicted font B should re-read')
+  await assert.rejects(readFont('flaky'), /transient/)
+  const recovered = await readFont('flaky')
+  assert.equal(recovered.byteLength, 6, 'failed font read must not be cached')
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -765,11 +928,13 @@ async function main(): Promise<void> {
     await invalidWorkerSaveCannotReachPersistence()
     await readTimeoutKeepsAllPostedEditResults()
     await workerCrashAndEscalationAreFatal()
+    await warmWorkerPoolAndFontLru()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()
     await productionWorkerRoundTrip()
   } finally {
+    MuPdfWorkerClient.clearWarmPool()
     if (originalWorker) Object.defineProperty(globalThis, 'Worker', originalWorker)
     else Reflect.deleteProperty(globalThis, 'Worker')
   }

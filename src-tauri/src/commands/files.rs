@@ -100,7 +100,10 @@ pub async fn files_open(
         GrantSource::CurrentDocument,
     )?;
     let recent = state.files.recent.add(&file, true).await?;
-    let _ = state.files.history.snapshot(&file, false).await;
+    // Offload the non-forced snapshot off the file-open critical path;
+    // HistoryStore drains any pending background snapshot for this path before
+    // saves, history listings, restores, renames, or deletes.
+    state.files.history.snapshot_background(&file);
     Ok(OpenedFile {
         path: write_grant.path,
         grant_id: write_grant.grant_id,
@@ -156,7 +159,7 @@ pub async fn files_open_external(
     } else {
         state.files.recent.list().await?
     };
-    let _ = state.files.history.snapshot(&file, false).await;
+    state.files.history.snapshot_background(&file);
     Ok(OpenedFile {
         path: path_string(&file)?,
         grant_id,

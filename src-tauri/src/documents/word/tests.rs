@@ -327,3 +327,49 @@ fn skips_tables_with_row_wrappers_or_logical_cell_borders() {
     assert_eq!(logical_result.normalized_table_count, 0);
     assert_eq!(logical_result.data, logical_source);
 }
+
+#[test]
+fn streaming_probe_fast_path_skips_dom_on_clean_docx_and_enforces_security_invariants() {
+    // Clean modern DOCX with regular table (no w:tcBorders override, no w:u, no VML)
+    // must bypass full XmlDocument DOM allocation while validating structure.
+    let clean_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>Hello World</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    );
+    let (probe, _) = plain_runs::validate_and_probe_xml(clean_doc.as_bytes(), true, true, None)
+        .expect("clean document should pass streaming probe");
+    assert!(probe.word_ns_stable);
+    assert!(
+        !probe.needs_dom(),
+        "clean table without w:tcBorders must not allocate full DOM"
+    );
+
+    // Table with BOTH w:tblBorders and w:tcBorders must trigger DOM path.
+    let override_doc = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    );
+    let (override_probe, _) =
+        plain_runs::validate_and_probe_xml(override_doc.as_bytes(), true, false, None)
+            .expect("override table should pass probe");
+    assert!(override_probe.maybe_table_border_override);
+    assert!(override_probe.needs_dom());
+
+    // Malformed entity in attribute must be rejected on streaming fast-path.
+    let bad_entity = format!(r#"<w:document xmlns:w="{WORD_NS}" foo="&bogus;"/>"#);
+    let err = normalize_package(minimal_package(&bad_entity, &[])).unwrap_err();
+    assert_eq!(err.code, "invalid-document");
+
+    // Duplicate XML declarations must be rejected on streaming fast-path.
+    let dup_decl =
+        format!(r#"<?xml version="1.0"?><?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"/>"#,);
+    let err = normalize_package(minimal_package(&dup_decl, &[])).unwrap_err();
+    assert_eq!(err.code, "invalid-document");
+
+    // Shadowed xmlns:w must disable normalization safely.
+    let shadowed_ns = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body xmlns:w="urn:other"><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let shadowed_pkg = minimal_package(&shadowed_ns, &[]);
+    let shadowed_res = normalize_package(shadowed_pkg.clone()).unwrap();
+    assert_eq!(shadowed_res.removed_underline_run_count, 0);
+    assert_eq!(shadowed_res.data, shadowed_pkg);
+}

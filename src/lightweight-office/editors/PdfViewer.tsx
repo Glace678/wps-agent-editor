@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
-import { DEFAULT_OFFICE_FONT_FAMILY, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
+import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
@@ -24,6 +24,7 @@ import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave } from './use-pdf-save'
+import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage } from '../pdf/pdf-image-import'
@@ -137,6 +138,7 @@ export function PdfViewer({
   const [errorCode, setErrorCode] = useState<string | null>(null)
   const [rotation, setRotation] = useState<PdfRotation>(0)
   const [currentPage, setCurrentPage] = useState(1)
+  const [visiblePages, setVisiblePages] = useState<number[]>([])
   const [renderTargets, setRenderTargets] = useState<number[]>([])
   // Repaint-only tick: bumped when the ref-held rendered-page map mutates
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
@@ -171,8 +173,8 @@ export function PdfViewer({
   const [editFontItalic, setEditFontItalic] = useState(false)
   const [editFontUnderline, setEditFontUnderline] = useState(false)
   const [editFontColor, setEditFontColor] = useState('#000000')
-  const [systemFontFaces, setSystemFontFaces] = useState<SystemFontFace[]>([])
-  const [systemFontsLoaded, setSystemFontsLoaded] = useState(false)
+  const [systemFontFaces, setSystemFontFaces] = useState<SystemFontFace[]>(() => getCachedSystemFontFaces(language) ?? [])
+  const [systemFontsLoaded, setSystemFontsLoaded] = useState(() => getCachedSystemFontFaces(language) !== null)
   const [canUndoEdit, setCanUndoEdit] = useState(false)
   const [canRedoEdit, setCanRedoEdit] = useState(false)
 
@@ -416,22 +418,48 @@ export function PdfViewer({
   }, [])
 
   useEffect(() => {
+    const cached = getCachedSystemFontFaces(language)
+    if (cached) {
+      setSystemFontFaces(cached)
+      setSystemFontsLoaded(true)
+      return
+    }
+    // Avoid blocking cold browse-only PDF opens with system font enumeration:
+    // load immediately once edit mode is opened, or defer to idle post-load.
+    if (!editMode && loading) return
     let cancelled = false
-    void loadSystemFontFaces(language)
-      .then((faces) => {
-        if (!cancelled) {
-          setSystemFontFaces(faces)
-          setSystemFontsLoaded(true)
-        }
-      })
-      .catch(cause => {
-        if (!cancelled) {
-          console.warn('[PdfViewer] System font catalogue unavailable:', cause)
-          setSystemFontsLoaded(true)
-        }
-      })
-    return () => { cancelled = true }
-  }, [language])
+    let idleId: number | undefined
+    let timerId: number | undefined
+    const fetchFonts = () => {
+      void loadSystemFontFaces(language)
+        .then((faces) => {
+          if (!cancelled) {
+            setSystemFontFaces(faces)
+            setSystemFontsLoaded(true)
+          }
+        })
+        .catch(cause => {
+          if (!cancelled) {
+            console.warn('[PdfViewer] System font catalogue unavailable:', cause)
+            setSystemFontsLoaded(true)
+          }
+        })
+    }
+    if (editMode) {
+      fetchFonts()
+    } else if (typeof window.requestIdleCallback === 'function') {
+      idleId = window.requestIdleCallback(fetchFonts, { timeout: 1500 })
+    } else {
+      timerId = window.setTimeout(fetchFonts, 1200)
+    }
+    return () => {
+      cancelled = true
+      if (idleId !== undefined && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId)
+      }
+      if (timerId !== undefined) window.clearTimeout(timerId)
+    }
+  }, [editMode, language, loading])
 
   useEffect(() => {
     if (!systemFontsLoaded) return
@@ -500,6 +528,7 @@ export function PdfViewer({
       setPages([])
       setAnnotations([])
       annotationsRef.current = []
+      setVisiblePages([])
       setRenderTargets([])
       setLoading(true)
       setError(null)
@@ -543,10 +572,13 @@ export function PdfViewer({
         rotationRef.current = savedView.rotation
         setCurrentPage(clampedPage)
         currentPageRef.current = clampedPage
-        const start = Math.max(0, clampedPage - 3)
-        const end = Math.min(result.pages.length - 1, clampedPage + 1)
-        const targets: number[] = []
-        for (let idx = start; idx <= end; idx += 1) targets.push(idx)
+        const activeIdx = clampedPage - 1
+        setVisiblePages([activeIdx])
+        const targets: number[] = [activeIdx]
+        for (let delta = 1; delta <= 2; delta += 1) {
+          if (activeIdx + delta < result.pages.length) targets.push(activeIdx + delta)
+          if (activeIdx - delta >= 0) targets.push(activeIdx - delta)
+        }
         setRenderTargets(targets)
         requestAnimationFrame(() => {
           const scroller = scrollRef.current
@@ -556,6 +588,7 @@ export function PdfViewer({
           }
         })
       } else {
+        setVisiblePages(result.pages.length > 0 ? [0] : [])
         setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
       }
       baselineRef.current = stat
@@ -576,7 +609,7 @@ export function PdfViewer({
   })
 
   usePdfPageVisibility({
-    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setRenderTargets, displayWidth,
+    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation
   })
 
@@ -621,31 +654,50 @@ export function PdfViewer({
   }, [devicePixelRatio])
 
   usePdfVisibleRenders({
-    clientRef, pages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
+    clientRef, pages, visiblePages, renderTargets, renderTargetsRef, prevRenderConfigRef, displayWidth, rotation,
     renderEpochRef, inFlightRendersRef, renderedPagesRef, setRenderRevision, devicePixelRatio,
     forcedRerenderRef, renderSequenceRef, renderDispatchTick
   })
 
-  // 可见页的结构化文字层懒加载（供鼠标划选/复制 PDF 原文），离屏即释放
+  // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
     const client = clientRef.current
     if (!client || pages.length === 0) return
     let cancelled = false
+    const MAX_TEXT_LAYERS = 20
     const targets = new Set(renderTargets)
+    const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
     const cached = textLayersRef.current
     let changed = false
-    for (const pageIndex of [...cached.keys()]) {
-      if (!targets.has(pageIndex)) {
+    // Touch active targets as MRU and evict only beyond the 20-page LRU budget.
+    for (const pageIndex of renderTargets) {
+      const hit = cached.get(pageIndex)
+      if (hit) {
+        cached.delete(pageIndex)
+        cached.set(pageIndex, hit)
+      }
+    }
+    if (cached.size > MAX_TEXT_LAYERS) {
+      for (const pageIndex of [...cached.keys()]) {
+        if (cached.size <= MAX_TEXT_LAYERS) break
+        if (targets.has(pageIndex)) continue
         cached.delete(pageIndex)
         changed = true
       }
     }
-    for (const pageIndex of renderTargets) {
-      if (cached.has(pageIndex)) continue
-      void client.loadTextLayer(pageIndex)
+    const requestLayer = (pageIndex: number, priority: 'high' | 'low') => {
+      if (cached.has(pageIndex)) return
+      void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
           if (cancelled || clientRef.current !== client) return
-          textLayersRef.current.set(pageIndex, layer)
+          cached.delete(pageIndex)
+          cached.set(pageIndex, layer)
+          if (cached.size > MAX_TEXT_LAYERS) {
+            for (const key of [...cached.keys()]) {
+              if (cached.size <= MAX_TEXT_LAYERS) break
+              if (!renderTargetsRef.current.has(key)) cached.delete(key)
+            }
+          }
           setTextLayerVersion((value) => value + 1)
         })
         .catch((cause) => {
@@ -654,9 +706,25 @@ export function PdfViewer({
           }
         })
     }
+    const prefetchPages: number[] = []
+    for (const pageIndex of renderTargets) {
+      if (cached.has(pageIndex)) continue
+      if (visibleSet.has(pageIndex)) requestLayer(pageIndex, 'high')
+      else prefetchPages.push(pageIndex)
+    }
+    let prefetchTimer: number | undefined
+    if (prefetchPages.length > 0) {
+      prefetchTimer = window.setTimeout(() => {
+        if (cancelled || clientRef.current !== client) return
+        for (const pageIndex of prefetchPages) requestLayer(pageIndex, 'low')
+      }, 80)
+    }
     if (changed) setTextLayerVersion((value) => value + 1)
-    return () => { cancelled = true }
-  }, [pages.length, renderTargets])
+    return () => {
+      cancelled = true
+      if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+    }
+  }, [pages.length, renderTargets, visiblePages])
 
   const queueMutation = useCallback((
     client: MuPdfWorkerClient,
@@ -1460,6 +1528,13 @@ export function PdfViewer({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
     mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
     preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
+  })
+
+  usePdfBridgeAdapter({
+    filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, editEpochRef,
+    queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
+    setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
+    selectFontFace, upsertText, withWorkerTextFonts,
   })
 
   // 用户在图片选择对话框点取消时，重置工具栏图片按钮选中态

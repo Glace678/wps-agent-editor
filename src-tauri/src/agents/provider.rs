@@ -10,6 +10,7 @@ use usage::*;
 use crate::{
     error::{codes, AppError, AppResult},
     providers::{
+        catalog::{builtin_provider, has_unresolved_url_template},
         sse_limits::{SseEvent, SseFrames, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
         store::{ProviderProtocol, ProviderStore},
     },
@@ -32,17 +33,34 @@ const MAX_SSE_EVENTS: usize = 16_384;
 
 /// Anthropic rejects a request with more than four explicit `cache_control`
 /// breakpoints across `system`, `messages`, and `tools`.
+#[cfg(test)]
 const ANTHROPIC_CACHE_BREAKPOINT_CAP: usize = 4;
-/// The stable system prefix is cached on its own breakpoint. Everything the
-/// caller still has budget for becomes a rolling window over the conversation
-/// tail, so a follow-up turn (or the next tool round) reads the entire history
-/// from cache instead of re-billing it as cache misses.
-const ANTHROPIC_SYSTEM_BREAKPOINTS: usize = 1;
-const ANTHROPIC_CONVERSATION_BREAKPOINTS: usize =
-    ANTHROPIC_CACHE_BREAKPOINT_CAP.saturating_sub(ANTHROPIC_SYSTEM_BREAKPOINTS);
+/// Minimum estimated token size before placing a dedicated breakpoint on the
+/// `system` block (Anthropic skips sub-1024-token breakpoints silently).
+const ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS: usize = 1024;
+/// Rolling tail breakpoints over the conversation history: marking the last 2
+/// messages anchors both the prior settled turn and the new turn without
+/// paying redundant write overhead on older intermediate assistant turns.
+const ANTHROPIC_CONVERSATION_BREAKPOINTS: usize = 2;
 
 fn ephemeral_cache_control() -> Value {
     json!({ "type": "ephemeral" })
+}
+
+/// Fast heuristic token estimate (UTF-8 ASCII ~4 chars/token, CJK/non-ASCII ~1
+/// char/token) used only to decide whether a static system block is large
+/// enough to merit its own Anthropic/OpenRouter prompt-cache breakpoint.
+pub(super) fn estimate_tokens(text: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    ascii_bytes.div_ceil(4).saturating_add(non_ascii_chars)
 }
 
 /// Marks the trailing `count` Anthropic conversation entries with a cache
@@ -66,11 +84,24 @@ fn mark_anthropic_conversation_breakpoints(messages: &mut [Value], count: usize)
 pub struct ProviderMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+impl ProviderMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct ProviderCompletion {
     pub text: String,
+    pub reasoning_content: Option<String>,
     pub usage: AgentCacheUsage,
 }
 
@@ -129,6 +160,27 @@ pub async fn complete_streaming(
             format!("Agent {} does not have an explicit model", agent.id),
         ));
     }
+    if matches!(
+        provider.protocol,
+        ProviderProtocol::Bedrock | ProviderProtocol::Unknown
+    ) {
+        return Err(AppError::new(
+            codes::PROVIDER_PROTOCOL_UNSUPPORTED,
+            format!(
+                "Provider {} uses an unsupported protocol; no fallback request was sent",
+                provider.id
+            ),
+        ));
+    }
+    if provider.api.trim().is_empty() || has_unresolved_url_template(&provider.api) {
+        return Err(AppError::new(
+            codes::INVALID_BASE_URL,
+            format!(
+                "Provider {} requires a configured base URL before sending requests",
+                provider.id
+            ),
+        ));
+    }
     let context = CompletionContext {
         conversation_id,
         cancellation,
@@ -168,13 +220,7 @@ pub async fn complete_streaming(
             )
             .await
         }
-        ProviderProtocol::Bedrock | ProviderProtocol::Unknown => Err(AppError::new(
-            codes::PROVIDER_PROTOCOL_UNSUPPORTED,
-            format!(
-                "Provider {} uses an unsupported protocol; no fallback request was sent",
-                provider.id
-            ),
-        )),
+        ProviderProtocol::Bedrock | ProviderProtocol::Unknown => unreachable!(),
     }
 }
 
@@ -190,45 +236,18 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             protocol: custom.protocol,
             is_local: false,
         }
-    } else {
-        match provider_id {
-            "ollama" => ResolvedProvider {
-                id: provider_id.to_owned(),
-                api: "http://127.0.0.1:11434/v1".to_owned(),
-                protocol: ProviderProtocol::OpenaiCompatible,
-                is_local: true,
-            },
-            "openai" => ResolvedProvider {
-                id: provider_id.to_owned(),
-                api: "https://api.openai.com/v1".to_owned(),
-                protocol: ProviderProtocol::Openai,
-                is_local: false,
-            },
-            "anthropic" => ResolvedProvider {
-                id: provider_id.to_owned(),
-                api: "https://api.anthropic.com".to_owned(),
-                protocol: ProviderProtocol::Anthropic,
-                is_local: false,
-            },
-            "google" => ResolvedProvider {
-                id: provider_id.to_owned(),
-                api: "https://generativelanguage.googleapis.com".to_owned(),
-                protocol: ProviderProtocol::Google,
-                is_local: false,
-            },
-            "deepseek" => ResolvedProvider {
-                id: provider_id.to_owned(),
-                api: "https://api.deepseek.com".to_owned(),
-                protocol: ProviderProtocol::OpenaiCompatible,
-                is_local: false,
-            },
-            _ => {
-                return Err(AppError::new(
-                    codes::UNKNOWN_PROVIDER,
-                    format!("Unknown provider: {provider_id}"),
-                ))
-            }
+    } else if let Some(builtin) = builtin_provider(provider_id) {
+        ResolvedProvider {
+            id: builtin.id.clone(),
+            api: builtin.api.clone(),
+            protocol: builtin.protocol.clone(),
+            is_local: builtin.is_local,
         }
+    } else {
+        return Err(AppError::new(
+            codes::UNKNOWN_PROVIDER,
+            format!("Unknown provider: {provider_id}"),
+        ));
     };
     if let Some(overridden) = store.base_url(&provider.id) {
         provider.api = overridden;

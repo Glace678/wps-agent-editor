@@ -106,6 +106,9 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
       if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -171,6 +174,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
       if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -534,6 +540,9 @@ test('MuPDF worker replaces body text via redaction and restores it through undo
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
       if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
@@ -688,6 +697,9 @@ test('MuPDF worker erases a body line when the replacement text is empty', async
       }
       if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
       if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null

@@ -178,7 +178,8 @@ impl AgentCacheUsage {
     pub fn refresh_hit_rate(&mut self) {
         let denominator = self
             .cache_read_tokens
-            .saturating_add(self.cache_miss_tokens);
+            .saturating_add(self.cache_miss_tokens)
+            .saturating_add(self.cache_write_tokens);
         self.hit_rate = if denominator == 0 {
             0.0
         } else {
