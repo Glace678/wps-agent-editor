@@ -705,10 +705,19 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   const statV1 = { size: 1024, modifiedAt: 1700000000000 }
   assert.equal(hasCachedWorkbookSheets('D:\\Work\\Book.xlsx'), false)
   setCachedWorkbookSheets('D:\\Work\\Book.xlsx', statV1, imported, 'h64:deadbeef:cafebabe')
-  assert.equal(hasCachedWorkbookSheets('d:/work/book.xlsx'), true)
-  const hitEntry = getCachedWorkbookEntry('d:/work/book.xlsx', statV1)
+  // Separator normalization applies on every OS.
+  assert.equal(hasCachedWorkbookSheets('D:/Work/Book.xlsx'), true)
+  const hitEntry = getCachedWorkbookEntry('D:/Work/Book.xlsx', statV1)
   assert.ok(hitEntry && hitEntry.sheets.length === 1)
   assert.equal(hitEntry.fingerprint, 'h64:deadbeef:cafebabe')
+  // Case-folding applies only on Windows; POSIX platforms keep paths case-sensitive.
+  if (process.platform === 'win32') {
+    assert.equal(hasCachedWorkbookSheets('d:/work/book.xlsx'), true)
+    assert.equal(getCachedWorkbookEntry('d:/work/book.xlsx', statV1)?.fingerprint, 'h64:deadbeef:cafebabe')
+  } else {
+    assert.equal(hasCachedWorkbookSheets('d:/work/book.xlsx'), false)
+    assert.equal(getCachedWorkbookEntry('d:/work/book.xlsx', statV1), null)
+  }
   // Mutating the returned clone must not corrupt the cached clean snapshot.
   hitEntry.sheets[0].name = 'MUTATED_IN_MEMORY'
   const hit2 = getCachedWorkbookSheets('D:\\Work\\Book.xlsx', statV1)
