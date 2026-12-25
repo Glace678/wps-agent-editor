@@ -140,3 +140,142 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
     assert_ne!(initial, size_changed);
     assert_ne!(initial, mtime_changed);
 }
+
+#[test]
+fn directed_run_summary_partitions_results_failures_and_skipped() {
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let peer_fail = test_agent("peer-fail", "Peer Fail");
+    let peer_unused = test_agent("peer-unused", "Peer Unused");
+    let selected = vec![
+        director.clone(),
+        peer_ok.clone(),
+        peer_fail.clone(),
+        peer_unused.clone(),
+    ];
+
+    let root_result = AgentTaskResult::from_agent(
+        &director,
+        "inv-director".to_owned(),
+        "Final synthesis".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let ok_result = AgentTaskResult::from_agent(
+        &peer_ok,
+        "inv-peer-ok".to_owned(),
+        "Peer OK output".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+
+    let counters = Mutex::new(DelegationCounters::default());
+    {
+        let mut guard = counters.lock();
+        guard.delegations = 2;
+        guard
+            .results
+            .entry(peer_ok.id.clone())
+            .or_default()
+            .push(ok_result);
+        guard
+            .failures
+            .push((peer_fail.id.clone(), "provider timeout".to_owned()));
+    }
+
+    let (results, complete_json) =
+        finalize_directed_run_summary(&selected, &director.id, root_result, &counters).unwrap();
+    let result_ids: Vec<&str> = results
+        .iter()
+        .map(|result| result.agent_id.as_str())
+        .collect();
+    assert_eq!(result_ids, vec!["director", "peer-ok"]);
+
+    let payload: Value = serde_json::from_str(&complete_json).unwrap();
+    let payload_result_ids: Vec<&str> = payload["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_result_ids, vec!["director", "peer-ok"]);
+
+    let payload_failures = payload["failures"].as_array().unwrap();
+    assert_eq!(payload_failures.len(), 1);
+    assert_eq!(payload_failures[0]["agentId"], "peer-fail");
+    assert_eq!(payload_failures[0]["error"], "provider timeout");
+
+    let payload_skipped_ids: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped_ids, vec!["peer-unused"]);
+}
+
+#[tokio::test]
+async fn delegation_error_records_failure_and_emits_scoped_error_event() {
+    use tauri::ipc::InvokeResponseBody;
+
+    let runtime = AgentRuntime::default();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let channel = Channel::new(move |body| {
+        if let InvokeResponseBody::Json(serialized) = body {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&serialized) {
+                let _ = tx.send(parsed);
+            }
+        }
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-delegate-err", "main", channel)
+        .unwrap();
+    let target = test_agent("peer-fail", "Peer Fail");
+    let counters = Mutex::new(DelegationCounters::default());
+
+    let outcome = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &target,
+        &counters,
+        Err(AppError::new("provider-error", "upstream 502")),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        json!({ "success": false, "error": "upstream 502" })
+    );
+    assert_eq!(
+        counters.lock().failures,
+        vec![("peer-fail".to_owned(), "upstream 502".to_owned())]
+    );
+
+    let emitted = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timed out waiting for scoped error event")
+        .expect("channel closed before emitting error event");
+    assert_eq!(emitted["type"], "error");
+    assert_eq!(emitted["runId"], "run-delegate-err");
+    assert_eq!(emitted["windowLabel"], "main");
+    assert_eq!(emitted["agentId"], "peer-fail");
+    assert_eq!(emitted["agentName"], "Peer Fail");
+    assert_eq!(emitted["error"], "upstream 502");
+
+    // Cancelled errors propagate without recording a failure or emitting an error event.
+    let cancelled = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &target,
+        &counters,
+        Err(provider::cancelled_error()),
+    );
+    assert_eq!(cancelled.unwrap_err().code, "cancelled");
+    assert_eq!(counters.lock().failures.len(), 1);
+
+    runtime.finish_run(&run_id);
+    assert!(rx.try_recv().is_err());
+}

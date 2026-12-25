@@ -344,6 +344,14 @@ impl AgentRuntime {
     }
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
+        self.emit_event_for_window(window.label(), event)
+    }
+
+    pub(super) fn emit_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
         let run = self
             .active_runs
             .lock()
@@ -355,7 +363,7 @@ impl AgentRuntime {
                     "The Agent run is no longer active",
                 )
             })?;
-        if run.window_label != window.label() {
+        if run.window_label != window_label {
             return Err(AppError::denied(
                 "Agent events can only be sent to the run's owning window",
             ));
@@ -394,6 +402,10 @@ struct DelegationCounters {
     /// tool calls while overwriting the response text, mixing numbers from
     /// several invocations with the last one's text (wps_06 E2).
     results: HashMap<String, Vec<AgentTaskResult>>,
+    /// Failed child delegations as `(agent_id, error_message)` pairs in
+    /// delegation order so `run-complete` reports them under `failures`
+    /// instead of misclassifying failed peers as `skipped`.
+    failures: Vec<(String, String)>,
 }
 
 /// Shared delegation context for one `run_agent_chat` invocation. `chain` is
