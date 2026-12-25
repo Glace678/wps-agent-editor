@@ -1027,7 +1027,7 @@ index f75de18..6406fbb 100644
  	}
  	return {
 diff --git a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
-index 8784efb..9627a1a 100644
+index 8784efb..e74b8cb 100644
 --- a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 +++ b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 @@ -8928,8 +8928,8 @@ const FontSize = Extension.create({
@@ -1415,7 +1415,176 @@ index 8784efb..9627a1a 100644
  				isFirstLine,
  				isListFirstLine,
  				resolvedListTextStartPx: shouldUseResolvedListTextStart ? listFirstLineTextStartPx : void 0
-@@ -96665,7 +96700,7 @@ var DomPainter = class {
+@@ -96151,8 +96186,10 @@ var DomPainter = class {
+ 		this.pageIndexToState = /* @__PURE__ */ new Map();
+ 		this.virtualHeights = [];
+ 		this.virtualOffsets = [];
++		this.virtualOffsetsGap = null;
+ 		this.virtualStart = 0;
+ 		this.virtualEnd = -1;
++		this.virtualUpdateRafId = null;
+ 		this.layoutVersion = 0;
+ 		this.layoutEpoch = 0;
+ 		this.processedLayoutVersion = -1;
+@@ -96507,28 +96544,53 @@ var DomPainter = class {
+ 		element.style.overflowAnchor = "none";
+ 		element.setAttribute("data-virtual-spacer", type);
+ 	}
++	scheduleVirtualWindowUpdate() {
++		if (!this.virtualEnabled || !this.mount) return;
++		if (this.virtualUpdateRafId != null) return;
++		const win = this.doc?.defaultView;
++		const raf = typeof win?.requestAnimationFrame === "function" ? win.requestAnimationFrame.bind(win) : typeof requestAnimationFrame === "function" ? requestAnimationFrame : null;
++		if (!raf) {
++			this.updateVirtualWindow();
++			return;
++		}
++		this.virtualUpdateRafId = raf(() => {
++			this.virtualUpdateRafId = null;
++			if (!this.virtualEnabled || !this.mount || !this.currentLayout) return;
++			this.updateVirtualWindow();
++		});
++	}
++	cancelScheduledVirtualWindowUpdate() {
++		if (this.virtualUpdateRafId == null) return;
++		const win = this.doc?.defaultView;
++		const caf = typeof win?.cancelAnimationFrame === "function" ? win.cancelAnimationFrame.bind(win) : typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null;
++		if (caf) try {
++			caf(this.virtualUpdateRafId);
++		} catch {}
++		this.virtualUpdateRafId = null;
++	}
+ 	bindVirtualizationHandlers(mount) {
+ 		if (this.onScrollHandler) mount.removeEventListener("scroll", this.onScrollHandler);
+ 		this.onScrollHandler = () => {
+-			this.updateVirtualWindow();
++			this.scheduleVirtualWindowUpdate();
+ 		};
+-		mount.addEventListener("scroll", this.onScrollHandler);
++		mount.addEventListener("scroll", this.onScrollHandler, { passive: true });
+ 		const win = this.doc?.defaultView;
+ 		if (win) {
+ 			if (this.onWindowScrollHandler) win.removeEventListener("scroll", this.onWindowScrollHandler);
+ 			this.onWindowScrollHandler = () => {
+-				this.updateVirtualWindow();
++				this.scheduleVirtualWindowUpdate();
+ 			};
+ 			win.addEventListener("scroll", this.onWindowScrollHandler, { passive: true });
+ 			if (this.onResizeHandler) win.removeEventListener("resize", this.onResizeHandler);
+ 			this.onResizeHandler = () => {
+ 				this.scrollContainerMountOffset = null;
+-				this.updateVirtualWindow();
++				this.scheduleVirtualWindowUpdate();
+ 			};
+-			win.addEventListener("resize", this.onResizeHandler);
++			win.addEventListener("resize", this.onResizeHandler, { passive: true });
+ 		}
+ 	}
+ 	releaseVirtualizationHandlers() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (this.mount && this.onScrollHandler) try {
+ 			this.mount.removeEventListener("scroll", this.onScrollHandler);
+ 		} catch {}
+@@ -96545,11 +96607,24 @@ var DomPainter = class {
+ 	}
+ 	computeVirtualMetrics() {
+ 		if (!this.currentLayout) return;
+-		if (this.currentLayout.pages.length !== this.virtualHeights.length) this.virtualHeights = this.currentLayout.pages.map((p$1) => p$1.height);
+-		const offsets = new Array(this.virtualHeights.length + 1);
++		const pages = this.currentLayout.pages;
++		const pageCount = pages.length;
++		let heightsChanged = pageCount !== this.virtualHeights.length;
++		if (!heightsChanged) {
++			for (let i = 0; i < pageCount; i += 1) {
++				if (this.virtualHeights[i] !== pages[i].height) {
++					heightsChanged = true;
++					break;
++				}
++			}
++		}
++		if (heightsChanged) this.virtualHeights = pages.map((p$1) => p$1.height);
++		if (!heightsChanged && this.virtualOffsets.length === pageCount + 1 && this.virtualOffsetsGap === this.virtualGap) return;
++		const offsets = new Array(pageCount + 1);
+ 		offsets[0] = 0;
+-		for (let i = 0; i < this.virtualHeights.length; i += 1) offsets[i + 1] = offsets[i] + this.virtualHeights[i] + this.virtualGap;
++		for (let i = 0; i < pageCount; i += 1) offsets[i + 1] = offsets[i] + this.virtualHeights[i] + this.virtualGap;
+ 		this.virtualOffsets = offsets;
++		this.virtualOffsetsGap = this.virtualGap;
+ 	}
+ 	topOfIndex(i) {
+ 		if (i <= 0) return 0;
+@@ -96571,9 +96646,10 @@ var DomPainter = class {
+ 		return 0;
+ 	}
+ 	onScroll() {
+-		if (this.virtualEnabled) this.updateVirtualWindow();
++		if (this.virtualEnabled) this.scheduleVirtualWindowUpdate();
+ 	}
+ 	updateVirtualWindow() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (!this.mount || !this.topSpacerEl || !this.bottomSpacerEl || !this.virtualPagesEl || !this.currentLayout) return;
+ 		const layout = this.currentLayout;
+ 		const N = layout.pages.length;
+@@ -96584,21 +96660,28 @@ var DomPainter = class {
+ 			return;
+ 		}
+ 		const paddingTop = this.getMountPaddingTopPx();
+-		const zoom = this.zoomFactor;
++		const zoom = typeof this.zoomFactor === "number" && Number.isFinite(this.zoomFactor) && this.zoomFactor > 0 ? this.zoomFactor : 1;
+ 		let scrollY;
++		let logicalViewportHeight;
+ 		const isContainerScrollable = this.mount.scrollHeight > this.mount.clientHeight + 1;
+ 		const scrollCont = this.scrollContainer;
+ 		const isScrollContainerActive = scrollCont != null && scrollCont.scrollHeight > scrollCont.clientHeight + 1;
+-		if (isContainerScrollable) scrollY = Math.max(0, this.mount.scrollTop - paddingTop);
+-		else if (isScrollContainerActive) {
++		if (isContainerScrollable) {
++			const logicalScrollTop = this.mount.scrollTop / zoom;
++			logicalViewportHeight = Math.max(0, this.mount.clientHeight) / zoom;
++			scrollY = Math.max(0, logicalScrollTop - paddingTop);
++		} else if (isScrollContainerActive) {
+ 			if (this.scrollContainerMountOffset == null) {
+ 				const mountRect = this.mount.getBoundingClientRect();
+ 				const containerRect = scrollCont.getBoundingClientRect();
+ 				this.scrollContainerMountOffset = mountRect.top - containerRect.top + scrollCont.scrollTop;
+ 			}
++			logicalViewportHeight = Math.max(0, scrollCont.clientHeight) / zoom;
+ 			scrollY = Math.max(0, (scrollCont.scrollTop - this.scrollContainerMountOffset) / zoom - paddingTop);
+ 		} else {
+ 			const rect = this.mount.getBoundingClientRect();
++			const rawViewportHeight = this.doc?.defaultView?.innerHeight ?? this.mount.clientHeight ?? 0;
++			logicalViewportHeight = Math.max(0, rawViewportHeight) / zoom;
+ 			scrollY = Math.max(0, -rect.top / zoom - paddingTop);
+ 		}
+ 		let lo = 0;
+@@ -96609,12 +96692,25 @@ var DomPainter = class {
+ 			else hi = mid;
+ 		}
+ 		const anchor = Math.max(0, lo - 1);
++		let bottomLo = lo;
++		let bottomHi = N;
++		const scrollBottom = scrollY + logicalViewportHeight;
++		while (bottomLo < bottomHi) {
++			const mid = bottomLo + bottomHi >>> 1;
++			if (this.topOfIndex(mid) <= scrollBottom) bottomLo = mid + 1;
++			else bottomHi = mid;
++		}
++		const visibleEnd = Math.max(anchor, Math.min(N - 1, bottomLo - 1));
+ 		const baseWindow = this.virtualWindow;
+ 		const overscan = this.virtualOverscan;
+ 		let start$1 = anchor - Math.floor(baseWindow / 2) - overscan;
+ 		start$1 = Math.max(0, Math.min(start$1, Math.max(0, N - baseWindow)));
+-		const end$1 = Math.min(N - 1, start$1 + baseWindow - 1 + overscan * 2);
++		let end$1 = Math.min(N - 1, start$1 + baseWindow - 1 + overscan * 2);
+ 		start$1 = Math.max(0, Math.min(start$1, end$1 - baseWindow + 1));
++		const minStart = Math.max(0, anchor - overscan);
++		const minEnd = Math.min(N - 1, visibleEnd + overscan);
++		if (start$1 > minStart) start$1 = minStart;
++		if (end$1 < minEnd) end$1 = minEnd;
+ 		const needed = /* @__PURE__ */ new Set();
+ 		for (let i = start$1; i <= end$1; i += 1) needed.add(i);
+ 		for (const pageIndex of this.virtualPinnedPages) {
+@@ -96665,7 +96761,7 @@ var DomPainter = class {
  				gap.dataset.gapFrom = String(prevIndex);
  				gap.dataset.gapTo = String(idx);
  				const gapHeight = this.topOfIndex(idx) - this.topOfIndex(prevIndex) - this.virtualHeights[prevIndex] - this.virtualGap * 2;
@@ -1424,7 +1593,7 @@ index 8784efb..9627a1a 100644
  				this.virtualGapSpacers.push(gap);
  				this.virtualPagesEl.insertBefore(gap, cursor);
  			}
-@@ -96681,8 +96716,8 @@ var DomPainter = class {
+@@ -96681,8 +96777,8 @@ var DomPainter = class {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
  		const top$1 = this.topOfIndex(start$1);
  		const bottom$1 = this.contentTotalHeight() - this.topOfIndex(end$1 + 1);
@@ -1435,7 +1604,7 @@ index 8784efb..9627a1a 100644
  	}
  	updateSpacersForMountedPages(mountedPageIndices) {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
-@@ -96698,8 +96733,8 @@ var DomPainter = class {
+@@ -96698,8 +96794,8 @@ var DomPainter = class {
  		const clampedLast = Math.max(0, Math.min(last, Math.max(0, n - 1)));
  		const top$1 = this.topOfIndex(clampedFirst);
  		const bottom$1 = this.topOfIndex(n) - this.topOfIndex(clampedLast + 1) - this.virtualGap;
@@ -1446,7 +1615,7 @@ index 8784efb..9627a1a 100644
  	}
  	clearGapSpacers() {
  		for (const el of this.virtualGapSpacers) el.remove();
-@@ -96718,10 +96753,8 @@ var DomPainter = class {
+@@ -96718,10 +96814,8 @@ var DomPainter = class {
  		mount.innerHTML = "";
  		const pages = layout.pages;
  		if (pages.length === 0) return;
@@ -1459,7 +1628,31 @@ index 8784efb..9627a1a 100644
  			const spreadEl = this.doc.createElement("div");
  			spreadEl.classList.add(CLASS_NAMES$1.spread);
  			applyStyles(spreadEl, spreadStyles);
-@@ -98621,6 +98654,7 @@ var PresentationPainterAdapter = class {
+@@ -97079,6 +97173,7 @@ var DomPainter = class {
+ 		});
+ 	}
+ 	resetState() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (this.mount) {
+ 			this.releaseVirtualizationHandlers();
+ 			this.mount.innerHTML = "";
+@@ -97089,6 +97184,7 @@ var DomPainter = class {
+ 		this.topSpacerEl = null;
+ 		this.bottomSpacerEl = null;
+ 		this.virtualPagesEl = null;
++		this.virtualOffsetsGap = null;
+ 		this.scrollContainerMountOffset = null;
+ 		this.layoutVersion = 0;
+ 		this.processedLayoutVersion = -1;
+@@ -97113,6 +97209,7 @@ var DomPainter = class {
+ 		this.pageIndexToState.clear();
+ 		this.virtualHeights = [];
+ 		this.virtualOffsets = [];
++		this.virtualOffsetsGap = null;
+ 		this.virtualStart = 0;
+ 		this.virtualEnd = -1;
+ 		this.scrollContainer = null;
+@@ -98621,6 +98718,7 @@ var PresentationPainterAdapter = class {
  		}
  	}
  	reset() {
@@ -1467,7 +1660,7 @@ index 8784efb..9627a1a 100644
  		this.#painter = null;
  		this.#lastPaintSnapshot = null;
  		this.#paintIndex.reset();
-@@ -101184,6 +101218,7 @@ function getCellTotalLines(cell) {
+@@ -101184,6 +101282,7 @@ function getCellTotalLines(cell) {
  	return getCellLines(cell).length;
  }
  var ROW_HEIGHT_EPSILON = .1;
@@ -1475,7 +1668,7 @@ index 8784efb..9627a1a 100644
  function getRowContentHeight(blockRow, rowMeasure) {
  	let contentHeight = 0;
  	for (let cellIdx = 0; cellIdx < rowMeasure.cells.length; cellIdx++) {
-@@ -101340,11 +101375,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
+@@ -101340,11 +101439,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
  		partialHeight: actualPartialHeight
  	};
  }
@@ -1494,7 +1687,7 @@ index 8784efb..9627a1a 100644
  	for (let i = startRow; i < block.rows.length; i++) {
  		const row = block.rows[i];
  		const rowMeasure = measure.rows[i];
-@@ -101355,7 +101397,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101355,7 +101461,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  			const rs = cellMeasure.rowSpan ?? 1;
  			if (rs > 1) maxRowspanEnd = Math.max(maxRowspanEnd, i + rs);
  		}
@@ -1503,7 +1696,7 @@ index 8784efb..9627a1a 100644
  			lastFitRow = i + 1;
  			if (maxRowspanEnd <= i + 1) lastCleanFitRow = i + 1;
  		} else {
-@@ -101365,6 +101407,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101365,6 +101471,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  				const topBorderPx = borderCollapse === "separate" && measure.tableBorderWidths ? measure.tableBorderWidths.top : 0;
  				remainingHeight = availableHeight - cellSpacingPx - topBorderPx;
  			}
@@ -1519,7 +1712,7 @@ index 8784efb..9627a1a 100644
  			if (fullPageHeight && rowHeight > fullPageHeight) {
  				const partialRow = computePartialRow(i, block.rows[i], measure, remainingHeight, void 0, fullPageHeight);
  				return {
-@@ -103430,7 +103481,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
+@@ -103430,7 +103545,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
  				let anchorHeight = getMeasureHeight(anchorBlock, anchorMeasure);
  				if (anchorBlock.kind === "table" && anchorMeasure.kind === "table" && anchorMeasure.rows.length > 0) {
  					const firstRowHeight = anchorMeasure.rows[0]?.height;
@@ -1530,7 +1723,7 @@ index 8784efb..9627a1a 100644
  				}
  				totalHeight += prevSpacingAfter + anchorHeight;
  			}
-@@ -110724,7 +110777,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
+@@ -110724,7 +110841,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
  	};
  	return null;
  };
@@ -1539,7 +1732,7 @@ index 8784efb..9627a1a 100644
  	let blockId = "";
  	let pageIndex = 0;
  	let column = 0;
-@@ -110773,11 +110826,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
+@@ -110773,11 +110890,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
  			}
  		}
  	}
@@ -1555,7 +1748,7 @@ index 8784efb..9627a1a 100644
  		column: 0,
  		lineIndex: -1
  	};
-@@ -111557,21 +111612,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
+@@ -111557,21 +111676,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
  				const tableFragment = fragment;
  				let tableMinPos = null;
  				let tableMaxPos = null;
@@ -1624,7 +1817,7 @@ index 8784efb..9627a1a 100644
  							}
  						}
  					}
-@@ -114032,24 +114125,23 @@ function resolvePointerPositionHit(options) {
+@@ -114032,24 +114189,23 @@ function resolvePointerPositionHit(options) {
  	if (domContainer != null && clientX != null && clientY != null) {
  		const domPos = clickToPositionDom(domContainer, clientX, clientY);
  		const domLayoutEpoch = readLayoutEpochFromDom(domContainer, clientX, clientY) ?? layoutEpoch;
@@ -1665,7 +1858,7 @@ index 8784efb..9627a1a 100644
  		}
  	}
  	return clickToPositionGeometry(layout, blocks, measures, containerPoint, { geometryHelper });
-@@ -114712,6 +114804,9 @@ var EditorInputManager = class {
+@@ -114712,6 +114868,9 @@ var EditorInputManager = class {
  	get dragLastHitPageIndex() {
  		return this.#dragLastRawHit?.pageIndex ?? null;
  	}
@@ -1675,7 +1868,7 @@ index 8784efb..9627a1a 100644
  	get dragLastRawHit() {
  		return this.#dragLastRawHit;
  	}
-@@ -116236,7 +116331,11 @@ var EditorInputManager = class {
+@@ -116236,7 +116395,11 @@ var EditorInputManager = class {
  			return;
  		}
  		if (active instanceof HTMLElement) active.blur();
@@ -1688,7 +1881,7 @@ index 8784efb..9627a1a 100644
  		this.#focusEditorView(view);
  	}
  	#focusEditorView(view) {
-@@ -117092,6 +117191,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117092,6 +117255,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  		const pmEnd = Number(lineEl.dataset.pmEnd ?? "NaN");
  		if (!Number.isFinite(pmStart) || !Number.isFinite(pmEnd)) continue;
  		if (pos < pmStart || pos > pmEnd) continue;
@@ -1716,7 +1909,7 @@ index 8784efb..9627a1a 100644
  		const spanEls = Array.from(lineEl.querySelectorAll("span[data-pm-start]"));
  		for (const spanEl of spanEls) {
  			const spanStart = Number(spanEl.dataset.pmStart ?? "NaN");
-@@ -117101,13 +117221,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117101,13 +117285,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			const textNode = spanEl.firstChild;
  			if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
  				const spanRect = spanEl.getBoundingClientRect();
@@ -1731,7 +1924,7 @@ index 8784efb..9627a1a 100644
  			}
  			const text = textNode.textContent ?? "";
  			const charOffset = Math.max(0, Math.min(text.length, pos - spanStart));
-@@ -117115,23 +117229,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117115,23 +117293,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			range.setStart(textNode, charOffset);
  			range.setEnd(textNode, charOffset);
  			const rangeRect = range.getBoundingClientRect();
@@ -1757,7 +1950,7 @@ index 8784efb..9627a1a 100644
  	}
  	return null;
  }
-@@ -119508,40 +119610,46 @@ function normalizeRotation(rotation) {
+@@ -119508,40 +119674,46 @@ function normalizeRotation(rotation) {
  function degToRad(degrees) {
  	return degrees * Math.PI / 180;
  }
@@ -1818,7 +2011,7 @@ index 8784efb..9627a1a 100644
  var fontMetricsCache = /* @__PURE__ */ new Map();
  var MAX_CACHE_SIZE = 1e3;
  var METRICS_TEST_STRING = "MHgypbdlÁÉÍ";
-@@ -119565,7 +119673,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
+@@ -119565,7 +119737,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
  	const key = getFontKey(fontInfo);
  	const cached = fontMetricsCache.get(key);
  	if (cached) return cached;
@@ -1827,7 +2020,7 @@ index 8784efb..9627a1a 100644
  	const textMetrics = ctx$1.measureText(METRICS_TEST_STRING);
  	let ascent;
  	let descent;
-@@ -121116,7 +121224,7 @@ function buildFontString(run, fontContext) {
+@@ -121116,7 +121288,7 @@ function buildFontString(run, fontContext) {
  	};
  }
  function measureText(text, font, ctx$1, _fontFamily, _letterSpacing) {
@@ -1836,7 +2029,7 @@ index 8784efb..9627a1a 100644
  	const metrics = ctx$1.measureText(text);
  	const advanceWidth = metrics.width;
  	const paintedWidth = (metrics.actualBoundingBoxLeft || 0) + (metrics.actualBoundingBoxRight || 0);
-@@ -121146,6 +121254,7 @@ function finalizeLineMetrics(line, spacing) {
+@@ -121146,6 +121318,7 @@ function finalizeLineMetrics(line, spacing) {
  	const metrics = calculateTypographyMetrics(line.maxFontSize, spacing, line.maxFontInfo);
  	const imageH = line.maxImageHeight ?? 0;
  	if (imageH > metrics.lineHeight) metrics.lineHeight = imageH;
@@ -1844,7 +2037,7 @@ index 8784efb..9627a1a 100644
  	return metrics;
  }
  function calculateEmptyParagraphMetrics(fontSize, spacing, fontInfo) {
-@@ -121302,7 +121411,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121302,7 +121475,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  	const measureAtomicText$1 = (text, run, fontSize) => {
  		const family = fontContext.resolvePhysical(run.fontFamily || "Arial, sans-serif", faceOf(run));
  		const weight = run.bold ? "bold" : "normal";
@@ -1853,7 +2046,7 @@ index 8784efb..9627a1a 100644
  		const displayText = applyTextTransform(text, run);
  		return displayText ? ctx$1.measureText(displayText).width : 0;
  	};
-@@ -121562,6 +121671,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121562,6 +121735,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		runsToProcess = expandedRuns;
  	}
  	const totalTabRuns = runsToProcess.reduce((count, run) => isTabRun(run) ? count + 1 : count, 0);
@@ -1880,7 +2073,7 @@ index 8784efb..9627a1a 100644
  	const trimTrailingWrapSpaces = (lineToTrim) => {
  		const lastRun = runsToProcess[lineToTrim.toRun];
  		if (!lastRun || !("text" in lastRun) || typeof lastRun.text !== "string") return;
-@@ -121571,8 +121700,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121571,8 +121764,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		const sliceText = lastRun.text.slice(sliceStart, sliceEnd);
  		let trimCount = 0;
  		for (let i = sliceText.length - 1; i >= 0 && sliceText[i] === " "; i -= 1) trimCount += 1;
@@ -1890,7 +2083,7 @@ index 8784efb..9627a1a 100644
  		const keptText = sliceText.slice(0, Math.max(0, sliceText.length - trimCount));
  		const { font } = buildFontString(lastRun, fontContext);
  		const fullWidth = measureRunWidth(sliceText, font, ctx$1, lastRun, sliceStart);
-@@ -122105,7 +122233,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122105,7 +122297,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  				};
  				else {
  					const boundarySpacing = resolveBoundarySpacing(currentLine.width, isRunStart, run);
@@ -1899,7 +2092,7 @@ index 8784efb..9627a1a 100644
  						trimTrailingWrapSpaces(currentLine);
  						const metrics = finalizeLineMetrics(currentLine, spacing);
  						const completedLine = {
-@@ -122200,7 +122328,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122200,7 +122392,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					};
  					else {
  						const boundarySpacing$1 = resolveBoundarySpacing(currentLine.width, isRunStart$1, run);
@@ -1908,7 +2101,7 @@ index 8784efb..9627a1a 100644
  							trimTrailingWrapSpaces(currentLine);
  							const metrics = finalizeLineMetrics(currentLine, spacing);
  							const completedLine = {
-@@ -122267,7 +122395,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122267,7 +122459,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					if (currentLine && currentLine.width > 0 && currentLine.segments && currentLine.segments.length > 0) {
  						const remainingWidth = currentLine.maxWidth - currentLine.width;
  						if (remainingWidth > WIDTH_FUDGE_PX$1) {
@@ -1917,7 +2110,7 @@ index 8784efb..9627a1a 100644
  							if (firstChunk && firstChunk.text.length > 0 && firstChunk.text.length < wordToBreak.length) {
  								const firstChunkEnd = wordToBreakStart + firstChunk.text.length;
  								currentLine.toRun = runIndex;
-@@ -122616,6 +122744,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122616,6 +122808,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		lines.push(fallbackLine);
  	}
  	if (currentLine) {
@@ -1925,7 +2118,7 @@ index 8784efb..9627a1a 100644
  		const metrics = finalizeLineMetrics(currentLine, spacing);
  		const finalLine = {
  			...currentLine,
-@@ -122742,7 +122871,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122742,7 +122935,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  	}
  	if ((block.attrs?.borderCollapse ?? (block.attrs?.cellSpacing != null ? "separate" : "collapse")) !== "separate" && block.rows.length > 0) {
  		const tableBordersForBands = block.attrs?.borders;
@@ -1934,7 +2127,7 @@ index 8784efb..9627a1a 100644
  		const gridlineBand = (gridline) => {
  			let band = 0;
  			const rowAbove = gridline > 0 ? block.rows[gridline - 1] : void 0;
-@@ -122761,8 +122890,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122761,8 +122954,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  			for (const cell of rowBelow?.cells ?? []) band = Math.max(band, getBorderBandWidthPx((cell.attrs?.borders)?.top));
  			return band;
  		};
@@ -1944,7 +2137,7 @@ index 8784efb..9627a1a 100644
  	}
  	block.rows.forEach((row, index) => {
  		const spec = row.attrs?.rowHeight;
-@@ -123030,42 +123158,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
+@@ -123030,42 +123222,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
  	const letterSpacing = run.kind === "text" || run.kind === void 0 ? run.letterSpacing || 0 : 0;
  	return roundValue(getMeasuredTextWidth(applyTextTransform(text, run, startOffset), font, letterSpacing, ctx$1));
  };
@@ -1991,7 +2184,7 @@ index 8784efb..9627a1a 100644
 +		if (remW <= maxWidth || remLen <= 1) {
 +			chunks.push({ text: rem, width: remW });
 +			break;
- 		}
++		}
 +		let low = 1;
 +		let lowW = measureRunWidth(rem.slice(0, 1), font, ctx$1, run, remOffset);
 +		let high = remLen;
@@ -2021,7 +2214,7 @@ index 8784efb..9627a1a 100644
 +				if (midW <= maxWidth) { low = mid; lowW = midW; }
 +				else high = mid;
 +			}
-+		}
+ 		}
 +		chunks.push({ text: rem.slice(0, low), width: lowW });
 +		if (firstOnly) return chunks;
 +		chunkStart += low;
@@ -2033,7 +2226,7 @@ index 8784efb..9627a1a 100644
  	return chunks;
  };
  var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTabEndX) => {
-@@ -123085,12 +123232,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
+@@ -123085,12 +123296,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
  		...precedingTabEndX !== void 0 ? { precedingTabEndX } : {}
  	});
  };
@@ -2053,7 +2246,7 @@ index 8784efb..9627a1a 100644
  };
  var sanitizePositive = (value) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
  const sanitizeIndent = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
-@@ -123107,7 +123259,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
+@@ -123107,7 +123323,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
  		bold: run.bold,
  		italic: run.italic
  	}, fontContext);
@@ -2062,7 +2255,7 @@ index 8784efb..9627a1a 100644
  	const displayText = applyTextTransform(run.text, run);
  	const metrics = ctx$1.measureText(displayText);
  	const advanceWidth = metrics.width;
-@@ -126822,7 +126974,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -126822,7 +127038,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  				...editorOptions,
  				element: this.#hiddenHost,
  				editorProps: normalizedEditorProps,
@@ -2072,7 +2265,7 @@ index 8784efb..9627a1a 100644
  			});
  			this.#wrapOffscreenEditorFocus(this.#editor);
  			this.#editor.presentationEditor = this;
-@@ -127943,6 +128096,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -127943,6 +128160,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		};
  		this.#painterAdapter.reset();
  		this.#pageGeometryHelper = null;
@@ -2105,7 +2298,7 @@ index 8784efb..9627a1a 100644
  		this.#pendingDocChange = true;
  		this.#scheduleRerender();
  	}
-@@ -128729,14 +128908,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128729,14 +128972,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#applyZoom();
  		this.#painterAdapter.setZoom(zoom);
  		this.emit("zoomChange", { zoom });
@@ -2125,7 +2318,7 @@ index 8784efb..9627a1a 100644
  	}
  	destroy() {
  		if (this.#rafHandle != null) safeCleanup(() => {
-@@ -130840,7 +131020,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -130840,7 +131084,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#syncSelectedFieldAnnotationClass(selection);
  		this.#syncSelectedStructuredContentBlockClass(selection);
  		this.#syncSelectedStructuredContentInlineClass(selection);
@@ -2134,7 +2327,7 @@ index 8784efb..9627a1a 100644
  		if (selection instanceof CellSelection) {
  			try {
  				this.#localSelectionLayer.innerHTML = "";
-@@ -132500,7 +132680,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132500,7 +132744,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#viewportHost.style.width = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minWidth = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minHeight = `${scaledHeight$1}px`;
@@ -2143,7 +2336,7 @@ index 8784efb..9627a1a 100644
  			this.#viewportHost.style.overflow = "";
  			this.#viewportHost.style.transform = "";
  			this.#painterHost.style.width = `${totalWidth}px`;
-@@ -132514,12 +132694,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132514,12 +132758,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#selectionOverlay.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
  			return;
  		}
@@ -2180,7 +2373,7 @@ index 8784efb..9627a1a 100644
  		this.#viewportHost.style.overflow = "";
  		this.#viewportHost.style.transform = "";
  		this.#painterHost.style.width = `${maxWidth}px`;
-@@ -135558,6 +135761,31 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135558,6 +135825,31 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		const imageMetadata = ref(null);
  		const dragState = ref(null);
  		const forcedCleanup = ref(false);
@@ -2212,7 +2405,7 @@ index 8784efb..9627a1a 100644
  		function readLockMode(element) {
  			return element?.dataset?.lockMode || element?.getAttribute?.("data-lock-mode") || null;
  		}
-@@ -135666,8 +135894,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135666,8 +135958,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  				position: "absolute",
  				left: `${expansion}px`,
  				top: `${expansion}px`,
@@ -2223,7 +2416,7 @@ index 8784efb..9627a1a 100644
  				border: "2px solid #4A90E2",
  				pointerEvents: "none",
  				zIndex: Z_INDEX_GUIDELINE$1,
-@@ -135719,16 +135947,23 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135719,16 +136011,23 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			const editor = resizeEditor.value;
  			if (!isValidEditor(editor) || !imageMetadata.value || !props.imageElement) return;
  			const rect = props.imageElement.getBoundingClientRect();
@@ -2251,7 +2444,7 @@ index 8784efb..9627a1a 100644
  			const pmView = editor.view.dom;
  			pmView.style.pointerEvents = "none";
  			document.addEventListener("mousemove", onDocumentMouseMove$1);
-@@ -135736,8 +135971,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135736,8 +136035,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			document.addEventListener("keydown", onEscapeKey);
  			emit("resize-start", {
  				blockId: props.imageElement.getAttribute("data-sd-block-id"),
@@ -2262,7 +2455,7 @@ index 8784efb..9627a1a 100644
  			});
  		}
  		function throttle$1(func, limit) {
-@@ -135765,21 +136000,22 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135765,21 +136064,22 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  				cancel
  			};
  		}
@@ -2293,7 +2486,7 @@ index 8784efb..9627a1a 100644
  			const minWidth = imageMetadata.value.minWidth;
  			const minHeight = imageMetadata.value.minHeight;
  			const maxWidth = imageMetadata.value.maxWidth;
-@@ -135802,12 +136038,14 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135802,12 +136102,14 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			}
  			dragState.value.constrainedWidth = newWidth;
  			dragState.value.constrainedHeight = newHeight;
@@ -2309,7 +2502,7 @@ index 8784efb..9627a1a 100644
  		const onDocumentMouseMove$1 = mouseMoveThrottle.throttled;
  		function onEscapeKey(event) {
  			if (event.key === "Escape" && dragState.value) {
-@@ -135818,6 +136056,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135818,6 +136120,8 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		}
  		function onDocumentMouseUp(event) {
  			if (!dragState.value) return;
@@ -2318,7 +2511,7 @@ index 8784efb..9627a1a 100644
  			const finalWidth = dragState.value.constrainedWidth;
  			const finalHeight = dragState.value.constrainedHeight;
  			const blockId = props.imageElement?.getAttribute("data-sd-block-id");
-@@ -135831,25 +136071,25 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135831,25 +136135,25 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  			}
  			const widthDelta = Math.abs(finalWidth - dragState.value.initialWidth);
  			const heightDelta = Math.abs(finalHeight - dragState.value.initialHeight);
@@ -2354,7 +2547,7 @@ index 8784efb..9627a1a 100644
  			}
  			try {
  				const { state, dispatch } = editor.view;
-@@ -135860,7 +136100,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135860,7 +136164,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Image position marker (data-pm-start) not found"
  					});
@@ -2363,7 +2556,7 @@ index 8784efb..9627a1a 100644
  				}
  				const imagePos = parseInt(pmStartAttr, 10);
  				if (!Number.isFinite(imagePos) || imagePos < 0) {
-@@ -135868,7 +136108,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135868,7 +136172,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Invalid image position marker"
  					});
@@ -2372,7 +2565,7 @@ index 8784efb..9627a1a 100644
  				}
  				const imageNode = state.doc.nodeAt(imagePos);
  				if (!imageNode || imageNode.type.name !== "image") {
-@@ -135876,7 +136116,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135876,7 +136180,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  						blockId,
  						error: "Invalid image node at position"
  					});
@@ -2381,7 +2574,7 @@ index 8784efb..9627a1a 100644
  				}
  				tr.setNodeAttribute(imagePos, "size", {
  					width: Math.round(newWidth),
-@@ -135897,11 +136137,13 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135897,11 +136201,13 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  					newWidth,
  					newHeight
  				});
@@ -2395,7 +2588,7 @@ index 8784efb..9627a1a 100644
  			}
  		}
  		watch(() => props.imageElement, () => {
-@@ -135917,6 +136159,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
+@@ -135917,6 +136223,7 @@ var ImageResizeOverlay_default = /* @__PURE__ */ __plugin_vue_export_helper_defa
  		});
  		onBeforeUnmount(() => {
  			mouseMoveThrottle.cancel();
@@ -2404,7 +2597,7 @@ index 8784efb..9627a1a 100644
  				document.removeEventListener("mousemove", onDocumentMouseMove$1);
  				document.removeEventListener("mouseup", onDocumentMouseUp);
 diff --git a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
-index 9fb9d99..483ca27 100644
+index 9fb9d99..3ab804e 100644
 --- a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 +++ b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 @@ -8949,8 +8949,8 @@ const FontSize = require_create_headless_toolbar.Extension.create({
@@ -2792,7 +2985,176 @@ index 9fb9d99..483ca27 100644
  				isFirstLine,
  				isListFirstLine,
  				resolvedListTextStartPx: shouldUseResolvedListTextStart ? listFirstLineTextStartPx : void 0
-@@ -96744,7 +96779,7 @@ var DomPainter = class {
+@@ -96230,8 +96265,10 @@ var DomPainter = class {
+ 		this.pageIndexToState = /* @__PURE__ */ new Map();
+ 		this.virtualHeights = [];
+ 		this.virtualOffsets = [];
++		this.virtualOffsetsGap = null;
+ 		this.virtualStart = 0;
+ 		this.virtualEnd = -1;
++		this.virtualUpdateRafId = null;
+ 		this.layoutVersion = 0;
+ 		this.layoutEpoch = 0;
+ 		this.processedLayoutVersion = -1;
+@@ -96586,28 +96623,53 @@ var DomPainter = class {
+ 		element.style.overflowAnchor = "none";
+ 		element.setAttribute("data-virtual-spacer", type);
+ 	}
++	scheduleVirtualWindowUpdate() {
++		if (!this.virtualEnabled || !this.mount) return;
++		if (this.virtualUpdateRafId != null) return;
++		const win = this.doc?.defaultView;
++		const raf = typeof win?.requestAnimationFrame === "function" ? win.requestAnimationFrame.bind(win) : typeof requestAnimationFrame === "function" ? requestAnimationFrame : null;
++		if (!raf) {
++			this.updateVirtualWindow();
++			return;
++		}
++		this.virtualUpdateRafId = raf(() => {
++			this.virtualUpdateRafId = null;
++			if (!this.virtualEnabled || !this.mount || !this.currentLayout) return;
++			this.updateVirtualWindow();
++		});
++	}
++	cancelScheduledVirtualWindowUpdate() {
++		if (this.virtualUpdateRafId == null) return;
++		const win = this.doc?.defaultView;
++		const caf = typeof win?.cancelAnimationFrame === "function" ? win.cancelAnimationFrame.bind(win) : typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null;
++		if (caf) try {
++			caf(this.virtualUpdateRafId);
++		} catch {}
++		this.virtualUpdateRafId = null;
++	}
+ 	bindVirtualizationHandlers(mount) {
+ 		if (this.onScrollHandler) mount.removeEventListener("scroll", this.onScrollHandler);
+ 		this.onScrollHandler = () => {
+-			this.updateVirtualWindow();
++			this.scheduleVirtualWindowUpdate();
+ 		};
+-		mount.addEventListener("scroll", this.onScrollHandler);
++		mount.addEventListener("scroll", this.onScrollHandler, { passive: true });
+ 		const win = this.doc?.defaultView;
+ 		if (win) {
+ 			if (this.onWindowScrollHandler) win.removeEventListener("scroll", this.onWindowScrollHandler);
+ 			this.onWindowScrollHandler = () => {
+-				this.updateVirtualWindow();
++				this.scheduleVirtualWindowUpdate();
+ 			};
+ 			win.addEventListener("scroll", this.onWindowScrollHandler, { passive: true });
+ 			if (this.onResizeHandler) win.removeEventListener("resize", this.onResizeHandler);
+ 			this.onResizeHandler = () => {
+ 				this.scrollContainerMountOffset = null;
+-				this.updateVirtualWindow();
++				this.scheduleVirtualWindowUpdate();
+ 			};
+-			win.addEventListener("resize", this.onResizeHandler);
++			win.addEventListener("resize", this.onResizeHandler, { passive: true });
+ 		}
+ 	}
+ 	releaseVirtualizationHandlers() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (this.mount && this.onScrollHandler) try {
+ 			this.mount.removeEventListener("scroll", this.onScrollHandler);
+ 		} catch {}
+@@ -96624,11 +96686,24 @@ var DomPainter = class {
+ 	}
+ 	computeVirtualMetrics() {
+ 		if (!this.currentLayout) return;
+-		if (this.currentLayout.pages.length !== this.virtualHeights.length) this.virtualHeights = this.currentLayout.pages.map((p$1) => p$1.height);
+-		const offsets = new Array(this.virtualHeights.length + 1);
++		const pages = this.currentLayout.pages;
++		const pageCount = pages.length;
++		let heightsChanged = pageCount !== this.virtualHeights.length;
++		if (!heightsChanged) {
++			for (let i = 0; i < pageCount; i += 1) {
++				if (this.virtualHeights[i] !== pages[i].height) {
++					heightsChanged = true;
++					break;
++				}
++			}
++		}
++		if (heightsChanged) this.virtualHeights = pages.map((p$1) => p$1.height);
++		if (!heightsChanged && this.virtualOffsets.length === pageCount + 1 && this.virtualOffsetsGap === this.virtualGap) return;
++		const offsets = new Array(pageCount + 1);
+ 		offsets[0] = 0;
+-		for (let i = 0; i < this.virtualHeights.length; i += 1) offsets[i + 1] = offsets[i] + this.virtualHeights[i] + this.virtualGap;
++		for (let i = 0; i < pageCount; i += 1) offsets[i + 1] = offsets[i] + this.virtualHeights[i] + this.virtualGap;
+ 		this.virtualOffsets = offsets;
++		this.virtualOffsetsGap = this.virtualGap;
+ 	}
+ 	topOfIndex(i) {
+ 		if (i <= 0) return 0;
+@@ -96650,9 +96725,10 @@ var DomPainter = class {
+ 		return 0;
+ 	}
+ 	onScroll() {
+-		if (this.virtualEnabled) this.updateVirtualWindow();
++		if (this.virtualEnabled) this.scheduleVirtualWindowUpdate();
+ 	}
+ 	updateVirtualWindow() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (!this.mount || !this.topSpacerEl || !this.bottomSpacerEl || !this.virtualPagesEl || !this.currentLayout) return;
+ 		const layout = this.currentLayout;
+ 		const N = layout.pages.length;
+@@ -96663,21 +96739,28 @@ var DomPainter = class {
+ 			return;
+ 		}
+ 		const paddingTop = this.getMountPaddingTopPx();
+-		const zoom = this.zoomFactor;
++		const zoom = typeof this.zoomFactor === "number" && Number.isFinite(this.zoomFactor) && this.zoomFactor > 0 ? this.zoomFactor : 1;
+ 		let scrollY;
++		let logicalViewportHeight;
+ 		const isContainerScrollable = this.mount.scrollHeight > this.mount.clientHeight + 1;
+ 		const scrollCont = this.scrollContainer;
+ 		const isScrollContainerActive = scrollCont != null && scrollCont.scrollHeight > scrollCont.clientHeight + 1;
+-		if (isContainerScrollable) scrollY = Math.max(0, this.mount.scrollTop - paddingTop);
+-		else if (isScrollContainerActive) {
++		if (isContainerScrollable) {
++			const logicalScrollTop = this.mount.scrollTop / zoom;
++			logicalViewportHeight = Math.max(0, this.mount.clientHeight) / zoom;
++			scrollY = Math.max(0, logicalScrollTop - paddingTop);
++		} else if (isScrollContainerActive) {
+ 			if (this.scrollContainerMountOffset == null) {
+ 				const mountRect = this.mount.getBoundingClientRect();
+ 				const containerRect = scrollCont.getBoundingClientRect();
+ 				this.scrollContainerMountOffset = mountRect.top - containerRect.top + scrollCont.scrollTop;
+ 			}
++			logicalViewportHeight = Math.max(0, scrollCont.clientHeight) / zoom;
+ 			scrollY = Math.max(0, (scrollCont.scrollTop - this.scrollContainerMountOffset) / zoom - paddingTop);
+ 		} else {
+ 			const rect = this.mount.getBoundingClientRect();
++			const rawViewportHeight = this.doc?.defaultView?.innerHeight ?? this.mount.clientHeight ?? 0;
++			logicalViewportHeight = Math.max(0, rawViewportHeight) / zoom;
+ 			scrollY = Math.max(0, -rect.top / zoom - paddingTop);
+ 		}
+ 		let lo = 0;
+@@ -96688,12 +96771,25 @@ var DomPainter = class {
+ 			else hi = mid;
+ 		}
+ 		const anchor = Math.max(0, lo - 1);
++		let bottomLo = lo;
++		let bottomHi = N;
++		const scrollBottom = scrollY + logicalViewportHeight;
++		while (bottomLo < bottomHi) {
++			const mid = bottomLo + bottomHi >>> 1;
++			if (this.topOfIndex(mid) <= scrollBottom) bottomLo = mid + 1;
++			else bottomHi = mid;
++		}
++		const visibleEnd = Math.max(anchor, Math.min(N - 1, bottomLo - 1));
+ 		const baseWindow = this.virtualWindow;
+ 		const overscan = this.virtualOverscan;
+ 		let start$1 = anchor - Math.floor(baseWindow / 2) - overscan;
+ 		start$1 = Math.max(0, Math.min(start$1, Math.max(0, N - baseWindow)));
+-		const end$1 = Math.min(N - 1, start$1 + baseWindow - 1 + overscan * 2);
++		let end$1 = Math.min(N - 1, start$1 + baseWindow - 1 + overscan * 2);
+ 		start$1 = Math.max(0, Math.min(start$1, end$1 - baseWindow + 1));
++		const minStart = Math.max(0, anchor - overscan);
++		const minEnd = Math.min(N - 1, visibleEnd + overscan);
++		if (start$1 > minStart) start$1 = minStart;
++		if (end$1 < minEnd) end$1 = minEnd;
+ 		const needed = /* @__PURE__ */ new Set();
+ 		for (let i = start$1; i <= end$1; i += 1) needed.add(i);
+ 		for (const pageIndex of this.virtualPinnedPages) {
+@@ -96744,7 +96840,7 @@ var DomPainter = class {
  				gap.dataset.gapFrom = String(prevIndex);
  				gap.dataset.gapTo = String(idx);
  				const gapHeight = this.topOfIndex(idx) - this.topOfIndex(prevIndex) - this.virtualHeights[prevIndex] - this.virtualGap * 2;
@@ -2801,7 +3163,7 @@ index 9fb9d99..483ca27 100644
  				this.virtualGapSpacers.push(gap);
  				this.virtualPagesEl.insertBefore(gap, cursor);
  			}
-@@ -96760,8 +96795,8 @@ var DomPainter = class {
+@@ -96760,8 +96856,8 @@ var DomPainter = class {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
  		const top$1 = this.topOfIndex(start$1);
  		const bottom$1 = this.contentTotalHeight() - this.topOfIndex(end$1 + 1);
@@ -2812,7 +3174,7 @@ index 9fb9d99..483ca27 100644
  	}
  	updateSpacersForMountedPages(mountedPageIndices) {
  		if (!this.topSpacerEl || !this.bottomSpacerEl) return;
-@@ -96777,8 +96812,8 @@ var DomPainter = class {
+@@ -96777,8 +96873,8 @@ var DomPainter = class {
  		const clampedLast = Math.max(0, Math.min(last, Math.max(0, n - 1)));
  		const top$1 = this.topOfIndex(clampedFirst);
  		const bottom$1 = this.topOfIndex(n) - this.topOfIndex(clampedLast + 1) - this.virtualGap;
@@ -2823,7 +3185,7 @@ index 9fb9d99..483ca27 100644
  	}
  	clearGapSpacers() {
  		for (const el of this.virtualGapSpacers) el.remove();
-@@ -96797,10 +96832,8 @@ var DomPainter = class {
+@@ -96797,10 +96893,8 @@ var DomPainter = class {
  		mount.innerHTML = "";
  		const pages = layout.pages;
  		if (pages.length === 0) return;
@@ -2836,7 +3198,31 @@ index 9fb9d99..483ca27 100644
  			const spreadEl = this.doc.createElement("div");
  			spreadEl.classList.add(CLASS_NAMES$1.spread);
  			applyStyles(spreadEl, spreadStyles);
-@@ -98700,6 +98733,7 @@ var PresentationPainterAdapter = class {
+@@ -97158,6 +97252,7 @@ var DomPainter = class {
+ 		});
+ 	}
+ 	resetState() {
++		this.cancelScheduledVirtualWindowUpdate();
+ 		if (this.mount) {
+ 			this.releaseVirtualizationHandlers();
+ 			this.mount.innerHTML = "";
+@@ -97168,6 +97263,7 @@ var DomPainter = class {
+ 		this.topSpacerEl = null;
+ 		this.bottomSpacerEl = null;
+ 		this.virtualPagesEl = null;
++		this.virtualOffsetsGap = null;
+ 		this.scrollContainerMountOffset = null;
+ 		this.layoutVersion = 0;
+ 		this.processedLayoutVersion = -1;
+@@ -97192,6 +97288,7 @@ var DomPainter = class {
+ 		this.pageIndexToState.clear();
+ 		this.virtualHeights = [];
+ 		this.virtualOffsets = [];
++		this.virtualOffsetsGap = null;
+ 		this.virtualStart = 0;
+ 		this.virtualEnd = -1;
+ 		this.scrollContainer = null;
+@@ -98700,6 +98797,7 @@ var PresentationPainterAdapter = class {
  		}
  	}
  	reset() {
@@ -2844,7 +3230,7 @@ index 9fb9d99..483ca27 100644
  		this.#painter = null;
  		this.#lastPaintSnapshot = null;
  		this.#paintIndex.reset();
-@@ -101263,6 +101297,7 @@ function getCellTotalLines(cell) {
+@@ -101263,6 +101361,7 @@ function getCellTotalLines(cell) {
  	return getCellLines(cell).length;
  }
  var ROW_HEIGHT_EPSILON = .1;
@@ -2852,7 +3238,7 @@ index 9fb9d99..483ca27 100644
  function getRowContentHeight(blockRow, rowMeasure) {
  	let contentHeight = 0;
  	for (let cellIdx = 0; cellIdx < rowMeasure.cells.length; cellIdx++) {
-@@ -101419,11 +101454,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
+@@ -101419,11 +101518,18 @@ function computePartialRow(rowIndex, blockRow, measure, availableHeight, fromLin
  		partialHeight: actualPartialHeight
  	};
  }
@@ -2871,7 +3257,7 @@ index 9fb9d99..483ca27 100644
  	for (let i = startRow; i < block.rows.length; i++) {
  		const row = block.rows[i];
  		const rowMeasure = measure.rows[i];
-@@ -101434,7 +101476,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101434,7 +101540,7 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  			const rs = cellMeasure.rowSpan ?? 1;
  			if (rs > 1) maxRowspanEnd = Math.max(maxRowspanEnd, i + rs);
  		}
@@ -2880,7 +3266,7 @@ index 9fb9d99..483ca27 100644
  			lastFitRow = i + 1;
  			if (maxRowspanEnd <= i + 1) lastCleanFitRow = i + 1;
  		} else {
-@@ -101444,6 +101486,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
+@@ -101444,6 +101550,15 @@ function findSplitPoint(block, measure, startRow, availableHeight, fullPageHeigh
  				const topBorderPx = borderCollapse === "separate" && measure.tableBorderWidths ? measure.tableBorderWidths.top : 0;
  				remainingHeight = availableHeight - cellSpacingPx - topBorderPx;
  			}
@@ -2896,7 +3282,7 @@ index 9fb9d99..483ca27 100644
  			if (fullPageHeight && rowHeight > fullPageHeight) {
  				const partialRow = computePartialRow(i, block.rows[i], measure, remainingHeight, void 0, fullPageHeight);
  				return {
-@@ -103509,7 +103560,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
+@@ -103509,7 +103624,9 @@ function calculateChainHeight(chain, blocks, measures, state) {
  				let anchorHeight = getMeasureHeight(anchorBlock, anchorMeasure);
  				if (anchorBlock.kind === "table" && anchorMeasure.kind === "table" && anchorMeasure.rows.length > 0) {
  					const firstRowHeight = anchorMeasure.rows[0]?.height;
@@ -2907,7 +3293,7 @@ index 9fb9d99..483ca27 100644
  				}
  				totalHeight += prevSpacingAfter + anchorHeight;
  			}
-@@ -110808,7 +110861,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
+@@ -110808,7 +110925,7 @@ const resolveTextboxContentHit = (fragment, block, measure, pageIndex, point) =>
  	};
  	return null;
  };
@@ -2916,7 +3302,7 @@ index 9fb9d99..483ca27 100644
  	let blockId = "";
  	let pageIndex = 0;
  	let column = 0;
-@@ -110857,11 +110910,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
+@@ -110857,11 +110974,13 @@ function resolvePositionHitFromDomPosition(layout, blocks, measures, domPos, lay
  			}
  		}
  	}
@@ -2932,7 +3318,7 @@ index 9fb9d99..483ca27 100644
  		column: 0,
  		lineIndex: -1
  	};
-@@ -111641,21 +111696,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
+@@ -111641,21 +111760,59 @@ function getFragmentAtPosition(layout, blocks, measures, pos) {
  				const tableFragment = fragment;
  				let tableMinPos = null;
  				let tableMaxPos = null;
@@ -3001,7 +3387,7 @@ index 9fb9d99..483ca27 100644
  							}
  						}
  					}
-@@ -114116,24 +114209,23 @@ function resolvePointerPositionHit(options) {
+@@ -114116,24 +114273,23 @@ function resolvePointerPositionHit(options) {
  	if (domContainer != null && clientX != null && clientY != null) {
  		const domPos = clickToPositionDom(domContainer, clientX, clientY);
  		const domLayoutEpoch = readLayoutEpochFromDom(domContainer, clientX, clientY) ?? layoutEpoch;
@@ -3042,7 +3428,7 @@ index 9fb9d99..483ca27 100644
  		}
  	}
  	return clickToPositionGeometry(layout, blocks, measures, containerPoint, { geometryHelper });
-@@ -114796,6 +114888,9 @@ var EditorInputManager = class {
+@@ -114796,6 +114952,9 @@ var EditorInputManager = class {
  	get dragLastHitPageIndex() {
  		return this.#dragLastRawHit?.pageIndex ?? null;
  	}
@@ -3052,7 +3438,7 @@ index 9fb9d99..483ca27 100644
  	get dragLastRawHit() {
  		return this.#dragLastRawHit;
  	}
-@@ -116320,7 +116415,11 @@ var EditorInputManager = class {
+@@ -116320,7 +116479,11 @@ var EditorInputManager = class {
  			return;
  		}
  		if (active instanceof HTMLElement) active.blur();
@@ -3065,7 +3451,7 @@ index 9fb9d99..483ca27 100644
  		this.#focusEditorView(view);
  	}
  	#focusEditorView(view) {
-@@ -117176,6 +117275,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117176,6 +117339,27 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  		const pmEnd = Number(lineEl.dataset.pmEnd ?? "NaN");
  		if (!Number.isFinite(pmStart) || !Number.isFinite(pmEnd)) continue;
  		if (pos < pmStart || pos > pmEnd) continue;
@@ -3093,7 +3479,7 @@ index 9fb9d99..483ca27 100644
  		const spanEls = Array.from(lineEl.querySelectorAll("span[data-pm-start]"));
  		for (const spanEl of spanEls) {
  			const spanStart = Number(spanEl.dataset.pmStart ?? "NaN");
-@@ -117185,13 +117305,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117185,13 +117369,7 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			const textNode = spanEl.firstChild;
  			if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
  				const spanRect = spanEl.getBoundingClientRect();
@@ -3108,7 +3494,7 @@ index 9fb9d99..483ca27 100644
  			}
  			const text = textNode.textContent ?? "";
  			const charOffset = Math.max(0, Math.min(text.length, pos - spanStart));
-@@ -117199,23 +117313,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
+@@ -117199,23 +117377,11 @@ function computeTableCaretLayoutRectFromDom({ viewportHost, visibleHost, zoom },
  			range.setStart(textNode, charOffset);
  			range.setEnd(textNode, charOffset);
  			const rangeRect = range.getBoundingClientRect();
@@ -3134,7 +3520,7 @@ index 9fb9d99..483ca27 100644
  	}
  	return null;
  }
-@@ -119593,40 +119695,46 @@ function normalizeRotation(rotation) {
+@@ -119593,40 +119759,46 @@ function normalizeRotation(rotation) {
  function degToRad(degrees) {
  	return degrees * Math.PI / 180;
  }
@@ -3195,7 +3581,7 @@ index 9fb9d99..483ca27 100644
  var fontMetricsCache = /* @__PURE__ */ new Map();
  var MAX_CACHE_SIZE = 1e3;
  var METRICS_TEST_STRING = "MHgypbdlÁÉÍ";
-@@ -119650,7 +119758,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
+@@ -119650,7 +119822,7 @@ function getFontMetrics(ctx$1, fontInfo, mode, fonts) {
  	const key = getFontKey(fontInfo);
  	const cached = fontMetricsCache.get(key);
  	if (cached) return cached;
@@ -3204,7 +3590,7 @@ index 9fb9d99..483ca27 100644
  	const textMetrics = ctx$1.measureText(METRICS_TEST_STRING);
  	let ascent;
  	let descent;
-@@ -121201,7 +121309,7 @@ function buildFontString(run, fontContext) {
+@@ -121201,7 +121373,7 @@ function buildFontString(run, fontContext) {
  	};
  }
  function measureText(text, font, ctx$1, _fontFamily, _letterSpacing) {
@@ -3213,7 +3599,7 @@ index 9fb9d99..483ca27 100644
  	const metrics = ctx$1.measureText(text);
  	const advanceWidth = metrics.width;
  	const paintedWidth = (metrics.actualBoundingBoxLeft || 0) + (metrics.actualBoundingBoxRight || 0);
-@@ -121231,6 +121339,7 @@ function finalizeLineMetrics(line, spacing) {
+@@ -121231,6 +121403,7 @@ function finalizeLineMetrics(line, spacing) {
  	const metrics = calculateTypographyMetrics(line.maxFontSize, spacing, line.maxFontInfo);
  	const imageH = line.maxImageHeight ?? 0;
  	if (imageH > metrics.lineHeight) metrics.lineHeight = imageH;
@@ -3221,7 +3607,7 @@ index 9fb9d99..483ca27 100644
  	return metrics;
  }
  function calculateEmptyParagraphMetrics(fontSize, spacing, fontInfo) {
-@@ -121387,7 +121496,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121387,7 +121560,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  	const measureAtomicText$1 = (text, run, fontSize) => {
  		const family = fontContext.resolvePhysical(run.fontFamily || "Arial, sans-serif", faceOf(run));
  		const weight = run.bold ? "bold" : "normal";
@@ -3230,7 +3616,7 @@ index 9fb9d99..483ca27 100644
  		const displayText = applyTextTransform(text, run);
  		return displayText ? ctx$1.measureText(displayText).width : 0;
  	};
-@@ -121647,6 +121756,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121647,6 +121820,26 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		runsToProcess = expandedRuns;
  	}
  	const totalTabRuns = runsToProcess.reduce((count, run) => isTabRun(run) ? count + 1 : count, 0);
@@ -3257,7 +3643,7 @@ index 9fb9d99..483ca27 100644
  	const trimTrailingWrapSpaces = (lineToTrim) => {
  		const lastRun = runsToProcess[lineToTrim.toRun];
  		if (!lastRun || !("text" in lastRun) || typeof lastRun.text !== "string") return;
-@@ -121656,8 +121785,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -121656,8 +121849,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		const sliceText = lastRun.text.slice(sliceStart, sliceEnd);
  		let trimCount = 0;
  		for (let i = sliceText.length - 1; i >= 0 && sliceText[i] === " "; i -= 1) trimCount += 1;
@@ -3267,7 +3653,7 @@ index 9fb9d99..483ca27 100644
  		const keptText = sliceText.slice(0, Math.max(0, sliceText.length - trimCount));
  		const { font } = buildFontString(lastRun, fontContext);
  		const fullWidth = measureRunWidth(sliceText, font, ctx$1, lastRun, sliceStart);
-@@ -122190,7 +122318,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122190,7 +122382,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  				};
  				else {
  					const boundarySpacing = resolveBoundarySpacing(currentLine.width, isRunStart, run);
@@ -3276,7 +3662,7 @@ index 9fb9d99..483ca27 100644
  						trimTrailingWrapSpaces(currentLine);
  						const metrics = finalizeLineMetrics(currentLine, spacing);
  						const completedLine = {
-@@ -122285,7 +122413,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122285,7 +122477,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					};
  					else {
  						const boundarySpacing$1 = resolveBoundarySpacing(currentLine.width, isRunStart$1, run);
@@ -3285,7 +3671,7 @@ index 9fb9d99..483ca27 100644
  							trimTrailingWrapSpaces(currentLine);
  							const metrics = finalizeLineMetrics(currentLine, spacing);
  							const completedLine = {
-@@ -122352,7 +122480,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122352,7 +122544,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  					if (currentLine && currentLine.width > 0 && currentLine.segments && currentLine.segments.length > 0) {
  						const remainingWidth = currentLine.maxWidth - currentLine.width;
  						if (remainingWidth > WIDTH_FUDGE_PX$1) {
@@ -3294,7 +3680,7 @@ index 9fb9d99..483ca27 100644
  							if (firstChunk && firstChunk.text.length > 0 && firstChunk.text.length < wordToBreak.length) {
  								const firstChunkEnd = wordToBreakStart + firstChunk.text.length;
  								currentLine.toRun = runIndex;
-@@ -122701,6 +122829,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
+@@ -122701,6 +122893,7 @@ async function measureParagraphBlock(block, maxWidth, fontContext) {
  		lines.push(fallbackLine);
  	}
  	if (currentLine) {
@@ -3302,7 +3688,7 @@ index 9fb9d99..483ca27 100644
  		const metrics = finalizeLineMetrics(currentLine, spacing);
  		const finalLine = {
  			...currentLine,
-@@ -122827,7 +122956,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122827,7 +123020,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  	}
  	if ((block.attrs?.borderCollapse ?? (block.attrs?.cellSpacing != null ? "separate" : "collapse")) !== "separate" && block.rows.length > 0) {
  		const tableBordersForBands = block.attrs?.borders;
@@ -3311,7 +3697,7 @@ index 9fb9d99..483ca27 100644
  		const gridlineBand = (gridline) => {
  			let band = 0;
  			const rowAbove = gridline > 0 ? block.rows[gridline - 1] : void 0;
-@@ -122846,8 +122975,7 @@ async function measureTableBlock(block, constraints, fontContext) {
+@@ -122846,8 +123039,7 @@ async function measureTableBlock(block, constraints, fontContext) {
  			for (const cell of rowBelow?.cells ?? []) band = Math.max(band, require_SuperConverter.getBorderBandWidthPx((cell.attrs?.borders)?.top));
  			return band;
  		};
@@ -3321,7 +3707,7 @@ index 9fb9d99..483ca27 100644
  	}
  	block.rows.forEach((row, index) => {
  		const spec = row.attrs?.rowHeight;
-@@ -123115,42 +123243,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
+@@ -123115,42 +123307,61 @@ var measureRunWidth = (text, font, ctx$1, run, startOffset) => {
  	const letterSpacing = run.kind === "text" || run.kind === void 0 ? run.letterSpacing || 0 : 0;
  	return roundValue(getMeasuredTextWidth(applyTextTransform(text, run, startOffset), font, letterSpacing, ctx$1));
  };
@@ -3368,7 +3754,7 @@ index 9fb9d99..483ca27 100644
 +		if (remW <= maxWidth || remLen <= 1) {
 +			chunks.push({ text: rem, width: remW });
 +			break;
- 		}
++		}
 +		let low = 1;
 +		let lowW = measureRunWidth(rem.slice(0, 1), font, ctx$1, run, remOffset);
 +		let high = remLen;
@@ -3398,7 +3784,7 @@ index 9fb9d99..483ca27 100644
 +				if (midW <= maxWidth) { low = mid; lowW = midW; }
 +				else high = mid;
 +			}
-+		}
+ 		}
 +		chunks.push({ text: rem.slice(0, low), width: lowW });
 +		if (firstOnly) return chunks;
 +		chunkStart += low;
@@ -3410,7 +3796,7 @@ index 9fb9d99..483ca27 100644
  	return chunks;
  };
  var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTabEndX) => {
-@@ -123170,12 +123317,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
+@@ -123170,12 +123381,17 @@ var appendSegment = (segments, runIndex, fromChar, toChar, width, x, precedingTa
  		...precedingTabEndX !== void 0 ? { precedingTabEndX } : {}
  	});
  };
@@ -3430,7 +3816,7 @@ index 9fb9d99..483ca27 100644
  };
  var sanitizePositive = (value) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
  const sanitizeIndent = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
-@@ -123192,7 +123344,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
+@@ -123192,7 +123408,7 @@ var measureDropCap = (ctx$1, descriptor, spacing, fontContext) => {
  		bold: run.bold,
  		italic: run.italic
  	}, fontContext);
@@ -3439,7 +3825,7 @@ index 9fb9d99..483ca27 100644
  	const displayText = applyTextTransform(run.text, run);
  	const metrics = ctx$1.measureText(displayText);
  	const advanceWidth = metrics.width;
-@@ -126909,7 +127061,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -126909,7 +127125,8 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  				...editorOptions,
  				element: this.#hiddenHost,
  				editorProps: normalizedEditorProps,
@@ -3449,7 +3835,7 @@ index 9fb9d99..483ca27 100644
  			});
  			this.#wrapOffscreenEditorFocus(this.#editor);
  			this.#editor.presentationEditor = this;
-@@ -128030,6 +128183,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128030,6 +128247,32 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		};
  		this.#painterAdapter.reset();
  		this.#pageGeometryHelper = null;
@@ -3482,7 +3868,7 @@ index 9fb9d99..483ca27 100644
  		this.#pendingDocChange = true;
  		this.#scheduleRerender();
  	}
-@@ -128816,14 +128995,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -128816,14 +129059,15 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#applyZoom();
  		this.#painterAdapter.setZoom(zoom);
  		this.emit("zoomChange", { zoom });
@@ -3502,7 +3888,7 @@ index 9fb9d99..483ca27 100644
  	}
  	destroy() {
  		if (this.#rafHandle != null) safeCleanup(() => {
-@@ -130927,7 +131107,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -130927,7 +131171,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  		this.#syncSelectedFieldAnnotationClass(selection);
  		this.#syncSelectedStructuredContentBlockClass(selection);
  		this.#syncSelectedStructuredContentInlineClass(selection);
@@ -3511,7 +3897,7 @@ index 9fb9d99..483ca27 100644
  		if (selection instanceof require_SuperConverter.CellSelection) {
  			try {
  				this.#localSelectionLayer.innerHTML = "";
-@@ -132587,7 +132767,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132587,7 +132831,7 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#viewportHost.style.width = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minWidth = `${scaledWidth$1}px`;
  			this.#viewportHost.style.minHeight = `${scaledHeight$1}px`;
@@ -3520,7 +3906,7 @@ index 9fb9d99..483ca27 100644
  			this.#viewportHost.style.overflow = "";
  			this.#viewportHost.style.transform = "";
  			this.#painterHost.style.width = `${totalWidth}px`;
-@@ -132601,12 +132781,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
+@@ -132601,12 +132845,35 @@ var PresentationEditor = class PresentationEditor extends EventEmitter {
  			this.#selectionOverlay.style.transform = zoom === 1 ? "" : `scale(${zoom})`;
  			return;
  		}
@@ -3557,7 +3943,7 @@ index 9fb9d99..483ca27 100644
  		this.#viewportHost.style.overflow = "";
  		this.#viewportHost.style.transform = "";
  		this.#painterHost.style.width = `${maxWidth}px`;
-@@ -135650,6 +135853,31 @@ var _sfc_main$3 = {
+@@ -135650,6 +135917,31 @@ var _sfc_main$3 = {
  		const imageMetadata = (0, vue.ref)(null);
  		const dragState = (0, vue.ref)(null);
  		const forcedCleanup = (0, vue.ref)(false);
@@ -3589,7 +3975,7 @@ index 9fb9d99..483ca27 100644
  		function readLockMode(element) {
  			return element?.dataset?.lockMode || element?.getAttribute?.("data-lock-mode") || null;
  		}
-@@ -135758,8 +135986,8 @@ var _sfc_main$3 = {
+@@ -135758,8 +136050,8 @@ var _sfc_main$3 = {
  				position: "absolute",
  				left: `${expansion}px`,
  				top: `${expansion}px`,
@@ -3600,7 +3986,7 @@ index 9fb9d99..483ca27 100644
  				border: "2px solid #4A90E2",
  				pointerEvents: "none",
  				zIndex: Z_INDEX_GUIDELINE$1,
-@@ -135811,16 +136039,23 @@ var _sfc_main$3 = {
+@@ -135811,16 +136103,23 @@ var _sfc_main$3 = {
  			const editor = resizeEditor.value;
  			if (!isValidEditor(editor) || !imageMetadata.value || !props.imageElement) return;
  			const rect = props.imageElement.getBoundingClientRect();
@@ -3628,7 +4014,7 @@ index 9fb9d99..483ca27 100644
  			const pmView = editor.view.dom;
  			pmView.style.pointerEvents = "none";
  			document.addEventListener("mousemove", onDocumentMouseMove$1);
-@@ -135828,8 +136063,8 @@ var _sfc_main$3 = {
+@@ -135828,8 +136127,8 @@ var _sfc_main$3 = {
  			document.addEventListener("keydown", onEscapeKey);
  			emit("resize-start", {
  				blockId: props.imageElement.getAttribute("data-sd-block-id"),
@@ -3639,7 +4025,7 @@ index 9fb9d99..483ca27 100644
  			});
  		}
  		function throttle$1(func, limit) {
-@@ -135857,21 +136092,22 @@ var _sfc_main$3 = {
+@@ -135857,21 +136156,22 @@ var _sfc_main$3 = {
  				cancel
  			};
  		}
@@ -3670,7 +4056,7 @@ index 9fb9d99..483ca27 100644
  			const minWidth = imageMetadata.value.minWidth;
  			const minHeight = imageMetadata.value.minHeight;
  			const maxWidth = imageMetadata.value.maxWidth;
-@@ -135894,12 +136130,14 @@ var _sfc_main$3 = {
+@@ -135894,12 +136194,14 @@ var _sfc_main$3 = {
  			}
  			dragState.value.constrainedWidth = newWidth;
  			dragState.value.constrainedHeight = newHeight;
@@ -3686,7 +4072,7 @@ index 9fb9d99..483ca27 100644
  		const onDocumentMouseMove$1 = mouseMoveThrottle.throttled;
  		function onEscapeKey(event) {
  			if (event.key === "Escape" && dragState.value) {
-@@ -135910,6 +136148,8 @@ var _sfc_main$3 = {
+@@ -135910,6 +136212,8 @@ var _sfc_main$3 = {
  		}
  		function onDocumentMouseUp(event) {
  			if (!dragState.value) return;
@@ -3695,7 +4081,7 @@ index 9fb9d99..483ca27 100644
  			const finalWidth = dragState.value.constrainedWidth;
  			const finalHeight = dragState.value.constrainedHeight;
  			const blockId = props.imageElement?.getAttribute("data-sd-block-id");
-@@ -135923,25 +136163,25 @@ var _sfc_main$3 = {
+@@ -135923,25 +136227,25 @@ var _sfc_main$3 = {
  			}
  			const widthDelta = Math.abs(finalWidth - dragState.value.initialWidth);
  			const heightDelta = Math.abs(finalHeight - dragState.value.initialHeight);
@@ -3731,7 +4117,7 @@ index 9fb9d99..483ca27 100644
  			}
  			try {
  				const { state, dispatch } = editor.view;
-@@ -135952,7 +136192,7 @@ var _sfc_main$3 = {
+@@ -135952,7 +136256,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Image position marker (data-pm-start) not found"
  					});
@@ -3740,7 +4126,7 @@ index 9fb9d99..483ca27 100644
  				}
  				const imagePos = parseInt(pmStartAttr, 10);
  				if (!Number.isFinite(imagePos) || imagePos < 0) {
-@@ -135960,7 +136200,7 @@ var _sfc_main$3 = {
+@@ -135960,7 +136264,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Invalid image position marker"
  					});
@@ -3749,7 +4135,7 @@ index 9fb9d99..483ca27 100644
  				}
  				const imageNode = state.doc.nodeAt(imagePos);
  				if (!imageNode || imageNode.type.name !== "image") {
-@@ -135968,7 +136208,7 @@ var _sfc_main$3 = {
+@@ -135968,7 +136272,7 @@ var _sfc_main$3 = {
  						blockId,
  						error: "Invalid image node at position"
  					});
@@ -3758,7 +4144,7 @@ index 9fb9d99..483ca27 100644
  				}
  				tr.setNodeAttribute(imagePos, "size", {
  					width: Math.round(newWidth),
-@@ -135989,11 +136229,13 @@ var _sfc_main$3 = {
+@@ -135989,11 +136293,13 @@ var _sfc_main$3 = {
  					newWidth,
  					newHeight
  				});
@@ -3772,7 +4158,7 @@ index 9fb9d99..483ca27 100644
  			}
  		}
  		(0, vue.watch)(() => props.imageElement, () => {
-@@ -136009,6 +136251,7 @@ var _sfc_main$3 = {
+@@ -136009,6 +136315,7 @@ var _sfc_main$3 = {
  		});
  		(0, vue.onBeforeUnmount)(() => {
  			mouseMoveThrottle.cancel();
