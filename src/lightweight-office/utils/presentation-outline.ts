@@ -34,6 +34,7 @@ interface SafeXmlLikeNode {
 
 const TITLE_PLACEHOLDER_TYPES = new Set(['title', 'ctrTitle'])
 const NV_PR_CONTAINERS = ['nvSpPr', 'nvPicPr', 'nvGrpSpPr', 'nvGraphicFramePr', 'nvCxnSpPr'] as const
+const MATH_CONTAINER_TAGS = new Set(['m', 'oMathPara', 'oMath'])
 
 const XML_ENTITY_MAP: Record<string, string> = {
   amp: '&',
@@ -92,6 +93,86 @@ function decodeXmlEntities(raw: string): string {
 function getLocalName(tagName: string): string {
   const colon = tagName.indexOf(':')
   return colon >= 0 ? tagName.slice(colon + 1) : tagName
+}
+
+function parseAttrValue(attrSlice: string, targetLocalName: string): string | undefined {
+  const attrPattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let match: RegExpExecArray | null
+  while ((match = attrPattern.exec(attrSlice)) !== null) {
+    if (getLocalName(match[1]) === targetLocalName) {
+      return decodeXmlEntities(match[2] ?? match[3] ?? '')
+    }
+  }
+  return undefined
+}
+
+function getPartDir(partPath: string): string {
+  if (!partPath) return ''
+  const idx = partPath.lastIndexOf('/')
+  return idx >= 0 ? partPath.substring(0, idx) : ''
+}
+
+function decodePartSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function resolveRelativePartPath(baseDir: string, target: string): string {
+  const queryOrHash = target.search(/[?#]/)
+  const cleanTarget = queryOrHash >= 0 ? target.slice(0, queryOrHash) : target
+  if (cleanTarget.startsWith('/')) {
+    return cleanTarget.slice(1).replace(/\\/g, '/').split('/').map(decodePartSegment).join('/')
+  }
+  const baseParts = baseDir.replace(/\\/g, '/').split('/').filter(Boolean)
+  const targetParts = cleanTarget.replace(/\\/g, '/').split('/').filter(Boolean).map(decodePartSegment)
+  const resolved = [...baseParts]
+  for (const part of targetParts) {
+    if (part === '..') resolved.pop()
+    else if (part !== '.') resolved.push(part)
+  }
+  return resolved.join('/')
+}
+
+function resolveDiagramDrawingXml(
+  slide: SlideData,
+  diagramDrawings: Map<string, string> | undefined,
+  dmRId: string | undefined,
+): { path: string; xml: string } | null {
+  if (!diagramDrawings || diagramDrawings.size === 0 || !slide.rels) return null
+  const baseDir = getPartDir(slide.slidePath ?? '')
+  const candidates = Array.from(slide.rels.values())
+    .filter((rel) => rel.type.includes('diagramDrawing') || rel.target.includes('diagrams/drawing'))
+    .map((rel) => {
+      const match = rel.target.match(/drawing(\d+)/)
+      return {
+        target: rel.target,
+        num: match ? Number.parseInt(match[1], 10) : undefined,
+      }
+    })
+  if (candidates.length === 0) return null
+
+  if (dmRId) {
+    const dmRel = slide.rels.get(dmRId)
+    const dataMatch = dmRel?.target.match(/data(\d+)/)
+    if (dataMatch) {
+      const dataNum = Number.parseInt(dataMatch[1], 10)
+      candidates.sort((a, b) => {
+        const distA = a.num === undefined ? Number.POSITIVE_INFINITY : Math.abs(a.num - dataNum)
+        const distB = b.num === undefined ? Number.POSITIVE_INFINITY : Math.abs(b.num - dataNum)
+        return distA - distB
+      })
+    }
+  }
+
+  for (const candidate of candidates) {
+    const resolvedPath = resolveRelativePartPath(baseDir, candidate.target)
+    const xml = diagramDrawings.get(resolvedPath)
+    if (xml) return { path: resolvedPath, xml }
+  }
+  return null
 }
 
 function parsePlaceholderAttrs(attrSlice: string): PlaceholderRef {
@@ -214,13 +295,30 @@ function findTagEnd(xml: string, start: number): number {
   return -1
 }
 
-function isRelevantChild(parent: string | undefined, child: string, depth: number): boolean {
+function isRelevantChild(
+  parent: string | undefined,
+  child: string,
+  depth: number,
+  rootMode: 'slide' | 'diagram',
+): boolean {
   if (depth === 0) return true
-  if (depth === 1) return child === 'cSld'
-  if (depth === 2) return parent === 'cSld' && child === 'spTree'
+  if (rootMode === 'diagram') {
+    if (depth === 1) return child === 'spTree'
+  } else {
+    if (depth === 1) return child === 'cSld'
+    if (depth === 2) return parent === 'cSld' && child === 'spTree'
+  }
   switch (parent) {
+    case 'AlternateContent':
+      return child === 'Choice' || child === 'Fallback'
     case 'spTree':
-      return child === 'sp' || child === 'cxnSp' || child === 'grpSp' || child === 'graphicFrame'
+      return (
+        child === 'sp'
+        || child === 'cxnSp'
+        || child === 'grpSp'
+        || child === 'graphicFrame'
+        || child === 'AlternateContent'
+      )
     case 'grpSp':
       return (
         child === 'nvGrpSpPr'
@@ -228,6 +326,7 @@ function isRelevantChild(parent: string | undefined, child: string, depth: numbe
         || child === 'cxnSp'
         || child === 'grpSp'
         || child === 'graphicFrame'
+        || child === 'AlternateContent'
       )
     case 'sp':
       return child === 'nvSpPr' || child === 'txBody'
@@ -245,7 +344,7 @@ function isRelevantChild(parent: string | undefined, child: string, depth: numbe
     case 'graphic':
       return child === 'graphicData'
     case 'graphicData':
-      return child === 'tbl'
+      return child === 'tbl' || child === 'relIds'
     case 'tbl':
       return child === 'tr'
     case 'tr':
@@ -255,7 +354,14 @@ function isRelevantChild(parent: string | undefined, child: string, depth: numbe
     case 'txBody':
       return child === 'p'
     case 'p':
-      return child === 'r' || child === 'fld' || child === 'br' || child === 'tab'
+      return (
+        child === 'r'
+        || child === 'fld'
+        || child === 'br'
+        || child === 'tab'
+        || child === 'AlternateContent'
+        || MATH_CONTAINER_TAGS.has(child)
+      )
     case 'r':
     case 'fld':
       return child === 't'
@@ -280,11 +386,26 @@ interface GraphicFrameState {
   kind: 'graphicFrame'
   placeholder: PlaceholderRef | null
   cellTexts: string[]
+  isDiagram: boolean
+  diagramDmRId?: string
 }
 
 interface TableCellFrame {
   kind: 'tc'
   paragraphs: string[]
+}
+
+interface AltContentBranch {
+  kind: 'Choice' | 'Fallback'
+  entries: OutlineTextEntry[]
+  paragraphParts: string[]
+}
+
+interface AltContentFrame {
+  scope: 'entries' | 'paragraph'
+  parentTag: string
+  branches: AltContentBranch[]
+  activeBranchIndex: number
 }
 
 type NodeFrame = ShapeFrame | GroupFrame | GraphicFrameState | TableCellFrame
@@ -293,11 +414,22 @@ function extractEntriesFromSourceXml(
   sourceXml: string,
   slide: SlideData,
   resolvePlaceholderType: (slide: SlideData, placeholder: PlaceholderRef | null) => string | undefined,
+  diagramDrawings?: Map<string, string>,
+  options?: {
+    rootMode?: 'slide' | 'diagram'
+    forceNonTopLevel?: boolean
+    visitedDiagramPaths?: Set<string>
+  },
 ): OutlineTextEntry[] {
+  const rootMode = options?.rootMode ?? 'slide'
+  const forceNonTopLevel = options?.forceNonTopLevel ?? false
+  const visitedDiagramPaths = options?.visitedDiagramPaths ?? new Set<string>()
   const entries: OutlineTextEntry[] = []
   const tagStack: string[] = []
   const nodeStack: NodeFrame[] = []
+  const altStack: AltContentFrame[] = []
   let excludedGroupDepth = 0
+  let mathDepth = 0
   let skipDepth = 0
   const textState: {
     currentParagraph: string[] | null
@@ -310,19 +442,100 @@ function extractEntriesFromSourceXml(
   }
   let pos = 0
 
+  const getEffectiveParent = (rawParent: string | undefined): string | undefined => {
+    if (rawParent === 'Choice' || rawParent === 'Fallback') {
+      return altStack[altStack.length - 1]?.parentTag
+    }
+    return rawParent
+  }
+
+  const emitEntry = (entry: OutlineTextEntry) => {
+    for (let i = altStack.length - 1; i >= 0; i--) {
+      const alt = altStack[i]
+      if (alt.scope === 'entries' && alt.activeBranchIndex >= 0) {
+        alt.branches[alt.activeBranchIndex].entries.push(entry)
+        return
+      }
+    }
+    entries.push(entry)
+  }
+
+  const appendParagraphText = (chunk: string) => {
+    for (let i = altStack.length - 1; i >= 0; i--) {
+      const alt = altStack[i]
+      if (alt.scope === 'paragraph' && alt.activeBranchIndex >= 0) {
+        alt.branches[alt.activeBranchIndex].paragraphParts.push(chunk)
+        return
+      }
+    }
+    textState.currentParagraph?.push(chunk)
+  }
+
   const handleOpen = (localName: string, attrSlice: string) => {
-    const parent = tagStack[tagStack.length - 1]
+    if (mathDepth > 0) {
+      if (MATH_CONTAINER_TAGS.has(localName)) {
+        mathDepth++
+      } else if (localName === 't') {
+        textState.capturingText = true
+      }
+      return
+    }
+
+    const effectiveParent = getEffectiveParent(tagStack[tagStack.length - 1])
+    if (localName === 'AlternateContent') {
+      if (effectiveParent === 'spTree' || effectiveParent === 'grpSp') {
+        altStack.push({
+          scope: 'entries',
+          parentTag: effectiveParent,
+          branches: [],
+          activeBranchIndex: -1,
+        })
+      } else if (effectiveParent === 'p') {
+        altStack.push({
+          scope: 'paragraph',
+          parentTag: 'p',
+          branches: [],
+          activeBranchIndex: -1,
+        })
+      }
+      return
+    }
+    if (localName === 'Choice' || localName === 'Fallback') {
+      const currentAlt = altStack[altStack.length - 1]
+      if (currentAlt) {
+        currentAlt.branches.push({ kind: localName, entries: [], paragraphParts: [] })
+        currentAlt.activeBranchIndex = currentAlt.branches.length - 1
+      }
+      return
+    }
+    if (effectiveParent === 'p' && MATH_CONTAINER_TAGS.has(localName)) {
+      mathDepth++
+      return
+    }
+
     if (localName === 'sp' || localName === 'cxnSp') {
       nodeStack.push({
         kind: 'shape',
-        isTopLevel: parent === 'spTree',
+        isTopLevel: !forceNonTopLevel && effectiveParent === 'spTree',
         placeholder: null,
         paragraphs: [],
       })
     } else if (localName === 'grpSp') {
       nodeStack.push({ kind: 'group', excluded: false })
     } else if (localName === 'graphicFrame') {
-      nodeStack.push({ kind: 'graphicFrame', placeholder: null, cellTexts: [] })
+      nodeStack.push({ kind: 'graphicFrame', placeholder: null, cellTexts: [], isDiagram: false })
+    } else if (localName === 'graphicData') {
+      const uri = parseAttrValue(attrSlice, 'uri')
+      const owner = nodeStack[nodeStack.length - 1]
+      if (owner?.kind === 'graphicFrame' && uri?.includes('diagram')) {
+        owner.isDiagram = true
+      }
+    } else if (localName === 'relIds') {
+      const dm = parseAttrValue(attrSlice, 'dm')
+      const owner = nodeStack[nodeStack.length - 1]
+      if (owner?.kind === 'graphicFrame' && dm) {
+        owner.diagramDmRId = dm
+      }
     } else if (localName === 'tc') {
       nodeStack.push({ kind: 'tc', paragraphs: [] })
     } else if (localName === 'ph') {
@@ -342,9 +555,9 @@ function extractEntriesFromSourceXml(
     } else if (localName === 'r' || localName === 'fld') {
       textState.runCapturedFirstT = false
     } else if (localName === 'br') {
-      textState.currentParagraph?.push('\n')
+      appendParagraphText('\n')
     } else if (localName === 'tab') {
-      textState.currentParagraph?.push('\t')
+      appendParagraphText('\t')
     } else if (localName === 't' && !textState.runCapturedFirstT) {
       textState.runCapturedFirstT = true
       textState.capturingText = true
@@ -352,6 +565,50 @@ function extractEntriesFromSourceXml(
   }
 
   const handleClose = (localName: string) => {
+    if (mathDepth > 0) {
+      if (localName === 't') {
+        textState.capturingText = false
+      } else if (MATH_CONTAINER_TAGS.has(localName)) {
+        mathDepth = Math.max(0, mathDepth - 1)
+      }
+      return
+    }
+
+    if (localName === 'Choice' || localName === 'Fallback') {
+      const currentAlt = altStack[altStack.length - 1]
+      if (currentAlt) currentAlt.activeBranchIndex = -1
+      return
+    }
+
+    if (localName === 'AlternateContent') {
+      const alt = altStack.pop()
+      if (!alt) return
+      if (alt.scope === 'entries') {
+        const chosen =
+          alt.branches.find((b) => b.kind === 'Choice' && b.entries.length > 0)
+          ?? alt.branches.find((b) => b.kind === 'Fallback' && b.entries.length > 0)
+        if (chosen) {
+          for (const entry of chosen.entries) {
+            emitEntry(entry)
+          }
+        }
+      } else {
+        const pickBranchText = (kind: 'Choice' | 'Fallback'): string => {
+          let fallbackNonEmpty = ''
+          for (const branch of alt.branches) {
+            if (branch.kind !== kind) continue
+            const joined = branch.paragraphParts.join('')
+            if (joined.trim()) return joined
+            if (!fallbackNonEmpty && joined) fallbackNonEmpty = joined
+          }
+          return fallbackNonEmpty
+        }
+        const chosenText = pickBranchText('Choice') || pickBranchText('Fallback')
+        if (chosenText) appendParagraphText(chosenText)
+      }
+      return
+    }
+
     if (localName === 't') {
       textState.capturingText = false
     } else if (localName === 'p') {
@@ -375,7 +632,7 @@ function extractEntriesFromSourceXml(
         if (!resolvedType || !NON_EDITABLE_PLACEHOLDER_TYPES.has(resolvedType)) {
           const text = normalizeOutlineText(shape.paragraphs.join('\n'))
           if (text) {
-            entries.push({
+            emitEntry({
               text,
               isTitle: shape.isTopLevel && Boolean(resolvedType && TITLE_PLACEHOLDER_TYPES.has(resolvedType)),
             })
@@ -387,10 +644,32 @@ function extractEntriesFromSourceXml(
       if (frame?.kind === 'graphicFrame' && excludedGroupDepth === 0) {
         const resolvedType = resolvePlaceholderType(slide, frame.placeholder)
         if (!resolvedType || !NON_EDITABLE_PLACEHOLDER_TYPES.has(resolvedType)) {
-          for (const rawCellText of frame.cellTexts) {
-            const text = normalizeOutlineText(rawCellText)
-            if (text) {
-              entries.push({ text, isTitle: false })
+          if (frame.cellTexts.length > 0) {
+            for (const rawCellText of frame.cellTexts) {
+              const text = normalizeOutlineText(rawCellText)
+              if (text) {
+                emitEntry({ text, isTitle: false })
+              }
+            }
+          } else if (frame.isDiagram) {
+            const drawing = resolveDiagramDrawingXml(slide, diagramDrawings, frame.diagramDmRId)
+            if (drawing && !visitedDiagramPaths.has(drawing.path)) {
+              visitedDiagramPaths.add(drawing.path)
+              const diagramEntries = extractEntriesFromSourceXml(
+                drawing.xml,
+                slide,
+                resolvePlaceholderType,
+                diagramDrawings,
+                {
+                  rootMode: 'diagram',
+                  forceNonTopLevel: true,
+                  visitedDiagramPaths,
+                },
+              )
+              visitedDiagramPaths.delete(drawing.path)
+              for (const entry of diagramEntries) {
+                emitEntry(entry)
+              }
             }
           }
         }
@@ -407,13 +686,13 @@ function extractEntriesFromSourceXml(
     const lt = sourceXml.indexOf('<', pos)
     if (lt < 0) {
       if (textState.capturingText && textState.currentParagraph) {
-        textState.currentParagraph.push(decodeXmlEntities(sourceXml.slice(pos)))
+        appendParagraphText(decodeXmlEntities(sourceXml.slice(pos)))
       }
       break
     }
 
     if (textState.capturingText && textState.currentParagraph && lt > pos) {
-      textState.currentParagraph.push(decodeXmlEntities(sourceXml.slice(pos, lt)))
+      appendParagraphText(decodeXmlEntities(sourceXml.slice(pos, lt)))
     }
 
     if (sourceXml.startsWith('<!--', lt)) {
@@ -427,7 +706,7 @@ function extractEntriesFromSourceXml(
       const end = sourceXml.indexOf(']]>', lt + 9)
       if (end < 0) break
       if (textState.capturingText && textState.currentParagraph) {
-        textState.currentParagraph.push(sourceXml.slice(lt + 9, end))
+        appendParagraphText(sourceXml.slice(lt + 9, end))
       }
       pos = end + 3
       continue
@@ -476,15 +755,18 @@ function extractEntriesFromSourceXml(
       nameEnd++
     }
     const localName = getLocalName(sourceXml.slice(lt + 1, nameEnd))
-    const parent = tagStack[tagStack.length - 1]
+    const effectiveParent = getEffectiveParent(tagStack[tagStack.length - 1])
 
-    if (!isRelevantChild(parent, localName, tagStack.length)) {
+    if (mathDepth === 0 && !isRelevantChild(effectiveParent, localName, tagStack.length, rootMode)) {
       if (!selfClosing) skipDepth = 1
       pos = gt + 1
       continue
     }
 
-    const attrSlice = localName === 'ph' ? sourceXml.slice(nameEnd, contentEnd) : ''
+    const attrSlice =
+      mathDepth === 0 && (localName === 'ph' || localName === 'graphicData' || localName === 'relIds')
+        ? sourceXml.slice(nameEnd, contentEnd)
+        : ''
     handleOpen(localName, attrSlice)
     if (selfClosing) {
       handleClose(localName)
@@ -575,7 +857,12 @@ export function buildPresentationOutline(presentation: PresentationData | null):
 
     return presentation.slides.map((slide, slideIndex) => {
       if (slide.nodesMaterialized !== true && typeof slide.sourceXml === 'string') {
-        const entries = extractEntriesFromSourceXml(slide.sourceXml, slide, resolvePlaceholderType)
+        const entries = extractEntriesFromSourceXml(
+          slide.sourceXml,
+          slide,
+          resolvePlaceholderType,
+          presentation.diagramDrawings,
+        )
         return outlineSlideFromEntries(entries)
       }
       return buildMaterializedSlideOutline(presentation, slide, slideIndex)

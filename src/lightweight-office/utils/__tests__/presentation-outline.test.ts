@@ -258,7 +258,13 @@ const MASTER_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
 </p:sldMaster>`
 
-function buildDeckFiles(slideXmls: string[]): PptxFiles {
+function buildDeckFiles(
+  slideXmls: string[],
+  options?: {
+    extraSlideRels?: Map<number, string>
+    diagramDrawings?: Map<string, string>
+  },
+): PptxFiles {
   const sldIds = slideXmls
     .map((_, idx) => `<p:sldId id="${256 + idx}" r:id="rId${idx + 1}"/>`)
     .join('')
@@ -274,11 +280,13 @@ function buildDeckFiles(slideXmls: string[]): PptxFiles {
   slideXmls.forEach((xml, idx) => {
     const num = idx + 1
     slides.set(`ppt/slides/slide${num}.xml`, xml)
+    const extraRels = options?.extraSlideRels?.get(idx) ?? ''
     slideRels.set(
       `ppt/slides/_rels/slide${num}.xml.rels`,
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  ${extraRels}
 </Relationships>`,
     )
   })
@@ -313,7 +321,7 @@ function buildDeckFiles(slideXmls: string[]): PptxFiles {
     chartRels: new Map(),
     chartStyles: new Map(),
     chartColors: new Map(),
-    diagramDrawings: new Map(),
+    diagramDrawings: options?.diagramDrawings ?? new Map(),
   }
 }
 
@@ -635,4 +643,278 @@ test('performance A/B: 100-slide lazy deck keeps 0 materialized slides and beats
     lazyP95 < legacyP95,
     `Expected lazy p95 (${lazyP95.toFixed(2)}ms) < legacy p95 (${legacyP95.toFixed(2)}ms)`,
   )
+})
+
+test('SmartArt diagramDrawings: lazy sourceXml extraction matches buildTextIndex without materializing slides', () => {
+  const diagramDrawing1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" ${XML_NS}>
+  <dsp:spTree>
+    <dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr>
+    <dsp:grpSpPr/>
+    <dsp:sp modelId="{1}">
+      <dsp:nvSpPr><dsp:cNvPr id="101" name="Step 1"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr>
+      <dsp:spPr/>
+      <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Discover</a:t></a:r></a:p></dsp:txBody>
+    </dsp:sp>
+    <dsp:grpSp>
+      <dsp:nvGrpSpPr><dsp:cNvPr id="102" name="Nested Diagram Group"/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr>
+      <dsp:grpSpPr/>
+      <dsp:sp modelId="{2}">
+        <dsp:nvSpPr><dsp:cNvPr id="103" name="Step 2"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr>
+        <dsp:spPr/>
+        <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Design &amp; Build</a:t></a:r></a:p></dsp:txBody>
+      </dsp:sp>
+    </dsp:grpSp>
+  </dsp:spTree>
+</dsp:drawing>`
+
+  const diagramDrawing2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" ${XML_NS}>
+  <dsp:spTree>
+    <dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr>
+    <dsp:grpSpPr/>
+    <dsp:sp modelId="{3}">
+      <dsp:nvSpPr><dsp:cNvPr id="201" name="Outcome"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr>
+      <dsp:spPr/>
+      <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Ship to Users</a:t></a:r></a:p></dsp:txBody>
+    </dsp:sp>
+  </dsp:spTree>
+</dsp:drawing>`
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld ${XML_NS} xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Workflow Architecture</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="3" name="SmartArt 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="0" y="0"/><a:ext cx="4000000" cy="2000000"/></p:xfrm>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+            <dgm:relIds r:dm="rId2" r:lo="rId3" r:qs="rId4" r:cs="rId5"/>
+          </a:graphicData>
+        </a:graphic>
+      </p:graphicFrame>
+      <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="4" name="Grouped SmartArt"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:grpSpPr/>
+        <p:graphicFrame>
+          <p:nvGraphicFramePr><p:cNvPr id="5" name="SmartArt 2"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+          <p:xfrm><a:off x="0" y="2500000"/><a:ext cx="4000000" cy="2000000"/></p:xfrm>
+          <a:graphic>
+            <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+              <dgm:relIds r:dm="rId7"/>
+            </a:graphicData>
+          </a:graphic>
+        </p:graphicFrame>
+      </p:grpSp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const extraSlideRels = new Map<number, string>([
+    [
+      0,
+      `
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+  <Relationship Id="rId6" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data2.xml"/>
+  <Relationship Id="rId8" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing2.xml"/>`,
+    ],
+  ])
+
+  const diagramDrawings = new Map<string, string>([
+    ['ppt/diagrams/drawing1.xml', diagramDrawing1],
+    ['ppt/diagrams/drawing2.xml', diagramDrawing2],
+  ])
+
+  const files = buildDeckFiles([slideXml], { extraSlideRels, diagramDrawings })
+  const lazyPresentation = buildPresentation(files, { lazySlides: true })
+  const legacyPresentation = buildPresentation(files, { lazySlides: true })
+
+  const lazyOutline = buildPresentationOutline(lazyPresentation)
+  const legacyOutline = buildLegacyOutline(legacyPresentation)
+
+  assert.deepEqual(lazyOutline, legacyOutline)
+  assert.deepEqual(lazyOutline, [
+    {
+      title: 'Workflow Architecture',
+      body: 'Discover\nDesign & Build\nShip to Users',
+    },
+  ])
+  assert.equal(lazyPresentation.slides[0].nodesMaterialized, false)
+  assert.equal(lazyPresentation.slides[0].nodes.length, 0)
+})
+
+test('mc:AlternateContent: extracts Choice/Fallback shapes, equations (oMath), and wrapped SmartArt without duplication', () => {
+  const diagramDrawing1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" ${XML_NS}>
+  <dsp:spTree>
+    <dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr>
+    <dsp:grpSpPr/>
+    <dsp:sp modelId="{1}">
+      <dsp:nvSpPr><dsp:cNvPr id="101" name="Node"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr>
+      <dsp:spPr/>
+      <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>SmartArt Inside Choice</a:t></a:r></a:p></dsp:txBody>
+    </dsp:sp>
+  </dsp:spTree>
+</dsp:drawing>`
+
+  const mcNs =
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    + 'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" '
+    + 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" '
+    + 'xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"'
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld ${XML_NS} ${mcNs}>
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <mc:AlternateContent>
+        <mc:Choice Requires="p14">
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Choice Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+            <p:spPr/>
+            <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Physics &amp; Equations</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </mc:Choice>
+        <mc:Fallback>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="2" name="Fallback Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+            <p:spPr/>
+            <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Duplicate Fallback Title</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </mc:Fallback>
+      </mc:AlternateContent>
+      <mc:AlternateContent>
+        <mc:Choice Requires="asvg">
+          <p:pic>
+            <p:nvPicPr><p:cNvPr id="3" name="SVG Choice"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rId9"/></p:blipFill>
+            <p:spPr/>
+          </p:pic>
+        </mc:Choice>
+        <mc:Fallback>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="4" name="Fallback Shape"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr/>
+            <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Fallback Shape Text</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </mc:Fallback>
+      </mc:AlternateContent>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="5" name="Equations Box"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody>
+          <a:bodyPr/><a:lstStyle/>
+          <a:p>
+            <a:r><a:t>Energy: </a:t></a:r>
+            <mc:AlternateContent>
+              <mc:Choice Requires="a14">
+                <a14:m>
+                  <m:oMathPara>
+                    <m:oMath>
+                      <m:r><a:rPr lang="en-US"/><m:t>E=m</m:t></m:r>
+                      <m:sSup>
+                        <m:e><m:r><m:t>c</m:t></m:r></m:e>
+                        <m:sup><m:r><m:t>2</m:t></m:r></m:sup>
+                      </m:sSup>
+                    </m:oMath>
+                  </m:oMathPara>
+                </a14:m>
+              </mc:Choice>
+              <mc:Fallback>
+                <a:r><a:t>DUPLICATE_FALLBACK</a:t></a:r>
+              </mc:Fallback>
+            </mc:AlternateContent>
+          </a:p>
+          <a:p>
+            <a:r><a:t>Matrix: </a:t></a:r>
+            <mc:AlternateContent>
+              <mc:Choice Requires="a14">
+                <a14:m>
+                  <m:oMath>
+                    <m:m>
+                      <m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:mr>
+                    </m:m>
+                  </m:oMath>
+                </a14:m>
+              </mc:Choice>
+            </mc:AlternateContent>
+          </a:p>
+          <a:p>
+            <a:r><a:t>Fallback run: </a:t></a:r>
+            <mc:AlternateContent>
+              <mc:Choice Requires="a14"><a14:m/></mc:Choice>
+              <mc:Fallback><a:r><a:t>x+y=z</a:t></a:r></mc:Fallback>
+            </mc:AlternateContent>
+          </a:p>
+        </p:txBody>
+      </p:sp>
+      <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="6" name="Group With AlternateContent"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:grpSpPr/>
+        <mc:AlternateContent>
+          <mc:Choice Requires="p14">
+            <p:graphicFrame>
+              <p:nvGraphicFramePr><p:cNvPr id="7" name="Choice SmartArt"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+              <p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></p:xfrm>
+              <a:graphic>
+                <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+                  <dgm:relIds r:dm="rId2"/>
+                </a:graphicData>
+              </a:graphic>
+            </p:graphicFrame>
+          </mc:Choice>
+          <mc:Fallback>
+            <p:sp>
+              <p:nvSpPr><p:cNvPr id="8" name="Unused SmartArt Fallback"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+              <p:spPr/>
+              <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Should Not Appear</a:t></a:r></a:p></p:txBody>
+            </p:sp>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </p:grpSp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const extraSlideRels = new Map<number, string>([
+    [
+      0,
+      `
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>`,
+    ],
+  ])
+
+  const files = buildDeckFiles([slideXml], {
+    extraSlideRels,
+    diagramDrawings: new Map([['ppt/diagrams/drawing1.xml', diagramDrawing1]]),
+  })
+  const lazyPresentation = buildPresentation(files, { lazySlides: true })
+  const outline = buildPresentationOutline(lazyPresentation)
+
+  assert.deepEqual(outline, [
+    {
+      title: 'Physics & Equations',
+      body: [
+        'Fallback Shape Text',
+        'Energy: E=mc2',
+        'Matrix: ab',
+        'Fallback run: x+y=z',
+        'SmartArt Inside Choice',
+      ].join('\n'),
+    },
+  ])
+  assert.equal(lazyPresentation.slides[0].nodesMaterialized, false)
+  assert.equal(lazyPresentation.slides[0].nodes.length, 0)
 })
