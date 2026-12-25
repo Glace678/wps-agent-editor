@@ -109,10 +109,15 @@ pub async fn run_agent_chat(
             break;
         }
         if !allow_document_tools {
-            return Err(AppError::new(
-                codes::TOOLS_DISABLED,
-                "Document tools are disabled during final synthesis",
-            ));
+            let prose = resolve_disabled_tools_response(&response_text)?;
+            response_text = prose;
+            let mut stripped =
+                AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
+            stripped.operation_id =
+                Some(format!("message:{}:{invocation_token}:stripped", agent.id));
+            stripped.content = Some(response_text.clone());
+            runtime.emit_event(window, &stripped)?;
+            break;
         }
         if round == MAX_TOOL_ROUNDS {
             // C2: another error here discarded the answer that was already
@@ -237,6 +242,7 @@ pub async fn run_agent_chat(
                 "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
             ),
         ));
+        enforce_provider_request_budget(&mut provider_messages, MAX_REQUEST_CHARS);
     }
 
     let result = AgentTaskResult::from_agent(
@@ -253,4 +259,164 @@ pub async fn run_agent_chat(
     complete.cache_usage = Some(total_usage);
     runtime.emit_event(window, &complete)?;
     Ok(result)
+}
+
+fn resolve_disabled_tools_response(response_text: &str) -> AppResult<String> {
+    let prose = strip_tool_blocks(response_text).trim().to_owned();
+    if prose.is_empty() {
+        return Err(AppError::new(
+            codes::TOOLS_DISABLED,
+            "Document tools are disabled during final synthesis",
+        ));
+    }
+    Ok(prose)
+}
+
+fn provider_message_chars(message: &ProviderMessage) -> usize {
+    message.content.chars().count().saturating_add(
+        message
+            .reasoning_content
+            .as_deref()
+            .map_or(0, |reasoning| reasoning.chars().count()),
+    )
+}
+
+fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_chars: usize) {
+    let mut total_chars: usize = messages.iter().map(provider_message_chars).sum();
+    if total_chars <= max_chars {
+        return;
+    }
+
+    while total_chars > max_chars {
+        let protected_start = messages.len().saturating_sub(2);
+        let Some(drop_index) = messages[..protected_start]
+            .iter()
+            .position(|message| message.role != "system")
+        else {
+            break;
+        };
+        let removed = messages.remove(drop_index);
+        total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
+    }
+
+    if total_chars <= max_chars {
+        return;
+    }
+
+    let protected_start = messages.len().saturating_sub(2);
+    for message in &mut messages[protected_start..] {
+        if total_chars <= max_chars {
+            break;
+        }
+        if message.role == "system" {
+            continue;
+        }
+        if let Some(reasoning) = message.reasoning_content.as_deref() {
+            let len = reasoning.chars().count();
+            let excess = total_chars.saturating_sub(max_chars);
+            let keep = len.saturating_sub(excess);
+            if keep == 0 {
+                message.reasoning_content = None;
+            } else {
+                message.reasoning_content = Some(truncate_chars(reasoning, keep));
+            }
+            total_chars = total_chars.saturating_sub(len - keep);
+        }
+        if total_chars > max_chars {
+            let len = message.content.chars().count();
+            let excess = total_chars.saturating_sub(max_chars);
+            let keep = len.saturating_sub(excess);
+            message.content = truncate_chars(&message.content, keep);
+            total_chars = total_chars.saturating_sub(len - keep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_tools_response_strips_stray_tool_blocks_when_prose_exists() {
+        let response = "Final synthesized answer.\n\n```tool\n{\"tool\":\"read_document\",\"args\":{}}\n```\n\nClosing note.";
+        let prose = resolve_disabled_tools_response(response).expect("prose should be preserved");
+        assert_eq!(prose, "Final synthesized answer.\n\n\nClosing note.");
+        assert!(!prose.contains("```tool"));
+        assert!(!prose.contains("read_document"));
+    }
+
+    #[test]
+    fn disabled_tools_response_errors_when_only_tool_block_present() {
+        let response = "  \n```tool\n{\"tool\":\"read_document\",\"args\":{}}\n```\n  ";
+        let error = resolve_disabled_tools_response(response)
+            .expect_err("tool-only response should return TOOLS_DISABLED");
+        assert_eq!(error.code, codes::TOOLS_DISABLED);
+    }
+
+    #[test]
+    fn provider_request_budget_caps_multi_round_growth_and_preserves_system_and_latest_tool() {
+        let mut messages = vec![
+            ProviderMessage::new("system", DOCUMENT_PROTOCOL),
+            ProviderMessage::new("system", "You are a helpful document specialist."),
+            ProviderMessage::new("user", "Review and update the quarterly report."),
+        ];
+        let large_assistant = "a".repeat(80 * 1024);
+        let large_tool_result = "t".repeat(60 * 1024);
+        for round in 0..MAX_TOOL_ROUNDS {
+            messages.push(ProviderMessage {
+                role: "assistant".to_owned(),
+                content: format!("round-{round}:{large_assistant}"),
+                reasoning_content: Some("r".repeat(16 * 1024)),
+            });
+            messages.push(ProviderMessage::new(
+                "user",
+                format!("tool-round-{round}:{large_tool_result}"),
+            ));
+        }
+        let expected_latest_tool = messages.last().unwrap().content.clone();
+        let before_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            before_chars > MAX_REQUEST_CHARS,
+            "test fixture should exceed MAX_REQUEST_CHARS before budget enforcement"
+        );
+
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            after_chars <= MAX_REQUEST_CHARS,
+            "total chars {after_chars} exceeded MAX_REQUEST_CHARS ({MAX_REQUEST_CHARS})"
+        );
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, DOCUMENT_PROTOCOL);
+        assert_eq!(messages[1].role, "system");
+        assert_eq!(
+            messages[1].content,
+            "You are a helpful document specialist."
+        );
+        assert_eq!(messages.last().unwrap().content, expected_latest_tool);
+    }
+
+    #[test]
+    fn provider_request_budget_truncates_latest_pair_when_still_over_limit() {
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "old-user-message"),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "a".repeat(200),
+                reasoning_content: Some("r".repeat(100)),
+            },
+            ProviderMessage::new("user", "t".repeat(150)),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_chars <= 200);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, "sys-prompt");
+        // Latest tool result (150 chars) still fits alongside sys-prompt (10 chars) + 40 chars of assistant.
+        assert_eq!(messages.last().unwrap().content, "t".repeat(150));
+    }
 }
