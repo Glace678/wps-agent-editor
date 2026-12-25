@@ -328,7 +328,11 @@ export interface AppApi {
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
-  listen: <T>(channel: string, callback: (payload: T) => void) => Promise<() => void>
+  listen: <T>(
+    channel: string,
+    callback: (payload: T) => void,
+    options?: { signal?: AbortSignal } | AbortSignal,
+  ) => Promise<() => void>
 }
 
 export interface RecoveryNotice {

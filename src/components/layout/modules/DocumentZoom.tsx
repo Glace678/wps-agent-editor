@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -54,6 +55,7 @@ function isZoomResetKey(e: KeyboardEvent): boolean {
 }
 
 function hasManagedDocumentZoom(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (overrideZoomBridge !== null) return true
   if (target instanceof Element && target.closest('[data-manages-document-zoom]')) return true
   return Boolean(root?.querySelector('[data-manages-document-zoom]'))
 }
@@ -191,20 +193,20 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+
+      const zoomInPressed = isZoomInKey(e)
+      const zoomOutPressed = !zoomInPressed && isZoomOutKey(e)
+      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && isZoomResetKey(e)
+      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
+
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return
 
-      if (isZoomInKey(e)) {
-        e.preventDefault()
+      e.preventDefault()
+      if (zoomInPressed) {
         zoomIn()
-        return
-      }
-      if (isZoomOutKey(e)) {
-        e.preventDefault()
+      } else if (zoomOutPressed) {
         zoomOut()
-        return
-      }
-      if (isZoomResetKey(e)) {
-        e.preventDefault()
+      } else {
         zoomReset()
       }
     }
@@ -215,9 +217,10 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
 
   // 命令式桥：菜单（App.tsx runZoomMenuAction）显式调用，替代旧的合成事件路径。
   useEffect(() => {
-    defaultZoomBridge = { zoomIn, zoomOut, zoomReset }
+    const bridge: DocumentZoomBridge = { zoomIn, zoomOut, zoomReset }
+    defaultZoomBridge = bridge
     return () => {
-      defaultZoomBridge = null
+      if (defaultZoomBridge === bridge) defaultZoomBridge = null
     }
   }, [zoomIn, zoomOut, zoomReset])
 
@@ -298,13 +301,21 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
   }, [])
 
   const percent = Math.round(zoom * 100)
-  const rootStyle = {
-    // 供 Word 正文 / .document-zoom-target 读取
-    ['--document-zoom' as string]: String(zoom),
-  } as CSSProperties
+  const rootStyle = useMemo(
+    () =>
+      ({
+        // 供 Word 正文 / .document-zoom-target 读取
+        ['--document-zoom' as string]: String(zoom),
+      }) as CSSProperties,
+    [zoom],
+  )
+  const contextValue = useMemo<DocumentZoomValue>(
+    () => ({ zoom, percent, zoomIn, zoomOut, zoomReset, setZoomPercent }),
+    [zoom, percent, zoomIn, zoomOut, zoomReset, setZoomPercent],
+  )
 
   return (
-    <DocumentZoomContext.Provider value={{ zoom, percent, zoomIn, zoomOut, zoomReset, setZoomPercent }}>
+    <DocumentZoomContext.Provider value={contextValue}>
       <div
         ref={rootRef}
         className="document-zoom-root relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
