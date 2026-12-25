@@ -8,6 +8,26 @@ import type {
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 
+const MAX_CLOSED_RUN_IDS = 64
+const closedRunIds = new Set<string>()
+
+function markRunClosed(runId: string | null | undefined): void {
+  if (!runId) return
+  if (closedRunIds.has(runId)) {
+    closedRunIds.delete(runId)
+  }
+  closedRunIds.add(runId)
+  while (closedRunIds.size > MAX_CLOSED_RUN_IDS) {
+    const oldest = closedRunIds.values().next().value
+    if (oldest === undefined) break
+    closedRunIds.delete(oldest)
+  }
+}
+
+function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
+  return (activeRunId !== null && runId !== activeRunId) || closedRunIds.has(runId)
+}
+
 interface AgentState {
   agents: AgentConfig[]
   activeAgentId: string | null
@@ -84,7 +104,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       },
     })),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content) return {}
+    if (!content || isStaleStreamRun(state.activeRunId, runId)) return {}
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -107,7 +127,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     let nextMessages: Record<string, ChatMessage[]> | null = null
     const now = Date.now()
     for (const entry of entries) {
-      if (!entry.content) continue
+      if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
       const sourceMessages = nextMessages ?? state.messages
       const current = sourceMessages[entry.agentId] || []
       const index = current.findIndex((message) => message.streamingRunId === entry.streamKey)
@@ -131,9 +151,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
-    let index = current.findIndex((entry) => entry.streamingRunId === runIdOrKey)
+    const exactIndex = current.findIndex((entry) => entry.streamingRunId === runIdOrKey)
+    let index = exactIndex
+    const matchedByRunId = exactIndex < 0
     // Single-agent completion may be addressed by run, not invocation.
-    if (index < 0) {
+    if (matchedByRunId) {
       for (let candidate = current.length - 1; candidate >= 0; candidate--) {
         if (current[candidate].streamingOwnerRunId !== runIdOrKey) continue
         index = candidate
@@ -152,11 +174,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (index < 0) {
       return { messages: { ...state.messages, [agentId]: [...current, completed] } }
     }
-    const next = [...current]
-    next[index] = completed
+    if (!matchedByRunId) {
+      const next = [...current]
+      next[index] = completed
+      return { messages: { ...state.messages, [agentId]: next } }
+    }
+    const next = current.flatMap((entry, candidate) => {
+      if (candidate === index) return [completed]
+      if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
+      if (!entry.content.trim()) return []
+      return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+    })
     return { messages: { ...state.messages, [agentId]: next } }
   }),
   settleStreamingMessages: (runId, outcome) => set((state) => {
+    if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
     for (const [agentId, current] of Object.entries(state.messages)) {
@@ -173,10 +205,17 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return changed ? { messages } : state
   }),
   clearMessages: (agentId) =>
-    set((state) => ({
-      messages: { ...state.messages, [agentId]: [] },
-      conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
-    })),
+    set((state) => {
+      for (const message of state.messages[agentId] || []) {
+        if (message.streamingOwnerRunId) {
+          markRunClosed(message.streamingOwnerRunId)
+        }
+      }
+      return {
+        messages: { ...state.messages, [agentId]: [] },
+        conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
+      }
+    }),
   // wps_09 A-2: the fast path stays outside set(), but the mint is a
   // check-and-set inside the set() callback so two interleaved calls cannot
   // both mint and have the later write win. The authoritative value is read
@@ -217,7 +256,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   setCodexImportResult: (codexImportResult) => set({ codexImportResult }),
   setIsImportingCodex: (isImportingCodex) => set({ isImportingCodex }),
   setIsRunning: (v) => set({ isRunning: v }),
-  setActiveRunId: (runId) => set({ activeRunId: runId }),
+  setActiveRunId: (runId) => set((state) => {
+    if (state.activeRunId && state.activeRunId !== runId) {
+      markRunClosed(state.activeRunId)
+    }
+    if (runId) {
+      closedRunIds.delete(runId)
+    }
+    return { activeRunId: runId }
+  }),
   setIsStopping: (v) => set({ isStopping: v }),
   setTaskStatus: (status) => set({ taskStatus: status }),
   setDraft: (agentId, value) => set((state) => ({
@@ -255,7 +302,6 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         existing.runId === event.runId
         && existing.operationId === event.operationId
         && existing.type === event.type
-        && (event.type === 'agent-stream' || Math.abs(existing.timestamp - event.timestamp) < 2_000)
       ))
       : -1
     if (duplicateIndex >= 0) {
