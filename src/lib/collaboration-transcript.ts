@@ -212,7 +212,8 @@ export function summarizeCollaborationCacheUsage(
     summary.reasoningTokens += usage.reasoningTokens
     summary.totalTokens += usage.totalTokens
   }
-  const denominator = summary.cacheReadTokens + summary.cacheMissTokens
+  const denominator =
+    summary.cacheReadTokens + summary.cacheWriteTokens + summary.cacheMissTokens
   summary.hitRate = denominator > 0 ? summary.cacheReadTokens / denominator : 0
   return summary
 }

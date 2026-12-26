@@ -1297,3 +1297,163 @@ fn reasoning_dialects_emit_protocol_valid_payloads() {
     assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
     assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
 }
+
+#[test]
+fn openai_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero() {
+    for payload in [
+        json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": { "cached_tokens": null, "cache_write_tokens": null },
+            "prompt_cache_miss_tokens": null
+        }),
+        json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50
+        }),
+        json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": { "cached_tokens": -5, "cache_write_tokens": -1 },
+            "prompt_cache_miss_tokens": -10
+        }),
+    ] {
+        let usage = openai_usage(Some(&payload));
+        assert!(!usage.measured, "payload should stay unmeasured: {payload}");
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 0);
+        assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+    }
+
+    let zero_cached = openai_usage(Some(&json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "prompt_tokens_details": { "cached_tokens": 0 }
+    })));
+    assert!(zero_cached.measured);
+    assert_eq!(zero_cached.cache_read_tokens, 0);
+    assert_eq!(zero_cached.cache_miss_tokens, 1000);
+    assert!((zero_cached.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    // Null primary key must not shadow a valid fallback key.
+    let fallback_hit = openai_usage(Some(&json!({
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "prompt_tokens_details": { "cached_tokens": null },
+        "prompt_cache_hit_tokens": 600
+    })));
+    assert!(fallback_hit.measured);
+    assert_eq!(fallback_hit.cache_read_tokens, 600);
+    assert_eq!(fallback_hit.cache_miss_tokens, 400);
+    assert!((fallback_hit.hit_rate - 0.6).abs() < 1e-9);
+}
+
+#[test]
+fn anthropic_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero() {
+    for payload in [
+        json!({
+            "input_tokens": 500,
+            "output_tokens": 40,
+            "cache_read_input_tokens": null,
+            "cache_creation_input_tokens": null
+        }),
+        json!({
+            "input_tokens": 500,
+            "output_tokens": 40
+        }),
+        json!({
+            "input_tokens": 500,
+            "output_tokens": 40,
+            "cache_read_input_tokens": -1,
+            "cache_creation_input_tokens": -2
+        }),
+    ] {
+        let usage = anthropic_usage(Some(&payload));
+        assert!(!usage.measured, "payload should stay unmeasured: {payload}");
+        assert_eq!(usage.prompt_tokens, 500);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 0);
+        assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+    }
+
+    let zero_read = anthropic_usage(Some(&json!({
+        "input_tokens": 500,
+        "output_tokens": 40,
+        "cache_read_input_tokens": 0
+    })));
+    assert!(zero_read.measured);
+    assert_eq!(zero_read.cache_read_tokens, 0);
+    assert_eq!(zero_read.cache_miss_tokens, 500);
+    assert!((zero_read.hit_rate - 0.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn google_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero() {
+    for payload in [
+        json!({
+            "promptTokenCount": 800,
+            "candidatesTokenCount": 60,
+            "cachedContentTokenCount": null
+        }),
+        json!({
+            "promptTokenCount": 800,
+            "candidatesTokenCount": 60
+        }),
+        json!({
+            "promptTokenCount": 800,
+            "candidatesTokenCount": 60,
+            "cachedContentTokenCount": -3
+        }),
+    ] {
+        let usage = google_usage(Some(&payload));
+        assert!(!usage.measured, "payload should stay unmeasured: {payload}");
+        assert_eq!(usage.prompt_tokens, 800);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 0);
+        assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+    }
+
+    let zero_cached = google_usage(Some(&json!({
+        "promptTokenCount": 800,
+        "candidatesTokenCount": 60,
+        "cachedContentTokenCount": 0
+    })));
+    assert!(zero_cached.measured);
+    assert_eq!(zero_cached.cache_read_tokens, 0);
+    assert_eq!(zero_cached.cache_miss_tokens, 800);
+    assert!((zero_cached.hit_rate - 0.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn streaming_usage_merge_does_not_latch_measured_on_null_cache_chunks() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({
+            "prompt_tokens": 1000,
+            "prompt_tokens_details": { "cached_tokens": null }
+        }),
+    );
+    assert!(!usage.measured);
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.cache_miss_tokens, 0);
+    assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": { "cached_tokens": 800 }
+        }),
+    );
+    assert!(usage.measured);
+    assert_eq!(usage.cache_read_tokens, 800);
+    assert_eq!(usage.cache_miss_tokens, 200);
+    assert!((usage.hit_rate - 0.8).abs() < 1e-9);
+}
