@@ -24,6 +24,7 @@ import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave } from './use-pdf-save'
+import { PdfPrintPortal, usePdfPrint } from './use-pdf-print'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
@@ -36,6 +37,7 @@ interface PdfViewerProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
@@ -169,6 +171,7 @@ export function PdfViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterPrint,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
 
@@ -1600,6 +1603,21 @@ export function PdfViewer({
     preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
   })
 
+  const { printPages, printProgress, cancelPrint } = usePdfPrint({
+    filePath,
+    language,
+    pages,
+    rotation,
+    loading,
+    error,
+    clientRef,
+    mutationQueueRef,
+    discardFreshAnnotations,
+    blurActiveTextEditor,
+    flushBodyDrafts,
+    onRegisterPrint,
+  })
+
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
@@ -1653,7 +1671,7 @@ export function PdfViewer({
     : undefined
 
   return (
-    <div ref={rootRef} data-manages-document-zoom className="flex h-full min-h-0 flex-col">
+    <div ref={rootRef} data-manages-document-zoom className="relative flex h-full min-h-0 flex-col">
       <PdfToolbar
         currentPage={currentPage}
         totalPages={pages.length}
@@ -1966,6 +1984,50 @@ export function PdfViewer({
           </div>
         )}
       </div>
+
+      {printProgress && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-live="polite"
+          data-testid="pdf-print-progress"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
+        >
+          <div className="flex w-full max-w-xs flex-col gap-3 rounded-xl border border-border bg-background p-4 text-sm shadow-lg">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">
+                {pdfMessage(language, 'preparingPrint')}
+              </span>
+              <span className="tabular-nums text-xs text-muted-foreground">
+                {printProgress.completed}/{printProgress.total}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full bg-primary transition-[width] duration-150"
+                style={{
+                  width: `${printProgress.total > 0 ? Math.round((printProgress.completed / printProgress.total) * 100) : 0}%`,
+                }}
+              />
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="pdf-print-cancel"
+                className="rounded-md border border-border bg-background px-3 py-1 text-xs font-medium text-foreground hover:bg-muted"
+                onClick={cancelPrint}
+              >
+                {pdfMessage(language, 'cancelPrint')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <PdfPrintPortal
+        pages={printPages}
+        pageAlt={(pageNumber) => t('pdfViewer.pageNumber', { number: pageNumber })}
+      />
     </div>
   )
 }

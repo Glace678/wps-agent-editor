@@ -1546,3 +1546,206 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
 })
+
+test('Ctrl+P prints all 10 virtualized PDF pages via .pdf-print-document and cleans up on afterprint', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  const totalPages = 10
+  const fixture10 = buildMultiPagePdfBase64(totalPages)
+  await installPdfDesktopMock(page, fixture10)
+  await page.goto('/')
+
+  // Wait for page 1 to render and verify off-screen page 10 is virtualized (placeholder only).
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-pdf-page-placeholder="10"]')).toBeAttached()
+  await expect(page.locator('[data-page-num="10"] img')).toHaveCount(0)
+
+  // Spy on URL.revokeObjectURL and mock window.print so we can inspect print media state.
+  await page.evaluate(() => {
+    const revoked: string[] = []
+    const origRevoke = URL.revokeObjectURL.bind(URL)
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url)
+      origRevoke(url)
+    }
+    const record = { called: 0, pageCountAtPrint: 0, printUrls: [] as string[] }
+    Object.assign(window, {
+      __WAE_PDF_PRINT_RECORD__: record,
+      __WAE_PDF_REVOKED_URLS__: revoked,
+    })
+    window.print = () => {
+      record.called += 1
+      const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.pdf-print-document .pdf-print-page-image'))
+      record.pageCountAtPrint = imgs.length
+      record.printUrls = imgs.map((img) => img.src)
+    }
+  })
+
+  // Emulate print media after Ctrl+P triggers print so fallback timer does not clear before audit.
+  await page.keyboard.press('Control+p')
+
+  await expect.poll(async () => {
+    return page.evaluate(
+      () => (window as unknown as { __WAE_PDF_PRINT_RECORD__?: { called: number } }).__WAE_PDF_PRINT_RECORD__?.called ?? 0,
+    )
+  }, { timeout: 30_000 }).toBe(1)
+
+  await page.emulateMedia({ media: 'print' })
+
+  const audit = await page.evaluate(() => {
+    const doc = document.querySelector<HTMLElement>('.pdf-print-document')
+    const pages = Array.from(document.querySelectorAll<HTMLElement>('.pdf-print-document .pdf-print-page'))
+    const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.pdf-print-document .pdf-print-page-image'))
+    const root = document.querySelector<HTMLElement>('#root')
+    const record = (window as unknown as {
+      __WAE_PDF_PRINT_RECORD__?: { called: number; pageCountAtPrint: number; printUrls: string[] }
+    }).__WAE_PDF_PRINT_RECORD__
+
+    const isHidden = (el: HTMLElement | null) => {
+      if (!el) return true
+      const s = window.getComputedStyle(el)
+      return s.display === 'none' || s.visibility === 'hidden'
+    }
+
+    return {
+      docExists: Boolean(doc),
+      docVisibility: doc ? window.getComputedStyle(doc).visibility : null,
+      docDisplay: doc ? window.getComputedStyle(doc).display : null,
+      pageCount: pages.length,
+      allPagesVisible: pages.length > 0 && pages.every((p) => window.getComputedStyle(p).visibility === 'visible'),
+      allImgsLoadedAndVisible: imgs.length > 0 && imgs.every((img) => {
+        const s = window.getComputedStyle(img)
+        return s.visibility === 'visible' && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0
+      }),
+      allSubsequentPagesBreakBefore: pages.slice(1).every((p) => {
+        const s = window.getComputedStyle(p)
+        return s.breakBefore === 'page' || s.pageBreakBefore === 'always'
+      }),
+      rootHidden: isHidden(root),
+      pageCountAtPrint: record?.pageCountAtPrint ?? 0,
+      printUrlsCount: record?.printUrls.length ?? 0,
+    }
+  })
+
+  expect(audit.docExists).toBe(true)
+  expect(audit.docVisibility).toBe('visible')
+  expect(audit.docDisplay).toBe('block')
+  expect(audit.pageCount).toBe(totalPages)
+  expect(audit.pageCountAtPrint).toBe(totalPages)
+  expect(audit.printUrlsCount).toBe(totalPages)
+  expect(audit.allPagesVisible).toBe(true)
+  expect(audit.allImgsLoadedAndVisible).toBe(true)
+  expect(audit.allSubsequentPagesBreakBefore).toBe(true)
+  expect(audit.rootHidden).toBe(true)
+
+  if (process.env.WAE_PDF_PRINT_SCREENSHOT_PATH) {
+    await page.screenshot({ path: process.env.WAE_PDF_PRINT_SCREENSHOT_PATH, fullPage: false })
+  }
+
+  // Simulate closing the print dialog: afterprint must remove .pdf-print-document and revoke all temp blob URLs.
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+  await page.emulateMedia({ media: 'screen' })
+
+  await expect(page.locator('.pdf-print-document')).toHaveCount(0)
+
+  const revokeCheck = await page.evaluate(() => {
+    const record = (window as unknown as {
+      __WAE_PDF_PRINT_RECORD__?: { printUrls: string[] }
+      __WAE_PDF_REVOKED_URLS__?: string[]
+    })
+    const revokedSet = new Set(record.__WAE_PDF_REVOKED_URLS__ ?? [])
+    const printUrls = record.__WAE_PDF_PRINT_RECORD__?.printUrls ?? []
+    return {
+      total: printUrls.length,
+      allRevoked: printUrls.length > 0 && printUrls.every((url) => revokedSet.has(url)),
+    }
+  })
+
+  expect(revokeCheck.total).toBe(totalPages)
+  expect(revokeCheck.allRevoked).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+
+test('PDF print includes unsaved WAE text annotation and current rotation without saving', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  await installPdfDesktopMock(page, MINIMAL_PDF_BASE64)
+  await page.goto('/')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  // Enter edit mode and add an unsaved text annotation on the blank page.
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  const editLayer = page.locator('[data-edit-page="0"]')
+  const box = await editLayer.boundingBox()
+  expect(box).not.toBeNull()
+  await page.mouse.click(box!.x + box!.width * 0.25, box!.y + box!.height * 0.25)
+
+  const editable = page.locator('[data-annot-id] [contenteditable="true"]').first()
+  await expect(editable).toBeVisible({ timeout: 10_000 })
+  await editable.type('Unsaved Print Note')
+
+  // Rotate 90° clockwise (300x400 portrait becomes 400x300 landscape) without saving.
+  await page.locator('[data-testid="pdf-rotate-right"]').click()
+
+  await page.evaluate(() => {
+    const record = { called: 0 }
+    Object.assign(window, { __WAE_PDF_PRINT_ANNOT_RECORD__: record })
+    window.print = () => {
+      record.called += 1
+    }
+  })
+
+  await page.emulateMedia({ media: 'print' })
+  await page.keyboard.press('Control+p')
+
+  await expect.poll(async () => {
+    return page.evaluate(
+      () => (window as unknown as { __WAE_PDF_PRINT_ANNOT_RECORD__?: { called: number } }).__WAE_PDF_PRINT_ANNOT_RECORD__?.called ?? 0,
+    )
+  }, { timeout: 30_000 }).toBe(1)
+
+  const bitmapAudit = await page.evaluate(() => {
+    const img = document.querySelector<HTMLImageElement>('.pdf-print-document .pdf-print-page-image')
+    if (!img || !img.complete || img.naturalWidth === 0) return null
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth
+    canvas.height = img.naturalHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(img, 0, 0)
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+    let nonWhitePixels = 0
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i]! < 245 || data[i + 1]! < 245 || data[i + 2]! < 245) {
+        nonWhitePixels += 1
+      }
+    }
+    return {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      nonWhitePixels,
+      saveCount: (window as unknown as { __WAE_PDF_SAVE_COUNT__?: number }).__WAE_PDF_SAVE_COUNT__ ?? 0,
+    }
+  })
+
+  expect(bitmapAudit).not.toBeNull()
+  expect(bitmapAudit!.saveCount).toBe(0)
+  // Portrait 300x400 rotated 90° => landscape width > height.
+  expect(bitmapAudit!.width).toBeGreaterThan(bitmapAudit!.height)
+  // Unsaved WAE text annotation rendered dark pixels onto the blank white page.
+  expect(bitmapAudit!.nonWhitePixels).toBeGreaterThan(50)
+
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+  await page.emulateMedia({ media: 'screen' })
+  await expect(page.locator('.pdf-print-document')).toHaveCount(0)
+  expect(pageErrors).toEqual([])
+})
+

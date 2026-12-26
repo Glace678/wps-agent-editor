@@ -1,0 +1,81 @@
+/* ==========================================================================
+   PDF Print Styles (coordinated with global @media print in src/index.css)
+   Scoped strictly to .pdf-print-document and :has(.pdf-print-document) so
+   Notepad, Word, Excel, and PowerPoint print styles remain isolated.
+   ========================================================================== */
+.pdf-print-document {
+  display: none;
+}
+
+@media print {
+  html:has(.pdf-print-document),
+  body:has(.pdf-print-document) {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  /* Hide application chrome (#root and any sibling portals) while printing PDF */
+  body:has(.pdf-print-document) > :not(.pdf-print-document) {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  .pdf-print-document {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .pdf-print-document * {
+    visibility: visible !important;
+  }
+
+  .pdf-print-document .pdf-print-page {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    visibility: visible !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .pdf-print-document .pdf-print-page + .pdf-print-page {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  .pdf-print-document .pdf-print-page-image {
+    display: block !important;
+    visibility: visible !important;
+    max-width: 100% !important;
+    max-height: 100vh !important;
+    width: auto !important;
+    height: auto !important;
+    object-fit: contain;
+    margin: 0 auto !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+}
