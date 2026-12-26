@@ -4,6 +4,7 @@ use crate::{
     files::{access::GrantSource, ensure_file_can_be_opened, models::GrantedPath},
     state::{AppState, RecoveryNotice},
     update_health::UpdateHealthTransaction,
+    window_guard::ExitMode,
 };
 use serde::Serialize;
 use std::sync::{
@@ -298,18 +299,22 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
 enum QuitDispatchOutcome {
     AlreadyArmed,
     Armed(u64),
-    AllConfirmed,
+    AllConfirmed(ExitMode),
 }
 
 fn dispatch_quit_requests<F>(
     guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
     labels: Vec<String>,
+    mode: ExitMode,
     mut emit: F,
 ) -> AppResult<QuitDispatchOutcome>
 where
     F: FnMut(&str) -> Result<(), String>,
 {
-    let Some(generation) = guard.lock().arm_quit(labels.iter().cloned()) else {
+    let Some(generation) = guard
+        .lock()
+        .arm_quit_with_mode(labels.iter().cloned(), mode)
+    else {
         return Ok(QuitDispatchOutcome::AlreadyArmed);
     };
 
@@ -336,28 +341,56 @@ where
 
     if !failed_labels.is_empty() {
         let mut locked = guard.lock();
-        let mut should_exit = false;
+        let mut finished_mode = None;
         for label in failed_labels {
-            if locked.note_window_destroyed(label) {
-                should_exit = true;
+            if let Some(completed) = locked.note_window_destroyed(label) {
+                finished_mode = Some(completed);
             }
         }
-        if should_exit {
-            return Ok(QuitDispatchOutcome::AllConfirmed);
+        if let Some(completed) = finished_mode {
+            return Ok(QuitDispatchOutcome::AllConfirmed(completed));
         }
     }
 
     Ok(QuitDispatchOutcome::Armed(generation))
 }
 
+/// Shared finalization path for every guarded quit/restart: marks exit approved
+/// so `RunEvent::ExitRequested` lets termination proceed without recursion,
+/// revokes file grants/PTYs/agents for every open window, and invokes the final
+/// shell action (`exit(0)` or `request_restart()`).
+pub(crate) fn finalize_exit(app: &tauri::AppHandle, state: &AppState, mode: ExitMode) {
+    state.window_guard.lock().approve_exit();
+    for label in app.webview_windows().keys() {
+        state.revoke_window(label);
+    }
+    match mode {
+        ExitMode::Exit => app.exit(0),
+        ExitMode::Restart => app.request_restart(),
+    }
+}
+
 /// Begin the coordinated quit: every open window's renderer must resolve its
 /// dirty tabs (app_quit_confirmed) or cancel the whole flow
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
-/// application menu, and the native macOS menu.
+/// application menu, the native macOS menu, and `RunEvent::ExitRequested`.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
+    request_quit_with_mode(app, state, ExitMode::Exit)
+}
+
+/// Begin a coordinated quit or restart flow with the given final [`ExitMode`].
+pub(crate) fn request_quit_with_mode(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    mode: ExitMode,
+) -> AppResult<SuccessResult> {
     let windows = app.webview_windows();
+    if windows.is_empty() {
+        finalize_exit(app, state, mode);
+        return Ok(success());
+    }
     let labels: Vec<String> = windows.keys().cloned().collect();
-    let generation = match dispatch_quit_requests(&state.window_guard, labels, |label| {
+    let generation = match dispatch_quit_requests(&state.window_guard, labels, mode, |label| {
         let Some(window) = windows.get(label) else {
             return Err(format!("Window {label} is no longer available"));
         };
@@ -366,11 +399,8 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
             .map_err(|error| error.to_string())
     })? {
         QuitDispatchOutcome::AlreadyArmed => return Ok(success()),
-        QuitDispatchOutcome::AllConfirmed => {
-            for label in app.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            app.exit(0);
+        QuitDispatchOutcome::AllConfirmed(completed_mode) => {
+            finalize_exit(app, state, completed_mode);
             return Ok(success());
         }
         QuitDispatchOutcome::Armed(generation) => generation,
@@ -383,15 +413,9 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let force = state
-            .window_guard
-            .lock()
-            .quit_completely_unanswered(generation);
-        if force {
-            for label in handle.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            handle.exit(0);
+        let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+        if let Some(completed_mode) = completed_mode {
+            finalize_exit(&handle, &state, completed_mode);
         }
     });
     Ok(success())
@@ -403,11 +427,9 @@ pub fn app_quit_confirmed(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    if state.window_guard.lock().confirm_quit(window.label()) {
-        for label in app.webview_windows().keys() {
-            state.revoke_window(label);
-        }
-        app.exit(0);
+    let completed_mode = state.window_guard.lock().confirm_quit(window.label());
+    if let Some(mode) = completed_mode {
+        finalize_exit(&app, &state, mode);
     }
     Ok(success())
 }
@@ -584,6 +606,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> AppResult<UpdateInfo> {
 pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
     let update = app.updater()?.check().await?.ok_or_else(|| {
         AppError::new(
@@ -662,8 +685,7 @@ pub async fn app_update_install(
             },
         );
     }
-    app.request_restart();
-    Ok(success())
+    request_quit_with_mode(&app, &state, ExitMode::Restart)
 }
 
 #[tauri::command]
@@ -875,6 +897,7 @@ mod tests {
         let outcome = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
             |label| {
                 if label == "doc-1" {
                     Err("webview destroyed".to_owned())
@@ -885,9 +908,32 @@ mod tests {
         )
         .expect("partial emit failure should still arm quit for delivered windows");
         assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
-        assert!(
+        assert_eq!(
             guard.lock().confirm_quit("main"),
+            Some(ExitMode::Exit),
             "releasing failed doc-1 label allows main confirmation to finish quit"
+        );
+
+        // Restart mode propagates through dispatch and partial failure.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should preserve Restart mode");
+        assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Restart),
+            "remaining window confirmation completes in Restart mode"
         );
 
         // Total failure: every emit fails -> guard is disarmed and an error is returned.
@@ -895,6 +941,7 @@ mod tests {
         let error = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
             |label| Err(format!("failed for {label}")),
         )
         .expect_err("all emit failures must return an error");
