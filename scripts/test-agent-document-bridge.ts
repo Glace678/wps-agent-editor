@@ -86,7 +86,6 @@ async function verifyVisibleWordOperations(): Promise<void> {
     '<p>a &lt;b&gt;bold&lt;/b&gt; &amp; &lt;img src=x onerror=alert(1)&gt;</p><p>second line</p>',
   ])
 
-  await new Promise((resolve) => setTimeout(resolve, 275))
   documentBridge.markUserEdit()
   const conflictResult = await documentBridge.execute({
     action: 'appendParagraph',
@@ -572,7 +571,7 @@ async function verifyEnhancedWordOperations(): Promise<void> {
   assert.equal(validCrossBlock.success, true)
   assert.equal(validCrossBlock.replaced, 1)
 
-  // (c) Partial batch_edits failure after mutating step advances revision & absorbs echo
+  // (c) Partial batch_edits failure after mutating step advances revision & syncs runRevisions
   documentBridge.beginRun('partial-batch-run', 'structured-word.docx')
   const revBeforePartial = documentBridge.getState().revision
   const partialBatch = await documentBridge.execute({
@@ -586,15 +585,25 @@ async function verifyEnhancedWordOperations(): Promise<void> {
   assert.equal(partialBatch.success, false)
   assert.equal(partialBatch.changed, true)
   assert.equal(partialBatch.revision, revBeforePartial + 1)
-  // Immediate echo from Edit #1 must be absorbed so the next tool call does NOT conflict
-  documentBridge.markUserEdit()
+  // Subsequent tool call succeeds because runRevisions synced to the mutated revision.
   const followUp = await documentBridge.execute({
     action: 'insertText',
     runId: 'partial-batch-run',
-    text: 'After echo',
+    text: 'After partial mutation',
     position: 'end',
   }) as { success: boolean }
   assert.equal(followUp.success, true)
+  // On Word, an immediate markUserEdit is a genuine user edit (not absorbed as an echo)
+  // and must block stale subsequent writes.
+  documentBridge.markUserEdit()
+  const blockedAfterUserEdit = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'partial-batch-run',
+    text: 'Should conflict after user edit',
+    position: 'end',
+  }) as { success: boolean; error?: string }
+  assert.equal(blockedAfterUserEdit.success, false)
+  assert.match(blockedAfterUserEdit.error ?? '', /Document revision conflict/)
   documentBridge.endRun('partial-batch-run')
 
   // (d) Empty table cell (nodeSize <= 2) clamps insert position safely
@@ -1276,6 +1285,242 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyRevisionLatchingRebasingAndEchoScoping(): Promise<void> {
+  // R1: readDocument succeeds after a revision conflict and rebases runRevisions.
+  documentBridge.setPlainText('Draft alpha', 'r1-rebase.txt', 'system')
+  documentBridge.beginRun('r1-run', 'r1-rebase.txt')
+  const initialRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'r1-run',
+    operationId: 'r1-read-1',
+  }) as { success: boolean; content?: string; revision?: number }
+  assert.equal(initialRead.success, true)
+  assert.equal(initialRead.content, 'Draft alpha')
+  assert.equal(initialRead.revision, 0)
+
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const conflictedReplace = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'r1-run',
+    operationId: 'r1-replace-conflict',
+    search: 'alpha',
+    replace: 'beta',
+  }) as { success: boolean; revision?: number; error?: string }
+  assert.equal(conflictedReplace.success, false)
+  assert.equal(conflictedReplace.revision, 1)
+  assert.match(conflictedReplace.error ?? '', /Document revision conflict: expected 0, current 1/)
+  assert.equal(documentBridge.getState().plainText, 'Draft alpha')
+
+  const rebasedRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'r1-run',
+    operationId: 'r1-read-rebase',
+  }) as { success: boolean; content?: string; revision?: number }
+  assert.equal(rebasedRead.success, true)
+  assert.equal(rebasedRead.content, 'Draft alpha')
+  assert.equal(rebasedRead.revision, 1)
+
+  const recoveredReplace = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'r1-run',
+    operationId: 'r1-replace-recovered',
+    search: 'alpha',
+    replace: 'beta',
+  }) as { success: boolean; revision?: number }
+  assert.equal(recoveredReplace.success, true)
+  assert.equal(recoveredReplace.revision, 2)
+  assert.equal(documentBridge.getState().plainText, 'Draft beta')
+  documentBridge.endRun('r1-run')
+  documentBridge.clear()
+
+  // R2: Manual edit between beginRun and the first write triggers a revision conflict
+  // instead of silently overwriting the user's change.
+  documentBridge.setPlainText('Original typo', 'r2-latch.txt', 'system')
+  documentBridge.beginRun('r2-run', 'r2-latch.txt')
+  documentBridge.setPlainText('Original fixed', 'r2-latch.txt', 'user')
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const firstWriteConflict = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'r2-run',
+    operationId: 'r2-first-write',
+    search: 'Original',
+    replace: 'Overwritten',
+  }) as { success: boolean; revision?: number; error?: string }
+  assert.equal(firstWriteConflict.success, false)
+  assert.equal(firstWriteConflict.revision, 1)
+  assert.match(firstWriteConflict.error ?? '', /Document revision conflict: expected 0, current 1/)
+  assert.equal(documentBridge.getState().plainText, 'Original fixed')
+  documentBridge.endRun('r2-run')
+  documentBridge.clear()
+
+  // R3 (Word): Immediate (0ms) markUserEdit after a Word mutation increments revision
+  // and blocks stale subsequent agent writes.
+  const wordInserts: string[] = []
+  const wordEditor = {
+    state: {
+      doc: {
+        content: { size: 10 },
+        textContent: 'Word body',
+        descendants() {},
+      },
+      tr: {},
+    },
+    view: { dispatch() {} },
+    commands: {
+      insertContent(html: string) { wordInserts.push(html) },
+      insertContentAt(_pos: number, html: string) { wordInserts.push(html) },
+    },
+  }
+  documentBridge.setWord({ activeEditor: wordEditor } as never, 'r3-word.docx')
+  documentBridge.beginRun('r3-word-run', 'r3-word.docx')
+  const wordWrite1 = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'r3-word-run',
+    operationId: 'r3-word-op-1',
+    text: 'Agent line',
+  }) as { success: boolean; revision?: number }
+  assert.equal(wordWrite1.success, true)
+  assert.equal(wordWrite1.revision, 1)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 2)
+  const wordWrite2 = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'r3-word-run',
+    operationId: 'r3-word-op-2',
+    text: 'Stale write',
+  }) as { success: boolean; revision?: number; error?: string }
+  assert.equal(wordWrite2.success, false)
+  assert.equal(wordWrite2.revision, 2)
+  assert.match(wordWrite2.error ?? '', /Document revision conflict: expected 1, current 2/)
+  assert.equal(wordInserts.length, 1)
+  documentBridge.endRun('r3-word-run')
+  documentBridge.clear()
+
+  // R3 (PDF): Immediate (0ms) markUserEdit after a PDF mutation increments revision
+  // and blocks stale subsequent agent writes.
+  let pdfReplaceCount = 0
+  const pdfAdapter: PdfDocumentBridgeAdapter = {
+    async readDocument() {
+      return 'PDF content'
+    },
+    async replaceText(search, replace) {
+      pdfReplaceCount += 1
+      return { success: true, changed: true, replaced: 1, content: `${search}->${replace}` }
+    },
+  }
+  documentBridge.setPdfAdapter(pdfAdapter, 'r3-doc.pdf')
+  documentBridge.beginRun('r3-pdf-run', 'r3-doc.pdf')
+  const pdfWrite1 = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'r3-pdf-run',
+    operationId: 'r3-pdf-op-1',
+    search: 'old',
+    replace: 'new',
+  }) as { success: boolean; revision?: number }
+  assert.equal(pdfWrite1.success, true)
+  assert.equal(pdfWrite1.revision, 1)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 2)
+  const pdfWrite2 = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'r3-pdf-run',
+    operationId: 'r3-pdf-op-2',
+    search: 'new',
+    replace: 'stale',
+  }) as { success: boolean; revision?: number; error?: string }
+  assert.equal(pdfWrite2.success, false)
+  assert.equal(pdfWrite2.revision, 2)
+  assert.match(pdfWrite2.error ?? '', /Document revision conflict: expected 1, current 2/)
+  assert.equal(pdfReplaceCount, 1)
+  documentBridge.endRun('r3-pdf-run')
+  documentBridge.clear()
+
+  // Excel regression check: Consecutive Excel agent writes with a simulated async
+  // FortuneSheet markUserEdit() echo within 150ms succeed without false conflict,
+  // while a subsequent genuine markUserEdit() still triggers a conflict.
+  const excelData: any[][] = [[{ v: 'Header', m: 'Header' }], [{ v: 10, m: '10' }]]
+  const excelSheets = [{ id: 's1', name: 'Sheet1', status: 1, data: excelData }]
+  const mockWorkbook = {
+    getAllSheets: () => excelSheets,
+    getSheet: () => excelSheets[0],
+    getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+      const cell = excelData[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown) => {
+      while (excelData.length <= r) excelData.push([])
+      excelData[r][c] = { v, m: String(v) }
+    },
+    calculateFormula: () => {},
+  }
+  documentBridge.setExcel(mockWorkbook as never, 'r3-excel.xlsx')
+  documentBridge.beginRun('r3-excel-run', 'r3-excel.xlsx')
+  const excelWrite1 = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'r3-excel-run',
+    operationId: 'r3-excel-op-1',
+    ref: 'A2',
+    value: '20',
+  }) as { success: boolean; revision?: number }
+  assert.equal(excelWrite1.success, true)
+  assert.equal(excelWrite1.revision, 1)
+
+  // Simulated async FortuneSheet echo within 150ms is absorbed once.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const excelWrite2 = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'r3-excel-run',
+    operationId: 'r3-excel-op-2',
+    ref: 'A2',
+    value: '30',
+  }) as { success: boolean; revision?: number }
+  assert.equal(excelWrite2.success, true)
+  assert.equal(excelWrite2.revision, 2)
+
+  // First markUserEdit absorbs echo; second markUserEdit is a genuine user edit.
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 2)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 3)
+
+  const excelWriteConflict = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'r3-excel-run',
+    operationId: 'r3-excel-op-3',
+    ref: 'A2',
+    value: '40',
+  }) as { success: boolean; revision?: number; error?: string }
+  assert.equal(excelWriteConflict.success, false)
+  assert.equal(excelWriteConflict.revision, 3)
+  assert.match(excelWriteConflict.error ?? '', /Document revision conflict: expected 2, current 3/)
+  documentBridge.endRun('r3-excel-run')
+  documentBridge.clear()
+
+  const excelEditorSource = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+    'utf8',
+  )
+  assert.match(
+    excelEditorSource,
+    /if \(!contentReferencesUnchanged && !documentBridge\.isAgentMutating\(\)\) \{[\s\S]*?documentBridge\.markUserEdit\(\)/,
+    'ExcelEditor handleChange must guard markUserEdit behind !documentBridge.isAgentMutating()',
+  )
+  assert.match(
+    excelEditorSource,
+    /if \(!documentBridge\.isAgentMutating\(\)\) \{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'ExcelEditor handleInitialOperations must guard markUserEdit behind !documentBridge.isAgentMutating()',
+  )
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1532,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyRevisionLatchingRebasingAndEchoScoping()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

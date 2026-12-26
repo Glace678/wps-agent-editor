@@ -439,7 +439,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     )
     lastContentSnapshotRef.current = data
     if (suppressDirtyRef.current) return
-    if (!contentReferencesUnchanged) {
+    if (!contentReferencesUnchanged && !documentBridge.isAgentMutating()) {
       // Notify the AI document bridge of genuine user content edits so
       // concurrent agent writes detect revision conflicts on spreadsheets.
       documentBridge.markUserEdit()
@@ -458,7 +458,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       || INITIAL_CONTENT_OPS.has(op),
     )) return
 
-    documentBridge.markUserEdit()
+    if (!documentBridge.isAgentMutating()) {
+      documentBridge.markUserEdit()
+    }
     // The engine emits operations inside its state updater. Keep the close
     // probe authoritative immediately, but notify the shell after the updater
     // returns instead of updating a separate React component from render.
