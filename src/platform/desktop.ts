@@ -1,4 +1,4 @@
-import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -36,6 +36,7 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
+import { notifyFileMutated } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -363,15 +364,25 @@ const files: FilesApi = {
       DESKTOP_COMMANDS.files.rename,
       { ...accessArgs(filePath), newName },
     )
-    if (result.success) forgetFileGrant(filePath)
-    return fileMutationResult(result, 'files.rename')
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
+    const normalized = fileMutationResult(result, 'files.rename')
+    if (normalized.success && normalized.path && normalized.path !== filePath) {
+      notifyFileMutated(normalized.path)
+    }
+    return normalized
   },
   async delete(filePath) {
     const result = await invokeDesktop<FileMutationResult>(
       DESKTOP_COMMANDS.files.delete,
       accessArgs(filePath),
     )
-    if (result.success) forgetFileGrant(filePath)
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
     return fileMutationResult(result, 'files.delete')
   },
   async showInFolder(filePath) {
@@ -427,6 +438,9 @@ const files: FilesApi = {
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
+    }
+    if (value.success) {
+      notifyFileMutated(filePath)
     }
     return value as unknown as FileRevealResult
   },
@@ -828,8 +842,29 @@ const providerCore: Omit<ProvidersApi, 'auth' | 'custom'> = {
       DESKTOP_COMMANDS.providers.setBaseURL,
       { input: { providerId, baseUrl: baseURL } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
+}
+
+const providerMutationListeners = new Set<() => void>()
+
+export function onProviderCatalogMutated(listener: () => void): () => void {
+  providerMutationListeners.add(listener)
+  return () => {
+    providerMutationListeners.delete(listener)
+  }
+}
+
+function notifyProviderCatalogMutated(): void {
+  for (const listener of providerMutationListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[desktop] provider catalog mutation listener failed:', error)
+    }
+  }
 }
 
 const auth: ProvidersApi['auth'] = {
@@ -842,14 +877,18 @@ const auth: ProvidersApi['auth'] = {
       DESKTOP_COMMANDS.providers.authSet,
       { input: { providerId, apiKey } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
   async remove(providerId) {
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.providers.authRemove,
       { providerId },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
 }
 
@@ -866,6 +905,7 @@ const custom: ProvidersApi['custom'] = {
       DESKTOP_COMMANDS.providers.customSave,
       toCustomProviderSaveArgs(provider),
     )
+    notifyProviderCatalogMutated()
     return custom.list()
   },
   testConnection(baseURL, apiKey, protocol) {
@@ -879,6 +919,7 @@ const custom: ProvidersApi['custom'] = {
   },
   async delete(id) {
     await desktopTransport.invoke<boolean>(DESKTOP_COMMANDS.providers.customDelete, { id })
+    notifyProviderCatalogMutated()
     return custom.list()
   },
 }
@@ -1089,9 +1130,10 @@ const app: AppApi = {
   close: () => appVoid(DESKTOP_COMMANDS.app.close),
   confirmClose: () => appVoid(DESKTOP_COMMANDS.app.closeConfirm),
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
+  ackQuit: () => appVoid(DESKTOP_COMMANDS.app.quitAck),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
-  confirmReload: () => appVoid(DESKTOP_COMMANDS.app.reloadConfirm),
+  confirmReload: (force?: boolean) => appVoid(DESKTOP_COMMANDS.app.reloadConfirm, { force: Boolean(force) }),
   checkForUpdate: async () => {
     const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.checkForUpdate)
     if (!isRecord(value)

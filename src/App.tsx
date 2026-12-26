@@ -11,14 +11,16 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
+import { installFileSessionPersistence } from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
+import { installNativeWindowEvents } from '@/lib/window-events'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
-import { performClipboardPaste } from '@/lib/clipboard-paste'
+import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
@@ -32,18 +34,52 @@ type EditMenuAction = Extract<
 >
 type ZoomMenuAction = Extract<OfficeActionId, 'zoomIn' | 'zoomOut' | 'zoomReset'>
 
-function runEditMenuAction(
+let lastFocusedEditable: HTMLElement | null = null
+
+function isMenuFocusTarget(target: EventTarget | null): boolean {
+  return target instanceof Element
+    && Boolean(target.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+}
+
+export function rememberFocusedEditable(target: EventTarget | null): void {
+  if (isMenuFocusTarget(target)) return
+  if (target instanceof HTMLElement && isEditable(target)) {
+    lastFocusedEditable = target
+  } else {
+    lastFocusedEditable = null
+  }
+}
+
+export function restoreFocusedEditable(): HTMLElement | null {
+  const active = document.activeElement
+  if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
+    lastFocusedEditable = active
+    return active
+  }
+  if (lastFocusedEditable && lastFocusedEditable.isConnected && isEditable(lastFocusedEditable)) {
+    try {
+      lastFocusedEditable.focus({ preventScroll: true })
+    } catch {
+      lastFocusedEditable.focus()
+    }
+    return lastFocusedEditable
+  }
+  return null
+}
+
+export function runEditMenuAction(
   action: EditMenuAction,
   fallbackCommand: string,
   pasteHint?: string,
 ): void {
-  if (!invokeOfficeAction(action)) {
-    // Binary editors intentionally defer these commands to the WebView. A menu
+  const restoredTarget = restoreFocusedEditable()
+  if (!invokeOfficeAction(action, { source: 'menu', pasteHint })) {
+    // Binary editors intentionally defer keyboard chords to the WebView. A menu
     // selection needs an explicit command because no keyboard default follows.
     if (action === 'paste') {
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
-      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste')
+      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
       return
     }
     document.execCommand(fallbackCommand)
@@ -85,44 +121,24 @@ export default function App() {
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
   useEffect(() => prewarmSystemFonts(language), [language])
 
-  // Wire document.visibilitychange and idle TTL cache eviction for all registered caches.
+  // Forward native Tauri ScaleFactorChanged and Occluded events into renderer hooks.
+  useEffect(() => installNativeWindowEvents(), [])
+
+  // Wire document.visibilitychange, native occlusion, and idle TTL cache eviction.
   useEffect(() => installCacheVisibilityLifecycle(), [])
+
+  // Preserve the last focused editable element before top menu clicks steal focus.
+  useEffect(() => {
+    const handleFocusIn = (event: FocusEvent) => {
+      rememberFocusedEditable(event.target)
+    }
+    document.addEventListener('focusin', handleFocusIn, true)
+    return () => document.removeEventListener('focusin', handleFocusIn, true)
+  }, [])
 
   useEffect(() => {
     if (!isTauriAvailable()) return
-    let pending: FileSessionState | null = null
-    let saving = false
-    let scheduled = false
-
-    const flush = async () => {
-      if (saving) return
-      saving = true
-      try {
-        while (pending) {
-          const snapshot = pending
-          pending = null
-          try {
-            await desktopApi.files.saveSession(snapshot)
-          } catch (error) {
-            console.error('[file-session] Failed to persist the workspace session', error)
-          }
-        }
-      } finally {
-        saving = false
-      }
-    }
-
-    const unsubscribe = useFileSessionStore.subscribe((state) => {
-      if (!state.hydrated) return
-      pending = selectFileSession(state)
-      if (scheduled) return
-      scheduled = true
-      queueMicrotask(() => {
-        scheduled = false
-        void flush()
-      })
-    })
-    return unsubscribe
+    return installFileSessionPersistence()
   }, [])
 
   useEffect(() => {

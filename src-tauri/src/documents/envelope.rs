@@ -65,7 +65,7 @@ pub fn encode_owned<T: Serialize>(metadata: &T, mut payload: Vec<u8>) -> AppResu
             "WAE1 envelope is too large",
         )
     })?;
-    payload.reserve(header_len);
+    payload.reserve_exact(header_len);
     payload.resize(total_len, 0);
     payload.copy_within(0..payload_len, header_len);
     payload[..MAGIC.len()].copy_from_slice(MAGIC);
@@ -136,6 +136,18 @@ mod tests {
         let (decoded, payload) = decode::<Metadata>(&bytes, 4).unwrap();
         assert_eq!(decoded, metadata);
         assert_eq!(payload, [0, 1, 254, 255]);
+    }
+
+    #[test]
+    fn encode_owned_does_not_double_exact_capacity_buffer() {
+        let metadata = Metadata {
+            action: "prepare".into(),
+            index: 1,
+        };
+        let payload = vec![0xABu8; 64 * 1024];
+        assert_eq!(payload.capacity(), 64 * 1024);
+        let encoded = encode_owned(&metadata, payload).unwrap();
+        assert_eq!(encoded.capacity(), encoded.len());
     }
 
     #[test]

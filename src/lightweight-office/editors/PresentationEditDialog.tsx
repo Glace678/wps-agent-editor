@@ -1,6 +1,7 @@
 import { FileText, Pencil, X } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 export type PresentationEditDialogMode = 'text' | 'outline'
 
@@ -28,6 +29,7 @@ export function PresentationEditDialog({
   onSubmit,
 }: PresentationEditDialogProps) {
   const { t } = useTranslation()
+  const dialogRef = useModalDialog<HTMLElement>({ onClose, closeOnEsc: !busy })
   const titleInputRef = useRef<HTMLInputElement>(null)
   const bodyInputRef = useRef<HTMLTextAreaElement>(null)
 
@@ -35,14 +37,6 @@ export function PresentationEditDialog({
     if (mode === 'text') titleInputRef.current?.focus()
     else bodyInputRef.current?.focus()
   }, [mode])
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose()
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [busy, onClose])
 
   return (
     <div
@@ -54,6 +48,8 @@ export function PresentationEditDialog({
       }}
     >
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         className="presentation-edit-dialog"
         role="dialog"
         aria-modal="true"

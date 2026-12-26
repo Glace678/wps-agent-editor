@@ -12,6 +12,16 @@ export function clampCodeFontSize(value: number): number {
   return Math.min(CODE_FONT_SIZE_MAX, Math.max(CODE_FONT_SIZE_MIN, value))
 }
 
+export function computeCodeEditorFontMetrics(editorZoom: number): {
+  fontSize: number
+  lineHeight: number
+} {
+  const safeZoom = Number.isFinite(editorZoom) && editorZoom > 0 ? editorZoom : 1
+  const fontSize = clampCodeFontSize(Math.round(CODE_FONT_SIZE_DEFAULT * safeZoom))
+  const lineHeight = Math.round(fontSize * CODE_FONT_LINE_HEIGHT_RATIO)
+  return { fontSize, lineHeight }
+}
+
 export function decodeSource(bytes: Uint8Array): string {
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     return new TextDecoder('utf-8').decode(bytes.subarray(3))
