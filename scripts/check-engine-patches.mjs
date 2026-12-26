@@ -87,7 +87,11 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('buildCodePointOffsets')
+      && source.includes('KINSOKU_NO_START')
+      && source.includes('KINSOKU_NO_END')
+      && source.includes('const tokenHasCjk = hasCjkChar(word$1);'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -120,8 +124,9 @@ check(
 for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
-    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
-    `superdoc IME composition guard missing from ${chunk}`,
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
+      && source.includes('kinsoku: resolvedParagraphProperties.kinsoku,'),
+    `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
 
