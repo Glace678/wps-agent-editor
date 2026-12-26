@@ -10,6 +10,7 @@ import type {
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
@@ -58,6 +59,7 @@ interface BridgeState {
 
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
+type IdentityResetListener = () => void
 
 const state: BridgeState = {
   kind: 'none',
@@ -74,7 +76,25 @@ const state: BridgeState = {
 
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
+const identityResetListeners = new Set<IdentityResetListener>()
 const operationQueue = new LiveOperationQueue()
+
+registerCacheEvictionParticipant({
+  id: 'agentDocumentBridgeOperationQueue',
+  evictIdle: (maxAgeMs, now) => operationQueue.evictIdle(maxAgeMs, now),
+  clear: () => operationQueue.clear(),
+})
+
+function notifyIdentityResetListeners(): void {
+  for (const listener of identityResetListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[DocumentBridge] Identity-reset listener failed:', error)
+    }
+  }
+}
+
 // Run targets outlive the editor adapter. Closing or switching the editor is
 // not permission to bind a running conversation to a different document.
 interface RunTarget {
@@ -90,12 +110,14 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
     || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
   if (state.kind === kind && samePath) return
   documentGeneration += 1
+  operationQueue.clear()
   runRevisions.clear()
   suppressUserRevision = false
   state.revision = 0
   pendingAgentEcho = false
   if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
   pendingEchoTimer = null
+  notifyIdentityResetListeners()
 }
 let suppressUserRevision = false
 // One-shot absorption of the async editor update that the agent's own mutation
@@ -168,6 +190,9 @@ export const documentBridge = {
     state.workbook = null
     state.codeEditor = null
     state.pdfAdapter = null
+    state.pdfText = ''
+    state.presentationText = ''
+    state.plainText = ''
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
@@ -178,6 +203,9 @@ export const documentBridge = {
     state.superdoc = null
     state.codeEditor = null
     state.pdfAdapter = null
+    state.pdfText = ''
+    state.presentationText = ''
+    state.plainText = ''
   },
 
   setPdf(text: string, filePath: string) {
@@ -186,6 +214,8 @@ export const documentBridge = {
     state.kind = 'pdf'
     state.filePath = filePath
     state.pdfText = text
+    state.presentationText = ''
+    state.plainText = ''
     if (!sameDoc) state.pdfAdapter = null
     state.superdoc = null
     state.workbook = null
@@ -197,6 +227,8 @@ export const documentBridge = {
     state.kind = 'presentation'
     state.filePath = filePath
     state.presentationText = text
+    state.pdfText = ''
+    state.plainText = ''
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
@@ -212,9 +244,13 @@ export const documentBridge = {
     }
     const targetPath = filePath ?? state.filePath
     if (targetPath) {
+      const sameDoc = state.kind === 'pdf' && state.filePath !== null && isSamePath(state.filePath, targetPath)
       changeIdentity('pdf', targetPath)
       state.kind = 'pdf'
       state.filePath = targetPath
+      if (!sameDoc) state.pdfText = ''
+      state.presentationText = ''
+      state.plainText = ''
       state.superdoc = null
       state.workbook = null
       state.codeEditor = null
@@ -228,6 +264,8 @@ export const documentBridge = {
     state.kind = 'text'
     state.filePath = filePath
     state.plainText = text
+    state.pdfText = ''
+    state.presentationText = ''
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
@@ -250,6 +288,8 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
+    state.pdfText = ''
+    state.presentationText = ''
     state.plainText = editor.getValue()
     notifyPlainTextListeners()
   },
@@ -264,8 +304,22 @@ export const documentBridge = {
     return () => documentEventListeners.delete(listener)
   },
 
+  subscribeIdentityReset(listener: IdentityResetListener): () => void {
+    identityResetListeners.add(listener)
+    return () => identityResetListeners.delete(listener)
+  },
+
+  getOperationQueueStats() {
+    return operationQueue.getSettledStats()
+  },
+
   clear() {
+    const wasNone = state.kind === 'none' && state.filePath === null
     changeIdentity('none', null)
+    if (wasNone) {
+      operationQueue.clear()
+      notifyIdentityResetListeners()
+    }
     state.kind = 'none'
     state.filePath = null
     state.superdoc = null

@@ -6,8 +6,15 @@ import {
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
 } from '../src/lightweight-office/agent/document-bridge'
-import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
+import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  clearAllRegisteredCaches,
+  evictIdleCaches,
+  getRegisteredCacheParticipantIds,
+  registerCacheEvictionParticipant,
+} from '../src/lib/cache-lifecycle'
+import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -1276,6 +1283,235 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyByteBoundedCachesCloseEvictionAndCrossKindClears(): Promise<void> {
+  // 1. Fast byte estimator handles strings, typed arrays, and JSON objects accurately.
+  assert.equal(estimatePayloadBytes('abcd'), 8)
+  assert.equal(estimatePayloadBytes(new Uint8Array(1024)), 1024)
+  assert.ok(estimatePayloadBytes({ ok: true, content: 'x'.repeat(500) }) >= 1000)
+
+  // 2. LiveOperationQueue byte budget, maxEntryBytes skip with inFlight dedupe, evictIdle, and clear.
+  const byteQueue = new LiveOperationQueue({
+    maxSettledOperations: 10,
+    maxSettledBytes: 500,
+    maxEntryBytes: 260,
+  })
+  let execCount = 0
+  await byteQueue.enqueue({ operationId: 'b1' }, () => {
+    execCount += 1
+    return 'a'.repeat(100) // 200 bytes
+  })
+  await byteQueue.enqueue({ operationId: 'b2' }, () => {
+    execCount += 1
+    return 'b'.repeat(100) // 200 bytes -> total 400 bytes <= 500
+  })
+  assert.equal(byteQueue.getSettledStats().entries, 2)
+  assert.equal(byteQueue.getSettledStats().bytes, 400)
+
+  // Refresh b1 recency so b2 becomes the LRU victim when b3 arrives.
+  assert.equal(await byteQueue.enqueue({ operationId: 'b1' }, () => 'should-not-run'), 'a'.repeat(100))
+  await byteQueue.enqueue({ operationId: 'b3' }, () => {
+    execCount += 1
+    return 'c'.repeat(100) // 200 bytes -> evicts b2, leaves b1 + b3 (400 bytes)
+  })
+  assert.equal(byteQueue.getSettledStats().entries, 2)
+  assert.equal(byteQueue.getSettledStats().bytes, 400)
+  assert.equal(await byteQueue.enqueue({ operationId: 'b1' }, () => 're-run'), 'a'.repeat(100))
+  assert.equal(await byteQueue.enqueue({ operationId: 'b2' }, () => 'b2-re-run'), 'b2-re-run')
+
+  // Oversized payload (> maxEntryBytes) skips settled cache while keeping inFlight deduplication active.
+  let oversizedCalls = 0
+  let releaseOversized!: () => void
+  const oversizedGate = new Promise<void>((resolve) => { releaseOversized = resolve })
+  const oversizedPayload = 'Z'.repeat(200) // 400 bytes > 260 maxEntryBytes
+  const pBig1 = byteQueue.enqueue({ operationId: 'big-op' }, async () => {
+    oversizedCalls += 1
+    await oversizedGate
+    return oversizedPayload
+  })
+  const pBig2 = byteQueue.enqueue({ operationId: 'big-op' }, async () => {
+    oversizedCalls += 1
+    return 'duplicate-should-not-run'
+  })
+  assert.strictEqual(pBig1, pBig2)
+  releaseOversized()
+  const [rBig1, rBig2] = await Promise.all([pBig1, pBig2])
+  assert.equal(rBig1, oversizedPayload)
+  assert.equal(rBig2, oversizedPayload)
+  assert.equal(oversizedCalls, 1)
+
+  // Re-running big-op after settlement executes again because it was not cached.
+  const rBig3 = await byteQueue.enqueue({ operationId: 'big-op' }, () => {
+    oversizedCalls += 1
+    return oversizedPayload
+  })
+  assert.equal(rBig3, oversizedPayload)
+  assert.equal(oversizedCalls, 2)
+
+  // evictIdle removes aged entries and clear() preserves cancelledRuns.
+  byteQueue.cancelRun('keep-cancelled-run')
+  assert.equal(byteQueue.getSettledStats().entries, 3)
+  assert.equal(byteQueue.evictIdle(1_000, Date.now() + 2_000), 3)
+  assert.equal(byteQueue.getSettledStats().entries, 0)
+  assert.equal(byteQueue.getSettledStats().bytes, 0)
+  assert.equal(byteQueue.isCancelled('keep-cancelled-run'), true)
+
+  await byteQueue.enqueue({ operationId: 'clear-me' }, () => 'small')
+  assert.equal(byteQueue.getSettledStats().entries, 1)
+  byteQueue.clear()
+  assert.equal(byteQueue.getSettledStats().entries, 0)
+  assert.equal(byteQueue.getSettledStats().bytes, 0)
+  assert.equal(byteQueue.isCancelled('keep-cancelled-run'), true)
+
+  // 3. createAgentCommandHandler byte caps, oversized inFlight dedupe, evictIdle, clear, and cache-lifecycle.
+  let cmdExecCount = 0
+  let releaseCmdGate!: () => void
+  const cmdGate = new Promise<void>((resolve) => { releaseCmdGate = resolve })
+  const sentCmdResults: Array<{ requestId: string; result: unknown }> = []
+  const cmdHandler = createAgentCommandHandler({
+    maxCachedRequests: 10,
+    maxCachedBytes: 600,
+    maxEntryBytes: 350,
+    execute: async (command) => {
+      cmdExecCount += 1
+      if (command.operationId === 'cmd-big') {
+        await cmdGate
+        return { success: true, content: 'X'.repeat(300) } // > 600 bytes > 350 maxEntryBytes
+      }
+      return { success: true, content: 'Y'.repeat(80), count: cmdExecCount } // ~250 bytes
+    },
+    sendDocumentResult: async (requestId, result) => {
+      sentCmdResults.push({ requestId, result })
+    },
+  })
+
+  // Concurrent duplicate oversized request deduplicates via inFlight, then skips settled cache.
+  const cBig1 = cmdHandler({ requestId: 'req-big', command: { action: 'readDocument', operationId: 'cmd-big' } })
+  const cBig2 = cmdHandler({ requestId: 'req-big', command: { action: 'readDocument', operationId: 'cmd-big' } })
+  releaseCmdGate()
+  await Promise.all([cBig1, cBig2])
+  assert.equal(cmdExecCount, 1)
+  assert.equal(cmdHandler.getSettledStats().entries, 0)
+  assert.equal(cmdHandler.getSettledStats().bytes, 0)
+
+  // Normal-sized payloads are cached and evicted by byte budget.
+  await cmdHandler({ requestId: 'req-s1', command: { action: 'readDocument' } })
+  await cmdHandler({ requestId: 'req-s2', command: { action: 'readDocument' } })
+  assert.equal(cmdHandler.getSettledStats().entries, 2)
+  assert.ok(cmdHandler.getSettledStats().bytes <= 600)
+  await cmdHandler({ requestId: 'req-s3', command: { action: 'readDocument' } })
+  assert.ok(cmdHandler.getSettledStats().bytes <= 600)
+  assert.ok(cmdHandler.getSettledStats().entries <= 2)
+
+  // Register handler with cache-lifecycle and verify clearAllRegisteredCaches + evictIdleCaches.
+  const unregisterTestHandler = registerCacheEvictionParticipant({
+    id: 'testAgentBridgeCommandHandler',
+    evictIdle: (maxAgeMs, now) => cmdHandler.evictIdle(maxAgeMs, now),
+    clear: () => cmdHandler.clear(),
+  })
+  try {
+    assert.ok(getRegisteredCacheParticipantIds().includes('agentDocumentBridgeOperationQueue'))
+    assert.ok(evictIdleCaches(1_000, Date.now() + 2_000) >= 1)
+    assert.equal(cmdHandler.getSettledStats().entries, 0)
+
+    await cmdHandler({ requestId: 'req-s4', command: { action: 'readDocument' } })
+    documentBridge.setPlainText('Cache lifecycle doc', 'lifecycle.txt', 'system')
+    await documentBridge.execute({ action: 'readDocument', operationId: 'lifecycle-op-1' })
+    assert.equal(documentBridge.getOperationQueueStats().entries, 1)
+    assert.equal(cmdHandler.getSettledStats().entries, 1)
+
+    clearAllRegisteredCaches()
+    assert.equal(documentBridge.getOperationQueueStats().entries, 0)
+    assert.equal(documentBridge.getOperationQueueStats().bytes, 0)
+    assert.equal(cmdHandler.getSettledStats().entries, 0)
+    assert.equal(cmdHandler.getSettledStats().bytes, 0)
+  } finally {
+    unregisterTestHandler()
+    documentBridge.clear()
+  }
+
+  // 4. documentBridge.clear() and changeIdentity() evict settled queue entries while preserving run cancellation.
+  documentBridge.setPlainText('Close eviction test', 'close-a.txt', 'system')
+  documentBridge.beginRun('close-run', 'close-a.txt')
+  await documentBridge.execute({ action: 'readDocument', runId: 'close-run', operationId: 'close-op-1' })
+  assert.equal(documentBridge.getOperationQueueStats().entries, 1)
+  documentBridge.cancelRun('cancelled-across-clear')
+
+  // Switching document identity evicts settled queue entries.
+  documentBridge.setPlainText('Second doc', 'close-b.txt', 'system')
+  assert.equal(documentBridge.getOperationQueueStats().entries, 0)
+  assert.equal(documentBridge.getOperationQueueStats().bytes, 0)
+
+  await documentBridge.execute({ action: 'readDocument', operationId: 'close-op-2' })
+  assert.equal(documentBridge.getOperationQueueStats().entries, 1)
+
+  // Closing document evicts settled queue entries but preserves runTargets & cancelledRuns.
+  documentBridge.clear()
+  assert.equal(documentBridge.getOperationQueueStats().entries, 0)
+  assert.equal(documentBridge.getOperationQueueStats().bytes, 0)
+  const staleRes = await documentBridge.execute({ action: 'readDocument', runId: 'close-run' }) as {
+    success: boolean
+    stale?: boolean
+    error?: string
+  }
+  assert.equal(staleRes.success, false)
+  assert.equal(staleRes.stale, true)
+  assert.equal(staleRes.error, 'STALE_DOCUMENT_TARGET')
+  await assert.rejects(
+    documentBridge.execute({ action: 'readDocument', runId: 'cancelled-across-clear' }),
+    /AGENT_RUN_CANCELLED/,
+  )
+  documentBridge.endRun('close-run')
+  documentBridge.clear()
+
+  // 5. Cross-kind setters clear inactive sibling text buffers (presentationText, pdfText, plainText).
+  const bigSlideText = 'S'.repeat(1024)
+  documentBridge.setPresentation(bigSlideText, 'slides.pptx')
+  assert.equal(documentBridge.getState().presentationText, bigSlideText)
+  assert.equal(documentBridge.getState().pdfText, '')
+  assert.equal(documentBridge.getState().plainText, '')
+
+  documentBridge.setWord(null, 'report.docx')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(documentBridge.getState().pdfText, '')
+  assert.equal(documentBridge.getState().plainText, '')
+
+  documentBridge.setPdf('PDF content', 'doc.pdf')
+  assert.equal(documentBridge.getState().pdfText, 'PDF content')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(documentBridge.getState().plainText, '')
+
+  documentBridge.setExcel(null, 'sheet.xlsx')
+  assert.equal(documentBridge.getState().pdfText, '')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(documentBridge.getState().plainText, '')
+
+  documentBridge.setPlainText('Plain text buffer', 'notes.txt', 'system')
+  assert.equal(documentBridge.getState().plainText, 'Plain text buffer')
+  documentBridge.setPdfAdapter({ readDocument: async () => 'Page 1' }, 'other.pdf')
+  assert.equal(documentBridge.getState().plainText, '')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(documentBridge.getState().pdfText, '')
+
+  documentBridge.setPresentation('Deck 2', 'deck2.pptx')
+  const codeMock = createMultilineCodeAdapter('const x = 1')
+  documentBridge.setCodeEditor(codeMock.adapter, 'app.ts')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(documentBridge.getState().pdfText, '')
+  assert.equal(documentBridge.getState().plainText, 'const x = 1')
+  documentBridge.clear()
+
+  // 6. Tier-scaled budget sanity & useAgentBridge lifecycle source guard.
+  assert.ok(AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.low.maxBytes < AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.medium.maxBytes)
+  assert.ok(AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.medium.maxBytes < AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.high.maxBytes)
+  const useAgentBridgeSrc = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/agent/useAgentBridge.ts'),
+    'utf8',
+  )
+  assert.match(useAgentBridgeSrc, /registerCacheEvictionParticipant/)
+  assert.match(useAgentBridgeSrc, /unregisterCache\(\)/)
+  assert.match(useAgentBridgeSrc, /subscribeIdentityReset/)
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1523,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyByteBoundedCachesCloseEvictionAndCrossKindClears()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
