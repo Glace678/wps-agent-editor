@@ -256,6 +256,7 @@ pub(super) async fn send_provider_payload(
             crate::error::codes::PROVIDER_HTTP_ERROR,
             format!("Provider returned HTTP {status}: {detail}"),
         )
+        .with_retryable(is_transient_status(status))
         .with_details(json!({ "status": status.as_u16() })));
     }
     if response

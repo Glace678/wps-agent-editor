@@ -291,6 +291,14 @@ impl ProviderStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_for_test(app_data_dir: PathBuf) -> AppResult<Self> {
+        Self::new_with_credentials(
+            app_data_dir,
+            Arc::new(tests::MemoryCredentialBackend::new()),
+        )
+    }
+
+    #[cfg(test)]
     fn new_with_credentials(
         app_data_dir: PathBuf,
         credentials: Arc<dyn CredentialBackend>,
@@ -956,13 +964,13 @@ mod tests {
 
     type GetHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-    struct MemoryCredentialBackend {
+    pub(super) struct MemoryCredentialBackend {
         secrets: RwLock<HashMap<String, String>>,
         get_hook: RwLock<Option<GetHook>>,
     }
 
     impl MemoryCredentialBackend {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 secrets: RwLock::new(HashMap::new()),
                 get_hook: RwLock::new(None),

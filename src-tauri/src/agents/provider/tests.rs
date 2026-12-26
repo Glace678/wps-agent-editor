@@ -1297,3 +1297,412 @@ fn reasoning_dialects_emit_protocol_valid_payloads() {
     assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
     assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
 }
+
+#[tokio::test]
+async fn permanent_4xx_statuses_are_non_retryable_while_429_and_502_stay_retryable() {
+    let client = reqwest::Client::new();
+
+    for (status, reason) in [
+        (400u16, "Bad Request"),
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+        (404, "Not Found"),
+        (422, "Unprocessable Entity"),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let body = r#"{"error":{"message":"permanent client failure"}}"#;
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("permanent 4xx should return an error");
+        handle.join().unwrap();
+        assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+        assert!(
+            !error.retryable,
+            "expected HTTP {status} to be non-retryable"
+        );
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_u64),
+            Some(u64::from(status))
+        );
+    }
+
+    for (status, reason) in [(429u16, "Too Many Requests"), (502, "Bad Gateway")] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let body = r#"{"error":{"message":"transient upstream failure"}}"#;
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+            }
+        });
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("transient status should return an error after retries");
+        handle.join().unwrap();
+        assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+        assert!(error.retryable, "expected HTTP {status} to stay retryable");
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_u64),
+            Some(u64::from(status))
+        );
+    }
+}
+
+#[test]
+fn parse_anthropic_events_reports_stop_reasons_and_thinking_without_leaking_thoughts() {
+    let secret = "TOP_SECRET_INTERNAL_THINKING";
+    let exhausted = parse_anthropic_events(vec![
+        (
+            "content_block_start".to_owned(),
+            json!({
+                "type": "content_block_start",
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+        ),
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "thinking_delta", "thinking": secret }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "max_tokens" }
+            }),
+        ),
+    ])
+    .unwrap_err();
+    assert_eq!(exhausted.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(exhausted.message.contains("max_tokens"));
+    assert!(exhausted.message.contains("thinking"));
+    assert!(!exhausted.message.contains(secret));
+
+    let redacted_exhausted = parse_anthropic_events(vec![
+        (
+            "content_block_start".to_owned(),
+            json!({
+                "type": "content_block_start",
+                "content_block": { "type": "redacted_thinking", "data": "opaque" }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "max_tokens" }
+            }),
+        ),
+    ])
+    .unwrap_err();
+    assert_eq!(redacted_exhausted.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(redacted_exhausted.message.contains("max_tokens"));
+    assert!(redacted_exhausted.message.contains("thinking"));
+
+    let refusal = parse_anthropic_events(vec![(
+        "message_delta".to_owned(),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "refusal" }
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(refusal.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(refusal.message.contains("refusal"));
+
+    let other_reason = parse_anthropic_events(vec![(
+        "message_delta".to_owned(),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" }
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(other_reason.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(other_reason.message.contains("stop_reason: end_turn"));
+
+    let thinking_only = parse_anthropic_events(vec![(
+        "content_block_delta".to_owned(),
+        json!({
+            "type": "content_block_delta",
+            "delta": { "type": "thinking_delta", "thinking": secret }
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(thinking_only.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(thinking_only.message.contains("thinking"));
+    assert!(!thinking_only.message.contains(secret));
+
+    let missing_reason = parse_anthropic_events(vec![]).unwrap_err();
+    assert_eq!(missing_reason.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert_eq!(
+        missing_reason.message,
+        "Anthropic SSE response did not contain assistant text"
+    );
+}
+
+#[test]
+fn parse_google_events_reports_finish_reasons_block_reasons_and_thoughts() {
+    let secret = "TOP_SECRET_GEMINI_THOUGHT";
+    let blocked = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "promptFeedback": { "blockReason": "SAFETY" }
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(blocked.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(blocked.message.contains("blockReason: SAFETY"));
+
+    let exhausted_with_part = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "candidates": [{
+                "content": { "parts": [{ "thought": true, "text": secret }] },
+                "finishReason": "MAX_TOKENS"
+            }]
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(exhausted_with_part.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(exhausted_with_part.message.contains("MAX_TOKENS"));
+    assert!(exhausted_with_part.message.contains("thinking"));
+    assert!(!exhausted_with_part.message.contains(secret));
+
+    let exhausted_with_tokens = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "candidates": [{ "finishReason": "MAX_TOKENS" }],
+            "usageMetadata": { "thoughtsTokenCount": 512 }
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(exhausted_with_tokens.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(exhausted_with_tokens.message.contains("MAX_TOKENS"));
+    assert!(exhausted_with_tokens.message.contains("thinking"));
+
+    let safety = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "candidates": [{ "finishReason": "SAFETY" }]
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(safety.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(safety.message.contains("finishReason: SAFETY"));
+
+    let max_tokens_no_thoughts = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "candidates": [{ "finishReason": "MAX_TOKENS" }]
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(
+        max_tokens_no_thoughts.code,
+        codes::INVALID_PROVIDER_RESPONSE
+    );
+    assert!(max_tokens_no_thoughts
+        .message
+        .contains("finishReason: MAX_TOKENS"));
+    assert!(!max_tokens_no_thoughts.message.contains("thinking"));
+
+    let thought_only = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "candidates": [{
+                "content": { "parts": [{ "thought": true, "text": secret }] },
+                "finishReason": "STOP"
+            }]
+        }),
+    )])
+    .unwrap_err();
+    assert_eq!(thought_only.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(thought_only.message.contains("thought"));
+    assert!(thought_only.message.contains("STOP"));
+    assert!(!thought_only.message.contains(secret));
+
+    let missing_reason = parse_google_events(vec![]).unwrap_err();
+    assert_eq!(missing_reason.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert_eq!(
+        missing_reason.message,
+        "Google SSE response did not contain assistant text"
+    );
+}
+
+#[tokio::test]
+async fn complete_anthropic_and_google_json_empty_responses_report_reasons_without_leaks() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap();
+    store.set_api_key("anthropic", "test-key").await.unwrap();
+    store.set_api_key("google", "test-key").await.unwrap();
+    let cancellation = CancellationToken::new();
+    let context = CompletionContext {
+        conversation_id: "conv",
+        cancellation: &cancellation,
+        on_delta: None,
+    };
+    let messages = vec![ProviderMessage::new("user", "hi")];
+
+    let anthropic_cases: &[(&str, &str, Option<&str>)] = &[
+        (
+            r#"{"content":[{"type":"thinking","thinking":"SECRET_ANTHROPIC_THOUGHT"}],"stop_reason":"max_tokens"}"#,
+            "max_tokens",
+            Some("SECRET_ANTHROPIC_THOUGHT"),
+        ),
+        (r#"{"content":[],"stop_reason":"refusal"}"#, "refusal", None),
+        (
+            r#"{"content":[]}"#,
+            "Anthropic response did not contain assistant text",
+            None,
+        ),
+    ];
+
+    for (body, expected_substring, forbidden_substring) in anthropic_cases {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = (*body).to_owned();
+        let handle = std::thread::spawn(move || {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+        let provider = ResolvedProvider {
+            id: "anthropic".to_owned(),
+            api: format!("http://{address}"),
+            protocol: ProviderProtocol::Anthropic,
+            is_local: false,
+        };
+        let error = complete_anthropic(
+            &store,
+            &provider,
+            "claude-sonnet-4-6",
+            &None,
+            &messages,
+            &context,
+        )
+        .await
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, codes::INVALID_PROVIDER_RESPONSE);
+        assert!(
+            error.message.contains(expected_substring),
+            "expected `{expected_substring}` in `{}`",
+            error.message
+        );
+        if let Some(secret) = forbidden_substring {
+            assert!(!error.message.contains(secret));
+        }
+    }
+
+    let google_cases: &[(&str, &str, Option<&str>)] = &[
+        (
+            r#"{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#,
+            "blockReason: PROHIBITED_CONTENT",
+            None,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"SECRET_GOOGLE_THOUGHT"}]},"finishReason":"MAX_TOKENS"}]}"#,
+            "MAX_TOKENS",
+            Some("SECRET_GOOGLE_THOUGHT"),
+        ),
+        (
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+            "finishReason: SAFETY",
+            None,
+        ),
+        (
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"SECRET_GOOGLE_THOUGHT"}]}}]}"#,
+            "thought",
+            Some("SECRET_GOOGLE_THOUGHT"),
+        ),
+        (
+            r#"{"candidates":[]}"#,
+            "Google response did not contain assistant text",
+            None,
+        ),
+    ];
+
+    for (body, expected_substring, forbidden_substring) in google_cases {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = (*body).to_owned();
+        let handle = std::thread::spawn(move || {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+        let provider = ResolvedProvider {
+            id: "google".to_owned(),
+            api: format!("http://{address}"),
+            protocol: ProviderProtocol::Google,
+            is_local: false,
+        };
+        let error = complete_google(
+            &store,
+            &provider,
+            "gemini-2.5-pro",
+            &None,
+            &messages,
+            &context,
+        )
+        .await
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, codes::INVALID_PROVIDER_RESPONSE);
+        assert!(
+            error.message.contains(expected_substring),
+            "expected `{expected_substring}` in `{}`",
+            error.message
+        );
+        if let Some(secret) = forbidden_substring {
+            assert!(!error.message.contains(secret));
+        }
+    }
+}

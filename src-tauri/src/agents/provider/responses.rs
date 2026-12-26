@@ -93,11 +93,93 @@ pub(super) fn parse_openai_events(
     Ok((text, (!reasoning.is_empty()).then_some(reasoning), usage))
 }
 
+pub(super) fn anthropic_has_thinking_blocks(value: &Value) -> bool {
+    value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        })
+}
+
+pub(super) fn anthropic_empty_response_error(
+    stop_reason: Option<&str>,
+    saw_thinking: bool,
+    is_sse: bool,
+) -> AppError {
+    let prefix = if is_sse {
+        "Anthropic SSE response"
+    } else {
+        "Anthropic response"
+    };
+    let message = match stop_reason {
+        Some("max_tokens") if saw_thinking => {
+            "Anthropic model exhausted its output token limit while thinking (stop_reason: max_tokens) and produced no final answer; try lowering reasoning effort or budget".to_owned()
+        }
+        Some("refusal") => {
+            format!("{prefix} was refused by the model (stop_reason: refusal)")
+        }
+        Some(reason) => {
+            format!("{prefix} did not contain assistant text (stop_reason: {reason})")
+        }
+        None if saw_thinking => {
+            format!("{prefix} contained only thinking blocks and no assistant text; try lowering reasoning effort or budget")
+        }
+        None => format!("{prefix} did not contain assistant text"),
+    };
+    AppError::new(crate::error::codes::INVALID_PROVIDER_RESPONSE, message)
+}
+
+pub(super) fn google_has_thought_parts(value: &Value) -> bool {
+    value["candidates"]
+        .as_array()
+        .and_then(|candidates| candidates.first())
+        .and_then(|candidate| candidate["content"]["parts"].as_array())
+        .into_iter()
+        .flatten()
+        .any(|part| part.get("thought").and_then(Value::as_bool) == Some(true))
+}
+
+pub(super) fn google_empty_response_error(
+    finish_reason: Option<&str>,
+    block_reason: Option<&str>,
+    saw_thought: bool,
+    is_sse: bool,
+) -> AppError {
+    let prefix = if is_sse {
+        "Google SSE response"
+    } else {
+        "Google response"
+    };
+    let message = if let Some(reason) = block_reason {
+        format!("{prefix} was blocked before generating text (blockReason: {reason})")
+    } else if finish_reason == Some("MAX_TOKENS") && saw_thought {
+        "Google model exhausted its output token limit while thinking (finishReason: MAX_TOKENS) and produced no final answer; try lowering reasoning effort or budget".to_owned()
+    } else if let Some(reason) = finish_reason {
+        if saw_thought && reason == "STOP" {
+            format!("{prefix} contained only internal thought parts and no assistant text (finishReason: {reason}); try lowering reasoning effort or budget")
+        } else {
+            format!("{prefix} did not contain assistant text (finishReason: {reason})")
+        }
+    } else if saw_thought {
+        format!("{prefix} contained only internal thought parts and no assistant text; try lowering reasoning effort or budget")
+    } else {
+        format!("{prefix} did not contain assistant text")
+    };
+    AppError::new(crate::error::codes::INVALID_PROVIDER_RESPONSE, message)
+}
+
 pub(super) fn parse_anthropic_events(
     events: Vec<(String, Value)>,
 ) -> AppResult<(String, AgentCacheUsage)> {
     let mut text = String::new();
     let mut uncached_input = 0u64;
+    let mut stop_reason: Option<String> = None;
+    let mut saw_thinking = false;
     let mut usage = AgentCacheUsage {
         requests: 1,
         ..AgentCacheUsage::default()
@@ -110,27 +192,44 @@ pub(super) fn parse_anthropic_events(
             .unwrap_or(&event_name);
         match event_type {
             "content_block_start" => {
-                if value.pointer("/content_block/type").and_then(Value::as_str) == Some("text") {
-                    if let Some(delta) =
-                        value.pointer("/content_block/text").and_then(Value::as_str)
-                    {
-                        text.push_str(delta);
+                match value.pointer("/content_block/type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(delta) =
+                            value.pointer("/content_block/text").and_then(Value::as_str)
+                        {
+                            text.push_str(delta);
+                        }
                     }
+                    Some("thinking" | "redacted_thinking") => {
+                        saw_thinking = true;
+                    }
+                    _ => {}
                 }
             }
-            "content_block_delta" => {
-                if value.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
+            "content_block_delta" => match value.pointer("/delta/type").and_then(Value::as_str) {
+                Some("text_delta") => {
                     if let Some(delta) = value.pointer("/delta/text").and_then(Value::as_str) {
                         text.push_str(delta);
                     }
                 }
-            }
+                Some("thinking_delta") => {
+                    saw_thinking = true;
+                }
+                _ => {}
+            },
             "message_start" => {
                 if let Some(reported) = value.pointer("/message/usage") {
                     merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
             }
             "message_delta" => {
+                if let Some(reason) = value
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    stop_reason = Some(reason.to_owned());
+                }
                 if let Some(reported) = value.get("usage") {
                     merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
@@ -140,9 +239,10 @@ pub(super) fn parse_anthropic_events(
         validate_response_text(&text)?;
     }
     if text.is_empty() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_PROVIDER_RESPONSE,
-            "Anthropic SSE response did not contain assistant text",
+        return Err(anthropic_empty_response_error(
+            stop_reason.as_deref(),
+            saw_thinking,
+            true,
         ));
     }
     usage.refresh_hit_rate();
@@ -153,22 +253,45 @@ pub(super) fn parse_google_events(
     events: Vec<(String, Value)>,
 ) -> AppResult<(String, AgentCacheUsage)> {
     let mut text = String::new();
+    let mut finish_reason: Option<String> = None;
+    let mut block_reason: Option<String> = None;
+    let mut saw_thought_parts = false;
     let mut usage = AgentCacheUsage {
         requests: 1,
         ..AgentCacheUsage::default()
     };
     for (_, value) in events {
         check_provider_error(&value)?;
+        if google_has_thought_parts(&value) {
+            saw_thought_parts = true;
+        }
         text.push_str(&google_text(&value));
+        if let Some(reason) = value
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            finish_reason = Some(reason.to_owned());
+        }
+        if let Some(reason) = value
+            .pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            block_reason = Some(reason.to_owned());
+        }
         if let Some(reported) = value.get("usageMetadata") {
             merge_google_stream_usage(&mut usage, reported);
         }
         validate_response_text(&text)?;
     }
     if text.is_empty() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_PROVIDER_RESPONSE,
-            "Google SSE response did not contain assistant text",
+        let saw_thought = saw_thought_parts || usage.reasoning_tokens > 0;
+        return Err(google_empty_response_error(
+            finish_reason.as_deref(),
+            block_reason.as_deref(),
+            saw_thought,
+            true,
         ));
     }
     Ok((text, usage))
