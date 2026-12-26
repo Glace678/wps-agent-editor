@@ -24,9 +24,10 @@ import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { editApprovalGate } from '@/lightweight-office/agent/edit-approval-gate'
 import { useAgentStore } from '@/stores/agent.store'
 import {
-  buildCollaborationTranscript,
+  createCollaborationTranscriptBuilder,
   isSystemLineKey,
   summarizeCollaborationCacheUsage,
+  type CollaborationTranscriptBuilder,
   type SystemTranscriptItem,
 } from '@/lib/collaboration-transcript'
 import { modelDisplayName, type AgentIdentity } from '@/lib/agent-model'
@@ -299,8 +300,13 @@ export function CollaborationChat({
     documentBridge.locate(target)
   }, [])
 
+  const transcriptBuilderRef = useRef<CollaborationTranscriptBuilder | null>(null)
+  if (!transcriptBuilderRef.current) {
+    transcriptBuilderRef.current = createCollaborationTranscriptBuilder()
+  }
+
   const items = useMemo(
-    () => buildCollaborationTranscript(events, agents, mode),
+    () => transcriptBuilderRef.current!.update(events, agents, mode),
     [events, agents, mode],
   )
 
@@ -316,7 +322,10 @@ export function CollaborationChat({
     t('agentUi.cacheRate', {
       rate: cacheRateLabel,
       read: cacheSummary.cacheReadTokens,
-      total: cacheSummary.cacheReadTokens + cacheSummary.cacheMissTokens,
+      total:
+        cacheSummary.cacheReadTokens
+        + cacheSummary.cacheMissTokens
+        + cacheSummary.cacheWriteTokens,
     }),
     cacheSummary.reasoningTokens > 0
       ? t('agentUi.reasoningTokens', { count: cacheSummary.reasoningTokens })

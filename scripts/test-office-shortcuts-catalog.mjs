@@ -129,6 +129,50 @@ test('resolveActionFromEvent maps chords via shared catalog (context filter only
   assert.equal(boldWord?.actionId, 'bold')
 })
 
+test('Word alignment shortcuts match SuperDoc defaults and do not collide with Ctrl+R reload', () => {
+  const map = getDefaultActionChordMap()
+  assert.equal(map.alignLeft, 'Ctrl+Shift+L')
+  assert.equal(map.alignCenter, 'Ctrl+Shift+E')
+  assert.equal(map.alignRight, 'Ctrl+Shift+R')
+  assert.equal(map.alignJustify, 'Ctrl+Shift+J')
+
+  const ctrlR = resolveActionFromEvent(keyEvent({ key: 'r', ctrlKey: true }), {
+    context: 'word',
+  })
+  assert.equal(ctrlR, null, 'Ctrl+R must remain free for View -> Reload')
+
+  const ctrlShiftR = resolveActionFromEvent(
+    keyEvent({ key: 'r', ctrlKey: true, shiftKey: true }),
+    { context: 'word' },
+  )
+  assert.equal(ctrlShiftR?.actionId, 'alignRight')
+})
+
+test('Word context excludes unsupported dialogs (goTo, fontDialog, spellCheck)', () => {
+  const ctrlG = resolveActionFromEvent(keyEvent({ key: 'g', ctrlKey: true }), {
+    context: 'word',
+  })
+  assert.equal(ctrlG, null, 'Ctrl+G (goTo) should not be advertised for Word')
+
+  const ctrlGText = resolveActionFromEvent(keyEvent({ key: 'g', ctrlKey: true }), {
+    context: 'text',
+  })
+  assert.equal(ctrlGText?.actionId, 'goTo', 'Ctrl+G (goTo) must still work in text editor')
+
+  const ctrlD = resolveActionFromEvent(keyEvent({ key: 'd', ctrlKey: true }), {
+    context: 'word',
+  })
+  assert.equal(ctrlD, null, 'Ctrl+D (fontDialog) should not be advertised for Word')
+
+  const ctrlDText = resolveActionFromEvent(keyEvent({ key: 'd', ctrlKey: true }), {
+    context: 'text',
+  })
+  assert.equal(ctrlDText?.actionId, 'fontDialog', 'Ctrl+D (fontDialog) must still work in text editor')
+
+  const f7 = resolveActionFromEvent(keyEvent({ key: 'F7' }), { context: 'word' })
+  assert.equal(f7, null, 'F7 (spellCheck) should not be advertised when unsupported')
+})
+
 test('parseChord understands Office chord strings', () => {
   assert.deepEqual(parseChord('Ctrl+Shift+S'), {
     ctrl: true,

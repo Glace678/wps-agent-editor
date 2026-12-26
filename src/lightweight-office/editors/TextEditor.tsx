@@ -7,10 +7,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
+import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
-import { readFileBuffer } from '../utils/file-io'
+import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
+import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
@@ -27,6 +29,7 @@ import { isSafeNotepadLink } from './text-editor/escape'
 import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
 import { fontStretchValue } from './text-editor/format'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
+import { convertClipboardPayloadToMarkdown, spliceMarkdownPaste } from './text-editor/clipboard-paste'
 import { elementForNode, rangeInsideRoot } from './text-editor/preview-dom'
 import { expandPrintTemplate } from './text-editor/print'
 import { NOTEPAD_FONT_POINT_TO_PIXEL } from './text-editor/zoom'
@@ -52,7 +55,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
   /** When embedded under the shell tab strip, tab shortcuts operate on outer document tabs. */
@@ -75,7 +78,12 @@ interface TextTab {
   selection: SelectionRange
   history: NotepadHistorySnapshot
   dirty: boolean
+  baselineStat: FileBaselineStat | null
 }
+
+type PendingSavePrompt =
+  | { action: 'close'; tab: TextTab }
+  | { action: 'new-draft'; tab: TextTab; kind: 'plain' | 'markdown' }
 
 // 「搜索选中内容」与「帮助」外链：抽为顶部具名常量，避免散落在组件体内。
 const BING_SEARCH_URL = 'https://www.bing.com/search?q='
@@ -142,14 +150,16 @@ export function TextEditor({
     'theme' | 'font' | 'startup' | 'spelling' | undefined
   >(undefined)
   const [selection, setSelection] = useState<SelectionRange>({ start: 0, end: 0 })
+  const [hasPreviewSelection, setHasPreviewSelection] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
   const [saveIssue, setSaveIssue] = useState<{ document: string; message: string } | null>(null)
+  const [clipboardIssue, setClipboardIssue] = useState<string | null>(null)
   const [tabs, setTabs] = useState<TextTab[]>([])
 
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
-  const [savePromptTab, setSavePromptTab] = useState<TextTab | null>(null)
+  const [savePrompt, setSavePrompt] = useState<PendingSavePrompt | null>(null)
 
   const { statusBar, toggleStatusBar, allowsSpellCheck, settings: preferences } = useNotepadPreferences()
   const { formattingEnabled, recentFilesEnabled, openFileBehavior, wordWrap, autoCorrect } = preferences
@@ -268,6 +278,7 @@ export function TextEditor({
     name: string,
     nextEncoding: TextEncoding,
     nextEnding: LineEnding,
+    baselineStat: FileBaselineStat | null = null,
   ) => {
     const tab: TextTab = {
       id: activeTabIdRef.current,
@@ -280,6 +291,7 @@ export function TextEditor({
       selection: { start: 0, end: 0 },
       history: initialNotepadHistory(value),
       dirty: false,
+      baselineStat,
     }
     const exists = tabsRef.current.some((candidate) => candidate.id === tab.id)
     replaceTabs(exists
@@ -325,6 +337,8 @@ export function TextEditor({
     selectionRef.current = { ...tab.selection }
     history.restore(tab.history)
     previewSelectionRef.current = null
+    setHasPreviewSelection(false)
+    setClipboardIssue(null)
     pendingTableInsertionRef.current = null
     pendingPlainFormatRef.current = null
     keepPlainFormattedRef.current = false
@@ -380,8 +394,46 @@ export function TextEditor({
     applyText(value, cursor, cursor, true, false)
   }), [applyText])
 
+  useEffect(() => documentBridge.setPlainTextLocator((target) => {
+    const content = textRef.current
+    if (target.search) {
+      let idx = content.indexOf(target.search)
+      if (idx < 0) {
+        idx = content.toLowerCase().indexOf(target.search.toLowerCase())
+      }
+      if (idx >= 0) {
+        focusSelection(idx, idx + target.search.length)
+        return true
+      }
+    }
+    if (typeof target.line === 'number' && Number.isFinite(target.line)) {
+      const targetLine = Math.max(1, Math.floor(target.line))
+      const targetCol = typeof target.column === 'number' && Number.isFinite(target.column)
+        ? Math.max(1, Math.floor(target.column))
+        : 1
+      const lines = content.split('\n')
+      let offset = 0
+      const clampedLine = Math.min(targetLine, Math.max(1, lines.length))
+      for (let i = 0; i < clampedLine - 1; i += 1) {
+        offset += lines[i]!.length + 1
+      }
+      const colOffset = Math.min(targetCol - 1, lines[clampedLine - 1]?.length ?? 0)
+      const pos = Math.min(content.length, offset + colOffset)
+      focusSelection(pos, pos)
+      return true
+    }
+    return false
+  }), [focusSelection])
+
   const resetDocument = useCallback(
-    (value: string, path: string | null, name: string, nextEncoding: TextEncoding, nextEnding: LineEnding) => {
+    (
+      value: string,
+      path: string | null,
+      name: string,
+      nextEncoding: TextEncoding,
+      nextEnding: LineEnding,
+      baselineStat: FileBaselineStat | null = null,
+    ) => {
       textRef.current = value
       savedTextRef.current = value
       currentPathRef.current = path
@@ -392,6 +444,8 @@ export function TextEditor({
       selectionRef.current = { start: 0, end: 0 }
       history.reset(value)
       previewSelectionRef.current = null
+      setHasPreviewSelection(false)
+      setClipboardIssue(null)
       pendingTableInsertionRef.current = null
       pendingPlainFormatRef.current = null
       keepPlainFormattedRef.current = false
@@ -406,7 +460,7 @@ export function TextEditor({
       setIsDirty(false)
       syncHistoryState()
       documentBridge.setPlainText(value, path || 'Untitled.txt', 'system')
-      registerLoadedTab(value, path, name, nextEncoding, nextEnding)
+      registerLoadedTab(value, path, name, nextEncoding, nextEnding, baselineStat)
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
   )
@@ -434,7 +488,56 @@ export function TextEditor({
         const requested = tabsRef.current.find((tab) => tab.id === tabId)
         if (!requested) return false
         let target = requested.path
-        if (saveAs || !target) {
+        let needsSaveAs = saveAs || !target
+
+        if (!needsSaveAs && target) {
+          const decision = await checkSaveConflict({
+            filePath: target,
+            baseline: requested.baselineStat,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => window.confirm(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
+          if (!afterCheck || afterCheck.path !== requested.path) return false
+          if (decision === 'reload') {
+            invalidatePreparedFileCache(target)
+            const [reloadedStat, buffer] = await Promise.all([
+              readFileBaselineStat(target, (path) => desktopApi.files.stat(path)),
+              readFileBuffer(target),
+            ])
+            const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
+            if (!latestAfterReload || latestAfterReload.path !== requested.path) return false
+            const decoded = decodeTextFile(buffer)
+            const name = baseName(target)
+            if (activeTabIdRef.current === tabId) {
+              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat)
+              onSaveSuccess()
+            } else {
+              replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+                ? {
+                    ...tab,
+                    path: target,
+                    name,
+                    text: decoded.text,
+                    savedText: decoded.text,
+                    encoding: decoded.encoding,
+                    lineEnding: decoded.lineEnding,
+                    selection: { start: 0, end: 0 },
+                    history: initialNotepadHistory(decoded.text),
+                    dirty: false,
+                    baselineStat: reloadedStat,
+                  }
+                : tab))
+            }
+            return true
+          }
+          if (decision === 'save-as') {
+            needsSaveAs = true
+          }
+        }
+
+        if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
           target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
@@ -449,6 +552,8 @@ export function TextEditor({
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
         await desktopApi.documents.saveText(target, applyLineEnding(value, targetLineEnding), targetEncoding)
+        invalidatePreparedFileCache(target)
+        const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
         if (!latest || latest.path !== requested.path) return false
@@ -456,7 +561,16 @@ export function TextEditor({
         const dirty = (stillActive ? textRef.current : latest.text) !== value
         const name = baseName(target)
         replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
-          ? { ...tab, path: target, name, savedText: value, encoding: targetEncoding, lineEnding: targetLineEnding, dirty }
+          ? {
+              ...tab,
+              path: target,
+              name,
+              savedText: value,
+              encoding: targetEncoding,
+              lineEnding: targetLineEnding,
+              dirty,
+              baselineStat: nextBaseline,
+            }
           : tab))
         if (!stillActive) return !dirty
 
@@ -478,7 +592,7 @@ export function TextEditor({
             commitDocumentNavigation(target, name)
           } else {
             pendingDirtyPathRef.current = null
-            onSaveSuccess()
+            onSaveSuccess(target)
             setCurrentFile(target, name)
           }
         } else if (dirty) {
@@ -497,7 +611,7 @@ export function TextEditor({
       saveChainRef.current = result
       return result
     },
-    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, setCurrentFile, setIsDirty],
+    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, resetDocument, setCurrentFile, setIsDirty, t],
   )
 
   const saveAllDocuments = useCallback(async () => {
@@ -531,6 +645,8 @@ export function TextEditor({
 
   useEffect(() => {
     setSaveIssue(null)
+    setClipboardIssue(null)
+    setSavePrompt(null)
     if (tableHistoryTimerRef.current) {
       clearTimeout(tableHistoryTimerRef.current)
       tableHistoryTimerRef.current = null
@@ -597,11 +713,14 @@ export function TextEditor({
 
     async function load() {
       try {
-        const buffer = await readFileBuffer(filePath)
+        const [openStat, buffer] = await Promise.all([
+          readFileBaselineStat(filePath, (path) => desktopApi.files.stat(path)),
+          readFileBuffer(filePath),
+        ])
         if (cancelled) return
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
-        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding)
+        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
         try {
           localStorage.setItem('notepad-last-file', filePath)
         } catch {
@@ -656,16 +775,18 @@ export function TextEditor({
     const range = domSelection.getRangeAt(0)
     if (!rangeInsideRoot(root, range)) return
     previewSelectionRef.current = range.cloneRange()
-  }, [])
+    setHasPreviewSelection(!range.collapsed && range.toString().length > 0)
+  }, [previewRef, previewSelectionRef])
 
   useEffect(() => {
     if (markdownView !== 'formatted') {
       previewSelectionRef.current = null
+      setHasPreviewSelection(false)
       return
     }
     document.addEventListener('selectionchange', capturePreviewSelection)
     return () => document.removeEventListener('selectionchange', capturePreviewSelection)
-  }, [capturePreviewSelection, markdownView])
+  }, [capturePreviewSelection, markdownView, previewSelectionRef])
 
   const replaceSelection = useCallback(
     (replacement: string, selectReplacement = false) => {
@@ -705,26 +826,56 @@ export function TextEditor({
   const undo = useCallback(() => visitHistory(-1), [visitHistory])
   const redo = useCallback(() => visitHistory(1), [visitHistory])
 
-  const newDocument = useCallback(() => {
-    commitCurrentTab()
+  const resetToFreshDraft = useCallback((kind: 'plain' | 'markdown') => {
+    if (!showTabBar) {
+      tabsRef.current = []
+    } else {
+      commitCurrentTab()
+    }
     const nextId = createTabId()
     activeTabIdRef.current = nextId
     setActiveTabId(nextId)
-    resetDocument('', null, t('notepad.untitled'), 'utf-8', 'crlf')
+    const name = kind === 'markdown' ? t('notepad.untitledMarkdown') : t('notepad.untitled')
+    resetDocument('', null, name, 'utf-8', 'crlf')
+    if (kind === 'markdown') {
+      setMarkdownView('syntax')
+    }
     setFindOpen(false)
     requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [commitCurrentTab, resetDocument, t])
+  }, [commitCurrentTab, resetDocument, setFindOpen, showTabBar, t])
+
+  const startNewDocument = useCallback((kind: 'plain' | 'markdown') => {
+    if (!showTabBar) {
+      commitCurrentTab()
+      const activeTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)
+      if (activeTab?.dirty || dirtyRef.current) {
+        const promptTab: TextTab = activeTab ?? {
+          id: activeTabIdRef.current,
+          path: currentPathRef.current,
+          name: displayNameRef.current,
+          text: textRef.current,
+          savedText: savedTextRef.current,
+          encoding: encodingRef.current,
+          lineEnding: lineEndingRef.current,
+          selection: { ...selectionRef.current },
+          history: history.snapshot,
+          dirty: true,
+          baselineStat: null,
+        }
+        setSavePrompt({ action: 'new-draft', tab: promptTab, kind })
+        return
+      }
+    }
+    resetToFreshDraft(kind)
+  }, [commitCurrentTab, history, resetToFreshDraft, showTabBar])
+
+  const newDocument = useCallback(() => {
+    startNewDocument('plain')
+  }, [startNewDocument])
 
   const newMarkdownDocument = useCallback(() => {
-    commitCurrentTab()
-    const nextId = createTabId()
-    activeTabIdRef.current = nextId
-    setActiveTabId(nextId)
-    resetDocument('', null, t('notepad.untitledMarkdown'), 'utf-8', 'crlf')
-    setMarkdownView('syntax')
-    setFindOpen(false)
-    requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [commitCurrentTab, resetDocument, t])
+    startNewDocument('markdown')
+  }, [startNewDocument])
 
   const openDocument = useCallback(async () => {
     const selected = await desktopApi.files.selectFile('text')
@@ -783,36 +934,53 @@ export function TextEditor({
     if (index < 0) return
     const tab = currentTabs[index]
     if (tab.dirty && !force) {
-      setSavePromptTab(tab)
+      setSavePrompt({ action: 'close', tab })
       return
     }
     performCloseTab(tabId)
   }, [commitCurrentTab, performCloseTab])
 
   const closeDocument = useCallback(() => {
+    if (!showTabBar && onShellCloseTab) {
+      onShellCloseTab()
+      return
+    }
     closeTab(activeTabIdRef.current)
-  }, [closeTab])
+  }, [closeTab, onShellCloseTab, showTabBar])
 
   const handleDialogSave = useCallback(async () => {
-    if (!savePromptTab) return
-    const saved = await saveDocument(false, undefined, savePromptTab.id)
+    if (!savePrompt) return
+    const saved = await saveDocument(false, undefined, savePrompt.tab.id)
     if (!saved) return
-    performCloseTab(savePromptTab.id)
-    setSavePromptTab(null)
-  }, [performCloseTab, saveDocument, savePromptTab])
+    if (savePrompt.action === 'new-draft') {
+      resetToFreshDraft(savePrompt.kind)
+    } else {
+      performCloseTab(savePrompt.tab.id)
+    }
+    setSavePrompt(null)
+  }, [performCloseTab, resetToFreshDraft, saveDocument, savePrompt])
 
   const handleDialogDontSave = useCallback(() => {
-    if (savePromptTab) {
-      performCloseTab(savePromptTab.id)
+    if (savePrompt) {
+      if (savePrompt.action === 'new-draft') {
+        onSaveSuccess()
+        resetToFreshDraft(savePrompt.kind)
+      } else {
+        performCloseTab(savePrompt.tab.id)
+      }
     }
-    setSavePromptTab(null)
-  }, [performCloseTab, savePromptTab])
+    setSavePrompt(null)
+  }, [onSaveSuccess, performCloseTab, resetToFreshDraft, savePrompt])
 
   const handleDialogCancel = useCallback(() => {
-    setSavePromptTab(null)
+    setSavePrompt(null)
   }, [])
 
   const closeWindow = useCallback(() => {
+    if (!showTabBar) {
+      void desktopApi.app.close()
+      return
+    }
     commitCurrentTab()
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
     if (dirtyTabs.length > 0) {
@@ -821,9 +989,13 @@ export function TextEditor({
       if (!window.confirm(t('notepad.discardChanges', { names }))) return
     }
     void desktopApi.app.close()
-  }, [commitCurrentTab, language, t])
+  }, [commitCurrentTab, language, showTabBar, t])
 
   const exitApplication = useCallback(() => {
+    if (!showTabBar) {
+      void desktopApi.app.quit()
+      return
+    }
     commitCurrentTab()
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
     if (dirtyTabs.length > 0) {
@@ -832,29 +1004,290 @@ export function TextEditor({
       if (!window.confirm(t('notepad.discardChanges', { names }))) return
     }
     void desktopApi.app.quit()
-  }, [commitCurrentTab, language, t])
+  }, [commitCurrentTab, language, showTabBar, t])
+
+  const syncPlainPreviewToSource = useCallback((recordHistory: boolean) => {
+    const root = previewRef.current
+    if (!root) return
+
+    const next = serializePlainTextTableDocument(root)
+    if (next === textRef.current) return
+
+    livePreviewSourceRef.current = next
+    lastPreviewShellRef.current = stripTableRegions(next)
+    const selection = selectionRef.current
+    applyText(next, selection.start, selection.end, recordHistory)
+  }, [applyText])
+
+  const syncMarkdownTableToSource = useCallback((table: HTMLTableElement, recordHistory = false) => {
+    const root = previewRef.current
+    if (!root) return
+    const rawIndex = table.getAttribute('data-notepad-table-index')
+    const tableIndex = rawIndex !== null
+      ? Number.parseInt(rawIndex, 10)
+      : Array.from(root.querySelectorAll('table')).indexOf(table)
+    if (tableIndex < 0) return
+
+    const next = replaceTableInSource(
+      textRef.current,
+      tableIndex,
+      serializeTableElement(table),
+    )
+    if (next === textRef.current) return
+
+    // Only the active table is replaced. Pipe tables and richer raw HTML tables
+    // elsewhere in the document remain byte-identical.
+    livePreviewSourceRef.current = next
+    lastPreviewShellRef.current = stripTableRegions(next)
+    const caret = selectionRef.current
+    applyText(next, caret.start, caret.end, recordHistory)
+  }, [applyText])
+
+  const getActivePreviewRange = useCallback((): Range | null => {
+    const root = previewRef.current
+    if (!root) return null
+    const domSelection = window.getSelection()
+    const live = domSelection && domSelection.rangeCount > 0 ? domSelection.getRangeAt(0) : null
+    if (live && rangeInsideRoot(root, live)) {
+      return live.cloneRange()
+    }
+    const remembered = previewSelectionRef.current
+    if (remembered && rangeInsideRoot(root, remembered)) {
+      return remembered.cloneRange()
+    }
+    return null
+  }, [previewRef, previewSelectionRef])
+
+  const syncPreviewNodesToSource = useCallback((nodes: Array<Node | null>, recordHistory: boolean) => {
+    const root = previewRef.current
+    if (!root) return
+    if (documentType === 'plain') {
+      syncPlainPreviewToSource(recordHistory)
+      return
+    }
+
+    const tables = new Set<HTMLTableElement>()
+    const regions = new Set<HTMLElement>()
+    for (const node of nodes) {
+      if (!node) continue
+      const anchor = elementForNode(node)
+      const cell = anchor?.closest?.('th, td') as HTMLTableCellElement | null
+      if (cell && root.contains(cell)) {
+        const table = cell.closest('table') as HTMLTableElement | null
+        if (table && root.contains(table)) tables.add(table)
+        continue
+      }
+      const region = anchor?.closest?.('[data-notepad-markdown-region]') as HTMLElement | null
+      if (region && root.contains(region)) regions.add(region)
+    }
+
+    for (const table of tables) {
+      syncMarkdownTableToSource(table, recordHistory)
+    }
+    for (const region of regions) {
+      const regionIndex = Number.parseInt(
+        region.getAttribute('data-notepad-markdown-region') ?? '',
+        10,
+      )
+      if (!Number.isInteger(regionIndex)) continue
+      const next = replaceMarkdownBodyRegion(
+        textRef.current,
+        regionIndex,
+        serializeMarkdownBodyRegion(region),
+      )
+      if (next !== textRef.current) {
+        livePreviewSourceRef.current = next
+        lastPreviewShellRef.current = stripTableRegions(next)
+        applyText(next, selectionRef.current.start, selectionRef.current.end, recordHistory)
+      }
+    }
+  }, [applyText, documentType, previewRef, syncMarkdownTableToSource, syncPlainPreviewToSource])
+
+  const deletePreviewSelection = useCallback((): string | null => {
+    const root = previewRef.current
+    const range = getActivePreviewRange()
+    if (!root || !range || range.collapsed) return null
+    const selectedText = range.toString()
+    const startContainer = range.startContainer
+    const endContainer = range.endContainer
+
+    range.deleteContents()
+    range.collapse(true)
+    const domSelection = window.getSelection()
+    if (domSelection) {
+      domSelection.removeAllRanges()
+      domSelection.addRange(range)
+    }
+    previewSelectionRef.current = range.cloneRange()
+    setHasPreviewSelection(false)
+
+    syncPreviewNodesToSource([startContainer, endContainer, range.startContainer], true)
+    return selectedText
+  }, [getActivePreviewRange, previewRef, previewSelectionRef, syncPreviewNodesToSource])
+
+  const pasteIntoFormattedView = useCallback((
+    payload: { html?: string; plain?: string },
+    explicitRange?: Range | null,
+  ) => {
+    const root = previewRef.current
+    const range = explicitRange ?? getActivePreviewRange()
+    const plain = (payload.plain ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const anchor = range ? elementForNode(range.startContainer) : null
+    const cell = anchor?.closest?.('th, td') as HTMLTableCellElement | null
+    const inTableCell = Boolean(root && cell && root.contains(cell))
+
+    if (inTableCell || documentType === 'plain') {
+      if (!plain) return
+      if (root && range && rangeInsideRoot(root, range)) {
+        const host = anchor?.closest?.<HTMLElement>('[contenteditable="true"]')
+        host?.focus({ preventScroll: true })
+        if (!range.collapsed) range.deleteContents()
+        const textNode = document.createTextNode(plain)
+        range.insertNode(textNode)
+        range.setStartAfter(textNode)
+        range.collapse(true)
+        const domSelection = window.getSelection()
+        if (domSelection) {
+          domSelection.removeAllRanges()
+          domSelection.addRange(range)
+        }
+        previewSelectionRef.current = range.cloneRange()
+        setHasPreviewSelection(false)
+        syncPreviewNodesToSource([range.startContainer, cell], true)
+      } else {
+        replaceSelection(plain)
+      }
+      return
+    }
+
+    const converted = convertClipboardPayloadToMarkdown(payload)
+    if (!converted) return
+
+    let caretRange = range
+    if (root && caretRange && !caretRange.collapsed && rangeInsideRoot(root, caretRange)) {
+      caretRange = caretRange.cloneRange()
+      caretRange.deleteContents()
+      caretRange.collapse(true)
+    }
+
+    const { source, range: sourceRange } = resolveNotepadTableCaret(
+      textRef.current,
+      currentSelection(),
+      root,
+      caretRange ?? previewSelectionRef.current,
+      documentType,
+    )
+    const spliced = spliceMarkdownPaste(source, sourceRange, converted)
+    previewSelectionRef.current = null
+    setHasPreviewSelection(false)
+    livePreviewSourceRef.current = null
+    lastPreviewShellRef.current = null
+    applyText(spliced.source, spliced.caret, spliced.caret, true)
+  }, [
+    applyText,
+    currentSelection,
+    documentType,
+    getActivePreviewRange,
+    previewRef,
+    previewSelectionRef,
+    replaceSelection,
+    syncPreviewNodesToSource,
+  ])
 
   const copySelection = useCallback(async () => {
+    setClipboardIssue(null)
+    if (markdownView === 'formatted') {
+      const range = getActivePreviewRange()
+      const selectedText = range && !range.collapsed ? range.toString() : ''
+      if (!selectedText) return
+      try {
+        await navigator.clipboard.writeText(selectedText)
+      } catch {
+        setClipboardIssue(t('errors.clipboard-write-failed'))
+      }
+      return
+    }
     const range = currentSelection()
     if (range.start === range.end) return
-    await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
-  }, [currentSelection])
+    try {
+      await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
+    } catch {
+      setClipboardIssue(t('errors.clipboard-write-failed'))
+    }
+  }, [currentSelection, getActivePreviewRange, markdownView, t])
 
   const cutSelection = useCallback(async () => {
+    setClipboardIssue(null)
+    if (markdownView === 'formatted') {
+      const range = getActivePreviewRange()
+      const selectedText = range && !range.collapsed ? range.toString() : ''
+      if (!selectedText) return
+      try {
+        await navigator.clipboard.writeText(selectedText)
+      } catch {
+        setClipboardIssue(t('errors.clipboard-write-failed'))
+        return
+      }
+      deletePreviewSelection()
+      return
+    }
     const range = currentSelection()
     if (range.start === range.end) return
-    await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
+    try {
+      await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
+    } catch {
+      setClipboardIssue(t('errors.clipboard-write-failed'))
+      return
+    }
     replaceSelection('')
-  }, [currentSelection, replaceSelection])
+  }, [currentSelection, deletePreviewSelection, getActivePreviewRange, markdownView, replaceSelection, t])
+
+  const deleteSelection = useCallback(() => {
+    if (markdownView === 'formatted') {
+      deletePreviewSelection()
+      return
+    }
+    replaceSelection('')
+  }, [deletePreviewSelection, markdownView, replaceSelection])
 
   const paste = useCallback(async () => {
-    try {
-      replaceSelection(await navigator.clipboard.readText())
-    } catch {
-      textareaRef.current?.focus()
-      document.execCommand('paste')
+    setClipboardIssue(null)
+    if (!navigator.clipboard) {
+      setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
+      return
     }
-  }, [replaceSelection])
+    const preferHtml = markdownView === 'formatted' && documentType === 'markdown'
+    let html = ''
+    let plain = ''
+    try {
+      if (preferHtml && typeof navigator.clipboard.read === 'function') {
+        try {
+          const items = await navigator.clipboard.read()
+          for (const item of items) {
+            if (!html && item.types.includes('text/html')) {
+              html = await (await item.getType('text/html')).text()
+            }
+            if (!plain && item.types.includes('text/plain')) {
+              plain = await (await item.getType('text/plain')).text()
+            }
+          }
+        } catch {
+          plain = await navigator.clipboard.readText()
+        }
+      } else {
+        plain = await navigator.clipboard.readText()
+      }
+    } catch {
+      setClipboardIssue(`${t('errors.clipboard-failed')} ${t('menu.pasteHint')}`)
+      return
+    }
+
+    if (markdownView === 'formatted') {
+      pasteIntoFormattedView({ html, plain })
+      return
+    }
+    replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
+  }, [documentType, markdownView, pasteIntoFormattedView, replaceSelection, t])
 
   const wrapInline = useCallback(
     (before: string, after = before) => {
@@ -896,43 +1329,6 @@ export function TextEditor({
     applyText(insertion.source, insertion.caret, insertion.caret, true)
     setMarkdownView('formatted')
   }, [applyText, currentSelection, documentType, markdownView])
-
-  const syncPlainPreviewToSource = useCallback((recordHistory: boolean) => {
-    const root = previewRef.current
-    if (!root) return
-
-    const next = serializePlainTextTableDocument(root)
-    if (next === textRef.current) return
-
-    livePreviewSourceRef.current = next
-    lastPreviewShellRef.current = stripTableRegions(next)
-    const selection = selectionRef.current
-    applyText(next, selection.start, selection.end, recordHistory)
-  }, [applyText])
-
-  const syncMarkdownTableToSource = useCallback((table: HTMLTableElement) => {
-    const root = previewRef.current
-    if (!root) return
-    const rawIndex = table.getAttribute('data-notepad-table-index')
-    const tableIndex = rawIndex !== null
-      ? Number.parseInt(rawIndex, 10)
-      : Array.from(root.querySelectorAll('table')).indexOf(table)
-    if (tableIndex < 0) return
-
-    const next = replaceTableInSource(
-      textRef.current,
-      tableIndex,
-      serializeTableElement(table),
-    )
-    if (next === textRef.current) return
-
-    // Only the active table is replaced. Pipe tables and richer raw HTML tables
-    // elsewhere in the document remain byte-identical.
-    livePreviewSourceRef.current = next
-    lastPreviewShellRef.current = stripTableRegions(next)
-    const caret = selectionRef.current
-    applyText(next, caret.start, caret.end, false)
-  }, [applyText])
 
   const formatFormattedPreview = useCallback((command: string, link?: { url: string; text: string }): void => {
     const root = previewRef.current
@@ -1207,9 +1603,22 @@ export function TextEditor({
     )
     if (!editable || !previewRef.current?.contains(editable)) return
     event.preventDefault()
+    setClipboardIssue(null)
+
     const plain = event.clipboardData.getData('text/plain').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const isCell = Boolean(target?.closest?.('th, td'))
+    const markdownRegion = target?.closest?.('[data-notepad-markdown-region]')
+
+    if (documentType === 'markdown' && !isCell && markdownRegion) {
+      const html = event.clipboardData.getData('text/html')
+      if (html.trim()) {
+        pasteIntoFormattedView({ html, plain })
+        return
+      }
+    }
+
     document.execCommand('insertText', false, plain)
-  }, [])
+  }, [documentType, pasteIntoFormattedView, previewRef])
 
   const handlePreviewBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
     const next = event.relatedTarget as Node | null
@@ -1235,11 +1644,17 @@ export function TextEditor({
   }, [language, replaceSelection])
 
   const openBing = useCallback(() => {
-    const range = currentSelection()
-    const query = textRef.current.slice(range.start, range.end).trim()
+    let query = ''
+    if (markdownView === 'formatted') {
+      const range = getActivePreviewRange()
+      query = (range && !range.collapsed ? range.toString() : '').trim()
+    } else {
+      const range = currentSelection()
+      query = textRef.current.slice(range.start, range.end).trim()
+    }
     if (!query) return
     window.open(`${BING_SEARCH_URL}${encodeURIComponent(query)}`, '_blank', 'noopener')
-  }, [currentSelection])
+  }, [currentSelection, getActivePreviewRange, markdownView])
 
   const goToRequestedLine = useCallback(() => {
     const requested = Math.max(1, Math.min(countLines(textRef.current), Number(goToLine) || 1))
@@ -1440,6 +1855,7 @@ export function TextEditor({
   useOfficeShortcuts('text', officeHandlers, true)
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     // Office chords are handled by the shared global dispatcher.
     // Keep only notepad-local UI keys here.
     if (event.key === 'Escape') {
@@ -1504,6 +1920,24 @@ export function TextEditor({
           {saveIssue.document}: {saveIssue.message}
         </div>
       )}
+      {clipboardIssue && (
+        <div
+          role="alert"
+          data-testid="text-clipboard-error"
+          className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1 text-sm text-destructive"
+        >
+          <span>{clipboardIssue}</span>
+          <button
+            type="button"
+            onClick={() => setClipboardIssue(null)}
+            aria-label={t('menu.close')}
+            data-testid="text-clipboard-error-dismiss"
+            className="rounded px-1.5 py-0.5 text-xs hover:bg-black/5 dark:hover:bg-white/10"
+          >
+            ×
+          </button>
+        </div>
+      )}
       {showTabBar && (
         <DocumentTabBar
           tabs={tabs.map((tab) => ({
@@ -1535,7 +1969,7 @@ export function TextEditor({
       <NotepadCommandBar
         canUndo={canUndo}
         canRedo={canRedo}
-        hasSelection={selection.end > selection.start}
+        hasSelection={markdownView === 'formatted' ? hasPreviewSelection : selection.end > selection.start}
         wordWrap={wordWrap}
         statusBar={statusBar}
         formattingEnabled={formattingEnabled}
@@ -1553,7 +1987,7 @@ export function TextEditor({
         onSaveAll={() => void userSave(saveAllDocuments)}
         onPageSetup={() => setPageSetupOpen(true)}
         onPrint={printDocument}
-        onClose={closeDocument}
+        onClose={onShellCloseTab ?? closeDocument}
         onCloseWindow={closeWindow}
         onExit={exitApplication}
         onUndo={undo}
@@ -1561,7 +1995,7 @@ export function TextEditor({
         onCut={() => void cutSelection()}
         onCopy={() => void copySelection()}
         onPaste={() => void paste()}
-        onDelete={() => replaceSelection('')}
+        onDelete={deleteSelection}
         onFind={() => openFind(false)}
         onFindNext={() => navigateFind(1)}
         onFindPrevious={() => navigateFind(-1)}
@@ -1637,8 +2071,12 @@ export function TextEditor({
             onInput={handlePreviewInput}
             onMouseDown={handlePreviewMouseDown}
             onMouseMove={handlePreviewMouseMove}
-            onMouseUp={handlePreviewMouseUp}
+            onMouseUp={(event) => {
+              handlePreviewMouseUp(event)
+              capturePreviewSelection()
+            }}
             onKeyDown={handlePreviewKeyDown}
+            onKeyUp={capturePreviewSelection}
             onPaste={handlePreviewPaste}
             onBlur={handlePreviewBlur}
             tabIndex={-1}
@@ -1798,10 +2236,10 @@ export function TextEditor({
           {...preferences}
         />
       )}
-      {savePromptTab && (
+      {savePrompt && (
         <SaveConfirmDialog
-          isOpen={Boolean(savePromptTab)}
-          fileName={savePromptTab.name}
+          isOpen={Boolean(savePrompt)}
+          fileName={savePrompt.tab.name}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}

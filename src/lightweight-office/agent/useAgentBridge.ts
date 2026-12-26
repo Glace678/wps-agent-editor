@@ -1,6 +1,11 @@
 import { desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import {
+  AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
+  resolveCacheBudget,
+} from '@/lib/memory-tier'
 import { useEffect } from 'react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useAgentStore } from '@/stores/agent.store'
@@ -9,8 +14,7 @@ import type { AgentEditPolicy, DocumentEditCardRecord } from '@/types/agent'
 import type { DocumentEvent, DocumentOperationResult, DocumentPreviewResult } from '@/types/document'
 import { documentBridge } from './document-bridge'
 import { editApprovalGate, type EditApprovalGate } from './edit-approval-gate'
-
-const DEFAULT_MAX_CACHED_REQUESTS = 128
+import { estimatePayloadBytes, type SettledCacheStats } from './live-operation-queue'
 
 export interface AgentCommandPayload {
   requestId: string
@@ -21,6 +25,8 @@ export interface AgentCommandHandlerDeps {
   execute: (command: Parameters<typeof documentBridge.execute>[0]) => Promise<unknown>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<unknown>
   maxCachedRequests?: number
+  maxCachedBytes?: number
+  maxEntryBytes?: number
   getEditPolicy?: () => AgentEditPolicy
   preview?: (command: Parameters<typeof documentBridge.execute>[0]) => Promise<DocumentPreviewResult>
   approvalGate?: EditApprovalGate
@@ -36,16 +42,56 @@ function isMutatingCommand(command: Parameters<typeof documentBridge.execute>[0]
   return command.action !== 'readDocument'
 }
 
-export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
-  const maxCachedRequests = Math.max(0, deps.maxCachedRequests ?? DEFAULT_MAX_CACHED_REQUESTS)
+export interface AgentCommandHandler {
+  (payload: AgentCommandPayload): Promise<void>
+  evictIdle: (maxAgeMs: number, now?: number) => number
+  clear: () => void
+  getSettledStats: () => SettledCacheStats
+}
+
+interface SettledCommandEntry {
+  result: unknown
+  estimatedBytes: number
+  lastAccessedAt: number
+}
+
+export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentCommandHandler {
+  const maxCachedRequestsOverride = deps.maxCachedRequests !== undefined
+    ? Math.max(0, deps.maxCachedRequests)
+    : undefined
+  const maxCachedBytesOverride = deps.maxCachedBytes !== undefined
+    ? Math.max(0, deps.maxCachedBytes)
+    : undefined
+  const maxEntryBytesOverride = deps.maxEntryBytes !== undefined
+    ? Math.max(0, deps.maxEntryBytes)
+    : undefined
+
   const inFlight = new Map<string, Promise<unknown>>()
-  const settled = new Map<string, unknown>()
+  const settled = new Map<string, SettledCommandEntry>()
+  let settledBytes = 0
+  let invalidationEpoch = 0
+
+  const resolveBudget = (): { maxRequests: number; maxBytes: number; maxEntryBytes: number } => {
+    const tierBudget = resolveCacheBudget(AGENT_BRIDGE_SETTLED_CACHE_BUDGETS)
+    const maxRequests = maxCachedRequestsOverride ?? tierBudget.maxEntries
+    const maxBytes = maxCachedBytesOverride ?? tierBudget.maxBytes
+    const configuredMaxEntryBytes = maxEntryBytesOverride ?? tierBudget.maxEntryBytes ?? maxBytes
+    const maxEntryBytes = Math.min(configuredMaxEntryBytes, maxBytes)
+    return { maxRequests, maxBytes, maxEntryBytes }
+  }
+
+  const deleteSettledEntry = (requestKey: string): void => {
+    const existing = settled.get(requestKey)
+    if (!existing) return
+    settled.delete(requestKey)
+    settledBytes = Math.max(0, settledBytes - existing.estimatedBytes)
+  }
 
   const answerDocumentCommand = async (requestId: string, result: unknown): Promise<void> => {
     try {
       await deps.sendDocumentResult(requestId, result)
     } catch (error) {
-      console.warn('[AgentBridge] Failed to send document result for', requestId, error)
+      console.error('[AgentBridge] Failed to reply to document command:', error)
     }
   }
 
@@ -59,37 +105,58 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
   }
 
   const recordSettled = (requestKey: string, result: unknown): void => {
-    if (maxCachedRequests <= 0) return
-    settled.delete(requestKey)
-    settled.set(requestKey, result)
-    while (settled.size > maxCachedRequests) {
+    const { maxRequests, maxBytes, maxEntryBytes } = resolveBudget()
+    if (maxRequests <= 0 || maxBytes <= 0 || maxEntryBytes <= 0) {
+      deleteSettledEntry(requestKey)
+      return
+    }
+
+    const estimatedBytes = estimatePayloadBytes(result, maxEntryBytes + 1)
+    if (estimatedBytes > maxEntryBytes) {
+      deleteSettledEntry(requestKey)
+      return
+    }
+
+    deleteSettledEntry(requestKey)
+    settled.set(requestKey, {
+      result,
+      estimatedBytes,
+      lastAccessedAt: Date.now(),
+    })
+    settledBytes += estimatedBytes
+
+    while (settled.size > maxRequests || settledBytes > maxBytes) {
       const oldest = settled.keys().next().value
       if (oldest === undefined) break
-      settled.delete(oldest)
+      deleteSettledEntry(oldest)
     }
   }
 
-  return async (payload: AgentCommandPayload): Promise<void> => {
+  const handler = async (payload: AgentCommandPayload): Promise<void> => {
     const { requestId, command } = payload
     const requestKey = typeof requestId === 'string' ? requestId.trim() : ''
 
     if (requestKey) {
       const existingInFlight = inFlight.get(requestKey)
-      if (existingInFlight !== undefined) {
+      if (existingInFlight) {
+        // Duplicate delivery while the original command is still running: wait for
+        // the same execution without mutating the document twice.
         await existingInFlight
         return
       }
 
-      if (settled.has(requestKey)) {
-        const cachedResult = settled.get(requestKey)
-        // Refresh LRU recency on hit and reply with the cached answer without re-executing.
+      const cachedEntry = settled.get(requestKey)
+      if (cachedEntry !== undefined) {
+        // Refresh LRU recency and idle timestamp on hit and reply with the cached answer without re-executing.
+        cachedEntry.lastAccessedAt = Date.now()
         settled.delete(requestKey)
-        settled.set(requestKey, cachedResult)
-        await answerDocumentCommand(requestId, cachedResult)
+        settled.set(requestKey, cachedEntry)
+        await answerDocumentCommand(requestId, cachedEntry.result)
         return
       }
     }
 
+    const epoch = invalidationEpoch
     const run = (async () => {
       let result: unknown
       const mutating = isMutatingCommand(command)
@@ -113,6 +180,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
           } else {
             const { preview } = previewResult
             const operationId = preview.operationId
+            const decisionPromise = deps.approvalGate.waitForDecision({
+              requestId,
+              operationId,
+              runId: command.runId,
+              documentPath: preview.documentPath,
+            })
+
             deps.onEditCardUpsert?.({
               id: requestId || operationId,
               requestId,
@@ -142,12 +216,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
               result: { requestId, preview },
             })
 
-            const decision = await deps.approvalGate.waitForDecision({
-              requestId,
-              operationId,
-              runId: command.runId,
-              documentPath: preview.documentPath,
-            })
+            const decision = await decisionPromise
 
             if (decision.outcome === 'rejected') {
               result = {
@@ -185,7 +254,24 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
                 error: 'STALE_DOCUMENT_TARGET',
               })
             } else {
-              // Approved: verify document identity (expectedGeneration) and revision (baseRevision).
+              // Approved: resume Rust's execution timeout window immediately before
+              // running execute() so a hung or crashed renderer cannot hold
+              // document_locks indefinitely.
+              await emitEventSafely({
+                eventId: crypto.randomUUID(),
+                type: 'operation-prepared',
+                timestamp: Date.now(),
+                operationId,
+                runId: command.runId,
+                agentId: command.agentId,
+                agentName: command.agentName,
+                documentId: preview.documentPath ?? undefined,
+                baseRevision: preview.baseRevision,
+                revision: preview.baseRevision,
+                action: command.action,
+                phase: 'approval-granted',
+              })
+              // Verify document identity (expectedGeneration) and revision (baseRevision).
               try {
                 result = await deps.execute({
                   ...command,
@@ -252,12 +338,11 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
           })
         }
       }
-
-      if (requestKey) {
+      if (requestKey && epoch === invalidationEpoch) {
         recordSettled(requestKey, result)
       }
       // A request already received still needs its reply if this effect was
-      // replaced during execution; a closing window may reject IPC harmlessly.
+      // cleaned up mid-execution; otherwise the host blocks until timeout.
       await answerDocumentCommand(requestId, result)
       return result
     })()
@@ -267,13 +352,43 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps) {
       try {
         await run
       } finally {
-        inFlight.delete(requestKey)
+        if (inFlight.get(requestKey) === run) {
+          inFlight.delete(requestKey)
+        }
       }
       return
     }
 
     await run
   }
+
+  const evictIdle = (maxAgeMs: number, now: number = Date.now()): number => {
+    let evicted = 0
+    for (const [key, entry] of [...settled.entries()]) {
+      if (now - entry.lastAccessedAt >= maxAgeMs) {
+        deleteSettledEntry(key)
+        evicted += 1
+      }
+    }
+    return evicted
+  }
+
+  const clear = (): void => {
+    invalidationEpoch += 1
+    settled.clear()
+    settledBytes = 0
+  }
+
+  const getSettledStats = (): SettledCacheStats => ({
+    entries: settled.size,
+    bytes: settledBytes,
+  })
+
+  return Object.assign(handler, {
+    evictIdle,
+    clear,
+    getSettledStats,
+  })
 }
 
 export function useAgentBridge() {
@@ -296,9 +411,24 @@ export function useAgentBridge() {
       onEditCardUpdate: (id, patch) =>
         useAgentStore.getState().updateDocumentEditCard(id, patch),
     })
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: 'agentBridgeCommandHandler',
+      evictIdle: (maxAgeMs, now) => handleCommand.evictIdle(maxAgeMs, now),
+      clear: () => handleCommand.clear(),
+    })
+    const unsubscribeIdentityReset = documentBridge.subscribeIdentityReset(() => {
+      handleCommand.clear()
+    })
     const unsubscribeCommand = subscribeDesktopEvent<AgentCommandPayload>('lw:agent-command', handleCommand)
-    const unsubscribeCancel = subscribeDesktopEvent<{ runId?: string }>('lw:agent-cancel', (payload) => {
-      const { runId } = payload
+    const unsubscribeCancel = subscribeDesktopEvent<{
+      runId?: string
+      operationId?: string
+    }>('lw:agent-cancel', (payload) => {
+      const { runId, operationId } = payload
+      if (operationId) {
+        documentBridge.cancelOperation(operationId)
+        return
+      }
       if (runId) {
         editApprovalGate.cancelRun(runId)
         documentBridge.cancelRun(runId)
@@ -318,6 +448,9 @@ export function useAgentBridge() {
     })
     return () => {
       editApprovalGate.cancelAll('cancelled')
+      unregisterCache()
+      handleCommand.clear()
+      unsubscribeIdentityReset()
       unsubscribeCommand?.()
       unsubscribeCancel?.()
       unsubscribeEvents()

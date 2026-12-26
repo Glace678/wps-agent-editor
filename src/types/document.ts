@@ -1,4 +1,4 @@
-export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel'
+export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
 export interface AgentEditCommand {
   action:
@@ -92,6 +92,11 @@ export interface DocumentPosition {
   line?: number
   column?: number
   offset?: number
+  sheet?: string
+  row?: number
+  col?: number
+  ref?: string
+  page?: number
 }
 
 export interface DocumentRange {
@@ -211,6 +216,13 @@ export interface DocumentOperationResult {
 
 export type DocumentEditResult = DocumentOperationResult
 
+export interface PdfReplaceTextOptions {
+  occurrence?: number
+  before?: string
+  after?: string
+  blockIndex?: number
+}
+
 export interface PdfDocumentBridgeAdapter {
   readDocument: (options?: {
     startPage?: number
@@ -221,9 +233,17 @@ export interface PdfDocumentBridgeAdapter {
     search: string,
     replace: string,
     all?: boolean,
+    options?: PdfReplaceTextOptions,
   ) => Promise<DocumentEditResult> | DocumentEditResult
   insertText?: (
     text: string,
     position?: 'cursor' | 'start' | 'end',
   ) => Promise<DocumentEditResult> | DocumentEditResult
+  isReady?: () => boolean
+  canEdit?: () => boolean
+  locate?: (target: DocumentLocateTarget) => boolean
+  undoSteps?: (
+    count: number,
+    mutatedBodyPages?: number[],
+  ) => Promise<boolean> | boolean
 }

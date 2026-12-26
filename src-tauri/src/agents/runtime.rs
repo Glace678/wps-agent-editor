@@ -48,9 +48,11 @@ use super::{
 mod attachments;
 mod chat_context;
 mod events;
+mod pdf_worker;
 
 use chat_context::*;
 use events::*;
+pub(crate) use pdf_worker::run_pdf_worker_from_process;
 
 /// Bound on per-run non-stream control events waiting to cross IPC. Stream
 /// deltas are coalesced in a separate bounded buffer so token bursts never
@@ -58,9 +60,20 @@ use events::*;
 const CONTROL_QUEUE_CAPACITY: usize = 128;
 /// Hard per-run byte cap on coalesced `agent-stream` deltas waiting to flush.
 const MAX_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum number of concurrent active Agent runs across all windows.
+const MAX_ACTIVE_RUNS: usize = 8;
+/// Maximum number of distinct enabled Agents allowed in one parallel task.
+pub(super) const MAX_PARALLEL_AGENTS: usize = 16;
+/// Maximum number of parallel peer Agents executing concurrently per run.
+pub(super) const MAX_PARALLEL_CONCURRENCY: usize = 4;
 /// Maximum time `finish_run` waits for the event forwarder to drain queued
 /// frames onto the IPC channel before aborting a wedged forwarder.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time terminal run events (`error`, `run-cancelled`, `run-complete`,
+/// `agent-complete`) wait for a slot in the control queue across brief IPC
+/// stalls. Kept well below `FORWARDER_DRAIN_TIMEOUT` so a wedged webview cannot
+/// stall shutdown.
+const TERMINAL_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_MESSAGES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 128 * 1024;
 const MAX_REQUEST_CHARS: usize = 512 * 1024;
@@ -157,8 +170,12 @@ struct CachedAttachment {
     used_at: u64,
 }
 
+type AttachmentInFlightKey = (String, String);
+type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
+
 #[derive(Default)]
 struct AttachmentSession {
+    owner: String,
     touched_at: u64,
     messages: HashMap<String, CachedAttachment>,
     session_bytes: usize,
@@ -169,6 +186,9 @@ pub struct AgentRuntime {
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
     attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
+    /// Key-scoped singleflight map (`(conversation_id, signature)`) coalescing
+    /// concurrent attachment extractions so only one caller parses the file.
+    attachment_in_flight: Mutex<HashMap<AttachmentInFlightKey, AttachmentInFlightSender>>,
     /// Per-document serialization for tool execution (wps_06 C3). Document
     /// tools operate on the window's active document, so the window label is
     /// the document key.
@@ -189,6 +209,12 @@ impl AgentRuntime {
             return Err(AppError::new(
                 codes::RUN_ALREADY_ACTIVE,
                 "An Agent run with this id is already active",
+            ));
+        }
+        if runs.len() >= MAX_ACTIVE_RUNS {
+            return Err(AppError::new(
+                codes::SESSION_LIMIT,
+                format!("Maximum of {MAX_ACTIVE_RUNS} concurrent Agent runs reached"),
             ));
         }
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
@@ -313,7 +339,7 @@ impl AgentRuntime {
         Ok(true)
     }
 
-    pub fn cancel_window(&self, window_label: &str) -> usize {
+    pub fn cancel_window_runs(&self, window_label: &str) -> usize {
         let removed_runs = {
             let mut runs = self.active_runs.lock();
             let run_ids = runs
@@ -354,12 +380,96 @@ impl AgentRuntime {
         for command in pending {
             let _ = command.sender.send(Err(provider::cancelled_error()));
         }
+        removed_runs.len()
+    }
+
+    pub fn cancel_window(&self, window_label: &str) -> usize {
+        let cancelled = self.cancel_window_runs(window_label);
         // cancel_window only fires on window destroy (lib.rs WindowEvent::
         // Destroyed) or failed window build, after which this label is never
         // reused. Drop the per-document serialization lock entry; in-flight
         // holders cloned the Arc and keep their mutex alive.
         self.document_locks.lock().remove(window_label);
-        removed_runs.len()
+        self.evict_attachment_cache_for_window(window_label);
+        cancelled
+    }
+
+    /// Evicts every cached attachment session owned by `window_label`,
+    /// reclaiming cached attachment text immediately on window teardown.
+    pub fn evict_attachment_cache_for_window(&self, window_label: &str) -> usize {
+        let key = window_label.trim();
+        if key.is_empty() {
+            return 0;
+        }
+        let mut cache = self.attachment_cache.lock();
+        let before = cache.len();
+        cache.retain(|_, session| session.owner != key);
+        before.saturating_sub(cache.len())
+    }
+
+    /// Evicts the cached attachment session for `conversation_id`, reclaiming
+    /// cached attachment text immediately when a conversation is deleted.
+    pub fn evict_attachment_cache_for_conversation(&self, conversation_id: &str) -> bool {
+        let key = conversation_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        self.attachment_cache.lock().remove(key).is_some()
+    }
+
+    pub fn evict_attachment_session(&self, conversation_id: &str) {
+        let _ = self.evict_attachment_cache_for_conversation(conversation_id);
+    }
+
+    pub fn clear_attachment_cache(&self) {
+        self.attachment_cache.lock().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attachment_cache_bytes(&self) -> usize {
+        self.attachment_cache
+            .lock()
+            .values()
+            .map(|session| session.session_bytes)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_attachment_session_for_test(
+        &self,
+        conversation_id: &str,
+        message_key: &str,
+        text: &str,
+    ) {
+        let mut cache = self.attachment_cache.lock();
+        let session = cache.entry(conversation_id.to_owned()).or_default();
+        session.touched_at = unix_millis();
+        let entry_bytes = message_key.len() + text.len();
+        if let Some(previous) = session.messages.remove(message_key) {
+            session.session_bytes = session
+                .session_bytes
+                .saturating_sub(previous.text.len() + message_key.len());
+        }
+        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
+        session.messages.insert(
+            message_key.to_owned(),
+            CachedAttachment {
+                text: text.to_owned(),
+                used_at: unix_millis(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_attachment_session(&self, conversation_id: &str) -> bool {
+        self.attachment_cache.lock().contains_key(conversation_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attachment_cache_stats(&self) -> (usize, usize) {
+        let cache = self.attachment_cache.lock();
+        let total_bytes = cache.values().map(|session| session.session_bytes).sum();
+        (cache.len(), total_bytes)
     }
 
     pub fn forward_document_event(
@@ -384,11 +494,26 @@ impl AgentRuntime {
             ensure_json_size(result, MAX_DOCUMENT_RESULT_BYTES, "Document event payload")?;
         }
         if matches!(event_type, "approval-required" | "run-paused") {
+            let awaiting = event.phase.as_deref() != Some("resumed");
             self.set_document_awaiting_approval(
                 &event.run_id,
                 event.operation_id.as_deref(),
                 window.label(),
-                true,
+                awaiting,
+            );
+        } else if matches!(
+            event_type,
+            "document-operation-prepared"
+                | "document-operation-applied"
+                | "document-operation-rejected"
+                | "conflict"
+                | "run-cancelled"
+        ) {
+            self.set_document_awaiting_approval(
+                &event.run_id,
+                event.operation_id.as_deref(),
+                window.label(),
+                false,
             );
         }
         let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
@@ -423,20 +548,21 @@ impl AgentRuntime {
         Ok(())
     }
 
-    pub fn emit_error(
+    pub async fn emit_error(
         &self,
         window: &WebviewWindow,
         run_id: &str,
         error: &AppError,
     ) -> AppResult<()> {
         self.emit_error_for_window(window.label(), run_id, error)
+            .await
     }
 
-    pub fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
-        self.emit_cancelled_for_window(window.label(), run_id)
+    pub async fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
+        self.emit_cancelled_for_window(window.label(), run_id).await
     }
 
-    fn emit_error_for_window(
+    async fn emit_error_for_window(
         &self,
         window_label: &str,
         run_id: &str,
@@ -444,25 +570,90 @@ impl AgentRuntime {
     ) -> AppResult<()> {
         let mut event = AgentCollaborationEvent::new(run_id, "error");
         event.error = Some(error.message.clone());
-        self.emit_event_for_window(window_label, &event)
+        self.emit_terminal_event_for_window(window_label, &event)
+            .await
     }
 
-    fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
-        self.emit_event_for_window(
+    async fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
+        self.emit_terminal_event_for_window(
             window_label,
             &AgentCollaborationEvent::new(run_id, "run-cancelled"),
         )
+        .await
+    }
+
+    async fn emit_terminal_event(
+        &self,
+        window: &WebviewWindow,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_terminal_event_for_window(window.label(), event)
+            .await
+    }
+
+    pub(super) async fn emit_terminal_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_terminal_event_for_window_with_timeout(
+            window_label,
+            event,
+            TERMINAL_EVENT_SEND_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn emit_terminal_event_for_window_with_timeout(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+        timeout: Duration,
+    ) -> AppResult<()> {
+        let (control_tx, _stream_buffer, seq, outbound) =
+            self.prepare_outbound_event(window_label, event)?;
+        match control_tx
+            .send_timeout(
+                ControlFrame {
+                    seq,
+                    event: outbound,
+                },
+                timeout,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            )),
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(AppError::new(
+                codes::EVENT_BACKPRESSURE,
+                "The Agent event channel is full; the window is not consuming events",
+            )),
+        }
     }
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
         self.emit_event_for_window(window.label(), event)
     }
 
-    pub(super) fn emit_event_for_window(
+    pub(super) fn set_stream_peer_count(&self, run_id: &str, peer_count: usize) {
+        if let Some(run) = self.active_runs.lock().get(run_id) {
+            run.stream_buffer.set_active_peers(peer_count);
+        }
+    }
+
+    fn prepare_outbound_event(
         &self,
         window_label: &str,
         event: &AgentCollaborationEvent,
-    ) -> AppResult<()> {
+    ) -> AppResult<(
+        mpsc::Sender<ControlFrame>,
+        Arc<StreamBuffer>,
+        u64,
+        AgentCollaborationEvent,
+    )> {
         let (run_window_label, control_tx, stream_buffer) = self
             .active_runs
             .lock()
@@ -488,6 +679,16 @@ impl AgentRuntime {
         let mut outbound = event.clone();
         outbound.window_label = run_window_label;
         let seq = stream_buffer.next_seq();
+        Ok((control_tx, stream_buffer, seq, outbound))
+    }
+
+    pub(super) fn emit_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        let (control_tx, stream_buffer, seq, outbound) =
+            self.prepare_outbound_event(window_label, event)?;
         if outbound.event_type == "agent-stream" {
             if control_tx.is_closed() {
                 return Err(AppError::new(
