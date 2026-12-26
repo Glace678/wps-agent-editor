@@ -25,6 +25,7 @@ interface PdfSaveInputs {
   flushBodyDrafts: () => void
   preserveViewForReload: () => void
   requestReload: () => void
+  onInPlaceSave: () => void
   onSaveSuccess: () => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
 }
@@ -36,7 +37,7 @@ function staleDocument(): MuPdfClientError {
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
   mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
-  preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
+  preserveViewForReload, requestReload, onInPlaceSave, onSaveSuccess, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
   const savingOwner = useRef<MuPdfWorkerClient | null>(null)
@@ -69,16 +70,18 @@ export function usePdfSave({
       if (target.action === 'reload') {
         dirtyRef.current = false
         onSaveSuccess()
+        preserveViewForReload()
         requestReload()
         return
       }
-      const epoch = editEpochRef.current
+      let epoch = editEpochRef.current
       const result = await client.save()
       if (!current()) throw staleDocument()
       await desktopApi.documents.saveBinary(target.path, new Uint8Array(result.data))
       if (!current()) return
       const sameTarget = samePath(target.path, filePath)
       if (sameTarget) {
+        onInPlaceSave()
         try {
           const stat = await desktopApi.files.stat(filePath)
           if (!current()) return
@@ -86,29 +89,46 @@ export function usePdfSave({
         } catch (cause) {
           console.warn('[PdfViewer] Post-save stat failed:', cause)
         }
-      }
-      if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
-      dirtyRef.current = false
-      onSaveSuccess()
-      if (sameTarget) {
-        preserveViewForReload()
-        requestReload()
-      } else {
-        // A durable save is not undone by a recent-file bookkeeping failure;
-        // await open before switching and release its grant if this viewer already unmounted.
-        try {
-          await desktopApi.files.open(target.path)
-        } catch (cause) {
-          console.warn('[PdfViewer] Recent-file update failed:', cause)
+        if (epoch === editEpochRef.current && queuedEditsRef.current === 0 && !hasUncommittedText()) {
+          dirtyRef.current = false
+          onSaveSuccess()
         }
-        if (!current()) {
-          if (!samePath(useEditorStore.getState().currentFile ?? '', target.path)) {
-            releaseDocumentGrant(target.path)
-          }
-          return
-        }
-        setCurrentFile(target.path, target.path.split(/[/\\]/).pop() || target.path)
+        return
       }
+      // Save As (!sameTarget): if edits arrived while saveBinary was in flight,
+      // flush and persist them to the new target before switching so the user is
+      // neither stranded on the old file nor loses those follow-up edits.
+      if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) {
+        discardFreshAnnotations()
+        blurActiveTextEditor()
+        flushBodyDrafts()
+        await mutationQueueRef.current
+        if (!current()) return
+        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+        epoch = editEpochRef.current
+        const latest = await client.save()
+        if (!current()) return
+        await desktopApi.documents.saveBinary(target.path, new Uint8Array(latest.data))
+        if (!current()) return
+      }
+      if (epoch === editEpochRef.current && queuedEditsRef.current === 0 && !hasUncommittedText()) {
+        dirtyRef.current = false
+        onSaveSuccess()
+      }
+      // A durable save is not undone by a recent-file bookkeeping failure;
+      // await open before switching and release its grant if this viewer already unmounted.
+      try {
+        await desktopApi.files.open(target.path)
+      } catch (cause) {
+        console.warn('[PdfViewer] Recent-file update failed:', cause)
+      }
+      if (!current()) {
+        if (!samePath(useEditorStore.getState().currentFile ?? '', target.path)) {
+          releaseDocumentGrant(target.path)
+        }
+        return
+      }
+      setCurrentFile(target.path, target.path.split(/[/\\]/).pop() || target.path)
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         window.alert(errorMessage(cause))
@@ -121,7 +141,7 @@ export function usePdfSave({
       }
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts, hasSignatures,
-    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
+    hasUncommittedText, language, mutationQueueRef, onInPlaceSave, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)
