@@ -47,10 +47,11 @@ test('shell never CSS-zooms; PDF viewer manages its own zoom', () => {
     /className="[^"]*document-zoom-target/,
     'shell must not apply CSS zoom anywhere (tab bar would scale)',
   )
-  // PdfViewer 自管缩放：标记 + 全局缩放状态 + 显式像素宽度（CSS zoom 对
-  // 百分比自适应布局无效，禁止回归）
+  // PdfViewer 自管缩放：标记 + 覆盖缩放桥 + 显式像素宽度（按文件独立缩放，不绑全局 useDocumentZoom；
+  // CSS zoom 对百分比自适应布局无效，禁止回归）
   assert.match(pdfViewer, /data-manages-document-zoom/)
-  assert.match(pdfViewer, /useDocumentZoom/)
+  assert.match(pdfViewer, /registerDocumentZoomOverride/)
+  assert.doesNotMatch(pdfViewer, /useDocumentZoom/)
   assert.doesNotMatch(pdfViewer, /document-zoom-target/)
 })
 
