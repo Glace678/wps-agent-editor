@@ -211,6 +211,75 @@ impl<'a> Package<'a> {
         }
     }
 
+    pub(super) fn check_part_budget(&self, name: &str, data_len: u64) -> AppResult<()> {
+        self.check_part_budget_with_limits(
+            name,
+            data_len,
+            MAX_ENTRIES,
+            MAX_PART_BYTES,
+            MAX_EXPANDED_BYTES,
+        )
+    }
+
+    fn check_part_budget_with_limits(
+        &self,
+        name: &str,
+        data_len: u64,
+        max_entries: usize,
+        max_part_bytes: u64,
+        max_expanded_bytes: u64,
+    ) -> AppResult<()> {
+        validate_part_name(name)?;
+        if data_len > max_part_bytes {
+            return Err(invalid_presentation(format!(
+                "Edited ZIP part exceeds the {max_part_bytes}-byte limit: {name}"
+            )));
+        }
+        let mut active_count = 0_usize;
+        let mut active_bytes = 0_u64;
+        let mut replacing_existing = false;
+        for existing in self.active_names() {
+            active_count = active_count
+                .checked_add(1)
+                .ok_or_else(|| invalid_presentation("ZIP entry count overflow"))?;
+            if existing.eq_ignore_ascii_case(name) {
+                replacing_existing = true;
+                continue;
+            }
+            let size = self.part_len(existing)?;
+            active_bytes = active_bytes
+                .checked_add(size)
+                .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
+        }
+        let projected_count = if replacing_existing {
+            active_count
+        } else {
+            active_count
+                .checked_add(1)
+                .ok_or_else(|| invalid_presentation("ZIP entry count overflow"))?
+        };
+        if projected_count > max_entries {
+            return Err(invalid_presentation(format!(
+                "Edited presentation contains more than {max_entries} ZIP entries"
+            )));
+        }
+        let projected_bytes = active_bytes
+            .checked_add(data_len)
+            .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
+        if projected_bytes > max_expanded_bytes {
+            return Err(invalid_presentation(format!(
+                "Edited presentation exceeds the {max_expanded_bytes}-byte expanded limit"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_set_part(&mut self, name: String, data: Vec<u8>) -> AppResult<()> {
+        self.check_part_budget(&name, data.len() as u64)?;
+        self.set_part(name, data);
+        Ok(())
+    }
+
     pub(super) fn remove_part(&mut self, name: &str) {
         let key = name.to_ascii_lowercase();
         self.replacements.remove(&key);
@@ -220,7 +289,7 @@ impl<'a> Package<'a> {
         }
     }
 
-    fn part_len(&self, name: &str) -> AppResult<u64> {
+    pub(super) fn part_len(&self, name: &str) -> AppResult<u64> {
         let key = name.to_ascii_lowercase();
         if self.removals.contains(&key) {
             return Err(invalid_presentation(format!(
@@ -679,5 +748,88 @@ mod tests {
             package.optional_part("ppt/media/missing.bin").unwrap(),
             None
         );
+    }
+
+    fn package_with_declared_sizes(entries: Vec<(&str, u64)>) -> Package<'static> {
+        let mut original = BTreeMap::new();
+        for (index, (name, declared_size)) in entries.into_iter().enumerate() {
+            original.insert(
+                name.to_ascii_lowercase(),
+                OriginalEntry {
+                    name: name.to_owned(),
+                    index,
+                    declared_size,
+                    bytes: OnceCell::new(),
+                },
+            );
+        }
+        Package {
+            source: &[],
+            archive: RefCell::new(None),
+            inflated_bytes: Cell::new(0),
+            original,
+            replacements: BTreeMap::new(),
+            additions: BTreeMap::new(),
+            removals: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn check_part_budget_and_try_set_part_enforce_part_and_expanded_limits() {
+        let mut package = package_with_declared_sizes(vec![
+            ("ppt/media/chunk1.bin", MAX_PART_BYTES),
+            ("ppt/media/chunk2.bin", MAX_PART_BYTES),
+            ("ppt/media/chunk3.bin", MAX_PART_BYTES),
+            ("ppt/media/chunk4.bin", MAX_PART_BYTES - 16),
+        ]);
+
+        // Rejects a single part larger than MAX_PART_BYTES.
+        let part_err = package
+            .check_part_budget("ppt/media/oversized.bin", MAX_PART_BYTES + 1)
+            .unwrap_err();
+        assert_eq!(part_err.code, "invalid-presentation");
+
+        // Rejects a new part that pushes active expanded bytes past MAX_EXPANDED_BYTES.
+        let expanded_err = package
+            .try_set_part("ppt/media/overflow.bin".to_owned(), vec![0_u8; 17])
+            .unwrap_err();
+        assert_eq!(expanded_err.code, "invalid-presentation");
+        assert!(!package.contains("ppt/media/overflow.bin"));
+        assert!(package.additions.is_empty());
+
+        // Replacing an existing part subtracts its active byte length before adding the new size,
+        // so in-place edits near 256 MiB succeed without false positives.
+        package
+            .check_part_budget("ppt/media/chunk4.bin", MAX_PART_BYTES)
+            .unwrap();
+        package
+            .try_set_part("ppt/media/chunk4.bin".to_owned(), vec![1_u8; 32])
+            .unwrap();
+        assert_eq!(package.part_len("ppt/media/chunk4.bin").unwrap(), 32);
+
+        // Untouched original entries must remain un-inflated.
+        assert!(!package.is_inflated("ppt/media/chunk1.bin"));
+        assert!(!package.is_inflated("ppt/media/chunk2.bin"));
+        assert!(!package.is_inflated("ppt/media/chunk3.bin"));
+    }
+
+    #[test]
+    fn check_part_budget_and_try_set_part_enforce_max_entries() {
+        let parts = (0..MAX_ENTRIES).map(|i| (format!("ppt/media/item{i}.bin"), Vec::new()));
+        let mut package = Package::from_test_parts(parts);
+
+        // Adding one more entry past MAX_ENTRIES is rejected immediately.
+        let err = package
+            .try_set_part("ppt/media/extra.bin".to_owned(), b"x".to_vec())
+            .unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(!package.contains("ppt/media/extra.bin"));
+        assert!(package.additions.is_empty());
+
+        // Replacing an existing entry at MAX_ENTRIES does not increase entry count and succeeds.
+        package
+            .try_set_part("ppt/media/item0.bin".to_owned(), b"updated".to_vec())
+            .unwrap();
+        assert_eq!(package.part("ppt/media/item0.bin").unwrap(), b"updated");
     }
 }
