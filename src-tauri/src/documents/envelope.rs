@@ -21,6 +21,8 @@ pub fn encode<T: Serialize>(metadata: &T, payload: &[u8]) -> AppResult<Vec<u8>> 
     Ok(output)
 }
 
+/// Encodes a WAE1 envelope in-place inside an owned payload buffer, avoiding a
+/// second full-size allocation for large binary IPC responses.
 pub fn encode_owned<T: Serialize>(metadata: &T, payload: Vec<u8>) -> AppResult<Vec<u8>> {
     encode_into_prefixed(metadata, payload, 0)
 }
@@ -149,6 +151,8 @@ mod tests {
             index: 4,
         };
         let bytes = encode(&metadata, &[0, 1, 254, 255]).unwrap();
+        let owned = encode_owned(&metadata, vec![0, 1, 254, 255]).unwrap();
+        assert_eq!(owned, bytes);
         let (decoded, payload) = decode::<Metadata>(&bytes, 4).unwrap();
         assert_eq!(decoded, metadata);
         assert_eq!(payload, [0, 1, 254, 255]);

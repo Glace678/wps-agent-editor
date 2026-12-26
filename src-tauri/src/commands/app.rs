@@ -191,6 +191,39 @@ pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
 /// [`crate::window_guard::WindowGuard::quit_completely_unanswered`]).
 const QUIT_UNRESPONSIVE_RENDERER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Minimum interval between `download` progress events emitted to the renderer.
+const UPDATE_PROGRESS_THROTTLE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(100);
+
+struct UpdateProgressThrottle {
+    interval: std::time::Duration,
+    last_emitted_at: Option<std::time::Instant>,
+}
+
+impl UpdateProgressThrottle {
+    fn new(interval: std::time::Duration) -> Self {
+        Self {
+            interval,
+            last_emitted_at: None,
+        }
+    }
+
+    fn should_emit(&mut self, event: &str, now: std::time::Instant) -> bool {
+        if event != "download" {
+            self.last_emitted_at = Some(now);
+            return true;
+        }
+        let allow = match self.last_emitted_at {
+            None => true,
+            Some(previous) => now.saturating_duration_since(previous) >= self.interval,
+        };
+        if allow {
+            self.last_emitted_at = Some(now);
+        }
+        allow
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReloadRequest {
@@ -202,7 +235,7 @@ pub fn app_window_close(window: WebviewWindow) -> AppResult<SuccessResult> {
     // Route through the same dirty-document flow as the native close button:
     // the renderer resolves every dirty tab and only then invokes
     // app_close_confirmed, which performs the actual close (wps_10 A1).
-    let _ = window.emit(CLOSE_REQUESTED_EVENT, ());
+    let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
     Ok(success())
 }
 
@@ -261,18 +294,87 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
     request_quit(&app, &state)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum QuitDispatchOutcome {
+    AlreadyArmed,
+    Armed(u64),
+    AllConfirmed,
+}
+
+fn dispatch_quit_requests<F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    labels: Vec<String>,
+    mut emit: F,
+) -> AppResult<QuitDispatchOutcome>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let Some(generation) = guard.lock().arm_quit(labels.iter().cloned()) else {
+        return Ok(QuitDispatchOutcome::AlreadyArmed);
+    };
+
+    let mut delivered = 0usize;
+    let mut failed_labels = Vec::new();
+    let mut last_error: Option<String> = None;
+    for label in &labels {
+        match emit(label) {
+            Ok(()) => delivered += 1,
+            Err(error) => {
+                log::warn!("Failed to emit {QUIT_REQUESTED_EVENT} to window {label}: {error}");
+                failed_labels.push(label.as_str());
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if delivered == 0 {
+        guard.lock().cancel_quit();
+        return Err(AppError::internal(last_error.unwrap_or_else(|| {
+            "Failed to deliver quit request to any open window".to_owned()
+        })));
+    }
+
+    if !failed_labels.is_empty() {
+        let mut locked = guard.lock();
+        let mut should_exit = false;
+        for label in failed_labels {
+            if locked.note_window_destroyed(label) {
+                should_exit = true;
+            }
+        }
+        if should_exit {
+            return Ok(QuitDispatchOutcome::AllConfirmed);
+        }
+    }
+
+    Ok(QuitDispatchOutcome::Armed(generation))
+}
+
 /// Begin the coordinated quit: every open window's renderer must resolve its
 /// dirty tabs (app_quit_confirmed) or cancel the whole flow
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
 /// application menu, and the native macOS menu.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
     let windows = app.webview_windows();
-    let Some(generation) = state.window_guard.lock().arm_quit(windows.keys().cloned()) else {
-        return Ok(success());
+    let labels: Vec<String> = windows.keys().cloned().collect();
+    let generation = match dispatch_quit_requests(&state.window_guard, labels, |label| {
+        let Some(window) = windows.get(label) else {
+            return Err(format!("Window {label} is no longer available"));
+        };
+        window
+            .emit_to(window.label(), QUIT_REQUESTED_EVENT, ())
+            .map_err(|error| error.to_string())
+    })? {
+        QuitDispatchOutcome::AlreadyArmed => return Ok(success()),
+        QuitDispatchOutcome::AllConfirmed => {
+            for label in app.webview_windows().keys() {
+                state.revoke_window(label);
+            }
+            app.exit(0);
+            return Ok(success());
+        }
+        QuitDispatchOutcome::Armed(generation) => generation,
     };
-    for window in windows.values() {
-        let _ = window.emit(QUIT_REQUESTED_EVENT, ());
-    }
 
     // Dead-WebView safety net (see QUIT_UNRESPONSIVE_RENDERER_TIMEOUT).
     let handle = app.clone();
@@ -318,7 +420,7 @@ pub fn app_quit_cancelled(
     state.window_guard.lock().cancel_quit();
     // Tell every window to close its save prompt.
     for window in app.webview_windows().values() {
-        let _ = window.emit(QUIT_CANCEL_EVENT, ());
+        let _ = window.emit_to(window.label(), QUIT_CANCEL_EVENT, ());
     }
     Ok(success())
 }
@@ -388,7 +490,7 @@ pub fn app_menu_perform(
                 force: action == "force-reload",
             };
             window
-                .emit(RELOAD_REQUEST_EVENT, request)
+                .emit_to(window.label(), RELOAD_REQUEST_EVENT, request)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
         "toggle-dev-tools" => {
@@ -412,7 +514,7 @@ pub fn app_menu_perform(
         | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
         | "open-terminal" | "run-multi-agent" => {
             window
-                .emit(&format!("menu:{action}"), ())
+                .emit_to(window.label(), &format!("menu:{action}"), ())
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
         _ => return Err(AppError::invalid("Unsupported application menu action")),
@@ -491,7 +593,11 @@ pub async fn app_update_install(
     })?;
     let version = update.version.clone();
     let downloaded = Arc::new(AtomicU64::new(0));
+    let throttle = Arc::new(parking_lot::Mutex::new(UpdateProgressThrottle::new(
+        UPDATE_PROGRESS_THROTTLE_INTERVAL,
+    )));
     let progress_downloaded = Arc::clone(&downloaded);
+    let progress_throttle = Arc::clone(&throttle);
     let progress_window = window.clone();
     let progress_version = version.clone();
     let payload = update
@@ -500,28 +606,40 @@ pub async fn app_update_install(
                 let downloaded = progress_downloaded
                     .fetch_add(chunk_size as u64, Ordering::Relaxed)
                     + chunk_size as u64;
-                let _ = progress_window.emit(
-                    "app:update-progress",
-                    UpdateProgress {
-                        event: "download",
-                        version: progress_version.clone(),
-                        downloaded,
-                        total,
-                    },
-                );
+                if progress_throttle
+                    .lock()
+                    .should_emit("download", std::time::Instant::now())
+                {
+                    let _ = progress_window.emit_to(
+                        progress_window.label(),
+                        "app:update-progress",
+                        UpdateProgress {
+                            event: "download",
+                            version: progress_version.clone(),
+                            downloaded,
+                            total,
+                        },
+                    );
+                }
             },
             || {},
         )
         .await?;
-    let _ = window.emit(
-        "app:update-progress",
-        UpdateProgress {
-            event: "verified",
-            version: version.clone(),
-            downloaded: downloaded.load(Ordering::Relaxed),
-            total: None,
-        },
-    );
+    if throttle
+        .lock()
+        .should_emit("verified", std::time::Instant::now())
+    {
+        let _ = window.emit_to(
+            window.label(),
+            "app:update-progress",
+            UpdateProgress {
+                event: "verified",
+                version: version.clone(),
+                downloaded: downloaded.load(Ordering::Relaxed),
+                total: None,
+            },
+        );
+    }
     let health = UpdateHealthTransaction::prepare(&app, &version)?;
     if let Err(error) = update.install(&payload) {
         let error: AppError = error.into();
@@ -529,15 +647,21 @@ pub async fn app_update_install(
         return Err(error);
     }
 
-    let _ = window.emit(
-        "app:update-progress",
-        UpdateProgress {
-            event: "installed",
-            version,
-            downloaded: 0,
-            total: None,
-        },
-    );
+    if throttle
+        .lock()
+        .should_emit("installed", std::time::Instant::now())
+    {
+        let _ = window.emit_to(
+            window.label(),
+            "app:update-progress",
+            UpdateProgress {
+                event: "installed",
+                version,
+                downloaded: 0,
+                total: None,
+            },
+        );
+    }
     app.request_restart();
     Ok(success())
 }
@@ -548,8 +672,32 @@ pub fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResult> {
     Ok(success())
 }
 
+fn select_target_window_label<'a>(windows: &[(&'a str, bool)]) -> Option<&'a str> {
+    windows
+        .iter()
+        .find(|(_, focused)| *focused)
+        .map(|(label, _)| *label)
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|(label, _)| *label == "main")
+                .map(|(label, _)| *label)
+        })
+        .or_else(|| windows.iter().map(|(label, _)| *label).min())
+}
+
+pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
+    let windows = app.webview_windows();
+    let candidates: Vec<(&str, bool)> = windows
+        .iter()
+        .map(|(label, window)| (label.as_str(), window.is_focused().unwrap_or(false)))
+        .collect();
+    let chosen = select_target_window_label(&candidates)?;
+    windows.get(chosen).cloned()
+}
+
 pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = target_window(app) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -638,12 +786,12 @@ pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
         "close-window" => {
             let window = focused_window(app);
             if let Some(window) = window {
-                let _ = window.emit(CLOSE_REQUESTED_EVENT, ());
+                let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
             }
         }
         _ => {
             if let Some(window) = focused_window(app) {
-                let _ = window.emit(&format!("menu:{action}"), ());
+                let _ = window.emit_to(window.label(), &format!("menu:{action}"), ());
             }
         }
     }
@@ -651,12 +799,146 @@ pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
 
 #[cfg(target_os = "macos")]
 fn focused_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
-    app.webview_windows()
-        .into_values()
-        .find(|window| window.is_focused().unwrap_or(false))
-        .or_else(|| app.get_webview_window("main"))
+    target_window(app)
 }
 
 fn success() -> SuccessResult {
     SuccessResult { success: true }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window_guard::WindowGuard;
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let entries = std::fs::read_dir(dir).expect("read src-tauri/src directory");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn count_call_occurrences(source: &str, needle: &str) -> usize {
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        production
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("//")
+            })
+            .map(|line| line.matches(needle).count())
+            .sum()
+    }
+
+    #[test]
+    fn static_audit_has_zero_unscoped_emits_and_scoped_emit_to_calls() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
+
+        let mut unscoped_hits = Vec::new();
+        let mut scoped_total = 0usize;
+
+        for file in files {
+            let content = std::fs::read_to_string(&file).expect("read rust source file");
+            let unscoped = count_call_occurrences(&content, ".emit(");
+            if unscoped > 0 {
+                unscoped_hits.push((file.display().to_string(), unscoped));
+            }
+            scoped_total += count_call_occurrences(&content, ".emit_to(");
+        }
+
+        assert!(
+            unscoped_hits.is_empty(),
+            "Found unscoped .emit( calls in src-tauri/src: {unscoped_hits:?}"
+        );
+        assert!(
+            scoped_total >= 14,
+            "Expected at least 14 lifecycle, menu, update, open-file, and agent sites to use .emit_to(, found {scoped_total}"
+        );
+    }
+
+    #[test]
+    fn request_quit_releases_failed_window_and_disarms_when_all_emits_fail() {
+        // Partial failure: one window emit fails, its label is released so the
+        // remaining window can complete the quit without wedging.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should still arm quit for delivered windows");
+        assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
+        assert!(
+            guard.lock().confirm_quit("main"),
+            "releasing failed doc-1 label allows main confirmation to finish quit"
+        );
+
+        // Total failure: every emit fails -> guard is disarmed and an error is returned.
+        let guard = Mutex::new(WindowGuard::default());
+        let error = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            |label| Err(format!("failed for {label}")),
+        )
+        .expect_err("all emit failures must return an error");
+        assert!(
+            error.message.contains("failed for"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            guard.lock().arm_quit(["main"]).is_some(),
+            "quit guard must be disarmed after total emit failure"
+        );
+    }
+
+    #[test]
+    fn update_progress_throttle_coalesces_downloads_and_always_emits_terminal_events() {
+        let mut throttle = UpdateProgressThrottle::new(Duration::from_millis(100));
+        let start = Instant::now();
+
+        assert!(throttle.should_emit("download", start));
+        assert!(!throttle.should_emit("download", start + Duration::from_millis(20)));
+        assert!(!throttle.should_emit("download", start + Duration::from_millis(99)));
+        assert!(throttle.should_emit("download", start + Duration::from_millis(100)));
+        assert!(!throttle.should_emit("download", start + Duration::from_millis(120)));
+
+        // Terminal events must always be emitted even within the throttle interval.
+        assert!(throttle.should_emit("verified", start + Duration::from_millis(125)));
+        assert!(throttle.should_emit("installed", start + Duration::from_millis(130)));
+    }
+
+    #[test]
+    fn target_window_prefers_focused_then_main_then_any_open_window() {
+        assert_eq!(
+            select_target_window_label(&[("main", false), ("document-2", true)]),
+            Some("document-2")
+        );
+        assert_eq!(
+            select_target_window_label(&[("document-2", false), ("main", false)]),
+            Some("main")
+        );
+        assert_eq!(
+            select_target_window_label(&[("document-2", false), ("document-1", false)]),
+            Some("document-1")
+        );
+        assert_eq!(select_target_window_label(&[]), None);
+    }
 }
