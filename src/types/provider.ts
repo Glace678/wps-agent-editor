@@ -60,6 +60,7 @@ export interface CustomProviderConfig {
 export type CustomProviderConnectionTestError =
   | 'invalid-base-url'
   | 'missing-api-key'
+  | 'unsupported-protocol'
   | 'unauthorized'
   | 'no-models'
   | 'connection-failed'

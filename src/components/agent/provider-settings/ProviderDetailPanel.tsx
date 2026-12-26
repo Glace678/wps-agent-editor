@@ -1,3 +1,4 @@
+import { memo, useEffect, useRef, useState } from 'react'
 import { Check, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -9,24 +10,25 @@ import type {
 } from '@/types/provider'
 import { ProviderLogo } from '../ProviderLogo'
 
-export function ProviderDetailPanel({
+export type BaseURLSaveResult =
+  | { ok: true; savedBaseURL: string }
+  | { ok: false; error: string }
+
+export type BaseURLResetResult =
+  | { ok: true; restoredBaseURL: string }
+  | { ok: false; error: string }
+
+export const ProviderDetailPanel = memo(function ProviderDetailPanel({
   selected,
   authStatus,
   selectedId,
   providerLink,
-  baseURL,
-  baseURLError,
-  baseURLSaved,
-  apiKey,
   apiKeyError,
   isSavingKey,
-  hasCustomBaseURL,
   isResettingBaseURL,
   labels,
-  onBaseURLChange,
   onSaveBaseURL,
   onResetBaseURL,
-  onApiKeyChange,
   onSaveKey,
   onDeleteKey,
   onOpenLink,
@@ -35,13 +37,8 @@ export function ProviderDetailPanel({
   authStatus: Record<string, AuthStatus>
   selectedId: string
   providerLink: string
-  baseURL: string
-  baseURLError: string
-  baseURLSaved: boolean
-  apiKey: string
   apiKeyError: string
   isSavingKey: boolean
-  hasCustomBaseURL: boolean
   isResettingBaseURL: boolean
   labels: {
     apiBaseUrl: string
@@ -58,14 +55,70 @@ export function ProviderDetailPanel({
     localNoApiKey: string
     apiDocumentation: string
   }
-  onBaseURLChange: (value: string) => void
-  onSaveBaseURL: () => void
-  onResetBaseURL: () => void
-  onApiKeyChange: (value: string) => void
-  onSaveKey: () => void
-  onDeleteKey: () => void
+  onSaveBaseURL: (baseURL: string) => Promise<BaseURLSaveResult>
+  onResetBaseURL: () => Promise<BaseURLResetResult>
+  onSaveKey: (apiKey: string) => Promise<boolean>
+  onDeleteKey: () => void | Promise<void>
   onOpenLink: (url: string) => void
 }) {
+  const [baseURL, setBaseURL] = useState(selected.api || '')
+  const [baseURLError, setBaseURLError] = useState('')
+  const [baseURLSaved, setBaseURLSaved] = useState(false)
+  const [apiKey, setApiKey] = useState('')
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+
+  useEffect(() => {
+    setBaseURL(selected.api || '')
+  }, [selectedId, selected.api])
+
+  useEffect(() => {
+    setBaseURLError('')
+    setBaseURLSaved(false)
+    setApiKey('')
+  }, [selectedId])
+
+  const defaultBaseURL = selected.defaultApi ?? selected.api ?? ''
+  const hasCustomBaseURL = baseURL.trim() !== defaultBaseURL.trim()
+
+  const handleSaveBaseURLClick = async () => {
+    const targetId = selectedId
+    const result = await onSaveBaseURL(baseURL)
+    if (selectedIdRef.current !== targetId) return
+    if (result.ok) {
+      setBaseURL(result.savedBaseURL)
+      setBaseURLError('')
+      setBaseURLSaved(true)
+    } else {
+      setBaseURLError(result.error)
+      setBaseURLSaved(false)
+    }
+  }
+
+  const handleResetBaseURLClick = async () => {
+    if (isResettingBaseURL) return
+    const targetId = selectedId
+    const previousValue = baseURL
+    setBaseURLError('')
+    const result = await onResetBaseURL()
+    if (selectedIdRef.current !== targetId) return
+    if (result.ok) {
+      setBaseURL(result.restoredBaseURL)
+      setBaseURLError('')
+      setBaseURLSaved(false)
+    } else {
+      setBaseURL(previousValue)
+      if (result.error) setBaseURLError(result.error)
+    }
+  }
+
+  const handleSaveKeyClick = async () => {
+    const targetId = selectedId
+    const saved = await onSaveKey(apiKey)
+    if (selectedIdRef.current !== targetId) return
+    if (saved) setApiKey('')
+  }
+
   return (
     <div className="space-y-5">
       <div>
@@ -119,11 +172,20 @@ export function ProviderDetailPanel({
           placeholder={labels.apiBaseUrlPlaceholder}
           value={baseURL}
           aria-invalid={Boolean(baseURLError)}
-          onChange={(event) => onBaseURLChange(event.target.value)}
+          onChange={(event) => {
+            setBaseURL(event.target.value)
+            setBaseURLError('')
+            setBaseURLSaved(false)
+          }}
         />
         {baseURLError && <p className="text-xs text-destructive">{baseURLError}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          <Button data-testid="provider-save-base-url" size="sm" onClick={onSaveBaseURL} disabled={!baseURL.trim()}>
+          <Button
+            data-testid="provider-save-base-url"
+            size="sm"
+            onClick={() => void handleSaveBaseURLClick()}
+            disabled={!baseURL.trim()}
+          >
             <svg
               data-testid="provider-save-base-url-icon"
               className="mr-1 h-[18px] w-[18px] shrink-0"
@@ -146,7 +208,7 @@ export function ProviderDetailPanel({
             size="sm"
             data-testid="provider-reset-base-url"
             variant="outline"
-            onClick={onResetBaseURL}
+            onClick={() => void handleResetBaseURLClick()}
             disabled={!hasCustomBaseURL || isResettingBaseURL}
           >
             <svg
@@ -196,13 +258,13 @@ export function ProviderDetailPanel({
               ? labels.configuredKeyPlaceholder
               : labels.enterApiKey}
             value={apiKey}
-            onChange={(event) => onApiKeyChange(event.target.value)}
+            onChange={(event) => setApiKey(event.target.value)}
           />
           <div className="flex gap-2">
             <Button
               size="sm"
               data-testid="provider-save-key"
-              onClick={onSaveKey}
+              onClick={() => void handleSaveKeyClick()}
               disabled={isSavingKey}
             >
               {isSavingKey ? <WaitingText text={labels.saveKey} /> : labels.saveKey}
@@ -212,7 +274,7 @@ export function ProviderDetailPanel({
                 size="sm"
                 variant="outline"
                 data-testid="provider-delete-key"
-                onClick={onDeleteKey}
+                onClick={() => void onDeleteKey()}
               >
                 <Trash2 className="mr-1 h-3 w-3" /> {labels.delete}
               </Button>
@@ -230,4 +292,4 @@ export function ProviderDetailPanel({
       )}
     </div>
   )
-}
+})

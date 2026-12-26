@@ -6,11 +6,33 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
+import { isImeComposing } from '@/lib/ime'
+
+export interface PopoverRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
 
 export interface PopoverPosition {
   left: number
   top: number
   width: number
+  maxHeight?: number
+}
+
+export interface ComputePopoverPositionOptions {
+  triggerRect: PopoverRect
+  popoverHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  minWidth: number
+  matchTriggerWidth?: boolean
+  gap?: number
+  padding?: number
 }
 
 interface UsePopoverOptions {
@@ -41,6 +63,64 @@ const POPUP_GAP = 4
 const VIEWPORT_PADDING = 12
 
 /**
+ * Returns false when the trigger has collapsed to zero size or scrolled
+ * completely outside the viewport so an open popover can dismiss cleanly.
+ */
+export function isTriggerVisibleInViewport(
+  triggerRect: PopoverRect,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  if (triggerRect.width <= 0 || triggerRect.height <= 0) return false
+  if (triggerRect.bottom <= 0 || triggerRect.top >= viewportHeight) return false
+  if (triggerRect.right <= 0 || triggerRect.left >= viewportWidth) return false
+  return true
+}
+
+/**
+ * Pure viewport-clamping calculation for a portalled popover. Picks below or
+ * above the trigger without overlapping it, and sets `maxHeight` only when
+ * neither side can fit `popoverHeight` inside the viewport padding.
+ */
+export function computePopoverPosition({
+  triggerRect,
+  popoverHeight,
+  viewportWidth,
+  viewportHeight,
+  minWidth,
+  matchTriggerWidth = true,
+  gap = POPUP_GAP,
+  padding = VIEWPORT_PADDING,
+}: ComputePopoverPositionOptions): PopoverPosition {
+  const maxViewportWidth = Math.max(0, viewportWidth - padding * 2)
+  const desiredWidth = matchTriggerWidth ? Math.max(triggerRect.width, minWidth) : minWidth
+  const width = Math.min(desiredWidth, maxViewportWidth)
+  const maxLeft = Math.max(padding, viewportWidth - width - padding)
+  const left = Math.min(Math.max(padding, triggerRect.left), maxLeft)
+
+  const belowTop = triggerRect.bottom + gap
+  const availableBelow = Math.max(0, Math.floor(viewportHeight - padding - belowTop))
+  const availableAbove = Math.max(0, Math.floor(triggerRect.top - gap - padding))
+
+  if (popoverHeight <= availableBelow) {
+    return { left, top: belowTop, width }
+  }
+  if (popoverHeight <= availableAbove) {
+    return { left, top: triggerRect.top - gap - popoverHeight, width }
+  }
+
+  if (availableBelow >= availableAbove) {
+    return { left, top: belowTop, width, maxHeight: availableBelow }
+  }
+  return {
+    left,
+    top: Math.max(padding, triggerRect.top - gap - availableAbove),
+    width,
+    maxHeight: availableAbove,
+  }
+}
+
+/**
  * Shared mechanics for a button-triggered, portalled popover: viewport-clamped
  * positioning (flipping above the trigger when space is tight), outside-click,
  * Escape and focus-leak dismissal, scroll/resize repositioning, and roving
@@ -59,42 +139,116 @@ export function usePopover({
   const popoverRef = useRef<HTMLElement | null>(null)
   const initialFocusRef = useRef<HTMLElement | null>(null)
   const optionsRef = useRef<HTMLElement | null>(null)
+  const repositionFrameRef = useRef<number | null>(null)
+  const restoreFocusFrameRef = useRef<number | null>(null)
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
+
+  const cancelPendingReposition = useCallback(() => {
+    if (repositionFrameRef.current !== null) {
+      cancelAnimationFrame(repositionFrameRef.current)
+      repositionFrameRef.current = null
+    }
+  }, [])
+
+  const cancelPendingFocusRestore = useCallback(() => {
+    if (restoreFocusFrameRef.current !== null) {
+      cancelAnimationFrame(restoreFocusFrameRef.current)
+      restoreFocusFrameRef.current = null
+    }
+  }, [])
+
+  const close = useCallback((restoreFocus = false) => {
+    cancelPendingReposition()
+    cancelPendingFocusRestore()
+    setOpen(false)
+    setPosition(null)
+    if (restoreFocus) {
+      restoreFocusFrameRef.current = requestAnimationFrame(() => {
+        restoreFocusFrameRef.current = null
+        const active = document.activeElement
+        if (
+          active
+          && active !== document.body
+          && active !== document.documentElement
+          && !popoverRef.current?.contains(active)
+          && !triggerRef.current?.contains(active)
+        ) {
+          return
+        }
+        triggerRef.current?.focus({ preventScroll: true })
+      })
+    }
+  }, [cancelPendingFocusRestore, cancelPendingReposition])
+
+  const repositionRef = useRef<() => void>(() => undefined)
 
   const reposition = useCallback(() => {
     const trigger = triggerRef.current
     const popover = popoverRef.current
     if (!trigger || !popover) return
     const triggerRect = trigger.getBoundingClientRect()
-    const popoverHeight = popover.getBoundingClientRect().height
-    const width = Math.min(
-      Math.max(triggerRect.width, minWidth),
-      window.innerWidth - VIEWPORT_PADDING * 2,
-    )
-    const left = Math.min(
-      Math.max(VIEWPORT_PADDING, triggerRect.left),
-      window.innerWidth - width - VIEWPORT_PADDING,
-    )
-    const below = triggerRect.bottom + POPUP_GAP
-    const above = triggerRect.top - POPUP_GAP - popoverHeight
-    const top = below + popoverHeight <= window.innerHeight - VIEWPORT_PADDING
-      ? below
-      : Math.max(VIEWPORT_PADDING, above)
-    setPosition({ left, top, width })
-  }, [minWidth])
+    if (!isTriggerVisibleInViewport(triggerRect, window.innerWidth, window.innerHeight)) {
+      close()
+      return
+    }
+    const rectHeight = popover.getBoundingClientRect().height
+    const innerOverflow = optionsRef.current
+      ? Math.max(0, optionsRef.current.scrollHeight - optionsRef.current.clientHeight)
+      : 0
+    const popoverHeight = Math.max(rectHeight, popover.scrollHeight, rectHeight + innerOverflow)
+    const next = computePopoverPosition({
+      triggerRect,
+      popoverHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      minWidth,
+    })
+    let unclampedFromTight = false
+    setPosition((prev) => {
+      if (
+        prev
+        && prev.left === next.left
+        && prev.top === next.top
+        && prev.width === next.width
+        && prev.maxHeight === next.maxHeight
+      ) {
+        return prev
+      }
+      if (prev?.maxHeight !== undefined && next.maxHeight === undefined) {
+        unclampedFromTight = true
+      }
+      return next
+    })
+    if (unclampedFromTight && repositionFrameRef.current === null) {
+      repositionFrameRef.current = requestAnimationFrame(() => {
+        repositionFrameRef.current = null
+        repositionRef.current()
+      })
+    }
+  }, [close, minWidth])
 
-  const close = useCallback((restoreFocus = false) => {
-    setOpen(false)
-    setPosition(null)
-    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
-  }, [])
+  repositionRef.current = reposition
+
+  const scheduleReposition = useCallback(() => {
+    if (repositionFrameRef.current !== null) return
+    repositionFrameRef.current = requestAnimationFrame(() => {
+      repositionFrameRef.current = null
+      reposition()
+    })
+  }, [reposition])
 
   const show = useCallback(() => {
     if (blocked?.()) return
+    cancelPendingFocusRestore()
     setPosition(null)
     setOpen(true)
-  }, [blocked])
+  }, [blocked, cancelPendingFocusRestore])
+
+  useEffect(() => () => {
+    cancelPendingReposition()
+    cancelPendingFocusRestore()
+  }, [cancelPendingFocusRestore, cancelPendingReposition])
 
   const focusOption = useCallback((index: number) => {
     const options = [
@@ -126,6 +280,7 @@ export function usePopover({
       if (!isInside(event.target)) close()
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         close(true)
@@ -134,22 +289,28 @@ export function usePopover({
     const handleFocusIn = (event: FocusEvent) => {
       if (!isInside(event.target)) close()
     }
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return
+      scheduleReposition()
+    }
 
     document.addEventListener('pointerdown', handlePointerDown, true)
     document.addEventListener('keydown', handleKeyDown, true)
     document.addEventListener('focusin', handleFocusIn, true)
-    window.addEventListener('resize', reposition)
-    window.addEventListener('scroll', reposition, true)
+    window.addEventListener('resize', scheduleReposition)
+    window.addEventListener('scroll', handleScroll, true)
     return () => {
+      cancelPendingReposition()
       document.removeEventListener('pointerdown', handlePointerDown, true)
       document.removeEventListener('keydown', handleKeyDown, true)
       document.removeEventListener('focusin', handleFocusIn, true)
-      window.removeEventListener('resize', reposition)
-      window.removeEventListener('scroll', reposition, true)
+      window.removeEventListener('resize', scheduleReposition)
+      window.removeEventListener('scroll', handleScroll, true)
     }
-  }, [close, open, reposition])
+  }, [cancelPendingReposition, close, open, scheduleReposition])
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     const options = [
       ...(optionsRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []),
     ]

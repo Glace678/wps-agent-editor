@@ -5,7 +5,7 @@ use crate::{
         OutputUtf8,
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
@@ -32,12 +32,13 @@ const MAX_PENDING_WRITES: usize = 4;
 /// Total time a write may take before the caller gets `pty-write-timeout`
 /// (wps_02 D-5).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const REAPER_INTERVAL: Duration = Duration::from_secs(60);
-/// Output coalescing window/buffer used on Unix (wps_02 D-6).
-#[cfg(unix)]
+/// Output coalescing window/buffer used across platforms (wps_02 D-6).
 const COALESCE_WINDOW: Duration = Duration::from_millis(8);
-#[cfg(unix)]
 const MAX_COALESCE_BYTES: usize = 64 * 1024;
+#[cfg(not(unix))]
+const RAW_READ_QUEUE_CAPACITY: usize = 16;
+const OUTPUT_LIMIT_NOTICE: &str =
+    "\r\n[terminal output limit reached; further output is discarded, session stays active]\r\n";
 
 type PtyChild = Box<dyn Child + Send + Sync>;
 
@@ -45,6 +46,64 @@ type PtyChild = Box<dyn Child + Send + Sync>;
 struct WriteRequest {
     bytes: Vec<u8>,
     reply: mpsc::Sender<std::io::Result<()>>,
+}
+
+#[cfg(unix)]
+struct WakePipe {
+    read_fd: std::os::fd::OwnedFd,
+    write_fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [-1_i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Wrap both descriptors immediately so any subsequent error closes them.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if status < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self { read_fd, write_fd })
+    }
+
+    fn read_fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.read_fd.as_raw_fd()
+    }
+
+    fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        let byte = [1_u8];
+        loop {
+            let written =
+                unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
+            if written >= 0 {
+                return;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // EAGAIN/EWOULDBLOCK means the pipe already has unread wakeup bytes.
+            return;
+        }
+    }
 }
 
 struct TerminalSession {
@@ -62,6 +121,10 @@ struct TerminalSession {
     orphan_marker: Option<PathBuf>,
     output_bytes: AtomicUsize,
     stopping: AtomicBool,
+    #[cfg(unix)]
+    wake_pipe: WakePipe,
+    #[cfg(not(unix))]
+    reader_wake: Mutex<Option<SyncSender<Vec<u8>>>>,
     started: Instant,
     events: Channel<TerminalEvent>,
 }
@@ -92,6 +155,11 @@ pub struct TerminalEvent {
 fn sessions() -> &'static Mutex<HashMap<String, Arc<TerminalSession>>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<TerminalSession>>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reaper_condvar() -> &'static Condvar {
+    static REAPER_CONDVAR: OnceLock<Condvar> = OnceLock::new();
+    REAPER_CONDVAR.get_or_init(Condvar::new)
 }
 
 fn key(window_label: &str, session_id: &str) -> String {
@@ -254,6 +322,10 @@ pub fn start(
     // verbatim working directories and falls back to C:\Windows.
     let cwd = dunce::simplified(&cwd).to_path_buf();
 
+    #[cfg(unix)]
+    let wake_pipe =
+        WakePipe::new().map_err(|error| AppError::new(codes::PTY_ERROR, error.to_string()))?;
+
     // Open the PTY and spawn the shell before touching the registry. If a
     // concurrent start for the same key wins the race below, the freshly
     // spawned child is rolled back here (review report P8: the previous
@@ -328,6 +400,10 @@ pub fn start(
         orphan_marker,
         output_bytes: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
+        #[cfg(unix)]
+        wake_pipe,
+        #[cfg(not(unix))]
+        reader_wake: Mutex::new(None),
         started: Instant::now(),
         events,
     });
@@ -356,6 +432,7 @@ pub fn start(
             ))
         } else {
             active.insert(session_key, session.clone());
+            reaper_condvar().notify_one();
             Ok(())
         }
     };
@@ -408,22 +485,29 @@ pub fn write(window: &WebviewWindow, session_id: &str, data: String) -> AppResul
             "The terminal session has ended",
         ));
     }
+    send_write_request(&session.write_requests, data.into_bytes(), WRITE_TIMEOUT)
+    // The stuck-write window: a timed-out request may still complete when the
+    // child resumes; later requests queue behind it until the queue reports
+    // busy. Stopping the session kills the child and unblocks the writer.
+}
+
+fn send_write_request(
+    write_requests: &SyncSender<WriteRequest>,
+    bytes: Vec<u8>,
+    timeout: Duration,
+) -> AppResult<()> {
     let (reply, outcome) = mpsc::channel();
     // Bounded enqueue: when a previous write is stuck and the queue is full,
     // fail fast with `pty-write-busy` instead of piling up pending writes.
-    session
-        .write_requests
-        .try_send(WriteRequest {
-            bytes: data.into_bytes(),
-            reply,
-        })
+    write_requests
+        .try_send(WriteRequest { bytes, reply })
         .map_err(|_| {
             AppError::new(
                 codes::PTY_WRITE_BUSY,
                 "The terminal is not accepting input right now",
             )
         })?;
-    match outcome.recv_timeout(WRITE_TIMEOUT) {
+    match outcome.recv_timeout(timeout) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.into()),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(AppError::new(
@@ -434,9 +518,6 @@ pub fn write(window: &WebviewWindow, session_id: &str, data: String) -> AppResul
             "The terminal writer thread stopped unexpectedly",
         )),
     }
-    // The stuck-write window: a timed-out request may still complete when the
-    // child resumes; later requests queue behind it until the queue reports
-    // busy. Stopping the session kills the child and unblocks the writer.
 }
 
 pub fn resize(window: &WebviewWindow, session_id: &str, cols: u16, rows: u16) -> AppResult<()> {
@@ -455,7 +536,14 @@ pub fn resize(window: &WebviewWindow, session_id: &str, cols: u16, rows: u16) ->
 }
 
 pub fn kill(window_label: &str, session_id: &str) -> AppResult<bool> {
-    let Some(session) = sessions().lock().remove(&key(window_label, session_id)) else {
+    let Some(session) = ({
+        let mut active = sessions().lock();
+        let removed = active.remove(&key(window_label, session_id));
+        if removed.is_some() && active.is_empty() {
+            reaper_condvar().notify_one();
+        }
+        removed
+    }) else {
         return Ok(false);
     };
     stop_session(&session);
@@ -471,9 +559,14 @@ pub fn kill_window(window_label: &str) -> usize {
                 (session.window_label == window_label).then_some(key.clone())
             })
             .collect::<Vec<_>>();
-        keys.into_iter()
+        let removed = keys
+            .into_iter()
             .filter_map(|key| active.remove(&key))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        if !removed.is_empty() && active.is_empty() {
+            reaper_condvar().notify_one();
+        }
+        removed
     };
     for session in &removed {
         stop_session(session);
@@ -510,44 +603,213 @@ fn start_result(session: &TerminalSession) -> TerminalStartResult {
     }
 }
 
+struct OutputCoalescer<'a> {
+    output_bytes: &'a AtomicUsize,
+    decoder: OutputUtf8,
+    batch: String,
+    deadline: Option<Instant>,
+    over_limit: bool,
+    // The 4 MiB notice fires once; over-limit bytes are drained and
+    // discarded while the session itself stays alive (wps_10 B2).
+    limit_notice_sent: bool,
+    channel_closed: bool,
+}
+
+impl<'a> OutputCoalescer<'a> {
+    fn new(output_bytes: &'a AtomicUsize) -> Self {
+        Self {
+            output_bytes,
+            decoder: OutputUtf8::default(),
+            batch: String::new(),
+            deadline: None,
+            over_limit: false,
+            limit_notice_sent: false,
+            channel_closed: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], now: Instant) {
+        if bytes.is_empty() {
+            return;
+        }
+        let previous = self.output_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        let keep = if previous >= OUTPUT_LIMIT_BYTES {
+            0
+        } else {
+            bytes.len().min(OUTPUT_LIMIT_BYTES - previous)
+        };
+        self.decoder.append(&bytes[..keep], &mut self.batch);
+        if keep < bytes.len() {
+            self.over_limit = true;
+        }
+        if self.deadline.is_none() {
+            self.deadline = Some(now + COALESCE_WINDOW);
+        }
+    }
+
+    fn can_coalesce_more(&self) -> bool {
+        !self.over_limit && self.batch.len() < MAX_COALESCE_BYTES
+    }
+
+    fn remaining_window(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
+        if self.channel_closed {
+            return false;
+        }
+        if self.over_limit && !self.limit_notice_sent {
+            self.decoder.finish(&mut self.batch);
+        }
+        if !self.batch.is_empty() {
+            let sent = emit(&self.batch);
+            self.batch.clear();
+            if !sent {
+                self.channel_closed = true;
+                self.deadline = None;
+                return false;
+            }
+        }
+        if self.over_limit && !self.limit_notice_sent {
+            let sent = emit(OUTPUT_LIMIT_NOTICE);
+            self.limit_notice_sent = true;
+            if !sent {
+                self.channel_closed = true;
+                self.deadline = None;
+                return false;
+            }
+        }
+        self.deadline = None;
+        true
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
+        if self.channel_closed {
+            return false;
+        }
+        self.decoder.finish(&mut self.batch);
+        if !self.batch.is_empty() {
+            let sent = emit(&self.batch);
+            self.batch.clear();
+            if !sent {
+                self.channel_closed = true;
+                self.deadline = None;
+                return false;
+            }
+        }
+        if self.over_limit && !self.limit_notice_sent {
+            let sent = emit(OUTPUT_LIMIT_NOTICE);
+            self.limit_notice_sent = true;
+            if !sent {
+                self.channel_closed = true;
+                self.deadline = None;
+                return false;
+            }
+        }
+        self.deadline = None;
+        true
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn drain_coalesced_channel(
+    rx: mpsc::Receiver<Vec<u8>>,
+    output_bytes: &AtomicUsize,
+    stopping: &AtomicBool,
+    mut emit: impl FnMut(&str) -> bool,
+) {
+    let mut coalescer = OutputCoalescer::new(output_bytes);
+    'read: loop {
+        let first = loop {
+            if stopping.load(Ordering::SeqCst) {
+                break 'read;
+            }
+            match rx.recv() {
+                // Empty chunks act as explicit stop/wake control signals.
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => break chunk,
+                Err(_) => break 'read,
+            }
+        };
+        if stopping.load(Ordering::SeqCst) {
+            break 'read;
+        }
+        coalescer.push(&first, Instant::now());
+
+        let mut eof = false;
+        'coalesce: while coalescer.can_coalesce_more() {
+            if stopping.load(Ordering::SeqCst) {
+                break 'coalesce;
+            }
+            let Some(remaining) = coalescer.remaining_window(Instant::now()) else {
+                break 'coalesce;
+            };
+            if remaining.is_zero() {
+                break 'coalesce;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(extra) if extra.is_empty() => {
+                    if stopping.load(Ordering::SeqCst) {
+                        break 'coalesce;
+                    }
+                }
+                Ok(extra) => coalescer.push(&extra, Instant::now()),
+                Err(mpsc::RecvTimeoutError::Timeout) => break 'coalesce,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    eof = true;
+                    break 'coalesce;
+                }
+            }
+        }
+
+        if !coalescer.flush(&mut emit) {
+            break 'read;
+        }
+        if eof {
+            break 'read;
+        }
+    }
+    // Drop the receiver before finish/cleanup so a blocked raw reader thread
+    // unblocks immediately instead of waiting on a full sync_channel.
+    drop(rx);
+    coalescer.finish(&mut emit);
+}
+
+#[cfg(unix)]
 fn spawn_reader(
     session: Arc<TerminalSession>,
     mut reader: Box<dyn Read + Send>,
-    #[cfg(unix)] reader_fd: i32,
+    reader_fd: i32,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name(format!("pty-reader-{}", session.id))
-        // Mutability of batch/keep/hit_limit/eof is consumed only by the
-        // Unix-gated coalescing block.
-        .spawn(#[allow(unused_mut)] move || {
+        .spawn(move || {
             let mut buffer = [0_u8; 8192];
-            let mut decoder = OutputUtf8::default();
-            // The 4 MiB notice fires once; over-limit bytes are drained and
-            // discarded while the session itself stays alive (wps_10 B2).
-            let mut limit_notice_sent = false;
+            let mut coalescer = OutputCoalescer::new(&session.output_bytes);
+            let wake_fd = session.wake_pipe.read_fd();
             'read: loop {
-                // Unix: poll with a bounded timeout so an idle, stopping session
-                // exits promptly instead of sitting in a blocking read.
-                #[cfg(unix)]
-                {
-                    let mut can_read = false;
-                    while !can_read {
-                        match wait_readable(reader_fd, 250, &session.stopping) {
-                            Ok(true) => can_read = true,
-                            Ok(false) => {
-                                if session.stopping.load(Ordering::SeqCst) {
-                                    break 'read;
-                                }
-                            }
-                            // wps_10 D1: a poll failure kills the reader thread;
-                            // previously the session died silently.
-                            Err(error) => {
-                                log::warn!(
-                                    "PTY reader poll failed, ending reader for session {}: {error}",
-                                    session.id
-                                );
+                // Unix: block indefinitely in poll() over both the PTY master
+                // fd and the per-session wakeup pipe so idle terminals incur
+                // zero periodic wakeups while stopping still wakes immediately.
+                let mut can_read = false;
+                while !can_read {
+                    match wait_readable(reader_fd, wake_fd, -1, &session.stopping) {
+                        Ok(true) => can_read = true,
+                        Ok(false) => {
+                            if session.stopping.load(Ordering::SeqCst) {
                                 break 'read;
                             }
+                        }
+                        // wps_10 D1: a poll failure kills the reader thread;
+                        // previously the session died silently.
+                        Err(error) => {
+                            log::warn!(
+                                "PTY reader poll failed, ending reader for session {}: {error}",
+                                session.id
+                            );
+                            break 'read;
                         }
                     }
                 }
@@ -557,7 +819,7 @@ fn spawn_reader(
                     // unexpected and warned. Both still reap and emit_exit below.
                     Ok(0) => {
                         log::debug!("PTY reader reached EOF for session {}", session.id);
-                        break;
+                        break 'read;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
@@ -565,112 +827,159 @@ fn spawn_reader(
                             "PTY reader read failed, ending reader for session {}: {error}",
                             session.id
                         );
-                        break;
+                        break 'read;
                     }
                     Ok(count) => count,
                 };
-                let previous = session.output_bytes.fetch_add(count, Ordering::Relaxed);
-                let mut keep = if previous >= OUTPUT_LIMIT_BYTES {
-                    0
-                } else {
-                    count.min(OUTPUT_LIMIT_BYTES - previous)
-                };
-                let mut batch = String::new();
-                decoder.append(&buffer[..keep], &mut batch);
-                let mut over_limit = keep < count;
+                coalescer.push(&buffer[..count], Instant::now());
                 let mut eof = false;
 
                 // Coalesce further bytes that are already queued, within a short
                 // window, so high-throughput output emits one event instead of
-                // one per read (Unix only; wps_02 D-6).
-                #[cfg(unix)]
-                {
-                    let deadline = Instant::now() + COALESCE_WINDOW;
-                    'coalesce: while !over_limit && batch.len() < MAX_COALESCE_BYTES {
-                        let timeout = deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .min(i32::MAX as u128) as i32;
-                        match wait_readable(reader_fd, timeout + 1, &session.stopping) {
-                            Ok(true) => {}
-                            _ => break 'coalesce,
+                // one per read (wps_02 D-6).
+                'coalesce: while coalescer.can_coalesce_more() {
+                    let Some(remaining) = coalescer.remaining_window(Instant::now()) else {
+                        break 'coalesce;
+                    };
+                    if remaining.is_zero() {
+                        break 'coalesce;
+                    }
+                    let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+                    match wait_readable(
+                        reader_fd,
+                        wake_fd,
+                        timeout.saturating_add(1),
+                        &session.stopping,
+                    ) {
+                        Ok(true) => {}
+                        _ => break 'coalesce,
+                    }
+                    match reader.read(&mut buffer) {
+                        Ok(0) => {
+                            eof = true;
+                            break 'coalesce;
                         }
-                        match reader.read(&mut buffer) {
-                            Ok(0) => {
-                                eof = true;
-                                break 'coalesce;
-                            }
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::Interrupted =>
-                            {
-                                continue 'coalesce
-                            }
-                            Err(error) => {
-                                log::debug!(
-                                    "PTY output coalescing ended on read error for session {}: {error}",
-                                    session.id
-                                );
-                                break 'coalesce;
-                            }
-                            Ok(extra) => {
-                                let previous =
-                                    session.output_bytes.fetch_add(extra, Ordering::Relaxed);
-                                keep = if previous >= OUTPUT_LIMIT_BYTES {
-                                    0
-                                } else {
-                                    extra.min(OUTPUT_LIMIT_BYTES - previous)
-                                };
-                                decoder.append(&buffer[..keep], &mut batch);
-                                if keep < extra {
-                                    over_limit = true;
-                                }
-                            }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            continue 'coalesce;
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "PTY output coalescing ended on read error for session {}: {error}",
+                                session.id
+                            );
+                            break 'coalesce;
+                        }
+                        Ok(extra) => {
+                            coalescer.push(&buffer[..extra], Instant::now());
                         }
                     }
                 }
 
-                if over_limit && !limit_notice_sent {
-                    decoder.finish(&mut batch);
-                }
-                if !batch.is_empty() {
-                    emit_output(&session, &batch);
-                }
-                if over_limit && !limit_notice_sent {
-                    emit_output(
-                        &session,
-                        "\r\n[terminal output limit reached; further output is discarded, session stays active]\r\n",
-                    );
-                    limit_notice_sent = true;
+                if !coalescer.flush(&mut |text| emit_output(&session, text)) {
+                    break 'read;
                 }
                 if eof {
                     break 'read;
                 }
             }
-            let mut tail = String::new();
-            decoder.finish(&mut tail);
-            if !tail.is_empty() {
-                emit_output(&session, &tail);
-            }
+            coalescer.finish(&mut |text| emit_output(&session, text));
             let code = terminate_session_child(&session);
             remove_session_if_same(&session);
             clear_orphan_marker(&session);
-            emit_exit(&session, code);
+            let _ = emit_exit(&session, code);
         })?;
     Ok(())
 }
 
-/// Poll `fd` for input. Returns true when readable, false on timeout.
+#[cfg(not(unix))]
+fn spawn_reader(
+    session: Arc<TerminalSession>,
+    mut reader: Box<dyn Read + Send>,
+) -> std::io::Result<()> {
+    struct ClearReaderWake(Arc<TerminalSession>);
+    impl Drop for ClearReaderWake {
+        fn drop(&mut self) {
+            self.0.reader_wake.lock().take();
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(RAW_READ_QUEUE_CAPACITY);
+    *session.reader_wake.lock() = Some(tx.clone());
+    let raw_session = session.clone();
+    std::thread::Builder::new()
+        .name(format!("pty-raw-reader-{}", raw_session.id))
+        .spawn(move || {
+            let _clear_on_exit = ClearReaderWake(raw_session.clone());
+            let mut buffer = [0_u8; 8192];
+            loop {
+                if raw_session.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let count = match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        log::debug!("PTY reader reached EOF for session {}", raw_session.id);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        log::warn!(
+                            "PTY reader read failed, ending reader for session {}: {error}",
+                            raw_session.id
+                        );
+                        break;
+                    }
+                    Ok(count) => count,
+                };
+                if tx.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        })?;
+    std::thread::Builder::new()
+        .name(format!("pty-reader-{}", session.id))
+        .spawn(move || {
+            drain_coalesced_channel(rx, &session.output_bytes, &session.stopping, |text| {
+                emit_output(&session, text)
+            });
+            let code = terminate_session_child(&session);
+            remove_session_if_same(&session);
+            clear_orphan_marker(&session);
+            let _ = emit_exit(&session, code);
+        })?;
+    Ok(())
+}
+
+/// Poll `fd` and `wake_fd` for input. Returns true when `fd` is readable/hung up,
+/// false on timeout, signal interrupt, or stop wakeup.
 #[cfg(unix)]
-fn wait_readable(fd: i32, timeout_ms: i32, stopping: &AtomicBool) -> std::io::Result<bool> {
+fn wait_readable(
+    fd: i32,
+    wake_fd: i32,
+    timeout_ms: i32,
+    stopping: &AtomicBool,
+) -> std::io::Result<bool> {
     if stopping.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+    let mut pollfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let ready = unsafe {
+        libc::poll(
+            pollfds.as_mut_ptr(),
+            pollfds.len() as libc::nfds_t,
+            timeout_ms,
+        )
     };
-    let ready = unsafe { libc::poll(&mut pollfd as *mut _, 1, timeout_ms) };
     if ready < 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::EINTR) {
@@ -678,12 +987,53 @@ fn wait_readable(fd: i32, timeout_ms: i32, stopping: &AtomicBool) -> std::io::Re
         }
         return Err(error);
     }
-    if pollfd.revents & libc::POLLNVAL != 0 {
+    if pollfds[0].revents & libc::POLLNVAL != 0 {
         return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    if pollfds[1].revents != 0 || stopping.load(Ordering::SeqCst) {
+        return Ok(false);
     }
     // A hung-up peer can leave no queued bytes. Reading then reports EOF
     // (or the PTY's platform-specific error) and lets the reader reap.
-    Ok(ready > 0 && pollfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
+    Ok(ready > 0 && pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
+}
+
+fn wait_and_collect_expired<T>(
+    active_sessions: &Mutex<HashMap<String, T>>,
+    condvar: &Condvar,
+    max_age: Duration,
+    started_of: impl Fn(&T) -> Instant,
+) -> Vec<T> {
+    let mut active = active_sessions.lock();
+    loop {
+        let now = Instant::now();
+        let expired_keys = active
+            .iter()
+            .filter(|(_, session)| now.saturating_duration_since(started_of(session)) >= max_age)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        if !expired_keys.is_empty() {
+            return expired_keys
+                .into_iter()
+                .filter_map(|key| active.remove(&key))
+                .collect();
+        }
+        match active
+            .values()
+            .map(|session| started_of(session) + max_age)
+            .min()
+        {
+            None => {
+                // Park indefinitely while no PTY sessions are active.
+                condvar.wait(&mut active);
+            }
+            Some(deadline) => {
+                // Sleep until the earliest session reaches MAX_SESSION_AGE or
+                // the session map changes.
+                condvar.wait_until(&mut active, deadline);
+            }
+        }
+    }
 }
 
 fn ensure_reaper() {
@@ -692,20 +1042,14 @@ fn ensure_reaper() {
         std::thread::Builder::new()
             .name("pty-session-reaper".into())
             .spawn(|| loop {
-                std::thread::sleep(REAPER_INTERVAL);
-                let expired = {
-                    let mut active = sessions().lock();
-                    let keys = active
-                        .iter()
-                        .filter(|(_, session)| session.started.elapsed() >= MAX_SESSION_AGE)
-                        .map(|(key, _)| key.clone())
-                        .collect::<Vec<_>>();
-                    keys.into_iter()
-                        .filter_map(|key| active.remove(&key))
-                        .collect::<Vec<_>>()
-                };
+                let expired = wait_and_collect_expired(
+                    sessions(),
+                    reaper_condvar(),
+                    MAX_SESSION_AGE,
+                    |session| session.started,
+                );
                 for session in expired {
-                    emit_output(&session, "\r\n[terminal session expired]\r\n");
+                    let _ = emit_output(&session, "\r\n[terminal session expired]\r\n");
                     stop_session(&session);
                 }
             })
@@ -721,6 +1065,9 @@ fn remove_session_if_same(session: &Arc<TerminalSession>) {
         .is_some_and(|candidate| Arc::ptr_eq(candidate, session))
     {
         active.remove(&session_key);
+        if active.is_empty() {
+            reaper_condvar().notify_one();
+        }
     }
 }
 
@@ -732,6 +1079,12 @@ fn stop_session(session: &TerminalSession) {
 fn terminate_session_child(session: &TerminalSession) -> Option<u32> {
     let mut child = session.child.lock();
     let first = !session.stopping.swap(true, Ordering::SeqCst);
+    #[cfg(unix)]
+    session.wake_pipe.wake();
+    #[cfg(not(unix))]
+    if let Some(tx) = session.reader_wake.lock().take() {
+        let _ = tx.try_send(Vec::new());
+    }
     match child.try_wait() {
         Ok(Some(status)) => return Some(status.exit_code()),
         Err(error) => log::debug!("PTY exit status not ready: {error}"),
@@ -759,24 +1112,38 @@ fn terminate_session_child(session: &TerminalSession) -> Option<u32> {
     }
 }
 
-fn emit_output(session: &TerminalSession, text: &str) {
-    let _ = session.events.send(TerminalEvent {
+fn emit_output(session: &TerminalSession, text: &str) -> bool {
+    if let Err(error) = session.events.send(TerminalEvent {
         kind: "output",
         text: Some(text.to_owned()),
         code: None,
         session_id: session.id.clone(),
         window_label: session.window_label.clone(),
-    });
+    }) {
+        log::debug!(
+            "Failed to send terminal output event for session {}: {error}",
+            session.id
+        );
+        return false;
+    }
+    true
 }
 
-fn emit_exit(session: &TerminalSession, code: Option<u32>) {
-    let _ = session.events.send(TerminalEvent {
+fn emit_exit(session: &TerminalSession, code: Option<u32>) -> bool {
+    if let Err(error) = session.events.send(TerminalEvent {
         kind: "exit",
         text: None,
         code: code.and_then(|value| i32::try_from(value).ok()),
         session_id: session.id.clone(),
         window_label: session.window_label.clone(),
-    });
+    }) {
+        log::debug!(
+            "Failed to send terminal exit event for session {}: {error}",
+            session.id
+        );
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -821,6 +1188,256 @@ mod tests {
             assert!(shell.is_absolute());
         }
     }
+
+    #[test]
+    fn coalescer_flushes_when_batch_reaches_64kib_limit() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(32);
+        let output_bytes = AtomicUsize::new(0);
+        let stopping = AtomicBool::new(false);
+        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let emitted_clone = emitted.clone();
+
+        // Pre-enqueue all 9 chunks of 8 KiB (72 KiB total) before starting the
+        // worker so OS scheduler preemption between sends cannot split the first
+        // 64 KiB batch under heavy CI load.
+        for _ in 0..9 {
+            tx.send(vec![b'a'; 8 * 1024]).unwrap();
+        }
+        drop(tx);
+
+        let worker = std::thread::spawn(move || {
+            drain_coalesced_channel(rx, &output_bytes, &stopping, |text| {
+                emitted_clone.lock().push(text.to_owned());
+                true
+            });
+        });
+        worker.join().unwrap();
+
+        let batches = emitted.lock();
+        assert!(
+            batches.len() >= 2,
+            "expected at least 2 batches, got {}",
+            batches.len()
+        );
+        assert_eq!(batches[0].len(), MAX_COALESCE_BYTES);
+        let total: usize = batches.iter().map(String::len).sum();
+        assert_eq!(total, 9 * 8 * 1024);
+    }
+
+    #[test]
+    fn coalescer_flushes_after_8ms_window_while_stream_stays_open() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let output_bytes = AtomicUsize::new(0);
+        let stopping = AtomicBool::new(false);
+        let (flushed_tx, flushed_rx) = mpsc::channel::<String>();
+
+        // Pre-enqueue both chunks before starting the worker while keeping `tx`
+        // open so both chunks are guaranteed to coalesce into a single 8 ms batch.
+        tx.send(b"hello ".to_vec()).unwrap();
+        tx.send(b"world".to_vec()).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            drain_coalesced_channel(rx, &output_bytes, &stopping, |text| {
+                let _ = flushed_tx.send(text.to_owned());
+                true
+            });
+        });
+
+        // Keep `tx` open: the coalescer must flush after COALESCE_WINDOW (8 ms)
+        // without waiting for EOF.
+        let batch = flushed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("expected 8 ms coalescing window flush");
+        assert_eq!(batch, "hello world");
+
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn coalescer_enforces_4mib_output_limit_and_emits_notice_once() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let output_bytes = AtomicUsize::new(0);
+        let stopping = AtomicBool::new(false);
+        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let emitted_clone = emitted.clone();
+
+        let worker = std::thread::spawn(move || {
+            drain_coalesced_channel(rx, &output_bytes, &stopping, |text| {
+                emitted_clone.lock().push(text.to_owned());
+                true
+            });
+        });
+
+        let chunk = vec![b'x'; 64 * 1024];
+        // Feed 4 MiB + 256 KiB.
+        for _ in 0..((OUTPUT_LIMIT_BYTES / (64 * 1024)) + 4) {
+            tx.send(chunk.clone()).unwrap();
+        }
+        drop(tx);
+        worker.join().unwrap();
+
+        let batches = emitted.lock();
+        let notice_count = batches
+            .iter()
+            .filter(|batch| batch.as_str() == OUTPUT_LIMIT_NOTICE)
+            .count();
+        assert_eq!(notice_count, 1, "limit notice must fire exactly once");
+        let payload_bytes: usize = batches
+            .iter()
+            .filter(|batch| batch.as_str() != OUTPUT_LIMIT_NOTICE)
+            .map(String::len)
+            .sum();
+        assert_eq!(payload_bytes, OUTPUT_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn coalescer_exits_early_when_sink_fails_and_skips_tail_emit() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let output_bytes = AtomicUsize::new(0);
+        let stopping = AtomicBool::new(false);
+        let emit_calls = Arc::new(AtomicUsize::new(0));
+        let emit_calls_clone = emit_calls.clone();
+
+        let worker = std::thread::spawn(move || {
+            drain_coalesced_channel(rx, &output_bytes, &stopping, |_text| {
+                emit_calls_clone.fetch_add(1, Ordering::SeqCst);
+                false
+            });
+        });
+
+        // Include a valid prefix plus an incomplete UTF-8 lead byte so
+        // OutputUtf8::finish would produce a tail if it were not skipped.
+        let mut chunk = vec![b'a'; MAX_COALESCE_BYTES];
+        chunk.push(0xe4);
+        tx.send(chunk).unwrap();
+
+        worker.join().unwrap();
+        // Only the failed flush should have been attempted; the trailing UTF-8
+        // byte must NOT trigger a second emit call.
+        assert_eq!(emit_calls.load(Ordering::SeqCst), 1);
+        // Dropping `rx` on exit must disconnect the sender so a raw reader
+        // thread unblocks immediately.
+        assert!(tx.send(b"more".to_vec()).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_write_timeout_in_spawn_blocking_does_not_block_tokio_worker() {
+        let (tx, _rx) = mpsc::sync_channel::<WriteRequest>(MAX_PENDING_WRITES);
+        let write_task = tokio::task::spawn_blocking(move || {
+            send_write_request(&tx, b"ls\n".to_vec(), Duration::from_millis(200))
+        });
+
+        // On a single-threaded Tokio runtime, if the write blocked the worker
+        // thread, this timer task could not complete before the 200 ms timeout.
+        let started = Instant::now();
+        let other_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            42_u32
+        });
+        let value = other_task.await.unwrap();
+        assert_eq!(value, 42);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "Tokio worker was blocked for {:?}",
+            started.elapsed()
+        );
+
+        let err = write_task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, codes::PTY_WRITE_TIMEOUT);
+    }
+
+    #[test]
+    fn coalescer_blocks_when_idle_and_wakes_immediately_on_stop_signal() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let output_bytes = AtomicUsize::new(0);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stopping = stopping.clone();
+
+        let worker = std::thread::spawn(move || {
+            drain_coalesced_channel(rx, &output_bytes, &worker_stopping, |_text| true);
+        });
+
+        // While idle and open, the worker must stay parked in `rx.recv()`.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!worker.is_finished());
+
+        let wake_started = Instant::now();
+        stopping.store(true, Ordering::SeqCst);
+        tx.send(Vec::new()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            wake_started.elapsed() < Duration::from_millis(200),
+            "coalescer took too long to wake on stop: {:?}",
+            wake_started.elapsed()
+        );
+        // Keep sender alive until after join to prove stop did not rely on EOF.
+        drop(tx);
+    }
+
+    #[test]
+    fn reaper_parks_when_empty_wakes_on_insert_and_reaps_at_max_age() {
+        let active = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
+        let condvar = Arc::new(Condvar::new());
+        let max_age = Duration::from_millis(60);
+
+        let reaper_active = active.clone();
+        let reaper_condvar = condvar.clone();
+        let reaper = std::thread::spawn(move || {
+            wait_and_collect_expired(&reaper_active, &reaper_condvar, max_age, |started| *started)
+        });
+
+        // With an empty map, the reaper must remain parked indefinitely.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!reaper.is_finished());
+
+        let inserted_at = Instant::now();
+        active.lock().insert("sess-1".to_owned(), inserted_at);
+        condvar.notify_one();
+
+        let expired = reaper.join().unwrap();
+        let elapsed = inserted_at.elapsed();
+        assert_eq!(expired.len(), 1);
+        assert!(active.lock().is_empty());
+        assert!(
+            elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(500),
+            "expected expiry near {max_age:?}, observed {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_wait_readable_blocks_indefinitely_and_wakes_on_wake_pipe() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [-1_i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let _writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let wake_pipe = Arc::new(WakePipe::new().unwrap());
+        let stopping = Arc::new(AtomicBool::new(false));
+
+        let reader_fd = reader.as_raw_fd();
+        let wake_fd = wake_pipe.read_fd();
+        let worker_stopping = stopping.clone();
+        let worker = std::thread::spawn(move || {
+            wait_readable(reader_fd, wake_fd, -1, &worker_stopping).unwrap()
+        });
+
+        // Must stay blocked in poll() with timeout = -1 while idle.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!worker.is_finished());
+
+        let wake_started = Instant::now();
+        stopping.store(true, Ordering::SeqCst);
+        wake_pipe.wake();
+        assert!(!worker.join().unwrap());
+        assert!(
+            wake_started.elapsed() < Duration::from_millis(200),
+            "wait_readable took too long to wake from pipe: {:?}",
+            wake_started.elapsed()
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -834,9 +1451,10 @@ fn reader_poll_wakes_after_peer_hangs_up_without_output() {
     let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     let stopping = AtomicBool::new(false);
-    assert!(!wait_readable(reader.as_raw_fd(), 0, &stopping).unwrap());
+    let wake_pipe = WakePipe::new().unwrap();
+    assert!(!wait_readable(reader.as_raw_fd(), wake_pipe.read_fd(), 0, &stopping).unwrap());
     drop(writer);
     // On Linux the read end of an empty pipe reports only POLLHUP.
-    assert!(wait_readable(reader.as_raw_fd(), 0, &stopping).unwrap());
+    assert!(wait_readable(reader.as_raw_fd(), wake_pipe.read_fd(), 0, &stopping).unwrap());
     assert_eq!(std::fs::File::from(reader).read(&mut [0]).unwrap(), 0);
 }

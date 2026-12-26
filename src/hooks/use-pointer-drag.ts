@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from 'react'
 
 export interface UseDocumentDragOptions {
   cursor?: string
+  onEnd?: () => void
   onCancel?: () => void
 }
 
@@ -48,8 +49,9 @@ function mountDragShield(cursor: string): () => void {
  * full-viewport shield intercepts embedded editors so the drag keeps tracking
  * smoothly. Move callbacks are coalesced to at most one invocation per
  * animation frame, and `data-panel-resizing="true"` is signaled on the layout
- * host so Word/Excel editors defer expensive relayouts until the drag ends.
- * Cleanup is idempotent (safe against double start) and also runs on unmount.
+ * host so Word/Excel/Terminal views defer expensive relayouts until the drag
+ * ends. Cleanup is idempotent (safe against double start) and also runs on
+ * unmount.
  *
  * Review §1.4: extracted from BottomPanel's inline resize handler.
  * ResizableThreeColumnLayout's richer split drag is intentionally NOT migrated
@@ -61,6 +63,8 @@ export function useDocumentDrag(
 ): { start: () => void } {
   const moveRef = useRef(onMove)
   moveRef.current = onMove
+  const endRef = useRef(options.onEnd)
+  endRef.current = options.onEnd
   const cancelRef = useRef(options.onCancel)
   cancelRef.current = options.onCancel
   const cleanupRef = useRef<(() => void) | null>(null)
@@ -106,7 +110,7 @@ export function useDocumentDrag(
       }
     }
 
-    const stop = (flushPending: boolean, cancelled: boolean) => {
+    const stop = (flushPending: boolean, outcome: 'end' | 'cancel' | 'unmount') => {
       if (stopped) return
       stopped = true
 
@@ -135,22 +139,24 @@ export function useDocumentDrag(
         document.body.style.userSelect = previousUserSelect
       }
 
-      if (cancelled) {
+      if (outcome === 'cancel') {
         cancelRef.current?.()
+      } else if (outcome === 'end') {
+        endRef.current?.()
       }
     }
 
-    const onUp = () => stop(true, false)
+    const onUp = () => stop(true, 'end')
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') stop(false, true)
+      if (event.key === 'Escape') stop(false, 'cancel')
     }
-    const onBlur = () => stop(false, false)
+    const onBlur = () => stop(false, 'end')
 
     document.addEventListener('mousemove', move, true)
     document.addEventListener('mouseup', onUp, true)
     document.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('blur', onBlur)
-    cleanupRef.current = () => stop(false, false)
+    cleanupRef.current = () => stop(false, 'unmount')
   }, [cursor])
 
   useEffect(() => () => {

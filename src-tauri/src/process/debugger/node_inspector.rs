@@ -1,4 +1,335 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
+
+pub(super) const NODE_REQUEST_QUEUE_CAPACITY: usize = 64;
+pub(super) const MAX_PENDING_NODE_EVALUATIONS: usize = 32;
+pub(super) const NODE_EVALUATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PendingNodeEvaluations {
+    entries: HashMap<u64, (String, Instant)>,
+    max_in_flight: usize,
+    timeout: Duration,
+}
+
+impl PendingNodeEvaluations {
+    fn new(max_in_flight: usize, timeout: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_in_flight,
+            timeout,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.entries.len() >= self.max_in_flight
+    }
+
+    fn insert(&mut self, command_id: u64, eval_id: String, now: Instant) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.entries.insert(command_id, (eval_id, now));
+        true
+    }
+
+    fn remove(&mut self, command_id: u64) -> Option<String> {
+        self.entries.remove(&command_id).map(|(eval_id, _)| eval_id)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .map(|(_, started_at)| *started_at + self.timeout)
+            .min()
+    }
+
+    fn evict_expired(&mut self, now: Instant) -> Vec<String> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let timeout = self.timeout;
+        let mut expired = Vec::new();
+        self.entries.retain(|_, (eval_id, started_at)| {
+            if now.saturating_duration_since(*started_at) >= timeout {
+                expired.push(eval_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn evict_and_emit_expired_evaluations(
+    session: &DebugSession,
+    pending_evaluations: &mut PendingNodeEvaluations,
+    now: Instant,
+) -> usize {
+    let expired = pending_evaluations.evict_expired(now);
+    let count = expired.len();
+    for eval_id in expired {
+        let _ = emit_event(
+            session,
+            json!({
+                "event": "eval-result",
+                "id": eval_id,
+                "error": "Debug evaluation timed out",
+            }),
+        );
+    }
+    count
+}
+
+#[derive(Default)]
+struct PreStartBuffer {
+    started: bool,
+    aborted: bool,
+    pending: String,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct NodeStderrGate {
+    inner: Arc<Mutex<PreStartBuffer>>,
+}
+
+enum StderrDelivery {
+    Buffered,
+    Aborted,
+    EmitNow,
+}
+
+impl NodeStderrGate {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn already_started() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PreStartBuffer {
+                started: true,
+                aborted: false,
+                pending: String::new(),
+            })),
+        }
+    }
+
+    pub(super) fn abort(&self) {
+        let mut state = self.inner.lock();
+        state.aborted = true;
+        state.pending.clear();
+    }
+
+    pub(super) fn flush_or_abort(&self, session: &DebugSession, started_ok: bool) -> bool {
+        let mut state = self.inner.lock();
+        if !started_ok {
+            state.aborted = true;
+            state.pending.clear();
+            return false;
+        }
+        let buffered = std::mem::take(&mut state.pending);
+        if !buffered.is_empty()
+            && !emit_event(
+                session,
+                json!({ "event": "output", "kind": "stderr", "text": buffered }),
+            )
+        {
+            log::warn!(
+                "node debug stderr pre-start flush failed for session {}",
+                session.id
+            );
+            state.aborted = true;
+            return false;
+        }
+        state.started = true;
+        true
+    }
+
+    fn deliver(&self, text: &str) -> StderrDelivery {
+        let mut state = self.inner.lock();
+        if state.aborted {
+            return StderrDelivery::Aborted;
+        }
+        if !state.started {
+            state.pending.push_str(text);
+            return StderrDelivery::Buffered;
+        }
+        StderrDelivery::EmitNow
+    }
+}
+
+enum StderrItem {
+    Line(String),
+    LimitReached,
+}
+
+pub(super) fn spawn_node_stderr_reader(
+    stderr: impl Read + Send + 'static,
+    url_sender: SyncSender<String>,
+    url_events: Channel<Value>,
+    url_id: String,
+    url_label: String,
+    stderr_counter: Arc<AtomicUsize>,
+    gate: NodeStderrGate,
+) -> AppResult<JoinHandle<()>> {
+    let (tx, rx) = mpsc::sync_channel::<StderrItem>(16);
+    let pump_id = url_id.clone();
+    std::thread::Builder::new()
+        .name(format!("node-debug-stderr-pump-{pump_id}"))
+        .spawn(move || {
+            let mut sent_url = false;
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                // Bound the read itself, not only the bytes counted after it:
+                // read_until would otherwise wait and grow until a newline.
+                let remaining =
+                    OUTPUT_LIMIT_BYTES.saturating_sub(stderr_counter.load(Ordering::Relaxed));
+                match read_inspector_stderr_line(&mut reader, remaining, &mut line) {
+                    // wps_10 D1: reader death must be traceable, like terminal.rs.
+                    Ok(0) => {
+                        log::debug!("node debug stderr reader reached EOF for session {pump_id}");
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "node debug stderr reader failed for session {pump_id}: {error}"
+                        );
+                        break;
+                    }
+                    Ok(_) => {
+                        let previous = stderr_counter.fetch_add(line.len(), Ordering::Relaxed);
+                        if previous >= OUTPUT_LIMIT_BYTES {
+                            let _ = tx.send(StderrItem::LimitReached);
+                            break;
+                        }
+                        let keep = line.len().min(OUTPUT_LIMIT_BYTES - previous);
+                        let text = String::from_utf8_lossy(&line[..keep]);
+                        let trimmed = text.trim_end_matches(['\n', '\r']);
+                        if let Some(url) = inspector_url(trimmed) {
+                            if !sent_url {
+                                // wps_10 D1: a send failure means the starter dropped the
+                                // receiver; the session would wait for a URL that never
+                                // arrives. Only the channel error is logged, never stderr text.
+                                if let Err(error) = url_sender.send(url) {
+                                    log::error!(
+                                        "could not deliver inspector URL to starter for session {pump_id}: {error}"
+                                    );
+                                }
+                                sent_url = true;
+                            }
+                            continue;
+                        }
+                        if !is_inspector_boilerplate(trimmed)
+                            && tx.send(StderrItem::Line(format!("{trimmed}\n"))).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|error| AppError::internal(error.to_string()))?;
+
+    let stderr_id = url_id.clone();
+    std::thread::Builder::new()
+        .name(format!("node-debug-stderr-{stderr_id}"))
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut batch = String::new();
+                let mut limit_reached = false;
+                let mut eof = false;
+
+                match first {
+                    StderrItem::Line(line) => batch.push_str(&line),
+                    StderrItem::LimitReached => limit_reached = true,
+                }
+
+                if !limit_reached {
+                    let deadline = Instant::now() + COALESCE_WINDOW;
+                    while batch.len() < MAX_COALESCE_BYTES {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        match rx.recv_timeout(remaining) {
+                            Ok(StderrItem::Line(line)) => batch.push_str(&line),
+                            Ok(StderrItem::LimitReached) => {
+                                limit_reached = true;
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !batch.is_empty() {
+                    match gate.deliver(&batch) {
+                        StderrDelivery::Buffered => {}
+                        StderrDelivery::Aborted => break,
+                        StderrDelivery::EmitNow => {
+                            if !emit_raw(
+                                &url_events,
+                                &url_id,
+                                &url_label,
+                                json!({ "event": "output", "kind": "stderr", "text": batch }),
+                            ) {
+                                log::warn!(
+                                    "node debug stderr reader stopping after event channel send failure for session {stderr_id}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if limit_reached {
+                    // wps_09 A-4: match terminal.rs and announce the
+                    // truncation instead of stopping the reader silently.
+                    let notice = "[stderr output limit reached; further output is discarded]\n";
+                    if matches!(gate.deliver(notice), StderrDelivery::EmitNow)
+                        && !emit_raw(
+                            &url_events,
+                            &url_id,
+                            &url_label,
+                            json!({
+                                "event": "output",
+                                "kind": "stderr",
+                                "text": notice,
+                            }),
+                        )
+                    {
+                        log::warn!(
+                            "node debug stderr reader failed to send output limit notice for session {stderr_id}"
+                        );
+                    }
+                    break;
+                }
+
+                if eof {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| AppError::internal(error.to_string()))
+}
 
 pub(super) fn start_node(
     window: WebviewWindow,
@@ -92,92 +423,24 @@ pub(super) fn start_node(
     // Shared with the DebugSession built below so the stderr reader's byte
     // counting feeds the same cumulative OUTPUT_LIMIT_BYTES budget as the
     // stdout reader.
-    let output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output_bytes = Arc::new(AtomicUsize::new(0));
     let stderr_counter = output_bytes.clone();
-    // P6: previously this thread used `BufReader::lines()` capped by a *line
-    // count* (not bytes) and never incremented `output_bytes`, so a single
-    // giant stderr line could be buffered unbounded. Read line-by-line with
-    // `read_until` while counting every byte against OUTPUT_LIMIT_BYTES,
-    // shared with the stdout reader.
-    // Clone id for the moved closure; the starter below keeps using `id` for
-    // the timeout/connect logs and the built session.
-    let stderr_id = id.clone();
-    std::thread::Builder::new()
-        .name(format!("node-debug-stderr-{id}"))
-        .spawn(move || {
-            let mut sent_url = false;
-            let mut reader = BufReader::new(stderr);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                // Bound the read itself, not only the bytes counted after it:
-                // read_until would otherwise wait and grow until a newline.
-                let remaining = OUTPUT_LIMIT_BYTES
-                    .saturating_sub(stderr_counter.load(Ordering::Relaxed));
-                match read_inspector_stderr_line(&mut reader, remaining, &mut line) {
-                    // wps_10 D1: reader death must be traceable, like terminal.rs.
-                    Ok(0) => {
-                        log::debug!("node debug stderr reader reached EOF for session {stderr_id}");
-                        break;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "node debug stderr reader failed for session {stderr_id}: {error}"
-                        );
-                        break;
-                    }
-                    Ok(_) => {
-                        let previous = stderr_counter.fetch_add(line.len(), Ordering::Relaxed);
-                        if previous >= OUTPUT_LIMIT_BYTES {
-                            // wps_09 A-4: match terminal.rs and announce the
-                            // truncation instead of stopping the reader silently.
-                            emit_raw(
-                                &url_events,
-                                &url_id,
-                                &url_label,
-                                json!({
-                                    "event": "output",
-                                    "kind": "stderr",
-                                    "text": "[stderr output limit reached; further output is discarded]\n",
-                                }),
-                            );
-                            break;
-                        }
-                        let keep = line.len().min(OUTPUT_LIMIT_BYTES - previous);
-                        let text = String::from_utf8_lossy(&line[..keep]);
-                        let trimmed = text.trim_end_matches(['\n', '\r']);
-                        if let Some(url) = inspector_url(trimmed) {
-                            if !sent_url {
-                                // wps_10 D1: a send failure means the starter dropped the
-                                // receiver; the session would wait for a URL that never
-                                // arrives. Only the channel error is logged, never stderr text.
-                                if let Err(error) = url_sender.send(url) {
-                                    log::error!(
-                                        "could not deliver inspector URL to starter for session {stderr_id}: {error}"
-                                    );
-                                }
-                                sent_url = true;
-                            }
-                            continue;
-                        }
-                        if !is_inspector_boilerplate(trimmed) {
-                            emit_raw(
-                                &url_events,
-                                &url_id,
-                                &url_label,
-                                json!({ "event": "output", "kind": "stderr", "text": format!("{trimmed}\n") }),
-                            );
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|error| AppError::internal(error.to_string()))?;
+    let stderr_gate = NodeStderrGate::new();
+    let stderr_handle = spawn_node_stderr_reader(
+        stderr,
+        url_sender,
+        url_events,
+        url_id,
+        url_label,
+        stderr_counter,
+        stderr_gate.clone(),
+    )?;
     let ws_url = match url_receiver.recv_timeout(INSPECTOR_START_TIMEOUT) {
         Ok(url) => url,
         Err(error) => {
             // wps_10 D1: previously this timeout carried no cause at all.
             log::warn!("inspector URL not received within start timeout for session {id}: {error}");
+            stderr_gate.abort();
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
                 log::debug!(
@@ -192,6 +455,7 @@ pub(super) fn start_node(
         Ok(socket) => socket,
         Err(error) => {
             log::warn!("inspector connection failed for session {id}: {error}");
+            stderr_gate.abort();
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
                 log::debug!("child kill after inspector connect failure failed for session {id}: {kill_error}");
@@ -202,7 +466,7 @@ pub(super) fn start_node(
     };
 
     let child = Mutex::new(DebugChild::new(child));
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
     let session = Arc::new(DebugSession {
         id: id.clone(),
         window_label: label.clone(),
@@ -211,6 +475,7 @@ pub(super) fn start_node(
         _temp_dir: temp_dir,
         events,
         child,
+        child_exit: Arc::new(ChildExitNotifier::new()),
         pid,
         control: DebugControl::Node(sender),
         stopping: AtomicBool::new(false),
@@ -235,12 +500,17 @@ pub(super) fn start_node(
         }
     };
     if let Err(error) = inserted {
+        stderr_gate.abort();
         stop_session(&session);
         return Err(error);
     }
-    spawn_output_reader(session.clone(), stdout, "stdout");
-    spawn_node_loop(session.clone(), socket, receiver, breakpoints);
-    emit_event(&session, json!({ "event": "started", "kind": "node" }));
+    let started_ok = emit_event(&session, json!({ "event": "started", "kind": "node" }));
+    stderr_gate.flush_or_abort(&session, started_ok);
+    let mut readers = vec![stderr_handle];
+    if let Some(stdout_handle) = spawn_output_reader(session.clone(), stdout, "stdout") {
+        readers.push(stdout_handle);
+    }
+    spawn_node_loop(session.clone(), socket, receiver, breakpoints, readers);
     Ok(DebugStartResult {
         ok: true,
         kind: Some("node"),
@@ -249,222 +519,561 @@ pub(super) fn start_node(
     })
 }
 
+pub(super) enum InspectorStream {
+    Blocking(TcpStream),
+    Async(Arc<tokio::net::TcpStream>),
+    Closed,
+}
+
+impl InspectorStream {
+    fn switch_to_async(&mut self) -> std::io::Result<Arc<tokio::net::TcpStream>> {
+        let previous = std::mem::replace(self, InspectorStream::Closed);
+        match previous {
+            InspectorStream::Blocking(stream) => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                stream.set_nonblocking(true)?;
+                let async_stream = Arc::new(tokio::net::TcpStream::from_std(stream)?);
+                *self = InspectorStream::Async(async_stream.clone());
+                Ok(async_stream)
+            }
+            InspectorStream::Async(stream) => {
+                *self = InspectorStream::Async(stream.clone());
+                Ok(stream)
+            }
+            InspectorStream::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "inspector stream is closed",
+            )),
+        }
+    }
+}
+
+impl Read for InspectorStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            InspectorStream::Blocking(stream) => stream.read(buf),
+            InspectorStream::Async(stream) => stream.try_read(buf),
+            InspectorStream::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "inspector stream is closed",
+            )),
+        }
+    }
+}
+
+impl Write for InspectorStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            InspectorStream::Blocking(stream) => stream.write(buf),
+            InspectorStream::Async(stream) => stream.try_write(buf),
+            InspectorStream::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "inspector stream is closed",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            InspectorStream::Blocking(stream) => stream.flush(),
+            InspectorStream::Async(_) | InspectorStream::Closed => Ok(()),
+        }
+    }
+}
+
+const INSPECTOR_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn spawn_node_loop(
     session: Arc<DebugSession>,
-    mut socket: WebSocket<TcpStream>,
-    receiver: Receiver<NodeRequest>,
+    socket: WebSocket<InspectorStream>,
+    receiver: tokio::sync::mpsc::Receiver<NodeRequest>,
     breakpoints: Vec<DebugBreakpoint>,
+    readers: Vec<JoinHandle<()>>,
 ) {
+    let _ = spawn_node_loop_with_max_age(
+        session,
+        socket,
+        receiver,
+        breakpoints,
+        readers,
+        MAX_SESSION_AGE,
+    );
+}
+
+pub(super) fn spawn_node_loop_with_max_age(
+    session: Arc<DebugSession>,
+    mut socket: WebSocket<InspectorStream>,
+    mut receiver: tokio::sync::mpsc::Receiver<NodeRequest>,
+    breakpoints: Vec<DebugBreakpoint>,
+    readers: Vec<JoinHandle<()>>,
+    max_age: Duration,
+) -> Option<JoinHandle<()>> {
     let session_id = session.id.clone();
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name(format!("node-inspector-{session_id}"))
         .spawn(move || {
-            let mut command_id = 0_u64;
-            let mut pending_evaluations: HashMap<u64, String> = HashMap::new();
-            let mut pending_breakpoints: HashMap<u64, (String, u32)> = HashMap::new();
-            let mut top_call_frame: Option<String> = None;
-            let mut startup_pause = true;
-            if send_cdp(&mut socket, &mut command_id, "Debugger.enable", json!({})).is_err()
-                || send_cdp(&mut socket, &mut command_id, "Runtime.enable", json!({})).is_err()
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
             {
-                emit_event(
-                    &session,
-                    json!({ "event": "error", "messageKey": "debugger.initFailed" }),
-                );
-                session.stopping.store(true, Ordering::SeqCst);
-                let code = terminate_child(&session);
-                emit_exit_once(&session, code);
-                remove_session(&session);
-                return;
-            }
-            let file_url = url::Url::from_file_path(&session.inspector_path)
-                .ok()
-                .map(|url| url.to_string())
-                .unwrap_or_else(|| session.file_path.to_string_lossy().into_owned());
-            for breakpoint in &breakpoints {
-                if let Ok(id) = send_cdp(
-                    &mut socket,
-                    &mut command_id,
-                    "Debugger.setBreakpointByUrl",
-                    json!({ "lineNumber": breakpoint.line.saturating_sub(1), "url": file_url }),
-                ) {
-                    pending_breakpoints.insert(id, (breakpoint.file.clone(), breakpoint.line));
-                }
-            }
-            let _ = send_cdp(
-                &mut socket,
-                &mut command_id,
-                "Runtime.runIfWaitingForDebugger",
-                json!({}),
-            );
-
-            loop {
-                while let Ok(request) = receiver.try_recv() {
-                    match request {
-                        NodeRequest::Stop => {
-                            let _ = socket.close(None);
-                            return;
-                        }
-                        NodeRequest::Command(command) => {
-                            let method = match command {
-                                DebugCommand::Continue => "Debugger.resume",
-                                DebugCommand::StepOver => "Debugger.stepOver",
-                                DebugCommand::StepInto => "Debugger.stepInto",
-                                DebugCommand::StepOut => "Debugger.stepOut",
-                            };
-                            let _ = send_cdp(&mut socket, &mut command_id, method, json!({}));
-                        }
-                        NodeRequest::Evaluate { expression, id } => {
-                            let (method, params) = if let Some(frame) = &top_call_frame {
-                                (
-                                    "Debugger.evaluateOnCallFrame",
-                                    json!({ "callFrameId": frame, "expression": expression, "silent": true }),
-                                )
-                            } else {
-                                (
-                                    "Runtime.evaluate",
-                                    json!({ "expression": expression, "includeCommandLineAPI": true, "silent": true }),
-                                )
-                            };
-                            match send_cdp(&mut socket, &mut command_id, method, params) {
-                                Ok(command_id) => {
-                                    pending_evaluations.insert(command_id, id);
-                                }
-                                Err(error) => emit_event(
-                                    &session,
-                                    json!({ "event": "eval-result", "id": id, "error": error.to_string() }),
-                                ),
-                            }
-                        }
-                    }
-                }
-                if let Ok(Some(code)) = try_reap_child(&session) {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    log::error!(
+                        "failed to start node inspector async runtime for session {}: {error}",
+                        session.id
+                    );
+                    emit_event(
+                        &session,
+                        json!({ "event": "error", "messageKey": "debugger.initFailed" }),
+                    );
+                    session.stopping.store(true, Ordering::SeqCst);
+                    let code = terminate_child(&session);
+                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                     emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
                 }
-                if session.started.elapsed() >= MAX_SESSION_AGE {
+            };
+
+            runtime.block_on(async move {
+                let async_stream = match socket.get_mut().switch_to_async() {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        log::error!(
+                            "failed to switch node inspector socket to async for session {}: {error}",
+                            session.id
+                        );
+                        emit_event(
+                            &session,
+                            json!({ "event": "error", "messageKey": "debugger.initFailed" }),
+                        );
+                        session.stopping.store(true, Ordering::SeqCst);
+                        let code = terminate_child(&session);
+                        join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                        emit_exit_once(&session, code);
+                        remove_session(&session);
+                        return;
+                    }
+                };
+
+                let mut command_id = 0_u64;
+                let mut pending_evaluations = PendingNodeEvaluations::new(
+                    MAX_PENDING_NODE_EVALUATIONS,
+                    NODE_EVALUATION_TIMEOUT,
+                );
+                let mut pending_breakpoints: HashMap<u64, (String, u32)> = HashMap::new();
+                let mut top_call_frame: Option<String> = None;
+                let mut startup_pause = true;
+                if send_cdp_async(
+                    &mut socket,
+                    &async_stream,
+                    &mut command_id,
+                    "Debugger.enable",
+                    json!({}),
+                )
+                .await
+                .is_err()
+                    || send_cdp_async(
+                        &mut socket,
+                        &async_stream,
+                        &mut command_id,
+                        "Runtime.enable",
+                        json!({}),
+                    )
+                    .await
+                    .is_err()
+                {
                     emit_event(
                         &session,
-                        json!({ "event": "error", "messageKey": "debugger.sessionExpired" }),
+                        json!({ "event": "error", "messageKey": "debugger.initFailed" }),
                     );
-                    if !session.stopping.swap(true, Ordering::SeqCst) {
-                        let _ = terminate_child(&session);
-                    }
-                    break;
+                    session.stopping.store(true, Ordering::SeqCst);
+                    let code = terminate_child(&session);
+                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                    emit_exit_once(&session, code);
+                    remove_session(&session);
+                    return;
                 }
-                match socket.read() {
-                    Ok(Message::Text(text)) => {
-                        let Ok(message) = serde_json::from_str::<Value>(&text) else {
-                            continue;
-                        };
-                        if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                            if let Some(eval_id) = pending_evaluations.remove(&id) {
-                                emit_node_evaluation(&session, &eval_id, &message);
-                            }
-                            if let Some((file, requested_line)) = pending_breakpoints.remove(&id) {
-                                let line = message
-                                    .pointer("/result/locations/0/lineNumber")
-                                    .or_else(|| message.pointer("/result/actualLocation/lineNumber"))
-                                    .and_then(Value::as_u64)
-                                    .map(|line| line + 1)
-                                    .unwrap_or(u64::from(requested_line));
-                                emit_event(
-                                    &session,
-                                    json!({ "event": "breakpoint-verified", "file": file, "line": line }),
-                                );
-                            }
-                            continue;
-                        }
-                        match message.get("method").and_then(Value::as_str) {
-                            Some("Debugger.paused") => {
-                                let frames = node_frames(
-                                    &session.file_path,
-                                    &session.inspector_path,
-                                    &message,
-                                );
-                                top_call_frame = message
-                                    .pointer("/params/callFrames/0/callFrameId")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned);
-                                if startup_pause {
-                                    startup_pause = false;
-                                    let _ = send_cdp(
-                                        &mut socket,
-                                        &mut command_id,
-                                        "Debugger.resume",
-                                        json!({}),
-                                    );
-                                } else {
-                                    let reason = message
-                                        .pointer("/params/reason")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("breakpoint");
-                                    emit_event(
-                                        &session,
-                                        json!({ "event": "paused", "reason": reason, "frames": frames, "variables": [] }),
-                                    );
+                let file_url = url::Url::from_file_path(&session.inspector_path)
+                    .ok()
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|| session.file_path.to_string_lossy().into_owned());
+                for breakpoint in &breakpoints {
+                    if let Ok(id) = send_cdp_async(
+                        &mut socket,
+                        &async_stream,
+                        &mut command_id,
+                        "Debugger.setBreakpointByUrl",
+                        json!({ "lineNumber": breakpoint.line.saturating_sub(1), "url": file_url }),
+                    )
+                    .await
+                    {
+                        pending_breakpoints
+                            .insert(id, (breakpoint.file.clone(), breakpoint.line));
+                    }
+                }
+                let _ = send_cdp_async(
+                    &mut socket,
+                    &async_stream,
+                    &mut command_id,
+                    "Runtime.runIfWaitingForDebugger",
+                    json!({}),
+                )
+                .await;
+
+                let (child_exit_tx, mut child_exit_rx) =
+                    tokio::sync::oneshot::channel::<std::io::Result<()>>();
+                let mut child_waiter_done = false;
+                if let Err(error) = spawn_child_exit_waiter(session.clone(), move |result| {
+                    let _ = child_exit_tx.send(result);
+                }) {
+                    log::error!(
+                        "failed to start node child exit waiter for session {}: {error}",
+                        session.id
+                    );
+                    child_waiter_done = true;
+                }
+
+                let expiry_deadline =
+                    tokio::time::Instant::from_std(session.started + max_age);
+                let expiry_sleep = tokio::time::sleep_until(expiry_deadline);
+                tokio::pin!(expiry_sleep);
+
+                'main: loop {
+                    if !pending_evaluations.is_empty() {
+                        evict_and_emit_expired_evaluations(
+                            &session,
+                            &mut pending_evaluations,
+                            Instant::now(),
+                        );
+                    }
+
+                    // Drain any already-buffered WebSocket frames until the
+                    // non-blocking stream returns WouldBlock so Tokio's
+                    // edge-triggered readability readiness is properly armed.
+                    loop {
+                        match socket.read() {
+                            Ok(Message::Text(text)) => {
+                                let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                                    continue;
+                                };
+                                if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                                    if let Some(eval_id) = pending_evaluations.remove(id) {
+                                        emit_node_evaluation(&session, &eval_id, &message);
+                                    }
+                                    if let Some((file, requested_line)) =
+                                        pending_breakpoints.remove(&id)
+                                    {
+                                        let line = message
+                                            .pointer("/result/locations/0/lineNumber")
+                                            .or_else(|| {
+                                                message.pointer("/result/actualLocation/lineNumber")
+                                            })
+                                            .and_then(Value::as_u64)
+                                            .map(|line| line + 1)
+                                            .unwrap_or(u64::from(requested_line));
+                                        emit_event(
+                                            &session,
+                                            json!({
+                                                "event": "breakpoint-verified",
+                                                "file": file,
+                                                "line": line
+                                            }),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                match message.get("method").and_then(Value::as_str) {
+                                    Some("Debugger.paused") => {
+                                        let frames = node_frames(
+                                            &session.file_path,
+                                            &session.inspector_path,
+                                            &message,
+                                        );
+                                        top_call_frame = message
+                                            .pointer("/params/callFrames/0/callFrameId")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned);
+                                        if startup_pause {
+                                            startup_pause = false;
+                                            let _ = send_cdp_async(
+                                                &mut socket,
+                                                &async_stream,
+                                                &mut command_id,
+                                                "Debugger.resume",
+                                                json!({}),
+                                            )
+                                            .await;
+                                        } else {
+                                            let reason = message
+                                                .pointer("/params/reason")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("breakpoint");
+                                            emit_event(
+                                                &session,
+                                                json!({
+                                                    "event": "paused",
+                                                    "reason": reason,
+                                                    "frames": frames,
+                                                    "variables": []
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Some("Debugger.resumed") => {
+                                        top_call_frame = None;
+                                        emit_event(&session, json!({ "event": "resumed" }));
+                                    }
+                                    Some("Runtime.exceptionThrown") => {
+                                        let text = message
+                                            .pointer(
+                                                "/params/exceptionDetails/exception/description",
+                                            )
+                                            .or_else(|| {
+                                                message.pointer("/params/exceptionDetails/text")
+                                            })
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Uncaught exception");
+                                        emit_event(
+                                            &session,
+                                            json!({
+                                                "event": "output",
+                                                "kind": "stderr",
+                                                "text": format!("{text}\n")
+                                            }),
+                                        );
+                                    }
+                                    _ => {}
                                 }
                             }
-                            Some("Debugger.resumed") => {
-                                top_call_frame = None;
-                                emit_event(&session, json!({ "event": "resumed" }));
+                            Ok(Message::Ping(value)) => {
+                                let _ = send_ws_message(
+                                    &mut socket,
+                                    &async_stream,
+                                    Message::Pong(value),
+                                )
+                                .await;
                             }
-                            Some("Runtime.exceptionThrown") => {
-                                let text = message
-                                    .pointer("/params/exceptionDetails/exception/description")
-                                    .or_else(|| message.pointer("/params/exceptionDetails/text"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Uncaught exception");
-                                emit_event(
-                                    &session,
-                                    json!({ "event": "output", "kind": "stderr", "text": format!("{text}\n") }),
+                            Ok(Message::Close(_)) => {
+                                log::debug!(
+                                    "node inspector socket closed for session {}",
+                                    session.id
+                                );
+                                break 'main;
+                            }
+                            Ok(_) => {}
+                            Err(WebSocketError::Io(error))
+                                if error.kind() == std::io::ErrorKind::Interrupted =>
+                            {
+                                continue;
+                            }
+                            Err(WebSocketError::Io(error))
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(
+                                WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed,
+                            ) => {
+                                break 'main;
+                            }
+                            Err(error) => {
+                                // wps_10 D1: keep the cause in the backend log even when
+                                // the session is stopping and the UI is not notified.
+                                log::warn!(
+                                    "node inspector socket failed for session {}: {error}",
+                                    session.id
+                                );
+                                if !session.stopping.load(Ordering::SeqCst) {
+                                    // wps_10 D2: surface a stable message key to the UI;
+                                    // the raw transport error stays in the backend log.
+                                    emit_event(
+                                        &session,
+                                        json!({
+                                            "event": "error",
+                                            "messageKey": "debugger.connectionLost"
+                                        }),
+                                    );
+                                }
+                                break 'main;
+                            }
+                        }
+                    }
+
+                    let eval_deadline = pending_evaluations
+                        .next_deadline()
+                        .map(tokio::time::Instant::from_std);
+
+                    tokio::select! {
+                        biased;
+                        request = receiver.recv() => {
+                            match request {
+                                Some(NodeRequest::Stop) | None => {
+                                    let _ = close_ws_async(&mut socket, &async_stream).await;
+                                    return;
+                                }
+                                Some(NodeRequest::Command(command)) => {
+                                    let method = match command {
+                                        DebugCommand::Continue => "Debugger.resume",
+                                        DebugCommand::StepOver => "Debugger.stepOver",
+                                        DebugCommand::StepInto => "Debugger.stepInto",
+                                        DebugCommand::StepOut => "Debugger.stepOut",
+                                    };
+                                    let _ = send_cdp_async(
+                                        &mut socket,
+                                        &async_stream,
+                                        &mut command_id,
+                                        method,
+                                        json!({}),
+                                    )
+                                    .await;
+                                }
+                                Some(NodeRequest::Evaluate { expression, id }) => {
+                                    let now = Instant::now();
+                                    evict_and_emit_expired_evaluations(
+                                        &session,
+                                        &mut pending_evaluations,
+                                        now,
+                                    );
+                                    if pending_evaluations.is_full() {
+                                        let _ = emit_event(
+                                            &session,
+                                            json!({
+                                                "event": "eval-result",
+                                                "id": id,
+                                                "error": "Too many pending debug evaluations",
+                                            }),
+                                        );
+                                        continue;
+                                    }
+                                    let (method, params) = if let Some(frame) = &top_call_frame {
+                                        (
+                                            "Debugger.evaluateOnCallFrame",
+                                            json!({
+                                                "callFrameId": frame,
+                                                "expression": expression,
+                                                "silent": true
+                                            }),
+                                        )
+                                    } else {
+                                        (
+                                            "Runtime.evaluate",
+                                            json!({
+                                                "expression": expression,
+                                                "includeCommandLineAPI": true,
+                                                "silent": true
+                                            }),
+                                        )
+                                    };
+                                    match send_cdp_async(
+                                        &mut socket,
+                                        &async_stream,
+                                        &mut command_id,
+                                        method,
+                                        params,
+                                    )
+                                    .await
+                                    {
+                                        Ok(command_id) => {
+                                            let _ = pending_evaluations.insert(command_id, id, now);
+                                        }
+                                        Err(error) => {
+                                            let _ = emit_event(
+                                                &session,
+                                                json!({
+                                                    "event": "eval-result",
+                                                    "id": id,
+                                                    "error": error.to_string()
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        child_result = &mut child_exit_rx, if !child_waiter_done => {
+                            child_waiter_done = true;
+                            if let Ok(Err(error)) = child_result {
+                                log::warn!(
+                                    "node debug child exit wait failed for session {}: {error}",
+                                    session.id
                                 );
                             }
-                            _ => {}
+                            if let Ok(Some(code)) = try_reap_child(&session) {
+                                join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                                emit_exit_once(&session, code);
+                                remove_session(&session);
+                                return;
+                            }
                         }
-                    }
-                    Ok(Message::Ping(value)) => {
-                        let _ = socket.send(Message::Pong(value));
-                    }
-                    Ok(Message::Close(_)) => {
-                        log::debug!("node inspector socket closed for session {}", session.id);
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(WebSocketError::Io(error))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed) => break,
-                    Err(error) => {
-                        // wps_10 D1: keep the cause in the backend log even when
-                        // the session is stopping and the UI is not notified.
-                        log::warn!("node inspector socket failed for session {}: {error}", session.id);
-                        if !session.stopping.load(Ordering::SeqCst) {
-                            // wps_10 D2: surface a stable message key to the UI;
-                            // the raw transport error stays in the backend log.
-                            emit_event(
+                        _ = async {
+                            if let Some(deadline) = eval_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if eval_deadline.is_some() => {
+                            evict_and_emit_expired_evaluations(
                                 &session,
-                                json!({ "event": "error", "messageKey": "debugger.connectionLost" }),
+                                &mut pending_evaluations,
+                                Instant::now(),
                             );
                         }
-                        break;
+                        _ = &mut expiry_sleep => {
+                            emit_event(
+                                &session,
+                                json!({
+                                    "event": "error",
+                                    "messageKey": "debugger.sessionExpired"
+                                }),
+                            );
+                            if !session.stopping.swap(true, Ordering::SeqCst) {
+                                let _ = terminate_child(&session);
+                            }
+                            break 'main;
+                        }
+                        readable = async_stream.readable() => {
+                            if let Err(error) = readable {
+                                log::warn!(
+                                    "node inspector socket wait failed for session {}: {error}",
+                                    session.id
+                                );
+                                if !session.stopping.load(Ordering::SeqCst) {
+                                    emit_event(
+                                        &session,
+                                        json!({
+                                            "event": "error",
+                                            "messageKey": "debugger.connectionLost"
+                                        }),
+                                    );
+                                }
+                                break 'main;
+                            }
+                        }
                     }
                 }
-            }
-            let code = if !session.stopping.swap(true, Ordering::SeqCst) {
-                terminate_child(&session)
-            } else {
-                try_reap_child(&session).ok().flatten().flatten()
-            };
-            emit_exit_once(&session, code);
-            remove_session(&session);
-        })
-    {
-        // wps_10 D1: spawn failure used to vanish here.
-        log::error!("failed to start node inspector loop thread for session {session_id}: {error}");
+
+                let code = if !session.stopping.swap(true, Ordering::SeqCst) {
+                    terminate_child(&session)
+                } else {
+                    try_reap_child(&session).ok().flatten().flatten()
+                };
+                join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                emit_exit_once(&session, code);
+                remove_session(&session);
+            });
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            // wps_10 D1: spawn failure used to vanish here.
+            log::error!(
+                "failed to start node inspector loop thread for session {session_id}: {error}"
+            );
+            None
+        }
     }
 }
 
@@ -488,29 +1097,105 @@ pub(super) fn resolve_local_inspector_addr(url: &str) -> AppResult<std::net::Soc
     }
 }
 
-fn connect_inspector(url: &str) -> AppResult<WebSocket<TcpStream>> {
+pub(super) fn connect_inspector(url: &str) -> AppResult<WebSocket<InspectorStream>> {
     let address = resolve_local_inspector_addr(url)?;
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    // Handshake-only timeouts; cleared when switching to event-driven async I/O.
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let (socket, _) = client(url, stream)
+    let (socket, _) = client(url, InspectorStream::Blocking(stream))
         .map_err(|error| AppError::new(codes::INSPECTOR_CONNECTION_FAILED, error.to_string()))?;
     Ok(socket)
 }
 
-fn send_cdp(
-    socket: &mut WebSocket<TcpStream>,
+async fn flush_ws_async(
+    socket: &mut WebSocket<InspectorStream>,
+    stream: &tokio::net::TcpStream,
+) -> Result<(), WebSocketError> {
+    loop {
+        match socket.flush() {
+            Ok(()) => return Ok(()),
+            Err(WebSocketError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(WebSocketError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::timeout(INSPECTOR_WRITE_TIMEOUT, stream.writable())
+                    .await
+                    .map_err(|_| {
+                        WebSocketError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "node inspector socket write timed out",
+                        ))
+                    })?
+                    .map_err(WebSocketError::Io)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn send_ws_message(
+    socket: &mut WebSocket<InspectorStream>,
+    stream: &tokio::net::TcpStream,
+    mut message: Message,
+) -> Result<(), WebSocketError> {
+    loop {
+        match socket.write(message) {
+            Ok(()) => return flush_ws_async(socket, stream).await,
+            Err(WebSocketError::WriteBufferFull(unsent)) => {
+                flush_ws_async(socket, stream).await?;
+                message = *unsent;
+            }
+            Err(WebSocketError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                return flush_ws_async(socket, stream).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn close_ws_async(
+    socket: &mut WebSocket<InspectorStream>,
+    stream: &tokio::net::TcpStream,
+) -> Result<(), WebSocketError> {
+    match socket.close(None) {
+        Ok(()) => flush_ws_async(socket, stream).await,
+        Err(WebSocketError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            flush_ws_async(socket, stream).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn send_cdp_async(
+    socket: &mut WebSocket<InspectorStream>,
+    stream: &tokio::net::TcpStream,
     command_id: &mut u64,
     method: &str,
     params: Value,
 ) -> Result<u64, WebSocketError> {
     *command_id += 1;
     let id = *command_id;
-    socket.send(Message::Text(
-        json!({ "id": id, "method": method, "params": params })
-            .to_string()
-            .into(),
-    ))?;
+    send_ws_message(
+        socket,
+        stream,
+        Message::Text(
+            json!({ "id": id, "method": method, "params": params })
+                .to_string()
+                .into(),
+        ),
+    )
+    .await?;
     Ok(id)
 }
 
@@ -625,4 +1310,146 @@ fn is_inspector_boilerplate(line: &str) -> bool {
         || line.starts_with("For help, see:")
         || line == "Debugger attached."
         || line.starts_with("Waiting for the debugger to disconnect")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_node_request_channel_rejects_full_and_disconnected_senders() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
+        for index in 0..NODE_REQUEST_QUEUE_CAPACITY {
+            try_send_node_request(
+                &sender,
+                NodeRequest::Evaluate {
+                    expression: format!("1 + {index}"),
+                    id: format!("eval-{index}"),
+                },
+            )
+            .expect("queue should accept requests up to capacity");
+        }
+
+        let cmd_error =
+            try_send_node_request(&sender, NodeRequest::Command(DebugCommand::Continue))
+                .unwrap_err();
+        assert_eq!(cmd_error.code, codes::DEBUGGER_BUSY);
+
+        let eval_error = try_send_node_request(
+            &sender,
+            NodeRequest::Evaluate {
+                expression: "42".into(),
+                id: "eval-overflow".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(eval_error.code, codes::DEBUGGER_BUSY);
+
+        drop(receiver);
+        let ended_error =
+            try_send_node_request(&sender, NodeRequest::Command(DebugCommand::StepOver))
+                .unwrap_err();
+        assert_eq!(ended_error.code, codes::SESSION_ENDED);
+    }
+
+    #[test]
+    fn stop_session_terminates_child_even_when_node_channel_is_full() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(NodeRequest::Command(DebugCommand::Continue))
+            .expect("fill bounded channel");
+        let (channel, events) = super::super::tests::capturing_channel();
+        let session = super::super::tests::test_session_with_channel(
+            "test-node-full-stop",
+            "full-stop-session",
+            super::super::tests::spawn_test_child(),
+            channel,
+            DebugControl::Node(sender),
+        );
+
+        stop_session(&session);
+        assert!(session.stopping.load(Ordering::SeqCst));
+        assert!(
+            try_reap_child(&session).unwrap().is_some(),
+            "stop_session must still terminate the child when the request channel is full"
+        );
+        assert!(
+            events.lock().iter().any(|event| event["event"] == "exit"),
+            "stop_session must still emit an exit event when the request channel is full"
+        );
+    }
+
+    #[test]
+    fn pending_evaluations_enforces_in_flight_cap() {
+        let mut pending =
+            PendingNodeEvaluations::new(MAX_PENDING_NODE_EVALUATIONS, NODE_EVALUATION_TIMEOUT);
+        let now = Instant::now();
+
+        for i in 0..MAX_PENDING_NODE_EVALUATIONS {
+            assert!(pending.insert(i as u64, format!("eval-{i}"), now));
+        }
+        assert!(pending.is_full());
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+        assert!(!pending.insert(
+            MAX_PENDING_NODE_EVALUATIONS as u64,
+            "eval-overflow".into(),
+            now
+        ));
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+
+        assert_eq!(pending.remove(0), Some("eval-0".into()));
+        assert!(!pending.is_full());
+        assert!(pending.insert(
+            MAX_PENDING_NODE_EVALUATIONS as u64,
+            "eval-after-free".into(),
+            now
+        ));
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+    }
+
+    #[test]
+    fn pending_evaluations_evicts_timed_out_entries_and_emits_error_events() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
+        let (channel, events) = super::super::tests::capturing_channel();
+        let session = super::super::tests::test_session_with_channel(
+            "test-node-eval-timeout",
+            "eval-timeout-session",
+            super::super::tests::spawn_test_child(),
+            channel,
+            DebugControl::Node(sender),
+        );
+
+        let mut pending =
+            PendingNodeEvaluations::new(MAX_PENDING_NODE_EVALUATIONS, NODE_EVALUATION_TIMEOUT);
+        let base = Instant::now();
+        assert_eq!(pending.next_deadline(), None);
+        assert!(pending.insert(1, "stale-1".into(), base));
+        assert!(pending.insert(2, "stale-2".into(), base));
+        assert!(pending.insert(3, "fresh-3".into(), base + Duration::from_secs(20)));
+        assert_eq!(
+            pending.next_deadline(),
+            Some(base + NODE_EVALUATION_TIMEOUT)
+        );
+
+        let evicted = evict_and_emit_expired_evaluations(
+            &session,
+            &mut pending,
+            base + NODE_EVALUATION_TIMEOUT,
+        );
+        assert_eq!(evicted, 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.remove(3), Some("fresh-3".into()));
+
+        let recorded = events.lock();
+        let mut timed_out_ids: Vec<&str> = recorded
+            .iter()
+            .filter(|event| event["event"] == "eval-result" && event["error"].is_string())
+            .filter_map(|event| event["id"].as_str())
+            .collect();
+        timed_out_ids.sort_unstable();
+        assert_eq!(timed_out_ids, vec!["stale-1", "stale-2"]);
+        drop(recorded);
+
+        stop_session(&session);
+    }
 }

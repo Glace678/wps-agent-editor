@@ -2,6 +2,16 @@ import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import type { Cell, Sheet } from '@fortune-sheet/core'
 import {
+  applyFortuneCellStyle,
+  fortuneColorToArgb,
+  hasVisibleExplicitStyle,
+  normalizeRgb,
+  resolveExcelColor,
+  toFortuneStyle,
+} from '../src/lightweight-office/utils/xlsx-cell-formats'
+import { utcDateToExcelSerial } from '../src/lightweight-office/utils/xlsx-values'
+import { applyFortuneBorders } from '../src/lightweight-office/utils/xlsx-borders'
+import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
@@ -196,6 +206,8 @@ async function main() {
 
   const importedB2 = findCell(importedSheets[0], 1, 1)
   assert.equal(importedB2?.f, '=SUM(1,2)')
+  assert.equal(importedB2?.v, 3)
+  assert.equal(importedB2?.m, '3.00')
   assert.equal(importedB2?.ct?.fa, '0.00')
   assert.equal(importedB2?.bg, '#FFF4F4')
 
@@ -213,7 +225,336 @@ async function main() {
   assert.equal(importedB3?.vt, 2)
   assert.equal(importedB3?.tr, '3')
 
+  verifyIndexedColorsAndTint()
+  verifyAlphaNormalizeAndFillFallback()
+  verifySharedExportStyleIdentity()
+  await verifyNumFmtDisplayAndEmptyCells()
+
   console.log('Excel style round-trip passed')
+}
+
+function verifyIndexedColorsAndTint(): void {
+  const themeColors: string[] = []
+
+  // All 64 standard OOXML indexed colors (0..63), including legacy indices 24..63.
+  for (let index = 0; index <= 63; index += 1) {
+    const resolved = resolveExcelColor({ indexed: index }, themeColors)
+    assert.match(
+      resolved ?? '',
+      /^#[0-9A-F]{6}$/,
+      `OOXML indexed color ${index} should resolve to a #RRGGBB hex string`,
+    )
+  }
+
+  // Spot-check legacy indices 24..63 per ECMA-376 §18.8.27.
+  assert.equal(resolveExcelColor({ indexed: 24 }, themeColors), '#9999FF')
+  assert.equal(resolveExcelColor({ indexed: 44 }, themeColors), '#99CCFF')
+  assert.equal(resolveExcelColor({ indexed: 47 }, themeColors), '#FFCC99')
+  assert.equal(resolveExcelColor({ indexed: 63 }, themeColors), '#333333')
+
+  // System color indices 64 (system foreground) and 65 (system background) stay implicit.
+  assert.equal(resolveExcelColor({ indexed: 64 }, themeColors), undefined)
+  assert.equal(resolveExcelColor({ indexed: 65 }, themeColors), undefined)
+  // Out-of-range indices resolve to undefined.
+  assert.equal(resolveExcelColor({ indexed: -1 }, themeColors), undefined)
+  assert.equal(resolveExcelColor({ indexed: 66 }, themeColors), undefined)
+
+  // OOXML HSL luminance tinting.
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: -0.25 }, themeColors),
+    '#2F5597',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: 0.4 }, themeColors),
+    '#8FAADC',
+  )
+  // Achromatic color (r === g === b) must not divide by zero.
+  assert.equal(
+    resolveExcelColor({ argb: 'FF808080', tint: -0.25 }, themeColors),
+    '#606060',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: -1 }, themeColors),
+    '#000000',
+  )
+  assert.equal(
+    resolveExcelColor({ argb: 'FF4472C4', tint: 1 }, themeColors),
+    '#FFFFFF',
+  )
+}
+
+function verifyAlphaNormalizeAndFillFallback(): void {
+  // Fully transparent OOXML ARGB and CSS colors return undefined.
+  assert.equal(normalizeRgb('00000000'), undefined)
+  assert.equal(normalizeRgb('00FF0000'), undefined)
+  assert.equal(normalizeRgb('#FF000000'), undefined)
+  assert.equal(normalizeRgb('#F000'), undefined)
+  assert.equal(normalizeRgb('rgba(0,0,0,0)'), undefined)
+  assert.equal(normalizeRgb('rgba(255, 0, 0, 0.0)'), undefined)
+  assert.equal(normalizeRgb('rgba(255, 0, 0, .0)'), undefined)
+  assert.equal(fortuneColorToArgb('rgba(0,0,0,0)'), undefined)
+  assert.equal(fortuneColorToArgb('#FF000000'), undefined)
+
+  // Distinguish CSS #RRGGBBAA from OOXML AARRGGBB.
+  assert.equal(normalizeRgb('#FF000080'), 'FF0000')
+  assert.equal(normalizeRgb('#112233ff'), '112233')
+  assert.equal(normalizeRgb('#F008'), 'FF0000')
+  assert.equal(normalizeRgb('80FF0000'), 'FF0000')
+  assert.equal(normalizeRgb('FF112233'), '112233')
+
+  // Standard formats remain intact.
+  assert.equal(normalizeRgb('#abc'), 'AABBCC')
+  assert.equal(normalizeRgb('112233'), '112233')
+  assert.equal(normalizeRgb('#112233'), '112233')
+  assert.equal(normalizeRgb('rgb(0, 0, 0)'), '000000')
+  assert.equal(normalizeRgb('rgba(255, 0, 0, 0.5)'), 'FF0000')
+  assert.equal(normalizeRgb('rgba(16, 32, 48, .25)'), '102030')
+
+  // Fill fallback to bgColor when fgColor is auto or transparent.
+  assert.equal(
+    toFortuneStyle({
+      fill: {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { auto: true },
+        bgColor: { argb: 'FF16A05D' },
+      },
+    } as unknown as ExcelJS.Cell, []).bg,
+    '#16A05D',
+  )
+  assert.equal(
+    toFortuneStyle({
+      fill: {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: '00000000' },
+        bgColor: { argb: 'FF3366FF' },
+      },
+    } as unknown as ExcelJS.Cell, []).bg,
+    '#3366FF',
+  )
+  assert.equal(
+    toFortuneStyle({
+      fill: {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: '00000000' },
+        bgColor: { indexed: 65 },
+      },
+    } as unknown as ExcelJS.Cell, []).bg,
+    undefined,
+  )
+}
+
+function verifySharedExportStyleIdentity(): void {
+  const sampleStyleA: Cell = {
+    v: 'A',
+    ff: 'Segoe UI',
+    fs: 11,
+    fc: '#1F497D',
+    bg: '#D9E1F2',
+    bl: 1,
+    ht: 0,
+    vt: 0,
+    tb: '2',
+  }
+  const sampleStyleB: Cell = {
+    v: 'B',
+    ff: 'Segoe UI',
+    fs: 11,
+    fc: '#1F497D',
+    bg: '#D9E1F2',
+    bl: 1,
+    ht: 0,
+    vt: 0,
+    tb: '2',
+  }
+  const distinctStyle: Cell = {
+    v: 'C',
+    ff: 'Segoe UI',
+    fs: 12,
+    fc: '#000000',
+    bg: '#FCE4D6',
+    ht: 2,
+    vt: 2,
+  }
+
+  const wb1 = new ExcelJS.Workbook()
+  const ws1 = wb1.addWorksheet('S1')
+  const ws2 = wb1.addWorksheet('S2')
+  const c1 = ws1.getCell('A1')
+  const c2 = ws1.getCell('A2')
+  const c3 = ws2.getCell('B1')
+  const c4 = ws1.getCell('A3')
+  const c5 = ws1.getCell('B1')
+
+  applyFortuneCellStyle(c1, sampleStyleA)
+  applyFortuneCellStyle(c2, sampleStyleB)
+  applyFortuneCellStyle(c3, sampleStyleB)
+  applyFortuneCellStyle(c4, distinctStyle)
+  applyFortuneCellStyle(c5, sampleStyleA)
+
+  // Identical styles within the same workbook share style, font, fill, and alignment references.
+  assert.equal(c1.style, c2.style)
+  assert.equal(c1.font, c2.font)
+  assert.equal(c1.fill, c2.fill)
+  assert.equal(c1.alignment, c2.alignment)
+  assert.equal(c1.style, c3.style)
+  assert.equal(c1.font, c3.font)
+  assert.equal(c1.fill, c3.fill)
+  assert.equal(c1.alignment, c3.alignment)
+  assert.notEqual(c1.style, c4.style)
+  assert.notEqual(c1.font, c4.font)
+  assert.notEqual(c1.fill, c4.fill)
+  assert.notEqual(c1.alignment, c4.alignment)
+
+  // Applying a border to A1 and B1 must copy-on-write without mutating A2's shared style,
+  // while sharing the composite styled+bordered object between A1 and B1.
+  applyFortuneBorders(ws1, {
+    name: 'S1',
+    config: {
+      borderInfo: [
+        {
+          rangeType: 'cell',
+          value: {
+            row_index: 0,
+            col_index: 0,
+            t: { style: 1, color: '#000000' },
+          },
+        },
+        {
+          rangeType: 'cell',
+          value: {
+            row_index: 0,
+            col_index: 1,
+            t: { style: 1, color: '#000000' },
+          },
+        },
+      ],
+    },
+  } as Sheet)
+  assert.ok(c1.border?.top)
+  assert.ok(c5.border?.top)
+  assert.equal(c2.border, undefined)
+  assert.notEqual(c1.style, c2.style)
+  assert.equal(c1.style, c5.style)
+
+  // Separate workbooks do not share style object instances.
+  const wb2 = new ExcelJS.Workbook()
+  const wsOther = wb2.addWorksheet('S1')
+  const otherCell = wsOther.getCell('A1')
+  applyFortuneCellStyle(otherCell, sampleStyleA)
+  assert.notEqual(c1.font, otherCell.font)
+  assert.notEqual(c1.fill, otherCell.fill)
+  assert.notEqual(c1.alignment, otherCell.alignment)
+
+  // Mock cell without a worksheet/workbook gracefully falls back to fresh objects.
+  const mockCellA = {} as ExcelJS.Cell
+  const mockCellB = {} as ExcelJS.Cell
+  applyFortuneCellStyle(mockCellA, sampleStyleA)
+  applyFortuneCellStyle(mockCellB, sampleStyleB)
+  assert.deepEqual(mockCellA.font, mockCellB.font)
+  assert.notEqual(mockCellA.font, mockCellB.font)
+  assert.notEqual(mockCellA.fill, mockCellB.fill)
+  assert.notEqual(mockCellA.alignment, mockCellB.alignment)
+}
+
+async function verifyNumFmtDisplayAndEmptyCells(): Promise<void> {
+  // hasVisibleExplicitStyle treats non-General numFmt as explicit, ignoring General/empty.
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '0.00%', t: 'g' } }), true)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '@', t: 'g' } }), true)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: 'General', t: 'g' } }), false)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: 'general', t: 'g' } }), false)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '  ', t: 'g' } }), false)
+
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('NumFmt')
+
+  // Formatted numbers: display text (m) applies numFmt while raw v remains exact.
+  ws.getCell('A1').value = 0.256
+  ws.getCell('A1').numFmt = '0.0%'
+  ws.getCell('A2').value = 12345.67
+  ws.getCell('A2').numFmt = '$#,##0.00'
+  ws.getCell('A3').value = 42
+  ws.getCell('A3').numFmt = '[[[0'
+
+  // Formatted dates: timezone-independent display text with unified Excel serial v (#303).
+  const d1 = new Date('2025-03-15T00:00:00.000Z')
+  const d2 = new Date('2025-03-15T14:30:00.000Z')
+  ws.getCell('B1').value = d1
+  ws.getCell('B1').numFmt = 'yyyy-mm-dd'
+  ws.getCell('B2').value = d2
+  ws.getCell('B2').numFmt = 'yyyy/mm/dd hh:mm'
+
+  // Empty pre-formatted template cells with explicit non-General numFmt.
+  ws.getCell('C1').numFmt = '0.00%'
+  ws.getCell('C2').numFmt = '0.00%'
+  ws.getCell('C3').numFmt = '@'
+  // Empty cell with default General numFmt must NOT be materialized.
+  ws.getCell('C4').numFmt = 'General'
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const imported = await xlsxBufferToSheets(
+    Uint8Array.from(new Uint8Array(rawBuf as ArrayBuffer)).buffer,
+  )
+  assert.equal(imported.length, 1)
+  const sheet = imported[0]
+
+  const a1 = findCell(sheet, 0, 0)
+  assert.equal(a1?.v, 0.256)
+  assert.equal(a1?.m, '25.6%')
+  assert.equal(a1?.ct?.fa, '0.0%')
+  assert.equal(a1?.ct?.t, 'n')
+
+  const a2 = findCell(sheet, 1, 0)
+  assert.equal(a2?.v, 12345.67)
+  assert.equal(a2?.m, '$12,345.67')
+  assert.equal(a2?.ct?.fa, '$#,##0.00')
+  assert.equal(a2?.ct?.t, 'n')
+
+  const a3 = findCell(sheet, 2, 0)
+  assert.equal(a3?.v, 42)
+  assert.equal(a3?.m, '42')
+
+  const b1 = findCell(sheet, 0, 1)
+  assert.equal(b1?.v, utcDateToExcelSerial(d1))
+  assert.equal(b1?.m, '2025-03-15')
+  assert.equal(b1?.ct?.fa, 'yyyy-mm-dd')
+  assert.equal(b1?.ct?.t, 'd')
+
+  const b2 = findCell(sheet, 1, 1)
+  assert.equal(b2?.v, utcDateToExcelSerial(d2))
+  assert.equal(b2?.m, '2025/03/15 14:30')
+  assert.equal(b2?.ct?.fa, 'yyyy/mm/dd hh:mm')
+  assert.equal(b2?.ct?.t, 'd')
+
+  const c1 = findCell(sheet, 0, 2)
+  const c2 = findCell(sheet, 1, 2)
+  const c3 = findCell(sheet, 2, 2)
+  const c4 = findCell(sheet, 3, 2)
+  assert.equal(c1?.v, undefined)
+  assert.deepEqual(c1?.ct, { fa: '0.00%', t: 'g' })
+  assert.equal(c2?.v, undefined)
+  assert.deepEqual(c2?.ct, { fa: '0.00%', t: 'g' })
+  assert.notEqual(c1?.ct, c2?.ct, 'empty formatted cells must not share a mutable ct object')
+  assert.equal(c3?.v, undefined)
+  assert.deepEqual(c3?.ct, { fa: '@', t: 'g' })
+  assert.equal(c4, undefined, 'empty cell with General numFmt should not be materialized')
+
+  // Round-trip export and reload: empty template cells retain numFmt and remain blank.
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const reloadedWb = new ExcelJS.Workbook()
+  await reloadedWb.xlsx.load(exportedBuf as never)
+  const reloadedWs = reloadedWb.getWorksheet('NumFmt')
+  assert.ok(reloadedWs)
+  assert.equal(reloadedWs.getCell('A1').value, 0.256)
+  assert.equal(reloadedWs.getCell('A1').numFmt, '0.0%')
+  assert.equal(reloadedWs.getCell('A2').value, 12345.67)
+  assert.equal(reloadedWs.getCell('A2').numFmt, '$#,##0.00')
+  assert.equal(reloadedWs.getCell('C1').value, null)
+  assert.equal(reloadedWs.getCell('C1').numFmt, '0.00%')
+  assert.equal(reloadedWs.getCell('C3').value, null)
+  assert.equal(reloadedWs.getCell('C3').numFmt, '@')
 }
 
 main().catch((error) => {

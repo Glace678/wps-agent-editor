@@ -5,7 +5,18 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { decorateExcelToolbarShortcuts } from '../utils/excel-toolbar-shortcuts'
+import {
+  createExcelLayoutSyncScheduler,
+  createExcelZoomWheelCoalescer,
+} from '../utils/excel-viewport-lifecycle'
 import { registerDocumentZoomOverride, type DocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
+import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
+  consumeWheelZoomSteps,
+  createWheelZoomGestureState,
+  normalizeWheelZoomDelta,
+} from '@/components/layout/modules/document-zoom-wheel'
 
 interface ExcelViewportLayoutOptions {
   shellRef: React.RefObject<HTMLDivElement>
@@ -19,6 +30,43 @@ interface ExcelViewportLayoutOptions {
   t: ReturnType<typeof useTranslation>['t']
 }
 
+export function triggerFortuneZoom(shell: HTMLElement, command: DocumentZoomCommand): void {
+  if (command === 'zoomIn' || command === 'zoomOut') {
+    const buttons = shell.querySelectorAll<HTMLElement>(
+      '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
+    )
+    const button = command === 'zoomIn'
+      ? buttons.item(buttons.length - 1)
+      : buttons.item(0)
+    button?.click()
+    return
+  }
+
+  const findResetItem = () => Array.from(
+    shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item'),
+  ).find((item) => item.textContent?.trim() === '100%')
+
+  let resetItem = findResetItem()
+  if (!resetItem) {
+    const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
+    if (!ratioCurrent) return
+    flushSync(() => {
+      ratioCurrent.click()
+    })
+    resetItem = findResetItem()
+  }
+  if (resetItem) {
+    flushSync(() => {
+      resetItem!.click()
+    })
+  }
+  if (shell.querySelector('.fortune-zoom-ratio-menu')) {
+    flushSync(() => {
+      document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    })
+  }
+}
+
 export function useExcelViewportLayout({
     shellRef, sheets, workbookRef, translationRef, fontLibraryReady, t
 }: ExcelViewportLayoutOptions) {
@@ -26,15 +74,11 @@ export function useExcelViewportLayout({
     const shell = shellRef.current
     if (!shell || !sheets) return
 
-    // Fortune Sheet only observes window.resize. Forward container resizes
-    // (sidebar drag AND sidebar collapse/expand animations) synchronously in
-    // the same rendering frame via `flushSync` + `syncViewportSize` (which
-    // skips full row/col data recalculation and paints in useLayoutEffect
-    // before the browser paints). This eliminates both collapse black voids
-    // and expand/collapse settle lag.
+    // Fortune Sheet only observes window.resize. Coalesce container and toolbar
+    // resizes (sidebar drag and collapse/expand animations) into one rAF batch
+    // so React commits toolbar width and `syncViewportSize` together once per
+    // frame without synchronous `flushSync` stalls on resize ticks.
     let pendingForceRedraw = false
-    let viewportResizeFrame: number | null = null
-    let toolbarResizeFrame: number | null = null
     let toolbar: HTMLElement | null = null
     let lastToolbarWidth: number | null = null
 
@@ -68,28 +112,24 @@ export function useExcelViewportLayout({
       lastToolbarWidth = width
       api.setToolbarWidth(width)
     }
+
+    const layoutSyncScheduler = createExcelLayoutSyncScheduler({
+      resizeToolbar,
+      syncViewport: () => syncViewportNow(false),
+    })
     const scheduleToolbarResize = () => {
-      if (toolbarResizeFrame !== null) return
-      toolbarResizeFrame = requestAnimationFrame(() => {
-        toolbarResizeFrame = null
-        resizeToolbar()
-      })
+      layoutSyncScheduler.schedule({ toolbar: true })
     }
     const scheduleViewportSync = () => {
-      if (viewportResizeFrame !== null) return
-      viewportResizeFrame = requestAnimationFrame(() => {
-        viewportResizeFrame = null
-        syncViewportNow(false)
-      })
+      layoutSyncScheduler.schedule({ viewport: true })
     }
     const toolbarResizeObserver = new ResizeObserver(() => {
-      flushSync(resizeToolbar)
+      scheduleToolbarResize()
     })
     const toolbarMountObserver = new MutationObserver(scheduleToolbarResize)
     toolbarMountObserver.observe(shell, { childList: true, subtree: true })
     const handlePanelActivity = () => {
-      scheduleToolbarResize()
-      scheduleViewportSync()
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
     const panelActivityObserver = new MutationObserver(handlePanelActivity)
     const panelLayout = shell.closest('[data-panel="document-editor"]')?.parentElement
@@ -104,27 +144,11 @@ export function useExcelViewportLayout({
     scheduleToolbarResize()
 
     const handleContainerResize = () => {
-      if (viewportResizeFrame !== null) {
-        cancelAnimationFrame(viewportResizeFrame)
-        viewportResizeFrame = null
-      }
-      if (toolbarResizeFrame !== null) {
-        cancelAnimationFrame(toolbarResizeFrame)
-        toolbarResizeFrame = null
-      }
-      // ResizeObserver fires before browser paint. Batching toolbar + viewport
-      // updates in one flushSync commits React and runs Sheet's useLayoutEffect
-      // canvas draw synchronously before paint — 0-frame lag on sidebar toggle
-      // and drag alike.
-      flushSync(() => {
-        resizeToolbar()
-        syncViewportNow(false)
-      })
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
     const handleThemeChange = () => {
       pendingForceRedraw = true
-      scheduleToolbarResize()
-      scheduleViewportSync()
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
 
     const resizeObserver = new ResizeObserver(handleContainerResize)
@@ -140,43 +164,82 @@ export function useExcelViewportLayout({
       '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
     )
 
+    const zoomWheelCoalescer = createExcelZoomWheelCoalescer({
+      getZoomButtons: getZoomStepButtons,
+      leading: true,
+    })
+
+    let wheelZoomGesture = createWheelZoomGestureState()
+    let wheelZoomIdleTimer: ReturnType<typeof setTimeout> | null = null
+
     const handleNativeZoomWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return
+      if (!(event.ctrlKey || event.metaKey)) return
+
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
 
       const buttons = getZoomStepButtons()
-      const button = event.deltaY < 0
+      const button = delta < 0
         ? buttons.item(buttons.length - 1)
         : buttons.item(0)
       if (!button) return
 
       event.preventDefault()
       event.stopPropagation()
-      button.click()
+
+      wheelZoomGesture = accumulateWheelZoomDelta(wheelZoomGesture, delta)
+      if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
+      wheelZoomIdleTimer = setTimeout(() => {
+        wheelZoomGesture = createWheelZoomGestureState()
+        wheelZoomIdleTimer = null
+      }, WHEEL_ZOOM_GESTURE_IDLE_MS)
+
+      const { steps, remainder } = consumeWheelZoomSteps(wheelZoomGesture.accumulatedDelta)
+      wheelZoomGesture = {
+        accumulatedDelta: remainder,
+        direction: remainder === 0 ? 0 : wheelZoomGesture.direction,
+      }
+      if (steps !== 0) {
+        zoomWheelCoalescer.handleWheel({
+          ctrlKey: true,
+          metaKey: false,
+          deltaY: steps,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        })
+      }
     }
 
-    // 菜单缩放桥：in/out 点原生步进按钮；reset 打开比例预设菜单选 100%。
-    const triggerFortuneZoom = (command: DocumentZoomCommand) => {
-      if (command === 'zoomIn' || command === 'zoomOut') {
-        const buttons = getZoomStepButtons()
-        const button = command === 'zoomIn'
-          ? buttons.item(buttons.length - 1)
-          : buttons.item(0)
-        button?.click()
-        return
+    const handleNativeZoomKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+
+      const zoomInPressed = event.key === '+'
+        || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
+      const zoomOutPressed = !zoomInPressed
+        && !event.shiftKey
+        && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')
+      const zoomResetPressed = !zoomInPressed
+        && !zoomOutPressed
+        && !event.shiftKey
+        && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')
+      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
+
+      event.preventDefault()
+      event.stopPropagation()
+      if (zoomInPressed) {
+        triggerFortuneZoom(shell, 'zoomIn')
+      } else if (zoomOutPressed) {
+        triggerFortuneZoom(shell, 'zoomOut')
+      } else {
+        triggerFortuneZoom(shell, 'zoomReset')
       }
-      const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
-      if (!ratioCurrent) return
-      flushSync(() => {
-        ratioCurrent.click()
-      })
-      const items = shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item')
-      const resetItem = Array.from(items).find((item) => item.textContent?.trim() === '100%')
-      if (resetItem) resetItem.click()
     }
+
+    // 菜单缩放桥：in/out 点原生步进按钮；reset 直接应用 100% 并关闭下拉菜单（无论菜单是否已展开）。
     const disposeZoomBridge = registerDocumentZoomOverride({
-      zoomIn: () => triggerFortuneZoom('zoomIn'),
-      zoomOut: () => triggerFortuneZoom('zoomOut'),
-      zoomReset: () => triggerFortuneZoom('zoomReset'),
+      zoomIn: () => triggerFortuneZoom(shell, 'zoomIn'),
+      zoomOut: () => triggerFortuneZoom(shell, 'zoomOut'),
+      zoomReset: () => triggerFortuneZoom(shell, 'zoomReset'),
     })
 
     const focusWorksheet = () => {
@@ -533,6 +596,7 @@ export function useExcelViewportLayout({
       capture: true,
       passive: false,
     })
+    shell.addEventListener('keydown', handleNativeZoomKeyDown, true)
     shell.addEventListener('keydown', handleDialogKeyDown, true)
     shell.addEventListener('click', handleDialogClick, true)
 
@@ -542,7 +606,8 @@ export function useExcelViewportLayout({
       toolbarResizeObserver.disconnect()
       toolbarMountObserver.disconnect()
       panelActivityObserver.disconnect()
-      if (toolbarResizeFrame !== null) cancelAnimationFrame(toolbarResizeFrame)
+      layoutSyncScheduler.cancel()
+      zoomWheelCoalescer.cancel()
       dialogObserver.disconnect()
       if (dialogFrame !== null) cancelAnimationFrame(dialogFrame)
       toolbarShortcutObserver.disconnect()
@@ -550,10 +615,11 @@ export function useExcelViewportLayout({
       if (toolbarShortcutRaf !== null) cancelAnimationFrame(toolbarShortcutRaf)
       if (toolbarShortcutLateA !== null) window.clearTimeout(toolbarShortcutLateA)
       if (toolbarShortcutLateB !== null) window.clearTimeout(toolbarShortcutLateB)
+      if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
+      shell.removeEventListener('keydown', handleNativeZoomKeyDown, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
-      if (viewportResizeFrame !== null) cancelAnimationFrame(viewportResizeFrame)
       disposeZoomBridge()
     }
     // fontLibraryReady gates the shell render (see live-resize effect above).

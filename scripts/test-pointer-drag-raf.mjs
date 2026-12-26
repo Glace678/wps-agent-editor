@@ -323,8 +323,12 @@ test('Escape cancels active drag, drops pending frame, invokes onCancel, and res
     const { useDocumentDrag, unmount } = loadUseDocumentDrag()
     const moves = []
     let cancelCount = 0
+    let endCount = 0
     const { start } = useDocumentDrag((event) => moves.push(event.clientY), {
       cursor: 'ns-resize',
+      onEnd: () => {
+        endCount += 1
+      },
       onCancel: () => {
         cancelCount += 1
       },
@@ -345,6 +349,7 @@ test('Escape cancels active drag, drops pending frame, invokes onCancel, and res
     // Escape cancels drag and drops pending move
     env.dispatchDoc('keydown', { key: 'Escape' })
     assert.equal(cancelCount, 1)
+    assert.equal(endCount, 0, 'Escape must not invoke onEnd')
     assert.equal(moves.length, 0, 'Escape must drop pending move without invoking onMove')
     assert.equal(env.scheduledFrames.size, 0, 'Escape must cancel pending rAF')
     assert.equal(env.body.style.cursor, 'grab', 'prior body cursor must be restored')

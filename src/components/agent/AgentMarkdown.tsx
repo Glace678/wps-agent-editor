@@ -3,37 +3,83 @@ import { Check, Copy } from 'lucide-react'
 
 const MARKDOWN_SYNTAX_HINT = /[`*#]|^\s*(?:[-*]|\d+\.)\s/m
 
-type MarkdownBlockModel =
+export type MarkdownBlockModel =
   | { kind: 'code'; language: string; code: string; raw: string }
   | { kind: 'heading'; level: 1 | 2 | 3; text: string; raw: string }
   | { kind: 'ul'; items: string[]; raw: string }
   | { kind: 'ol'; items: string[]; start: number; raw: string }
   | { kind: 'paragraph'; text: string; raw: string }
 
-function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
-  const lines = source.replace(/\r\n?/g, '\n').split('\n')
+export interface MarkdownParseCache {
+  normalized: string
+  blocks: MarkdownBlockModel[]
+  safePrefixCount: number
+  tailStartOffset: number
+  hasUnclosedCodeFence: boolean
+}
+
+interface ParsedSliceResult {
+  blocks: MarkdownBlockModel[]
+  lastBlockStart: number
+  prevBlockStart: number
+  lastBlockSeparatedByBlankLine: boolean
+  hasUnclosedCodeFence: boolean
+}
+
+function normalizeMarkdownSource(source: string): string {
+  return source.includes('\r') ? source.replace(/\r\n?/g, '\n') : source
+}
+
+function parseMarkdownSlice(slice: string, baseOffset: number): ParsedSliceResult {
+  const lines = slice.split('\n')
   const blocks: MarkdownBlockModel[] = []
   let index = 0
+  let offset = 0
+  let prevBlockStart = baseOffset
+  let lastBlockStart = baseOffset
+  let sawBlankSinceLastBlock = false
+  let lastBlockSeparatedByBlankLine = false
+  let hasUnclosedCodeFence = false
+
+  const advanceLine = () => {
+    offset += lines[index].length + 1
+    index += 1
+  }
+
+  const recordBlockStart = (blockOffset: number) => {
+    if (blocks.length > 0) {
+      prevBlockStart = lastBlockStart
+      lastBlockSeparatedByBlankLine = sawBlankSinceLastBlock
+    }
+    lastBlockStart = baseOffset + blockOffset
+    sawBlankSinceLastBlock = false
+  }
 
   while (index < lines.length) {
     const line = lines[index]
     if (!line.trim()) {
-      index += 1
+      if (blocks.length > 0) sawBlankSinceLastBlock = true
+      advanceLine()
       continue
     }
+
+    const blockStartOffset = offset
 
     // Fenced code block (supports unclosed trailing fence while streaming)
     const fenceMatch = /^```([^\s`]*)\s*$/.exec(line.trimEnd())
     if (fenceMatch) {
+      recordBlockStart(blockStartOffset)
       const language = fenceMatch[1] || ''
       const start = index
-      index += 1
+      advanceLine()
       const codeLines: string[] = []
       while (index < lines.length && !/^```\s*$/.test(lines[index].trimEnd())) {
         codeLines.push(lines[index])
-        index += 1
+        advanceLine()
       }
-      if (index < lines.length) index += 1
+      const isClosed = index < lines.length
+      if (isClosed) advanceLine()
+      hasUnclosedCodeFence = !isClosed
       const code = codeLines.join('\n')
       blocks.push({
         kind: 'code',
@@ -47,23 +93,27 @@ function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
     // Heading (#, ##, ###)
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line)
     if (headingMatch) {
+      recordBlockStart(blockStartOffset)
+      hasUnclosedCodeFence = false
       blocks.push({
         kind: 'heading',
         level: headingMatch[1].length as 1 | 2 | 3,
         text: headingMatch[2],
         raw: line,
       })
-      index += 1
+      advanceLine()
       continue
     }
 
     // Unordered list
     if (/^\s*[-*]\s+/.test(line)) {
+      recordBlockStart(blockStartOffset)
+      hasUnclosedCodeFence = false
       const start = index
       const items: string[] = []
       while (index < lines.length && /^\s*[-*]\s+/.test(lines[index])) {
         items.push(lines[index].replace(/^\s*[-*]\s+/, ''))
-        index += 1
+        advanceLine()
       }
       blocks.push({
         kind: 'ul',
@@ -76,12 +126,14 @@ function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
     // Ordered list
     const olStartMatch = /^\s*(\d+)\.\s+/.exec(line)
     if (olStartMatch) {
+      recordBlockStart(blockStartOffset)
+      hasUnclosedCodeFence = false
       const start = index
       const startNum = Number.parseInt(olStartMatch[1], 10) || 1
       const items: string[] = []
       while (index < lines.length && /^\s*\d+\.\s+/.test(lines[index])) {
         items.push(lines[index].replace(/^\s*\d+\.\s+/, ''))
-        index += 1
+        advanceLine()
       }
       blocks.push({
         kind: 'ol',
@@ -93,9 +145,11 @@ function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
     }
 
     // Paragraph (stop before blank line, fence, heading, or list)
+    recordBlockStart(blockStartOffset)
+    hasUnclosedCodeFence = false
     const start = index
     const paragraphLines: string[] = [line]
-    index += 1
+    advanceLine()
     while (
       index < lines.length
       && lines[index].trim().length > 0
@@ -104,7 +158,7 @@ function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
       && !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[index])
     ) {
       paragraphLines.push(lines[index])
-      index += 1
+      advanceLine()
     }
     const text = paragraphLines.join('\n')
     blocks.push({
@@ -114,7 +168,95 @@ function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
     })
   }
 
-  return blocks
+  return {
+    blocks,
+    lastBlockStart,
+    prevBlockStart,
+    lastBlockSeparatedByBlankLine,
+    hasUnclosedCodeFence,
+  }
+}
+
+export function parseMarkdownBlocks(source: string): MarkdownBlockModel[] {
+  return parseMarkdownSlice(normalizeMarkdownSource(source), 0).blocks
+}
+
+function buildParseCache(
+  normalized: string,
+  prefixBlocks: MarkdownBlockModel[],
+  sliceResult: ParsedSliceResult,
+  fallbackTailStartOffset: number,
+): MarkdownParseCache {
+  const { blocks: tailBlocks, lastBlockStart, prevBlockStart, lastBlockSeparatedByBlankLine, hasUnclosedCodeFence } = sliceResult
+  const blocks = prefixBlocks.length > 0 ? [...prefixBlocks, ...tailBlocks] : tailBlocks
+
+  if (tailBlocks.length === 0) {
+    return {
+      normalized,
+      blocks,
+      safePrefixCount: prefixBlocks.length,
+      tailStartOffset: fallbackTailStartOffset,
+      hasUnclosedCodeFence: false,
+    }
+  }
+
+  if (tailBlocks.length === 1) {
+    return {
+      normalized,
+      blocks,
+      safePrefixCount: prefixBlocks.length,
+      tailStartOffset: lastBlockStart,
+      hasUnclosedCodeFence,
+    }
+  }
+
+  const prevTailBlock = tailBlocks[tailBlocks.length - 2]
+  const canPrevListMergeWithLastLine = (prevTailBlock.kind === 'ul' || prevTailBlock.kind === 'ol')
+    && !lastBlockSeparatedByBlankLine
+    && !normalized.includes('\n', lastBlockStart)
+
+  if (canPrevListMergeWithLastLine) {
+    return {
+      normalized,
+      blocks,
+      safePrefixCount: blocks.length - 2,
+      tailStartOffset: prevBlockStart,
+      hasUnclosedCodeFence,
+    }
+  }
+
+  return {
+    normalized,
+    blocks,
+    safePrefixCount: blocks.length - 1,
+    tailStartOffset: lastBlockStart,
+    hasUnclosedCodeFence,
+  }
+}
+
+export function parseMarkdownBlocksIncremental(
+  source: string,
+  cache: MarkdownParseCache | null,
+): MarkdownParseCache {
+  const normalized = normalizeMarkdownSource(source)
+
+  if (cache && normalized === cache.normalized) {
+    return cache
+  }
+
+  if (
+    cache
+    && cache.safePrefixCount > 0
+    && normalized.length > cache.normalized.length
+    && normalized.slice(0, cache.normalized.length) === cache.normalized
+  ) {
+    const prefixBlocks = cache.blocks.slice(0, cache.safePrefixCount)
+    const sliceResult = parseMarkdownSlice(normalized.slice(cache.tailStartOffset), cache.tailStartOffset)
+    return buildParseCache(normalized, prefixBlocks, sliceResult, cache.tailStartOffset)
+  }
+
+  const fullResult = parseMarkdownSlice(normalized, 0)
+  return buildParseCache(normalized, [], fullResult, 0)
 }
 
 // Pure React inline tokenizer: supports `code`, **bold**, and *italic* without HTML injection.
@@ -208,17 +350,14 @@ const CodeBlock = memo(function CodeBlock({
 })
 
 const MarkdownBlock = memo(function MarkdownBlock({
-  raw,
+  block,
   copyLabel,
   copiedLabel,
 }: {
-  raw: string
+  block: MarkdownBlockModel
   copyLabel: string
   copiedLabel: string
 }) {
-  const block = useMemo(() => parseMarkdownBlocks(raw)[0], [raw])
-  if (!block) return null
-
   switch (block.kind) {
     case 'code':
       return (
@@ -269,11 +408,18 @@ export const AgentMarkdown = memo(function AgentMarkdown({
   copyLabel: string
   copiedLabel: string
 }) {
+  const parseCacheRef = useRef<MarkdownParseCache | null>(null)
+
   // Always invoke hooks unconditionally; fast-path plain prose with no Markdown markers.
-  const blocks = useMemo(
-    () => (MARKDOWN_SYNTAX_HINT.test(content) ? parseMarkdownBlocks(content) : null),
-    [content],
-  )
+  const blocks = useMemo(() => {
+    if (!MARKDOWN_SYNTAX_HINT.test(content)) {
+      parseCacheRef.current = null
+      return null
+    }
+    const nextCache = parseMarkdownBlocksIncremental(content, parseCacheRef.current)
+    parseCacheRef.current = nextCache
+    return nextCache.blocks
+  }, [content])
 
   if (!blocks || blocks.length === 0) {
     return <p className="whitespace-pre-wrap break-words">{content}</p>
@@ -284,7 +430,7 @@ export const AgentMarkdown = memo(function AgentMarkdown({
       {blocks.map((block, index) => (
         <MarkdownBlock
           key={index}
-          raw={block.raw}
+          block={block}
           copyLabel={copyLabel}
           copiedLabel={copiedLabel}
         />
