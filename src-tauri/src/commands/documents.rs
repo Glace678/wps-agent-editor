@@ -244,6 +244,16 @@ pub async fn documents_read_font(font_id: String) -> AppResult<Response> {
     Ok(Response::new(data))
 }
 
+fn save_document_response(history_warning: Option<String>) -> Value {
+    match history_warning {
+        Some(warning) => serde_json::json!({
+            "success": true,
+            "historyWarning": warning,
+        }),
+        None => serde_json::json!({ "success": true }),
+    }
+}
+
 #[tauri::command]
 pub async fn documents_save_binary(
     request: Request<'_>,
@@ -252,9 +262,9 @@ pub async fn documents_save_binary(
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
     let path = raw_request_path(&request, &state, window.label(), true)?;
-    state.files.history.write_with_snapshot(&path, data).await?;
+    let history_warning = state.files.history.write_with_snapshot(&path, data).await?;
     converter::seed_word_cache(&path, data).await;
-    Ok(serde_json::json!({ "success": true }))
+    Ok(save_document_response(history_warning))
 }
 
 fn raw_binary_body(body: &InvokeBody) -> AppResult<&[u8]> {
@@ -283,12 +293,12 @@ pub async fn documents_save_text(
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
     let data = encode_text(&text, &encoding)?;
-    state
+    let history_warning = state
         .files
         .history
         .write_with_snapshot(&path, &data)
         .await?;
-    Ok(serde_json::json!({ "success": true }))
+    Ok(save_document_response(history_warning))
 }
 
 #[tauri::command]
@@ -774,5 +784,21 @@ mod tests {
             let utf8 = encode_text(text, "utf-8").expect("UTF-8 should encode all Unicode text");
             assert_eq!(utf8, text.as_bytes());
         }
+    }
+
+    #[test]
+    fn save_document_response_includes_optional_history_warning() {
+        let clean = save_document_response(None);
+        assert_eq!(clean, serde_json::json!({ "success": true }));
+        assert!(clean.get("historyWarning").is_none());
+
+        let degraded = save_document_response(Some(
+            "Local version history could not be saved: Permission denied".to_owned(),
+        ));
+        assert_eq!(degraded["success"], true);
+        assert_eq!(
+            degraded["historyWarning"],
+            "Local version history could not be saved: Permission denied"
+        );
     }
 }

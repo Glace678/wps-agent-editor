@@ -42,6 +42,7 @@ export const zhCN = {
   },
   appShell: {
     recoveryNotice: '已恢复或隔离 {count} 项本地数据。原始损坏文件已保留。',
+    saveHistoryWarning: '文档已保存，但本地版本历史未能记录。',
     noFile: '未打开文件',
     switchLightTheme: '切换到明亮模式',
     switchDarkTheme: '切换到暗夜模式',

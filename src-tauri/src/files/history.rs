@@ -119,12 +119,58 @@ impl HistoryStore {
         .map_err(|error| AppError::internal(format!("History snapshot task failed: {error}")))?
     }
 
-    pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<()> {
+    pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<Option<String>> {
         self.drain_pending(path).await;
         run_blocking(|| {
             let _guard = self.lock.lock();
-            self.snapshot_unlocked(path, false)?;
-            write_atomic(path, data)
+            let prev_notice = self.notices.lock().last().map(|notice| {
+                (
+                    notice.resource.clone(),
+                    notice.action.clone(),
+                    notice.path.clone(),
+                )
+            });
+            let history_warning = match self.snapshot_unlocked(path, false) {
+                Ok(_) => {
+                    let guard = self.notices.lock();
+                    guard
+                        .last()
+                        .filter(|notice| {
+                            notice.resource == "file history index"
+                                && match prev_notice.as_ref() {
+                                    None => true,
+                                    Some((resource, action, path)) => {
+                                        resource != &notice.resource
+                                            || action != &notice.action
+                                            || path != &notice.path
+                                    }
+                                }
+                        })
+                        .map(|notice| {
+                            log::warn!(
+                                "History index recovered while saving {}: {}",
+                                path.display(),
+                                notice.message
+                            );
+                            format!(
+                                "Local version history index was recovered: {}",
+                                notice.message
+                            )
+                        })
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to capture pre-write history snapshot for {}: {error}",
+                        path.display()
+                    );
+                    Some(format!(
+                        "Local version history could not be saved: {}",
+                        error.message
+                    ))
+                }
+            };
+            write_atomic(path, data)?;
+            Ok(history_warning)
         })
     }
 
@@ -654,5 +700,130 @@ mod tests {
             !oldest_path.exists(),
             "pruned oldest snapshot must be deleted after restore handle closes"
         );
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_records_snapshot_without_warning_when_history_is_healthy() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("healthy.txt");
+        std::fs::write(&document, b"before save").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        let warning = store
+            .write_with_snapshot(&document, b"after save")
+            .await
+            .unwrap();
+
+        assert!(warning.is_none(), "healthy save must not return a warning");
+        assert_eq!(std::fs::read(&document).unwrap(), b"after save");
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            b"before save"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_history_dir_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("readonly-history.txt");
+        std::fs::write(&document, b"initial content").unwrap();
+        let history_root = temp.path().join("history");
+        std::fs::create_dir_all(&history_root).unwrap();
+        std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store = HistoryStore::new(history_root.clone());
+        let result = store
+            .write_with_snapshot(&document, b"updated content")
+            .await;
+
+        // Restore write permission before assertions so tempdir cleanup always succeeds.
+        std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let warning = result.expect("document save must succeed when history dir is read-only");
+        assert!(
+            warning.is_some(),
+            "read-only history dir must return a snapshot warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"updated content");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_history_root_is_unwritable() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("blocked-history.txt");
+        std::fs::write(&document, b"original").unwrap();
+        // Occupy the history root path with a regular file so directory creation fails on all OSes.
+        let history_root = temp.path().join("history-as-file");
+        std::fs::write(&history_root, b"not a directory").unwrap();
+
+        let store = HistoryStore::new(history_root);
+        let warning = store
+            .write_with_snapshot(&document, b"new contents")
+            .await
+            .expect("document save must succeed when history root cannot be created");
+
+        assert!(
+            warning.is_some(),
+            "unwritable history root must return a snapshot warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"new contents");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_index_json_is_corrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("corrupt-index.txt");
+        std::fs::write(&document, b"v1").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+        let doc_history_dir = store.directory_for(&document);
+        std::fs::create_dir_all(&doc_history_dir).unwrap();
+
+        // Case 1: invalid JSON in index.json.
+        std::fs::write(doc_history_dir.join("index.json"), b"{corrupt json").unwrap();
+        let warning = store
+            .write_with_snapshot(&document, b"v2")
+            .await
+            .expect("document save must succeed when index.json is invalid JSON");
+        assert!(
+            warning.is_some(),
+            "corrupt index.json must return a warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"v2");
+
+        // Case 2: unsupported schema version in index.json (returns hard error from read_versioned_json).
+        std::fs::write(
+            doc_history_dir.join("index.json"),
+            br#"{"version":2,"entries":[]}"#,
+        )
+        .unwrap();
+        let warning = store
+            .write_with_snapshot(&document, b"v3")
+            .await
+            .expect("document save must succeed when index.json has unsupported schema version");
+        assert!(
+            warning.is_some(),
+            "unsupported index.json version must return a warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"v3");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_propagates_error_when_target_is_unwritable() {
+        let temp = tempfile::tempdir().unwrap();
+        // Writing to a directory path fails in write_atomic on all platforms.
+        let target_dir = temp.path().join("target-is-directory");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        let error = store
+            .write_with_snapshot(&target_dir, b"cannot overwrite directory")
+            .await
+            .expect_err("write_atomic error must still be propagated");
+        assert!(!error.message.is_empty());
     }
 }
