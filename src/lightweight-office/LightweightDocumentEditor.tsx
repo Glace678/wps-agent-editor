@@ -851,6 +851,7 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />

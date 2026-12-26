@@ -96,7 +96,8 @@
 
 .notepad-print-document,
 .notepad-print-header,
-.notepad-print-footer {
+.notepad-print-footer,
+.excel-print-document {
   display: none;
 }
 
@@ -766,6 +767,82 @@
 
   .notepad-print-header { top: 0; }
   .notepad-print-footer { bottom: 0; }
+
+  html:has(.excel-print-document),
+  body:has(.excel-print-document) {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body:has(.excel-print-document) #root {
+    display: none !important;
+  }
+
+  .excel-print-document,
+  .excel-print-document * {
+    visibility: visible !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .excel-print-document {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    color: #000;
+    background: #fff;
+    font: 10pt/1.35 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+
+  .excel-print-title {
+    margin: 0 0 8pt;
+    font-size: 12pt;
+    font-weight: 600;
+    color: #000;
+  }
+
+  .excel-print-table {
+    border-collapse: collapse;
+    border-spacing: 0;
+    width: auto;
+    max-width: 100%;
+    background: #fff;
+    color: #000;
+  }
+
+  .excel-print-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .excel-print-table td {
+    padding: 3px 6px;
+    vertical-align: middle;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    box-sizing: border-box;
+  }
+
+  .excel-print-gridlines td {
+    border: 1px solid #d1d5db;
+  }
+
+  .excel-print-truncation-notice {
+    margin-top: 8pt;
+    padding: 4pt 6pt;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #374151;
+    font-size: 9pt;
+  }
 }
 
 /* Animated ellipsis / loading dots (one-by-one appear and fade) */

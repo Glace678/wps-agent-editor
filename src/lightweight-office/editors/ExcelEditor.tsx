@@ -29,6 +29,7 @@ import { useExcelToolbarColors } from './use-excel-toolbar-colors'
 import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
 import { useExcelFontPickers } from './use-excel-font-pickers'
+import { createExcelPrintController } from '../excel-print'
 
 configureFortuneRendering()
 
@@ -38,6 +39,7 @@ interface ExcelEditorProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 const DIRTY_CHECK_SETTLE_MS = 120
@@ -68,7 +70,7 @@ const INITIAL_CONTENT_OPS = new Set([
 ])
 
 // --- color logic moved to utils/excel-color.ts ---
-export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave }: ExcelEditorProps) {
+export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: ExcelEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const shellRef = useRef<HTMLDivElement>(null)
@@ -370,6 +372,31 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     })
     return () => onRegisterSave(null)
   }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, reloadToken, setCurrentFile, t])
+
+  useEffect(() => {
+    if (!sheets) {
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createExcelPrintController({
+      getActiveSheet: () => {
+        try {
+          const active = workbookRef.current?.getSheet?.()
+          if (active) return active
+        } catch {
+          // Fall back to the latest sheet snapshot if Fortune Sheet is mid-transition.
+        }
+        const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
+        if (!liveSheets?.length) return null
+        return liveSheets.find((sheet) => sheet.status === 1) ?? liveSheets[0] ?? null
+      },
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [onRegisterPrint, sheets])
 
   useEffect(() => registerDocumentDirtyProbe(filePath, () => {
     if (dirtyReportedRef.current) return true

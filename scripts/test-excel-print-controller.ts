@@ -1,0 +1,325 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
+import type { Sheet } from '@fortune-sheet/core'
+import {
+  buildExcelPrintHtml,
+  buildExcelPrintModel,
+  createExcelPrintController,
+  createExcelPrintElement,
+  escapeHtml,
+  sanitizeCssColor,
+  sanitizeCssFontFamily,
+} from '../src/lightweight-office/excel-print'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+async function main() {
+  // 1. Unit tests for normal cells, display text (`m`), inline strings, styles, alignments, and borders.
+  {
+    const sheet: Sheet = {
+      name: 'Q4 Summary',
+      showGridLines: 1,
+      data: [
+        [
+          { v: 'Metric', m: 'Metric', bl: 1, ht: 0, vt: 0, bg: '#E2E8F0', fc: '#1E293B', fs: 12 },
+          { v: 1234.5, m: '$1,234.50', it: 1, un: 1, cl: 1, ht: 2, vt: 2, ff: 'Calibri' },
+          { v: 'ignored', ct: { t: 'inlineStr', s: [{ v: 'Rich ' }, { v: 'Text' }] }, ht: 1, vt: 1 },
+        ],
+        [
+          { v: 'Growth', m: 'Growth' },
+          { v: 0.15, m: '15.0%' },
+          null,
+        ],
+      ],
+      config: {
+        columnlen: { '0': 140, '1': 110 },
+        rowlen: { '0': 28 },
+        borderInfo: [
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 0,
+              col_index: 0,
+              t: { style: 8, color: '#000000' },
+              b: { style: 1, color: '#334155' },
+              l: null,
+              r: null,
+            },
+          },
+          {
+            rangeType: 'range',
+            borderType: 'border-outside',
+            style: 13,
+            color: '#111827',
+            range: [{ row: [1, 1], column: [0, 1] }],
+          },
+        ],
+      },
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.renderedRows, 2)
+    assert.equal(model.renderedCols, 3)
+    assert.equal(model.truncated, false)
+    assert.equal(model.showGridLines, true)
+    assert.ok(html.includes('class="excel-print-document"'))
+    assert.ok(html.includes('class="excel-print-table excel-print-gridlines"'))
+    assert.ok(html.includes('<div class="excel-print-title">Q4 Summary</div>'))
+    assert.ok(html.includes('$1,234.50'), 'must prefer formatted display text `m` over raw `v`')
+    assert.ok(html.includes('Rich Text'), 'must render inlineStr runs when `m` is absent')
+    assert.ok(html.includes('font-weight:700'))
+    assert.ok(html.includes('font-style:italic'))
+    assert.ok(html.includes('text-decoration:underline line-through'))
+    assert.ok(html.includes('text-align:center'))
+    assert.ok(html.includes('text-align:right'))
+    assert.ok(html.includes('text-align:left'))
+    assert.ok(html.includes('vertical-align:middle'))
+    assert.ok(html.includes('vertical-align:bottom'))
+    assert.ok(html.includes('vertical-align:top'))
+    assert.ok(html.includes('background-color:#E2E8F0'))
+    assert.ok(html.includes('color:#1E293B'))
+    assert.ok(html.includes('font-size:12pt'))
+    assert.ok(html.includes('font-family:Calibri'))
+    assert.ok(html.includes('border-top:2px solid #000000'))
+    assert.ok(html.includes('border-bottom:1px solid #334155'))
+    assert.ok(html.includes('border-left:3px solid #111827'))
+    assert.ok(html.includes('<col style="width:140px">'))
+  }
+
+  // 2. Merged cells (`rowSpan`/`colSpan`), covered cell omission, and hidden rows/columns.
+  {
+    const sheet: Sheet = {
+      name: 'MergedAndHidden',
+      showGridLines: false,
+      celldata: [
+        { r: 0, c: 0, v: { v: 'Title', m: 'Title', mc: { r: 0, c: 0, rs: 2, cs: 3 } } },
+        { r: 0, c: 3, v: { v: 'HiddenCol', m: 'HiddenCol' } },
+        { r: 1, c: 3, v: { v: 'HiddenCol2', m: 'HiddenCol2' } },
+        { r: 2, c: 0, v: { v: 'HiddenRow', m: 'HiddenRow' } },
+        { r: 3, c: 0, v: { v: 'A4', m: 'A4' } },
+        { r: 3, c: 1, v: { v: 'B4', m: 'B4' } },
+        { r: 3, c: 2, v: { v: 'C4', m: 'C4' } },
+      ],
+      config: {
+        merge: {
+          '0_0': { r: 0, c: 0, rs: 2, cs: 3 },
+        },
+        rowhidden: { '2': 1 },
+        colhidden: { '1': 1, '3': 1 },
+        borderInfo: [
+          {
+            rangeType: 'range',
+            borderType: 'border-outside',
+            style: 8,
+            color: '#0F172A',
+            range: [{ row: [0, 1], column: [0, 2] }],
+          },
+        ],
+      },
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.showGridLines, false)
+    assert.ok(!html.includes('excel-print-gridlines'), 'gridlines class must be omitted when showGridLines is false')
+    assert.equal(model.renderedRows, 3, 'row 2 is hidden so 3 of 4 rows render')
+    assert.equal(model.renderedCols, 2, 'cols 1 and 3 are hidden so 2 of 4 cols render')
+    // Merge 0..1 x 0..2 with col 1 hidden spans 2 visible rows and 2 visible cols.
+    assert.equal(model.rows[0].cells.length, 1, 'merged anchor covers all visible cols in row 0')
+    assert.equal(model.rows[0].cells[0].rowSpan, 2)
+    assert.equal(model.rows[0].cells[0].colSpan, 2)
+    assert.equal(model.rows[0].cells[0].text, 'Title')
+    assert.equal(model.rows[0].cells[0].style.borders?.right?.color, '#0F172A', 'merged cell must inherit right border from rightmost visible cell')
+    assert.equal(model.rows[0].cells[0].style.borders?.bottom?.color, '#0F172A', 'merged cell must inherit bottom border from bottommost visible cell')
+    assert.equal(model.rows[1].cells.length, 0, 'row 1 cells are fully covered by the 2-row merge')
+    assert.deepEqual(
+      model.rows[2].cells.map((cell) => cell.text),
+      ['A4', 'C4'],
+      'hidden row 2 and hidden cols 1 & 3 must be excluded',
+    )
+    assert.ok(html.includes('rowspan="2" colspan="2"'))
+    assert.ok(!html.includes('HiddenRow'))
+    assert.ok(!html.includes('HiddenCol'))
+    assert.ok(!html.includes('B4'))
+  }
+
+  // 3. XSS-safe escaping in both HTML output and DOM container + CSS sanitization.
+  {
+    assert.equal(escapeHtml('<script>alert("x")</script>&\''), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;&#39;')
+    assert.equal(sanitizeCssColor('#ff00aa'), '#ff00aa')
+    assert.equal(sanitizeCssColor('rgb(10, 20, 30)'), 'rgb(10, 20, 30)')
+    assert.equal(sanitizeCssColor('red; background:url(javascript:alert(1))'), undefined)
+    assert.equal(sanitizeCssFontFamily('Arial; } body { display:none'), 'Arial  body  display:none')
+    assert.equal(sanitizeCssFontFamily(';;;'), undefined)
+
+    const xssPayload = '<script>window.__pwned=1</script><img src=x onerror=alert(1)>'
+    const sheet: Sheet = {
+      name: '<b>Sheet & "1"</b>',
+      data: [
+        [
+          {
+            v: xssPayload,
+            m: xssPayload,
+            fc: 'red; background-image: url(javascript:alert(1))',
+            bg: '#fff; position:fixed',
+          },
+        ],
+      ],
+    }
+
+    const { html } = buildExcelPrintHtml(sheet)
+    assert.ok(!html.includes('<script>'), 'raw <script> tag must never appear in print HTML')
+    assert.ok(!html.includes('<img '), 'raw <img> tag must never appear in print HTML')
+    assert.ok(!html.includes('javascript:'), 'malicious CSS color values must be stripped')
+    assert.ok(html.includes('&lt;script&gt;window.__pwned=1&lt;/script&gt;'))
+    assert.ok(html.includes('&lt;b&gt;Sheet &amp; &quot;1&quot;&lt;/b&gt;'))
+
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { element } = createExcelPrintElement(sheet, dom.window.document)
+    assert.equal(element.querySelectorAll('script').length, 0)
+    assert.equal(element.querySelectorAll('img').length, 0)
+    assert.equal(element.querySelector('td')?.textContent, xssPayload)
+    assert.equal(element.querySelector('.excel-print-title')?.textContent, '<b>Sheet & "1"</b>')
+    dom.window.close()
+  }
+
+  // 4. Huge sheet safety cap truncates gracefully and emits notice.
+  {
+    const rows = Array.from({ length: 10 }, (_, r) =>
+      Array.from({ length: 5 }, (_, c) => ({ v: `R${r}C${c}`, m: `R${r}C${c}` })),
+    )
+    const sheet: Sheet = { name: 'HugeSheet', data: rows }
+    const model = buildExcelPrintModel(sheet, { maxCells: 12 })
+    assert.equal(model.totalCells, 50)
+    assert.equal(model.renderedRows, 2, 'floor(12 / 5) = 2 rows')
+    assert.equal(model.renderedCols, 5)
+    assert.equal(model.renderedCells, 10)
+    assert.equal(model.truncated, true)
+
+    const { html } = buildExcelPrintHtml(sheet, { maxCells: 12 })
+    assert.ok(html.includes('excel-print-truncation-notice'))
+    assert.ok(html.includes('showing 2 of 10 rows'))
+  }
+
+  // 5. Print controller lifecycle: beforeprint, afterprint, triggerPrint fallback timer, and dispose.
+  {
+    const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+    let printCalls = 0
+    const rafCallbacks: Array<() => void> = []
+    let nextRafId = 1
+
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    Object.assign(dom.window, {
+      print: () => {
+        printCalls += 1
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      },
+      cancelAnimationFrame: () => {},
+    })
+
+    const sheet: Sheet = {
+      name: 'Budget',
+      data: [[{ v: 'Item', m: 'Item' }, { v: 42, m: '42' }]],
+    }
+
+    const controller = createExcelPrintController({
+      getActiveSheet: () => sheet,
+      fallbackRestoreMs: 25,
+    })
+
+    try {
+      // beforeprint mounts .excel-print-document, afterprint removes it
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      const mounted = dom.window.document.querySelector('.excel-print-document')
+      assert.ok(mounted, 'beforeprint must mount .excel-print-document')
+      assert.equal(mounted.querySelectorAll('td').length, 2)
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('.excel-print-document'),
+        null,
+        'afterprint must remove temporary .excel-print-document',
+      )
+
+      // triggerPrint mounts container, calls window.print(), and fallback timer cleans up if afterprint never fires
+      controller.triggerPrint()
+      assert.ok(dom.window.document.querySelector('.excel-print-document'))
+      assert.equal(rafCallbacks.length, 1)
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      assert.equal(
+        dom.window.document.querySelector('.excel-print-document'),
+        null,
+        'fallback timer must clean up .excel-print-document when afterprint does not fire',
+      )
+    } finally {
+      controller.dispose()
+      dom.window.close()
+    }
+  }
+
+  // 6. Structural PRT-01 guards: wiring in LightweightDocumentEditor, ExcelEditor, and src/index.css.
+  {
+    const docEditorSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
+      'utf8',
+    )
+    const excelEditorSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx'),
+      'utf8',
+    )
+    const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+
+    assert.match(
+      docEditorSrc,
+      /<ExcelEditor[\s\S]*?onRegisterPrint=\{handleRegisterPrint\}/,
+      'LightweightDocumentEditor must pass onRegisterPrint to ExcelEditor',
+    )
+    assert.match(
+      excelEditorSrc,
+      /createExcelPrintController/,
+      'ExcelEditor must use createExcelPrintController',
+    )
+    assert.match(
+      excelEditorSrc,
+      /onRegisterPrint\?\.\(controller\.triggerPrint\)/,
+      'ExcelEditor must register controller.triggerPrint via onRegisterPrint',
+    )
+
+    const mediaPrintStart = indexCss.indexOf('@media print')
+    assert.ok(mediaPrintStart >= 0, 'src/index.css must contain @media print')
+    const mediaPrintBlock = indexCss.slice(mediaPrintStart)
+    assert.ok(
+      mediaPrintBlock.includes('.notepad-print-document'),
+      'src/index.css must preserve .notepad-print-document print rules',
+    )
+    assert.ok(
+      mediaPrintBlock.includes('.excel-print-document'),
+      'src/index.css @media print must expose .excel-print-document',
+    )
+    assert.match(
+      mediaPrintBlock,
+      /\.excel-print-document[\s\S]*?visibility:\s*visible\s*!important/,
+      '.excel-print-document must explicitly override body * visibility: hidden',
+    )
+  }
+
+  console.log('excel print controller & table generator: ok')
+}
+
+main().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})
