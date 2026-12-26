@@ -1,27 +1,70 @@
 use super::*;
 
+const ALLOWED_BORDER_ATTRIBUTES: [&str; 9] = [
+    "w:val",
+    "w:color",
+    "w:themeColor",
+    "w:themeTint",
+    "w:themeShade",
+    "w:sz",
+    "w:space",
+    "w:shadow",
+    "w:frame",
+];
+const MAX_BORDER_ELEMENT_BYTES: usize = 512;
+pub(super) const MAX_TABLE_BORDER_EXPANSION_BYTES: usize = MAX_XML_BYTES / 4;
+
 pub(super) fn normalize_tables(nodes: &mut [XmlNode]) -> usize {
+    let mut remaining_bytes = MAX_TABLE_BORDER_EXPANSION_BYTES;
+    normalize_tables_with_budget(nodes, &mut remaining_bytes)
+}
+
+fn normalize_tables_with_budget(nodes: &mut [XmlNode], remaining_bytes: &mut usize) -> usize {
     let mut count = 0_usize;
     for node in nodes {
         let XmlNode::Element(element) = node else {
             continue;
         };
-        count += normalize_tables(&mut element.children);
-        if element.is("w:tbl") && normalize_table(element) {
+        count += normalize_tables_with_budget(&mut element.children, remaining_bytes);
+        if element.is("w:tbl") && normalize_table(element, remaining_bytes) {
             count += 1;
         }
     }
     count
 }
 
-fn normalize_table(table: &mut XmlElement) -> bool {
-    let Some((sources, row_spans, column_count, needs_normalization)) = analyze_table(table) else {
+fn inherited_border_sides(
+    row_index: usize,
+    row_count: usize,
+    column_index: usize,
+    last_column: usize,
+    column_count: usize,
+) -> [&'static str; 4] {
+    [
+        if row_index == 0 { "top" } else { "insideH" },
+        if column_index == 0 { "left" } else { "insideV" },
+        if row_index + 1 == row_count {
+            "bottom"
+        } else {
+            "insideH"
+        },
+        if last_column == column_count {
+            "right"
+        } else {
+            "insideV"
+        },
+    ]
+}
+
+fn normalize_table(table: &mut XmlElement, remaining_bytes: &mut usize) -> bool {
+    let Some((sources, row_spans, column_count, projected_bytes)) =
+        analyze_table(table, *remaining_bytes)
+    else {
         return false;
     };
-    if !needs_normalization {
-        return false;
-    }
+    *remaining_bytes -= projected_bytes;
 
+    let row_count = row_spans.len();
     let mut row_index = 0_usize;
     for child in &mut table.children {
         let XmlNode::Element(row) = child else {
@@ -42,20 +85,13 @@ fn normalize_table(table: &mut XmlElement) -> bool {
             }
             let span = spans[cell_index];
             let last_column = column_index + span;
-            let inherited = [
-                if row_index == 0 { "top" } else { "insideH" },
-                if column_index == 0 { "left" } else { "insideV" },
-                if row_index + 1 == row_spans.len() {
-                    "bottom"
-                } else {
-                    "insideH"
-                },
-                if last_column == column_count {
-                    "right"
-                } else {
-                    "insideV"
-                },
-            ];
+            let inherited = inherited_border_sides(
+                row_index,
+                row_count,
+                column_index,
+                last_column,
+                column_count,
+            );
             materialize_cell_borders(cell, &sources, inherited);
             column_index = last_column;
             cell_index += 1;
@@ -75,7 +111,10 @@ fn normalize_table(table: &mut XmlElement) -> bool {
     true
 }
 
-fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usize>>, usize, bool)> {
+fn analyze_table(
+    table: &XmlElement,
+    remaining_bytes: usize,
+) -> Option<(TableBorderSources, Vec<Vec<usize>>, usize, usize)> {
     let properties = table.direct_element("w:tblPr")?;
     if properties.direct_element("w:bidiVisual").is_some() {
         return None;
@@ -86,7 +125,13 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
     }
     let border = |name: &str| -> Option<XmlElement> {
         let value = borders.direct_element(&format!("w:{name}"))?;
-        value.is_empty_element().then(|| value.clone())
+        if !value.is_empty_element()
+            || value.start.len() > MAX_BORDER_ELEMENT_BYTES
+            || !attributes_allowed(value, &ALLOWED_BORDER_ATTRIBUTES)
+        {
+            return None;
+        }
+        Some(value.clone())
     };
     let sources = TableBorderSources {
         top: border("top")?,
@@ -138,9 +183,21 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
     }) {
         return None;
     }
-    let mut row_spans = Vec::with_capacity(rows.len());
+
+    let mut projected_bytes = 0_usize;
+    for side in TABLE_BORDER_SIDES {
+        let nil_len = "<w: w:val=\"nil\"/>".len().checked_add(side.len())?;
+        let orig_len = sources.get(side).start.len().checked_add(3)?;
+        projected_bytes = projected_bytes.checked_add(nil_len.saturating_sub(orig_len))?;
+    }
+    if projected_bytes > remaining_bytes {
+        return None;
+    }
+
+    let row_count = rows.len();
+    let mut row_spans = Vec::with_capacity(row_count);
     let mut needs_normalization = false;
-    for row in rows {
+    for (row_index, row) in rows.into_iter().enumerate() {
         if row.direct_element("w:trPr").is_some_and(|properties| {
             properties.direct_element("w:gridBefore").is_some()
                 || properties.direct_element("w:gridAfter").is_some()
@@ -180,15 +237,18 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
             if span == 0 || span > column_count {
                 return None;
             }
+            let column_index = occupied;
             occupied = occupied.checked_add(span)?;
+            if occupied > column_count {
+                return None;
+            }
             spans.push(span);
 
             if properties.is_some_and(|value| value.direct_elements("w:tcBorders").len() > 1) {
                 return None;
             }
-            if let Some(cell_borders) =
-                properties.and_then(|value| value.direct_element("w:tcBorders"))
-            {
+            let cell_borders = properties.and_then(|value| value.direct_element("w:tcBorders"));
+            if let Some(cell_borders) = cell_borders {
                 if cell_borders.direct_element("w:start").is_some()
                     || cell_borders.direct_element("w:end").is_some()
                 {
@@ -208,13 +268,51 @@ fn analyze_table(table: &XmlElement) -> Option<(TableBorderSources, Vec<Vec<usiz
                     }
                 }
             }
+
+            let tc_pr_growth = match properties {
+                None => "<w:tcPr></w:tcPr>".len(),
+                Some(props) if props.is_empty_element() => "</w:tcPr>".len() - 1,
+                Some(_) => 0,
+            };
+            let tc_borders_growth = match cell_borders {
+                None => "<w:tcBorders></w:tcBorders>".len(),
+                Some(borders) if borders.is_empty_element() => "</w:tcBorders>".len() - 1,
+                Some(_) => 0,
+            };
+            projected_bytes = projected_bytes
+                .checked_add(tc_pr_growth)?
+                .checked_add(tc_borders_growth)?;
+
+            let inherited =
+                inherited_border_sides(row_index, row_count, column_index, occupied, column_count);
+            for (side, inherited_side) in CELL_BORDER_SIDES.into_iter().zip(inherited) {
+                let already_present = cell_borders
+                    .and_then(|borders| borders.direct_element(&format!("w:{side}")))
+                    .is_some();
+                if !already_present {
+                    let source = sources.get(inherited_side);
+                    let renamed_len = source
+                        .start
+                        .len()
+                        .saturating_sub(inherited_side.len())
+                        .checked_add(side.len())?
+                        .checked_add(3)?;
+                    projected_bytes = projected_bytes.checked_add(renamed_len)?;
+                }
+            }
+            if projected_bytes > remaining_bytes {
+                return None;
+            }
         }
         if occupied != column_count {
             return None;
         }
         row_spans.push(spans);
     }
-    Some((sources, row_spans, column_count, needs_normalization))
+    if !needs_normalization {
+        return None;
+    }
+    Some((sources, row_spans, column_count, projected_bytes))
 }
 
 fn materialize_cell_borders(
