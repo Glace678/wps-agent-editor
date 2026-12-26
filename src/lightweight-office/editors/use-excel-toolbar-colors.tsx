@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
-import { applyExcelFontColorToSelection, excelSelectionUsesFontColor, getActiveExcelFontColorTarget, getExcelFontColorCombo, getExcelFontColorCommand, isExcelFontColorPickerTrigger, scheduleExcelCanvasRefresh, type ExcelFontColorTarget } from '../utils/excel-color'
+import { applyExcelFontColorToSelection, excelSelectionUsesFontColor, getActiveExcelFontColorTarget, getExcelFontColorCombo, getExcelFontColorCommand, getExcelSheet, isExcelFontColorPickerTrigger, scheduleExcelCanvasRefresh, type ExcelFontColorTarget } from '../utils/excel-color'
 import { applyExcelFontColorToEditorTextSelection, captureExcelCellEditorTextRange, getActiveExcelCellEditor, restoreExcelCellEditorTextRange, syncExcelCellEditorFontColor, type ExcelCellEditorTextSelection } from '../utils/excel-cell-editor'
 
 interface ExcelToolbarColorsOptions {
@@ -52,8 +52,9 @@ export function useExcelToolbarColors({
 
         // Let Fortune handle a genuine rich-text selection first. Its collapsed-
         // caret branch is a no-op, so only write the whole cell when nothing changed.
-        if (!excelSelectionUsesFontColor(api, command.target, command.color)) {
-          applyExcelFontColorToSelection(api, command.target, command.color)
+        const sheet = getExcelSheet(api, command.target.sheetId)
+        if (!excelSelectionUsesFontColor(api, command.target, command.color, sheet)) {
+          applyExcelFontColorToSelection(api, command.target, command.color, sheet)
           scheduleExcelCanvasRefresh(api)
         }
         const editorStillActive = syncExcelCellEditorFontColor(

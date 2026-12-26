@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+core+1.0.4.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -40,6 +41,10 @@ check(
 check(
   installedVersion('superdoc') === '1.44.0',
   'superdoc version drifted from 1.44.0; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'core')) === '1.0.4',
+  '@fortune-sheet/core version drifted from 1.0.4; regenerate its patch with patch-package',
 )
 check(
   installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
@@ -149,8 +154,21 @@ for (const file of ['index.esm.js', 'index.js']) {
   const content = existsSync(target) ? readText(target) : ''
   check(
     content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button')
-      && content.includes('api.setSelection(draftCtx, initialRange, {})'),
+      && content.includes('api.setSelection(draftCtx, initialRange, {})')
+      && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneCoreDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('var step = Math.max(3, Math.round(Math.max(3, rawRows) / zoomRatio));')
+      && !content.includes('cache.visibleRowsUnique'),
+    `@fortune-sheet/core wheel patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }

@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  applyExcelFontColorToSelection,
+  excelSelectionUsesFontColor,
+  getExcelSheet,
+} from '../src/lightweight-office/utils/excel-color'
+import { handleGlobalWheel } from '@fortune-sheet/core'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function read(relPath: string) {
+  return readFileSync(path.join(root, relPath), 'utf8')
+}
+
+let passed = 0
+function test(name: string, fn: () => void) {
+  try {
+    fn()
+    console.log(`PASS  ${name}`)
+    passed += 1
+  } catch (err) {
+    console.error(`FAIL  ${name}`)
+    console.error(err)
+    process.exitCode = 1
+  }
+}
+
+test('ExcelEditor keeps onOp stable via watchInitialEditsRef instead of state toggling', () => {
+  const src = read('src/lightweight-office/editors/ExcelEditor.tsx')
+  assert.match(src, /const watchInitialEditsRef = useRef\(true\)/)
+  assert.doesNotMatch(src, /setWatchInitialEdits/)
+  assert.match(src, /watchInitialEditsRef\.current = false/)
+  assert.match(src, /if \(!watchInitialEditsRef\.current \|\| !suppressDirtyRef\.current \|\| dirtyReportedRef\.current\) return/)
+  assert.match(src, /onOp=\{handleInitialOperations\}/)
+})
+
+test('excel-color hoists api.getSheet() to 1 call across check + apply and preserves inlineStr runs', () => {
+  const rows = 500
+  const cols = 10
+  const data = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => (
+      r === 3 && c === 2
+        ? {
+            v: 'rich',
+            m: 'rich',
+            fc: '#111111',
+            ct: {
+              fa: 'General',
+              t: 'inlineStr',
+              s: [{ v: 'hello', fc: '#111111' }, { v: 'world', fc: '#222222' }],
+            },
+          }
+        : { v: `${r}:${c}`, m: `${r}:${c}`, fc: '#111111' }
+    )),
+  )
+  const sheet = { id: 's1', name: 'Sheet1', data }
+  let getSheetCalls = 0
+  const recordedBatch: Array<{ name: string; args: unknown[] }> = []
+  const api = {
+    getSheet(opts?: { id?: string }) {
+      getSheetCalls += 1
+      assert.equal(opts?.id, 's1')
+      return sheet
+    },
+    batchCallApis(calls: Array<{ name: string; args: unknown[] }>) {
+      recordedBatch.push(...calls)
+    },
+  } as any
+
+  const target = {
+    sheetId: 's1',
+    selection: [{ row: [0, rows - 1], column: [0, cols - 1] }],
+  }
+
+  const preloaded = getExcelSheet(api, target.sheetId)
+  assert.equal(excelSelectionUsesFontColor(api, target, '#ff0000', preloaded), false)
+  applyExcelFontColorToSelection(api, target, '#ff0000', preloaded)
+  assert.equal(getSheetCalls, 1, 'check + apply with shared sheet must call api.getSheet() exactly once')
+
+  assert.equal(recordedBatch.length, 2, '1 setCellFormatByRange + 1 inlineStr setCellFormat')
+  assert.equal(recordedBatch[0].name, 'setCellFormatByRange')
+  assert.equal(recordedBatch[1].name, 'setCellFormat')
+  const updatedCt = recordedBatch[1].args[3] as { s: Array<{ fc?: string }> }
+  assert.deepEqual(updatedCt.s.map((run) => run.fc), ['#ff0000', '#ff0000'])
+
+  // Standalone calls also call api.getSheet() once each
+  getSheetCalls = 0
+  assert.equal(excelSelectionUsesFontColor(api, target, '#111111'), false)
+  assert.equal(getSheetCalls, 1)
+  getSheetCalls = 0
+  applyExcelFontColorToSelection(api, target, '#00ff00')
+  assert.equal(getSheetCalls, 1)
+})
+
+test('use-excel-font-pickers hoists getExcelSheet out of the selection loop', () => {
+  const src = read('src/lightweight-office/editors/use-excel-font-pickers.tsx')
+  assert.match(src, /const sheetData = getExcelSheet\(api\)\?\.data/)
+  assert.doesNotMatch(src, /getExcelCellFromSheet\(api, row, column\)/)
+})
+
+test('@fortune-sheet/core handleGlobalWheel scales multi-row steps (>=3 rows) and skips hidden rows without _.uniq', () => {
+  const visibledatarow = Array.from({ length: 100 }, (_, r) => (r + 1) * 20)
+  const ctx: any = {
+    visibledatarow,
+    visibledatacolumn: [80, 160],
+    zoomRatio: 1,
+    showSearch: false,
+    showReplace: false,
+    filterContextMenu: null,
+  }
+  const cache: any = {}
+  const scrollbarX = { scrollLeft: 0 }
+  const scrollbarY = { scrollTop: 0 }
+  let prevented = 0
+  const wheelEvent = (deltaY: number, deltaMode = 0) => ({
+    deltaY,
+    deltaX: 0,
+    deltaMode,
+    preventDefault() {
+      prevented += 1
+    },
+  })
+
+  // 1 standard notch (deltaY=100) advances 3 rows (60px)
+  handleGlobalWheel(ctx, wheelEvent(100) as any, cache, scrollbarX as any, scrollbarY as any)
+  assert.equal(scrollbarY.scrollTop, 60)
+  assert.equal(cache.visibleRowsUnique, undefined)
+  assert.equal(cache.visibleColumnsUnique, undefined)
+
+  // Faster scroll (deltaY=200) advances proportionally (6 rows = 120px)
+  handleGlobalWheel(ctx, wheelEvent(200) as any, cache, scrollbarX as any, scrollbarY as any)
+  assert.equal(scrollbarY.scrollTop, 180)
+
+  // Scroll up 1 notch (-100) goes back 3 rows (120px)
+  handleGlobalWheel(ctx, wheelEvent(-100) as any, cache, scrollbarX as any, scrollbarY as any)
+  assert.equal(scrollbarY.scrollTop, 120)
+
+  // Scroll up past top clamps cleanly to 0
+  handleGlobalWheel(ctx, wheelEvent(-300) as any, cache, scrollbarX as any, scrollbarY as any)
+  assert.equal(scrollbarY.scrollTop, 0)
+  assert.equal(prevented, 4)
+
+  // Hidden rows (duplicate cumulative offsets) are skipped without sticking
+  const hiddenCtx: any = {
+    ...ctx,
+    visibledatarow: [20, 20, 20, 20, 40, 60, 80, 100, 120],
+  }
+  const hiddenY = { scrollTop: 20 }
+  handleGlobalWheel(hiddenCtx, wheelEvent(100) as any, {} as any, scrollbarX as any, hiddenY as any)
+  assert.equal(hiddenY.scrollTop, 80, 'should advance 3 visible rows past hidden duplicates')
+  handleGlobalWheel(hiddenCtx, wheelEvent(-100) as any, {} as any, scrollbarX as any, hiddenY as any)
+  assert.equal(hiddenY.scrollTop, 20, 'should scroll back 3 visible rows past hidden duplicates')
+})
+
+test('@fortune-sheet/react Sheet effect tracks dimensions and sheet.id rather than raw data reference', () => {
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    assert.match(src, /var dataRowCount = data \? data\.length : 0;/)
+    assert.match(src, /hasSheetData, dataRowCount, dataColCount, sheet\.id, context\.zoomRatio, setContext/)
+  }
+})
+
+if (process.exitCode) {
+  console.error(`\n${passed} passed before failure`)
+  process.exit(1)
+}
+console.log(`\n${passed} passed`)
+process.exit(0)
