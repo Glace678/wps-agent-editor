@@ -673,3 +673,225 @@ fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
     assert!(xml.contains("<w:drawing"));
     assert!(!xml.contains("<v:shape"));
 }
+
+#[test]
+fn accepts_cased_document_and_content_types_preserving_original_entry_casing() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let source = package(&[
+        (
+            "[CONTENT_TYPES].XML",
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        ),
+        ("word/Document.xml", document.as_bytes()),
+    ]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 1);
+
+    let archive = ZipArchive::new(Cursor::new(&normalized.data)).unwrap();
+    let entry_names: HashSet<String> = archive.file_names().map(str::to_owned).collect();
+    assert!(entry_names.contains("[CONTENT_TYPES].XML"));
+    assert!(entry_names.contains("word/Document.xml"));
+    assert!(!entry_names.contains("word/document.xml"));
+
+    let xml = String::from_utf8(read_part(&normalized.data, "word/Document.xml")).unwrap();
+    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.removed_underline_run_count, 0);
+    assert_eq!(second.data, normalized.data);
+}
+
+#[test]
+fn resolves_custom_main_document_from_package_rels_transitional_and_strict() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+
+    let transitional_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/custom/MainBody.xml"/></Relationships>"#;
+    let transitional_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_RELS/.RELS", transitional_rels),
+        ("custom/mainbody.xml", document.as_bytes()),
+    ]);
+    let normalized = normalize_package(transitional_pkg).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 1);
+    let xml = String::from_utf8(read_part(&normalized.data, "custom/mainbody.xml")).unwrap();
+    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+
+    let strict_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="MainDoc.xml"/></Relationships>"#;
+    let strict_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", strict_rels),
+        ("MainDoc.xml", document.as_bytes()),
+    ]);
+    let strict_normalized = normalize_package(strict_pkg).unwrap();
+    assert_eq!(strict_normalized.removed_underline_run_count, 1);
+    let strict_xml = String::from_utf8(read_part(&strict_normalized.data, "MainDoc.xml")).unwrap();
+    assert!(!strict_xml.contains("xml:space=\"preserve\">   </w:t>"));
+}
+
+#[test]
+fn respects_cased_settings_xml_ul_trail_space() {
+    let document = format!(
+        r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let settings = format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace/></w:settings>"#);
+    let source = minimal_package(&document, &[("word/Settings.xml", settings.as_bytes())]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 0);
+    assert_eq!(normalized.data, source);
+}
+
+#[test]
+fn converts_vml_images_with_mixed_case_rels_and_image_targets() {
+    let document = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let cased_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/Image1.PNG"/></Relationships>"#;
+    let source = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/Document.xml", document.as_bytes()),
+        ("WORD/_RELS/document.xml.rels", cased_rels),
+        ("word/media/image1.png", b"opaque-image"),
+    ]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_legacy_image_count, 1);
+
+    let xml = String::from_utf8(read_part(&normalized.data, "word/Document.xml")).unwrap();
+    assert!(xml.contains("<w:drawing"));
+    assert!(!xml.contains("<w:pict"));
+    assert!(xml.contains(r#"r:embed="rIdImage""#));
+    assert_eq!(
+        read_part(&normalized.data, "word/media/image1.png"),
+        b"opaque-image"
+    );
+}
+
+#[test]
+fn normalizes_comments_and_custom_relationship_headers_and_footers() {
+    let document = format!(
+        r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let comments = format!(
+        r#"<?xml version="1.0"?><w:comments xmlns:w="{WORD_NS}"><w:comment w:id="0"><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:comment></w:comments>"#,
+    );
+    let custom_header = format!(
+        r#"<?xml version="1.0"?><w:hdr xmlns:w="{WORD_NS}"><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:hdr>"#,
+    );
+    let custom_footer = format!(
+        r#"<?xml version="1.0"?><w:ftr xmlns:w="{WORD_NS}"><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:ftr>"#,
+    );
+    let doc_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="CustomHeader.XML"/><Relationship Id="rIdFtr" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/footer" Target="footers/MyFooter.xml"/></Relationships>"#;
+    let source = minimal_package(
+        &document,
+        &[
+            ("word/_rels/document.xml.rels", doc_rels),
+            ("word/comments.xml", comments.as_bytes()),
+            ("word/customheader.xml", custom_header.as_bytes()),
+            ("word/footers/MyFooter.xml", custom_footer.as_bytes()),
+        ],
+    );
+
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 3);
+    for part in [
+        "word/comments.xml",
+        "word/customheader.xml",
+        "word/footers/MyFooter.xml",
+    ] {
+        let xml = String::from_utf8(read_part(&normalized.data, part)).unwrap();
+        assert!(
+            !xml.contains("xml:space=\"preserve\">  </w:t>"),
+            "expected {part} to be normalized"
+        );
+    }
+}
+
+#[test]
+fn drawing_ids_inventory_includes_mixed_case_word_xml_parts() {
+    let vml = format!(
+        r##"<w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:p><w:r><w:pict><v:shape id="picture" type="#_x0000_t75" stroked="f" style="width:12pt;height:12pt"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p></w:document>"##,
+    );
+    let header = format!(
+        r#"<w:hdr xmlns:w="{WORD_NS}" xmlns:wp="{DRAWING_WORD_NS}"><wp:docPr id="1"/></w:hdr>"#,
+    );
+    let comments = format!(
+        r#"<w:comments xmlns:w="{WORD_NS}" xmlns:wp="{DRAWING_WORD_NS}"><wp:docPr id="2"/></w:comments>"#,
+    );
+    let source = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("Word/Document.XML", vml.as_bytes()),
+        ("Word/Header1.XML", header.as_bytes()),
+        ("word/Comments.XML", comments.as_bytes()),
+        ("word/_rels/document.xml.rels", RELS),
+        ("word/media/image1.png", b"owned-fixture"),
+    ]);
+
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_legacy_image_count, 1);
+    let body = String::from_utf8(read_part(&normalized.data, "Word/Document.XML")).unwrap();
+    assert!(
+        body.contains(r#"<wp:docPr id="3""#),
+        "expected allocated docPr id to avoid mixed-case header/comments ids: {body}"
+    );
+}
+
+#[test]
+fn rejects_opc_edge_cases_cleanly_with_invalid_document() {
+    let doc = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body/></w:document>"#);
+
+    let duplicate_folded = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", doc.as_bytes()),
+        ("word/Document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(duplicate_folded).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let missing_content_types = package(&[("word/document.xml", doc.as_bytes())]);
+    assert_eq!(
+        normalize_package(missing_content_types).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let missing_main_target = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/missing.xml"/></Relationships>"#,
+        ),
+    ]);
+    assert_eq!(
+        normalize_package(missing_main_target).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let malformed_rels = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", b"<Relationships><Relationship"),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(malformed_rels).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let external_main = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="https://example.com/doc.xml" TargetMode="External"/></Relationships>"#,
+        ),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(external_main).unwrap_err().code,
+        "invalid-document"
+    );
+}

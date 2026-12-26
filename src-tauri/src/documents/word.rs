@@ -81,7 +81,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
     }
 
     let package = Package::open(&source)?;
-    let preserve_trailing_underline_spaces = match package.optional_part("word/settings.xml")? {
+    let preserve_trailing_underline_spaces = match package.settings_part()? {
         Some(settings) if is_utf8_xml(&settings) => contains_element(&settings, "w:ulTrailSpace")?,
         // OOXML also permits UTF-16 XML. The compatibility normalizer is
         // deliberately UTF-8-only, so an unparsed settings part must choose
@@ -151,7 +151,10 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
 struct Package<'a> {
     source: &'a [u8],
     names: HashSet<String>,
+    folded_names: HashMap<String, String>,
     cached_parts: HashMap<String, Vec<u8>>,
+    main_document_part: String,
+    discovered_content_parts: HashSet<String>,
 }
 
 impl<'a> Package<'a> {
@@ -166,7 +169,7 @@ impl<'a> Package<'a> {
         }
 
         let mut names = HashSet::with_capacity(archive.len());
-        let mut folded_names = HashSet::with_capacity(archive.len());
+        let mut folded_names = HashMap::with_capacity(archive.len());
         let mut cached_parts = HashMap::new();
         let mut total = 0_u64;
         for index in 0..archive.len() {
@@ -181,7 +184,11 @@ impl<'a> Package<'a> {
             }
             let name = file.name().to_owned();
             validate_part_name(&name)?;
-            if !names.insert(name.clone()) || !folded_names.insert(name.to_ascii_lowercase()) {
+            if !names.insert(name.clone())
+                || folded_names
+                    .insert(name.to_ascii_lowercase(), name.clone())
+                    .is_some()
+            {
                 return Err(invalid_word(format!("Duplicate ZIP part: {name}")));
             }
             if file.size() > MAX_PART_BYTES {
@@ -242,29 +249,245 @@ impl<'a> Package<'a> {
             }
         }
 
-        for required in ["[Content_Types].xml", "word/document.xml"] {
-            if !names.contains(required) {
-                return Err(invalid_word(format!(
-                    "Required OOXML part is missing: {required}"
-                )));
-            }
+        if !folded_names.contains_key("[content_types].xml") {
+            return Err(invalid_word(
+                "Required OOXML part is missing: [Content_Types].xml",
+            ));
         }
-        Ok(Self {
+
+        let mut package = Self {
             source,
             names,
+            folded_names,
             cached_parts,
-        })
+            main_document_part: String::new(),
+            discovered_content_parts: HashSet::new(),
+        };
+        let main_document_part = package.resolve_main_document_part()?;
+        package.main_document_part = main_document_part.clone();
+        package.discovered_content_parts.insert(main_document_part);
+        package.discover_related_content_parts()?;
+        package.cache_discovered_content_parts(&mut archive)?;
+        Ok(package)
+    }
+
+    fn resolve_part_name(&self, name: &str) -> Option<&str> {
+        self.folded_names
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    fn resolve_main_document_part(&self) -> AppResult<String> {
+        if let Some(rels_bytes) = self.optional_part("_rels/.rels")? {
+            if is_utf8_xml(&rels_bytes) {
+                let document = XmlDocument::parse(&rels_bytes)?;
+                if !document.root().is("Relationships")
+                    || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
+                    || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+                {
+                    return Err(invalid_word("Invalid package relationships XML"));
+                }
+                let mut resolved_main = None;
+                for node in &document.root().children {
+                    let XmlNode::Element(element) = node else {
+                        continue;
+                    };
+                    if !element.is("Relationship") {
+                        continue;
+                    }
+                    let Some(kind) = element.attribute("Type") else {
+                        continue;
+                    };
+                    if !is_office_document_relationship_type(kind) {
+                        continue;
+                    }
+                    let external = element
+                        .attribute("TargetMode")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+                    if external {
+                        return Err(invalid_word(
+                            "Main document relationship target cannot be external",
+                        ));
+                    }
+                    let Some(target) = element.attribute("Target") else {
+                        return Err(invalid_word("Main document relationship is missing Target"));
+                    };
+                    let Some(resolved) = resolve_relationship_target("", target) else {
+                        return Err(invalid_word(format!(
+                            "Invalid main document relationship target: {target}"
+                        )));
+                    };
+                    let Some(canonical) = self.resolve_part_name(&resolved) else {
+                        return Err(invalid_word(format!(
+                            "Required OOXML part is missing: {resolved}"
+                        )));
+                    };
+                    if resolved_main.is_none() {
+                        resolved_main = Some(canonical.to_owned());
+                    }
+                }
+                if let Some(main_part) = resolved_main {
+                    return Ok(main_part);
+                }
+            }
+        }
+        self.resolve_part_name("word/document.xml")
+            .map(str::to_owned)
+            .ok_or_else(|| invalid_word("Required OOXML part is missing: word/document.xml"))
+    }
+
+    fn discover_related_content_parts(&mut self) -> AppResult<()> {
+        let Some(relationship_name) = relationship_part_name(&self.main_document_part) else {
+            return Ok(());
+        };
+        let Some(xml) = self.optional_part(&relationship_name)? else {
+            return Ok(());
+        };
+        if !is_utf8_xml(&xml) {
+            return Ok(());
+        }
+        let document = XmlDocument::parse(&xml)?;
+        if !document.root().is("Relationships")
+            || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
+            || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+        {
+            return Ok(());
+        }
+        let mut discovered = Vec::new();
+        for node in &document.root().children {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            if !element.is("Relationship") {
+                continue;
+            }
+            let Some(kind) = element.attribute("Type") else {
+                continue;
+            };
+            if !is_word_content_relationship_type(kind) {
+                continue;
+            }
+            let external = element
+                .attribute("TargetMode")
+                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+            if external {
+                continue;
+            }
+            let Some(target) = element.attribute("Target") else {
+                continue;
+            };
+            if let Some(canonical) = resolve_relationship_target(&self.main_document_part, target)
+                .and_then(|resolved| self.resolve_part_name(&resolved))
+            {
+                discovered.push(canonical.to_owned());
+            }
+        }
+        self.discovered_content_parts.extend(discovered);
+        Ok(())
+    }
+
+    fn cache_discovered_content_parts(
+        &mut self,
+        archive: &mut ZipArchive<Cursor<&'a [u8]>>,
+    ) -> AppResult<()> {
+        let mut to_cache: Vec<String> = self
+            .discovered_content_parts
+            .iter()
+            .filter(|name| !self.cached_parts.contains_key(*name))
+            .cloned()
+            .collect();
+        to_cache.sort();
+        for name in to_cache {
+            let mut file = archive.by_name(&name).map_err(zip_error)?;
+            if file.is_dir() {
+                continue;
+            }
+            let limit = MAX_XML_BYTES as u64;
+            let declared_size = file.size();
+            if declared_size > limit {
+                return Err(limit_error("xml-part", declared_size, limit)
+                    .with_details(serde_json::json!({ "part": name })));
+            }
+            let mut bytes = Vec::with_capacity(declared_size.min(limit) as usize);
+            file.by_ref()
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| {
+                    invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                })?;
+            let expanded = bytes.len() as u64;
+            if expanded > limit {
+                return Err(limit_error("expanded-part", expanded, limit)
+                    .with_details(serde_json::json!({ "part": name })));
+            }
+            if expanded != declared_size {
+                return Err(invalid_word(format!(
+                    "Expanded size does not match ZIP metadata for part: {name}"
+                )));
+            }
+            self.cached_parts.insert(name, bytes);
+        }
+        Ok(())
+    }
+
+    fn is_word_content_part(&self, name: &str) -> bool {
+        is_word_content_part(name) || self.discovered_content_parts.contains(name)
     }
 
     fn word_content_parts(&self) -> Vec<String> {
         let mut names = self
             .names
             .iter()
-            .filter(|name| is_word_content_part(name))
+            .filter(|name| self.is_word_content_part(name))
             .cloned()
             .collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    fn settings_part(&self) -> AppResult<Option<Vec<u8>>> {
+        if let Some(relationship_name) = relationship_part_name(&self.main_document_part) {
+            if let Some(xml) = self.optional_part(&relationship_name)? {
+                if is_utf8_xml(&xml) {
+                    let document = XmlDocument::parse(&xml)?;
+                    if document.root().is("Relationships")
+                        && document.root().attribute("xmlns") == Some(PACKAGE_RELATIONSHIPS_NS)
+                        && namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+                    {
+                        for node in &document.root().children {
+                            let XmlNode::Element(element) = node else {
+                                continue;
+                            };
+                            if !element.is("Relationship") {
+                                continue;
+                            }
+                            let Some(kind) = element.attribute("Type") else {
+                                continue;
+                            };
+                            if !is_settings_relationship_type(kind) {
+                                continue;
+                            }
+                            let external = element
+                                .attribute("TargetMode")
+                                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+                            if external {
+                                continue;
+                            }
+                            if let Some(target) = element.attribute("Target") {
+                                if let Some(resolved) =
+                                    resolve_relationship_target(&self.main_document_part, target)
+                                {
+                                    if let Some(bytes) = self.optional_part(&resolved)? {
+                                        return Ok(Some(bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.optional_part("word/settings.xml")
     }
 
     fn required_part(&self, name: &str) -> AppResult<Vec<u8>> {
@@ -273,15 +496,17 @@ impl<'a> Package<'a> {
     }
 
     fn optional_part(&self, name: &str) -> AppResult<Option<Vec<u8>>> {
-        if let Some(cached) = self.cached_parts.get(name) {
+        let Some(canonical_name) = self.resolve_part_name(name) else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.cached_parts.get(canonical_name) {
             return Ok(Some(cached.clone()));
         }
-        if !self.names.contains(name) {
-            return Ok(None);
-        }
         let mut archive = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
-        let mut file = archive.by_name(name).map_err(zip_error)?;
-        let limit = if is_processed_xml_part(name) {
+        let mut file = archive.by_name(canonical_name).map_err(zip_error)?;
+        let limit = if is_processed_xml_part(canonical_name)
+            || self.discovered_content_parts.contains(canonical_name)
+        {
             MAX_XML_BYTES as u64
         } else {
             MAX_PART_BYTES
@@ -290,10 +515,12 @@ impl<'a> Package<'a> {
         file.by_ref()
             .take(limit + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| invalid_word(format!("Cannot expand DOCX part {name}: {error}")))?;
+            .map_err(|error| {
+                invalid_word(format!("Cannot expand DOCX part {canonical_name}: {error}"))
+            })?;
         if bytes.len() as u64 > limit {
             return Err(limit_error("expanded-part", bytes.len() as u64, limit)
-                .with_details(serde_json::json!({ "part": name })));
+                .with_details(serde_json::json!({ "part": canonical_name })));
         }
         Ok(Some(bytes))
     }
@@ -336,7 +563,7 @@ impl<'a> Package<'a> {
                 .attribute("TargetMode")
                 .is_some_and(|value| value.eq_ignore_ascii_case("external"));
             let target_exists = resolve_relationship_target(owner_part, target)
-                .is_some_and(|target| self.names.contains(&target));
+                .is_some_and(|target| self.resolve_part_name(&target).is_some());
             if !external && kind.ends_with("/image") && target_exists {
                 ids.insert(id.to_owned());
             }
