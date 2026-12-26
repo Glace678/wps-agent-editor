@@ -1,13 +1,14 @@
 use super::*;
 
 pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
-    let refs = parse_slide_refs(package.part(PRESENTATION_PART)?)?.refs;
+    let presentation_part = package.presentation_part();
+    let refs = parse_slide_refs(package.part(presentation_part)?)?.refs;
     if refs.len() > MAX_SLIDES {
         return Err(invalid_presentation(format!(
             "Presentation contains more than {MAX_SLIDES} slides"
         )));
     }
-    let relationships = parse_relationships(package.part(PRESENTATION_RELS_PART)?)?;
+    let relationships = parse_relationships(package.part(package.presentation_rels_part())?)?;
     let by_id = relationships
         .iter()
         .map(|relationship| (relationship.id.as_str(), relationship))
@@ -29,7 +30,7 @@ pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
                     relationship.id
                 )));
             }
-            let target = resolve_relationship_target(PRESENTATION_PART, &relationship.target)?;
+            let target = resolve_relationship_target(presentation_part, &relationship.target)?;
             if !seen.insert(target.clone()) {
                 return Err(invalid_presentation(format!(
                     "Multiple slide IDs reference the same part: {target}"
@@ -57,9 +58,9 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let is_start = matches!(event, Event::Start(_));
-                let in_presentation_ns = bound_namespace(
+                let in_presentation_ns = bound_namespace_matches(
                     reader.resolver().resolve_element(tag.name()).0,
-                    PRESENTATION_NS,
+                    is_presentation_namespace,
                 );
                 if depth == 1 && in_presentation_ns && tag.local_name().as_ref() == b"sldIdLst" {
                     if list_name.is_some() {
@@ -89,7 +90,7 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
                         let attribute = attribute.map_err(xml_error)?;
                         let (namespace, local) = reader.resolver().resolve_attribute(attribute.key);
                         if local.as_ref() == b"id"
-                            && bound_namespace(namespace, OFFICE_RELATIONSHIPS_NS)
+                            && bound_namespace_matches(namespace, is_office_relationships_namespace)
                         {
                             if relationship_id.is_some() {
                                 return Err(invalid_presentation(
@@ -175,6 +176,17 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
 
 pub(super) fn bound_namespace(namespace: ResolveResult<'_>, expected: &str) -> bool {
     matches!(namespace, ResolveResult::Bound(namespace) if namespace.as_ref() == expected.as_bytes())
+}
+
+pub(super) fn bound_namespace_matches(
+    namespace: ResolveResult<'_>,
+    predicate: impl Fn(&str) -> bool,
+) -> bool {
+    matches!(
+        namespace,
+        ResolveResult::Bound(namespace)
+            if std::str::from_utf8(namespace.as_ref()).is_ok_and(&predicate)
+    )
 }
 
 pub(super) fn parse_relationships(xml: &[u8]) -> AppResult<Vec<Relationship>> {
@@ -351,5 +363,94 @@ mod tests {
                 "expected error for slide relationship with{attr}"
             );
         }
+    }
+
+    #[test]
+    fn strict_ooxml_slide_order_and_namespace_helpers_succeed() {
+        assert!(is_presentation_namespace(PRESENTATION_NS));
+        assert!(is_presentation_namespace(STRICT_PRESENTATION_NS));
+        assert!(is_drawing_namespace(DRAWING_NS));
+        assert!(is_drawing_namespace(STRICT_DRAWING_NS));
+        assert!(is_office_relationships_namespace(OFFICE_RELATIONSHIPS_NS));
+        assert!(is_office_relationships_namespace(
+            STRICT_OFFICE_RELATIONSHIPS_NS
+        ));
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let entries: [(&str, String); 6] = [
+            (
+                CONTENT_TYPES_PART,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/><Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/></Types>"
+                ),
+            ),
+            (
+                PACKAGE_RELS_PART,
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                PRESENTATION_PART,
+                format!(
+                    "<p:presentation xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+                ),
+            ),
+            (
+                PRESENTATION_RELS_PART,
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"{STRICT_SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                format!(
+                    "<p:sld xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                ),
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                format!(
+                    "<p:sld xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                ),
+            ),
+        ];
+        for (name, content) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        let pptx = writer.finish().unwrap().into_inner();
+
+        let package = Package::open(&pptx).unwrap();
+        let slides = slide_order(&package).unwrap();
+        assert_eq!(
+            slides,
+            vec![
+                "ppt/slides/slide1.xml".to_owned(),
+                "ppt/slides/slide2.xml".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_ooxml_rejects_missing_and_duplicate_slide_list() {
+        let missing_list = format!(
+            "<p:presentation xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"/>"
+        );
+        let err = parse_slide_refs(missing_list.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert_eq!(err.message, "Presentation slide list is missing");
+
+        let duplicate_list = format!(
+            "<p:presentation xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst><p:sldIdLst><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+        );
+        let err = parse_slide_refs(duplicate_list.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert_eq!(err.message, "Duplicate presentation slide list");
     }
 }

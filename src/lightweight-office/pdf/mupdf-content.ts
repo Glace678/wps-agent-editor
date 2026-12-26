@@ -1,22 +1,34 @@
-import type { PdfExtractTextOptions, PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfExtractTextOptions, PdfNormalizedRect, PdfPageImage, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS, normalizeQuadToRect } from './pdf-search'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
 import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
+import { journalState, pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
 
-export function renderPage(
+export interface RenderPageOptions {
+  includeWaeAnnotations?: boolean
+  format?: PdfRenderFormat
+}
+
+export async function renderPage(
   state: OpenDocumentState,
   pageIndex: number,
   targetWidth: number,
   rotation: PdfRotation,
-  includeWaeAnnotations = false,
-): PdfRenderResult {
+  options?: RenderPageOptions,
+): Promise<PdfRenderResult> {
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
   }
+  const includeWaeAnnotations = options?.includeWaeAnnotations === true
+  const wantPng = options?.format === 'png'
+  let width = 0
+  let height = 0
+  let rgba: ArrayBuffer | undefined
+  let png: ArrayBuffer | undefined
   const page = state.document.loadPage(pageIndex)
   try {
     const bounds = pageBounds(page)
@@ -30,8 +42,8 @@ export function renderPage(
     const scale = Math.min(requestedScale, pixelScale, sideScale)
     const matrix = rotationMatrix(rotation, scale)
     const transformedBounds = mupdf.Rect.transform(bounds, matrix)
-    return withPdfHandles((own) => {
-      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, false))
+    const rendered = withPdfHandles((own) => {
+      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, !wantPng))
       const device = own(new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap))
       pixmap.clear(255)
       page.runPageContents(device, matrix)
@@ -47,16 +59,31 @@ export function renderPage(
       }
       page.runPageWidgets(device, matrix)
       device.close()
-      return {
-        pageIndex,
-        width: pixmap.getWidth(),
-        height: pixmap.getHeight(),
-        png: copyArrayBuffer(pixmap.asPNG()),
-      }
+      return wantPng
+        ? { width: pixmap.getWidth(), height: pixmap.getHeight(), png: copyArrayBuffer(pixmap.asPNG()) }
+        : { width: pixmap.getWidth(), height: pixmap.getHeight(), rgba: copyArrayBuffer(pixmap.getPixels()) }
     })
+    width = rendered.width
+    height = rendered.height
+    png = rendered.png
+    rgba = rendered.rgba
   } finally {
     destroyObject(page)
   }
+
+  if (wantPng && png) {
+    return { pageIndex, width, height, png }
+  }
+  if (rgba && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+    try {
+      const imageData = new ImageData(new Uint8ClampedArray(rgba), width, height)
+      const bitmap = await createImageBitmap(imageData)
+      return { pageIndex, width, height, bitmap }
+    } catch {
+      // Fall back to transferring the raw RGBA ArrayBuffer if ImageBitmap creation fails.
+    }
+  }
+  return { pageIndex, width, height, rgba }
 }
 
 const MAX_TEXT_LINES_PER_PAGE = 8_000
@@ -267,6 +294,80 @@ export function textLayerForPage(
 }
 
 const EXTRACT_TEXT_SHRINK_INTERVAL = 10
+const SEARCH_TEXT_SHRINK_INTERVAL = 10
+
+export function searchDocumentText(
+  state: OpenDocumentState,
+  query: string,
+  options?: PdfSearchTextOptions,
+): PdfSearchTextResult {
+  const needle = query.trim()
+  const totalPages = state.document.countPages()
+  if (!needle || totalPages <= 0) {
+    return {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: totalPages > 0,
+    }
+  }
+  const maxHits = Math.max(
+    1,
+    Math.min(
+      Number.isFinite(options?.maxHits) ? Math.floor(options!.maxHits!) : DEFAULT_PDF_SEARCH_MAX_HITS,
+      MAX_PDF_SEARCH_MAX_HITS,
+    ),
+  )
+  const matches: PdfSearchMatch[] = []
+  let truncated = false
+  let hasSelectableText = false
+
+  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const bounds = pageBounds(page)
+      const rawHits = page.search(needle, 'ignore-case')
+      if (rawHits.length > 0) {
+        hasSelectableText = true
+        for (const hitQuads of rawHits) {
+          const rects: PdfNormalizedRect[] = []
+          for (const quad of hitQuads) {
+            const rect = normalizeQuadToRect(quad, bounds)
+            if (rect) rects.push(rect)
+          }
+          if (rects.length === 0) continue
+          if (matches.length >= maxHits) {
+            truncated = true
+            break
+          }
+          matches.push({ pageIndex, rects })
+        }
+      } else if (!hasSelectableText) {
+        const structuredText = page.toStructuredText('')
+        try {
+          if (structuredText.asText().trim().length > 0) {
+            hasSelectableText = true
+          }
+        } finally {
+          destroyObject(structuredText)
+        }
+      }
+      if (truncated) break
+    } finally {
+      destroyObject(page)
+      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+  }
+
+  return {
+    query: needle,
+    matches,
+    truncated,
+    hasSelectableText,
+  }
+}
 
 export function extractText(
   state: OpenDocumentState,
@@ -349,39 +450,20 @@ export function extractText(
   return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${sections.join('\n\n')}`
 }
 
-export function saveDocument(state: OpenDocumentState): PdfSaveResult {
-  // Never run subsetFonts() or garbage=deduplicate on the live journaled document:
-  // renumbering xref objects in place corrupts MuPDF's undo/redo journal.
-  if (state.encrypted) {
-    // The worker does not retain the user password after unlock, so encrypted
-    // documents cannot be reopened in a scratch copy; serialize directly with
-    // encrypt=keep and without renumbering to keep encryption and undo intact.
-    let buffer: InstanceType<typeof mupdf.Buffer> | undefined
-    try {
-      buffer = state.document.saveToBuffer(
-        'compress=yes,compress-fonts=yes,encrypt=keep',
-      )
-      if (buffer.length <= 0) {
-        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
-      }
-      if (buffer.length > MAX_SAVE_BYTES) {
-        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
-      }
-      return { data: copyArrayBuffer(buffer.asUint8Array()) }
-    } finally {
-      destroyObject(buffer)
-    }
-  }
+export interface SaveDocumentOptions {
+  ephemeralThresholdBytes?: number
+}
 
-  let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSaveResult {
+  trimStore(0)
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
-    rawBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes')
-    if (rawBuffer.length <= 0) {
+    const bytes = rawData instanceof Uint8Array ? rawData : new Uint8Array(rawData)
+    if (bytes.byteLength <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
-    scratch = new mupdf.PDFDocument(rawBuffer)
+    scratch = new mupdf.PDFDocument(bytes)
     try {
       scratch.subsetFonts()
     } catch (error) {
@@ -393,16 +475,167 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
     finalBuffer = scratch.saveToBuffer(
       'compress=yes,compress-fonts=yes,garbage=deduplicate',
     )
+    destroyObject(scratch)
+    scratch = undefined
     if (finalBuffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     if (finalBuffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
     }
-    return { data: copyArrayBuffer(finalBuffer.asUint8Array()) }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return { data }
+  } finally {
+    destroyObject(finalBuffer)
+    destroyObject(scratch)
+    trimStore(0)
+  }
+}
+
+export function saveDocument(
+  state: OpenDocumentState,
+  options?: SaveDocumentOptions,
+): PdfSaveResult {
+  // Never run subsetFonts() or garbage=deduplicate on the live journaled document:
+  // renumbering xref objects in place corrupts MuPDF's undo/redo journal.
+  // Also never checkpoint the live journal here before disk persistence completes;
+  // post-save checkpointing runs inside `markDocumentSaved` after `saveBinary` succeeds.
+  trimStore(0)
+  let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    const rawSaveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+      : 'compress=yes,compress-fonts=yes'
+    rawBuffer = state.document.saveToBuffer(rawSaveOptions)
+    if (rawBuffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+
+    const threshold = options?.ephemeralThresholdBytes
+    if (
+      !state.encrypted
+      && typeof threshold === 'number'
+      && Number.isFinite(threshold)
+      && threshold >= 0
+      && rawBuffer.length >= threshold
+    ) {
+      const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data: rawData,
+        needsOptimization: true,
+        ...journalState(state),
+        checkpointed: false,
+      }
+    }
+
+    let subsetSucceeded = false
+    try {
+      scratch = new mupdf.PDFDocument(rawBuffer)
+      if (state.encrypted && scratch.needsPassword()) {
+        if (scratch.authenticatePassword(state.password ?? '') <= 0) {
+          console.warn('Could not authenticate scratch PDF copy for font subsetting; falling back to raw save buffer')
+        } else {
+          scratch.subsetFonts()
+          subsetSucceeded = true
+        }
+      } else {
+        scratch.subsetFonts()
+        subsetSucceeded = true
+      }
+    } catch (error) {
+      console.warn('Font subsetting failed on scratch PDF copy; falling back to raw save buffer', error)
+    }
+
+    if (!subsetSucceeded) {
+      destroyObject(scratch)
+      scratch = undefined
+      if (rawBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+      }
+      const data = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data,
+        ...journalState(state),
+        checkpointed: false,
+      }
+    }
+
+    // Release rawBuffer before allocating finalBuffer so peak WASM buffer memory stays bounded.
+    destroyObject(rawBuffer)
+    rawBuffer = undefined
+
+    const finalSaveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate'
+      : 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+    finalBuffer = scratch!.saveToBuffer(finalSaveOptions)
+    // Release scratch before validating/copying finalBuffer into JS memory.
+    destroyObject(scratch)
+    scratch = undefined
+    if (finalBuffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (finalBuffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+    }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return {
+      data,
+      ...journalState(state),
+      checkpointed: false,
+    }
   } finally {
     destroyObject(finalBuffer)
     destroyObject(scratch)
     destroyObject(rawBuffer)
+    trimStore(0)
+  }
+}
+
+const EXPORT_GRAFT_SHRINK_INTERVAL = 10
+
+export function extractPages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+): PdfSaveResult {
+  const totalPages = state.document.countPages()
+  if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
+    throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected for export')
+  }
+  for (const pageIndex of pageIndices) {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= totalPages) {
+      throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+    }
+  }
+  const output = new mupdf.PDFDocument()
+  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    for (let i = 0; i < pageIndices.length; i += 1) {
+      output.graftPage(-1, state.document, pageIndices[i]!)
+      if ((i + 1) % EXPORT_GRAFT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+    buffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+    if (buffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (buffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+    }
+    return { data: copyArrayBuffer(buffer.asUint8Array()) }
+  } finally {
+    destroyObject(buffer)
+    destroyObject(output)
+    trimStore(0)
   }
 }

@@ -71,7 +71,63 @@ const MIN_GAP_PX = 6
 /** 拼接后接缝命中带高度（以接缝为中心） */
 const SEAM_BAND_PX = 8
 /** 拼接切换后等待引擎异步重排的最大帧数（rAF 轮询滚动锚定） */
-const SETTLE_FRAMES = 60
+export const SETTLE_FRAMES = 60
+/** 滚动位置实际位移小于此阈值时视为触顶/触底夹紧（兼容高分屏子像素取整） */
+const SCROLL_CLAMP_EPSILON_PX = 0.5
+
+export interface ScrollAnchorSettleOptions {
+  host: HTMLElement
+  scrollEl: HTMLElement
+  upperIndex: number
+  anchorDelta: number
+  scheduleRefresh: () => void
+  rafHandleRef: { current: number | null }
+  maxFrames?: number
+}
+
+/**
+ * 拼接/拆分切换后通过 rAF 轮询校正锚定页相对滚动容器的垂直偏移。
+ * 每帧推进 attempts 以确保始终受 maxFrames 上限约束；若 scrollTop 写入后
+ * 实际位移小于 0.5px（已触顶/触底夹紧），则立即结束轮询避免空转。
+ */
+export function startScrollAnchorSettle({
+  host,
+  scrollEl,
+  upperIndex,
+  anchorDelta,
+  scheduleRefresh,
+  rafHandleRef,
+  maxFrames = SETTLE_FRAMES,
+}: ScrollAnchorSettleOptions): void {
+  let attempts = 0
+  const settle = () => {
+    if (!host.isConnected) {
+      rafHandleRef.current = null
+      return
+    }
+    attempts += 1
+    const el = host.querySelector<HTMLElement>(`.superdoc-page[data-page-index="${upperIndex}"]`)
+    if (el) {
+      const delta = el.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
+      const drift = delta - anchorDelta
+      if (Math.abs(drift) > 1) {
+        const prevTop = scrollEl.scrollTop
+        scrollEl.scrollTop += drift
+        scheduleRefresh()
+        if (Math.abs(scrollEl.scrollTop - prevTop) < SCROLL_CLAMP_EPSILON_PX) {
+          rafHandleRef.current = null
+          return
+        }
+      }
+    }
+    if (attempts < maxFrames) {
+      rafHandleRef.current = requestAnimationFrame(settle)
+    } else {
+      rafHandleRef.current = null
+    }
+  }
+  rafHandleRef.current = requestAnimationFrame(settle)
+}
 const PAGE_OR_HOST_SELECTOR = '.superdoc-page, .presentation-editor__pages'
 
 function nodeContainsPageOrHost(node: Node): boolean {
@@ -446,27 +502,14 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
       showHint(t(goStitch ? 'wordLayout.whiteSpaceHidden' : 'wordLayout.whiteSpaceShown'))
 
       if (anchorDelta != null && scrollEl && host) {
-        let attempts = 0
-        const settle = () => {
-          if (!host.isConnected) {
-            settleRafRef.current = null
-            return
-          }
-          const el = host.querySelector<HTMLElement>(`.superdoc-page[data-page-index="${upperIndex}"]`)
-          if (el) {
-            const delta = el.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
-            const drift = delta - anchorDelta
-            if (Math.abs(drift) > 1) {
-              scrollEl.scrollTop += drift
-              scheduleRefresh()
-              settleRafRef.current = requestAnimationFrame(settle)
-              return
-            }
-          }
-          if (++attempts < SETTLE_FRAMES) settleRafRef.current = requestAnimationFrame(settle)
-          else settleRafRef.current = null
-        }
-        settleRafRef.current = requestAnimationFrame(settle)
+        startScrollAnchorSettle({
+          host,
+          scrollEl,
+          upperIndex,
+          anchorDelta,
+          scheduleRefresh,
+          rafHandleRef: settleRafRef,
+        })
       }
     },
     [superdoc, showHint, t, scheduleRefresh],
