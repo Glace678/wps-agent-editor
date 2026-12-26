@@ -1,0 +1,378 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..47e8eda 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -56184,6 +56184,25 @@ var FormulaCache = /*#__PURE__*/function () {
+     this.formulaCellInfoMap = null;
+     this.cellTextToIndexList = {};
+     this.parser = new Parser();
++    var origCallFunction = this.parser._callFunction.bind(this.parser);
++    this.parser._dateResultSerials = null;
++    this.parser._callFunction = function (name, params) {
++      var upperName = typeof name === "string" ? name.toUpperCase() : name;
++      var val = upperName === "EDATE" ? evalExcelEDate(params) : origCallFunction(name, params);
++      if (Object.prototype.toString.call(val) === "[object Date]" && !Number.isNaN(val.getTime())) {
++        var serial = excelDateToSerial(val);
++        if (that.parser._dateResultSerials) {
++          that.parser._dateResultSerials.set(serial, upperName === "NOW");
++        }
++        return serial;
++      }
++      if (upperName === "EDATE" && typeof val === "number" && Number.isFinite(val)) {
++        if (that.parser._dateResultSerials) {
++          that.parser._dateResultSerials.set(val, false);
++        }
++      }
++      return val;
++    };
+     this.parser.on("callCellValue", function (cellCoord, options, done) {
+       var _context$formulaCache, _flowdata$cellCoord$r;
+       var context = that.parser.context;
+@@ -56236,7 +56255,8 @@ var FormulaCache = /*#__PURE__*/function () {
+     key: "tryGetCellAsNumber",
+     value: function tryGetCellAsNumber(cell) {
+       var _cell$ct;
+-      if ((cell === null || cell === void 0 ? void 0 : (_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.t) === "n") {
++      var cellType = cell === null || cell === void 0 ? void 0 : (_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.t;
++      if (cellType === "n" || cellType === "d") {
+         var n = Number(cell === null || cell === void 0 ? void 0 : cell.v);
+         return Number.isNaN(n) ? cell.v : n;
+       }
+@@ -56823,6 +56843,96 @@ function insertUpdateFunctionGroup(ctx, r, c, id, calcChainSet) {
+   file.calcChain = calcChain;
+   ctx.luckysheetfile = luckysheetfile;
+ }
++function excelDateToSerial(v) {
++  if (Object.prototype.toString.call(v) !== "[object Date]" || Number.isNaN(v.getTime())) {
++    return v;
++  }
++  var ms = Date.UTC(v.getFullYear(), v.getMonth(), v.getDate(), v.getHours(), v.getMinutes(), v.getSeconds(), v.getMilliseconds());
++  var epoch = Date.UTC(1899, 11, 31, 0, 0, 0, 0);
++  var mar1_1900 = Date.UTC(1900, 2, 1, 0, 0, 0, 0);
++  if (ms >= mar1_1900) {
++    ms += 86400000;
++  }
++  return (ms - epoch) / 86400000;
++}
++function evalExcelEDate(params) {
++  if (!Array.isArray(params) || params.length < 2) {
++    return new Error("#VALUE!");
++  }
++  var startDate = params[0];
++  var monthsArg = params[1];
++  if (startDate instanceof Error) return startDate;
++  if (monthsArg instanceof Error) return monthsArg;
++  if (typeof monthsArg === "boolean" || monthsArg === null || monthsArg === undefined || monthsArg === "") {
++    return new Error("#VALUE!");
++  }
++  var monthsNum = Number(monthsArg);
++  if (!Number.isFinite(monthsNum)) {
++    return new Error("#VALUE!");
++  }
++  var months = Math.trunc(monthsNum);
++  var year, month0, day;
++  if (typeof startDate === "boolean" || startDate === null || startDate === undefined || startDate === "") {
++    return new Error("#VALUE!");
++  }
++  var serialNum = typeof startDate === "number" ? startDate : typeof startDate === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(startDate) ? Number(startDate) : NaN;
++  if (Number.isFinite(serialNum)) {
++    if (serialNum < 0) return new Error("#NUM!");
++    var serialInt = Math.floor(serialNum);
++    if (serialInt === 60) {
++      year = 1900;
++      month0 = 1;
++      day = 29;
++    } else {
++      var baseMs = serialInt < 60 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30);
++      var dUtc = new Date(baseMs + serialInt * 86400000);
++      year = dUtc.getUTCFullYear();
++      month0 = dUtc.getUTCMonth();
++      day = dUtc.getUTCDate();
++    }
++  } else if (Object.prototype.toString.call(startDate) === "[object Date]") {
++    if (Number.isNaN(startDate.getTime())) return new Error("#VALUE!");
++    year = startDate.getFullYear();
++    month0 = startDate.getMonth();
++    day = startDate.getDate();
++  } else if (typeof startDate === "string") {
++    var trimmed = startDate.trim();
++    var isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(trimmed);
++    if (isoMatch) {
++      year = parseInt(isoMatch[1], 10);
++      month0 = parseInt(isoMatch[2], 10) - 1;
++      day = parseInt(isoMatch[3], 10);
++      var checkDate = new Date(Date.UTC(year, month0, day));
++      if (checkDate.getUTCFullYear() !== year || checkDate.getUTCMonth() !== month0 || checkDate.getUTCDate() !== day) {
++        return new Error("#VALUE!");
++      }
++    } else {
++      var parsed = parseDate(trimmed);
++      if (!(parsed instanceof Date) || Number.isNaN(parsed.getTime())) {
++        return new Error("#VALUE!");
++      }
++      year = parsed.getFullYear();
++      month0 = parsed.getMonth();
++      day = parsed.getDate();
++    }
++  } else {
++    return new Error("#VALUE!");
++  }
++  var totalMonths = year * 12 + month0 + months;
++  var targetYear = Math.floor(totalMonths / 12);
++  var targetMonth0 = (totalMonths % 12 + 12) % 12;
++  var lastDay = new Date(Date.UTC(targetYear, targetMonth0 + 1, 0)).getUTCDate();
++  var targetDay = Math.min(day, lastDay);
++  var targetMs = Date.UTC(targetYear, targetMonth0, targetDay);
++  var mar1_1900 = Date.UTC(1900, 2, 1);
++  var epoch = Date.UTC(1899, 11, 31);
++  if (targetMs >= mar1_1900) {
++    targetMs += 86400000;
++  }
++  var serialOut = (targetMs - epoch) / 86400000;
++  if (serialOut < 0) return new Error("#NUM!");
++  return serialOut;
++}
+ function execfunction(ctx, txt, r, c, id, calcChainSet, isrefresh, notInsertFunc) {
+   if (txt.indexOf(error.r) > -1) {
+     return [false, error.r, txt];
+@@ -56835,13 +56945,47 @@ function execfunction(ctx, txt, r, c, id, calcChainSet, isrefresh, notInsertFunc
+   }
+   ctx.calculateSheetId = id;
+   ctx.formulaCache.parser.context = ctx;
+-  var parsedResponse = ctx.formulaCache.parser.parse(txt.substring(1), {
+-    sheetId: id || ctx.currentSheetId
+-  });
++  var prevDateResultSerials = ctx.formulaCache.parser._dateResultSerials;
++  var dateResultSerials = new Map();
++  ctx.formulaCache.parser._dateResultSerials = dateResultSerials;
++  var parsedResponse;
++  try {
++    parsedResponse = ctx.formulaCache.parser.parse(txt.substring(1), {
++      sheetId: id || ctx.currentSheetId
++    });
++  } finally {
++    ctx.formulaCache.parser._dateResultSerials = prevDateResultSerials;
++  }
+   var formulaError = parsedResponse.error;
+   var result = parsedResponse.result;
++  var isDateResult = false;
++  var isDateTimeResult = false;
+   if (Object.prototype.toString.call(result) === "[object Date]" && !_.isNil(result)) {
+-    result = result.toString();
++    result = excelDateToSerial(result);
++    isDateResult = true;
++  } else if (_.isNil(formulaError) && typeof result === "number" && dateResultSerials.has(result)) {
++    isDateResult = true;
++    isDateTimeResult = Boolean(dateResultSerials.get(result));
++  }
++  if (isDateResult && _.isNil(formulaError) && !_.isNil(r) && !_.isNil(c)) {
++    var flowdata = getFlowdata(ctx, id);
++    if (flowdata && flowdata[r]) {
++      var targetCell = flowdata[r][c];
++      var defaultDateFmt = isDateTimeResult ? "yyyy-mm-dd hh:mm:ss" : "yyyy-mm-dd";
++      if (_.isNil(targetCell)) {
++        flowdata[r][c] = {
++          ct: {
++            fa: defaultDateFmt,
++            t: "d"
++          }
++        };
++      } else if (_.isPlainObject(targetCell) && (_.isNil(targetCell.ct) || _.isNil(targetCell.ct.fa) || targetCell.ct.fa === "General")) {
++        targetCell.ct = {
++          fa: defaultDateFmt,
++          t: "d"
++        };
++      }
++    }
+   }
+   if (!_.isNil(r) && !_.isNil(c)) {
+     if (isrefresh) {
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..29e2c05 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -56194,6 +56194,25 @@ var FormulaCache = /*#__PURE__*/function () {
+     this.formulaCellInfoMap = null;
+     this.cellTextToIndexList = {};
+     this.parser = new formulaParser.Parser();
++    var origCallFunction = this.parser._callFunction.bind(this.parser);
++    this.parser._dateResultSerials = null;
++    this.parser._callFunction = function (name, params) {
++      var upperName = typeof name === "string" ? name.toUpperCase() : name;
++      var val = upperName === "EDATE" ? evalExcelEDate(params) : origCallFunction(name, params);
++      if (Object.prototype.toString.call(val) === "[object Date]" && !Number.isNaN(val.getTime())) {
++        var serial = excelDateToSerial(val);
++        if (that.parser._dateResultSerials) {
++          that.parser._dateResultSerials.set(serial, upperName === "NOW");
++        }
++        return serial;
++      }
++      if (upperName === "EDATE" && typeof val === "number" && Number.isFinite(val)) {
++        if (that.parser._dateResultSerials) {
++          that.parser._dateResultSerials.set(val, false);
++        }
++      }
++      return val;
++    };
+     this.parser.on("callCellValue", function (cellCoord, options, done) {
+       var _context$formulaCache, _flowdata$cellCoord$r;
+       var context = that.parser.context;
+@@ -56246,7 +56265,8 @@ var FormulaCache = /*#__PURE__*/function () {
+     key: "tryGetCellAsNumber",
+     value: function tryGetCellAsNumber(cell) {
+       var _cell$ct;
+-      if ((cell === null || cell === void 0 ? void 0 : (_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.t) === "n") {
++      var cellType = cell === null || cell === void 0 ? void 0 : (_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.t;
++      if (cellType === "n" || cellType === "d") {
+         var n = Number(cell === null || cell === void 0 ? void 0 : cell.v);
+         return Number.isNaN(n) ? cell.v : n;
+       }
+@@ -56833,6 +56853,96 @@ function insertUpdateFunctionGroup(ctx, r, c, id, calcChainSet) {
+   file.calcChain = calcChain;
+   ctx.luckysheetfile = luckysheetfile;
+ }
++function excelDateToSerial(v) {
++  if (Object.prototype.toString.call(v) !== "[object Date]" || Number.isNaN(v.getTime())) {
++    return v;
++  }
++  var ms = Date.UTC(v.getFullYear(), v.getMonth(), v.getDate(), v.getHours(), v.getMinutes(), v.getSeconds(), v.getMilliseconds());
++  var epoch = Date.UTC(1899, 11, 31, 0, 0, 0, 0);
++  var mar1_1900 = Date.UTC(1900, 2, 1, 0, 0, 0, 0);
++  if (ms >= mar1_1900) {
++    ms += 86400000;
++  }
++  return (ms - epoch) / 86400000;
++}
++function evalExcelEDate(params) {
++  if (!Array.isArray(params) || params.length < 2) {
++    return new Error("#VALUE!");
++  }
++  var startDate = params[0];
++  var monthsArg = params[1];
++  if (startDate instanceof Error) return startDate;
++  if (monthsArg instanceof Error) return monthsArg;
++  if (typeof monthsArg === "boolean" || monthsArg === null || monthsArg === undefined || monthsArg === "") {
++    return new Error("#VALUE!");
++  }
++  var monthsNum = Number(monthsArg);
++  if (!Number.isFinite(monthsNum)) {
++    return new Error("#VALUE!");
++  }
++  var months = Math.trunc(monthsNum);
++  var year, month0, day;
++  if (typeof startDate === "boolean" || startDate === null || startDate === undefined || startDate === "") {
++    return new Error("#VALUE!");
++  }
++  var serialNum = typeof startDate === "number" ? startDate : typeof startDate === "string" && /^\s*-?\d+(?:\.\d+)?\s*$/.test(startDate) ? Number(startDate) : NaN;
++  if (Number.isFinite(serialNum)) {
++    if (serialNum < 0) return new Error("#NUM!");
++    var serialInt = Math.floor(serialNum);
++    if (serialInt === 60) {
++      year = 1900;
++      month0 = 1;
++      day = 29;
++    } else {
++      var baseMs = serialInt < 60 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30);
++      var dUtc = new Date(baseMs + serialInt * 86400000);
++      year = dUtc.getUTCFullYear();
++      month0 = dUtc.getUTCMonth();
++      day = dUtc.getUTCDate();
++    }
++  } else if (Object.prototype.toString.call(startDate) === "[object Date]") {
++    if (Number.isNaN(startDate.getTime())) return new Error("#VALUE!");
++    year = startDate.getFullYear();
++    month0 = startDate.getMonth();
++    day = startDate.getDate();
++  } else if (typeof startDate === "string") {
++    var trimmed = startDate.trim();
++    var isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(trimmed);
++    if (isoMatch) {
++      year = parseInt(isoMatch[1], 10);
++      month0 = parseInt(isoMatch[2], 10) - 1;
++      day = parseInt(isoMatch[3], 10);
++      var checkDate = new Date(Date.UTC(year, month0, day));
++      if (checkDate.getUTCFullYear() !== year || checkDate.getUTCMonth() !== month0 || checkDate.getUTCDate() !== day) {
++        return new Error("#VALUE!");
++      }
++    } else {
++      var parsed = parseDate(trimmed);
++      if (!(parsed instanceof Date) || Number.isNaN(parsed.getTime())) {
++        return new Error("#VALUE!");
++      }
++      year = parsed.getFullYear();
++      month0 = parsed.getMonth();
++      day = parsed.getDate();
++    }
++  } else {
++    return new Error("#VALUE!");
++  }
++  var totalMonths = year * 12 + month0 + months;
++  var targetYear = Math.floor(totalMonths / 12);
++  var targetMonth0 = (totalMonths % 12 + 12) % 12;
++  var lastDay = new Date(Date.UTC(targetYear, targetMonth0 + 1, 0)).getUTCDate();
++  var targetDay = Math.min(day, lastDay);
++  var targetMs = Date.UTC(targetYear, targetMonth0, targetDay);
++  var mar1_1900 = Date.UTC(1900, 2, 1);
++  var epoch = Date.UTC(1899, 11, 31);
++  if (targetMs >= mar1_1900) {
++    targetMs += 86400000;
++  }
++  var serialOut = (targetMs - epoch) / 86400000;
++  if (serialOut < 0) return new Error("#NUM!");
++  return serialOut;
++}
+ function execfunction(ctx, txt, r, c, id, calcChainSet, isrefresh, notInsertFunc) {
+   if (txt.indexOf(error.r) > -1) {
+     return [false, error.r, txt];
+@@ -56845,13 +56955,47 @@ function execfunction(ctx, txt, r, c, id, calcChainSet, isrefresh, notInsertFunc
+   }
+   ctx.calculateSheetId = id;
+   ctx.formulaCache.parser.context = ctx;
+-  var parsedResponse = ctx.formulaCache.parser.parse(txt.substring(1), {
+-    sheetId: id || ctx.currentSheetId
+-  });
++  var prevDateResultSerials = ctx.formulaCache.parser._dateResultSerials;
++  var dateResultSerials = new Map();
++  ctx.formulaCache.parser._dateResultSerials = dateResultSerials;
++  var parsedResponse;
++  try {
++    parsedResponse = ctx.formulaCache.parser.parse(txt.substring(1), {
++      sheetId: id || ctx.currentSheetId
++    });
++  } finally {
++    ctx.formulaCache.parser._dateResultSerials = prevDateResultSerials;
++  }
+   var formulaError = parsedResponse.error;
+   var result = parsedResponse.result;
++  var isDateResult = false;
++  var isDateTimeResult = false;
+   if (Object.prototype.toString.call(result) === "[object Date]" && !___default['default'].isNil(result)) {
+-    result = result.toString();
++    result = excelDateToSerial(result);
++    isDateResult = true;
++  } else if (___default['default'].isNil(formulaError) && typeof result === "number" && dateResultSerials.has(result)) {
++    isDateResult = true;
++    isDateTimeResult = Boolean(dateResultSerials.get(result));
++  }
++  if (isDateResult && ___default['default'].isNil(formulaError) && !___default['default'].isNil(r) && !___default['default'].isNil(c)) {
++    var flowdata = getFlowdata(ctx, id);
++    if (flowdata && flowdata[r]) {
++      var targetCell = flowdata[r][c];
++      var defaultDateFmt = isDateTimeResult ? "yyyy-mm-dd hh:mm:ss" : "yyyy-mm-dd";
++      if (___default['default'].isNil(targetCell)) {
++        flowdata[r][c] = {
++          ct: {
++            fa: defaultDateFmt,
++            t: "d"
++          }
++        };
++      } else if (___default['default'].isPlainObject(targetCell) && (___default['default'].isNil(targetCell.ct) || ___default['default'].isNil(targetCell.ct.fa) || targetCell.ct.fa === "General")) {
++        targetCell.ct = {
++          fa: defaultDateFmt,
++          t: "d"
++        };
++      }
++    }
+   }
+   if (!___default['default'].isNil(r) && !___default['default'].isNil(c)) {
+     if (isrefresh) {
