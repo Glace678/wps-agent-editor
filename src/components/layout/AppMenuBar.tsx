@@ -11,12 +11,14 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { TranslationKey } from '@/lib/i18n/types'
 import { cn } from '@/lib/utils'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
+import { invokeOfficeAction } from '@/lib/office-shortcuts'
 import { usePanelStore } from '@/stores/panel.store'
 import type { AppMenuAction } from '@/types/app-menu'
 import { shortcutLabel } from '@/lib/menu-shortcut-label'
 
 type AppMenuTop = 'file' | 'edit' | 'view' | 'agent' | 'help'
-type AppMenuEntry = 'separator' | readonly [AppMenuAction, TranslationKey, string?]
+type AppMenuEntryAction = AppMenuAction | 'save-as'
+type AppMenuEntry = 'separator' | readonly [AppMenuEntryAction, TranslationKey, string?]
 
 // Shortcut hints go through shortcutLabel (platform-aware; wps_10 C1). The
 // zoom-in hint is '=' because that is the physical key on standard layouts.
@@ -26,6 +28,7 @@ const menus: ReadonlyArray<{ top: AppMenuTop; label: TranslationKey; items: read
     ['open-folder', 'menu.openFolder', shortcutLabel('Ctrl', 'Shift', 'O')],
     'separator',
     ['save', 'menu.save', shortcutLabel('Ctrl', 'S')],
+    ['save-as', 'notepad.saveAs', shortcutLabel('Ctrl', 'Shift', 'S')],
     ['print', 'menu.print', shortcutLabel('Ctrl', 'P')],
     'separator',
     ['quit', 'menu.quit', shortcutLabel('Alt', 'F4')],
@@ -142,8 +145,12 @@ export function AppMenuBar({ className }: { className?: string }) {
     hoverOpenedMenuRef.current = null
     setMenu(wasOpen ? null : top)
   }
-  const handleAction = (action: AppMenuAction) => {
+  const handleAction = (action: AppMenuEntryAction) => {
     setMenu(null)
+    if (action === 'save-as') {
+      invokeOfficeAction('saveAs')
+      return
+    }
     if (action === 'open-terminal') {
       usePanelStore.getState().openTab('terminal')
       return

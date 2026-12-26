@@ -67,6 +67,21 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
  * 缩放/适配/旋转等由 PdfViewer 自己的按键监听处理，这里不注册对�?handler�?
  * dispatch 会以 no-handler 放行，不拦截事件�?
  */
+type AsyncDocumentAction = () => Promise<void>
+
+let registeredSaveAsHandler: AsyncDocumentAction | null = null
+
+/**
+ * Register a Save As handler for the active binary document viewer.
+ * Returns an unregister function that clears only this registration.
+ */
+export function registerDocumentSaveAs(handler: AsyncDocumentAction | null): () => void {
+  registeredSaveAsHandler = handler
+  return () => {
+    if (registeredSaveAsHandler === handler) registeredSaveAsHandler = null
+  }
+}
+
 export function useBinaryDocShortcuts(
   kind: 'word' | 'excel' | 'slide' | 'pdf' | null,
   saveRef: MutableRefObject<(() => Promise<void>) | null>,
@@ -77,6 +92,8 @@ export function useBinaryDocShortcuts(
     closeActiveTab: () => void
   },
   printRef?: MutableRefObject<(() => void) | null>,
+  saveAsRef?: MutableRefObject<(() => Promise<void>) | null>,
+  onSaveError?: (error: unknown) => void,
 ) {
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
@@ -87,9 +104,22 @@ export function useBinaryDocShortcuts(
         const pending = saveRef.current?.()
         if (pending) {
           void pending.catch((error) => {
-            console.error('Document save failed', error)
+            if (onSaveError) onSaveError(error)
+            else console.error('Document save failed', error)
           })
         }
+      },
+      saveAs: () => {
+        const handler = saveAsRef?.current ?? registeredSaveAsHandler
+        if (!handler) return false
+        const pending = handler()
+        if (pending) {
+          void pending.catch((error) => {
+            if (onSaveError) onSaveError(error)
+            else console.error('Document saveAs failed', error)
+          })
+        }
+        return true
       },
       nextTab: () => tabNav?.nextTab(),
       previousTab: () => tabNav?.previousTab(),
@@ -134,7 +164,7 @@ export function useBinaryDocShortcuts(
       undo: () => false,
       redo: () => false,
     }
-  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
+  }, [kind, onSaveError, printRef, saveAsRef, saveRef, setCurrentFile, tabNav])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
