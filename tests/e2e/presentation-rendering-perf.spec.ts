@@ -1,9 +1,9 @@
-import { expect, test } from './support/browser-acceptance'
+import { expect, test, type Page } from './support/browser-acceptance'
 import { makeSlideshow } from './support/minimal-slideshow'
 import { e2eTestTimeout } from './support/timeouts'
 
 function installPresentationMocks(
-  page: Parameters<Parameters<typeof test>[1]>[0]['page'],
+  page: Page,
   deckBytes: number[],
   deckPath: string,
 ) {
