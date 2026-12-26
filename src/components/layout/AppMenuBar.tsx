@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
@@ -81,6 +82,8 @@ export function AppMenuBar({ className }: { className?: string }) {
   const hoverOpenedMenuRef = useRef<AppMenuTop | null>(null)
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
+  const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
+  const restoreFocusOnCloseRef = useRef(false)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -154,6 +157,58 @@ export function AppMenuBar({ className }: { className?: string }) {
     })
   }
 
+  const moveAdjacentTop = (currentTop: AppMenuTop, delta: -1 | 1, openAdjacent: boolean) => {
+    const currentIndex = menus.findIndex((item) => item.top === currentTop)
+    if (currentIndex === -1) return
+    const directionalDelta = direction === 'rtl' ? -delta : delta
+    const nextIndex = (currentIndex + directionalDelta + menus.length) % menus.length
+    const nextTop = menus[nextIndex].top
+    if (openAdjacent) {
+      restoreFocusOnCloseRef.current = false
+      setMenu(nextTop)
+    } else {
+      triggerRefs.current[nextTop]?.focus()
+    }
+  }
+  const handleTriggerKeyDown = (
+    top: AppMenuTop,
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+  ) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      moveAdjacentTop(top, 1, openMenuRef.current !== null)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      moveAdjacentTop(top, -1, openMenuRef.current !== null)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      const firstTop = menus[0]?.top
+      if (firstTop) {
+        if (openMenuRef.current !== null) setMenu(firstTop)
+        else triggerRefs.current[firstTop]?.focus()
+      }
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      const lastTop = menus[menus.length - 1]?.top
+      if (lastTop) {
+        if (openMenuRef.current !== null) setMenu(lastTop)
+        else triggerRefs.current[lastTop]?.focus()
+      }
+    }
+  }
+  const handleContentKeyDown = (
+    top: AppMenuTop,
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (event.key === 'ArrowRight' && target?.getAttribute('aria-haspopup') === 'menu') return
+    const closestMenu = target?.closest('[role="menu"]')
+    if (event.key === 'ArrowLeft' && closestMenu && closestMenu !== event.currentTarget) return
+    event.preventDefault()
+    moveAdjacentTop(top, event.key === 'ArrowRight' ? 1 : -1, true)
+  }
+
   return (
     <div className={cn('flex h-8 shrink-0 items-center gap-0.5', className)} role='menubar' aria-label={t('notepad.menuBar')}>
       {menus.map((menu) => (
@@ -166,12 +221,14 @@ export function AppMenuBar({ className }: { className?: string }) {
         >
           <DropdownMenu.Trigger asChild>
             <button
+              ref={(node) => { triggerRefs.current[menu.top] = node }}
               type='button'
               className={triggerClass}
               data-testid={'app-menu-' + menu.top}
               onPointerDown={(event) => handleTriggerPointerDown(menu.top, event)}
               onClick={(event) => handleTriggerClick(menu.top, event)}
               onPointerEnter={() => handlePointerEnter(menu.top)}
+              onKeyDown={(event) => handleTriggerKeyDown(menu.top, event)}
             >
               {t(menu.label)}
             </button>
@@ -182,8 +239,18 @@ export function AppMenuBar({ className }: { className?: string }) {
               align='start'
               className={contentClass}
               data-testid={'app-menu-content-' + menu.top}
-              onCloseAutoFocus={(event) => event.preventDefault()}
-              onEscapeKeyDown={() => setMenu(null)}
+              onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
+              onCloseAutoFocus={(event) => {
+                if (restoreFocusOnCloseRef.current) {
+                  restoreFocusOnCloseRef.current = false
+                  return
+                }
+                event.preventDefault()
+              }}
+              onEscapeKeyDown={() => {
+                restoreFocusOnCloseRef.current = true
+                setMenu(null)
+              }}
             >
               {menu.items.map((item, index) => item === 'separator' ? (
                 <DropdownMenu.Separator

@@ -62,12 +62,14 @@ export function CustomProviderWizard({
     <div className="space-y-3">
       <h3 className="text-sm font-medium">{title}</h3>
       <Input
+        aria-label={labels.name}
         placeholder={labels.name}
         value={form.name ?? ''}
         onChange={(event) => onFormChange({ name: event.target.value })}
       />
       <Input
         data-testid="custom-provider-base-url"
+        aria-label={labels.baseUrl}
         placeholder={labels.baseUrl}
         value={form.baseURL ?? ''}
         onChange={(event) => onFormChange({ baseURL: event.target.value })}
@@ -76,6 +78,7 @@ export function CustomProviderWizard({
         data-testid="custom-provider-api-key"
         type="password"
         autoComplete="off"
+        aria-label={labels.apiKey}
         placeholder={labels.apiKey}
         value={apiKey}
         onChange={(event) => onApiKeyChange(event.target.value)}
@@ -101,13 +104,14 @@ export function CustomProviderWizard({
           </span>
         )}
       </div>
-      {testError && <p data-testid="custom-provider-test-error" className="text-xs text-destructive">{testError}</p>}
+      {testError && <p role="alert" data-testid="custom-provider-test-error" className="text-xs text-destructive">{testError}</p>}
       {detectedModels.length > 0 ? (
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">{labels.defaultModel}</label>
+          <label htmlFor="custom-provider-model-picker" className="text-xs font-medium text-muted-foreground">{labels.defaultModel}</label>
           <DropdownMenu.Root open={isModelMenuOpen} onOpenChange={onModelMenuOpenChange}>
             <DropdownMenu.Trigger asChild>
               <Button
+                id="custom-provider-model-picker"
                 data-testid="custom-provider-model-picker"
                 type="button"
                 variant="outline"
@@ -142,6 +146,7 @@ export function CustomProviderWizard({
       ) : (
         <Input
           data-testid="custom-provider-default-model"
+          aria-label={labels.defaultModel}
           placeholder={labels.defaultModel}
           value={form.defaultModel ?? ''}
           onChange={(event) => onFormChange({ defaultModel: event.target.value })}

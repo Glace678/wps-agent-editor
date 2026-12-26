@@ -1,4 +1,13 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import { ChevronRight } from 'lucide-react'
 import { FileHoverCard } from './FileHoverCard'
 import { FileIcon } from './FileIcon'
@@ -94,10 +103,18 @@ function NameOnlyTip({ name }: { name: string }) {
 
 const DirectoryRow = memo(function DirectoryRow({
   entry,
+  index,
+  isActiveTabStop,
   onOpenDir,
+  onFocusRow,
+  onKeyDownRow,
 }: {
   entry: FileEntry
+  index: number
+  isActiveTabStop: boolean
   onOpenDir: (path: string) => void
+  onFocusRow: (index: number) => void
+  onKeyDownRow: (index: number, entry: FileEntry, event: ReactKeyboardEvent<HTMLButtonElement>) => void
 }) {
   return (
     <FileHoverCard
@@ -106,11 +123,16 @@ const DirectoryRow = memo(function DirectoryRow({
     >
       <button
         type="button"
+        role="treeitem"
+        tabIndex={isActiveTabStop ? 0 : -1}
+        data-file-tree-index={index}
         className={cn(
-          'flex w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-sm transition-colors',
+          'flex w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-sm outline-none transition-colors focus-visible:ring-1 focus-visible:ring-primary',
           FILE_LIST_ROW_HOVER_BORDER,
         )}
         onClick={() => onOpenDir(entry.path)}
+        onFocus={() => onFocusRow(index)}
+        onKeyDown={(event) => onKeyDownRow(index, entry, event)}
       >
         <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
         <FileIcon filePath={entry.path} isDirectory />
@@ -122,10 +144,18 @@ const DirectoryRow = memo(function DirectoryRow({
 
 const FileRow = memo(function FileRow({
   entry,
+  index,
+  isActiveTabStop,
   onOpenFile,
+  onFocusRow,
+  onKeyDownRow,
 }: {
   entry: FileEntry
+  index: number
+  isActiveTabStop: boolean
   onOpenFile: (path: string) => void
+  onFocusRow: (index: number) => void
+  onKeyDownRow: (index: number, entry: FileEntry, event: ReactKeyboardEvent<HTMLButtonElement>) => void
 }) {
   return (
     <FileHoverCard
@@ -134,13 +164,18 @@ const FileRow = memo(function FileRow({
     >
       <button
         type="button"
+        role="treeitem"
+        tabIndex={isActiveTabStop ? 0 : -1}
+        data-file-tree-index={index}
         draggable
         data-agent-attachment-path={entry.path}
         className={cn(
-          'flex w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pl-5 text-left text-sm transition-colors',
+          'flex w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pl-5 text-left text-sm outline-none transition-colors focus-visible:ring-1 focus-visible:ring-primary',
           FILE_LIST_ROW_HOVER_BORDER,
         )}
         onClick={() => onOpenFile(entry.path)}
+        onFocus={() => onFocusRow(index)}
+        onKeyDown={(event) => onKeyDownRow(index, entry, event)}
         onPointerEnter={() => scheduleHoverEditorPreload(entry.path)}
         onPointerLeave={cancelHoverEditorPreload}
         onDragStart={(event) => {
@@ -166,6 +201,8 @@ export const FileTree = memo(function FileTree({
   const storeEntries = useFileStore((state) => (entriesProp === undefined ? state.entries : EMPTY_ENTRIES))
   const entries = entriesProp ?? storeEntries
   const containerRef = useRef<HTMLDivElement>(null)
+  const pendingFocusIndexRef = useRef<number | null>(null)
+  const [activeIndex, setActiveIndex] = useState(0)
   const orderedEntries = useMemo(() => {
     const nextDirs: FileEntry[] = []
     const nextFiles: FileEntry[] = []
@@ -175,6 +212,15 @@ export const FileTree = memo(function FileTree({
     }
     return [...nextDirs, ...nextFiles]
   }, [entries])
+  const totalCountRef = useRef(orderedEntries.length)
+  totalCountRef.current = orderedEntries.length
+
+  useEffect(() => {
+    setActiveIndex((current) => {
+      if (orderedEntries.length === 0) return 0
+      return Math.min(current, orderedEntries.length - 1)
+    })
+  }, [orderedEntries.length])
 
   const shouldWindow = orderedEntries.length > FILE_TREE_WINDOW_THRESHOLD
   const [viewport, setViewport] = useState({
@@ -276,6 +322,67 @@ export const FileTree = memo(function FileTree({
     ? orderedEntries.slice(windowSlice.startIndex, windowSlice.endIndex)
     : orderedEntries
 
+  useLayoutEffect(() => {
+    const targetIndex = pendingFocusIndexRef.current
+    if (targetIndex === null) return
+    const target = containerRef.current?.querySelector<HTMLElement>(`[data-file-tree-index="${targetIndex}"]`)
+    if (!target) return
+    pendingFocusIndexRef.current = null
+    target.focus()
+    target.scrollIntoView({ block: 'nearest' })
+  }, [windowSlice.startIndex, windowSlice.endIndex, orderedEntries.length])
+
+  const handleFocusRow = useCallback((index: number) => {
+    setActiveIndex(index)
+  }, [])
+
+  const handleKeyDownRow = useCallback((
+    index: number,
+    entry: FileEntry,
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+  ) => {
+    if (event.key === 'ArrowRight' && entry.isDirectory) {
+      event.preventDefault()
+      onOpenDir(entry.path)
+      return
+    }
+    const total = totalCountRef.current
+    if (total === 0) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
+    else if (event.key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = total - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    setActiveIndex(nextIndex)
+    const target = containerRef.current?.querySelector<HTMLElement>(`[data-file-tree-index="${nextIndex}"]`)
+    if (target) {
+      pendingFocusIndexRef.current = null
+      target.focus()
+      target.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    pendingFocusIndexRef.current = nextIndex
+    const scrollHost = findScrollHost(containerRef.current)
+    if (scrollHost) {
+      const targetTop = nextIndex * FILE_TREE_ROW_STRIDE_PX
+      const targetBottom = targetTop + FILE_TREE_ROW_STRIDE_PX
+      if (targetTop < scrollHost.scrollTop) {
+        scrollHost.scrollTop = targetTop
+      } else if (targetBottom > scrollHost.scrollTop + scrollHost.clientHeight) {
+        scrollHost.scrollTop = Math.max(0, targetBottom - scrollHost.clientHeight)
+      }
+      setViewport((prev) => ({
+        scrollTop: scrollHost.scrollTop,
+        viewportHeight: scrollHost.clientHeight || prev.viewportHeight,
+        measured: true,
+      }))
+    }
+  }, [onOpenDir])
+
+  const clampedActiveIndex = Math.min(activeIndex, Math.max(0, orderedEntries.length - 1))
+
   return (
     <div ref={containerRef} className="px-1 py-1">
       {windowSlice.topSpacerPx > 0 && (
@@ -283,12 +390,33 @@ export const FileTree = memo(function FileTree({
       )}
 
       {visibleEntries.length > 0 && (
-        <div className="space-y-0.5">
-          {visibleEntries.map((entry) => (
-            entry.isDirectory
-              ? <DirectoryRow key={entry.path} entry={entry} onOpenDir={onOpenDir} />
-              : <FileRow key={entry.path} entry={entry} onOpenFile={onOpenFile} />
-          ))}
+        <div role="tree" aria-label={t('menu.file')} className="space-y-0.5">
+          {visibleEntries.map((entry, offset) => {
+            const absoluteIndex = windowSlice.startIndex + offset
+            return entry.isDirectory
+              ? (
+                <DirectoryRow
+                  key={entry.path}
+                  entry={entry}
+                  index={absoluteIndex}
+                  isActiveTabStop={absoluteIndex === clampedActiveIndex}
+                  onOpenDir={onOpenDir}
+                  onFocusRow={handleFocusRow}
+                  onKeyDownRow={handleKeyDownRow}
+                />
+              )
+              : (
+                <FileRow
+                  key={entry.path}
+                  entry={entry}
+                  index={absoluteIndex}
+                  isActiveTabStop={absoluteIndex === clampedActiveIndex}
+                  onOpenFile={onOpenFile}
+                  onFocusRow={handleFocusRow}
+                  onKeyDownRow={handleKeyDownRow}
+                />
+              )
+          })}
         </div>
       )}
 

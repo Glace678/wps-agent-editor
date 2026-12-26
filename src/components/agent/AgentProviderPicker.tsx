@@ -9,6 +9,8 @@ import { usePopover } from '@/hooks/use-popover'
 import type { ProviderDefinition } from '@/types/provider'
 
 interface AgentProviderPickerProps {
+  id?: string
+  ariaLabelledBy?: string
   providers: ProviderDefinition[]
   value: string
   loading: boolean
@@ -17,6 +19,8 @@ interface AgentProviderPickerProps {
 }
 
 export function AgentProviderPicker({
+  id,
+  ariaLabelledBy,
   providers,
   value,
   loading,
@@ -138,13 +142,15 @@ export function AgentProviderPicker({
   return (
     <>
       <button
+        id={id}
         ref={(node) => { triggerRef.current = node }}
         type="button"
         className="flex h-9 w-full items-center gap-2 rounded-md border border-input bg-card px-3 text-left text-sm text-card-foreground outline-none transition-colors hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
         disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label="LLM Provider"
+        aria-labelledby={ariaLabelledBy}
+        aria-label={ariaLabelledBy ? undefined : 'LLM Provider'}
         onClick={() => open ? close() : show()}
         onKeyDown={(event) => {
           if (!open && (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ')) {

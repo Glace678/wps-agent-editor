@@ -8,7 +8,7 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
-import { Check, Clock } from 'lucide-react'
+import { Check, Clock, MoreHorizontal } from 'lucide-react'
 import { cn, formatDate } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useFileStore } from '@/stores/file.store'
@@ -43,11 +43,16 @@ interface RecentFileRowProps {
   file: RecentFile
   index: number
   isSelected: boolean
+  isActiveTabStop: boolean
   language: TranslationLanguage
+  moreActionsLabel: string
   onOpen: (path: string) => void
   onToggleSelect: (path: string) => void
   onSelectSingle: (path: string) => void
+  onFocusRow: (index: number) => void
+  onNavigateRow: (index: number, key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End') => void
   onContextMenu: (event: ReactMouseEvent<HTMLDivElement>, file: RecentFile) => void
+  onOpenContextMenuAtElement: (element: HTMLElement, file: RecentFile) => void
   onDragStart: (event: ReactDragEvent<HTMLDivElement>, file: RecentFile) => void
 }
 
@@ -55,11 +60,16 @@ const RecentFileRow = memo(function RecentFileRow({
   file,
   index,
   isSelected,
+  isActiveTabStop,
   language,
+  moreActionsLabel,
   onOpen,
   onToggleSelect,
   onSelectSingle,
+  onFocusRow,
+  onNavigateRow,
   onContextMenu,
+  onOpenContextMenuAtElement,
   onDragStart,
 }: RecentFileRowProps) {
   return (
@@ -69,22 +79,38 @@ const RecentFileRow = memo(function RecentFileRow({
       draggable
       role="option"
       aria-selected={isSelected}
-      tabIndex={0}
+      tabIndex={isActiveTabStop ? 0 : -1}
       className={cn(
         'group flex w-full cursor-default items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-primary',
         FILE_LIST_ROW_HOVER_BORDER,
         isSelected && 'bg-accent',
       )}
       onClick={() => onOpen(file.path)}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) onFocusRow(index)
+      }}
       onPointerEnter={() => scheduleHoverEditorPreload(file.path)}
       onPointerLeave={cancelHoverEditorPreload}
       onDragStart={(event) => onDragStart(event, file)}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
         if (event.key === 'Enter') {
+          event.preventDefault()
           onOpen(file.path)
         } else if (event.key === ' ') {
           event.preventDefault()
           onSelectSingle(file.path)
+        } else if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
+          event.preventDefault()
+          onOpenContextMenuAtElement(event.currentTarget, file)
+        } else if (
+          event.key === 'ArrowDown'
+          || event.key === 'ArrowUp'
+          || event.key === 'Home'
+          || event.key === 'End'
+        ) {
+          event.preventDefault()
+          onNavigateRow(index, event.key)
         }
       }}
       onContextMenu={(event) => onContextMenu(event, file)}
@@ -127,6 +153,24 @@ const RecentFileRow = memo(function RecentFileRow({
           <span className="truncate">{formatDate(file.openedAt, language)}</span>
         </p>
       </div>
+      <button
+        type="button"
+        data-recent-file-actions
+        draggable={false}
+        aria-label={moreActionsLabel}
+        aria-haspopup="menu"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+        onPointerDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => event.stopPropagation()}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation()
+          const row = event.currentTarget.closest<HTMLElement>('[data-recent-file-index]') ?? event.currentTarget
+          onOpenContextMenuAtElement(row, file)
+        }}
+      >
+        <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
     </div>
   )
 })
@@ -163,6 +207,8 @@ export const RecentFiles = memo(function RecentFiles({
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set())
+  const [activeIndex, setActiveIndex] = useState(0)
+  const listboxRef = useRef<HTMLDivElement>(null)
   const filesRef = useRef(files)
   filesRef.current = files
   const selectedPathsRef = useRef(selectedPaths)
@@ -176,7 +222,29 @@ export const RecentFiles = memo(function RecentFiles({
       const next = new Set([...current].filter((path) => paths.has(path)))
       return next.size === current.size ? current : next
     })
+    setActiveIndex((current) => {
+      if (files.length === 0) return 0
+      return Math.min(current, files.length - 1)
+    })
   }, [files])
+
+  const handleFocusRow = useCallback((index: number) => {
+    setActiveIndex(index)
+  }, [])
+
+  const handleNavigateRow = useCallback((index: number, key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End') => {
+    const total = filesRef.current.length
+    if (total === 0) return
+    let nextIndex = index
+    if (key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
+    else if (key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
+    else if (key === 'Home') nextIndex = 0
+    else if (key === 'End') nextIndex = total - 1
+    setActiveIndex(nextIndex)
+    const target = listboxRef.current?.querySelector<HTMLElement>(`[data-recent-file-index="${nextIndex}"]`)
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   const handleToggleSelect = useCallback((path: string) => {
     setSelectedPaths((current) => {
@@ -200,6 +268,16 @@ export const RecentFiles = memo(function RecentFiles({
     // of it; otherwise make the clicked file the active selection.
     if (!selectedPathsRef.current.has(file.path)) setSelectedPaths(new Set([file.path]))
     setMenu({ x: event.clientX, y: event.clientY, file })
+  }, [])
+
+  const handleOpenContextMenuAtElement = useCallback((element: HTMLElement, file: RecentFile) => {
+    if (!selectedPathsRef.current.has(file.path)) setSelectedPaths(new Set([file.path]))
+    const rect = element.getBoundingClientRect()
+    setMenu({
+      x: Math.round(rect.left + Math.min(rect.width / 2, 160)),
+      y: Math.round(rect.bottom),
+      file,
+    })
   }, [])
 
   const handleDragStart = useCallback((event: ReactDragEvent<HTMLDivElement>, file: RecentFile) => {
@@ -354,19 +432,32 @@ export const RecentFiles = memo(function RecentFiles({
     return <p className="px-4 py-2 text-sm text-muted-foreground">{t('recentFiles.noRecentFiles')}</p>
   }
 
+  const clampedActiveIndex = Math.min(activeIndex, Math.max(0, files.length - 1))
+
   return (
-    <div role="listbox" aria-multiselectable="true" className="space-y-0.5 px-1 py-1.5 select-none">
+    <div
+      ref={listboxRef}
+      role="listbox"
+      aria-multiselectable="true"
+      aria-label={t('notepad.recentFiles')}
+      className="space-y-0.5 px-1 py-1.5 select-none"
+    >
       {files.map((file, index) => (
         <RecentFileRow
           key={file.path}
           file={file}
           index={index}
           isSelected={selectedPaths.has(file.path)}
+          isActiveTabStop={index === clampedActiveIndex}
           language={language}
+          moreActionsLabel={`${t('notepad.moreOptions')} - ${file.name}`}
           onOpen={onOpen}
           onToggleSelect={handleToggleSelect}
           onSelectSingle={handleSelectSingle}
+          onFocusRow={handleFocusRow}
+          onNavigateRow={handleNavigateRow}
           onContextMenu={handleContextMenu}
+          onOpenContextMenuAtElement={handleOpenContextMenuAtElement}
           onDragStart={handleDragStart}
         />
       ))}

@@ -99,7 +99,7 @@ export function FindBar({
               aria-label={labels.find}
               data-testid="text-find-input"
             />
-            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[11px] opacity-55">{matchCount ? `${Math.max(1, activeMatch + 1)}/${matchCount}` : '0/0'}</span>
+            <span role="status" aria-live="polite" className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[11px] opacity-55">{matchCount ? `${Math.max(1, activeMatch + 1)}/${matchCount}` : '0/0'}</span>
           </div>
           <button type="button" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] hover:bg-black/[0.06] dark:hover:bg-white/[0.07]" aria-label={labels.previous} title={labels.previousShortcut} onClick={() => onNavigate(-1)}>
             <ChevronUp className="h-4 w-4" />

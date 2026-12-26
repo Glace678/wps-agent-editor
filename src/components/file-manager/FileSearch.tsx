@@ -109,10 +109,12 @@ export const FileSearch = memo(function FileSearch({ onOpen, onSearchError }: Fi
       </div>
       {searchQuery && (
         <div className="max-h-48 overflow-y-auto px-2">
-          {isSearching && <p className="px-2 py-2 text-xs text-muted-foreground"><WaitingText text={t('appShell.searchingFiles')} /></p>}
-          {!isSearching && searchResults.length === 0 && (
-            <p className="px-2 py-2 text-xs text-muted-foreground">{t('appShell.noMatchingFiles')}</p>
-          )}
+          <div role="status" aria-live="polite">
+            {isSearching && <p className="px-2 py-2 text-xs text-muted-foreground"><WaitingText text={t('appShell.searchingFiles')} /></p>}
+            {!isSearching && searchResults.length === 0 && (
+              <p className="px-2 py-2 text-xs text-muted-foreground">{t('appShell.noMatchingFiles')}</p>
+            )}
+          </div>
           {searchResults.map((file) => (
             <button
               key={file.path}

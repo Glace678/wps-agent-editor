@@ -160,6 +160,15 @@ function ControlTooltip({ label, children }: { label: string; children: ReactNod
 export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: WordAlternateViewProps) {
   const { t } = useTranslation()
   const style = { '--word-alternate-zoom': String(zoom) } as CSSProperties
+  const outlineTreeRef = useRef<HTMLDivElement>(null)
+  const [activeOutlineIndex, setActiveOutlineIndex] = useState(0)
+
+  useEffect(() => {
+    setActiveOutlineIndex((current) => {
+      if (snapshot.outline.length === 0) return 0
+      return Math.min(current, snapshot.outline.length - 1)
+    })
+  }, [snapshot.outline.length])
 
   // snapshot.html may originate from imports, collaboration, or other untrusted
   // sources. Sanitize here in the component that renders it, rather than relying
@@ -178,6 +187,8 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
     [mode, snapshot.html],
   )
 
+  const clampedOutlineIndex = Math.min(activeOutlineIndex, Math.max(0, snapshot.outline.length - 1))
+
   return (
     <div
       className={`word-alternate-view word-alternate-view--${mode}`}
@@ -188,26 +199,41 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
       aria-label={t(`wordLayout.${mode}View`)}
     >
       {mode === 'outline' ? (
-        <div className="word-outline-surface" role="tree" aria-label={t('wordLayout.outlineView')}>
+        <div ref={outlineTreeRef} className="word-outline-surface" role="tree" aria-label={t('wordLayout.outlineView')}>
           {snapshot.outline.length > 0 ? (
             snapshot.outline.map((item, index) => (
               <div
                 key={`${item.nodeId}:${index}`}
                 className={`word-outline-item${onOutlineSelect ? ' word-outline-item--interactive' : ''}`}
                 data-outline-level={item.level}
+                data-outline-index={index}
                 role="treeitem"
-                tabIndex={onOutlineSelect ? 0 : undefined}
+                tabIndex={onOutlineSelect ? (index === clampedOutlineIndex ? 0 : -1) : undefined}
                 aria-level={item.level}
                 style={{
                   paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
                   fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
                 }}
                 onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
+                onFocus={onOutlineSelect ? () => setActiveOutlineIndex(index) : undefined}
                 onKeyDown={onOutlineSelect ? (event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault()
                     onOutlineSelect(item)
+                    return
                   }
+                  const total = snapshot.outline.length
+                  let nextIndex: number | null = null
+                  if (event.key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
+                  else if (event.key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
+                  else if (event.key === 'Home') nextIndex = 0
+                  else if (event.key === 'End') nextIndex = total - 1
+                  if (nextIndex === null) return
+                  event.preventDefault()
+                  setActiveOutlineIndex(nextIndex)
+                  const target = outlineTreeRef.current?.querySelector<HTMLElement>(`[data-outline-index="${nextIndex}"]`)
+                  target?.focus()
+                  target?.scrollIntoView({ block: 'nearest' })
                 } : undefined}
               >
                 <span className="word-outline-marker" aria-hidden="true" />

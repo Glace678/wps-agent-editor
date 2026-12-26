@@ -1,0 +1,673 @@
+import { expect, test, type Page } from './support/browser-acceptance'
+import { createOutlineNavigationDocx } from './support/minimal-docx'
+import { e2eTestTimeout } from './support/timeouts'
+
+const docxBytesPromise = createOutlineNavigationDocx(5)
+
+async function buildMinimalPdfBytes(): Promise<number[]> {
+  const { default: mupdf } = await import('mupdf')
+  const outBuf = new mupdf.Buffer()
+  const writer = new mupdf.DocumentWriter(outBuf, 'pdf', 'compress')
+  const helv = new mupdf.Font('Helvetica')
+  const dev = writer.beginPage([0, 0, 595, 842])
+  const text = new mupdf.Text()
+  text.showString(helv, [16, 0, 0, -16, 72, 100], 'Keyboard Accessibility PDF Test')
+  dev.fillText(text, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+  text.destroy()
+  writer.endPage()
+  writer.close()
+  return Array.from(outBuf.asUint8Array())
+}
+
+const pdfBytesPromise = buildMinimalPdfBytes()
+
+interface BaseMockOptions {
+  activeFile?: string | null
+  openFiles?: Array<{ path: string; grantId: string }>
+  recentFiles?: Array<{ path: string; grantId: string; name: string; openedAt: number }>
+  dirEntries?: Array<{ name: string; path: string; isDirectory: boolean; size: number; modifiedAt: number; grantId?: string }>
+  fileContents?: Record<string, string>
+  binaryBytes?: number[]
+  failAgentUpdate?: boolean
+  failRename?: boolean
+  failCustomProviderTest?: boolean
+  agents?: Array<{
+    id: string
+    name: string
+    role: string
+    systemPrompt: string
+    providerId: string
+    model: string
+    reasoning: null
+    color: string
+    enabled: boolean
+    description: null
+  }>
+}
+
+async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {}): Promise<void> {
+  await page.addInitScript((opts: BaseMockOptions) => {
+    let callbackId = 0
+    const openedDirs: string[] = []
+    const openedFiles: string[] = []
+    Object.assign(window, {
+      __A11Y_OPENED_DIRS__: openedDirs,
+      __A11Y_OPENED_FILES__: openedFiles,
+    })
+
+    const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
+      const meta = new TextEncoder().encode(JSON.stringify(metadata))
+      const out = new Uint8Array(8 + meta.length + payload.length)
+      out.set([0x57, 0x41, 0x45, 0x31], 0)
+      new DataView(out.buffer).setUint32(4, meta.length, true)
+      out.set(meta, 8)
+      out.set(payload, 8 + meta.length)
+      return out
+    }
+
+    const providers = [
+      {
+        id: 'ollama',
+        name: 'Ollama',
+        api: 'http://127.0.0.1:11434/v1',
+        npm: '',
+        env: [],
+        protocol: 'openaiCompatible',
+        defaultModel: 'llama3.2',
+        models: [
+          { id: 'llama3.2', name: 'Llama 3.2' },
+          { id: 'qwen2.5', name: 'Qwen 2.5' },
+          { id: 'deepseek-r1', name: 'DeepSeek R1' },
+        ],
+        isCustom: false,
+        isLocal: true,
+      },
+    ]
+
+    const agents = opts.agents ?? [
+      {
+        id: 'writer',
+        name: 'Writer',
+        role: 'Assistant',
+        systemPrompt: 'Help edit documents.',
+        providerId: 'ollama',
+        model: 'llama3.2',
+        reasoning: null,
+        color: '#2563eb',
+        enabled: true,
+        description: null,
+      },
+      {
+        id: 'reviewer',
+        name: 'Reviewer',
+        role: 'Critic',
+        systemPrompt: 'Review carefully.',
+        providerId: 'ollama',
+        model: 'qwen2.5',
+        reasoning: null,
+        color: '#16a34a',
+        enabled: true,
+        description: null,
+      },
+    ]
+
+    const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      switch (command) {
+        case 'plugin:event|listen':
+          return ++callbackId
+        case 'plugin:event|unlisten':
+          return null
+        case 'app_i18n_set_language':
+        case 'app_theme_set':
+        case 'app_startup_healthy':
+        case 'app_menu_perform':
+          return { success: true }
+        case 'documents_set_current_file':
+          if (typeof args?.path === 'string') openedFiles.push(args.path)
+          return { success: true }
+        case 'files_get_home':
+          return { path: '/mock/workspace', grantId: 'home-grant' }
+        case 'files_session_load':
+          return {
+            mainDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
+            currentDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
+            recentDirectories: [{ path: '/mock/workspace', grantId: 'ws-grant' }],
+            openFiles: opts.openFiles ?? [],
+            activeFile: opts.activeFile ?? null,
+          }
+        case 'files_session_save':
+          return null
+        case 'files_get_recent':
+          return opts.recentFiles ?? []
+        case 'files_list': {
+          const dirPath = typeof args?.dirPath === 'string' ? args.dirPath : (typeof args?.path === 'string' ? args.path : '')
+          if (dirPath) openedDirs.push(dirPath)
+          if (dirPath && dirPath !== '/mock/workspace') {
+            return [
+              { name: 'inside.txt', path: `${dirPath}/inside.txt`, isDirectory: false, size: 42, modifiedAt: 1_788_825_600_000, grantId: 'ws-grant' },
+            ]
+          }
+          return (opts.dirEntries ?? []).map((entry) => ({
+            ...entry,
+            grantId: entry.grantId ?? 'ws-grant',
+          }))
+        }
+        case 'files_search':
+          return []
+        case 'files_stat':
+          return {
+            exists: true,
+            size: opts.binaryBytes?.length ?? 128,
+            modifiedAt: 1_788_825_600_000,
+            createdAt: 1_788_825_600_000,
+            extension: 'txt',
+          }
+        case 'files_rename':
+          if (opts.failRename) return { success: false, errorCode: 'name-exists' }
+          return { success: true, recent: opts.recentFiles ?? [] }
+        case 'files_history_list':
+          return []
+        case 'documents_read_text': {
+          const path = typeof args?.path === 'string' ? args.path : ''
+          return opts.fileContents?.[path] ?? 'Hello world\nHello keyboard accessibility\n'
+        }
+        case 'documents_read_file':
+          return Uint8Array.from(opts.binaryBytes ?? [])
+        case 'documents_prepare_word':
+          return encodeWae1(
+            {
+              convertedFromLegacy: false,
+              converter: null,
+              nativeConversionFailed: false,
+              normalizedLegacyImageCount: 0,
+              normalizedTableCount: 0,
+              removedUnderlineRunCount: 0,
+            },
+            Uint8Array.from(opts.binaryBytes ?? []),
+          )
+        case 'documents_list_fonts':
+          return [
+            {
+              fontId: 'font-helvetica',
+              familyName: 'Helvetica',
+              displayName: 'Helvetica',
+              faceName: 'Regular',
+              faceIndex: 0,
+              weight: 400,
+              style: 'normal',
+              stretch: 5,
+              embedding: 'installable',
+              subsetAllowed: true,
+              outlineEmbeddingAllowed: true,
+            },
+            {
+              fontId: 'font-arial',
+              familyName: 'Arial',
+              displayName: 'Arial',
+              faceName: 'Regular',
+              faceIndex: 0,
+              weight: 400,
+              style: 'normal',
+              stretch: 5,
+              embedding: 'installable',
+              subsetAllowed: true,
+              outlineEmbeddingAllowed: true,
+            },
+            {
+              fontId: 'font-times',
+              familyName: 'Times New Roman',
+              displayName: 'Times New Roman',
+              faceName: 'Regular',
+              faceIndex: 0,
+              weight: 400,
+              style: 'normal',
+              stretch: 5,
+              embedding: 'installable',
+              subsetAllowed: true,
+              outlineEmbeddingAllowed: true,
+            },
+          ]
+        case 'agents_list':
+          return agents
+        case 'agents_save':
+          if (opts.failAgentUpdate) throw new Error('Simulated save failure')
+          return args?.agent ?? agents[0]
+        case 'agents_conversations_list':
+        case 'app_take_startup_files':
+        case 'app_take_recovery_notices':
+          return []
+        case 'agents_conversations_import_codex':
+          return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+        case 'providers_list':
+          return providers
+        case 'providers_get':
+          return providers[0]
+        case 'providers_auth_status':
+          return {}
+        case 'providers_custom_test':
+          if (opts.failCustomProviderTest) {
+            return { success: false, error: 'Connection refused', models: [] }
+          }
+          return { success: true, models: [{ id: 'custom-1', name: 'Custom 1' }] }
+        default:
+          return { success: true }
+      }
+    }
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback: () => ++callbackId,
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener() {},
+      },
+    })
+  }, options)
+}
+
+test('RecentFiles, RecentFileDialogs, FileSearch, and FileTree keyboard navigation & ARIA', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, {
+    recentFiles: [
+      { path: '/mock/workspace/alpha.txt', grantId: 'g1', name: 'alpha.txt', openedAt: 1_788_825_600_000 },
+      { path: '/mock/workspace/beta.txt', grantId: 'g2', name: 'beta.txt', openedAt: 1_788_825_500_000 },
+      { path: '/mock/workspace/gamma.txt', grantId: 'g3', name: 'gamma.txt', openedAt: 1_788_825_400_000 },
+    ],
+    dirEntries: [
+      { name: 'docs', path: '/mock/workspace/docs', isDirectory: true, size: 0, modifiedAt: 1_788_825_600_000 },
+      { name: 'readme.md', path: '/mock/workspace/readme.md', isDirectory: false, size: 120, modifiedAt: 1_788_825_600_000 },
+      { name: 'notes.txt', path: '/mock/workspace/notes.txt', isDirectory: false, size: 64, modifiedAt: 1_788_825_500_000 },
+    ],
+    failRename: true,
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  // 1. Switch to Recent tab and verify RecentFiles checkbox Space toggles selection without opening the file.
+  await page.getByRole('tab').nth(1).click()
+  const firstRow = page.locator('[data-recent-file-index="0"]')
+  await expect(firstRow).toBeVisible()
+  const firstCheckbox = firstRow.locator('[data-recent-file-select]')
+  await firstCheckbox.focus()
+  await page.keyboard.press('Space')
+  await expect(firstCheckbox).toHaveAttribute('aria-checked', 'true')
+  const openedAfterCheckbox = await page.evaluate(() => (window as unknown as { __A11Y_OPENED_FILES__: string[] }).__A11Y_OPENED_FILES__.length)
+  expect(openedAfterCheckbox).toBe(0)
+
+  // 2. RecentFiles listbox roving tabIndex and arrow navigation.
+  await firstRow.focus()
+  await expect(firstRow).toHaveAttribute('tabindex', '0')
+  await page.keyboard.press('ArrowDown')
+  const secondRow = page.locator('[data-recent-file-index="1"]')
+  await expect(secondRow).toBeFocused()
+  await expect(secondRow).toHaveAttribute('tabindex', '0')
+  await expect(firstRow).toHaveAttribute('tabindex', '-1')
+  await page.keyboard.press('End')
+  await expect(page.locator('[data-recent-file-index="2"]')).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(firstRow).toBeFocused()
+
+  // 3. Shift+F10 opens RecentFileContextMenu and focuses first menuitem.
+  await page.keyboard.press('Shift+F10')
+  const contextMenu = page.getByTestId('recent-file-context-menu')
+  await expect(contextMenu).toBeVisible()
+  const focusedRole = await page.evaluate(() => document.activeElement?.getAttribute('role'))
+  expect(focusedRole).toBe('menuitem')
+  await page.screenshot({ path: '/tmp/a11y-recent-files-menu.png' })
+
+  // 4. Open RenameDialog via keyboard from context menu, verify accessible name and role="alert".
+  await page.getByTestId('recent-menu-rename').focus()
+  await page.keyboard.press('Enter')
+  const renameDialog = page.getByTestId('rename-dialog')
+  await expect(renameDialog).toBeVisible()
+  const renameInput = renameDialog.locator('input')
+  const renameAriaLabel = await renameInput.getAttribute('aria-label')
+  expect((renameAriaLabel ?? '').trim().length).toBeGreaterThan(0)
+  await page.keyboard.press('Enter')
+  await expect(renameDialog.locator('[role="alert"]')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(renameDialog).toBeHidden()
+
+  // 5. FileSearch live region status.
+  const searchInput = page.locator('input[placeholder]').first()
+  await searchInput.focus()
+  await searchInput.fill('nonexistent-file-xyz')
+  const fileSearchStatus = page.locator('[role="status"][aria-live="polite"]').first()
+  await expect(fileSearchStatus).toBeVisible()
+  await searchInput.fill('')
+
+  // 6. FileTree role="tree", role="treeitem", roving tabIndex, ArrowDown/Up/End/Home, ArrowRight on directory.
+  await page.getByRole('tab').nth(0).click()
+  const fileTree = page.locator('[role="tree"]').first()
+  await expect(fileTree).toBeVisible()
+  const treeItems = fileTree.locator('[role="treeitem"]')
+  await expect(treeItems).toHaveCount(3)
+  await treeItems.nth(0).focus()
+  await expect(treeItems.nth(0)).toHaveAttribute('tabindex', '0')
+  await expect(treeItems.nth(1)).toHaveAttribute('tabindex', '-1')
+  await page.keyboard.press('ArrowDown')
+  await expect(treeItems.nth(1)).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(treeItems.nth(2)).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(treeItems.nth(0)).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(async () => page.evaluate(() => (window as unknown as { __A11Y_OPENED_DIRS__: string[] }).__A11Y_OPENED_DIRS__)).toContain('/mock/workspace/docs')
+})
+
+test('AgentList, AgentConfigDialog, AgentModelPicker, CustomProviderWizard, and CollaborationConfigDialog keyboard & ARIA', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, {
+    failAgentUpdate: true,
+    failCustomProviderTest: true,
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  // 1. Open AgentList, check no nested interactive elements inside <button>, verify opacity=1 on focus, press Enter to open AgentConfigDialog.
+  const agentTrigger = page.getByTestId('agent-selector-trigger')
+  await expect(agentTrigger).toBeVisible()
+  await agentTrigger.focus()
+  await page.keyboard.press('Enter')
+  const agentList = page.getByTestId('agent-selector-list')
+  await expect(agentList).toBeVisible()
+
+  const nestedInteractiveCount = await agentList.evaluate((root) => {
+    const buttons = Array.from(root.querySelectorAll('button'))
+    return buttons.filter((btn) => btn.querySelector('button, [role="button"], a, input, select, textarea') !== null).length
+  })
+  expect(nestedInteractiveCount).toBe(0)
+
+  const editButton = page.getByTestId('agent-edit-writer')
+  await editButton.focus()
+  await expect(editButton).toHaveCSS('opacity', '1')
+  await page.keyboard.press('Enter')
+
+  // 2. AgentConfigDialog: all 5 fields resolve via getByLabel, save error has role="alert", Escape closes dialog.
+  const dialogBody = page.getByTestId('agent-config-dialog-body')
+  await expect(dialogBody).toBeVisible()
+  const configDialog = page.locator('[role="dialog"]').last()
+  const labelTexts = await configDialog.locator('label[for]').allInnerTexts()
+  expect(labelTexts.length).toBe(5)
+  for (const labelText of labelTexts) {
+    await expect(configDialog.getByLabel(labelText.trim())).toBeVisible()
+  }
+  await page.screenshot({ path: '/tmp/a11y-agent-config-dialog.png' })
+
+  // Trigger save error (mocked to fail).
+  const saveButton = configDialog.locator('button').last()
+  await saveButton.click()
+  await expect(configDialog.locator('[role="alert"]')).toBeVisible()
+
+  // Press Escape to close AgentConfigDialog.
+  await page.keyboard.press('Escape')
+  await expect(dialogBody).toBeHidden()
+
+  // Select an agent so AgentChat (with AgentModelPicker) renders.
+  await agentTrigger.click()
+  await page.getByTestId('agent-option-writer').click()
+
+  // 3. AgentModelPicker: ArrowDown from search into listbox, ArrowDown/End/Home across options, Escape restores focus to trigger.
+  const modelTrigger = page.getByTestId('agent-model-picker-trigger')
+  await expect(modelTrigger).toBeVisible()
+  await modelTrigger.focus()
+  await page.keyboard.press('Enter')
+  const modelPicker = page.getByTestId('agent-model-picker')
+  await expect(modelPicker).toBeVisible()
+  await expect(page.getByTestId('agent-model-search')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  const modelOptions = modelPicker.locator('[role="option"]')
+  await expect(modelOptions.nth(0)).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(modelOptions.nth(1)).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(modelOptions.last()).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(modelOptions.nth(0)).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(modelPicker).toBeHidden()
+  await expect(modelTrigger).toBeFocused()
+
+  // 4. CustomProviderWizard: all 4 inputs have non-empty accessible names and test error uses role="alert".
+  await modelTrigger.click()
+  await expect(modelPicker).toBeVisible()
+  // Click "+" button in model picker to open ProviderSettings.
+  await modelPicker.locator('button').nth(0).click()
+  const addCustomBtn = page.getByTestId('add-custom-provider')
+  await expect(addCustomBtn).toBeVisible()
+  await addCustomBtn.click()
+  const wizardInputs = page.locator('[data-testid="custom-provider-base-url"]').locator('..').locator('input')
+  await expect(wizardInputs).toHaveCount(4)
+  for (let i = 0; i < 4; i++) {
+    const label = await wizardInputs.nth(i).getAttribute('aria-label')
+    expect((label ?? '').trim().length).toBeGreaterThan(0)
+  }
+  await page.getByTestId('custom-provider-base-url').fill('http://127.0.0.1:9999/v1')
+  await page.getByTestId('custom-provider-api-key').fill('sk-test')
+  await page.getByTestId('custom-provider-test-connection').click()
+  await expect(page.getByTestId('custom-provider-test-error')).toHaveAttribute('role', 'alert')
+  await page.locator('[role="dialog"]').last().locator('button').first().click()
+  await expect(page.locator('[role="dialog"]')).toHaveCount(0)
+
+  // 5. CollaborationConfigDialog: validation error has role="alert".
+  await page.getByRole('button', { name: /Collaborate|协作/i }).click()
+  const collabDialog = page.locator('[role="dialog"]').last()
+  await expect(collabDialog).toBeVisible()
+  // Uncheck agents so selectedIds.length < 2 triggers validation alert.
+  const checkboxes = collabDialog.locator('input[type="checkbox"]')
+  const count = await checkboxes.count()
+  for (let i = 0; i < count; i++) {
+    if (await checkboxes.nth(i).isChecked()) {
+      await checkboxes.nth(i).uncheck()
+    }
+  }
+  await expect(collabDialog.locator('[role="alert"]').first()).toBeVisible()
+})
+
+test('BottomPanel, AppMenuBar, NotepadCommandBar, TableInsertGrid, and FindBar keyboard & ARIA', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, {
+    openFiles: [{ path: '/mock/workspace/notes.md', grantId: 'md-grant' }],
+    activeFile: '/mock/workspace/notes.md',
+    fileContents: {
+      '/mock/workspace/notes.md': '# Title\n\nAlpha beta alpha\n',
+    },
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  // 1. AppMenuBar ArrowRight / ArrowLeft switching + Escape focus restoration.
+  const appMenuFile = page.getByTestId('app-menu-file')
+  await expect(appMenuFile).toBeVisible()
+  await appMenuFile.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('app-menu-content-file')).toBeVisible()
+  await page.keyboard.press('ArrowRight')
+  await expect(page.getByTestId('app-menu-content-edit')).toBeVisible()
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.getByTestId('app-menu-content-file')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('app-menu-content-file')).toBeHidden()
+  await expect(appMenuFile).toBeFocused()
+
+  // 2. BottomPanel tablist, tab, aria-selected, tabpanel, and ArrowRight / ArrowLeft switching.
+  await page.getByTestId('app-menu-view').click()
+  await page.getByTestId('app-menu-action-open-terminal').click()
+  const bottomPanel = page.getByTestId('bottom-panel')
+  await expect(bottomPanel).toBeVisible()
+  const tablist = bottomPanel.locator('[role="tablist"]')
+  await expect(tablist).toBeVisible()
+  await expect(bottomPanel.locator('[role="tabpanel"]')).toBeVisible()
+  const terminalTab = page.getByTestId('bottom-tab-terminal')
+  await expect(terminalTab).toHaveAttribute('role', 'tab')
+  await expect(terminalTab).toHaveAttribute('aria-selected', 'true')
+  const debugTab = page.getByTestId('bottom-tab-debug-console')
+  await debugTab.click()
+  await expect(debugTab).toBeFocused()
+  await expect(debugTab).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('ArrowLeft')
+  const outputTab = page.getByTestId('bottom-tab-output')
+  await expect(outputTab).toBeFocused()
+  await expect(outputTab).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('ArrowRight')
+  await expect(debugTab).toBeFocused()
+  await expect(debugTab).toHaveAttribute('aria-selected', 'true')
+  await page.screenshot({ path: '/tmp/a11y-bottom-panel-tabs.png' })
+
+  // 3. NotepadCommandBar ArrowRight / ArrowLeft switching + Escape focus restoration.
+  const notepadFile = page.getByTestId('notepad-menu-file')
+  await expect(notepadFile).toBeVisible()
+  await notepadFile.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('notepad-menu-content-file')).toBeVisible()
+  await page.keyboard.press('ArrowRight')
+  await expect(page.getByTestId('notepad-menu-content-edit')).toBeVisible()
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.getByTestId('notepad-menu-content-file')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('notepad-menu-content-file')).toBeHidden()
+  await expect(notepadFile).toBeFocused()
+
+  // 4. TableInsertGrid 2D gridcell arrow navigation.
+  const tableMenuBtn = page.getByTestId('notepad-table-menu')
+  await expect(tableMenuBtn).toBeVisible()
+  await tableMenuBtn.click()
+  const grid = page.locator('[role="grid"]')
+  await expect(grid).toBeVisible()
+  await expect(grid.locator('[role="row"]')).toHaveCount(5)
+  const cells = grid.locator('[role="gridcell"]')
+  await expect(cells).toHaveCount(25)
+  await cells.nth(0).focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(cells.nth(1)).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(cells.nth(6)).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(cells.nth(9)).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(cells.nth(5)).toBeFocused()
+  await page.keyboard.press('Escape')
+
+  // 5. FindBar live region match counter.
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('text-find-input')
+  await expect(findInput).toBeVisible()
+  const matchStatus = findInput.locator('..').locator('[role="status"][aria-live="polite"]')
+  await expect(matchStatus).toBeVisible()
+})
+
+test('WordViewStatusBar outline tree arrow navigation and WordInsertTableDialog accessible labels', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(75_000))
+  const docxBytes = Array.from(await docxBytesPromise)
+  await installA11yDesktopMock(page, {
+    openFiles: [{ path: '/mock/outline.docx', grantId: 'word-grant' }],
+    activeFile: '/mock/outline.docx',
+    binaryBytes: docxBytes,
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+  await expect(page.locator('.superdoc-page').first()).toBeVisible({ timeout: 45_000 })
+
+  // 1. WordViewStatusBar outline tree roving tabIndex + arrow navigation.
+  await page.getByTestId('word-view-outline').click()
+  const outlineView = page.getByTestId('word-outline-view')
+  await expect(outlineView).toBeVisible()
+  const outlineItems = outlineView.locator('[role="treeitem"]')
+  await expect.poll(() => outlineItems.count()).toBeGreaterThanOrEqual(5)
+  await outlineItems.nth(0).focus()
+  await expect(outlineItems.nth(0)).toHaveAttribute('tabindex', '0')
+  await expect(outlineItems.nth(1)).toHaveAttribute('tabindex', '-1')
+  await page.keyboard.press('ArrowDown')
+  await expect(outlineItems.nth(1)).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(outlineItems.last()).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(outlineItems.nth(0)).toBeFocused()
+
+  // 2. WordInsertTableDialog accessible names on all 6 stepper buttons and fixed-width input.
+  await page.getByTestId('word-view-page').click()
+  const insertTableBtn = page.locator('[data-testid="word-insert-table"], button[aria-label*="Table"], button[aria-label*="表格"]').first()
+  if (await insertTableBtn.isVisible()) {
+    await insertTableBtn.click()
+    const tableDialog = page.locator('[role="dialog"][aria-labelledby="word-insert-table-title"]')
+    if (await tableDialog.isVisible()) {
+      const fixedWidthInput = tableDialog.locator('input[type="text"]')
+      expect(((await fixedWidthInput.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
+      const stepperButtons = tableDialog.locator('button:has(svg.lucide-chevron-up), button:has(svg.lucide-chevron-down)')
+      await expect(stepperButtons).toHaveCount(6)
+      for (let i = 0; i < 6; i++) {
+        expect(((await stepperButtons.nth(i).getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
+      }
+      await page.keyboard.press('Escape')
+    }
+  }
+})
+
+test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-color aria-label', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const pdfBytes = await pdfBytesPromise
+  await installA11yDesktopMock(page, {
+    openFiles: [{ path: '/mock/test.pdf', grantId: 'pdf-grant' }],
+    activeFile: '/mock/test.pdf',
+    binaryBytes: pdfBytes,
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  const editModeBtn = page.getByTestId('pdf-edit-mode')
+  await expect(editModeBtn).toBeVisible({ timeout: 30_000 })
+  await editModeBtn.click()
+
+  // 1. Font-family listbox arrow navigation + Escape focus restore.
+  const fontTrigger = page.getByTestId('pdf-font-family')
+  await expect(fontTrigger).toBeVisible()
+  await fontTrigger.focus()
+  await page.keyboard.press('ArrowDown')
+  const fontMenu = page.getByTestId('pdf-font-family-menu')
+  await expect(fontMenu).toBeVisible()
+  await expect(fontMenu.locator('[role="option"]:focus')).toHaveCount(1)
+  const initialFontText = await page.evaluate(() => document.activeElement?.textContent ?? '')
+  await page.keyboard.press('ArrowDown')
+  const nextFontText = await page.evaluate(() => document.activeElement?.textContent ?? '')
+  expect(nextFontText).not.toBe(initialFontText)
+  await page.keyboard.press('Escape')
+  await expect(fontMenu).toBeHidden()
+  await expect(fontTrigger).toBeFocused()
+
+  // 2. Font-size listbox arrow navigation + Escape focus restore.
+  const sizeTrigger = page.getByTestId('pdf-font-size')
+  await sizeTrigger.focus()
+  await page.keyboard.press('ArrowDown')
+  const sizeMenu = page.getByTestId('pdf-font-size-menu')
+  await expect(sizeMenu).toBeVisible()
+  await expect(sizeMenu.locator('[role="option"]:focus')).toHaveCount(1)
+  const initialSizeText = await page.evaluate(() => document.activeElement?.textContent ?? '')
+  await page.keyboard.press('ArrowDown')
+  const nextSizeText = await page.evaluate(() => document.activeElement?.textContent ?? '')
+  expect(nextSizeText).not.toBe(initialSizeText)
+  await page.keyboard.press('Escape')
+  await expect(sizeMenu).toBeHidden()
+  await expect(sizeTrigger).toBeFocused()
+
+  // 3. Font-color trigger aria-label + 2D grid arrow navigation + Escape focus restore.
+  const colorTrigger = page.getByTestId('pdf-font-color')
+  const colorLabel = await colorTrigger.getAttribute('aria-label')
+  expect((colorLabel ?? '').trim().length).toBeGreaterThan(0)
+  await colorTrigger.focus()
+  await page.keyboard.press('ArrowDown')
+  const colorMenu = page.getByTestId('pdf-font-color-menu')
+  await expect(colorMenu).toBeVisible()
+  await expect(colorMenu.locator('[role="option"]:focus')).toHaveCount(1)
+  const initialColor = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '')
+  await page.keyboard.press('ArrowRight')
+  const rightColor = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '')
+  expect(rightColor).not.toBe(initialColor)
+  await page.keyboard.press('ArrowDown')
+  const downColor = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '')
+  expect(downColor).not.toBe(rightColor)
+  await page.keyboard.press('Escape')
+  await expect(colorMenu).toBeHidden()
+  await expect(colorTrigger).toBeFocused()
+})

@@ -439,10 +439,10 @@ export function CollaborationConfigDialog({
               })}
             </div>
             {selectedIds.length < 2 && (
-              <p className="text-xs text-destructive">{t('agentUi.enableAtLeastTwo')}</p>
+              <p role="alert" className="text-xs text-destructive">{t('agentUi.enableAtLeastTwo')}</p>
             )}
             {hasAgentWithoutModel && (
-              <p className="text-xs text-destructive">{t('agentUi.modelRequired')}</p>
+              <p role="alert" className="text-xs text-destructive">{t('agentUi.modelRequired')}</p>
             )}
           </div>
         </div>

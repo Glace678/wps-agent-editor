@@ -1,5 +1,13 @@
 import { desktopApi } from '@/platform'
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type UIEvent,
+} from 'react'
 import {
   Check,
   ChevronDown,
@@ -68,6 +76,7 @@ export function AgentModelPicker({
 }: AgentModelPickerProps) {
   const { language, t } = useTranslation()
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const listboxRef = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
@@ -126,7 +135,11 @@ export function AgentModelPicker({
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setOpen(false)
+        requestAnimationFrame(() => triggerRef.current?.focus())
+      }
     }
     document.addEventListener('pointerdown', handlePointerDown)
     document.addEventListener('keydown', handleKeyDown)
@@ -200,6 +213,38 @@ export function AgentModelPicker({
     || modelDisplayName(providerId, model, searchableProviders)
     || t('providerSettings.defaultModel')
 
+  const focusOption = useCallback((index: number) => {
+    const options = [
+      ...(listboxRef.current?.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)') ?? []),
+    ]
+    if (options.length === 0) return
+    const target = options[(index + options.length) % options.length]
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }, [])
+
+  const handleListboxKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const options = [
+      ...(listboxRef.current?.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)') ?? []),
+    ]
+    if (options.length === 0) return
+    const currentIndex = options.indexOf(document.activeElement as HTMLElement)
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusOption(currentIndex + 1)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (currentIndex <= 0) searchRef.current?.focus()
+      else focusOption(currentIndex - 1)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      focusOption(0)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      focusOption(options.length - 1)
+    }
+  }, [focusOption])
+
   const handleListboxScroll = (event: UIEvent<HTMLDivElement>) => {
     if (renderedModels >= totalModels) return
     const target = event.currentTarget
@@ -232,6 +277,7 @@ export function AgentModelPicker({
   return (
     <div ref={rootRef} className="min-w-0 flex-1">
       <button
+        ref={triggerRef}
         type="button"
         className="flex h-6 w-full max-w-full items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
         onClick={() => {
@@ -272,6 +318,12 @@ export function AgentModelPicker({
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    focusOption(0)
+                  }
+                }}
                 className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
                 placeholder={t('agentUi.searchModels')}
                 aria-label={t('agentUi.searchModels')}
@@ -310,7 +362,9 @@ export function AgentModelPicker({
             ref={listboxRef}
             className="min-h-0 flex-1 overflow-y-auto p-1.5"
             role="listbox"
+            aria-label={t('agentUi.switchModel')}
             onScroll={handleListboxScroll}
+            onKeyDown={handleListboxKeyDown}
           >
             {loading ? (
               <div className="flex h-20 items-center justify-center text-muted-foreground">

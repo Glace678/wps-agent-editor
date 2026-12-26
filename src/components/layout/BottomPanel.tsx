@@ -76,6 +76,7 @@ export function BottomPanel() {
   const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const dragHeightRef = useRef<number | null>(null)
+  const tabButtonRefs = useRef<Partial<Record<BottomPanelTab, HTMLButtonElement | null>>>({})
 
   useEffect(() => {
     if (open && tab === 'terminal') {
@@ -193,28 +194,53 @@ export function BottomPanel() {
           data-testid="bottom-panel-resize-handle"
         />
         <div className="flex h-7 shrink-0 items-center border-b px-2">
-          {tabs.map((item) => {
-            const active = tab === item.id
-            return (
-              <button
-                type="button"
-                key={item.id}
-                className={`flex h-full items-center gap-1.5 border-b-2 px-2 text-xs transition-colors ${
-                  active
-                    ? 'border-primary bg-accent/50 font-medium text-foreground'
-                    : 'border-transparent text-muted-foreground hover:text-foreground'
-                }`}
-                onClick={() => setTab(item.id)}
-                data-testid={`bottom-tab-${item.id}`}
-              >
-                {item.icon}
-                {item.label}
-                {item.id === 'problems' && problemCount > 0 && (
-                  <span className="text-[10px] text-muted-foreground">{problemCount}</span>
-                )}
-              </button>
-            )
-          })}
+          <div
+            role="tablist"
+            aria-label={t('bottomPanel.terminal')}
+            className="flex h-full items-center"
+          >
+            {tabs.map((item, index) => {
+              const active = tab === item.id
+              return (
+                <button
+                  ref={(node) => { tabButtonRefs.current[item.id] = node }}
+                  id={`bottom-panel-tab-${item.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-controls={`bottom-panel-tabpanel-${item.id}`}
+                  tabIndex={active ? 0 : -1}
+                  key={item.id}
+                  className={`flex h-full items-center gap-1.5 border-b-2 px-2 text-xs outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring ${
+                    active
+                      ? 'border-primary bg-accent/50 font-medium text-foreground'
+                      : 'border-transparent text-muted-foreground hover:text-foreground'
+                  }`}
+                  onClick={() => setTab(item.id)}
+                  onKeyDown={(event) => {
+                    let nextIndex: number | null = null
+                    if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length
+                    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length
+                    else if (event.key === 'Home') nextIndex = 0
+                    else if (event.key === 'End') nextIndex = tabs.length - 1
+                    if (nextIndex === null) return
+                    event.preventDefault()
+                    const nextTab = tabs[nextIndex]
+                    if (!nextTab) return
+                    setTab(nextTab.id)
+                    tabButtonRefs.current[nextTab.id]?.focus()
+                  }}
+                  data-testid={`bottom-tab-${item.id}`}
+                >
+                  {item.icon}
+                  {item.label}
+                  {item.id === 'problems' && problemCount > 0 && (
+                    <span className="text-[10px] text-muted-foreground">{problemCount}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
           <div className="ml-auto flex items-center gap-0.5">
             {tab === 'output' && (
               <>
@@ -321,7 +347,12 @@ export function BottomPanel() {
             </Button>
           </div>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          id={`bottom-panel-tabpanel-${tab}`}
+          role="tabpanel"
+          aria-labelledby={`bottom-panel-tab-${tab}`}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
           {open && tab === 'problems' && (
             <Suspense fallback={<div className="flex-1" />}>
               <ProblemsView onCountChange={setProblemCount} />
