@@ -235,7 +235,9 @@ interface TranscriptContext {
     params?: Record<string, string>,
   ): void
   settleTyping(agentId?: string, operationId?: string): void
+  settleAgentTyping(agentId: string, operationId?: string): void
   settleAllTyping(): void
+  settleAgentSpeech(agentId: string, operationId?: string): void
   /**
    * Finalizes every still-streaming speech bubble. Called when a run ends with
    * an error so partial answers do not spin forever. Cancellation
@@ -309,12 +311,54 @@ function createTranscriptContext(
     typingByAgent.delete(agentId)
   }
 
+  const settleAgentTyping = (agentId: string, operationId?: string) => {
+    const invocationKey = normalizeInvocationKey(operationId)
+    if (invocationKey) {
+      settleTyping(agentId, operationId)
+      return
+    }
+    settleTyping(agentId)
+    for (const item of items) {
+      if (item.kind === 'typing' && item.agent.agentId === agentId) {
+        item.hidden = true
+      }
+    }
+    for (const [invKey, itemKey] of typingByInvocation.entries()) {
+      const item = itemsByKey.get(itemKey)
+      if (item && item.kind === 'typing' && item.agent.agentId === agentId) {
+        typingByInvocation.delete(invKey)
+      }
+    }
+  }
+
   const settleAllTyping = () => {
     for (const item of items) {
       if (item.kind === 'typing') item.hidden = true
     }
     typingByAgent.clear()
     typingByInvocation.clear()
+  }
+
+  const settleAgentSpeech = (agentId: string, operationId?: string) => {
+    const normalizedKey = normalizeInvocationKey(operationId)
+    if (normalizedKey) {
+      const key = speechByOperation.get(normalizedKey)
+        ?? (operationId ? speechByOperation.get(operationId) : undefined)
+      if (key) {
+        const item = itemsByKey.get(key)
+        if (item && item.kind === 'speech' && item.streaming) {
+          item.streaming = false
+          settledSpeech.add(item.key)
+        }
+      }
+      return
+    }
+    for (const item of items) {
+      if (item.kind === 'speech' && item.streaming && item.agent.agentId === agentId) {
+        item.streaming = false
+        settledSpeech.add(item.key)
+      }
+    }
   }
 
   // wps_06 A4: cancellation/error must end the run for speech bubbles too.
@@ -424,7 +468,9 @@ function createTranscriptContext(
     commitItem: pushItem,
     pushSystem,
     settleTyping,
+    settleAgentTyping,
     settleAllTyping,
+    settleAgentSpeech,
     settleAllSpeech,
     pushTyping,
     upsertSpeech,
@@ -590,8 +636,13 @@ const onRunCancelled: TranscriptEventHandler = (_event, ctx) => {
 }
 
 const onError: TranscriptEventHandler = (event, ctx) => {
-  ctx.settleAllTyping()
-  ctx.settleAllSpeech()
+  if (event.agentId) {
+    ctx.settleAgentTyping(event.agentId, event.operationId)
+    ctx.settleAgentSpeech(event.agentId, event.operationId)
+  } else {
+    ctx.settleAllTyping()
+    ctx.settleAllSpeech()
+  }
   ctx.pushSystem('error', 'error', { error: event.error || '' })
 }
 

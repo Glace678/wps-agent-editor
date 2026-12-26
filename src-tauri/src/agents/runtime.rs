@@ -58,6 +58,12 @@ use events::*;
 const CONTROL_QUEUE_CAPACITY: usize = 128;
 /// Hard per-run byte cap on coalesced `agent-stream` deltas waiting to flush.
 const MAX_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum number of concurrent active Agent runs across all windows.
+const MAX_ACTIVE_RUNS: usize = 8;
+/// Maximum number of distinct enabled Agents allowed in one parallel task.
+pub(super) const MAX_PARALLEL_AGENTS: usize = 16;
+/// Maximum number of parallel peer Agents executing concurrently per run.
+pub(super) const MAX_PARALLEL_CONCURRENCY: usize = 4;
 /// Maximum time `finish_run` waits for the event forwarder to drain queued
 /// frames onto the IPC channel before aborting a wedged forwarder.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -185,6 +191,12 @@ impl AgentRuntime {
             return Err(AppError::new(
                 codes::RUN_ALREADY_ACTIVE,
                 "An Agent run with this id is already active",
+            ));
+        }
+        if runs.len() >= MAX_ACTIVE_RUNS {
+            return Err(AppError::new(
+                codes::SESSION_LIMIT,
+                format!("Maximum of {MAX_ACTIVE_RUNS} concurrent Agent runs reached"),
             ));
         }
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
@@ -424,6 +436,12 @@ impl AgentRuntime {
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
         self.emit_event_for_window(window.label(), event)
+    }
+
+    pub(super) fn set_stream_peer_count(&self, run_id: &str, peer_count: usize) {
+        if let Some(run) = self.active_runs.lock().get(run_id) {
+            run.stream_buffer.set_active_peers(peer_count);
+        }
     }
 
     pub(super) fn emit_event_for_window(
