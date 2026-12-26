@@ -209,42 +209,135 @@ test('prefers-reduced-motion disables object entrance and emphasis filter animat
   const id = (name: string) => page.getByTestId(name)
   await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
 
+  const slideHost = id('presentation-slide-host')
+  const preFullscreenWidth = await slideHost.evaluate((el) => el.clientWidth)
+
   await id('presentation-start-slideshow').click()
   await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(true)
+  await expect(id('presentation-thumbnails')).toHaveCount(0)
 
-  const body = id('presentation-slide-host').locator('[data-presentation-node-id="3"]')
+  // Wait for fullscreen layout and PptxViewer's ResizeObserver rAF repaint to settle
+  // before advancing animations; otherwise a late repaint can detach the slide node
+  // between class assertion and getComputedStyle().
+  await expect.poll(async () => page.evaluate(async (beforeWidth) => {
+    const stage = document.querySelector<HTMLElement>('[data-testid="presentation-stage"]')
+    const host = document.querySelector<HTMLElement>('[data-testid="presentation-slide-host"]')
+    if (!document.fullscreenElement || !stage || !host) return false
+
+    const readState = () => {
+      const stageRect = stage.getBoundingClientRect()
+      const hostRect = host.getBoundingClientRect()
+      const slideEl = host.firstElementChild as HTMLElement | null
+      const slideRect = slideEl?.getBoundingClientRect()
+      const node = host.querySelector<HTMLElement>('[data-presentation-node-id="3"]')
+      return {
+        stageRect,
+        hostRect,
+        hostClientWidth: host.clientWidth,
+        hostClientHeight: host.clientHeight,
+        slideEl,
+        slideRect,
+        node,
+      }
+    }
+
+    const first = readState()
+    if (
+      first.hostRect.width <= 0
+      || first.hostRect.height <= 0
+      || first.hostRect.width > first.stageRect.width + 1
+      || first.hostRect.height > first.stageRect.height + 1
+      || (beforeWidth > 0 && first.stageRect.width > beforeWidth + 20 && first.hostClientWidth <= beforeWidth)
+      || !first.slideEl
+      || !first.slideRect
+      || Math.abs(first.slideRect.width - first.hostRect.width) > 2
+      || !first.node
+      || !first.node.isConnected
+      || !first.node.classList.contains('presentation-animation-target--pending')
+    ) {
+      return false
+    }
+
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    await Promise.resolve()
+
+    const second = readState()
+    return (
+      second.hostClientWidth === first.hostClientWidth
+      && second.hostClientHeight === first.hostClientHeight
+      && second.slideEl === first.slideEl
+      && second.node === first.node
+      && Boolean(second.node?.isConnected)
+      && Boolean(second.node?.classList.contains('presentation-animation-target--pending'))
+    )
+  }, preFullscreenWidth)).toBe(true)
+
+  const body = slideHost.locator('[data-presentation-node-id="3"]')
   await expect(body).toContainText('Animated first body')
   await expect(body).toHaveClass(/presentation-animation-target--pending/)
 
   await page.keyboard.press('ArrowRight')
   await expect(body).toHaveClass(/presentation-animation-target--entrance/)
 
-  const entranceStyles = await body.evaluate((el) => {
-    const style = getComputedStyle(el)
-    return {
-      animationName: style.animationName,
-      filter: style.filter,
-      visibility: style.visibility,
-      opacity: style.opacity,
-    }
+  // Read computed styles atomically on a live, connected node so transient DOM
+  // detachment can never yield empty strings from getComputedStyle().
+  let entranceStyles: {
+    animationName: string
+    filter: string
+    visibility: string
+    opacity: string
+  } | null = null
+  await expect.poll(async () => {
+    entranceStyles = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-testid="presentation-slide-host"] [data-presentation-node-id="3"]',
+      )
+      if (!el || !el.isConnected || !el.classList.contains('presentation-animation-target--entrance')) {
+        return null
+      }
+      const style = getComputedStyle(el)
+      return {
+        animationName: style.animationName,
+        filter: style.filter,
+        visibility: style.visibility,
+        opacity: style.opacity,
+      }
+    })
+    return entranceStyles !== null
+  }).toBe(true)
+  expect(entranceStyles).toEqual({
+    animationName: 'none',
+    filter: 'none',
+    visibility: 'visible',
+    opacity: '1',
   })
-  expect(entranceStyles.animationName).toBe('none')
-  expect(entranceStyles.filter).toBe('none')
-  expect(entranceStyles.visibility).toBe('visible')
-  expect(entranceStyles.opacity).toBe('1')
 
   // Also verify emphasis class has filter and animation disabled under reduced motion.
-  const emphasisStyles = await body.evaluate((el) => {
-    el.classList.remove('presentation-animation-target--entrance')
-    el.classList.add('presentation-animation-target--emphasis')
-    const style = getComputedStyle(el)
-    return {
-      animationName: style.animationName,
-      filter: style.filter,
-      visibility: style.visibility,
-    }
+  let emphasisStyles: {
+    animationName: string
+    filter: string
+    visibility: string
+  } | null = null
+  await expect.poll(async () => {
+    emphasisStyles = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-testid="presentation-slide-host"] [data-presentation-node-id="3"]',
+      )
+      if (!el || !el.isConnected) return null
+      el.classList.remove('presentation-animation-target--entrance')
+      el.classList.add('presentation-animation-target--emphasis')
+      const style = getComputedStyle(el)
+      return {
+        animationName: style.animationName,
+        filter: style.filter,
+        visibility: style.visibility,
+      }
+    })
+    return emphasisStyles !== null
+  }).toBe(true)
+  expect(emphasisStyles).toEqual({
+    animationName: 'none',
+    filter: 'none',
+    visibility: 'visible',
   })
-  expect(emphasisStyles.animationName).toBe('none')
-  expect(emphasisStyles.filter).toBe('none')
-  expect(emphasisStyles.visibility).toBe('visible')
 })
