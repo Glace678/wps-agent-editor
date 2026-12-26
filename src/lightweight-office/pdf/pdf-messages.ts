@@ -30,7 +30,7 @@ export const PDF_BASE_FONTS = [
 
 export const PDF_BASE_FONT = PDF_BASE_FONTS[0]!
 
-export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded'
+export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'noSearchableText'
 type PdfLanguage = 'en' | 'zh' | 'de' | 'es' | 'fr' | 'ja' | 'pt' | 'ru' | 'ar'
 
 export const PDF_MESSAGES = {
@@ -47,6 +47,7 @@ export const PDF_MESSAGES = {
     saveCancelled: 'Save As was cancelled.',
     workerEditsKept: 'The PDF worker is not responding. Your open edits have not been discarded; keep this tab open and try saving again once it responds.',
     workerDegraded: 'The PDF worker stopped responding. Please close and reopen the document.',
+    noSearchableText: 'This PDF has no searchable text layer.',
   },
   zh: {
     encryptedPrompt: '此 PDF 已加密。请输入密码以继续。',
@@ -61,6 +62,7 @@ export const PDF_MESSAGES = {
     saveCancelled: '已取消另存为。',
     workerEditsKept: 'PDF 工作进程暂未响应。当前修改尚未丢弃，请保留此标签页，等待恢复后再次保存。',
     workerDegraded: 'PDF 工作进程已停止响应，请关闭后重新打开该文档。',
+    noSearchableText: '此 PDF 没有可搜索的文本层。',
   },
   de: {
     encryptedPrompt: "Diese PDF ist verschlüsselt. Geben Sie das Passwort ein.",
@@ -75,6 +77,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "„Speichern unter“ wurde abgebrochen.",
     workerEditsKept: "Die PDF-Verarbeitung antwortet nicht. Ihre offenen Änderungen bleiben erhalten. Lassen Sie den Tab offen und versuchen Sie erneut zu speichern, sobald die Verarbeitung fortgesetzt wird.",
     workerDegraded: "Die PDF-Verarbeitung antwortet nicht. Schließen und öffnen Sie das Dokument erneut.",
+    noSearchableText: "Diese PDF enthält keine durchsuchbare Textebene.",
   },
   fr: {
     encryptedPrompt: "Ce PDF est chiffré. Saisissez son mot de passe.",
@@ -89,6 +92,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "L’enregistrement sous un autre nom a été annulé.",
     workerEditsKept: "Le moteur PDF ne répond plus. Vos modifications sont conservées. Gardez cet onglet ouvert et réessayez d’enregistrer dès que le moteur répond.",
     workerDegraded: "Le moteur PDF ne répond plus. Fermez puis rouvrez le document.",
+    noSearchableText: "Ce PDF ne contient aucune couche de texte consultable.",
   },
   es: {
     encryptedPrompt: "Este PDF está cifrado. Introduce su contraseña.",
@@ -103,6 +107,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "Se canceló Guardar como.",
     workerEditsKept: "El motor PDF no responde. Se conservan tus cambios. Mantén abierta esta pestaña e intenta guardarlos cuando vuelva a responder.",
     workerDegraded: "El motor PDF no responde. Cierra el documento y vuelve a abrirlo.",
+    noSearchableText: "Este PDF no tiene una capa de texto buscable.",
   },
   pt: {
     encryptedPrompt: "Este PDF está criptografado. Digite a senha.",
@@ -117,6 +122,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "A operação Salvar como foi cancelada.",
     workerEditsKept: "O mecanismo de PDF não está respondendo. Suas alterações foram preservadas. Mantenha esta aba aberta e tente salvar quando ele voltar a responder.",
     workerDegraded: "O mecanismo de PDF não está respondendo. Feche e abra o documento novamente.",
+    noSearchableText: "Este PDF não possui camada de texto pesquisável.",
   },
   ja: {
     encryptedPrompt: "この PDF は暗号化されています。パスワードを入力してください。",
@@ -131,6 +137,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "名前を付けて保存をキャンセルしました。",
     workerEditsKept: "PDF の処理が応答していません。編集中の内容は破棄されていません。このタブを開いたまま、応答が戻ったらもう一度保存してください。",
     workerDegraded: "PDF の処理が応答していません。文書を閉じて開き直してください。",
+    noSearchableText: "この PDF には検索可能なテキスト層がありません。",
   },
   ru: {
     encryptedPrompt: "Этот PDF зашифрован. Введите пароль.",
@@ -145,6 +152,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "Сохранение под другим именем отменено.",
     workerEditsKept: "Модуль PDF не отвечает. Ваши правки не потеряны. Оставьте вкладку открытой и попробуйте сохранить документ, когда модуль снова ответит.",
     workerDegraded: "Модуль PDF не отвечает. Закройте документ и откройте его снова.",
+    noSearchableText: "В этом PDF нет текстового слоя для поиска.",
   },
   ar: {
     encryptedPrompt: "ملف PDF هذا مشفّر. أدخل كلمة المرور للمتابعة.",
@@ -159,6 +167,7 @@ export const PDF_MESSAGES = {
     saveCancelled: "أُلغيت عملية الحفظ باسم.",
     workerEditsKept: "لا يستجيب محرّك PDF. لم تُفقد تعديلاتك. اترك علامة التبويب مفتوحة وحاول الحفظ مجددًا عندما يستجيب المحرّك.",
     workerDegraded: "لا يستجيب محرّك PDF. أغلق المستند ثم افتحه من جديد.",
+    noSearchableText: "لا يحتوي ملف PDF هذا على طبقة نصية قابلة للبحث.",
   },
 } as const satisfies Record<PdfLanguage, Record<PdfMessageKey, string>>
 

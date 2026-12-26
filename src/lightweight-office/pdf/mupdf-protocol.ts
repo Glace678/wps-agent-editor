@@ -104,6 +104,23 @@ export interface PdfExtractTextOptions {
   search?: string
 }
 
+export interface PdfSearchMatch {
+  pageIndex: number
+  rects: PdfNormalizedRect[]
+}
+
+export interface PdfSearchTextOptions {
+  maxHits?: number
+  epoch?: number
+}
+
+export interface PdfSearchTextResult {
+  query: string
+  matches: PdfSearchMatch[]
+  truncated: boolean
+  hasSelectableText: boolean
+}
+
 export type PdfWorkerRequest =
   | {
       type: 'warmup'
@@ -139,6 +156,20 @@ export type PdfWorkerRequest =
       startPage?: number
       endPage?: number
       search?: string
+    }
+  | {
+      type: 'searchText'
+      requestId: string
+      documentId: string
+      query: string
+      maxHits?: number
+      epoch?: number
+    }
+  | {
+      type: 'cancelSearch'
+      requestId: string
+      documentId: string
+      minEpoch?: number
     }
   | {
       type: 'loadTextLayer'
@@ -358,6 +389,21 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
+    case 'searchText': return record(value)
+      && typeof value.query === 'string'
+      && typeof value.truncated === 'boolean'
+      && typeof value.hasSelectableText === 'boolean'
+      && Array.isArray(value.matches)
+      && value.matches.every((match: unknown) => (
+        record(match)
+        && Number.isInteger(match.pageIndex)
+        && (match.pageIndex as number) >= 0
+        && Array.isArray(match.rects)
+        && match.rects.every((rect: unknown) => (
+          record(rect)
+          && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
+        ))
+      ))
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))
@@ -367,6 +413,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':
+    case 'cancelSearch':
       return false
     default: return isPdfMutationResult(value)
   }

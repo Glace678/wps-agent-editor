@@ -7,6 +7,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
+import { PdfFindBar } from '../components/PdfFindBar'
 import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
@@ -15,7 +16,8 @@ import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSi
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
-import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
+import { computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
+import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
@@ -26,7 +28,7 @@ import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document
 import { usePdfSave } from './use-pdf-save'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
-import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
+import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage } from '../pdf/pdf-image-import'
 
@@ -219,10 +221,22 @@ export function PdfViewer({
   const [canUndoEdit, setCanUndoEdit] = useState(false)
   const [canRedoEdit, setCanRedoEdit] = useState(false)
 
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findSearching, setFindSearching] = useState(false)
+  const [findMatches, setFindMatches] = useState<PdfSearchMatch[]>([])
+  const [findActiveIndex, setFindActiveIndex] = useState(-1)
+  const [findTruncated, setFindTruncated] = useState(false)
+  const [findHasSelectableText, setFindHasSelectableText] = useState(true)
+
   const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const focusPageInputRef = useRef<(() => void) | null>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const findOpenRef = useRef(false)
+  const findEpochRef = useRef(0)
+  const pageBandsRef = useRef<Array<{ top: number; height: number }>>([])
   const clientRef = useRef<MuPdfWorkerClient | null>(null)
 
   const renderEpochRef = useRef(0)
@@ -349,6 +363,7 @@ export function PdfViewer({
   rotationRef.current = rotation
   editModeRef.current = editMode
   currentToolRef.current = currentTool
+  findOpenRef.current = findOpen
 
   const eligibleFontFaces = useMemo(
     () => [...PDF_BASE_FONTS, ...systemFontFaces.filter(isPdfEmbeddableFont)],
@@ -591,6 +606,15 @@ export function PdfViewer({
       rotationRef.current = 0
       setCurrentPage(1)
       currentPageRef.current = 1
+      findEpochRef.current += 1
+      setFindOpen(false)
+      findOpenRef.current = false
+      setFindQuery('')
+      setFindSearching(false)
+      setFindMatches([])
+      setFindActiveIndex(-1)
+      setFindTruncated(false)
+      setFindHasSelectableText(true)
     },
     release() {
       clearRenderedPages()
@@ -681,6 +705,7 @@ export function PdfViewer({
     }
     return bands
   }, [displayWidth, layout, pages, rotation])
+  pageBandsRef.current = pageBands
 
   // Extra px kept above/below the viewport when virtualizing text lines, so
   // fast scroll and drag-select do not empty the layer.
@@ -1558,6 +1583,146 @@ export function PdfViewer({
     pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText
   })
 
+  const findMatchesByPage = useMemo(
+    () => groupPdfMatchesByPage(findMatches),
+    [findMatches],
+  )
+
+  const scrollToSearchMatch = useCallback((match: PdfSearchMatch | undefined) => {
+    const scroller = scrollRef.current
+    if (!match || !scroller) return
+    const pageNumber = match.pageIndex + 1
+    const pageEl = scroller.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
+    const band = pageBandsRef.current[match.pageIndex]
+    const pageTop = pageEl
+      ? pageEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+      : (band?.top ?? 0)
+    const pageHeight = pageEl?.getBoundingClientRect().height || band?.height || 0
+    const targetTop = computeMatchScrollTop(
+      pageTop,
+      pageHeight,
+      match.rects[0],
+      rotationRef.current,
+      scroller.clientHeight,
+    )
+    scroller.scrollTo({ top: targetTop })
+    currentPageRef.current = pageNumber
+    setCurrentPage(pageNumber)
+  }, [])
+
+  const openFind = useCallback(() => {
+    setFindOpen(true)
+    findOpenRef.current = true
+    const input = findInputRef.current
+    if (input) {
+      input.focus()
+      input.select()
+    } else {
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus()
+        findInputRef.current?.select()
+      })
+    }
+  }, [])
+
+  const closeFind = useCallback(() => {
+    findEpochRef.current += 1
+    clientRef.current?.cancelSearch?.()
+    setFindOpen(false)
+    findOpenRef.current = false
+    setFindSearching(false)
+    setFindMatches([])
+    setFindActiveIndex(-1)
+    setFindTruncated(false)
+    setFindHasSelectableText(true)
+  }, [])
+
+  const toggleFind = useCallback(() => {
+    if (findOpenRef.current) closeFind()
+    else openFind()
+  }, [closeFind, openFind])
+
+  const stepSearchMatch = useCallback((delta: 1 | -1) => {
+    if (findMatches.length === 0) return
+    const nextIndex = stepPdfSearchIndex(findActiveIndex, findMatches.length, delta)
+    setFindActiveIndex(nextIndex)
+    scrollToSearchMatch(findMatches[nextIndex])
+  }, [findActiveIndex, findMatches, scrollToSearchMatch])
+
+  useLayoutEffect(() => {
+    if (!findOpen) return
+    findInputRef.current?.focus()
+    findInputRef.current?.select()
+  }, [findOpen])
+
+  useEffect(() => {
+    const client = clientRef.current
+    const trimmed = findQuery.trim()
+    findEpochRef.current += 1
+    const epoch = findEpochRef.current
+
+    if (!findOpen || !trimmed || !client || pages.length === 0) {
+      client?.cancelSearch?.()
+      setFindSearching(false)
+      setFindMatches([])
+      setFindActiveIndex(-1)
+      setFindTruncated(false)
+      setFindHasSelectableText(true)
+      return
+    }
+
+    setFindSearching(true)
+    const timer = window.setTimeout(() => {
+      if (epoch !== findEpochRef.current || clientRef.current !== client) return
+      client.cancelSearch?.({ minEpoch: epoch })
+      void client.searchText(trimmed, { maxHits: DEFAULT_PDF_SEARCH_MAX_HITS, epoch })
+        .then((result) => {
+          if (epoch !== findEpochRef.current || clientRef.current !== client) return
+          const initialIndex = findInitialMatchIndex(result.matches, Math.max(0, currentPageRef.current - 1))
+          setFindMatches(result.matches)
+          setFindActiveIndex(initialIndex)
+          setFindTruncated(result.truncated)
+          setFindHasSelectableText(result.hasSelectableText)
+          setFindSearching(false)
+          if (initialIndex >= 0) {
+            scrollToSearchMatch(result.matches[initialIndex])
+          }
+        })
+        .catch((cause) => {
+          if (cause instanceof MuPdfClientError && cause.code === 'search-cancelled') return
+          if (epoch !== findEpochRef.current || clientRef.current !== client) return
+          setFindSearching(false)
+          console.error('[PdfViewer] searchText failed:', cause)
+        })
+    }, 100)
+
+    return () => {
+      window.clearTimeout(timer)
+      if (clientRef.current === client) {
+        client.cancelSearch?.({ minEpoch: epoch + 1 })
+      }
+    }
+  }, [findOpen, findQuery, pages.length, scrollToSearchMatch])
+
+  const rotateBy = useCallback((degrees: 90 | 270) => {
+    setRotation(value => ((value + degrees) % 360) as PdfRotation)
+  }, [])
+  const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
+  const isFindOpen = useCallback(() => findOpenRef.current, [])
+  usePdfViewShortcuts({
+    rootRef,
+    setLayoutMode,
+    toggleFit,
+    rotateBy,
+    focusPageInput,
+    openFind,
+    isFindOpen,
+    closeFind,
+    zoomInPdf,
+    zoomOutPdf,
+    zoomResetPdf,
+  })
+
   usePdfEditShortcuts({
     rootRef,
     enabled: () => editModeRef.current,
@@ -1576,12 +1741,6 @@ export function PdfViewer({
     blurActiveTextEditor()
     flushBodyDrafts()
   }, [blurActiveTextEditor, discardFreshAnnotations, editMode, flushBodyDrafts, selectPageImage])
-
-  const rotateBy = useCallback((degrees: 90 | 270) => {
-    setRotation(value => ((value + degrees) % 360) as PdfRotation)
-  }, [])
-  const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
-  usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateBy, focusPageInput, zoomInPdf, zoomOutPdf, zoomResetPdf })
 
   const preserveViewForReload = useCallback(() => {
     const scroller = scrollRef.current
@@ -1726,6 +1885,8 @@ export function PdfViewer({
         onDeleteSelection={removeSelectedAnnotation}
         onUndoEdit={undoEdit}
         onRedoEdit={redoEdit}
+        findOpen={findOpen}
+        onToggleFind={toggleFind}
         onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
       />
 
@@ -1752,10 +1913,26 @@ export function PdfViewer({
         </div>
       )}
 
-      <div
-        ref={scrollRef}
-        className="relative min-h-0 flex-1 overflow-auto bg-muted/30 p-4 [scrollbar-gutter:stable]"
-      >
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {findOpen && (
+          <PdfFindBar
+            query={findQuery}
+            searching={findSearching}
+            activeIndex={findActiveIndex}
+            totalMatches={findMatches.length}
+            truncated={findTruncated}
+            hasSelectableText={findHasSelectableText}
+            inputRef={findInputRef}
+            onQueryChange={setFindQuery}
+            onPrevMatch={() => stepSearchMatch(-1)}
+            onNextMatch={() => stepSearchMatch(1)}
+            onClose={closeFind}
+          />
+        )}
+        <div
+          ref={scrollRef}
+          className="relative min-h-0 flex-1 overflow-auto bg-muted/30 p-4 [scrollbar-gutter:stable]"
+        >
         {error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-destructive">
             <p className="font-medium">{t('pdfViewer.cannotLoadPdf')}</p>
@@ -1794,6 +1971,7 @@ export function PdfViewer({
               const isPageMounted = mountedPages.has(pageIndex)
               const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
               const textLayer = textLayersRef.current.get(pageIndex)
+              const pageMatches = isPageMounted ? findMatchesByPage.get(pageIndex) : undefined
               const pageAnnotations = annotations.filter((record) => record.pageIndex === pageIndex)
               // F10: virtualize the transparent text layer's line nodes — a
               // dense page can carry up to MAX_TEXT_LINES_PER_PAGE records.
@@ -1834,6 +2012,15 @@ export function PdfViewer({
                     <div className="flex h-full w-full items-center justify-center text-xs text-muted-foreground">
                       <WaitingText text={t('pdfViewer.renderingPage', { number: pageIndex + 1 })} />
                     </div>
+                  )}
+
+                  {isPageMounted && pageMatches && pageMatches.length > 0 && (
+                    <PdfMatchHighlightLayer
+                      pageIndex={pageIndex}
+                      matches={pageMatches}
+                      activeMatchIndex={findActiveIndex}
+                      rotation={rotation}
+                    />
                   )}
 
                   <div
@@ -1965,6 +2152,7 @@ export function PdfViewer({
             })}
           </div>
         )}
+        </div>
       </div>
     </div>
   )

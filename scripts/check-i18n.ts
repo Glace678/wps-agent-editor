@@ -276,7 +276,8 @@ const englishKeys = [...english.keys()].sort()
 // 888 -> 889: surface state-recovery notices to the desktop shell.
 // 889 -> 890: register `errors.conversion-failed` in codes::ALL and all 9 locales.
 // 890 -> 896: agentUi prompt-cache badge/details/session tooltip & code-copy strings.
-assert(englishKeys.length === 896, `Expected 896 translation keys, received ${englishKeys.length}.`)
+// 896 -> 904: pdfViewer find bar labels, tooltips, and scanned-PDF notice.
+assert(englishKeys.length === 904, `Expected 904 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

@@ -20,6 +20,7 @@ import {
   RectangleVertical,
   RotateCcw,
   RotateCw,
+  Search,
   Trash2,
   Type,
   Underline,
@@ -82,6 +83,8 @@ interface PdfToolbarProps {
   onDeleteSelection?: () => void
   onUndoEdit: () => void
   onRedoEdit: () => void
+  findOpen?: boolean
+  onToggleFind?: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
   onRegisterFocusPageInput?: (focus: (() => void) | null) => void
 }
@@ -301,6 +304,8 @@ export function PdfToolbar({
   onDeleteSelection,
   onUndoEdit,
   onRedoEdit,
+  findOpen,
+  onToggleFind,
   onRegisterFocusPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
@@ -849,6 +854,22 @@ export function PdfToolbar({
           >
             <Columns2 className={ICON} />
           </ToolButton>
+
+          {onToggleFind && (
+            <>
+              <Divider />
+              <ToolButton
+                name={t('pdfViewer.toolbarFind')}
+                shortcut="Ctrl+F"
+                description={t('pdfViewer.toolbarFindDesc')}
+                pressed={findOpen}
+                testId="pdf-find-button"
+                onClick={onToggleFind}
+              >
+                <Search className={ICON} />
+              </ToolButton>
+            </>
+          )}
           </div>
         </div>
       </div>
