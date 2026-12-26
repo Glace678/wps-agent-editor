@@ -91,6 +91,19 @@ const addressToCellRange = (ref: string): { row: number[]; column: number[] }[] 
     }))
 }
 
+const TOP10_CONDITION_NAMES = new Set([
+  'top10',
+  'top10_percent',
+  'last10',
+  'last10_percent',
+])
+
+function normalizeTop10Rank(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(parsed) || parsed < 1) return 10
+  return Math.trunc(parsed)
+}
+
 /** F2: map common ExcelJS conditional formats to Fortune rules. */
 export function collectFortuneConditionalFormats(
   worksheet: ExcelJS.Worksheet,
@@ -111,6 +124,11 @@ export function collectFortuneConditionalFormats(
         operator?: string
         formulae?: unknown[]
         text?: string
+        rank?: number
+        percent?: boolean
+        bottom?: boolean
+        aboveAverage?: boolean
+        above?: boolean
         style?: DxfStyleShape
         color?: ExtendedExcelColor | Array<ExtendedExcelColor>
         cfvo?: Array<{ type?: string; value?: number }>
@@ -156,11 +174,34 @@ export function collectFortuneConditionalFormats(
           cellrange,
           format: toFortuneCfFormat(r.style, themeColors),
         })
-      } else if (r.type === 'duplicateValues') {
+      } else if (r.type === 'duplicateValues' || r.type === 'uniqueValues') {
         result.push({
           type: 'default',
           conditionName: 'duplicateValue',
-          conditionValue: ['0'],
+          conditionValue: [r.type === 'uniqueValues' ? '1' : '0'],
+          cellrange,
+          format: toFortuneCfFormat(r.style, themeColors),
+        })
+      } else if (r.type === 'top10') {
+        const isBottom = Boolean(r.bottom)
+        const isPercent = Boolean(r.percent)
+        const conditionName = isBottom
+          ? (isPercent ? 'last10_percent' : 'last10')
+          : (isPercent ? 'top10_percent' : 'top10')
+        result.push({
+          type: 'default',
+          conditionName,
+          conditionValue: [String(normalizeTop10Rank(r.rank))],
+          cellrange,
+          format: toFortuneCfFormat(r.style, themeColors),
+        })
+      } else if (r.type === 'aboveAverage') {
+        const isBelow = r.aboveAverage === false || r.above === false
+        const conditionName = isBelow ? 'belowAverage' : 'aboveAverage'
+        result.push({
+          type: 'default',
+          conditionName,
+          conditionValue: [conditionName],
           cellrange,
           format: toFortuneCfFormat(r.style, themeColors),
         })
@@ -182,7 +223,7 @@ export function collectFortuneConditionalFormats(
           format: [hexToRgbCss(barColor)],
         })
       }
-      // top10, aboveAverage, iconSet, timePeriod are not mapped on import.
+      // iconSet and timePeriod are not mapped on import.
     }
   }
   return result.length > 0 ? result : undefined
@@ -323,11 +364,28 @@ export function applyFortuneConditionalFormats(
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
       } else if (conditionName === 'duplicateValue') {
+        const isUnique = String(entry.conditionValue?.[0] ?? '') === '1'
         rule = {
-          type: 'duplicateValues',
+          type: isUnique ? 'uniqueValues' : 'duplicateValues',
           priority,
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
+      } else if (TOP10_CONDITION_NAMES.has(conditionName)) {
+        rule = {
+          type: 'top10',
+          priority,
+          rank: normalizeTop10Rank(entry.conditionValue?.[0]),
+          percent: conditionName === 'top10_percent' || conditionName === 'last10_percent',
+          bottom: conditionName === 'last10' || conditionName === 'last10_percent',
+          style,
+        }
+      } else if (conditionName === 'aboveAverage' || conditionName === 'belowAverage') {
+        rule = {
+          type: 'aboveAverage',
+          priority,
+          aboveAverage: conditionName === 'aboveAverage',
+          style,
+        }
       } else if (conditionName === 'formula') {
         rule = {
           type: 'expression',
@@ -358,27 +416,37 @@ type ExcelJsRuntimeCfEntry = {
 }
 
 /**
- * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` rules in `prepare()`
- * and writes `<conditionalFormatting sqref="..."/>`, but omits `duplicateValues`
- * from `CfRuleXform.render()`. Patch those empty elements when present so
- * exported workbooks serialize valid OOXML `<cfRule type="duplicateValues"/>`.
+ * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` and `uniqueValues`
+ * rules in `prepare()` and writes `<conditionalFormatting sqref="..."/>`, but
+ * omits both rule types from `CfRuleXform.render()`. Patch those empty
+ * elements when present so exported workbooks serialize valid OOXML
+ * `<cfRule type="duplicateValues|uniqueValues"/>`.
  */
 export async function patchDuplicateValueRulesInXlsxBuffer(
   workbook: ExcelJS.Workbook,
   buffer: ArrayBuffer,
 ): Promise<ArrayBuffer> {
-  const pendingBySheetPath = new Map<string, Array<{ ref: string; priority: number; dxfId?: number }>>()
+  const pendingBySheetPath = new Map<
+    string,
+    Array<{ type: 'duplicateValues' | 'uniqueValues'; ref: string; priority: number; dxfId?: number }>
+  >()
   for (const worksheet of workbook.worksheets) {
     const entries = (worksheet as unknown as {
       conditionalFormattings?: ExcelJsRuntimeCfEntry[]
     }).conditionalFormattings
     if (!entries || entries.length === 0) continue
-    const dupRules: Array<{ ref: string; priority: number; dxfId?: number }> = []
+    const dupRules: Array<{
+      type: 'duplicateValues' | 'uniqueValues'
+      ref: string
+      priority: number
+      dxfId?: number
+    }> = []
     for (const entry of entries) {
       if (!entry.ref || !entry.rules) continue
       for (const rule of entry.rules) {
-        if (rule.type !== 'duplicateValues') continue
+        if (rule.type !== 'duplicateValues' && rule.type !== 'uniqueValues') continue
         dupRules.push({
+          type: rule.type,
           ref: entry.ref,
           priority: typeof rule.priority === 'number' ? rule.priority : 1,
           dxfId: typeof rule.dxfId === 'number' ? rule.dxfId : undefined,
@@ -402,7 +470,7 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
     for (const rule of dupRules) {
       const dxfAttr = rule.dxfId !== undefined ? ` dxfId="${rule.dxfId}"` : ''
       const emptyTag = `<conditionalFormatting sqref="${rule.ref}"/>`
-      const fullTag = `<conditionalFormatting sqref="${rule.ref}"><cfRule type="duplicateValues"${dxfAttr} priority="${rule.priority}"/></conditionalFormatting>`
+      const fullTag = `<conditionalFormatting sqref="${rule.ref}"><cfRule type="${rule.type}"${dxfAttr} priority="${rule.priority}"/></conditionalFormatting>`
       if (xml.includes(emptyTag)) {
         xml = xml.replace(emptyTag, fullTag)
         sheetModified = true
