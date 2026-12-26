@@ -31,8 +31,9 @@ use tauri::{Emitter, Manager};
 
 /// Process exit codes (review report N5). `EXIT_HEALTH_ROLLBACK` (72) is
 /// produced by update_health / smoke flows and lives next to them; this shard
-/// only owns the guardian failure path below.
+/// only owns the guardian and PDF worker failure paths below.
 const EXIT_UPDATER_GUARDIAN_FAILED: i32 = 71;
+const EXIT_PDF_WORKER_FAILED: i32 = 73;
 
 pub fn run() {
     match update_health::run_guardian_from_process() {
@@ -41,6 +42,15 @@ pub fn run() {
         Err(error) => {
             eprintln!("Updater health guardian failed: {error}");
             std::process::exit(EXIT_UPDATER_GUARDIAN_FAILED);
+        }
+    }
+
+    match agents::runtime::run_pdf_worker_from_process() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(EXIT_PDF_WORKER_FAILED);
         }
     }
 
