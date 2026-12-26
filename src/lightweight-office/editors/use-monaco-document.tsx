@@ -211,7 +211,165 @@ function rememberViewState(filePath: string, state: monaco.editor.ICodeEditorVie
   }
 }
 
-interface MonacoDocumentOptions {
+export interface MonacoDocumentActionHandlers {
+  saveCurrentRef: React.MutableRefObject<() => Promise<void>>
+  onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
+  onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>
+  onShellCloseTabRef: React.MutableRefObject<(() => void) | undefined>
+  executeCommandRef: React.MutableRefObject<(command: CodeCommand) => Promise<void>>
+  toggleDebugRef: React.MutableRefObject<() => void>
+  stopDebugRef: React.MutableRefObject<() => Promise<void>>
+  restartDebugRef: React.MutableRefObject<() => Promise<void>>
+  debugCommandRef: React.MutableRefObject<(command: DebugCommand) => void>
+}
+
+export function registerMonacoDocumentActions(
+  editor: Pick<monaco.editor.IStandaloneCodeEditor, 'addAction'>,
+  {
+    saveCurrentRef,
+    onShellNextTabRef,
+    onShellPreviousTabRef,
+    onShellCloseTabRef,
+    executeCommandRef,
+    toggleDebugRef,
+    stopDebugRef,
+    restartDebugRef,
+    debugCommandRef,
+  }: MonacoDocumentActionHandlers,
+): monaco.IDisposable[] {
+  const descriptors: monaco.editor.IActionDescriptor[] = [
+    {
+      id: 'office-agentic.code.save',
+      label: 'Save File',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+      run: () => {
+        void saveCurrentRef.current().catch((error: unknown) => {
+          console.error('[CodeEditor] Save failed:', error)
+        })
+      },
+    },
+    {
+      id: 'office-agentic.code.next-tab',
+      label: 'Next Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Tab],
+      run: () => { onShellNextTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.previous-tab',
+      label: 'Previous Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Tab],
+      run: () => { onShellPreviousTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.close-tab',
+      label: 'Close Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW],
+      run: () => { onShellCloseTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.run',
+      label: 'Run Code',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyN],
+      run: () => { void executeCommandRef.current('run') },
+    },
+    {
+      id: 'office-agentic.code.definition',
+      label: 'Go to Definition',
+      keybindings: [monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('definition') },
+    },
+    {
+      id: 'office-agentic.code.implementation',
+      label: 'Go to Implementation',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('implementation') },
+    },
+    {
+      id: 'office-agentic.code.references',
+      label: 'Peek References',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('references') },
+    },
+    {
+      id: 'office-agentic.code.all-references',
+      label: 'Find All References',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('all-references') },
+    },
+    {
+      id: 'office-agentic.code.call-hierarchy',
+      label: 'Show Call Hierarchy',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyH],
+      run: () => { void executeCommandRef.current('call-hierarchy') },
+    },
+    {
+      id: 'office-agentic.code.inline-chat',
+      label: 'Open Inline Chat',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI],
+      run: () => { void executeCommandRef.current('inline-chat') },
+    },
+    {
+      id: 'office-agentic.code.rename',
+      label: 'Rename Symbol',
+      keybindings: [monaco.KeyCode.F2],
+      run: () => { void executeCommandRef.current('rename') },
+    },
+    {
+      id: 'office-agentic.code.change-all',
+      label: 'Change All Occurrences',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.F2],
+      run: () => { void executeCommandRef.current('change-all') },
+    },
+    {
+      id: 'office-agentic.code.refactor',
+      label: 'Refactor',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyR],
+      run: () => { void executeCommandRef.current('refactor') },
+    },
+    {
+      id: 'office-agentic.code.debug-toggle',
+      label: 'Start or Continue Debugging',
+      keybindings: [monaco.KeyCode.F5],
+      run: () => { toggleDebugRef.current() },
+    },
+    {
+      id: 'office-agentic.code.debug-stop',
+      label: 'Stop Debugging',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F5],
+      run: () => { void stopDebugRef.current() },
+    },
+    {
+      id: 'office-agentic.code.debug-step-over',
+      label: 'Step Over',
+      keybindings: [monaco.KeyCode.F10],
+      run: () => { debugCommandRef.current('step-over') },
+    },
+    {
+      id: 'office-agentic.code.debug-step-into',
+      label: 'Step Into',
+      keybindings: [monaco.KeyCode.F11],
+      run: () => { debugCommandRef.current('step-into') },
+    },
+    {
+      id: 'office-agentic.code.debug-step-out',
+      label: 'Step Out',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F11],
+      run: () => { debugCommandRef.current('step-out') },
+    },
+    {
+      id: 'office-agentic.code.debug-restart',
+      label: 'Restart Debugging',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F5],
+      run: () => {
+        void restartDebugRef.current()
+      },
+    },
+  ]
+
+  return descriptors.map((descriptor) => editor.addAction(descriptor))
+}
+
+interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   editorHostRef: React.RefObject<HTMLDivElement>
   language: CodeLanguageDefinition|null
   unmountedRef: React.MutableRefObject<boolean>
@@ -225,15 +383,6 @@ interface MonacoDocumentOptions {
   setCursor: React.Dispatch<React.SetStateAction<{ line: number; column: number; }>>
   setContextMenu: React.Dispatch<React.SetStateAction<{ x: number; y: number; } | null>>
   debuggable: boolean
-  saveCurrentRef: React.MutableRefObject<() => Promise<void>>
-  onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
-  onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>
-  onShellCloseTabRef: React.MutableRefObject<(() => void) | undefined>
-  executeCommandRef: React.MutableRefObject<(command: CodeCommand) => Promise<void>>
-  toggleDebugRef: React.MutableRefObject<() => void>
-  stopDebugRef: React.MutableRefObject<() => Promise<void>>
-  restartDebugRef: React.MutableRefObject<() => Promise<void>>
-  debugCommandRef: React.MutableRefObject<(command: DebugCommand) => void>
   onReadyRef: React.MutableRefObject<() => void>
   changeFontSize: (delta: number) => void
 }
@@ -440,32 +589,19 @@ export function useMonacoDocument({
           }),
         )
 
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-          void saveCurrentRef.current().catch((error: unknown) => {
-            console.error('[CodeEditor] Save failed:', error)
-          })
-        })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Tab, () => onShellNextTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Tab, () => onShellPreviousTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => onShellCloseTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyN, () => { void executeCommandRef.current('run') })
-        editor.addCommand(monaco.KeyCode.F12, () => { void executeCommandRef.current('definition') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12, () => { void executeCommandRef.current('implementation') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F12, () => { void executeCommandRef.current('references') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.F12, () => { void executeCommandRef.current('all-references') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyH, () => { void executeCommandRef.current('call-hierarchy') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, () => { void executeCommandRef.current('inline-chat') })
-        editor.addCommand(monaco.KeyCode.F2, () => { void executeCommandRef.current('rename') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F2, () => { void executeCommandRef.current('change-all') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyR, () => { void executeCommandRef.current('refactor') })
-        editor.addCommand(monaco.KeyCode.F5, () => { toggleDebugRef.current() })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F5, () => { void stopDebugRef.current() })
-        editor.addCommand(monaco.KeyCode.F10, () => { debugCommandRef.current('step-over') })
-        editor.addCommand(monaco.KeyCode.F11, () => { debugCommandRef.current('step-into') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F11, () => { debugCommandRef.current('step-out') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F5, () => {
-          void restartDebugRef.current()
-        })
+        disposables.push(
+          ...registerMonacoDocumentActions(editor, {
+            saveCurrentRef,
+            onShellNextTabRef,
+            onShellPreviousTabRef,
+            onShellCloseTabRef,
+            executeCommandRef,
+            toggleDebugRef,
+            stopDebugRef,
+            restartDebugRef,
+            debugCommandRef,
+          }),
+        )
 
         setLoadState('ready')
         onReadyRef.current()

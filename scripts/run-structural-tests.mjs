@@ -56,6 +56,7 @@ export const STRUCTURAL_TESTS = [
   'test-grants-and-path.ts',
   'test-memory-tier-caches-and-observers.ts',
   'test-modal-dialog-focus.mjs',
+  'test-monaco-action-disposal.ts',
   'test-monaco-workers-and-text-history.ts',
   'test-notepad-format-menu-compact.mjs',
   'test-notepad-menubar.mjs',
