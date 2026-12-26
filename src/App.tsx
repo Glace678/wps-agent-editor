@@ -59,6 +59,8 @@ function runZoomMenuAction(action: ZoomMenuAction): void {
 
 export default function App() {
   const setRecentFiles = useFileStore((state) => state.setRecentFiles)
+  const saveWarning = useEditorStore((state) => state.saveWarning)
+  const setSaveWarning = useEditorStore((state) => state.setSaveWarning)
   const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
   useAgentBridge()
@@ -356,22 +358,47 @@ export default function App() {
   return (
     <>
       <AppLayout />
-      {recoveryNotices.length > 0 && (
-        <div
-          className="fixed right-4 top-12 z-[12000] flex max-w-md items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
-          role="status"
-          data-testid="recovery-notice"
-        >
-          <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
-          <button
-            type="button"
-            className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
-            onClick={() => setRecoveryNotices([])}
-            aria-label={t('appShell.close')}
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+      {(recoveryNotices.length > 0 || saveWarning) && (
+        <div className="fixed right-4 top-12 z-[12000] flex max-w-md flex-col gap-2">
+          {recoveryNotices.length > 0 && (
+            <div
+              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              role="status"
+              data-testid="recovery-notice"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
+              <button
+                type="button"
+                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                onClick={() => setRecoveryNotices([])}
+                aria-label={t('appShell.close')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {saveWarning && (
+            <div
+              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              role="status"
+              data-testid="save-history-warning"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1">
+                <p>{t('appShell.saveHistoryWarning')}</p>
+                <p className="mt-0.5 break-words text-xs text-muted-foreground">{saveWarning}</p>
+              </div>
+              <button
+                type="button"
+                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                onClick={() => setSaveWarning(null)}
+                aria-label={t('appShell.close')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
     </>

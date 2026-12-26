@@ -198,14 +198,19 @@ export interface SystemFontFace {
   outlineEmbeddingAllowed: boolean
 }
 
+export interface SaveDocumentResult {
+  success: boolean
+  historyWarning?: string
+}
+
 export interface DocumentsApi {
   readFile: (filePath: string) => Promise<Uint8Array>
   prepareWord: (filePath: string) => Promise<PreparedWordDocument>
   preparePresentation: (filePath: string) => Promise<PreparedPresentationDocument>
   prepareSpreadsheet: (filePath: string) => Promise<Uint8Array>
-  saveBinary: (filePath: string, data: BinaryLike) => Promise<{ success: boolean }>
+  saveBinary: (filePath: string, data: BinaryLike) => Promise<SaveDocumentResult>
   editPresentation: (request: PresentationEditRequest) => Promise<PresentationEditResult>
-  saveText: (filePath: string, text: string, encoding: string) => Promise<{ success: boolean }>
+  saveText: (filePath: string, text: string, encoding: string) => Promise<SaveDocumentResult>
   listFonts: (language?: LanguageCode) => Promise<SystemFontFace[]>
   readFont: (fontId: string) => Promise<Uint8Array>
   copyImageToClipboard: (dataUrl: string) => Promise<{

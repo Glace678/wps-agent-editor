@@ -42,6 +42,7 @@ export const ar = {
   },
   appShell: {
     recoveryNotice: 'تم استرداد أو عزل {count} من عناصر البيانات المحلية. تم الاحتفاظ بالملفات الأصلية التالفة.',
+    saveHistoryWarning: 'تم حفظ المستند، ولكن تعذر تسجيل سجل الإصدارات المحلي.',
     noFile: 'لا يوجد ملف مفتوح',
     switchLightTheme: 'التبديل إلى السمة الفاتحة',
     switchDarkTheme: 'التبديل إلى السمة الداكنة',

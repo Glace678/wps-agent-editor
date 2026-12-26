@@ -6,6 +6,7 @@ import { subscribeDesktopEvent } from '../src/platform/subscription'
 import { configureTauriBindings, desktopTransport } from '../src/platform/transport'
 import { useAgentStore } from '../src/stores/agent.store'
 import { handleDebugEvent, useDebugStore } from '../src/stores/debug.store'
+import { useEditorStore } from '../src/stores/editor.store'
 import type { DesktopChannel, InvokeBody } from '../src/types/desktop-api'
 
 let nextChannelId = 0
@@ -863,7 +864,80 @@ async function main(): Promise<void> {
   agent.settleStreamingMessages(null, 'error')
   assert.equal(useAgentStore.getState().messages.peer[2]?.streamingRunId, undefined)
 
+async function testSaveHistoryWarningContract(): Promise<void> {
+  let textSaveCount = 0
+  let binarySaveCount = 0
+
+  configureTauriBindings({
+    channel: MockChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string): Promise<T> => {
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/warning-doc.txt', grantId: 'warning-doc-grant' }],
+          activeFile: '/mock/warning-doc.txt',
+        } as T
+      }
+      if (command === 'documents_save_text') {
+        textSaveCount += 1
+        if (textSaveCount === 1) {
+          return {
+            success: true,
+            historyWarning: 'Local version history could not be saved: Permission denied',
+          } as T
+        }
+        return { success: true } as T
+      }
+      if (command === 'documents_save_binary') {
+        binarySaveCount += 1
+        if (binarySaveCount === 1) {
+          return {
+            success: true,
+            historyWarning: 'Local version history index was recovered: invalid json',
+          } as T
+        }
+        return null as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  await desktopApi.files.loadSession()
+
+  const degradedText = await desktopApi.documents.saveText('/mock/warning-doc.txt', 'hello', 'utf-8')
+  assert.deepEqual(degradedText, {
+    success: true,
+    historyWarning: 'Local version history could not be saved: Permission denied',
+  })
+  assert.equal(
+    useEditorStore.getState().saveWarning,
+    'Local version history could not be saved: Permission denied',
+  )
+
+  const cleanText = await desktopApi.documents.saveText('/mock/warning-doc.txt', 'hello 2', 'utf-8')
+  assert.deepEqual(cleanText, { success: true })
+  assert.equal(useEditorStore.getState().saveWarning, null)
+
+  const degradedBinary = await desktopApi.documents.saveBinary('/mock/warning-doc.txt', new Uint8Array([1, 2, 3]))
+  assert.deepEqual(degradedBinary, {
+    success: true,
+    historyWarning: 'Local version history index was recovered: invalid json',
+  })
+  assert.equal(
+    useEditorStore.getState().saveWarning,
+    'Local version history index was recovered: invalid json',
+  )
+
+  const legacyNullBinary = await desktopApi.documents.saveBinary('/mock/warning-doc.txt', new Uint8Array([4, 5, 6]))
+  assert.deepEqual(legacyNullBinary, { success: true })
+  assert.equal(useEditorStore.getState().saveWarning, null)
+}
+
   await verifyWindowScopedTransportListen()
+  await testSaveHistoryWarningContract()
   console.log('Desktop Channel lifecycle checks passed')
 }
 

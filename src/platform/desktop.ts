@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -21,6 +21,7 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveDocumentResult,
   SystemFontFace,
   TerminalEvent,
 } from '@/types/desktop-api'
@@ -493,7 +494,33 @@ function preparedPresentation(
   }
 }
 
-async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]) {
+type SaveHistoryWarningListener = (warning: string | null) => void
+const saveHistoryWarningListeners = new Set<SaveHistoryWarningListener>()
+
+export function subscribeSaveHistoryWarning(listener: SaveHistoryWarningListener): () => void {
+  saveHistoryWarningListeners.add(listener)
+  return () => {
+    saveHistoryWarningListeners.delete(listener)
+  }
+}
+
+function reportSaveHistoryWarning(warning: string | null): void {
+  for (const listener of saveHistoryWarningListeners) {
+    try {
+      listener(warning)
+    } catch (error) {
+      console.warn('[documents] Save warning listener threw:', error)
+    }
+  }
+}
+
+function extractHistoryWarning(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.historyWarning !== 'string') return undefined
+  const trimmed = value.historyWarning.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]): Promise<SaveDocumentResult> {
   const bytes = toUint8Array(data)
   const grantId = getFileGrantId(filePath)
   if (!grantId) {
@@ -504,8 +531,16 @@ async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveB
     })
   }
   const headers: Record<string, string> = { 'x-wae-grant-id': grantId }
-  await desktopTransport.invoke<void>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
-  return { success: true }
+  const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
+  if (value !== null && value !== undefined) {
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.saveBinary returned invalid data', details: value })
+    }
+  }
+  const success = isRecord(value) && typeof value.success === 'boolean' ? value.success : true
+  const historyWarning = extractHistoryWarning(value)
+  reportSaveHistoryWarning(historyWarning ?? null)
+  return historyWarning ? { success, historyWarning } : { success }
 }
 
 function pngDataUrlBytes(dataUrl: string): Uint8Array {
@@ -576,11 +611,13 @@ const documents: DocumentsApi = {
       DESKTOP_COMMANDS.documents.saveText,
       { ...accessArgs(filePath), text, encoding },
     )
-    // Backend resolves to `{ success: true }` (commands/documents.rs).
+    // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.saveText returned invalid data', details: value })
     }
-    return { success: value.success }
+    const historyWarning = extractHistoryWarning(value)
+    reportSaveHistoryWarning(historyWarning ?? null)
+    return historyWarning ? { success: value.success, historyWarning } : { success: value.success }
   },
   async listFonts(language) {
     const value = await invokeDesktop<unknown>(

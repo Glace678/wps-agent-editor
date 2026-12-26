@@ -42,6 +42,7 @@ export const pt = {
   },
   appShell: {
     recoveryNotice: 'Foram recuperados ou isolados {count} itens de dados locais. Os originais danificados foram preservados.',
+    saveHistoryWarning: 'Documento salvo, mas não foi possível registrar o histórico local de versões.',
     noFile: 'Nenhum arquivo aberto',
     switchLightTheme: 'Alternar para o tema claro',
     switchDarkTheme: 'Alternar para o tema escuro',
