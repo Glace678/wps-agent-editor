@@ -4,8 +4,8 @@ import { destroyObject } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeRect } from './mupdf-geometry'
-import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
-import { applyTextAppearance } from './mupdf-appearance'
+import { findEditableAnnotation } from './mupdf-annotations'
+import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect } from './mupdf-appearance'
 
 export function withOperation(
   state: OpenDocumentState,
@@ -47,12 +47,7 @@ export function createImageAnnotation(
       const annotation = page.createAnnotation('Stamp')
       try {
         annotation.setName(`WAE:${record.id}`)
-        annotation.setRect(denormalizeRect(page, record.rect))
-        annotation.setStampImage(image)
-        annotation.setFlags(annotation.getFlags() | mupdf.PDFAnnotation.IS_PRINT)
-        annotation.setModificationDate(new Date())
-        annotation.update()
-        writeMetadata(state, annotation, record)
+        applyStampAppearance(state, page, annotation, record, image)
       } finally {
         destroyObject(annotation)
       }
@@ -74,10 +69,7 @@ export function updateAnnotationGeometry(
     if (record.type === 'text') {
       applyTextAppearance(state, located.page, located.annotation, record)
     } else {
-      located.annotation.setRect(denormalizeRect(located.page, record.rect))
-      located.annotation.setModificationDate(new Date())
-      located.annotation.update()
-      writeMetadata(state, located.annotation, record)
+      updateStampAppearanceRect(state, located.page, located.annotation, record)
     }
   } finally {
     destroyObject(located.annotation)

@@ -1,4 +1,4 @@
-import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAuxFontPayload, PdfFontDescriptor, PdfImageAnnotationRecord, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { PDF_TEXT_WRAP_TOLERANCE } from './pdf-text-paragraphs'
 import { BUILTIN_PDF_FONTS, MAX_FONT_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
@@ -156,6 +156,25 @@ function wrapText(
     lines.push(line)
   }
   return lines
+}
+
+function getPageRotation(page: InstanceType<typeof mupdf.PDFPage>): number {
+  return withPdfHandles((own) => {
+    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
+    const rawRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+    return ((rawRotate % 360) + 360) % 360
+  })
+}
+
+function buildAppearanceMatrix(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  rect: [number, number, number, number],
+): [number, number, number, number, number, number] {
+  const rotation = getPageRotation(page)
+  const translateMatrix = mupdf.Matrix.translate(rect[0], rect[1])
+  return rotation !== 0
+    ? mupdf.Matrix.concat(mupdf.Matrix.rotate(rotation), translateMatrix)
+    : translateMatrix
 }
 
 export function applyTextAppearance(
@@ -445,17 +464,91 @@ export function applyTextAppearance(
     annotation.setModificationDate(new Date())
     annotation.update()
     writeMetadata(state, annotation, storedRecord)
-    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
-    const rawRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
-    const translateMatrix = mupdf.Matrix.translate(rect[0], rect[1])
-    const appearanceMatrix = rawRotate % 360 !== 0
-      ? mupdf.Matrix.concat(mupdf.Matrix.rotate(rawRotate), translateMatrix)
-      : translateMatrix
     annotation.setAppearanceFromDisplayList(
       null,
       null,
-      appearanceMatrix,
+      buildAppearanceMatrix(page, rect),
       displayList,
     )
+  })
+}
+
+export function applyStampAppearance(
+  state: OpenDocumentState,
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfImageAnnotationRecord,
+  image: InstanceType<typeof mupdf.Image>,
+): void {
+  const rect = denormalizeRect(page, record.rect)
+  const width = Math.max(1, rect[2] - rect[0])
+  const height = Math.max(1, rect[3] - rect[1])
+  const storedRecord: PdfImageAnnotationRecord = { ...record, rect: normalizeRect(page, rect) }
+  withPdfHandles((own) => {
+    const displayList = own(new mupdf.DisplayList([0, 0, width, height]))
+    const device = own(new mupdf.DisplayListDevice(displayList))
+    device.fillImage(image, mupdf.Matrix.scale(width, height), 1)
+    device.close()
+    annotation.setRect(rect)
+    annotation.setFlags(annotation.getFlags() | mupdf.PDFAnnotation.IS_PRINT)
+    annotation.setModificationDate(new Date())
+    writeMetadata(state, annotation, storedRecord)
+    annotation.setAppearanceFromDisplayList(
+      null,
+      null,
+      buildAppearanceMatrix(page, rect),
+      displayList,
+    )
+  })
+}
+
+export function updateStampAppearanceRect(
+  state: OpenDocumentState,
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfImageAnnotationRecord,
+): void {
+  const rect = denormalizeRect(page, record.rect)
+  const storedRecord: PdfImageAnnotationRecord = { ...record, rect: normalizeRect(page, rect) }
+  withPdfHandles((own) => {
+    const annotObj = own(annotation.getObject())
+    const ap = own(annotObj.get('AP'))
+    const normal = ap.isDictionary() ? own(ap.get('N')) : null
+    let bbox: [number, number, number, number] | null = null
+    let resources: InstanceType<typeof mupdf.PDFObject> | null = null
+    let streamBuf: InstanceType<typeof mupdf.Buffer> | null = null
+    if (normal && normal.isStream()) {
+      const bboxObj = own(normal.get('BBox'))
+      const resObj = own(normal.get('Resources'))
+      if (bboxObj.isArray() && bboxObj.length === 4 && resObj.isDictionary()) {
+        const coords: number[] = []
+        for (let i = 0; i < 4; i += 1) {
+          const item = own(bboxObj.get(i))
+          if (!item.isNumber()) break
+          coords.push(item.asNumber())
+        }
+        if (coords.length === 4) {
+          bbox = [coords[0], coords[1], coords[2], coords[3]]
+          resources = resObj
+          streamBuf = own(normal.readStream())
+        }
+      }
+    }
+
+    annotation.setRect(rect)
+    annotation.setModificationDate(new Date())
+    if (bbox && resources && streamBuf) {
+      annotation.setAppearance(
+        null,
+        null,
+        buildAppearanceMatrix(page, rect),
+        bbox,
+        resources,
+        streamBuf,
+      )
+    } else {
+      annotation.update()
+    }
+    writeMetadata(state, annotation, storedRecord)
   })
 }
