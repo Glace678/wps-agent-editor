@@ -238,7 +238,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '转到',
     labelEn: 'Go to',
     category: 'edit',
-    contexts: ['all'],
+    contexts: ['text'],
   },
 
   // ── Format (Office common; primarily Word/text) ───────────────────
@@ -301,38 +301,38 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
   {
     id: 'format.alignLeft',
     actionId: 'alignLeft',
-    defaultChord: 'Ctrl+L',
+    defaultChord: 'Ctrl+Shift+L',
     label: '左对齐',
     labelEn: 'Align left',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.alignCenter',
     actionId: 'alignCenter',
-    defaultChord: 'Ctrl+E',
+    defaultChord: 'Ctrl+Shift+E',
     label: '居中',
     labelEn: 'Align center',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.alignRight',
     actionId: 'alignRight',
-    defaultChord: 'Ctrl+R',
+    defaultChord: 'Ctrl+Shift+R',
     label: '右对齐',
     labelEn: 'Align right',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.alignJustify',
     actionId: 'alignJustify',
-    defaultChord: 'Ctrl+J',
+    defaultChord: 'Ctrl+Shift+J',
     label: '两端对齐',
     labelEn: 'Justify',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.increaseFont',
@@ -341,7 +341,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '增大字号',
     labelEn: 'Increase font size',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.decreaseFont',
@@ -350,7 +350,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '减小字号',
     labelEn: 'Decrease font size',
     category: 'format',
-    contexts: ['word', 'text'],
+    contexts: ['word'],
   },
   {
     id: 'format.fontDialog',
@@ -359,8 +359,8 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '字体',
     labelEn: 'Font dialog',
     category: 'format',
-    contexts: ['word', 'text'],
-    note: 'In Excel, Ctrl+D is Fill Down; scoped to word/text here',
+    contexts: ['text'],
+    note: 'Text editor font settings dialog',
   },
 
   // ── View ──────────────────────────────────────────────────────────
@@ -419,15 +419,6 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     labelEn: 'Help',
     category: 'help',
     contexts: ['all'],
-  },
-  {
-    id: 'edit.spellCheck',
-    actionId: 'spellCheck',
-    defaultChord: 'F7',
-    label: '拼写检查',
-    labelEn: 'Spelling',
-    category: 'edit',
-    contexts: ['word', 'text'],
   },
 
   // ── App tab navigation (shared multi-doc UX for txt / Word / Excel) ─

@@ -193,6 +193,8 @@ export function LightweightDocumentEditor() {
   const savePathRef = useRef<string | null>(null)
   const printRef = useRef<(() => void) | null>(null)
   const printPathRef = useRef<string | null>(null)
+  const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
+  const wordShortcutsPathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -659,6 +661,17 @@ export function LightweightDocumentEditor() {
     }
   }, [currentFile])
 
+  const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (handlers && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      wordShortcutsRef.current = handlers
+      wordShortcutsPathRef.current = currentFile
+    } else if (!handlers && currentFile && wordShortcutsPathRef.current && sameDocumentPath(wordShortcutsPathRef.current, currentFile)) {
+      wordShortcutsRef.current = null
+      wordShortcutsPathRef.current = null
+    }
+  }, [currentFile])
+
   const handleReady = useCallback(() => {
     const activePath = useEditorStore.getState().currentFile
     if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
@@ -680,6 +693,13 @@ export function LightweightDocumentEditor() {
     if (!samePrintPath) {
       printRef.current = null
       printPathRef.current = null
+    }
+    const sameWordShortcutsPath = currentFile && wordShortcutsPathRef.current
+      ? sameDocumentPath(wordShortcutsPathRef.current, currentFile)
+      : wordShortcutsPathRef.current === currentFile
+    if (!sameWordShortcutsPath) {
+      wordShortcutsRef.current = null
+      wordShortcutsPathRef.current = null
     }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
@@ -741,7 +761,7 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef)
+  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef, wordShortcutsRef)
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
     save: () => {
@@ -832,6 +852,7 @@ export function LightweightDocumentEditor() {
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
+              onRegisterShortcuts={handleRegisterWordShortcuts}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />

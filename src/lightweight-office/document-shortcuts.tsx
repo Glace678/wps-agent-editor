@@ -2,7 +2,7 @@ import { desktopApi } from '@/platform'
 import { Suspense, lazy, useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
-import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
+import { useOfficeShortcuts, type OfficeActionId, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImageFile } from './utils/file-io'
@@ -67,22 +67,58 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
  * 缩放/适配/旋转等由 PdfViewer 自己的按键监听处理，这里不注册对�?handler�?
  * dispatch 会以 no-handler 放行，不拦截事件�?
  */
+const WORD_DELEGATED_ACTIONS: readonly OfficeActionId[] = [
+  'saveAs',
+  'find',
+  'replace',
+  'findNext',
+  'findPrevious',
+  'hyperlink',
+  'pasteTextOnly',
+  'alignLeft',
+  'alignCenter',
+  'alignRight',
+  'alignJustify',
+  'clearFormat',
+  'bold',
+  'italic',
+  'underline',
+  'strikethrough',
+  'increaseFont',
+  'decreaseFont',
+  'zoomIn',
+  'zoomOut',
+  'zoomReset',
+]
+
 export function useBinaryDocShortcuts(
   kind: 'word' | 'excel' | 'slide' | 'pdf' | null,
   saveRef: MutableRefObject<(() => Promise<void>) | null>,
   tabNav?: {
     nextTab: () => void
     previousTab: () => void
-    /** Ctrl+W �?close the active shell document tab (not just clear currentFile). */
+    /** Ctrl+W — close the active shell document tab (not just clear currentFile). */
     closeActiveTab: () => void
   },
   printRef?: MutableRefObject<(() => void) | null>,
+  editorHandlersRef?: MutableRefObject<ShortcutHandlerMap | null>,
 ) {
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
   const handlers = useMemo<ShortcutHandlerMap>(() => {
     if (!kind) return {}
+    const delegated: ShortcutHandlerMap = {}
+    if (kind === 'word' && editorHandlersRef) {
+      for (const actionId of WORD_DELEGATED_ACTIONS) {
+        delegated[actionId] = () => {
+          const fn = editorHandlersRef.current?.[actionId]
+          if (!fn) return false
+          return fn()
+        }
+      }
+    }
     return {
+      ...delegated,
       save: () => {
         const pending = saveRef.current?.()
         if (pending) {
@@ -90,6 +126,9 @@ export function useBinaryDocShortcuts(
             console.error('Document save failed', error)
           })
         }
+      },
+      newWindow: () => {
+        void desktopApi.app.newWindow()
       },
       nextTab: () => tabNav?.nextTab(),
       previousTab: () => tabNav?.previousTab(),
@@ -103,7 +142,7 @@ export function useBinaryDocShortcuts(
             await desktopApi.files.openExternal(target)
             return
           }
-          // 立即切换文件渲染编辑器，最近文件记录后台完�?
+          // 立即切换文件渲染编辑器，最近文件记录后台完成
           preloadEditorForPath(target)
           await desktopApi.files.open(target)
           setCurrentFile(target)
@@ -125,7 +164,7 @@ export function useBinaryDocShortcuts(
       closeWindow: () => {
         void desktopApi.app.close()
       },
-      // Zoom: Word stays with DocumentZoom; Excel delegates to Fortune Sheet.
+      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel delegates to Fortune Sheet.
       // Clipboard roles stay with the native webview when we return false.
       cut: () => false,
       copy: () => false,
@@ -134,7 +173,7 @@ export function useBinaryDocShortcuts(
       undo: () => false,
       redo: () => false,
     }
-  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
+  }, [editorHandlersRef, kind, printRef, saveRef, setCurrentFile, tabNav])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
