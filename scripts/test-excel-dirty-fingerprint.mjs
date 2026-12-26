@@ -112,10 +112,13 @@ test('cell and track-size changes leave the reference fast path', () => {
   )
 })
 
-test('freeze, sheet visibility, conditional formats and note text are document changes', () => {
+test('freeze, sheet visibility, tab color, gridlines, conditional formats and note text are document changes', () => {
   for (const change of [
     { frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } } },
     { hide: 1 },
+    { color: '#FF0000' },
+    { showGridLines: 0 },
+    { showGridLines: false },
     { luckysheet_conditionformat_save: [{ type: 'default' }] },
     { filter_select: { row: [0, 3], column: [0, 2] } },
   ]) {
@@ -124,6 +127,18 @@ test('freeze, sheet visibility, conditional formats and note text are document c
     assert.equal(excelSheetsShareContentReferences(before, after), false)
     assert.equal(excelSheetsContentEqual(before, after), false)
   }
+  assert.equal(
+    excelSheetsContentEqual([{ ...baseSheet, showGridLines: 0 }], [{ ...baseSheet, showGridLines: false }]),
+    true,
+  )
+  assert.equal(
+    excelSheetsContentEqual([baseSheet], [{ ...baseSheet, showGridLines: 1 }]),
+    true,
+  )
+  assert.equal(
+    excelSheetsContentEqual([baseSheet], [{ ...baseSheet, color: '' }]),
+    true,
+  )
   const note = { value: 'Original', left: 1, top: 1, width: 100, height: 70, isShow: false }
   const sheetWithNote = (ps) => [{ ...baseSheet, data: undefined, celldata: [{ r: 0, c: 0, v: { ps } }] }]
   assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, isShow: true })), true)
