@@ -10,7 +10,8 @@ import { baseName, isSamePath } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
-import { readFileBuffer } from '../utils/file-io'
+import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
+import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
@@ -75,6 +76,7 @@ interface TextTab {
   selection: SelectionRange
   history: NotepadHistorySnapshot
   dirty: boolean
+  baselineStat: FileBaselineStat | null
 }
 
 // 「搜索选中内容」与「帮助」外链：抽为顶部具名常量，避免散落在组件体内。
@@ -268,6 +270,7 @@ export function TextEditor({
     name: string,
     nextEncoding: TextEncoding,
     nextEnding: LineEnding,
+    baselineStat: FileBaselineStat | null = null,
   ) => {
     const tab: TextTab = {
       id: activeTabIdRef.current,
@@ -280,6 +283,7 @@ export function TextEditor({
       selection: { start: 0, end: 0 },
       history: initialNotepadHistory(value),
       dirty: false,
+      baselineStat,
     }
     const exists = tabsRef.current.some((candidate) => candidate.id === tab.id)
     replaceTabs(exists
@@ -381,7 +385,14 @@ export function TextEditor({
   }), [applyText])
 
   const resetDocument = useCallback(
-    (value: string, path: string | null, name: string, nextEncoding: TextEncoding, nextEnding: LineEnding) => {
+    (
+      value: string,
+      path: string | null,
+      name: string,
+      nextEncoding: TextEncoding,
+      nextEnding: LineEnding,
+      baselineStat: FileBaselineStat | null = null,
+    ) => {
       textRef.current = value
       savedTextRef.current = value
       currentPathRef.current = path
@@ -406,7 +417,7 @@ export function TextEditor({
       setIsDirty(false)
       syncHistoryState()
       documentBridge.setPlainText(value, path || 'Untitled.txt', 'system')
-      registerLoadedTab(value, path, name, nextEncoding, nextEnding)
+      registerLoadedTab(value, path, name, nextEncoding, nextEnding, baselineStat)
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
   )
@@ -434,7 +445,56 @@ export function TextEditor({
         const requested = tabsRef.current.find((tab) => tab.id === tabId)
         if (!requested) return false
         let target = requested.path
-        if (saveAs || !target) {
+        let needsSaveAs = saveAs || !target
+
+        if (!needsSaveAs && target) {
+          const decision = await checkSaveConflict({
+            filePath: target,
+            baseline: requested.baselineStat,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => window.confirm(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
+          if (!afterCheck || afterCheck.path !== requested.path) return false
+          if (decision === 'reload') {
+            invalidatePreparedFileCache(target)
+            const [reloadedStat, buffer] = await Promise.all([
+              readFileBaselineStat(target, (path) => desktopApi.files.stat(path)),
+              readFileBuffer(target),
+            ])
+            const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
+            if (!latestAfterReload || latestAfterReload.path !== requested.path) return false
+            const decoded = decodeTextFile(buffer)
+            const name = baseName(target)
+            if (activeTabIdRef.current === tabId) {
+              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat)
+              onSaveSuccess()
+            } else {
+              replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+                ? {
+                    ...tab,
+                    path: target,
+                    name,
+                    text: decoded.text,
+                    savedText: decoded.text,
+                    encoding: decoded.encoding,
+                    lineEnding: decoded.lineEnding,
+                    selection: { start: 0, end: 0 },
+                    history: initialNotepadHistory(decoded.text),
+                    dirty: false,
+                    baselineStat: reloadedStat,
+                  }
+                : tab))
+            }
+            return true
+          }
+          if (decision === 'save-as') {
+            needsSaveAs = true
+          }
+        }
+
+        if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
           target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
@@ -449,6 +509,8 @@ export function TextEditor({
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
         await desktopApi.documents.saveText(target, applyLineEnding(value, targetLineEnding), targetEncoding)
+        invalidatePreparedFileCache(target)
+        const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
         if (!latest || latest.path !== requested.path) return false
@@ -456,7 +518,16 @@ export function TextEditor({
         const dirty = (stillActive ? textRef.current : latest.text) !== value
         const name = baseName(target)
         replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
-          ? { ...tab, path: target, name, savedText: value, encoding: targetEncoding, lineEnding: targetLineEnding, dirty }
+          ? {
+              ...tab,
+              path: target,
+              name,
+              savedText: value,
+              encoding: targetEncoding,
+              lineEnding: targetLineEnding,
+              dirty,
+              baselineStat: nextBaseline,
+            }
           : tab))
         if (!stillActive) return !dirty
 
@@ -497,7 +568,7 @@ export function TextEditor({
       saveChainRef.current = result
       return result
     },
-    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, setCurrentFile, setIsDirty],
+    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, resetDocument, setCurrentFile, setIsDirty, t],
   )
 
   const saveAllDocuments = useCallback(async () => {
@@ -597,11 +668,14 @@ export function TextEditor({
 
     async function load() {
       try {
-        const buffer = await readFileBuffer(filePath)
+        const [openStat, buffer] = await Promise.all([
+          readFileBaselineStat(filePath, (path) => desktopApi.files.stat(path)),
+          readFileBuffer(filePath),
+        ])
         if (cancelled) return
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
-        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding)
+        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
         try {
           localStorage.setItem('notepad-last-file', filePath)
         } catch {

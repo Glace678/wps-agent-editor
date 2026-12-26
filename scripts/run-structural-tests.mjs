@@ -37,6 +37,7 @@ export const STRUCTURAL_TESTS = [
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
   'test-editor-preload-scheduling.mjs',
+  'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
   'test-engine-cache.mjs',
   'test-excel-dark-color-preservation.mjs',
@@ -115,6 +116,7 @@ export const STRUCTURAL_TESTS = [
 const NEEDS_TSX = new Set([
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
+  'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
   'test-excel-dirty-fingerprint.mjs',
   'test-file-tree-hover-windowing.mjs',

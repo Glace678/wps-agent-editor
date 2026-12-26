@@ -13,16 +13,19 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useAgentStore } from '@/stores/agent.store'
 import { handleDebugEvent, useDebugStore } from '@/stores/debug.store'
+import { useEditorStore } from '@/stores/editor.store'
 import { usePanelStore } from '@/stores/panel.store'
 import type { DebugCommand } from '@/types/code'
 import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
 import './code-debug.css'
 import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
-import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
-import { isSamePath } from '@/lib/path'
+import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
+import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
+import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
-import { useMonacoDocument } from './use-monaco-document'
+import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
 
 configureMonacoEnvironment()
@@ -91,6 +94,9 @@ export function CodeEditor({
   // True when the loaded bytes are not valid UTF-8; we then refuse to overwrite
   // (re-encoding as UTF-8 would irreversibly corrupt the file).
   const nonUtf8Ref = useRef(false)
+  const baselineStatRef = useRef<FileBaselineStat | null>(null)
+  const suppressDirtyRef = useRef(false)
+  const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [fontSize, setFontSize] = useState(CODE_FONT_SIZE_DEFAULT)
   const [isRunning, setIsRunning] = useState(false)
@@ -187,24 +193,78 @@ export function CodeEditor({
       setStatus(t('recentFiles.errorOperationFailed'))
       throw new Error('Cannot save non-UTF-8 file without risking corruption')
     }
-    const savedValue = model.getValue()
+    const isStillCurrent = () => !unmountedRef.current
+      && isSamePath(filePathRef.current, targetPath)
+      && modelRef.current === model
+
+    let writePath = targetPath
     try {
-      await desktopApi.documents.saveText(targetPath, savedValue, 'utf-8')
+      if (targetPath) {
+        const decision = await checkSaveConflict({
+          filePath: targetPath,
+          baseline: baselineStatRef.current,
+          stat: (path) => desktopApi.files.stat(path),
+          confirm: (message) => window.confirm(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+        if (!isStillCurrent()) return
+        if (decision === 'reload') {
+          invalidatePreparedFileCache(targetPath)
+          evictCachedCodeModel(targetPath)
+          const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
+          const bytes = await readFileBytes(targetPath)
+          const nextStat = await statPromise
+          if (!isStillCurrent()) return
+          const nextNonUtf8 = !isValidUtf8Bytes(bytes)
+          const nextText = decodeSource(bytes)
+          nonUtf8Ref.current = nextNonUtf8
+          baselineStatRef.current = nextStat
+          suppressDirtyRef.current = true
+          try {
+            model.setValue(nextText)
+          } finally {
+            suppressDirtyRef.current = false
+          }
+          documentBridge.setPlainText(nextText, targetPath, 'system')
+          onSaveSuccess()
+          return
+        }
+        if (decision === 'save-as') {
+          const defaultName = baseName(targetPath) || 'file.txt'
+          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          if (!selected || !isStillCurrent()) {
+            throw new Error(t('errors.cancelled'))
+          }
+          writePath = selected.path
+        }
+      }
+
+      const savedValue = model.getValue()
+      await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+      invalidatePreparedFileCache(writePath)
+      const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+
+      // Only report success if we are still mounted on the same file and no
+      // newer edits arrived while the disk write was in flight.
+      if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
+      baselineStatRef.current = nextBaseline
+      if (!isSamePath(writePath, targetPath)) {
+        onSaveSuccess()
+        setCurrentFile(writePath, baseName(writePath))
+        return
+      }
+      if (modelRef.current !== model || model.getValue() !== savedValue) {
+        onDirtyRef.current()
+        return
+      }
+      onSaveSuccess()
     } catch (error) {
       if (!unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
         setStatus(t('recentFiles.errorOperationFailed'))
       }
       throw error
     }
-    // Only report success if we are still mounted on the same file and no
-    // newer edits arrived while the disk write was in flight.
-    if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
-    if (modelRef.current !== model || model.getValue() !== savedValue) {
-      onDirtyRef.current()
-      return
-    }
-    onSaveSuccess()
-  }, [onSaveSuccess, t])
+  }, [onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(saveCurrent)
@@ -537,7 +597,8 @@ export function CodeEditor({
   }, [filePath])
 
   useMonacoDocument({
-    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
+    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
+    baselineStatRef, suppressDirtyRef, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
