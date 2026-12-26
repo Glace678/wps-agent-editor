@@ -32,34 +32,173 @@ function showPasteHint(message: string): void {
   }, HINT_VISIBLE_MS)
 }
 
-function isEditable(target: Element): boolean {
+export function isEditable(target: Element): boolean {
   if (target instanceof HTMLTextAreaElement) return true
   if (target instanceof HTMLInputElement) {
     const type = target.type.toLowerCase()
     return type !== 'checkbox' && type !== 'radio' && type !== 'button' && type !== 'submit'
   }
-  // getAttribute('contenteditable') also covers inherited plain-text editing.
-  return target.getAttribute('contenteditable') === 'true'
+  return target instanceof HTMLElement && target.isContentEditable
 }
 
-export async function performClipboardPaste(hintMessage: string): Promise<void> {
-  let text: string | null = null
+interface ClipboardPayload {
+  html: string | null
+  text: string | null
+  images: File[]
+  hasAnyContent: boolean
+}
+
+function imageExtensionForMime(mimeType: string): string {
+  const subtype = mimeType.slice('image/'.length).split(';')[0] ?? ''
+  const cleaned = subtype.replace(/[^a-z0-9+.-]/gi, '').toLowerCase()
+  return cleaned || 'png'
+}
+
+async function readClipboardPayload(): Promise<ClipboardPayload | null> {
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (clipboard && typeof clipboard.read === 'function') {
+    try {
+      const items = await clipboard.read()
+      const payload: ClipboardPayload = {
+        html: null,
+        text: null,
+        images: [],
+        hasAnyContent: false,
+      }
+      for (const item of items) {
+        for (const type of item.types) {
+          try {
+            if (type === 'text/html') {
+              const value = await (await item.getType(type)).text()
+              if (value.length > 0) {
+                payload.html = payload.html ? `${payload.html}${value}` : value
+                payload.hasAnyContent = true
+              }
+            } else if (type === 'text/plain') {
+              const value = await (await item.getType(type)).text()
+              if (value.length > 0) {
+                payload.text = payload.text ? `${payload.text}${value}` : value
+                payload.hasAnyContent = true
+              }
+            } else if (type.startsWith('image/')) {
+              const blob = await item.getType(type)
+              const ext = imageExtensionForMime(type)
+              const file = new File(
+                [blob],
+                `pasted-image-${payload.images.length + 1}.${ext}`,
+                { type },
+              )
+              payload.images.push(file)
+              payload.hasAnyContent = true
+            } else {
+              // Unsupported MIME type still represents non-empty clipboard content.
+              payload.hasAnyContent = true
+            }
+          } catch {
+            // An unreadable MIME entry still means the clipboard is non-empty.
+            payload.hasAnyContent = true
+          }
+        }
+      }
+      return payload
+    } catch {
+      // Fall back to readText() when read() is unavailable or rejected.
+    }
+  }
+
+  if (clipboard && typeof clipboard.readText === 'function') {
+    try {
+      const text = await clipboard.readText()
+      return {
+        html: null,
+        text: text || null,
+        images: [],
+        hasAnyContent: text.length > 0,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
+function resolveEditableTarget(targetOverride?: Element | null): Element | null {
+  const active = document.activeElement instanceof Element ? document.activeElement : null
+  if (active && isEditable(active)) return active
+  if (targetOverride && targetOverride.isConnected && isEditable(targetOverride)) {
+    if (targetOverride instanceof HTMLElement) {
+      try {
+        targetOverride.focus({ preventScroll: true })
+      } catch {
+        targetOverride.focus()
+      }
+    }
+    return targetOverride
+  }
+  return null
+}
+
+function dispatchSyntheticPaste(target: Element, payload: ClipboardPayload): boolean {
+  if (typeof DataTransfer === 'undefined' || typeof ClipboardEvent === 'undefined') {
+    return false
+  }
   try {
-    text = await navigator.clipboard.readText()
+    const dataTransfer = new DataTransfer()
+    if (payload.html) dataTransfer.setData('text/html', payload.html)
+    if (payload.text) dataTransfer.setData('text/plain', payload.text)
+    for (const image of payload.images) {
+      dataTransfer.items.add(image)
+    }
+    const event = new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dataTransfer,
+    })
+    const notCanceled = target.dispatchEvent(event)
+    return !notCanceled || event.defaultPrevented
   } catch {
+    return false
+  }
+}
+
+export async function performClipboardPaste(
+  hintMessage: string,
+  targetOverride?: Element | null,
+): Promise<void> {
+  const payload = await readClipboardPayload()
+  if (!payload) {
     // Permission denied / unavailable (non-secure context): the native
     // shortcut is the remaining option.
     showPasteHint(hintMessage)
     return
   }
 
-  if (!text) return // empty clipboard: nothing to paste, stay silent
+  if (!payload.hasAnyContent) {
+    // Truly empty clipboard (zero items and empty text): stay silent.
+    return
+  }
 
-  const target = document.activeElement instanceof Element ? document.activeElement : null
-  if (target && isEditable(target)) {
+  const target = resolveEditableTarget(targetOverride)
+  if (target) {
+    if (dispatchSyntheticPaste(target, payload)) {
+      return
+    }
+
+    const isPlainTextInput = target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement
     try {
-      // execCommand operates on the selection inside the focused editable.
-      if (document.execCommand('insertText', false, text)) return
+      if (!isPlainTextInput && target instanceof HTMLElement && target.isContentEditable) {
+        if (payload.html && document.execCommand('insertHTML', false, payload.html)) {
+          return
+        }
+        if (payload.text && payload.images.length === 0 && document.execCommand('insertText', false, payload.text)) {
+          return
+        }
+      } else if (isPlainTextInput && payload.text) {
+        if (document.execCommand('insertText', false, payload.text)) {
+          return
+        }
+      }
     } catch {
       // Fall through to the hint.
     }
