@@ -1,10 +1,30 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfStampPreviewResult, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
-import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
+import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
+
+export const INITIAL_EAGER_STAMP_PREVIEW_PAGES = 3
+export const INITIAL_EAGER_STAMP_PREVIEW_CAP = 24
+
+function rasterizeStampPreview(annotation: InstanceType<typeof mupdf.PDFAnnotation>): ArrayBuffer {
+  const annotationRect = annotation.getRect()
+  const width = Math.max(1, annotationRect[2] - annotationRect[0])
+  const height = Math.max(1, annotationRect[3] - annotationRect[1])
+  const scale = Math.min(2, 2048 / Math.max(width, height), Math.sqrt(4_000_000 / (width * height)))
+  const pixmap = annotation.toPixmap(
+    mupdf.Matrix.scale(scale, scale),
+    mupdf.ColorSpace.DeviceRGB,
+    true,
+  )
+  try {
+    return copyArrayBuffer(pixmap.asPNG())
+  } finally {
+    destroyObject(pixmap)
+  }
+}
 
 export function readWaeRecord(
   page: InstanceType<typeof mupdf.PDFPage>,
@@ -78,20 +98,7 @@ export function readWaeRecord(
         const shouldIncludePreview = includeImagePreview === true
           || (includeImagePreview !== false && includeImagePreview.has(match[1]))
         if (shouldIncludePreview) {
-          const annotationRect = annotation.getRect()
-          const width = Math.max(1, annotationRect[2] - annotationRect[0])
-          const height = Math.max(1, annotationRect[3] - annotationRect[1])
-          const scale = Math.min(2, 2048 / Math.max(width, height), Math.sqrt(4_000_000 / (width * height)))
-          const pixmap = annotation.toPixmap(
-            mupdf.Matrix.scale(scale, scale),
-            mupdf.ColorSpace.DeviceRGB,
-            true,
-          )
-          try {
-            result.previewPng = copyArrayBuffer(pixmap.asPNG())
-          } finally {
-            destroyObject(pixmap)
-          }
+          result.previewPng = rasterizeStampPreview(annotation)
         }
         return result
       }
@@ -157,6 +164,7 @@ function inspectDocumentPages(state: OpenDocumentState): {
   const pages: PdfPageInfo[] = []
   const annotations: PdfAnnotationRecord[] = []
   let hasSignatures = false
+  let eagerStampPreviews = 0
   const count = state.document.countPages()
   for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
@@ -180,8 +188,13 @@ function inspectDocumentPages(state: OpenDocumentState): {
       const pageAnnots = page.getAnnotations()
       try {
         for (const annotation of pageAnnots) {
-          const record = readWaeRecord(page, pageIndex, annotation, true)
-          if (record) annotations.push(record)
+          const allowEagerPreview = pageIndex < INITIAL_EAGER_STAMP_PREVIEW_PAGES
+            && eagerStampPreviews < INITIAL_EAGER_STAMP_PREVIEW_CAP
+          const record = readWaeRecord(page, pageIndex, annotation, allowEagerPreview)
+          if (record) {
+            if (record.type === 'image' && record.previewPng) eagerStampPreviews += 1
+            annotations.push(record)
+          }
         }
       } finally {
         pageAnnots.forEach(destroyObject)
@@ -255,6 +268,65 @@ export function mutationTransfer(result: PdfMutationResult): Transferable[] {
   return result.annotations.flatMap((record) => (
     record.type === 'image' && record.previewPng ? [record.previewPng] : []
   ))
+}
+
+function findImageAnnotationOnPage(
+  state: OpenDocumentState,
+  pageIndex: number,
+  annotationId: string,
+): LocatedAnnotation | null {
+  const page = state.document.loadPage(pageIndex)
+  let match: LocatedAnnotation['annotation'] | undefined
+  try {
+    const annotations = page.getAnnotations()
+    try {
+      match = annotations.find((annotation) => {
+        const record = readWaeRecord(page, pageIndex, annotation, false)
+        return record?.type === 'image' && record.id === annotationId
+      })
+      if (match) return { page, annotation: match }
+    } finally {
+      for (const annotation of annotations) if (annotation !== match) destroyObject(annotation)
+    }
+  } finally {
+    if (!match) destroyObject(page)
+  }
+  return null
+}
+
+export function renderStampPreview(
+  state: OpenDocumentState,
+  annotationId: string,
+  pageIndexHint?: number,
+): PdfStampPreviewResult {
+  const pageCount = state.document.countPages()
+  let located: LocatedAnnotation | null = null
+  const hasValidHint = typeof pageIndexHint === 'number'
+    && Number.isInteger(pageIndexHint)
+    && pageIndexHint >= 0
+    && pageIndexHint < pageCount
+  if (hasValidHint) {
+    located = findImageAnnotationOnPage(state, pageIndexHint, annotationId)
+  }
+  if (!located) {
+    for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+      if (hasValidHint && pageIndex === pageIndexHint) continue
+      located = findImageAnnotationOnPage(state, pageIndex, annotationId)
+      if (located) break
+    }
+  }
+  if (!located) {
+    throw new PdfWorkerError('annotation-not-found', 'The requested PDF image annotation was not found')
+  }
+  try {
+    return {
+      annotationId,
+      previewPng: rasterizeStampPreview(located.annotation),
+    }
+  } finally {
+    destroyObject(located.annotation)
+    destroyObject(located.page)
+  }
 }
 
 export function findEditableAnnotation(state: OpenDocumentState, annotationId: string): LocatedAnnotation | null {

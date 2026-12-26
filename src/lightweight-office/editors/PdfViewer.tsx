@@ -17,6 +17,12 @@ import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont,
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
+import {
+  MAX_STAMP_PREVIEW_URLS,
+  evictStampPreviewLru,
+  setStampPreviewLru,
+  touchStampPreviewLru,
+} from './pdf-stamp-preview-cache'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
@@ -185,6 +191,7 @@ export function PdfViewer({
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
   // renders (F8).
   const [, setRenderRevision] = useState(0)
+  const [, setPreviewRevision] = useState(0)
   // Drives the render-dispatch effect only when a forced single-page
   // re-render is needed.
   const [renderDispatchTick, setRenderDispatchTick] = useState(0)
@@ -257,6 +264,8 @@ export function PdfViewer({
   // 正文替换后这些页需要无视缓存强制重绘（redaction 已改变页面内容）
   const forcedRerenderRef = useRef(new Set<number>())
   const previewUrlsRef = useRef(new Map<string, string>())
+  const inFlightStampPreviewsRef = useRef(new Set<string>())
+  const mountedPagesRef = useRef<Set<number>>(new Set([0, 1, 2]))
   const pagesRef = useRef<PdfPageInfo[]>([])
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
@@ -385,6 +394,7 @@ export function PdfViewer({
   }, [])
 
   const clearPreviewUrls = useCallback(() => {
+    inFlightStampPreviewsRef.current.clear()
     for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
     previewUrlsRef.current.clear()
   }, [])
@@ -392,8 +402,13 @@ export function PdfViewer({
   const installAnnotations = useCallback((records: PdfAnnotationRecord[]) => {
     const previousUrls = previewUrlsRef.current
     const nextUrls = new Map<string, string>()
+    const protectedIds = new Set<string>()
+    const mounted = mountedPagesRef.current
     const nextRecords: PdfUiAnnotation[] = records.map((record) => {
       if (record.type === 'text') return record
+      if (mounted.size === 0 ? record.pageIndex < 3 : mounted.has(record.pageIndex)) {
+        protectedIds.add(record.id)
+      }
       let previewUrl = previousUrls.get(record.id)
       if (record.previewPng) {
         previewUrl = URL.createObjectURL(new Blob([record.previewPng], { type: 'image/png' }))
@@ -410,6 +425,7 @@ export function PdfViewer({
     for (const [id, url] of previousUrls) {
       if (nextUrls.get(id) !== url) scheduleBlobUrlRevoke(url)
     }
+    evictStampPreviewLru(nextUrls, protectedIds, MAX_STAMP_PREVIEW_URLS)
     previewUrlsRef.current = nextUrls
     // 未提交的“原文就地编辑”草稿仍在本地：mutation 回包里没有它，需保留以免闪烁丢失
     if (bodyDraftsRef.current.size > 0) {
@@ -701,13 +717,67 @@ export function PdfViewer({
 
   latestRenderTargetsRef.current = renderTargets
 
-  // Virtualize off-screen page `<img>` DOM nodes while keeping Stamp preview
-  // Blob URLs intact in previewUrlsRef so scrolling back or dragging always
-  // renders crisp Stamp previews without requiring a worker re-fetch.
+  // Virtualize off-screen page `<img>` DOM nodes and bound Stamp preview Blob URLs
+  // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
   const mountedPages = useMemo(
     () => computeMountedPdfPages(visiblePages, renderTargets, pages.length),
     [pages.length, renderTargets, visiblePages],
   )
+  mountedPagesRef.current = mountedPages
+
+  useEffect(() => {
+    const client = clientRef.current
+    if (!client || pages.length === 0) return
+    const cache = previewUrlsRef.current
+    const protectedIds = new Set<string>()
+    const missingVisibleStamps: PdfUiImageAnnotation[] = []
+    for (const record of annotations) {
+      if (record.type !== 'image' || !mountedPages.has(record.pageIndex)) continue
+      protectedIds.add(record.id)
+      if (cache.has(record.id)) {
+        touchStampPreviewLru(cache, record.id)
+      } else if (!inFlightStampPreviewsRef.current.has(record.id)) {
+        missingVisibleStamps.push(record)
+      }
+    }
+    evictStampPreviewLru(cache, protectedIds, MAX_STAMP_PREVIEW_URLS)
+    for (const stamp of missingVisibleStamps) {
+      inFlightStampPreviewsRef.current.add(stamp.id)
+      void client.renderStampPreview(stamp.id, stamp.pageIndex)
+        .then((result) => {
+          if (clientRef.current !== client) return
+          if (!annotationsRef.current.some((item) => item.type === 'image' && item.id === stamp.id)) {
+            return
+          }
+          const url = URL.createObjectURL(new Blob([result.previewPng], { type: 'image/png' }))
+          const liveProtected = new Set<string>()
+          const liveMounted = mountedPagesRef.current
+          for (const item of annotationsRef.current) {
+            if (item.type === 'image' && liveMounted.has(item.pageIndex)) {
+              liveProtected.add(item.id)
+            }
+          }
+          setStampPreviewLru(previewUrlsRef.current, stamp.id, url, liveProtected, MAX_STAMP_PREVIEW_URLS)
+          setPreviewRevision((value) => value + 1)
+        })
+        .catch((cause) => {
+          if (
+            cause instanceof MuPdfClientError
+            && (cause.code === 'stale-document'
+              || cause.code === 'pdf-worker-closed'
+              || cause.code === 'annotation-not-found')
+          ) {
+            return
+          }
+          if (clientRef.current === client) {
+            console.error('[PdfViewer] stamp preview failed:', stamp.id, cause)
+          }
+        })
+        .finally(() => {
+          inFlightStampPreviewsRef.current.delete(stamp.id)
+        })
+    }
+  }, [annotations, mountedPages, pages.length])
 
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
