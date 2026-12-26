@@ -424,6 +424,15 @@ pub struct AgentDocumentEvent {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub message: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub action: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub phase: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub result: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]

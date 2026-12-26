@@ -484,6 +484,143 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'approval-required and run-paused render a pending document-edit card that transitions to applied',
+    events: [
+      {
+        type: 'approval-required',
+        runId: 'r-edit',
+        operationId: 'op-approve-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'replaceText',
+        result: {
+          requestId: 'req-1',
+          preview: {
+            action: 'replaceText',
+            documentPath: '/docs/spec.docx',
+            documentKind: 'word',
+            location: 'Match #1',
+            diffs: [{ action: 'replaceText', location: 'Match #1', before: 'old clause', after: 'new clause' }],
+          },
+        },
+      },
+      { type: 'run-paused', runId: 'r-edit', operationId: 'op-approve-1', agentId: 'writer', agentName: 'Writer', action: 'replaceText' },
+      {
+        type: 'document-operation-applied',
+        runId: 'r-edit',
+        operationId: 'op-approve-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'replaceText',
+        result: { success: true, changed: true },
+      },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const cards = items.filter((i) => i.kind === 'document-edit')
+      return [
+        [cards.length === 1, 'single document-edit card updated in place'],
+        [cards[0].operationId === 'op-approve-1', 'card retains operationId'],
+        [cards[0].requestId === 'req-1', 'card retains requestId'],
+        [cards[0].status === 'applied', 'card transitions from pending to applied'],
+        [cards[0].autoApplied !== true, 'confirmed card is not marked autoApplied'],
+        [cards[0].preview?.diffs?.length === 1 && cards[0].preview.diffs[0].after === 'new clause', 'card preserves preview diff'],
+      ]
+    },
+  },
+
+  {
+    name: 'approval-required followed by user rejection transitions card to rejected with rejectedByUser',
+    events: [
+      {
+        type: 'approval-required',
+        runId: 'r-rej',
+        operationId: 'op-reject-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'setCellValue',
+        result: { requestId: 'req-2' },
+      },
+      {
+        type: 'document-operation-rejected',
+        runId: 'r-rej',
+        operationId: 'op-reject-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'setCellValue',
+        phase: 'rejected-by-user',
+        result: { success: false, changed: false, rejectedByUser: true, error: 'Rejected by user' },
+      },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const cards = items.filter((i) => i.kind === 'document-edit')
+      return [
+        [cards.length === 1, 'single document-edit card for rejected edit'],
+        [cards[0].status === 'rejected', 'card transitions to rejected'],
+        [cards[0].rejectedByUser === true, 'card marks rejectedByUser'],
+      ]
+    },
+  },
+
+  {
+    name: 'auto-apply document-operation-applied without prior approval renders summary card',
+    events: [
+      {
+        type: 'document-operation-applied',
+        runId: 'r-auto',
+        operationId: 'op-auto-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'insertText',
+        result: { success: true, changed: true, autoApplied: true },
+      },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const cards = items.filter((i) => i.kind === 'document-edit')
+      return [
+        [cards.length === 1, 'auto-applied edit renders a summary card'],
+        [cards[0].status === 'applied', 'summary card status is applied'],
+        [cards[0].autoApplied === true, 'summary card is marked autoApplied'],
+      ]
+    },
+  },
+
+  {
+    name: 'run-cancelled transitions pending document-edit cards to cancelled',
+    events: [
+      {
+        type: 'approval-required',
+        runId: 'r-cancel',
+        operationId: 'op-cancel-1',
+        agentId: 'writer',
+        agentName: 'Writer',
+        action: 'deleteBlock',
+        result: { requestId: 'req-3' },
+      },
+      { type: 'run-cancelled', runId: 'r-cancel' },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const cards = items.filter((i) => i.kind === 'document-edit')
+      return [
+        [cards.length === 1, 'pending card remains visible in transcript'],
+        [cards[0].status === 'cancelled', 'pending card transitions to cancelled on run-cancelled'],
+        [items.some((i) => i.kind === 'system' && i.messageKey === 'runCancelled'), 'runCancelled system pill emitted'],
+      ]
+    },
+  },
 ]
 
 let failures = 0

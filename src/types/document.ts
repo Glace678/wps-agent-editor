@@ -72,6 +72,7 @@ export interface AgentEditCommand {
   agentId?: string
   agentName?: string
   baseRevision?: number
+  expectedGeneration?: number
 }
 
 export type DocumentOperationKind =
@@ -128,6 +129,8 @@ export type DocumentEventType =
   | 'operation-undone'
   | 'revision-changed'
   | 'conflict'
+  | 'approval-required'
+  | 'run-paused'
   | 'run-cancelled'
 
 export interface DocumentEvent {
@@ -146,7 +149,55 @@ export interface DocumentEvent {
   range?: DocumentRange
   text?: string
   message?: string
+  action?: string
+  phase?: string
+  result?: unknown
 }
+
+export interface DocumentLocateTarget {
+  kind: 'word' | 'excel' | 'pdf' | 'text'
+  blockIndex?: number
+  search?: string
+  line?: number
+  column?: number
+  sheet?: string
+  row?: number
+  col?: number
+  ref?: string
+  page?: number
+}
+
+export interface DocumentEditDiffItem {
+  action: AgentEditCommand['action']
+  location: string
+  before: string
+  after: string
+  locate?: DocumentLocateTarget
+}
+
+export interface DocumentEditPreview {
+  operationId: string
+  action: AgentEditCommand['action']
+  documentPath: string | null
+  documentKind: 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
+  baseRevision: number
+  generation: number
+  summary: string
+  location: string
+  diffs: DocumentEditDiffItem[]
+  locate?: DocumentLocateTarget
+}
+
+export type DocumentPreviewResult =
+  | { ok: true; preview: DocumentEditPreview }
+  | {
+    ok: false
+    operationId: string
+    error: string
+    stale?: boolean
+    conflict?: boolean
+    revision?: number
+  }
 
 export interface DocumentOperationResult {
   success: boolean

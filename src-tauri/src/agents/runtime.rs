@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tauri::{ipc::Channel, Emitter, WebviewWindow};
 use tokio::{
     io::{AsyncReadExt, BufReader},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -143,7 +143,11 @@ struct ActiveRun {
 struct PendingDocumentCommand {
     run_id: String,
     window_label: String,
+    operation_id: String,
     sender: oneshot::Sender<AppResult<Value>>,
+    /// Signals whether the renderer is paused awaiting human confirmation.
+    /// While `true`, `await_document_result` suspends the 30s timeout/grace timers.
+    approval_tx: watch::Sender<bool>,
 }
 
 /// One cached rendered attachment result, tracked with a last-used timestamp so
@@ -376,19 +380,47 @@ impl AgentRuntime {
         let Some(event_type) = map_document_event_type(&event.event_type) else {
             return Err(AppError::invalid("Unknown Agent document event type"));
         };
+        if let Some(ref result) = event.result {
+            ensure_json_size(result, MAX_DOCUMENT_RESULT_BYTES, "Document event payload")?;
+        }
+        if matches!(event_type, "approval-required" | "run-paused") {
+            self.set_document_awaiting_approval(
+                &event.run_id,
+                event.operation_id.as_deref(),
+                window.label(),
+                true,
+            );
+        }
         let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
         collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
-        collaboration.operation_id = event.operation_id;
-        collaboration.agent_id = event.agent_id;
-        collaboration.agent_name = event.agent_name;
-        collaboration.document_id = event.document_id;
-        collaboration.engine = event.engine;
+        collaboration.operation_id = event.operation_id.clone();
+        collaboration.agent_id = event.agent_id.clone();
+        collaboration.agent_name = event.agent_name.clone();
+        collaboration.document_id = event.document_id.clone();
+        collaboration.engine = event.engine.clone();
         collaboration.revision = event.revision;
         collaboration.base_revision = event.base_revision;
         collaboration.position = event.position;
         collaboration.range = event.range;
-        collaboration.message = event.message;
-        self.emit_event(window, &collaboration)
+        collaboration.message = event.message.clone();
+        collaboration.action = event.action.clone();
+        collaboration.phase = event.phase.clone();
+        collaboration.result = event.result;
+        self.emit_event(window, &collaboration)?;
+        if event_type == "approval-required" {
+            let mut paused = AgentCollaborationEvent::new(&event.run_id, "run-paused");
+            paused.timestamp = collaboration.timestamp;
+            paused.operation_id = event.operation_id;
+            paused.agent_id = event.agent_id;
+            paused.agent_name = event.agent_name;
+            paused.document_id = event.document_id;
+            paused.engine = event.engine;
+            paused.action = event.action;
+            paused.phase = Some("awaiting-approval".to_owned());
+            paused.message = event.message;
+            self.emit_event(window, &paused)?;
+        }
+        Ok(())
     }
 
     pub fn emit_error(

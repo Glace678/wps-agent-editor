@@ -25,16 +25,67 @@ impl Drop for PendingDocumentGuard<'_> {
 /// Waits for the renderer's document result. After the first timeout a grace
 /// window is granted, because the renderer applies the edit before answering
 /// and a slightly late answer is still authoritative (wps_06 B1).
+#[allow(dead_code)]
 pub(super) async fn await_document_result(
+    receiver: oneshot::Receiver<AppResult<Value>>,
+    cancellation: &CancellationToken,
+) -> Result<AppResult<Value>, DocumentResultFailure> {
+    let (_tx, rx) = watch::channel(false);
+    await_document_result_with_approval(receiver, cancellation, rx).await
+}
+
+/// Waits for the renderer's document result while honoring human confirmation
+/// pauses signalled over `approval_rx`. When `*approval_rx.borrow()` is `true`,
+/// the 30s `DOCUMENT_ANSWER_TIMEOUT` and 30s `DOCUMENT_GRACE` timers are
+/// suspended so long human reviews never time out, while `cancellation` and
+/// incoming renderer results remain active.
+pub(super) async fn await_document_result_with_approval(
+    receiver: oneshot::Receiver<AppResult<Value>>,
+    cancellation: &CancellationToken,
+    approval_rx: watch::Receiver<bool>,
+) -> Result<AppResult<Value>, DocumentResultFailure> {
+    await_document_result_with_timeouts(
+        receiver,
+        cancellation,
+        approval_rx,
+        AgentRuntime::DOCUMENT_ANSWER_TIMEOUT,
+        AgentRuntime::DOCUMENT_GRACE,
+    )
+    .await
+}
+
+async fn await_document_result_with_timeouts(
     mut receiver: oneshot::Receiver<AppResult<Value>>,
     cancellation: &CancellationToken,
+    mut approval_rx: watch::Receiver<bool>,
+    answer_timeout_duration: std::time::Duration,
+    grace_duration: std::time::Duration,
 ) -> Result<AppResult<Value>, DocumentResultFailure> {
     if cancellation.is_cancelled() {
         return Err(DocumentResultFailure::Cancelled);
     }
-    let mut answer_timeout = Box::pin(tokio::time::sleep(AgentRuntime::DOCUMENT_ANSWER_TIMEOUT));
+    let mut answer_timeout = Box::pin(tokio::time::sleep(answer_timeout_duration));
     let mut grace: Option<BoxPinSleep> = None;
     loop {
+        if *approval_rx.borrow() {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(DocumentResultFailure::Cancelled),
+                received = &mut receiver => {
+                    return match received {
+                        Ok(result) => Ok(result),
+                        Err(_) => Err(DocumentResultFailure::ChannelClosed),
+                    }
+                }
+                changed = approval_rx.changed() => {
+                    if changed.is_ok() && !*approval_rx.borrow() {
+                        answer_timeout = Box::pin(tokio::time::sleep(answer_timeout_duration));
+                        grace = None;
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(grace_timeout) = grace.as_mut() {
             tokio::select! {
                 biased;
@@ -43,6 +94,11 @@ pub(super) async fn await_document_result(
                     return match received {
                         Ok(result) => Ok(result),
                         Err(_) => Err(DocumentResultFailure::ChannelClosed),
+                    }
+                }
+                changed = approval_rx.changed() => {
+                    if changed.is_ok() && *approval_rx.borrow() {
+                        grace = None;
                     }
                 }
                 _ = grace_timeout => return Err(DocumentResultFailure::TimedOut),
@@ -57,13 +113,18 @@ pub(super) async fn await_document_result(
                         Err(_) => Err(DocumentResultFailure::ChannelClosed),
                     }
                 }
+                changed = approval_rx.changed() => {
+                    if changed.is_ok() && *approval_rx.borrow() {
+                        continue;
+                    }
+                }
                 _ = &mut answer_timeout => {
                     log::warn!(
                         "document command not answered within {}s; waiting {}s more",
-                        AgentRuntime::DOCUMENT_ANSWER_TIMEOUT.as_secs(),
-                        AgentRuntime::DOCUMENT_GRACE.as_secs()
+                        answer_timeout_duration.as_secs(),
+                        grace_duration.as_secs()
                     );
-                    grace = Some(Box::pin(tokio::time::sleep(AgentRuntime::DOCUMENT_GRACE)));
+                    grace = Some(Box::pin(tokio::time::sleep(grace_duration)));
                 }
             }
         }
@@ -148,29 +209,58 @@ impl AgentRuntime {
         }
     }
 
+    pub(super) fn set_document_awaiting_approval(
+        &self,
+        run_id: &str,
+        operation_id: Option<&str>,
+        window_label: &str,
+        awaiting: bool,
+    ) -> bool {
+        let commands = self.pending_documents.lock();
+        let mut updated = false;
+        for pending in commands.values() {
+            if pending.run_id != run_id || pending.window_label != window_label {
+                continue;
+            }
+            if let Some(op_id) = operation_id {
+                if pending.operation_id != op_id {
+                    continue;
+                }
+            }
+            pending.approval_tx.send_replace(awaiting);
+            updated = true;
+        }
+        updated
+    }
+
     fn register_pending_document(
         &self,
         request_id: String,
         run_id: &str,
         window_label: &str,
+        operation_id: String,
     ) -> (
         oneshot::Receiver<AppResult<Value>>,
+        watch::Receiver<bool>,
         PendingDocumentGuard<'_>,
     ) {
         let (sender, receiver) = oneshot::channel();
+        let (approval_tx, approval_rx) = watch::channel(false);
         self.pending_documents.lock().insert(
             request_id.clone(),
             PendingDocumentCommand {
                 run_id: run_id.to_owned(),
                 window_label: window_label.to_owned(),
+                operation_id,
                 sender,
+                approval_tx,
             },
         );
         let guard = PendingDocumentGuard {
             pending_documents: &self.pending_documents,
             request_id,
         };
-        (receiver, guard)
+        (receiver, approval_rx, guard)
     }
 
     pub(super) async fn execute_document_tool(
@@ -200,8 +290,12 @@ impl AgentRuntime {
         self.emit_event(window, &prepared)?;
 
         let request_id = Uuid::new_v4().to_string();
-        let (receiver, _pending_guard) =
-            self.register_pending_document(request_id.clone(), run_id, window.label());
+        let (receiver, approval_rx, _pending_guard) = self.register_pending_document(
+            request_id.clone(),
+            run_id,
+            window.label(),
+            operation_id.clone(),
+        );
 
         window
             .emit_to(
@@ -211,13 +305,17 @@ impl AgentRuntime {
             )
             .map_err(AppError::from)?;
 
-        let result = await_document_result(receiver, cancellation).await;
+        let result = await_document_result_with_approval(receiver, cancellation, approval_rx).await;
         drop(_pending_guard);
 
         match result {
             Ok(Ok(result)) => {
                 let success = result
                     .get("success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let rejected_by_user = result
+                    .get("rejectedByUser")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let mut event = AgentCollaborationEvent::new(
@@ -231,7 +329,16 @@ impl AgentRuntime {
                 .for_agent(agent);
                 event.operation_id = Some(operation_id);
                 event.action = Some(call.tool.clone());
-                event.phase = Some(if success { "applied" } else { "rejected" }.to_owned());
+                event.phase = Some(
+                    if success {
+                        "applied"
+                    } else if rejected_by_user {
+                        "rejected-by-user"
+                    } else {
+                        "rejected"
+                    }
+                    .to_owned(),
+                );
                 event.result = Some(result.clone());
                 self.emit_event(window, &event)?;
                 Ok(result)
@@ -304,10 +411,15 @@ mod tests {
         for i in 0..10 {
             let request_id = format!("req-drop-{i}");
             let fut = async {
-                let (receiver, _pending_guard) =
-                    runtime.register_pending_document(request_id.clone(), "run-1", "main");
+                let (receiver, approval_rx, _pending_guard) = runtime.register_pending_document(
+                    request_id.clone(),
+                    "run-1",
+                    "main",
+                    format!("op-drop-{i}"),
+                );
                 assert!(runtime.pending_documents.lock().contains_key(&request_id));
-                let _ = await_document_result(receiver, &cancellation).await;
+                let _ =
+                    await_document_result_with_approval(receiver, &cancellation, approval_rx).await;
             };
             let mut fut = Box::pin(fut);
             let waker = futures_util::task::noop_waker();
@@ -332,14 +444,18 @@ mod tests {
         let cancellation = CancellationToken::new();
         let request_id = "req-accepted".to_owned();
 
-        let (receiver, pending_guard) =
-            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+        let (receiver, approval_rx, pending_guard) = runtime.register_pending_document(
+            request_id.clone(),
+            "run-1",
+            "main",
+            "op-accepted".to_owned(),
+        );
         runtime
             .accept_document_result(&request_id, "main", json!({ "success": true }))
             .unwrap();
         assert!(runtime.pending_documents.lock().is_empty());
 
-        let result = await_document_result(receiver, &cancellation)
+        let result = await_document_result_with_approval(receiver, &cancellation, approval_rx)
             .await
             .unwrap()
             .unwrap();
@@ -429,5 +545,146 @@ mod tests {
             let result = wait_fut.await;
             assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
         }
+    }
+
+    #[tokio::test]
+    async fn paused_approval_wait_exceeding_timeout_and_grace_does_not_time_out() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let cancellation = CancellationToken::new();
+        let request_id = "req-approval-long".to_owned();
+        let operation_id = "op-approval-long".to_owned();
+
+        // First confirm unpaused wait DOES time out after answer_timeout + grace.
+        let (_tx_unpaused, rx_unpaused) = oneshot::channel();
+        let (_approval_tx_unpaused, approval_rx_unpaused) = watch::channel(false);
+        let unpaused = await_document_result_with_timeouts(
+            rx_unpaused,
+            &cancellation,
+            approval_rx_unpaused,
+            std::time::Duration::from_millis(15),
+            std::time::Duration::from_millis(15),
+        )
+        .await;
+        assert!(matches!(unpaused, Err(DocumentResultFailure::TimedOut)));
+
+        // Now verify a paused approval wait survives well past answer_timeout + grace.
+        let (receiver, approval_rx, _pending_guard) = runtime.register_pending_document(
+            request_id.clone(),
+            "run-approval",
+            "main",
+            operation_id.clone(),
+        );
+
+        let updated = runtime.set_document_awaiting_approval(
+            "run-approval",
+            Some(&operation_id),
+            "main",
+            true,
+        );
+        assert!(
+            updated,
+            "matching pending document should enter paused approval state"
+        );
+
+        let wait_handle = tokio::spawn({
+            let cancellation = cancellation.clone();
+            async move {
+                await_document_result_with_timeouts(
+                    receiver,
+                    &cancellation,
+                    approval_rx,
+                    std::time::Duration::from_millis(15),
+                    std::time::Duration::from_millis(15),
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert!(
+            !wait_handle.is_finished(),
+            "paused human confirmation wait must not time out after 3x timeout+grace"
+        );
+
+        runtime
+            .accept_document_result(
+                &request_id,
+                "main",
+                json!({ "success": true, "operationId": operation_id }),
+            )
+            .unwrap();
+
+        let result = wait_handle.await.unwrap().unwrap().unwrap();
+        assert_eq!(result["success"], json!(true));
+        assert!(runtime.pending_documents.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_paused_approval_cleans_up_pending_entry_and_releases_document_lock() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let cancellation = CancellationToken::new();
+        let request_id = "req-approval-cancel".to_owned();
+        let operation_id = "op-approval-cancel".to_owned();
+
+        let wait_task = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let cancellation = cancellation.clone();
+            let request_id = request_id.clone();
+            let operation_id = operation_id.clone();
+            async move {
+                let _lock_guard = runtime
+                    .acquire_document_lock("main", &cancellation)
+                    .await
+                    .unwrap();
+                let (receiver, approval_rx, _pending_guard) = runtime.register_pending_document(
+                    request_id,
+                    "run-cancel-approval",
+                    "main",
+                    operation_id.clone(),
+                );
+                assert!(runtime.set_document_awaiting_approval(
+                    "run-cancel-approval",
+                    Some(&operation_id),
+                    "main",
+                    true,
+                ));
+                await_document_result_with_timeouts(
+                    receiver,
+                    &cancellation,
+                    approval_rx,
+                    std::time::Duration::from_millis(15),
+                    std::time::Duration::from_millis(15),
+                )
+                .await
+            }
+        });
+
+        // Wait until the task acquires the lock and registers the paused approval.
+        for _ in 0..50 {
+            if runtime.pending_documents.lock().contains_key(&request_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(runtime.pending_documents.lock().contains_key(&request_id));
+
+        // Sleep past timeout+grace while paused, then cancel.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancellation.cancel();
+
+        let outcome = wait_task.await.unwrap();
+        assert!(matches!(outcome, Err(DocumentResultFailure::Cancelled)));
+        assert!(
+            runtime.pending_documents.lock().is_empty(),
+            "pending_documents must be empty after cancelling a paused approval"
+        );
+
+        // Verify the document lock was cleanly released and can be acquired immediately.
+        let fresh_cancel = CancellationToken::new();
+        let reacquired = runtime.acquire_document_lock("main", &fresh_cancel).await;
+        assert!(
+            reacquired.is_ok(),
+            "document lock must be released on cancel"
+        );
     }
 }

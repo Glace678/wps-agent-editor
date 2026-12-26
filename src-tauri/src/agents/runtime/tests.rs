@@ -262,7 +262,9 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
             PendingDocumentCommand {
                 run_id: run_id.clone(),
                 window_label: "main".to_owned(),
+                operation_id: "op-target".to_owned(),
                 sender: tx_target,
+                approval_tx: watch::channel(false).0,
             },
         );
         pending.insert(
@@ -270,7 +272,9 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
             PendingDocumentCommand {
                 run_id: "run-other".to_owned(),
                 window_label: "main".to_owned(),
+                operation_id: "op-other".to_owned(),
                 sender: tx_other,
+                approval_tx: watch::channel(false).0,
             },
         );
     }

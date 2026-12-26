@@ -7,7 +7,9 @@ import {
   type PdfDocumentBridgeAdapter,
 } from '../src/lightweight-office/agent/document-bridge'
 import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
+import { createEditApprovalGate } from '../src/lightweight-office/agent/edit-approval-gate'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import type { DocumentEditCardRecord } from '../src/types/agent'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -1276,6 +1278,224 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyEditConfirmationGateAndPreview(): Promise<void> {
+  // 1. Non-mutating preview for code/plain text and batchEdits
+  const initialText = 'const taxRate = 0.08\nconst shipping = 12'
+  const codeMock = createMultilineCodeAdapter(initialText)
+  documentBridge.setPlainText(initialText, 'pricing.ts', 'system')
+  documentBridge.setCodeEditor(codeMock.adapter, 'pricing.ts')
+  const revBeforePreview = documentBridge.getState().revision
+
+  const codePreview = await documentBridge.preview({
+    action: 'replaceCodeRange',
+    line: 1,
+    column: 17,
+    endLine: 1,
+    endColumn: 21,
+    replace: '0.10',
+  })
+  assert.equal(codePreview.ok, true)
+  assert.equal(codePreview.preview?.diffs.length, 1)
+  assert.equal(codePreview.preview?.diffs[0].before, '0.08')
+  assert.equal(codePreview.preview?.diffs[0].after, '0.10')
+  assert.equal(codePreview.preview?.locate?.line, 1)
+  // Preview MUST be non-mutating
+  assert.equal(codeMock.getValue(), initialText)
+  assert.equal(codeMock.getEditCount(), 0)
+  assert.equal(documentBridge.getState().revision, revBeforePreview)
+
+  const batchPreview = await documentBridge.preview({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: '0.08', replace: '0.09' } },
+      { tool: 'replace_text', args: { search: '12', replace: '15' } },
+    ],
+  })
+  assert.equal(batchPreview.ok, true)
+  assert.equal(batchPreview.preview?.diffs.length, 2)
+  assert.equal(batchPreview.preview?.diffs[0].before, '0.08')
+  assert.equal(batchPreview.preview?.diffs[0].after, '0.09')
+  assert.equal(batchPreview.preview?.diffs[1].before, '12')
+  assert.equal(batchPreview.preview?.diffs[1].after, '15')
+  assert.equal(codeMock.getValue(), initialText)
+  assert.equal(documentBridge.getState().revision, revBeforePreview)
+
+  // 2. Confirm mode: readDocument runs immediately; mutating edit pauses until Approve
+  const gate = createEditApprovalGate()
+  const events: DocumentEvent[] = []
+  const responses = new Map<string, Record<string, unknown>>()
+  const cards = new Map<string, DocumentEditCardRecord>()
+  let policy: 'confirm' | 'auto-apply' = 'confirm'
+
+  documentBridge.beginRun('confirm-run', 'pricing.ts')
+  const handler = createAgentCommandHandler({
+    execute: (command) => documentBridge.execute(command),
+    preview: (command) => documentBridge.preview(command),
+    getEditPolicy: () => policy,
+    approvalGate: gate,
+    onEditCardUpsert: (card) => { cards.set(card.operationId, card) },
+    onEditCardUpdate: (operationId, patch) => {
+      const prev = cards.get(operationId)
+      if (prev) cards.set(operationId, { ...prev, ...patch })
+    },
+    sendDocumentEvent: async (event) => { events.push(event) },
+    sendDocumentResult: async (requestId, result) => { responses.set(requestId, result as Record<string, unknown>) },
+  })
+
+  // readDocument bypasses confirmation gate
+  await handler({
+    requestId: 'req-read',
+    command: { action: 'readDocument', runId: 'confirm-run', operationId: 'op-read' },
+  })
+  assert.equal((responses.get('req-read') as { success: boolean }).success, true)
+  assert.equal(events.some((e) => e.type === 'approval-required'), false)
+  assert.equal(cards.size, 0)
+
+  // Mutating replaceText pauses in confirm mode
+  const pendingApprovePromise = handler({
+    requestId: 'req-approve',
+    command: {
+      action: 'replaceText',
+      runId: 'confirm-run',
+      operationId: 'op-approve',
+      agentId: 'writer',
+      search: '0.08',
+      replace: '0.10',
+    },
+  })
+  // Wait a microtask tick for preview + approval-required emission
+  await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+  assert.equal(gate.hasPending('req-approve'), true)
+  assert.equal(codeMock.getValue(), initialText, 'document must remain untouched before user approves')
+  assert.equal(cards.get('op-approve')?.status, 'pending')
+  assert.equal(events.some((e) => e.type === 'approval-required' && e.operationId === 'op-approve'), true)
+
+  // Approve executes the edit
+  assert.equal(gate.approve('req-approve'), true)
+  await pendingApprovePromise
+  assert.equal((responses.get('req-approve') as { success: boolean; changed: boolean }).success, true)
+  assert.equal(codeMock.getValue(), 'const taxRate = 0.10\nconst shipping = 12')
+  assert.equal(cards.get('op-approve')?.status, 'applied')
+  // Absorb the editor's own change echo from the approved edit above
+  documentBridge.markUserEdit()
+
+  // 3. Reject returns rejectedByUser without mutating
+  const pendingRejectPromise = handler({
+    requestId: 'req-reject',
+    command: {
+      action: 'replaceText',
+      runId: 'confirm-run',
+      operationId: 'op-reject',
+      agentId: 'writer',
+      search: '12',
+      replace: '99',
+    },
+  })
+  await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+  assert.equal(gate.hasPending('req-reject'), true)
+  assert.equal(gate.reject('req-reject'), true)
+  await pendingRejectPromise
+  const rejectResp = responses.get('req-reject') as { success: boolean; changed: boolean; rejectedByUser?: boolean }
+  assert.equal(rejectResp.success, false)
+  assert.equal(rejectResp.changed, false)
+  assert.equal(rejectResp.rejectedByUser, true)
+  assert.equal(codeMock.getValue(), 'const taxRate = 0.10\nconst shipping = 12')
+  assert.equal(cards.get('op-reject')?.status, 'rejected')
+  assert.equal(cards.get('op-reject')?.rejectedByUser, true)
+
+  // 4. User edits document while approval is pending -> Approve hits revision conflict (stale)
+  const pendingStalePromise = handler({
+    requestId: 'req-stale-rev',
+    command: {
+      action: 'replaceText',
+      runId: 'confirm-run',
+      operationId: 'op-stale-rev',
+      agentId: 'writer',
+      search: '12',
+      replace: '20',
+    },
+  })
+  await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+  assert.equal(gate.hasPending('req-stale-rev'), true)
+  documentBridge.markUserEdit()
+  gate.approve('req-stale-rev')
+  await pendingStalePromise
+  const staleResp = responses.get('req-stale-rev') as { success: boolean; conflict?: boolean }
+  assert.equal(staleResp.success, false)
+  assert.equal(staleResp.conflict, true)
+  assert.equal(cards.get('op-stale-rev')?.status, 'stale')
+  assert.equal(codeMock.getValue(), 'const taxRate = 0.10\nconst shipping = 12')
+
+  documentBridge.endRun('confirm-run')
+
+  // 5. Tab switch invalidates pending approval as stale
+  documentBridge.beginRun('confirm-run-2', 'pricing.ts')
+  const pendingTabSwitch = handler({
+    requestId: 'req-tab-switch',
+    command: {
+      action: 'replaceText',
+      runId: 'confirm-run-2',
+      operationId: 'op-tab-switch',
+      agentId: 'writer',
+      search: '12',
+      replace: '30',
+    },
+  })
+  await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+  assert.equal(gate.hasPending('req-tab-switch'), true)
+  gate.invalidateForDocumentChange('other.ts')
+  await pendingTabSwitch
+  const tabResp = responses.get('req-tab-switch') as { success: boolean; stale?: boolean }
+  assert.equal(tabResp.success, false)
+  assert.equal(tabResp.stale, true)
+  assert.equal(cards.get('op-tab-switch')?.status, 'stale')
+
+  // 6. Run cancellation resolves pending approval as cancelled
+  const pendingCancel = handler({
+    requestId: 'req-cancel',
+    command: {
+      action: 'replaceText',
+      runId: 'confirm-run-2',
+      operationId: 'op-cancel',
+      agentId: 'writer',
+      search: '12',
+      replace: '40',
+    },
+  })
+  await new Promise((resolveTick) => setTimeout(resolveTick, 10))
+  assert.equal(gate.hasPending('req-cancel'), true)
+  gate.cancelRun('confirm-run-2')
+  await pendingCancel
+  const cancelResp = responses.get('req-cancel') as { success: boolean; cancelled?: boolean }
+  assert.equal(cancelResp.success, false)
+  assert.equal(cancelResp.cancelled, true)
+  assert.equal(cards.get('op-cancel')?.status, 'cancelled')
+
+  documentBridge.endRun('confirm-run-2')
+
+  // 7. Auto-apply mode executes immediately and records summary card
+  policy = 'auto-apply'
+  documentBridge.beginRun('auto-run', 'pricing.ts')
+  await handler({
+    requestId: 'req-auto',
+    command: {
+      action: 'replaceText',
+      runId: 'auto-run',
+      operationId: 'op-auto',
+      agentId: 'writer',
+      search: '12',
+      replace: '18',
+    },
+  })
+  assert.equal((responses.get('req-auto') as { success: boolean }).success, true)
+  assert.equal(codeMock.getValue(), 'const taxRate = 0.10\nconst shipping = 18')
+  assert.equal(cards.get('op-auto')?.status, 'applied')
+  assert.equal(cards.get('op-auto')?.autoApplied, true)
+
+  documentBridge.endRun('auto-run')
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1507,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyEditConfirmationGateAndPreview()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
