@@ -1,0 +1,616 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..fdc254e 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -77073,11 +77073,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+       var _sourceFormula = _sourceCell.f;
+       var _loop2 = function _loop2(c) {
+         if (_sourceFormula) {
+-          var newFormula = _sourceFormula.replace(/(\$?[A-Z]+)(\$?)(\d+)/g, function (match, colRef, dollar, rowNum) {
+-            if (dollar) return match;
+-            var colIndex = colRef.charCodeAt(0) - 65 + (c - _column[0]);
+-            return "".concat(String.fromCharCode(65 + colIndex)).concat(rowNum);
+-          });
++          var newFormula = shiftFormulaColumns(_sourceFormula, c - _column[0]);
+           updateCell(ctx, _r, c, null, newFormula);
+         } else {
+           updateCell(ctx, _r, c, null, _sourceValue);
+@@ -77091,6 +77087,98 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+   }
+   e.preventDefault();
+ }
++function shiftFormulaColumns(formula, colOffset) {
++  if (!formula || colOffset === 0) return formula;
++  return formula.replace(/"(?:""|[^"])*"|'(?:''|[^'])*'|(\$?)([A-Za-z]+)(\$?)(\d+)/g, function (match, colDollar, colLetters, rowDollar, rowNum, offset, str) {
++    if (!colLetters) return match;
++    var prevChar = offset > 0 ? str.charAt(offset - 1) : "";
++    var nextChar = str.charAt(offset + match.length);
++    if (prevChar && /[A-Za-z0-9_.]/.test(prevChar)) return match;
++    if (nextChar && /[A-Za-z0-9_(!]/.test(nextChar)) return match;
++    if (colDollar) return match;
++    var colIndex = columnCharToIndex(colLetters);
++    if (Number.isNaN(colIndex) || colIndex + colOffset < 0) return match;
++    return "".concat(indexToColumnChar(colIndex + colOffset)).concat(rowDollar).concat(rowNum);
++  });
++}
++function parseTsvData(text) {
++  if (typeof text !== "string" || text.length === 0) return [];
++  var rows = [];
++  var row = [];
++  var field = "";
++  var inQuotes = false;
++  var atFieldStart = true;
++  var fieldWasQuoted = false;
++  var rowHasQuoted = false;
++  var len = text.length;
++  for (var i = 0; i < len; i += 1) {
++    var ch = text.charAt(i);
++    if (inQuotes) {
++      if (ch === '"') {
++        if (i + 1 < len && text.charAt(i + 1) === '"') {
++          field += '"';
++          i += 1;
++        } else {
++          inQuotes = false;
++        }
++      } else if (ch === "\r") {
++        if (i + 1 < len && text.charAt(i + 1) === "\n") {
++          i += 1;
++        }
++        field += "\n";
++      } else {
++        field += ch;
++      }
++    } else if (atFieldStart && ch === '"') {
++      inQuotes = true;
++      atFieldStart = false;
++      fieldWasQuoted = true;
++      rowHasQuoted = true;
++    } else if (ch === "\t") {
++      row.push(field);
++      field = "";
++      atFieldStart = true;
++      fieldWasQuoted = false;
++    } else if (ch === "\r" || ch === "\n") {
++      if (ch === "\r" && i + 1 < len && text.charAt(i + 1) === "\n") {
++        i += 1;
++      }
++      row.push(field);
++      rows.push({
++        cells: row,
++        hasQuoted: rowHasQuoted
++      });
++      row = [];
++      field = "";
++      atFieldStart = true;
++      fieldWasQuoted = false;
++      rowHasQuoted = false;
++    } else {
++      field += ch;
++      atFieldStart = false;
++    }
++  }
++  if (field.length > 0 || row.length > 0 || fieldWasQuoted) {
++    row.push(field);
++    rows.push({
++      cells: row,
++      hasQuoted: rowHasQuoted
++    });
++  }
++  while (rows.length > 0) {
++    var lastRow = rows[rows.length - 1];
++    if (!lastRow.hasQuoted && lastRow.cells.length === 1 && lastRow.cells[0] === "") {
++      rows.pop();
++    } else {
++      break;
++    }
++  }
++  var result = new Array(rows.length);
++  for (var r = 0; r < rows.length; r += 1) {
++    result[r] = rows[r].cells;
++  }
++  return result;
++}
+ function handleShiftWithArrowKey(ctx, e) {
+   var _ctx$luckysheet_selec8;
+   if (ctx.luckysheetCellUpdate.length > 0) {
+@@ -79221,16 +79309,8 @@ function pasteHandler(ctx, data, borderInfo) {
+     jfrefreshgrid(ctx, null, undefined);
+   } else {
+     var _ctx$luckysheet_selec3;
+-    data = data.replace(/\r/g, "");
+-    var dataChe = [];
+-    var che = data.split("\n");
+-    var colchelen = che[0].split("\t").length;
+-    for (var i = 0; i < che.length; i += 1) {
+-      if (che[i].split("\t").length < colchelen) {
+-        continue;
+-      }
+-      dataChe.push(che[i].split("\t"));
+-    }
++    var dataChe = parseTsvData(data);
++    if (dataChe.length === 0) return;
+     var _d = getFlowdata(ctx);
+     if (!_d) return;
+     var last = (_ctx$luckysheet_selec3 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec3 === void 0 ? void 0 : _ctx$luckysheet_selec3[ctx.luckysheet_select_save.length - 1];
+@@ -79238,7 +79318,13 @@ function pasteHandler(ctx, data, borderInfo) {
+     var curR = last.row == null ? 0 : last.row[0];
+     var curC = last.column == null ? 0 : last.column[0];
+     var rlen = dataChe.length;
+-    var clen = dataChe[0].length;
++    var clen = 0;
++    for (var _ri = 0; _ri < rlen; _ri += 1) {
++      if (dataChe[_ri].length > clen) {
++        clen = dataChe[_ri].length;
++      }
++    }
++    if (clen === 0) return;
+     var _has_PartMC = false;
+     if (ctx.config.merge != null) {
+       _has_PartMC = hasPartMC(ctx, ctx.config, curR, curR + rlen - 1, curC, curC + clen - 1);
+@@ -79252,13 +79338,31 @@ function pasteHandler(ctx, data, borderInfo) {
+       expandRowsAndColumns(_d, _addr, _addc);
+     }
+     if (!_d) return;
++    var formulaCells = [];
+     for (var r = 0; r < rlen; r += 1) {
+       var _x = _d[r + curR];
+-      for (var _c2 = 0; _c2 < clen; _c2 += 1) {
++      var rowData = dataChe[r];
++      for (var _c2 = 0; _c2 < rowData.length; _c2 += 1) {
+         var originCell = _x[_c2 + curC];
+-        var _value = dataChe[r][_c2];
++        var _value = rowData[_c2];
++        var isTextFormat = originCell && originCell.ct && originCell.ct.fa === "@";
++        if (!isTextFormat && isFormula(_value)) {
++          if (!originCell) {
++            _x[_c2 + curC] = {
++              f: _value
++            };
++          } else {
++            originCell.f = _value;
++          }
++          formulaCells.push({
++            r: r + curR,
++            c: _c2 + curC,
++            f: _value
++          });
++          continue;
++        }
+         if (isRealNum(_value)) {
+-          if (originCell && originCell.ct && originCell.ct.fa === "@") {
++          if (isTextFormat) {
+             _value = String(_value);
+           } else {
+             _value = parseFloat(_value);
+@@ -79287,9 +79391,35 @@ function pasteHandler(ctx, data, borderInfo) {
+       }
+       _d[r + curR] = _x;
+     }
++    for (var _fi = 0; _fi < formulaCells.length; _fi += 1) {
++      var fItem = formulaCells[_fi];
++      var fRes = execfunction(ctx, fItem.f, fItem.r, fItem.c, ctx.currentSheetId, undefined, false);
++      var fVal = fRes[1];
++      var fCell = _d[fItem.r][fItem.c] || {};
++      if (fCell.ct != null && fCell.ct.fa != null) {
++        fCell.v = fVal;
++        fCell.m = fVal != null ? update(fCell.ct.fa, fVal) : "";
++      } else {
++        var fMask = genarate(fVal);
++        var _fMask = _slicedToArray(fMask, 3);
++        fCell.m = _fMask[0];
++        fCell.ct = _fMask[1];
++        fCell.v = _fMask[2];
++      }
++      fCell.f = fRes[2];
++      _d[fItem.r][fItem.c] = fCell;
++      setFormulaCellInfo(ctx, {
++        r: fItem.r,
++        c: fItem.c,
++        id: ctx.currentSheetId
++      }, _d);
++    }
+     last.row = [curR, curR + rlen - 1];
+     last.column = [curC, curC + clen - 1];
+     jfrefreshgrid(ctx, null, undefined);
++    if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++      groupValuesRefresh(ctx);
++    }
+   }
+ }
+ function setCellHyperlink(ctx, id, r, c, link) {
+@@ -79975,18 +80105,39 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
+   }
+ }
+ function handleFormulaStringPaste(ctx, formulaStr) {
++  if (!ctx.luckysheet_select_save || ctx.luckysheet_select_save.length === 0) return;
+   var r = ctx.luckysheet_select_save[0].row[0];
+   var c = ctx.luckysheet_select_save[0].column[0];
+-  var funcV = execfunction(ctx, formulaStr, r, c, undefined, undefined, true);
+-  var val = funcV[1];
+   var d = getFlowdata(ctx);
+-  if (!d) return;
++  if (!d || !d[r]) return;
++  var funcV = execfunction(ctx, formulaStr, r, c, ctx.currentSheetId, undefined, false);
++  var val = funcV[1];
+   if (!d[r][c]) d[r][c] = {};
+-  d[r][c].m = val.toString();
+-  d[r][c].v = val;
+-  d[r][c].f = formulaStr;
++  if (d[r][c].ct != null && d[r][c].ct.fa != null) {
++    d[r][c].m = val != null ? update(d[r][c].ct.fa, val) : "";
++    d[r][c].v = val;
++  } else {
++    var mask = genarate(val);
++    var _mask = _slicedToArray(mask, 3);
++    d[r][c].m = _mask[0];
++    d[r][c].ct = _mask[1];
++    d[r][c].v = _mask[2];
++  }
++  d[r][c].f = funcV[2];
++  setFormulaCellInfo(ctx, {
++    r: r,
++    c: c,
++    id: ctx.currentSheetId
++  }, d);
++  jfrefreshgrid(ctx, d, [{
++    row: [r, r],
++    column: [c, c]
++  }]);
++  if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++    groupValuesRefresh(ctx);
++  }
+ }
+-function handlePaste(ctx, e) {
++function handlePaste(ctx, e, preParsedEle) {
+   var allowEdit = isAllowEdit(ctx);
+   if (!allowEdit) return;
+   if (selectionCache.isPasteAction) {
+@@ -80087,8 +80238,10 @@ function handlePaste(ctx, e) {
+     } else if (txtdata.indexOf("fortune-copy-action-image") > -1) ; else {
+       if (txtdata.indexOf("table") > -1) {
+         var _ele$querySelectorAll;
+-        var ele = document.createElement("div");
+-        ele.innerHTML = txtdata;
++        var ele = preParsedEle || document.createElement("div");
++        if (!preParsedEle) {
++          ele.innerHTML = txtdata;
++        }
+         var trList = ele.querySelectorAll("table tr");
+         if (trList.length === 0) {
+           ele.remove();
+@@ -80266,7 +80419,7 @@ function handlePaste(ctx, e) {
+                       }
+                     }
+                     if (cp === colspan - 1) {
+-                      var br = td.style.borderLeft;
++                      var br = td.style.borderRight;
+                       if (!_.isEmpty(br) && br.substring(0, 3).toLowerCase() !== "0px") {
+                         var _width3 = td.style.borderRightWidth;
+                         var _type3 = td.style.borderRightStyle;
+@@ -80317,7 +80470,7 @@ function handlePaste(ctx, e) {
+         ele.remove();
+       } else if (clipboardData.files.length === 1 && clipboardData.files[0].type.indexOf("image") > -1) ; else {
+         txtdata = clipboardData.getData("text/plain");
+-        var isExcelFormula = txtdata.startsWith("=");
++        var isExcelFormula = isFormula(txtdata) && txtdata.indexOf("\t") === -1 && txtdata.indexOf("\n") === -1 && txtdata.indexOf("\r") === -1;
+         if (isExcelFormula) {
+           handleFormulaStringPaste(ctx, txtdata);
+         } else {
+@@ -80357,7 +80510,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
+       pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
+     }
+   } else if (data.indexOf("fortune-copy-action-image") > -1) ; else if (triggerType !== "btn") {
+-    var isExcelFormula = clipboardData.startsWith("=");
++    var isExcelFormula = isFormula(clipboardData) && clipboardData.indexOf("\t") === -1 && clipboardData.indexOf("\n") === -1 && clipboardData.indexOf("\r") === -1;
+     if (isExcelFormula) {
+       handleFormulaStringPaste(ctx, clipboardData);
+     } else {
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..7f84f11 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -77083,11 +77083,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+       var _sourceFormula = _sourceCell.f;
+       var _loop2 = function _loop2(c) {
+         if (_sourceFormula) {
+-          var newFormula = _sourceFormula.replace(/(\$?[A-Z]+)(\$?)(\d+)/g, function (match, colRef, dollar, rowNum) {
+-            if (dollar) return match;
+-            var colIndex = colRef.charCodeAt(0) - 65 + (c - _column[0]);
+-            return "".concat(String.fromCharCode(65 + colIndex)).concat(rowNum);
+-          });
++          var newFormula = shiftFormulaColumns(_sourceFormula, c - _column[0]);
+           updateCell(ctx, _r, c, null, newFormula);
+         } else {
+           updateCell(ctx, _r, c, null, _sourceValue);
+@@ -77101,6 +77097,98 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+   }
+   e.preventDefault();
+ }
++function shiftFormulaColumns(formula, colOffset) {
++  if (!formula || colOffset === 0) return formula;
++  return formula.replace(/"(?:""|[^"])*"|'(?:''|[^'])*'|(\$?)([A-Za-z]+)(\$?)(\d+)/g, function (match, colDollar, colLetters, rowDollar, rowNum, offset, str) {
++    if (!colLetters) return match;
++    var prevChar = offset > 0 ? str.charAt(offset - 1) : "";
++    var nextChar = str.charAt(offset + match.length);
++    if (prevChar && /[A-Za-z0-9_.]/.test(prevChar)) return match;
++    if (nextChar && /[A-Za-z0-9_(!]/.test(nextChar)) return match;
++    if (colDollar) return match;
++    var colIndex = columnCharToIndex(colLetters);
++    if (Number.isNaN(colIndex) || colIndex + colOffset < 0) return match;
++    return "".concat(indexToColumnChar(colIndex + colOffset)).concat(rowDollar).concat(rowNum);
++  });
++}
++function parseTsvData(text) {
++  if (typeof text !== "string" || text.length === 0) return [];
++  var rows = [];
++  var row = [];
++  var field = "";
++  var inQuotes = false;
++  var atFieldStart = true;
++  var fieldWasQuoted = false;
++  var rowHasQuoted = false;
++  var len = text.length;
++  for (var i = 0; i < len; i += 1) {
++    var ch = text.charAt(i);
++    if (inQuotes) {
++      if (ch === '"') {
++        if (i + 1 < len && text.charAt(i + 1) === '"') {
++          field += '"';
++          i += 1;
++        } else {
++          inQuotes = false;
++        }
++      } else if (ch === "\r") {
++        if (i + 1 < len && text.charAt(i + 1) === "\n") {
++          i += 1;
++        }
++        field += "\n";
++      } else {
++        field += ch;
++      }
++    } else if (atFieldStart && ch === '"') {
++      inQuotes = true;
++      atFieldStart = false;
++      fieldWasQuoted = true;
++      rowHasQuoted = true;
++    } else if (ch === "\t") {
++      row.push(field);
++      field = "";
++      atFieldStart = true;
++      fieldWasQuoted = false;
++    } else if (ch === "\r" || ch === "\n") {
++      if (ch === "\r" && i + 1 < len && text.charAt(i + 1) === "\n") {
++        i += 1;
++      }
++      row.push(field);
++      rows.push({
++        cells: row,
++        hasQuoted: rowHasQuoted
++      });
++      row = [];
++      field = "";
++      atFieldStart = true;
++      fieldWasQuoted = false;
++      rowHasQuoted = false;
++    } else {
++      field += ch;
++      atFieldStart = false;
++    }
++  }
++  if (field.length > 0 || row.length > 0 || fieldWasQuoted) {
++    row.push(field);
++    rows.push({
++      cells: row,
++      hasQuoted: rowHasQuoted
++    });
++  }
++  while (rows.length > 0) {
++    var lastRow = rows[rows.length - 1];
++    if (!lastRow.hasQuoted && lastRow.cells.length === 1 && lastRow.cells[0] === "") {
++      rows.pop();
++    } else {
++      break;
++    }
++  }
++  var result = new Array(rows.length);
++  for (var r = 0; r < rows.length; r += 1) {
++    result[r] = rows[r].cells;
++  }
++  return result;
++}
+ function handleShiftWithArrowKey(ctx, e) {
+   var _ctx$luckysheet_selec8;
+   if (ctx.luckysheetCellUpdate.length > 0) {
+@@ -79231,16 +79319,8 @@ function pasteHandler(ctx, data, borderInfo) {
+     jfrefreshgrid(ctx, null, undefined);
+   } else {
+     var _ctx$luckysheet_selec3;
+-    data = data.replace(/\r/g, "");
+-    var dataChe = [];
+-    var che = data.split("\n");
+-    var colchelen = che[0].split("\t").length;
+-    for (var i = 0; i < che.length; i += 1) {
+-      if (che[i].split("\t").length < colchelen) {
+-        continue;
+-      }
+-      dataChe.push(che[i].split("\t"));
+-    }
++    var dataChe = parseTsvData(data);
++    if (dataChe.length === 0) return;
+     var _d = getFlowdata(ctx);
+     if (!_d) return;
+     var last = (_ctx$luckysheet_selec3 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec3 === void 0 ? void 0 : _ctx$luckysheet_selec3[ctx.luckysheet_select_save.length - 1];
+@@ -79248,7 +79328,13 @@ function pasteHandler(ctx, data, borderInfo) {
+     var curR = last.row == null ? 0 : last.row[0];
+     var curC = last.column == null ? 0 : last.column[0];
+     var rlen = dataChe.length;
+-    var clen = dataChe[0].length;
++    var clen = 0;
++    for (var _ri = 0; _ri < rlen; _ri += 1) {
++      if (dataChe[_ri].length > clen) {
++        clen = dataChe[_ri].length;
++      }
++    }
++    if (clen === 0) return;
+     var _has_PartMC = false;
+     if (ctx.config.merge != null) {
+       _has_PartMC = hasPartMC(ctx, ctx.config, curR, curR + rlen - 1, curC, curC + clen - 1);
+@@ -79262,13 +79348,31 @@ function pasteHandler(ctx, data, borderInfo) {
+       expandRowsAndColumns(_d, _addr, _addc);
+     }
+     if (!_d) return;
++    var formulaCells = [];
+     for (var r = 0; r < rlen; r += 1) {
+       var _x = _d[r + curR];
+-      for (var _c2 = 0; _c2 < clen; _c2 += 1) {
++      var rowData = dataChe[r];
++      for (var _c2 = 0; _c2 < rowData.length; _c2 += 1) {
+         var originCell = _x[_c2 + curC];
+-        var _value = dataChe[r][_c2];
++        var _value = rowData[_c2];
++        var isTextFormat = originCell && originCell.ct && originCell.ct.fa === "@";
++        if (!isTextFormat && isFormula(_value)) {
++          if (!originCell) {
++            _x[_c2 + curC] = {
++              f: _value
++            };
++          } else {
++            originCell.f = _value;
++          }
++          formulaCells.push({
++            r: r + curR,
++            c: _c2 + curC,
++            f: _value
++          });
++          continue;
++        }
+         if (isRealNum(_value)) {
+-          if (originCell && originCell.ct && originCell.ct.fa === "@") {
++          if (isTextFormat) {
+             _value = String(_value);
+           } else {
+             _value = parseFloat(_value);
+@@ -79297,9 +79401,35 @@ function pasteHandler(ctx, data, borderInfo) {
+       }
+       _d[r + curR] = _x;
+     }
++    for (var _fi = 0; _fi < formulaCells.length; _fi += 1) {
++      var fItem = formulaCells[_fi];
++      var fRes = execfunction(ctx, fItem.f, fItem.r, fItem.c, ctx.currentSheetId, undefined, false);
++      var fVal = fRes[1];
++      var fCell = _d[fItem.r][fItem.c] || {};
++      if (fCell.ct != null && fCell.ct.fa != null) {
++        fCell.v = fVal;
++        fCell.m = fVal != null ? update(fCell.ct.fa, fVal) : "";
++      } else {
++        var fMask = genarate(fVal);
++        var _fMask = _slicedToArray(fMask, 3);
++        fCell.m = _fMask[0];
++        fCell.ct = _fMask[1];
++        fCell.v = _fMask[2];
++      }
++      fCell.f = fRes[2];
++      _d[fItem.r][fItem.c] = fCell;
++      setFormulaCellInfo(ctx, {
++        r: fItem.r,
++        c: fItem.c,
++        id: ctx.currentSheetId
++      }, _d);
++    }
+     last.row = [curR, curR + rlen - 1];
+     last.column = [curC, curC + clen - 1];
+     jfrefreshgrid(ctx, null, undefined);
++    if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++      groupValuesRefresh(ctx);
++    }
+   }
+ }
+ function setCellHyperlink(ctx, id, r, c, link) {
+@@ -79985,18 +80115,39 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
+   }
+ }
+ function handleFormulaStringPaste(ctx, formulaStr) {
++  if (!ctx.luckysheet_select_save || ctx.luckysheet_select_save.length === 0) return;
+   var r = ctx.luckysheet_select_save[0].row[0];
+   var c = ctx.luckysheet_select_save[0].column[0];
+-  var funcV = execfunction(ctx, formulaStr, r, c, undefined, undefined, true);
+-  var val = funcV[1];
+   var d = getFlowdata(ctx);
+-  if (!d) return;
++  if (!d || !d[r]) return;
++  var funcV = execfunction(ctx, formulaStr, r, c, ctx.currentSheetId, undefined, false);
++  var val = funcV[1];
+   if (!d[r][c]) d[r][c] = {};
+-  d[r][c].m = val.toString();
+-  d[r][c].v = val;
+-  d[r][c].f = formulaStr;
++  if (d[r][c].ct != null && d[r][c].ct.fa != null) {
++    d[r][c].m = val != null ? update(d[r][c].ct.fa, val) : "";
++    d[r][c].v = val;
++  } else {
++    var mask = genarate(val);
++    var _mask = _slicedToArray(mask, 3);
++    d[r][c].m = _mask[0];
++    d[r][c].ct = _mask[1];
++    d[r][c].v = _mask[2];
++  }
++  d[r][c].f = funcV[2];
++  setFormulaCellInfo(ctx, {
++    r: r,
++    c: c,
++    id: ctx.currentSheetId
++  }, d);
++  jfrefreshgrid(ctx, d, [{
++    row: [r, r],
++    column: [c, c]
++  }]);
++  if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++    groupValuesRefresh(ctx);
++  }
+ }
+-function handlePaste(ctx, e) {
++function handlePaste(ctx, e, preParsedEle) {
+   var allowEdit = isAllowEdit(ctx);
+   if (!allowEdit) return;
+   if (selectionCache.isPasteAction) {
+@@ -80097,8 +80248,10 @@ function handlePaste(ctx, e) {
+     } else if (txtdata.indexOf("fortune-copy-action-image") > -1) ; else {
+       if (txtdata.indexOf("table") > -1) {
+         var _ele$querySelectorAll;
+-        var ele = document.createElement("div");
+-        ele.innerHTML = txtdata;
++        var ele = preParsedEle || document.createElement("div");
++        if (!preParsedEle) {
++          ele.innerHTML = txtdata;
++        }
+         var trList = ele.querySelectorAll("table tr");
+         if (trList.length === 0) {
+           ele.remove();
+@@ -80276,7 +80429,7 @@ function handlePaste(ctx, e) {
+                       }
+                     }
+                     if (cp === colspan - 1) {
+-                      var br = td.style.borderLeft;
++                      var br = td.style.borderRight;
+                       if (!___default['default'].isEmpty(br) && br.substring(0, 3).toLowerCase() !== "0px") {
+                         var _width3 = td.style.borderRightWidth;
+                         var _type3 = td.style.borderRightStyle;
+@@ -80327,7 +80480,7 @@ function handlePaste(ctx, e) {
+         ele.remove();
+       } else if (clipboardData.files.length === 1 && clipboardData.files[0].type.indexOf("image") > -1) ; else {
+         txtdata = clipboardData.getData("text/plain");
+-        var isExcelFormula = txtdata.startsWith("=");
++        var isExcelFormula = isFormula(txtdata) && txtdata.indexOf("\t") === -1 && txtdata.indexOf("\n") === -1 && txtdata.indexOf("\r") === -1;
+         if (isExcelFormula) {
+           handleFormulaStringPaste(ctx, txtdata);
+         } else {
+@@ -80367,7 +80520,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
+       pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
+     }
+   } else if (data.indexOf("fortune-copy-action-image") > -1) ; else if (triggerType !== "btn") {
+-    var isExcelFormula = clipboardData.startsWith("=");
++    var isExcelFormula = isFormula(clipboardData) && clipboardData.indexOf("\t") === -1 && clipboardData.indexOf("\n") === -1 && clipboardData.indexOf("\r") === -1;
+     if (isExcelFormula) {
+       handleFormulaStringPaste(ctx, clipboardData);
+     } else {

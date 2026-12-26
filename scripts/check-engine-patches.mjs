@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+core+1.0.4.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -40,6 +41,10 @@ check(
 check(
   installedVersion('superdoc') === '1.44.0',
   'superdoc version drifted from 1.44.0; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'core')) === '1.0.4',
+  '@fortune-sheet/core version drifted from 1.0.4; regenerate its patch with patch-package',
 )
 check(
   installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
@@ -143,13 +148,28 @@ check(
   'SuperDoc standalone distribution lacks closed-app or painter cleanup',
 )
 
+const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneCoreDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('function parseTsvData(text)')
+      && content.includes('function shiftFormulaColumns(formula, colOffset)')
+      && content.includes('var br = td.style.borderRight;')
+      && content.includes('function handlePaste(ctx, e, preParsedEle)'),
+    `@fortune-sheet/core patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneDist, file)
   const content = existsSync(target) ? readText(target) : ''
   check(
     content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button')
-      && content.includes('api.setSelection(draftCtx, initialRange, {})'),
+      && content.includes('api.setSelection(draftCtx, initialRange, {})')
+      && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
