@@ -257,21 +257,29 @@ pub fn edit(
     request: PresentationEditRequest,
     reuse_data: Option<&[u8]>,
 ) -> AppResult<PresentationEditResult> {
-    if request.data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
+    edit_bytes(&request.data, request.operation, reuse_data)
+}
+
+pub fn edit_bytes(
+    data: &[u8],
+    operation: PresentationEditOperation,
+    reuse_data: Option<&[u8]>,
+) -> AppResult<PresentationEditResult> {
+    if data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
         return Err(AppError::dependency_missing(
             "Legacy .ppt files must be converted with LibreOffice, WPS Presentation, or PowerPoint before editing",
         ));
     }
 
-    validate_operation_limits(&request.operation)?;
+    validate_operation_limits(&operation)?;
 
-    let mut package = Package::open(&request.data)?;
+    let mut package = Package::open(data)?;
     let initial_order = slide_order(&package)?;
     if initial_order.is_empty() {
         return Err(invalid_presentation("The presentation contains no slides"));
     }
 
-    match request.operation {
+    match operation {
         PresentationEditOperation::Inspect { slide_index } => {
             let index = clamp_slide_index(slide_index, initial_order.len());
             let text = inspect_slide(&package, &initial_order[index])?;

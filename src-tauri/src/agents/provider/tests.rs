@@ -611,6 +611,61 @@ fn streaming_usage_merge_recomputes_misses_and_extracts_cache_writes() {
 }
 
 #[test]
+fn streaming_usage_merge_sums_split_prompt_and_completion_chunks() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(&mut usage, &json!({ "prompt_tokens": 1000 }));
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.total_tokens, 1000);
+
+    merge_openai_stream_usage(&mut usage, &json!({ "completion_tokens": 50 }));
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.total_tokens, 1050);
+
+    let mut with_initial_total = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(
+        &mut with_initial_total,
+        &json!({ "prompt_tokens": 1000, "total_tokens": 1000 }),
+    );
+    assert_eq!(with_initial_total.total_tokens, 1000);
+    merge_openai_stream_usage(&mut with_initial_total, &json!({ "completion_tokens": 50 }));
+    assert_eq!(with_initial_total.total_tokens, 1050);
+}
+
+#[test]
+fn streaming_usage_merge_prefers_explicit_total_tokens_and_preserves_across_cache_chunks() {
+    let mut usage = AgentCacheUsage {
+        requests: 1,
+        ..AgentCacheUsage::default()
+    };
+    merge_openai_stream_usage(&mut usage, &json!({ "prompt_tokens": 1000 }));
+    assert_eq!(usage.total_tokens, 1000);
+
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({ "completion_tokens": 50, "total_tokens": 1200 }),
+    );
+    assert_eq!(usage.prompt_tokens, 1000);
+    assert_eq!(usage.completion_tokens, 50);
+    assert_eq!(usage.total_tokens, 1200);
+
+    // A trailing cache-detail chunk without `total_tokens` must not clobber
+    // an earlier higher explicit `total_tokens`.
+    merge_openai_stream_usage(
+        &mut usage,
+        &json!({ "prompt_tokens_details": { "cached_tokens": 800 } }),
+    );
+    assert_eq!(usage.cache_read_tokens, 800);
+    assert_eq!(usage.total_tokens, 1200);
+}
+
+#[test]
 fn resolves_builtin_catalog_providers_beyond_initial_five() {
     let temp = tempfile::tempdir().unwrap();
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
@@ -665,4 +720,580 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
     .unwrap();
     handle.join().unwrap();
     assert_eq!(result.text, "recovered");
+}
+
+#[test]
+fn ignores_null_error_fields_across_provider_payloads() {
+    let (openai_text, _, _) = parse_openai_events(vec![(
+        "message".to_owned(),
+        json!({
+            "error": null,
+            "choices": [{ "delta": { "content": "ok-openai" } }]
+        }),
+    )])
+    .unwrap();
+    assert_eq!(openai_text, "ok-openai");
+
+    let (anthropic_text, _) = parse_anthropic_events(vec![(
+        "content_block_delta".to_owned(),
+        json!({
+            "type": "content_block_delta",
+            "error": null,
+            "delta": { "type": "text_delta", "text": "ok-anthropic" }
+        }),
+    )])
+    .unwrap();
+    assert_eq!(anthropic_text, "ok-anthropic");
+
+    let (google_text, _) = parse_google_events(vec![(
+        "message".to_owned(),
+        json!({
+            "error": null,
+            "candidates": [{ "content": { "parts": [{ "text": "ok-google" }] } }]
+        }),
+    )])
+    .unwrap();
+    assert_eq!(google_text, "ok-google");
+
+    let non_null_err = check_provider_error(&json!({ "error": "upstream failed" })).unwrap_err();
+    assert_eq!(non_null_err.code, "provider-error");
+    assert_eq!(non_null_err.message, "upstream failed");
+}
+
+#[test]
+fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
+    let (text, unmeasured) = parse_anthropic_events(vec![
+        (
+            "message_start".to_owned(),
+            json!({
+                "type": "message_start",
+                "message": { "usage": { "input_tokens": 42 } }
+            }),
+        ),
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "hello" }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "usage": { "output_tokens": 8 }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(text, "hello");
+    assert!(!unmeasured.measured);
+    assert_eq!(unmeasured.prompt_tokens, 42);
+    assert_eq!(unmeasured.cache_miss_tokens, 0);
+    assert_eq!(unmeasured.completion_tokens, 8);
+    assert_eq!(unmeasured.total_tokens, 50);
+    assert!((unmeasured.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    let (_, measured_later) = parse_anthropic_events(vec![
+        (
+            "message_start".to_owned(),
+            json!({
+                "type": "message_start",
+                "message": { "usage": { "input_tokens": 15 } }
+            }),
+        ),
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "world" }
+            }),
+        ),
+        (
+            "message_delta".to_owned(),
+            json!({
+                "type": "message_delta",
+                "usage": {
+                    "cache_read_input_tokens": 60,
+                    "cache_creation_input_tokens": 25,
+                    "output_tokens": 10
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert!(measured_later.measured);
+    assert_eq!(measured_later.cache_miss_tokens, 15);
+    assert_eq!(measured_later.cache_read_tokens, 60);
+    assert_eq!(measured_later.cache_write_tokens, 25);
+    assert_eq!(measured_later.prompt_tokens, 100);
+    assert_eq!(measured_later.completion_tokens, 10);
+    assert_eq!(measured_later.total_tokens, 110);
+    assert!((measured_later.hit_rate - 0.6).abs() < 1e-9);
+}
+
+#[test]
+fn google_stream_merges_partial_usage_metadata_chunks() {
+    let (text, usage) = parse_google_events(vec![
+        (
+            "message".to_owned(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "Hel" }] } }],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "cachedContentTokenCount": 60,
+                    "thoughtsTokenCount": 20,
+                    "totalTokenCount": 120
+                }
+            }),
+        ),
+        (
+            "message".to_owned(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "lo" }] } }],
+                "usageMetadata": {
+                    "candidatesTokenCount": 30
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(text, "Hello");
+    assert!(usage.measured);
+    assert_eq!(usage.prompt_tokens, 100);
+    assert_eq!(usage.cache_read_tokens, 60);
+    assert_eq!(usage.cache_miss_tokens, 40);
+    assert_eq!(usage.completion_tokens, 30);
+    assert_eq!(usage.reasoning_tokens, 20);
+    assert_eq!(usage.total_tokens, 150);
+    assert!((usage.hit_rate - 0.6).abs() < 1e-9);
+}
+
+#[test]
+fn parse_retry_after_clamps_huge_floats_and_rejects_invalid_numbers() {
+    use reqwest::header::HeaderValue;
+    use std::time::Duration;
+
+    let max = Duration::from_secs(15);
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("1e30"))),
+        Some(max)
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("18446744073709551616"))),
+        Some(max)
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("2.5"))),
+        Some(Duration::from_millis(2500))
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-1"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-0.5"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("NaN"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("inf"))),
+        None
+    );
+    assert_eq!(
+        parse_retry_after(Some(&HeaderValue::from_static("-inf"))),
+        None
+    );
+}
+
+#[test]
+fn parse_retry_after_parses_rfc9110_http_dates() {
+    use reqwest::header::HeaderValue;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let anchor = UNIX_EPOCH + Duration::from_secs(784_111_777);
+
+    let future_within_cap = HeaderValue::from_static("Sun, 06 Nov 1994 08:49:42 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&future_within_cap), anchor),
+        Some(Duration::from_secs(5))
+    );
+
+    let future_beyond_cap = HeaderValue::from_static("Sun, 06 Nov 1994 08:51:37 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&future_beyond_cap), anchor),
+        Some(Duration::from_secs(15))
+    );
+
+    let past = HeaderValue::from_static("Sun, 06 Nov 1994 08:49:00 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&past), anchor),
+        Some(Duration::ZERO)
+    );
+
+    let pre_epoch = HeaderValue::from_static("Wed, 31 Dec 1969 23:59:59 GMT");
+    assert_eq!(
+        parse_retry_after_at(Some(&pre_epoch), anchor),
+        Some(Duration::ZERO)
+    );
+
+    for invalid in [
+        "Sun, 31 Feb 1994 08:49:37 GMT",
+        "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "not-a-date",
+    ] {
+        let header = HeaderValue::from_static(invalid);
+        assert_eq!(
+            parse_retry_after_at(Some(&header), anchor),
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_502_error_response_returns_provider_http_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let body_size = MAX_PROVIDER_BODY_BYTES + 1024;
+    let handle = std::thread::spawn(move || {
+        let mut body = Vec::with_capacity(body_size);
+        let prefix = b"<html><body>upstream gateway overloaded</body></html>";
+        body.extend_from_slice(prefix);
+        body.resize(body_size, b'x');
+        let headers = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nRetry-After: 0\r\nContent-Length: {body_size}\r\nConnection: close\r\n\r\n"
+        );
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let error = send_provider_payload(request, &CancellationToken::new(), None)
+        .await
+        .err()
+        .expect("502 should return an error");
+    handle.join().unwrap();
+    assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+    assert!(error.retryable);
+    assert_eq!(
+        error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("status"))
+            .and_then(Value::as_u64),
+        Some(502)
+    );
+    assert!(error.message.contains("502"), "message={}", error.message);
+    assert!(
+        error.message.contains("upstream gateway overloaded"),
+        "message={}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn mid_stream_sse_drop_maps_to_retryable_transport_error() {
+    let response = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n\r\n",
+        "31\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\r\n",
+        "20\r\n",
+        "data: truncated",
+    );
+    let address = serve_once(response.as_bytes(), None);
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let error = send_provider_payload(request, &CancellationToken::new(), None)
+        .await
+        .err()
+        .expect("truncated chunked stream should fail");
+    assert_eq!(error.code, codes::HTTP_ERROR);
+    assert!(error.retryable);
+}
+
+#[test]
+fn downgrade_cache_is_scoped_per_model() {
+    let google = ResolvedProvider {
+        id: "google-model-scope-test".to_owned(),
+        api: "https://generativelanguage.googleapis.com".to_owned(),
+        protocol: ProviderProtocol::Google,
+        is_local: false,
+    };
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.0-flash"), 0);
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.5-pro"), 0);
+
+    record_unsupported_features(&google, "gemini-2.0-flash", FEAT_THINKING);
+
+    assert_eq!(
+        cached_unsupported_features(&google, "gemini-2.0-flash"),
+        FEAT_THINKING
+    );
+    assert_eq!(cached_unsupported_features(&google, "gemini-2.5-pro"), 0);
+}
+
+#[test]
+fn is_http_400_requires_exact_400_status_and_ignores_body_substrings() {
+    let err_500_with_400_body = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 500 Internal Server Error: upstream returned HTTP 400 Bad Request (400 tokens)",
+    )
+    .with_details(json!({ "status": 500 }));
+    assert!(!is_http_400(&err_500_with_400_body));
+
+    let err_429_with_400_body = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 429 Too Many Requests: limit is 400 requests/min",
+    )
+    .with_details(json!({ "status": 429 }));
+    assert!(!is_http_400(&err_429_with_400_body));
+
+    let err_502_no_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 502 Bad Gateway: upstream 400 error",
+    );
+    assert!(!is_http_400(&err_502_no_details));
+
+    let err_4001_no_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 4001: custom code",
+    );
+    assert!(!is_http_400(&err_4001_no_details));
+
+    let non_http_error = AppError::new(
+        codes::PROVIDER_ERROR,
+        "Provider returned HTTP 400 Bad Request: wrong code",
+    );
+    assert!(!is_http_400(&non_http_error));
+
+    let real_400_with_details = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 400 Bad Request: unknown field",
+    )
+    .with_details(json!({ "status": 400 }));
+    assert!(is_http_400(&real_400_with_details));
+
+    let real_400_prefix_only = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 400 Bad Request: unknown field",
+    );
+    assert!(is_http_400(&real_400_prefix_only));
+}
+
+#[tokio::test]
+async fn exhausted_downgrade_loop_propagates_last_upstream_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let bodies = [
+            r#"{"error":{"message":"unknown field: stream_options"}}"#,
+            r#"{"error":{"message":"unknown field: reasoning_effort"}}"#,
+            r#"{"error":{"message":"unknown field: thinking"}}"#,
+            r#"{"error":{"message":"unknown field: prompt_cache_key"}}"#,
+            r#"{"error":{"message":"unknown field: reasoning_content (upstream-final-400)"}}"#,
+        ];
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let reply = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+    let provider = ResolvedProvider {
+        id: "exhausted-downgrade-test".to_owned(),
+        api: format!("http://{address}/v1?proxy=opencode.ai"),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+    let mut assistant = ProviderMessage::new("assistant", "prior");
+    assistant.reasoning_content = Some("prior thought".to_owned());
+    let messages = vec![
+        ProviderMessage::new("user", "hi"),
+        assistant,
+        ProviderMessage::new("user", "next"),
+    ];
+    let cancellation = CancellationToken::new();
+    let context = CompletionContext {
+        conversation_id: "conv",
+        cancellation: &cancellation,
+        on_delta: None,
+    };
+    let error = complete_openai(
+        &store,
+        &provider,
+        "deepseek-r1",
+        &Some(json!({ "kind": "effort", "value": "high" })),
+        &messages,
+        &context,
+    )
+    .await
+    .unwrap_err();
+    handle.join().unwrap();
+
+    assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+    assert!(
+        error.message.contains("upstream-final-400"),
+        "expected upstream error message, got: {}",
+        error.message
+    );
+}
+
+#[test]
+fn google_stream_url_preserves_unreserved_chars_and_strips_models_prefix() {
+    let base = "https://generativelanguage.googleapis.com";
+    let expected =
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+    assert_eq!(google_stream_url(base, "gemini-2.5-pro"), expected);
+    assert_eq!(google_stream_url(base, "models/gemini-2.5-pro"), expected);
+    assert_eq!(
+        google_stream_url(
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "models/gemini_2.5-pro~preview"
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini_2.5-pro~preview:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        google_stream_url(base, "gemini 2.5/extra?foo=bar"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini%202.5%2Fextra%3Ffoo%3Dbar:streamGenerateContent?alt=sse"
+    );
+}
+
+#[test]
+fn reasoning_dialects_emit_protocol_valid_payloads() {
+    let msgs = vec![ProviderMessage::new("user", "hello")];
+
+    let official_openai = ResolvedProvider {
+        id: "openai".to_owned(),
+        api: "https://api.openai.com/v1".to_owned(),
+        protocol: ProviderProtocol::Openai,
+        is_local: false,
+    };
+    let openai_budget = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 8192 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget["reasoning_effort"], json!("medium"));
+    assert!(openai_budget.get("thinking").is_none());
+
+    let openai_budget_high = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 16_384 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget_high["reasoning_effort"], json!("high"));
+    assert!(openai_budget_high.get("thinking").is_none());
+
+    let openai_budget_low = openai_request_body(
+        &official_openai,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 1024 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(openai_budget_low["reasoning_effort"], json!("low"));
+
+    let generic_compat = ResolvedProvider {
+        id: "custom-gateway".to_owned(),
+        api: "https://gateway.example/v1".to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let compat_enabled = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "enabled" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_enabled["reasoning_effort"], json!("medium"));
+    assert!(compat_enabled.get("thinking").is_none());
+
+    let compat_disabled = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_disabled["reasoning_effort"], json!("none"));
+    assert!(compat_disabled.get("thinking").is_none());
+
+    let compat_budget = openai_request_body(
+        &generic_compat,
+        "gpt-5",
+        &Some(json!({ "kind": "budget", "tokens": 16_384 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(compat_budget["reasoning_effort"], json!("high"));
+    assert!(compat_budget.get("thinking").is_none());
+
+    let qwq_body = openai_request_body(
+        &generic_compat,
+        "qwq-32b",
+        &Some(json!({ "kind": "budget", "tokens": 4096 })),
+        &msgs,
+        "conv",
+        0,
+    );
+    assert_eq!(qwq_body["enable_thinking"], json!(true));
+    assert_eq!(qwq_body["thinking_budget"], json!(4096));
+    assert!(qwq_body.get("thinking").is_none());
+
+    let anth_disabled = anthropic_request_body(
+        "claude-sonnet-4-6",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+    );
+    assert_eq!(anth_disabled["thinking"], json!({ "type": "disabled" }));
+
+    let anth_disabled_downgraded = anthropic_request_body_with_flags(
+        "claude-sonnet-4-6",
+        &Some(json!({ "kind": "disabled" })),
+        &msgs,
+        FEAT_THINKING,
+    );
+    assert!(anth_disabled_downgraded.get("thinking").is_none());
+
+    let anth_xhigh = anthropic_request_body(
+        "claude-opus-4-6",
+        &Some(json!({ "kind": "effort", "value": "xhigh" })),
+        &msgs,
+    );
+    assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
 }

@@ -157,20 +157,21 @@ impl<'a> Package<'a> {
         )))
     }
 
-    pub(super) fn optional_part(&self, name: &str) -> Option<&[u8]> {
+    pub(super) fn optional_part(&self, name: &str) -> AppResult<Option<&[u8]>> {
         let key = name.to_ascii_lowercase();
         if self.removals.contains(&key) {
-            return None;
+            return Ok(None);
         }
         if let Some(bytes) = self.replacements.get(&key) {
-            return Some(bytes.as_slice());
+            return Ok(Some(bytes.as_slice()));
         }
         if let Some((_, bytes)) = self.additions.get(&key) {
-            return Some(bytes.as_slice());
+            return Ok(Some(bytes.as_slice()));
         }
-        self.original
-            .get(&key)
-            .and_then(|entry| self.load_original(entry).ok())
+        if let Some(entry) = self.original.get(&key) {
+            return self.load_original(entry).map(Some);
+        }
+        Ok(None)
     }
 
     pub(super) fn contains(&self, name: &str) -> bool {
@@ -466,7 +467,7 @@ mod tests {
         assert_eq!(package.part("PPT/Slides/Slide1.XML").unwrap(), slide_xml);
         assert_eq!(
             package.optional_part("PPT/SLIDES/SLIDE1.XML").unwrap(),
-            slide_xml
+            Some(slide_xml.as_slice())
         );
 
         let parsed_types =
@@ -671,5 +672,12 @@ mod tests {
         let err = package.part("ppt/media/forged.bin").unwrap_err();
         assert_eq!(err.code, "invalid-presentation");
         assert!(entry.bytes.get().is_none());
+
+        let opt_err = package.optional_part("ppt/media/forged.bin").unwrap_err();
+        assert_eq!(opt_err.code, "invalid-presentation");
+        assert_eq!(
+            package.optional_part("ppt/media/missing.bin").unwrap(),
+            None
+        );
     }
 }
