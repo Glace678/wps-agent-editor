@@ -1,0 +1,142 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..3a930bb 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -56140,12 +56140,12 @@ var operatorjson = {};
+ for (var i = 0; i < operatorArr.length; i += 1) {
+   operatorjson[operatorArr[i].toString()] = 1;
+ }
+-var simpleSheetName = "[A-Za-z0-9_\xC0-\u02AF]+";
++var simpleSheetName = "[\\p{L}_][\\p{L}\\p{N}_.]*";
+ var quotedSheetName = "'(?:(?!').|'')*'";
+ var sheetNameRegexp = "(".concat(simpleSheetName, "|").concat(quotedSheetName, ")!");
+ var rowColumnRegexp = "[$]?[A-Za-z]+[$]?[0-9]+";
+ var rowColumnWithSheetName = "(?:".concat(sheetNameRegexp, ")?(").concat(rowColumnRegexp, ")");
+-var LABEL_EXTRACT_REGEXP = new RegExp("^".concat(rowColumnWithSheetName, "(?:[:]").concat(rowColumnWithSheetName, ")?$"));
++var LABEL_EXTRACT_REGEXP = new RegExp("^".concat(rowColumnWithSheetName, "(?:[:]").concat(rowColumnWithSheetName, ")?$"), "u");
+ function isFormula(value) {
+   return _.isString(value) && value.slice(0, 1) === "=" && value.length > 1;
+ }
+@@ -56361,11 +56361,14 @@ function getcellrange(ctx, txt, formulaId, data) {
+       starttxt1 = _matchRes[2],
+       sheettxt2 = _matchRes[3],
+       starttxt2 = _matchRes[4];
+-    if (sheettxt2 != null && sheettxt1 !== sheettxt2) {
+-      return null;
++    sheettxt = sheettxt1.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
++    if (sheettxt2 != null) {
++      var sheettxt2Unquoted = sheettxt2.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
++      if (sheettxt.toLowerCase() !== sheettxt2Unquoted.toLowerCase()) {
++        return null;
++      }
+     }
+     rangetxt = starttxt2 ? "".concat(starttxt1, ":").concat(starttxt2) : starttxt1;
+-    sheettxt = sheettxt1.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
+     _.forEach(luckysheetfile, function (f) {
+       if (sheettxt === f.name) {
+         sheetId = f.id;
+@@ -56374,6 +56377,17 @@ function getcellrange(ctx, txt, formulaId, data) {
+       }
+       return true;
+     });
++    if (sheetId == null) {
++      var sheettxtLower = sheettxt.toLowerCase();
++      _.forEach(luckysheetfile, function (f) {
++        if (typeof f.name === "string" && sheettxtLower === f.name.toLowerCase()) {
++          sheetId = f.id;
++          sheetdata = f.data;
++          return false;
++        }
++        return true;
++      });
++    }
+   } else {
+     var _i = formulaId;
+     if (_.isNil(_i)) {
+@@ -75974,6 +75988,15 @@ function getSheetIdByName(ctx, name) {
+       return ctx.luckysheetfile[i].id;
+     }
+   }
++  if (typeof name === "string") {
++    var targetLower = name.toLowerCase();
++    for (var j = 0; j < ctx.luckysheetfile.length; j += 1) {
++      var sheetName = ctx.luckysheetfile[j].name;
++      if (typeof sheetName === "string" && sheetName.toLowerCase() === targetLower) {
++        return ctx.luckysheetfile[j].id;
++      }
++    }
++  }
+   return null;
+ }
+ function getSheetByIndex(ctx, id) {
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..c436b8f 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -56150,12 +56150,12 @@ var operatorjson = {};
+ for (var i = 0; i < operatorArr.length; i += 1) {
+   operatorjson[operatorArr[i].toString()] = 1;
+ }
+-var simpleSheetName = "[A-Za-z0-9_\xC0-\u02AF]+";
++var simpleSheetName = "[\\p{L}_][\\p{L}\\p{N}_.]*";
+ var quotedSheetName = "'(?:(?!').|'')*'";
+ var sheetNameRegexp = "(".concat(simpleSheetName, "|").concat(quotedSheetName, ")!");
+ var rowColumnRegexp = "[$]?[A-Za-z]+[$]?[0-9]+";
+ var rowColumnWithSheetName = "(?:".concat(sheetNameRegexp, ")?(").concat(rowColumnRegexp, ")");
+-var LABEL_EXTRACT_REGEXP = new RegExp("^".concat(rowColumnWithSheetName, "(?:[:]").concat(rowColumnWithSheetName, ")?$"));
++var LABEL_EXTRACT_REGEXP = new RegExp("^".concat(rowColumnWithSheetName, "(?:[:]").concat(rowColumnWithSheetName, ")?$"), "u");
+ function isFormula(value) {
+   return ___default['default'].isString(value) && value.slice(0, 1) === "=" && value.length > 1;
+ }
+@@ -56371,11 +56371,14 @@ function getcellrange(ctx, txt, formulaId, data) {
+       starttxt1 = _matchRes[2],
+       sheettxt2 = _matchRes[3],
+       starttxt2 = _matchRes[4];
+-    if (sheettxt2 != null && sheettxt1 !== sheettxt2) {
+-      return null;
++    sheettxt = sheettxt1.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
++    if (sheettxt2 != null) {
++      var sheettxt2Unquoted = sheettxt2.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
++      if (sheettxt.toLowerCase() !== sheettxt2Unquoted.toLowerCase()) {
++        return null;
++      }
+     }
+     rangetxt = starttxt2 ? "".concat(starttxt1, ":").concat(starttxt2) : starttxt1;
+-    sheettxt = sheettxt1.replace(/^'|'$/g, "").replace(/\\'/g, "'").replace(/''/g, "'");
+     ___default['default'].forEach(luckysheetfile, function (f) {
+       if (sheettxt === f.name) {
+         sheetId = f.id;
+@@ -56384,6 +56387,17 @@ function getcellrange(ctx, txt, formulaId, data) {
+       }
+       return true;
+     });
++    if (sheetId == null) {
++      var sheettxtLower = sheettxt.toLowerCase();
++      ___default['default'].forEach(luckysheetfile, function (f) {
++        if (typeof f.name === "string" && sheettxtLower === f.name.toLowerCase()) {
++          sheetId = f.id;
++          sheetdata = f.data;
++          return false;
++        }
++        return true;
++      });
++    }
+   } else {
+     var _i = formulaId;
+     if (___default['default'].isNil(_i)) {
+@@ -75984,6 +75998,15 @@ function getSheetIdByName(ctx, name) {
+       return ctx.luckysheetfile[i].id;
+     }
+   }
++  if (typeof name === "string") {
++    var targetLower = name.toLowerCase();
++    for (var j = 0; j < ctx.luckysheetfile.length; j += 1) {
++      var sheetName = ctx.luckysheetfile[j].name;
++      if (typeof sheetName === "string" && sheetName.toLowerCase() === targetLower) {
++        return ctx.luckysheetfile[j].id;
++      }
++    }
++  }
+   return null;
+ }
+ function getSheetByIndex(ctx, id) {
