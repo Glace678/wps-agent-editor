@@ -11,6 +11,7 @@ import {
   normalizeSystemFontFamilyName,
   type SystemFontFace,
 } from './system-fonts'
+import { getCappedExcelDevicePixelRatio } from './excel-viewport-lifecycle'
 
 const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2')
 const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
@@ -508,7 +509,7 @@ function cancelCanvasDprResyncForShell(shell: HTMLElement) {
 }
 
 function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
-  const liveDpr = window.devicePixelRatio || 1
+  const liveDpr = getCappedExcelDevicePixelRatio()
   if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) return
   if (dprResyncFrames.has(canvas)) return
   const frameId = requestAnimationFrame(() => {
@@ -722,11 +723,12 @@ export function registerExcelRenderingShell(shell: HTMLElement): () => void {
   }
 }
 
-function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement) {
+function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement, sheetDpr?: number) {
   if (canvas.width === 0 || canvas.height === 0) return
   const dpr = window.devicePixelRatio || 1
-  const cssW = canvas.width / dpr
-  const cssH = canvas.height / dpr
+  const backingDpr = sheetDpr && sheetDpr > 0 ? sheetDpr : getCappedExcelDevicePixelRatio()
+  const cssW = canvas.width / backingDpr
+  const cssH = canvas.height / backingDpr
   const width = `${Math.round(cssW * 10000) / 10000}px`
   const height = `${Math.round(cssH * 10000) / 10000}px`
   if (canvas.style.width !== width) canvas.style.width = width
@@ -793,7 +795,7 @@ function installNativeDarkCanvasRendering() {
       const sheetCtx = this.sheetCtx as unknown as FortuneLiveContextLike | undefined
       if (worksheetCanvas) {
         scheduleCanvasDprResync(canvas, sheetCtx?.devicePixelRatio)
-        snapCanvasCssSizeToBacking(canvas)
+        snapCanvasCssSizeToBacking(canvas, sheetCtx?.devicePixelRatio)
       }
 
       try {

@@ -1,0 +1,172 @@
+export const MAX_EXCEL_DEVICE_PIXEL_RATIO = 2
+
+export function getCappedExcelDevicePixelRatio(rawDpr?: number): number {
+  const candidate = rawDpr !== undefined
+    ? rawDpr
+    : (typeof window !== 'undefined' ? window.devicePixelRatio : 1)
+  const normalized = typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+    ? candidate
+    : 1
+  return Math.min(normalized, MAX_EXCEL_DEVICE_PIXEL_RATIO)
+}
+
+export interface CanvasDimensionsLike {
+  width: number
+  height: number
+}
+
+export interface CanvasContainerLike {
+  querySelectorAll(selector: string): ArrayLike<CanvasDimensionsLike>
+}
+
+export function releaseExcelCanvases(root: CanvasContainerLike | null | undefined): number {
+  if (!root) return 0
+  const canvases = root.querySelectorAll('canvas')
+  for (let i = 0; i < canvases.length; i += 1) {
+    const canvas = canvases[i]
+    if (!canvas) continue
+    canvas.width = 0
+    canvas.height = 0
+  }
+  return canvases.length
+}
+
+export interface ExcelLayoutSyncRequest {
+  toolbar?: boolean
+  viewport?: boolean
+}
+
+export interface ExcelLayoutSyncSchedulerOptions {
+  resizeToolbar: () => void
+  syncViewport: () => void
+  requestFrame?: (cb: FrameRequestCallback) => number
+  cancelFrame?: (id: number) => void
+}
+
+export interface ExcelLayoutSyncScheduler {
+  schedule: (request: ExcelLayoutSyncRequest) => void
+  cancel: () => void
+  hasPendingFrame: () => boolean
+}
+
+export function createExcelLayoutSyncScheduler({
+  resizeToolbar,
+  syncViewport,
+  requestFrame = (cb) => requestAnimationFrame(cb),
+  cancelFrame = (id) => cancelAnimationFrame(id),
+}: ExcelLayoutSyncSchedulerOptions): ExcelLayoutSyncScheduler {
+  let frameId: number | null = null
+  let pendingToolbar = false
+  let pendingViewport = false
+
+  const flush = () => {
+    frameId = null
+    const shouldResizeToolbar = pendingToolbar
+    const shouldSyncViewport = pendingViewport
+    pendingToolbar = false
+    pendingViewport = false
+    if (shouldResizeToolbar) resizeToolbar()
+    if (shouldSyncViewport) syncViewport()
+  }
+
+  return {
+    schedule(request) {
+      if (request.toolbar) pendingToolbar = true
+      if (request.viewport) pendingViewport = true
+      if (!pendingToolbar && !pendingViewport) return
+      if (frameId !== null) return
+      frameId = requestFrame(flush)
+    },
+    cancel() {
+      if (frameId !== null) {
+        cancelFrame(frameId)
+        frameId = null
+      }
+      pendingToolbar = false
+      pendingViewport = false
+    },
+    hasPendingFrame() {
+      return frameId !== null
+    },
+  }
+}
+
+export interface ClickableButtonLike {
+  click: () => void
+}
+
+export interface ZoomButtonListLike {
+  readonly length: number
+  item(index: number): ClickableButtonLike | null
+}
+
+export interface WheelZoomEventLike {
+  ctrlKey: boolean
+  metaKey: boolean
+  deltaY: number
+  preventDefault: () => void
+  stopPropagation: () => void
+}
+
+export interface ExcelZoomWheelCoalescerOptions {
+  getZoomButtons: () => ZoomButtonListLike
+  requestFrame?: (cb: FrameRequestCallback) => number
+  cancelFrame?: (id: number) => void
+}
+
+export interface ExcelZoomWheelCoalescer {
+  handleWheel: (event: WheelZoomEventLike) => boolean
+  cancel: () => void
+  hasPendingFrame: () => boolean
+}
+
+export function createExcelZoomWheelCoalescer({
+  getZoomButtons,
+  requestFrame = (cb) => requestAnimationFrame(cb),
+  cancelFrame = (id) => cancelAnimationFrame(id),
+}: ExcelZoomWheelCoalescerOptions): ExcelZoomWheelCoalescer {
+  let frameId: number | null = null
+  let pendingDeltaY = 0
+
+  const resolveZoomButton = (deltaY: number): ClickableButtonLike | null => {
+    if (deltaY === 0) return null
+    const buttons = getZoomButtons()
+    if (buttons.length === 0) return null
+    return deltaY < 0
+      ? buttons.item(buttons.length - 1)
+      : buttons.item(0)
+  }
+
+  const flush = () => {
+    frameId = null
+    const deltaY = pendingDeltaY
+    pendingDeltaY = 0
+    const button = resolveZoomButton(deltaY)
+    button?.click()
+  }
+
+  return {
+    handleWheel(event) {
+      if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return false
+      if (!resolveZoomButton(event.deltaY)) return false
+
+      event.preventDefault()
+      event.stopPropagation()
+      pendingDeltaY += event.deltaY
+      if (frameId === null) {
+        frameId = requestFrame(flush)
+      }
+      return true
+    },
+    cancel() {
+      if (frameId !== null) {
+        cancelFrame(frameId)
+        frameId = null
+      }
+      pendingDeltaY = 0
+    },
+    hasPendingFrame() {
+      return frameId !== null
+    },
+  }
+}

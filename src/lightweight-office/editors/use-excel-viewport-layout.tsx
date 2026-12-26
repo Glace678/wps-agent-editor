@@ -5,6 +5,10 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { decorateExcelToolbarShortcuts } from '../utils/excel-toolbar-shortcuts'
+import {
+  createExcelLayoutSyncScheduler,
+  createExcelZoomWheelCoalescer,
+} from '../utils/excel-viewport-lifecycle'
 import { registerDocumentZoomOverride, type DocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 
 interface ExcelViewportLayoutOptions {
@@ -26,15 +30,11 @@ export function useExcelViewportLayout({
     const shell = shellRef.current
     if (!shell || !sheets) return
 
-    // Fortune Sheet only observes window.resize. Forward container resizes
-    // (sidebar drag AND sidebar collapse/expand animations) synchronously in
-    // the same rendering frame via `flushSync` + `syncViewportSize` (which
-    // skips full row/col data recalculation and paints in useLayoutEffect
-    // before the browser paints). This eliminates both collapse black voids
-    // and expand/collapse settle lag.
+    // Fortune Sheet only observes window.resize. Coalesce container and toolbar
+    // resizes (sidebar drag and collapse/expand animations) into one rAF batch
+    // so React commits toolbar width and `syncViewportSize` together once per
+    // frame without synchronous `flushSync` stalls on resize ticks.
     let pendingForceRedraw = false
-    let viewportResizeFrame: number | null = null
-    let toolbarResizeFrame: number | null = null
     let toolbar: HTMLElement | null = null
     let lastToolbarWidth: number | null = null
 
@@ -68,28 +68,24 @@ export function useExcelViewportLayout({
       lastToolbarWidth = width
       api.setToolbarWidth(width)
     }
+
+    const layoutSyncScheduler = createExcelLayoutSyncScheduler({
+      resizeToolbar,
+      syncViewport: () => syncViewportNow(false),
+    })
     const scheduleToolbarResize = () => {
-      if (toolbarResizeFrame !== null) return
-      toolbarResizeFrame = requestAnimationFrame(() => {
-        toolbarResizeFrame = null
-        resizeToolbar()
-      })
+      layoutSyncScheduler.schedule({ toolbar: true })
     }
     const scheduleViewportSync = () => {
-      if (viewportResizeFrame !== null) return
-      viewportResizeFrame = requestAnimationFrame(() => {
-        viewportResizeFrame = null
-        syncViewportNow(false)
-      })
+      layoutSyncScheduler.schedule({ viewport: true })
     }
     const toolbarResizeObserver = new ResizeObserver(() => {
-      flushSync(resizeToolbar)
+      scheduleToolbarResize()
     })
     const toolbarMountObserver = new MutationObserver(scheduleToolbarResize)
     toolbarMountObserver.observe(shell, { childList: true, subtree: true })
     const handlePanelActivity = () => {
-      scheduleToolbarResize()
-      scheduleViewportSync()
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
     const panelActivityObserver = new MutationObserver(handlePanelActivity)
     const panelLayout = shell.closest('[data-panel="document-editor"]')?.parentElement
@@ -104,27 +100,11 @@ export function useExcelViewportLayout({
     scheduleToolbarResize()
 
     const handleContainerResize = () => {
-      if (viewportResizeFrame !== null) {
-        cancelAnimationFrame(viewportResizeFrame)
-        viewportResizeFrame = null
-      }
-      if (toolbarResizeFrame !== null) {
-        cancelAnimationFrame(toolbarResizeFrame)
-        toolbarResizeFrame = null
-      }
-      // ResizeObserver fires before browser paint. Batching toolbar + viewport
-      // updates in one flushSync commits React and runs Sheet's useLayoutEffect
-      // canvas draw synchronously before paint — 0-frame lag on sidebar toggle
-      // and drag alike.
-      flushSync(() => {
-        resizeToolbar()
-        syncViewportNow(false)
-      })
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
     const handleThemeChange = () => {
       pendingForceRedraw = true
-      scheduleToolbarResize()
-      scheduleViewportSync()
+      layoutSyncScheduler.schedule({ toolbar: true, viewport: true })
     }
 
     const resizeObserver = new ResizeObserver(handleContainerResize)
@@ -140,18 +120,12 @@ export function useExcelViewportLayout({
       '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
     )
 
+    const zoomWheelCoalescer = createExcelZoomWheelCoalescer({
+      getZoomButtons: getZoomStepButtons,
+    })
+
     const handleNativeZoomWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return
-
-      const buttons = getZoomStepButtons()
-      const button = event.deltaY < 0
-        ? buttons.item(buttons.length - 1)
-        : buttons.item(0)
-      if (!button) return
-
-      event.preventDefault()
-      event.stopPropagation()
-      button.click()
+      zoomWheelCoalescer.handleWheel(event)
     }
 
     // 菜单缩放桥：in/out 点原生步进按钮；reset 打开比例预设菜单选 100%。
@@ -542,7 +516,8 @@ export function useExcelViewportLayout({
       toolbarResizeObserver.disconnect()
       toolbarMountObserver.disconnect()
       panelActivityObserver.disconnect()
-      if (toolbarResizeFrame !== null) cancelAnimationFrame(toolbarResizeFrame)
+      layoutSyncScheduler.cancel()
+      zoomWheelCoalescer.cancel()
       dialogObserver.disconnect()
       if (dialogFrame !== null) cancelAnimationFrame(dialogFrame)
       toolbarShortcutObserver.disconnect()
@@ -553,7 +528,6 @@ export function useExcelViewportLayout({
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
-      if (viewportResizeFrame !== null) cancelAnimationFrame(viewportResizeFrame)
       disposeZoomBridge()
     }
     // fontLibraryReady gates the shell render (see live-resize effect above).
