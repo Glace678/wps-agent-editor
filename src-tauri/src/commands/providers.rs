@@ -1107,7 +1107,7 @@ mod tests {
                 &client,
                 CustomProviderTestInput {
                     base_url: blocked.into(),
-                    api_key: "sk-test-key".into(),
+                    api_key: "placeholder-key".into(),
                     protocol: Some(ProviderProtocol::OpenaiCompatible),
                 },
             )
