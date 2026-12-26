@@ -768,9 +768,9 @@ mod tests {
     #[test]
     fn validates_windows_batch_paths() {
         for valid in [
-            r"C:\Users\dev\my script.bat",
+            r"C:\workspace\my script.bat",
             r"D:\projects\tools\run_build.cmd",
-            r"C:\Users\dev\工程 42.bat",
+            r"C:\workspace\工程 42.bat",
         ] {
             assert!(
                 validate_windows_batch_path(valid).is_ok(),
@@ -781,7 +781,7 @@ mod tests {
         for forbidden in [
             '&', '|', '^', '%', '!', '<', '>', '(', ')', '"', ';', '\r', '\n', '\0',
         ] {
-            let path = format!(r"C:\Users\dev\run{forbidden}calc.bat");
+            let path = format!(r"C:\workspace\run{forbidden}calc.bat");
             let err = validate_windows_batch_path(&path)
                 .expect_err(&format!("expected metacharacter {forbidden:?} to fail"));
             assert_eq!(err.code, codes::INVALID_ARGUMENT);
