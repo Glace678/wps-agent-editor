@@ -134,12 +134,22 @@ function createHarness() {
   function getOrCreateDomElement(tabId) {
     if (!tabDomElements.has(tabId)) {
       const focusCalls = []
+      const scrollCalls = []
+      const closeButtonEl = { tagName: 'BUTTON', tabId }
       tabDomElements.set(tabId, {
         tabId,
         offsetWidth: 120,
         focusCalls,
+        scrollCalls,
+        closeButtonEl,
+        contains(node) {
+          return node === this || node === closeButtonEl
+        },
         focus(options) {
           focusCalls.push(options)
+        },
+        scrollIntoView(options) {
+          scrollCalls.push(options)
         },
       })
     }
@@ -506,6 +516,165 @@ test('unmounting DocumentTabBar cancels any pending focus animation frame', () =
     env.flushFrames()
     assert.equal(env.executedFrameCallbacks, 0)
     assert.equal(env.querySelectorCalls, 0)
+  })
+})
+
+function findButtonNode(node) {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findButtonNode(child)
+      if (found) return found
+    }
+    return null
+  }
+  if (node.type === 'button') return node
+  if (node.props?.children) return findButtonNode(node.props.children)
+  return null
+}
+
+test('Enter and Space from nested close button are ignored by onTabKeyDown', () => {
+  withMockBrowserEnv(() => {
+    const harness = createHarness()
+    const tabs = makeTabs(3)
+    const selectedIds = []
+    const { tabNodes } = harness.render({
+      tabs,
+      activeTabId: 'tab-0',
+      onSelect: (id) => selectedIds.push(id),
+      onClose: () => {},
+      onReorder: () => {},
+    })
+
+    const tabEl = harness.tabDomElements.get('tab-1')
+    for (const key of ['Enter', ' ']) {
+      const event = createKeyEvent(key, {
+        target: tabEl.closeButtonEl,
+        currentTarget: tabEl,
+      })
+      tabNodes[1].props.onKeyDown(event)
+      assert.equal(event.defaultPrevented, false, `expected ${key} on nested close button not to be prevented`)
+    }
+    assert.deepEqual(selectedIds, [], 'expected nested close button Enter/Space not to call onSelect')
+    harness.unmount()
+  })
+})
+
+test('middle-click closes target tab and prevents middle-button mousedown default', () => {
+  withMockBrowserEnv(() => {
+    const harness = createHarness()
+    const tabs = makeTabs(3)
+    const closedIds = []
+    const { tabNodes } = harness.render({
+      tabs,
+      activeTabId: 'tab-0',
+      onSelect: () => {},
+      onClose: (id) => closedIds.push(id),
+      onReorder: () => {},
+    })
+
+    let mdPrevented = false
+    tabNodes[1].props.onMouseDown({
+      button: 1,
+      preventDefault() { mdPrevented = true },
+    })
+    assert.equal(mdPrevented, true, 'expected middle-button mousedown to preventDefault')
+
+    let auxPrevented = false
+    tabNodes[1].props.onAuxClick({
+      button: 1,
+      preventDefault() { auxPrevented = true },
+    })
+    assert.equal(auxPrevented, true, 'expected middle-button auxclick to preventDefault')
+    assert.deepEqual(closedIds, ['tab-1'])
+
+    // Primary button auxclick must be ignored
+    tabNodes[2].props.onAuxClick({
+      button: 0,
+      preventDefault() {},
+    })
+    assert.deepEqual(closedIds, ['tab-1'])
+    harness.unmount()
+  })
+})
+
+test('focus handoff waits until closed tab leaves tabs and skips when last tab closes', () => {
+  withMockBrowserEnv((env) => {
+    const harness = createHarness()
+    let tabs = makeTabs(3)
+    let activeTabId = 'tab-1'
+    let allowClose = false
+
+    const renderBar = () => harness.render({
+      tabs,
+      activeTabId,
+      onSelect: (id) => { activeTabId = id },
+      onClose: (id) => {
+        if (allowClose) {
+          tabs = tabs.filter((tab) => tab.id !== id)
+          activeTabId = tabs[0]?.id ?? ''
+        }
+      },
+      onReorder: () => {},
+    })
+
+    let { tabNodes } = renderBar()
+    const tab1El = harness.tabDomElements.get('tab-1')
+    globalThis.document.activeElement = tab1El.closeButtonEl
+
+    // Dirty tab scenario: onClose opens dialog without removing tab-1 yet
+    const closeBtn1 = findButtonNode(tabNodes[1])
+    assert.ok(closeBtn1, 'expected close button inside tab-1')
+    closeBtn1.props.onClick({ stopPropagation() {} })
+    ;({ tabNodes } = renderBar())
+    assert.equal(env.pendingFrames.size, 0, 'must not steal focus while dirty tab remains in tabs')
+
+    // User confirms discard -> tab-1 leaves tabs -> focus moves to adjacent tab-2
+    tabs = tabs.filter((tab) => tab.id !== 'tab-1')
+    activeTabId = 'tab-2'
+    ;({ tabNodes } = renderBar())
+    assert.equal(env.pendingFrames.size, 1, 'expected focus handoff once closed tab leaves tabs')
+    env.flushFrames()
+    assert.deepEqual(harness.tabDomElements.get('tab-2').focusCalls, [{ preventScroll: true }])
+
+    // Close remaining tabs down to empty: closing last tab must skip scheduleTabFocus
+    allowClose = true
+    tabs = [tabs[0]]
+    activeTabId = tabs[0].id
+    ;({ tabNodes } = renderBar())
+    const lastEl = harness.tabDomElements.get(tabs[0].id)
+    globalThis.document.activeElement = lastEl.closeButtonEl
+    const lastCloseBtn = findButtonNode(tabNodes[0])
+    lastCloseBtn.props.onClick({ stopPropagation() {} })
+    renderBar()
+    assert.equal(env.pendingFrames.size, 0, 'closing last tab must not schedule focus')
+    harness.unmount()
+  })
+})
+
+test('activeTabId change scrolls active tab into view', () => {
+  withMockBrowserEnv(() => {
+    const harness = createHarness()
+    const tabs = makeTabs(14)
+    harness.render({
+      tabs,
+      activeTabId: 'tab-0',
+      onSelect: () => {},
+      onClose: () => {},
+      onReorder: () => {},
+    })
+    harness.render({
+      tabs,
+      activeTabId: 'tab-13',
+      onSelect: () => {},
+      onClose: () => {},
+      onReorder: () => {},
+    })
+    assert.deepEqual(
+      harness.tabDomElements.get('tab-13').scrollCalls,
+      [{ block: 'nearest', inline: 'nearest' }],
+    )
+    harness.unmount()
   })
 })
 

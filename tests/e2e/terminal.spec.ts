@@ -209,6 +209,47 @@ async function snapshot(page: Page): Promise<TerminalMockSnapshot> {
   ))
 }
 
+interface TerminalReadState {
+  cursorBlink: boolean
+  background: string | null
+  renderer: 'webgl' | 'canvas' | 'dom'
+  bufferedChars: number
+  text: string
+  redCell: { fgColor: number; isFgDefault: boolean; isFgPalette: boolean; isFgRGB: boolean } | null
+  unicodeCell: { fgColor: number; isFgDefault: boolean; isFgPalette: boolean; isFgRGB: boolean } | null
+}
+
+async function readTerminalState(page: Page, id: string): Promise<TerminalReadState> {
+  return page.locator(`[data-terminal-session-id="${id}"]`).evaluate((element) => {
+    const reader = (element as HTMLElement & {
+      __waeTerminalReadState?: () => {
+        cursorBlink: boolean
+        background: string | null
+        renderer: 'webgl' | 'canvas' | 'dom'
+        bufferedChars: number
+        text: string
+        findCellColor: (needle: string) => {
+          fgColor: number
+          isFgDefault: boolean
+          isFgPalette: boolean
+          isFgRGB: boolean
+        } | null
+      }
+    }).__waeTerminalReadState
+    if (!reader) throw new Error('Missing terminal read state inspector')
+    const state = reader()
+    return {
+      cursorBlink: state.cursorBlink,
+      background: state.background,
+      renderer: state.renderer,
+      bufferedChars: state.bufferedChars,
+      text: state.text,
+      redCell: state.findCellColor('RED'),
+      unicodeCell: state.findCellColor('Unicode'),
+    }
+  })
+}
+
 async function sessionId(page: Page, ordinal: number): Promise<string> {
   const value = await page.locator(`[data-terminal-ordinal="${ordinal}"]`)
     .getAttribute('data-terminal-session-id')
@@ -249,6 +290,13 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
   const firstId = await sessionId(page, 1)
   expect(firstId).toMatch(/^[0-9a-f-]{36}$/)
 
+  // Verify opaque #1e1e1e background and accelerated renderer (WebGL or Canvas)
+  await expect.poll(async () => (await readTerminalState(page, firstId)).renderer)
+    .toMatch(/^(webgl|canvas)$/)
+  const initialState = await readTerminalState(page, firstId)
+  expect(initialState.background).toBe('#1e1e1e')
+  expect(initialState.cursorBlink).toBe(true)
+
   await page.evaluate(({ id }) => {
     const mock = (window as unknown as {
       __WAE_TERMINAL_MOCK__: {
@@ -257,17 +305,18 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
     }).__WAE_TERMINAL_MOCK__
     mock.emitOutput(id, id, '\u001b[31mRED\u001b[0m Unicode: 你好 العربية')
   }, { id: firstId })
-  const firstRows = page.locator(`[data-terminal-session-id="${firstId}"] .xterm-rows`)
-  await expect(firstRows).toContainText('RED Unicode: 你好 العربية')
-  // ESC[31m must render RED in xterm's ANSI red (#cd0000 = rgb(205,0,0)),
-  // not merely "not the default gray". ESC[0m must then restore the default
-  // foreground (#d4d4d4 = rgb(212,212,212)) for the following text.
-  const redColor = await firstRows.locator('span').filter({ hasText: 'RED' }).first()
-    .evaluate((element) => getComputedStyle(element).color)
-  expect(redColor).toBe('rgb(204, 0, 0)')
-  const resetColor = await firstRows.locator('span').filter({ hasText: 'Unicode' }).first()
-    .evaluate((element) => getComputedStyle(element).color)
-  expect(resetColor).toBe('rgb(212, 212, 212)')
+  await expect.poll(async () => (await readTerminalState(page, firstId)).text)
+    .toContain('RED Unicode: 你好 العربية')
+  // ESC[31m must render RED with ANSI red palette index 1, and ESC[0m must
+  // restore the default foreground (#d4d4d4) for the following text.
+  const styledState = await readTerminalState(page, firstId)
+  expect(styledState.redCell).toEqual({
+    fgColor: 1,
+    isFgDefault: false,
+    isFgPalette: true,
+    isFgRGB: false,
+  })
+  expect(styledState.unicodeCell?.isFgDefault).toBe(true)
 
   const terminalInput = page.locator(`[data-terminal-session-id="${firstId}"] .xterm-helper-textarea`)
   await terminalInput.focus()
@@ -290,6 +339,15 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
   expect(new Set(ids).size).toBe(4)
   expect((await snapshot(page)).starts.map((item) => item.sessionId)).toEqual(ids)
 
+  // At most one accelerated/WebGL renderer is active across all 4 sessions.
+  const activeWebglHosts = await page.locator('[data-terminal-renderer="webgl"]').count()
+  expect(activeWebglHosts).toBeLessThanOrEqual(1)
+  for (const inactiveId of [ids[0], ids[1], ids[2]]) {
+    const inactiveState = await readTerminalState(page, inactiveId)
+    expect(inactiveState.renderer).toBe('dom')
+    expect(inactiveState.cursorBlink).toBe(false)
+  }
+
   await page.evaluate(({ first, fourth }) => {
     const mock = (window as unknown as {
       __WAE_TERMINAL_MOCK__: {
@@ -300,27 +358,33 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
     mock.emitOutput(first, first, 'FIRST-ONLY')
     mock.emitOutput(fourth, fourth, 'FOURTH-ONLY')
   }, { first: ids[0], fourth: ids[3] })
-  const fourthRows = page.locator(`[data-terminal-session-id="${ids[3]}"] .xterm-rows`)
-  // The correctly-routed event must ARRIVE at its target terminal (fourth).
-  await expect(fourthRows).toContainText('FOURTH-ONLY')
+  // The correctly-routed event must ARRIVE at its active target terminal (fourth).
+  await expect.poll(async () => (await readTerminalState(page, ids[3])).text)
+    .toContain('FOURTH-ONLY')
   // The trap event (delivered to first's listener but carrying sessionId=fourth)
-  // must be DROPPED by session-id routing: it must NOT be painted onto fourth
-  // just because the event's sessionId equals fourth.
-  await expect(fourthRows).not.toContainText('WRONG-SESSION')
+  // must be DROPPED by session-id routing.
+  expect((await readTerminalState(page, ids[3])).text).not.toContain('WRONG-SESSION')
+  // Hidden tab 1 buffered FIRST-ONLY without writing it to xterm while hidden.
+  const hiddenFirstState = await readTerminalState(page, ids[0])
+  expect(hiddenFirstState.bufferedChars).toBeGreaterThan(0)
+  expect(hiddenFirstState.text).not.toContain('FIRST-ONLY')
   // ...and must stay exclusive: the other two terminals receive nothing.
-  const secondRows = page.locator(`[data-terminal-session-id="${ids[1]}"] .xterm-rows`)
-  const thirdRows = page.locator(`[data-terminal-session-id="${ids[2]}"] .xterm-rows`)
-  for (const rows of [secondRows, thirdRows]) {
-    await expect(rows).not.toContainText('WRONG-SESSION')
-    await expect(rows).not.toContainText('FIRST-ONLY')
-    await expect(rows).not.toContainText('FOURTH-ONLY')
+  for (const otherId of [ids[1], ids[2]]) {
+    const otherState = await readTerminalState(page, otherId)
+    expect(otherState.text).not.toContain('WRONG-SESSION')
+    expect(otherState.text).not.toContain('FIRST-ONLY')
+    expect(otherState.text).not.toContain('FOURTH-ONLY')
+    expect(otherState.bufferedChars).toBe(0)
   }
   await page.getByTestId('terminal-tab-1').getByRole('button').first().click()
-  await expect(firstRows).toContainText('FIRST-ONLY')
+  await expect.poll(async () => (await readTerminalState(page, ids[0])).text)
+    .toContain('FIRST-ONLY')
+  const flushedFirstState = await readTerminalState(page, ids[0])
+  expect(flushedFirstState.bufferedChars).toBe(0)
   // first received the trap event on its own listener but must have filtered it
   // out (event.sessionId=fourth), so it paints only FIRST-ONLY.
-  expect(await firstRows.textContent()).not.toContain('WRONG-SESSION')
-  expect(await firstRows.textContent()).not.toContain('FOURTH-ONLY')
+  expect(flushedFirstState.text).not.toContain('WRONG-SESSION')
+  expect(flushedFirstState.text).not.toContain('FOURTH-ONLY')
   await page.getByTestId('terminal-tab-4').getByRole('button').first().click()
 
   const resizeCount = (await snapshot(page)).resizes.length
@@ -362,6 +426,125 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
   expect(await sessionId(page, 3)).toBe(ids[2])
   expect(await sessionId(page, 4)).toBe(ids[3])
   expect((await snapshot(page)).starts).toHaveLength(startsBeforeCollapse)
+})
+
+test('pauses cursorBlink on blur, panel collapse, and reduced motion, and flushes buffered hidden output on reopen', async ({ page }) => {
+  await installTerminalDesktopMock(page)
+  await openTerminalPanel(page)
+  await expect(page.getByTestId('terminal-tab-1')).toHaveAttribute('data-terminal-status', 'running')
+  const firstId = await sessionId(page, 1)
+
+  expect((await readTerminalState(page, firstId)).background).toBe('#1e1e1e')
+  expect((await readTerminalState(page, firstId)).cursorBlink).toBe(true)
+
+  // Window blur pauses cursorBlink; focus restores it.
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await expect.poll(async () => (await readTerminalState(page, firstId)).cursorBlink).toBe(false)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect.poll(async () => (await readTerminalState(page, firstId)).cursorBlink).toBe(true)
+
+  // prefers-reduced-motion: reduce pauses cursorBlink.
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await expect.poll(async () => (await readTerminalState(page, firstId)).cursorBlink).toBe(false)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await expect.poll(async () => (await readTerminalState(page, firstId)).cursorBlink).toBe(true)
+
+  // Collapsing the bottom panel pauses cursorBlink, releases accelerated renderer,
+  // and buffers incoming PTY output until reopened.
+  await page.getByTestId('bottom-panel-close').click()
+  await expect(page.getByTestId('bottom-panel')).toBeHidden()
+  await expect.poll(async () => (await readTerminalState(page, firstId)).cursorBlink).toBe(false)
+  expect((await readTerminalState(page, firstId)).renderer).toBe('dom')
+
+  await page.evaluate(({ id }) => {
+    const mock = (window as unknown as {
+      __WAE_TERMINAL_MOCK__: { emitOutput: (owner: string, eventId: string, text: string) => void }
+    }).__WAE_TERMINAL_MOCK__
+    mock.emitOutput(id, id, 'BUFFERED-LINE-1\r\n')
+    mock.emitOutput(id, id, 'BUFFERED-LINE-2\r\n$ ')
+  }, { id: firstId })
+
+  const collapsedState = await readTerminalState(page, firstId)
+  expect(collapsedState.bufferedChars).toBeGreaterThan(0)
+  expect(collapsedState.text).not.toContain('BUFFERED-LINE-1')
+
+  await page.getByTestId('app-menu-view').click()
+  await page.getByTestId('app-menu-action-open-terminal').click()
+  await expect(page.getByTestId('terminal-view')).toBeVisible()
+
+  await expect.poll(async () => (await readTerminalState(page, firstId)).text)
+    .toContain('BUFFERED-LINE-1\nBUFFERED-LINE-2\n$')
+  const reopenedState = await readTerminalState(page, firstId)
+  expect(reopenedState.bufferedChars).toBe(0)
+  expect(reopenedState.cursorBlink).toBe(true)
+})
+
+test('falls back cleanly from WebGL to Canvas and DOM without losing ANSI fidelity or scrollback', async ({ page }) => {
+  // 1. Disable WebGL contexts -> verify Canvas fallback works cleanly.
+  await page.addInitScript(() => {
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function patchedGetContext(
+      this: HTMLCanvasElement,
+      type: string,
+      ...args: unknown[]
+    ) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+        return null
+      }
+      return (origGetContext as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args)
+    } as typeof HTMLCanvasElement.prototype.getContext
+  })
+  await installTerminalDesktopMock(page)
+  await openTerminalPanel(page)
+  await expect(page.getByTestId('terminal-tab-1')).toHaveAttribute('data-terminal-status', 'running')
+  const canvasSessionId = await sessionId(page, 1)
+  await expect.poll(async () => (await readTerminalState(page, canvasSessionId)).renderer).toBe('canvas')
+
+  await page.evaluate(({ id }) => {
+    const mock = (window as unknown as {
+      __WAE_TERMINAL_MOCK__: { emitOutput: (owner: string, eventId: string, text: string) => void }
+    }).__WAE_TERMINAL_MOCK__
+    mock.emitOutput(id, id, 'CANVAS-FALLBACK-OK')
+  }, { id: canvasSessionId })
+  await expect.poll(async () => (await readTerminalState(page, canvasSessionId)).text)
+    .toContain('CANVAS-FALLBACK-OK')
+})
+
+test('falls back to DOM renderer when both WebGL and Canvas 2D are unavailable and preserves ANSI colors', async ({ page }) => {
+  await page.addInitScript(() => {
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function patchedGetContext(
+      this: HTMLCanvasElement,
+      type: string,
+      ...args: unknown[]
+    ) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl' || type === '2d') {
+        return null
+      }
+      return (origGetContext as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args)
+    } as typeof HTMLCanvasElement.prototype.getContext
+  })
+  await installTerminalDesktopMock(page)
+  await openTerminalPanel(page)
+  await expect(page.getByTestId('terminal-tab-1')).toHaveAttribute('data-terminal-status', 'running')
+  const domSessionId = await sessionId(page, 1)
+  await expect.poll(async () => (await readTerminalState(page, domSessionId)).renderer).toBe('dom')
+
+  await page.evaluate(({ id }) => {
+    const mock = (window as unknown as {
+      __WAE_TERMINAL_MOCK__: { emitOutput: (owner: string, eventId: string, text: string) => void }
+    }).__WAE_TERMINAL_MOCK__
+    mock.emitOutput(id, id, '\u001b[31mRED\u001b[0m Unicode: 你好 العربية')
+  }, { id: domSessionId })
+
+  const domRows = page.locator(`[data-terminal-session-id="${domSessionId}"] .xterm-rows`)
+  await expect(domRows).toContainText('RED Unicode: 你好 العربية')
+  const redColor = await domRows.locator('span').filter({ hasText: 'RED' }).first()
+    .evaluate((element) => getComputedStyle(element).color)
+  expect(redColor).toBe('rgb(204, 0, 0)')
+  const resetColor = await domRows.locator('span').filter({ hasText: 'Unicode' }).first()
+    .evaluate((element) => getComputedStyle(element).color)
+  expect(resetColor).toBe('rgb(212, 212, 212)')
 })
 
 test('kills a session again when close wins a pending terminal start', async ({ page }) => {

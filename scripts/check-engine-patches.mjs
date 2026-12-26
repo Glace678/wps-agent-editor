@@ -26,6 +26,7 @@ function installedVersion(packageDir) {
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
   'patches/@fortune-sheet+core+1.0.4.patch',
+  'patches/@fortune-sheet+formula-parser+0.2.13.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -43,12 +44,16 @@ check(
   'superdoc version drifted from 1.44.0; regenerate its patch with patch-package',
 )
 check(
+  installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
+  '@fortune-sheet/react version drifted from 1.0.4; regenerate its patch with patch-package',
+)
+check(
   installedVersion(path.join('@fortune-sheet', 'core')) === '1.0.4',
   '@fortune-sheet/core version drifted from 1.0.4; regenerate its patch with patch-package',
 )
 check(
-  installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
-  '@fortune-sheet/react version drifted from 1.0.4; regenerate its patch with patch-package',
+  installedVersion(path.join('@fortune-sheet', 'formula-parser')) === '0.2.13',
+  '@fortune-sheet/formula-parser version drifted from 0.2.13; regenerate its patch with patch-package',
 )
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
@@ -92,7 +97,25 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('ariaLabel: rest.ariaLabel || "Link dropdown"')
+      && source.includes('const shouldUseSegmentPositioning = (hasExplicitPositioning, hasSegments, _isRtl) => hasExplicitPositioning && hasSegments;')
+      && source.includes('const clampRtlRight = (rawRight, width) => {')
+      && source.includes('const resolveRtlLineIndentOffset = () => {')
+      && source.includes('buildCodePointOffsets')
+      && source.includes('KINSOKU_NO_START')
+      && source.includes('KINSOKU_NO_END')
+      && source.includes('const tokenHasCjk = hasCjkChar(word$1);')
+      && source.includes('resolveFootnoteWidthForPage')
+      && source.includes('remapFootnoteRangesToWidth')
+      && source.includes('MAX_FOOTNOTE_CONTINUATION_PAGES')
+      && source.includes('isFootnoteContinuationPage: true')
+      && source.includes('suppressPendingSectionForBlankParityPage')
+      && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
+      && source.includes('function measureResolvedPageRefWidth(')
+      && source.includes('tocInstruction: { default: null }')
+      && !source.includes('&& !isTocEntry')
+      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -125,8 +148,21 @@ check(
 for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
-    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
-    `superdoc IME composition guard missing from ${chunk}`,
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
+      && source.includes('case "left":\n\t\tcase "right": return value;')
+      && source.includes('kinsoku: resolvedParagraphProperties.kinsoku,')
+      && source.includes('type: nextSection.type')
+      && source.includes('typeIsExplicit: nextSection.typeIsExplicit')
+      && !source.includes('type: currentSection.type')
+      && source.includes('\\u3000-\\u303F')
+      && source.includes('function resolveThemeFontFamily(')
+      && source.includes('function resolveDocxFontSlots(')
+      && source.includes('function buildOrderedCssFontFamilyStack(')
+      && source.includes('function resolveDocxFontFamilyStack(')
+      && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
+      && source.includes('function extractTocInstructionFromSdtContent(')
+      && source.includes('function injectTocFieldInstructionIntoContent('),
+    `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
 
@@ -140,6 +176,10 @@ for (const name of wordAppChunks) {
       && source.includes('disposeWpsOwnedPinia(pinia);') && source.includes('pinia._a = null;'),
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
+  check(
+    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")'),
+    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
+  )
 }
 const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))
 check(
@@ -147,30 +187,119 @@ check(
     && standaloneWord.includes('rDn(UQ)') && standaloneWord.includes('disposeWpsOwnedPinia(n)'),
   'SuperDoc standalone distribution lacks closed-app or painter cleanup',
 )
-
-const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
-for (const file of ['index.esm.js', 'index.js']) {
-  const target = path.join(fortuneCoreDist, file)
-  const content = existsSync(target) ? readText(target) : ''
-  check(
-    content.includes('cycleFormulaReferenceAnchorInEditor')
-      && content.includes('if (handled) {\n    e.preventDefault();')
-      && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey'),
-    `@fortune-sheet/core patch markers missing from dist/${file}`
-      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
-  )
-}
+check(
+  standaloneWord.includes('!Me.metaKey&&!Me.ctrlKey&&Me.altKey&&Me.shiftKey&&(Me.code==="Digit8"||Me.key==="8"||Me.key==="*")'),
+  'SuperDoc standalone distribution lacks formatting marks shortcut rebind (Alt+Shift+8)',
+)
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneDist, file)
   const content = existsSync(target) ? readText(target) : ''
   check(
-    content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button')
+    content.includes('syncViewportSize')
+      && content.includes('fortune-toolbar-more-button')
       && content.includes('api.setSelection(draftCtx, initialRange, {})')
+      && content.includes('Math.min(rawDpr || 1, 2)')
+      && content.includes('target.width = 0;')
+      && content.includes('var hydratedSheets = [];')
+      && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')
+      && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id')
+      && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
       && content.includes('runToolbarCommand: function runToolbarCommand'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneCoreDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('function isSortHeaderRow(')
+      && content.includes('rowOffsets[i] = i - entries[i].origIndex;')
+      && content.includes('var formulaCells = [];')
+      && !content.includes('str == null && /[\\u4e00-\\u9fa5]+/g.test')
+      && content.includes('expandSingleCellFilterRange')
+      && content.includes('valuesUncheckSet = new Set()')
+      && content.includes('datesUncheckSet = new Set()')
+      && content.includes('var step = Math.max(3, Math.round(Math.max(3, rawRows) / zoomRatio));')
+      && !content.includes('cache.visibleRowsUnique')
+      && content.includes('function parseTsvData(text)')
+      && content.includes('function shiftFormulaColumns(formula, colOffset)')
+      && content.includes('var br = td.style.borderRight;')
+      && content.includes('function handlePaste(ctx, e, preParsedEle)')
+      && content.includes('getArrayMatchBoundingBoxIndex')
+      && content.includes('ARRAY_MATCH_CELL_KEY_RE')
+      && content.includes('var minR = Math.min(range.row[0], range.row[1]);')
+      && content.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && content.includes('var targetLower = name.toLowerCase();')
+      && content.includes('var sheettxtLower = sheettxt.toLowerCase();')
+      && content.includes('function excelDateToSerial(v)')
+      && content.includes('function evalExcelEDate(params)')
+      && content.includes('_dateResultSerials')
+      && content.includes('cycleFormulaReferenceAnchorInEditor')
+      && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+    `@fortune-sheet/core patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const formulaParserRoot = path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser')
+const formulaParserOperators = [
+  'add',
+  'minus',
+  'multiply',
+  'power',
+  'ampersand',
+  'equal',
+  'not-equal',
+  'greater-than',
+  'greater-than-or-equal',
+  'less-than',
+  'less-than-or-equal',
+]
+for (const dir of ['es', 'lib']) {
+  const errFile = path.join(formulaParserRoot, dir, 'error.js')
+  const errSrc = existsSync(errFile) ? readText(errFile) : ''
+  check(
+    errSrc.includes('function firstError(')
+      && errSrc.includes('function createError(')
+      && errSrc.includes('function toFormulaError('),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
+  )
+  const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
+  const divSrc = existsSync(divFile) ? readText(divFile) : ''
+  check(
+    divSrc.includes('firstError')
+      && divSrc.includes('divisor === 0')
+      && divSrc.includes('ERROR_DIV_ZERO')
+      && !divSrc.includes('return ERROR_DIV_ZERO')
+      && !divSrc.includes('return _error.ERROR_DIV_ZERO'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/divide.js`,
+  )
+  for (const op of formulaParserOperators) {
+    const opFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', `${op}.js`)
+    const opSrc = existsSync(opFile) ? readText(opFile) : ''
+    check(
+      opSrc.includes('firstError'),
+      `@fortune-sheet/formula-parser patch marker 'firstError' missing from ${dir}/evaluate-by-operator/operator/${op}.js`,
+    )
+  }
+  const gpFile = path.join(formulaParserRoot, dir, 'grammar-parser', 'grammar-parser.js')
+  const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
+  check(
+    gpSrc.includes('yy.toFormulaError')
+      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
+  )
+  const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
+  const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
+  check(
+    cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
 }
 
