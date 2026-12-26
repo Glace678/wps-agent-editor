@@ -19,6 +19,43 @@ interface ExcelViewportLayoutOptions {
   t: ReturnType<typeof useTranslation>['t']
 }
 
+export function triggerFortuneZoom(shell: HTMLElement, command: DocumentZoomCommand): void {
+  if (command === 'zoomIn' || command === 'zoomOut') {
+    const buttons = shell.querySelectorAll<HTMLElement>(
+      '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
+    )
+    const button = command === 'zoomIn'
+      ? buttons.item(buttons.length - 1)
+      : buttons.item(0)
+    button?.click()
+    return
+  }
+
+  const findResetItem = () => Array.from(
+    shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item'),
+  ).find((item) => item.textContent?.trim() === '100%')
+
+  let resetItem = findResetItem()
+  if (!resetItem) {
+    const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
+    if (!ratioCurrent) return
+    flushSync(() => {
+      ratioCurrent.click()
+    })
+    resetItem = findResetItem()
+  }
+  if (resetItem) {
+    flushSync(() => {
+      resetItem!.click()
+    })
+  }
+  if (shell.querySelector('.fortune-zoom-ratio-menu')) {
+    flushSync(() => {
+      document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    })
+  }
+}
+
 export function useExcelViewportLayout({
     shellRef, sheets, workbookRef, translationRef, fontLibraryReady, t
 }: ExcelViewportLayoutOptions) {
@@ -154,29 +191,11 @@ export function useExcelViewportLayout({
       button.click()
     }
 
-    // 菜单缩放桥：in/out 点原生步进按钮；reset 打开比例预设菜单选 100%。
-    const triggerFortuneZoom = (command: DocumentZoomCommand) => {
-      if (command === 'zoomIn' || command === 'zoomOut') {
-        const buttons = getZoomStepButtons()
-        const button = command === 'zoomIn'
-          ? buttons.item(buttons.length - 1)
-          : buttons.item(0)
-        button?.click()
-        return
-      }
-      const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
-      if (!ratioCurrent) return
-      flushSync(() => {
-        ratioCurrent.click()
-      })
-      const items = shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item')
-      const resetItem = Array.from(items).find((item) => item.textContent?.trim() === '100%')
-      if (resetItem) resetItem.click()
-    }
+    // 菜单缩放桥：in/out 点原生步进按钮；reset 直接应用 100% 并关闭下拉菜单（无论菜单是否已展开）。
     const disposeZoomBridge = registerDocumentZoomOverride({
-      zoomIn: () => triggerFortuneZoom('zoomIn'),
-      zoomOut: () => triggerFortuneZoom('zoomOut'),
-      zoomReset: () => triggerFortuneZoom('zoomReset'),
+      zoomIn: () => triggerFortuneZoom(shell, 'zoomIn'),
+      zoomOut: () => triggerFortuneZoom(shell, 'zoomOut'),
+      zoomReset: () => triggerFortuneZoom(shell, 'zoomReset'),
     })
 
     const focusWorksheet = () => {

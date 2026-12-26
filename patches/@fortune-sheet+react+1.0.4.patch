@@ -1,7 +1,16 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..e0bee4f 100644
+index c4486a2..32bf248 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
+@@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
+     } else if (e.key === "Tab" && context.luckysheetCellUpdate.length > 0) {
+       selectActiveFormula(e);
+       e.preventDefault();
+-    } else if (e.key === "F4" && context.luckysheetCellUpdate.length > 0) {
++    } else if (e.key === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && context.luckysheetCellUpdate.length > 0) {
+       e.preventDefault();
+     } else if (e.key === "ArrowUp" && context.luckysheetCellUpdate.length > 0) {
+       if (document.getElementById("luckysheet-formula-search-c")) {
 @@ -3488,17 +3488,30 @@ var SheetOverlay = function SheetOverlay() {
        insertRowColOp: insertRowColOp
      });
@@ -269,13 +278,12 @@ index c4486a2..e0bee4f 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -283,7 +291,8 @@ index c4486a2..e0bee4f 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -410,7 +419,7 @@ index c4486a2..e0bee4f 100644
            }];
          }
        }
-@@ -11249,7 +11370,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11370,52 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -419,12 +428,52 @@ index c4486a2..e0bee4f 100644
 +      setToolbarWidth: setToolbarWidth,
 +      syncViewportSize: function syncViewportSize(forceRedraw) {
 +        if (syncViewportRef.current) syncViewportRef.current(Boolean(forceRedraw));
++      },
++      isEditingCell: function isEditingCell() {
++        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      runToolbarCommand: function runToolbarCommand(command) {
++        if (!command) return false;
++        if (command === "formula-sum") {
++          setContextWithProduce(function (draftCtx) {
++            handleSum(draftCtx, cellInput.current, fxInput.current, globalCache.current);
++          });
++          return true;
++        }
++        if (command === "filter") {
++          setContextWithProduce(function (draftCtx) {
++            createFilter(draftCtx);
++          });
++          return true;
++        }
++        if (command === "comment") {
++          setContextWithProduce(function (draftCtx) {
++            var _sel = draftCtx.luckysheet_select_save;
++            var _last = _sel && _sel.length > 0 ? _sel[_sel.length - 1] : null;
++            var _r = _last && _last.row_focus != null ? _last.row_focus : (_last && _last.row ? _last.row[0] : 0);
++            var _c = _last && _last.column_focus != null ? _last.column_focus : (_last && _last.column ? _last.column[0] : 0);
++            var _d = getFlowdata(draftCtx);
++            var _cell = _d && _d[_r] ? _d[_r][_c] : null;
++            if (_cell && _cell.ps != null) {
++              editComment(draftCtx, globalCache.current, _r, _c);
++            } else {
++              newComment(draftCtx, globalCache.current, _r, _c);
++            }
++          });
++          return true;
++        }
++        var handler = toolbarItemClickHandler(command);
++        if (!handler) return false;
++        setContextWithProduce(function (draftCtx) {
++          handler(draftCtx, cellInput.current, globalCache.current);
++        });
++        return true;
 +      }
 +    });
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11405,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11445,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -439,9 +488,18 @@ index c4486a2..e0bee4f 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..d4a3517 100644
+index e404551..ec638de 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
+@@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
+     } else if (e.key === "Tab" && context.luckysheetCellUpdate.length > 0) {
+       selectActiveFormula(e);
+       e.preventDefault();
+-    } else if (e.key === "F4" && context.luckysheetCellUpdate.length > 0) {
++    } else if (e.key === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && context.luckysheetCellUpdate.length > 0) {
+       e.preventDefault();
+     } else if (e.key === "ArrowUp" && context.luckysheetCellUpdate.length > 0) {
+       if (document.getElementById("luckysheet-formula-search-c")) {
 @@ -3499,17 +3499,30 @@ var SheetOverlay = function SheetOverlay() {
        insertRowColOp: insertRowColOp
      });
@@ -709,13 +767,12 @@ index e404551..d4a3517 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -723,7 +780,8 @@ index e404551..d4a3517 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -850,7 +908,7 @@ index e404551..d4a3517 100644
            }];
          }
        }
-@@ -11260,7 +11381,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11381,52 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -859,12 +917,52 @@ index e404551..d4a3517 100644
 +      setToolbarWidth: setToolbarWidth,
 +      syncViewportSize: function syncViewportSize(forceRedraw) {
 +        if (syncViewportRef.current) syncViewportRef.current(Boolean(forceRedraw));
++      },
++      isEditingCell: function isEditingCell() {
++        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      runToolbarCommand: function runToolbarCommand(command) {
++        if (!command) return false;
++        if (command === "formula-sum") {
++          setContextWithProduce(function (draftCtx) {
++            core.handleSum(draftCtx, cellInput.current, fxInput.current, globalCache.current);
++          });
++          return true;
++        }
++        if (command === "filter") {
++          setContextWithProduce(function (draftCtx) {
++            core.createFilter(draftCtx);
++          });
++          return true;
++        }
++        if (command === "comment") {
++          setContextWithProduce(function (draftCtx) {
++            var _sel = draftCtx.luckysheet_select_save;
++            var _last = _sel && _sel.length > 0 ? _sel[_sel.length - 1] : null;
++            var _r = _last && _last.row_focus != null ? _last.row_focus : (_last && _last.row ? _last.row[0] : 0);
++            var _c = _last && _last.column_focus != null ? _last.column_focus : (_last && _last.column ? _last.column[0] : 0);
++            var _d = core.getFlowdata(draftCtx);
++            var _cell = _d && _d[_r] ? _d[_r][_c] : null;
++            if (_cell && _cell.ps != null) {
++              core.editComment(draftCtx, globalCache.current, _r, _c);
++            } else {
++              core.newComment(draftCtx, globalCache.current, _r, _c);
++            }
++          });
++          return true;
++        }
++        var handler = core.toolbarItemClickHandler(command);
++        if (!handler) return false;
++        setContextWithProduce(function (draftCtx) {
++          handler(draftCtx, cellInput.current, globalCache.current);
++        });
++        return true;
 +      }
 +    });
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11416,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11456,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
