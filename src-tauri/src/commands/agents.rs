@@ -67,16 +67,28 @@ pub async fn agents_conversations_save(
         .map_err(|error| AppError::internal(format!("Conversation save task failed: {error}")))?
 }
 
+async fn delete_conversation_inner(
+    store: crate::agents::conversations::ConversationStore,
+    runtime: &crate::agents::runtime::AgentRuntime,
+    id: String,
+) -> AppResult<bool> {
+    let id = id.trim().to_owned();
+    let delete_id = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete(&delete_id))
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Conversation delete task failed: {error}"))
+        })??;
+    runtime.evict_attachment_session(&id);
+    Ok(deleted)
+}
+
 #[tauri::command]
 pub async fn agents_conversations_delete(
     id: String,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
-    let store = state.conversations.clone();
-    let id = id.trim().to_owned();
-    tokio::task::spawn_blocking(move || store.delete(&id))
-        .await
-        .map_err(|error| AppError::internal(format!("Conversation delete task failed: {error}")))?
+    delete_conversation_inner(state.conversations.clone(), &state.agent_runtime, id).await
 }
 
 #[tauri::command]
@@ -246,4 +258,60 @@ pub async fn agents_document_event(
         success: true,
         already_finished: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{
+        conversations::{ConversationMessage, ConversationSaveRequest, ConversationStore},
+        models::ChatRole,
+        runtime::AgentRuntime,
+    };
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_deleted_conversation_from_attachment_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+        let runtime = AgentRuntime::default();
+
+        let saved_a = store
+            .save(ConversationSaveRequest {
+                id: "conv-delete-me".to_owned(),
+                title: Some("Delete me".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+        let saved_b = store
+            .save(ConversationSaveRequest {
+                id: "conv-keep-me".to_owned(),
+                title: Some("Keep me".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "world".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+
+        runtime.insert_attachment_session_for_test(&saved_a.summary.id, "sig-a", &"x".repeat(2048));
+        runtime.insert_attachment_session_for_test(&saved_b.summary.id, "sig-b", &"y".repeat(2048));
+        assert!(runtime.has_attachment_session(&saved_a.summary.id));
+        assert!(runtime.has_attachment_session(&saved_b.summary.id));
+
+        let deleted =
+            delete_conversation_inner(store.clone(), &runtime, saved_a.summary.id.clone())
+                .await
+                .unwrap();
+        assert!(deleted);
+        assert!(store.get(&saved_a.summary.id).is_err());
+        assert!(!runtime.has_attachment_session(&saved_a.summary.id));
+        assert!(runtime.has_attachment_session(&saved_b.summary.id));
+    }
 }

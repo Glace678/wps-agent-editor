@@ -417,6 +417,7 @@ fn registered_office_components_are_discovered() {
 
 #[tokio::test]
 async fn word_prepare_cache_hits_and_invalidates_on_change() {
+    let _cache_guard = global_cache_test_lock().lock().await;
     let build_docx = |text: &str| {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default();
@@ -456,6 +457,7 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
 
 #[tokio::test]
 async fn repeated_docx_saves_retain_at_most_one_prepare_cache_entry_per_kind_and_path() {
+    let _cache_guard = global_cache_test_lock().lock().await;
     let build_docx = |text: &str| {
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default();
@@ -579,4 +581,98 @@ fn prepare_cache_enforces_tier_scaled_budgets() {
     }
     assert_eq!(high_cache.entries.len(), 3);
     assert_eq!(high_cache.total_bytes, 18 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn prepare_cache_evict_path_all_kinds_and_clear_drop_payloads_and_reset_bytes() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+
+    let mut cache = PrepareCache::default();
+    let path_a = PathBuf::from("/tmp/cache-purge-a.docx");
+    let path_b = PathBuf::from("/tmp/cache-purge-b.xlsx");
+
+    let payload_a_word: Arc<[u8]> = vec![1u8; 4096].into();
+    let payload_a_sheet: Arc<[u8]> = vec![2u8; 2048].into();
+    let payload_b_sheet: Arc<[u8]> = vec![3u8; 8192].into();
+    let weak_a_word = Arc::downgrade(&payload_a_word);
+    let weak_a_sheet = Arc::downgrade(&payload_a_sheet);
+    let weak_b_sheet = Arc::downgrade(&payload_b_sheet);
+
+    cache.insert(
+        PrepareCacheKey {
+            kind: DocumentKind::Word,
+            path: path_a.clone(),
+            len: 4096,
+            modified_nanos: 1,
+        },
+        CachedPreparedDocument::Word(PreparedWord {
+            data: payload_a_word,
+            converted_from_legacy: false,
+            converter: None,
+            native_conversion_failed: false,
+            normalized_legacy_image_count: 0,
+            normalized_table_count: 0,
+            removed_underline_run_count: 0,
+        }),
+    );
+    cache.insert(
+        PrepareCacheKey {
+            kind: DocumentKind::Spreadsheet,
+            path: path_a.clone(),
+            len: 2048,
+            modified_nanos: 2,
+        },
+        CachedPreparedDocument::Spreadsheet(payload_a_sheet),
+    );
+    cache.insert(
+        PrepareCacheKey {
+            kind: DocumentKind::Spreadsheet,
+            path: path_b.clone(),
+            len: 8192,
+            modified_nanos: 3,
+        },
+        CachedPreparedDocument::Spreadsheet(payload_b_sheet),
+    );
+    assert_eq!(cache.entries.len(), 3);
+    assert_eq!(cache.total_bytes, 4096 + 2048 + 8192);
+
+    cache.evict_path_all_kinds(&path_a);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.total_bytes, 8192);
+    assert!(weak_a_word.upgrade().is_none());
+    assert!(weak_a_sheet.upgrade().is_none());
+    assert!(weak_b_sheet.upgrade().is_some());
+
+    cache.clear();
+    assert!(cache.entries.is_empty());
+    assert_eq!(cache.total_bytes, 0);
+    assert!(weak_b_sheet.upgrade().is_none());
+
+    // Also verify global singleton purge helpers.
+    clear_prepare_cache();
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = temp.path().join("global-purge.docx");
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    writer.start_file("[Content_Types].xml", opts).unwrap();
+    std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+    writer.start_file("word/document.xml", opts).unwrap();
+    std::io::Write::write_all(
+        &mut writer,
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>purge</w:t></w:r></w:p></w:body></w:document>"#,
+    )
+    .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    tokio::fs::write(&doc_path, &bytes).await.unwrap();
+    seed_word_cache(&doc_path, &bytes).await;
+    assert!(prepare_cache_contains_path(&doc_path));
+    assert!(prepare_cache_stats().1 > 0);
+
+    evict_prepare_cache_path(&doc_path);
+    assert!(!prepare_cache_contains_path(&doc_path));
+
+    seed_word_cache(&doc_path, &bytes).await;
+    assert!(prepare_cache_stats().0 > 0);
+    clear_prepare_cache();
+    assert_eq!(prepare_cache_stats(), (0, 0));
 }
