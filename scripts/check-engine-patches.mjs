@@ -87,7 +87,11 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('resolveFootnoteWidthForPage')
+      && source.includes('remapFootnoteRangesToWidth')
+      && source.includes('MAX_FOOTNOTE_CONTINUATION_PAGES')
+      && source.includes('isFootnoteContinuationPage: true'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
