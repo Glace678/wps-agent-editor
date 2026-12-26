@@ -259,15 +259,16 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
   }, { id: firstId })
   const firstRows = page.locator(`[data-terminal-session-id="${firstId}"] .xterm-rows`)
   await expect(firstRows).toContainText('RED Unicode: 你好 العربية')
-  // ESC[31m must render RED in xterm's ANSI red (#cd0000 = rgb(205,0,0)),
-  // not merely "not the default gray". ESC[0m must then restore the default
-  // foreground (#d4d4d4 = rgb(212,212,212)) for the following text.
+  // ESC[31m must render RED in xterm's ANSI red (#cc0000 = rgb(204,0,0)),
+  // not merely "not the default foreground". ESC[0m must then restore the
+  // theme-matched default foreground (#d4d4d4 in dark, #1f2328 in light).
+  const isDark = await page.evaluate(() => document.documentElement.classList.contains('dark'))
   const redColor = await firstRows.locator('span').filter({ hasText: 'RED' }).first()
     .evaluate((element) => getComputedStyle(element).color)
   expect(redColor).toBe('rgb(204, 0, 0)')
   const resetColor = await firstRows.locator('span').filter({ hasText: 'Unicode' }).first()
     .evaluate((element) => getComputedStyle(element).color)
-  expect(resetColor).toBe('rgb(212, 212, 212)')
+  expect(resetColor).toBe(isDark ? 'rgb(212, 212, 212)' : 'rgb(31, 35, 40)')
 
   const terminalInput = page.locator(`[data-terminal-session-id="${firstId}"] .xterm-helper-textarea`)
   await terminalInput.focus()

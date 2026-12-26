@@ -690,7 +690,7 @@ export function PresentationViewer({
         </PresentationToolbarTooltip>
         <div className="flex h-7 items-center gap-1 px-0.5 text-[11px] tabular-nums">
           <input
-            className="h-6 w-10 rounded-[4px] border border-black/15 bg-white px-1 text-center text-[11px] text-[#222] outline-none focus:border-[#d24726] dark:border-white/15"
+            className="h-6 w-10 rounded-[4px] border border-black/15 bg-background px-1 text-center text-[11px] text-foreground outline-none focus:border-[#d24726] focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-secondary dark:text-foreground"
             type="text"
             inputMode="numeric"
             aria-label={t('presentationViewer.slideNumber')}

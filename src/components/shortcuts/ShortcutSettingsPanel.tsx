@@ -272,10 +272,10 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                           value={formatChordDisplay(shownChord)}
                           className={`h-8 w-full max-w-[180px] cursor-text rounded-[4px] border bg-white px-2.5 text-center font-mono text-[12px] font-semibold outline-none transition-colors dark:bg-[#202020] ${
                             rowConflicts.length > 0
-                              ? 'border-[#c42b1c] text-[#c42b1c] focus:border-[#c42b1c] focus:ring-1 focus:ring-[#c42b1c]/30'
+                              ? 'border-[#c42b1c] text-[#c42b1c] focus:border-[#c42b1c] focus:ring-1 focus:ring-[#c42b1c]/30 dark:border-[#ff7b72] dark:text-[#ff7b72] dark:focus:border-[#ff7b72] dark:focus:ring-[#ff7b72]/35'
                               : isRecording
-                                ? 'border-[#0067c0] ring-1 ring-[#0067c0]/30'
-                                : 'border-black/15 hover:border-black/30 focus:border-[#0067c0] focus:ring-1 focus:ring-[#0067c0]/25 dark:border-white/15 dark:hover:border-white/30'
+                                ? 'border-[#0067c0] ring-1 ring-[#0067c0]/30 dark:border-[#6cb6ff] dark:ring-[#6cb6ff]/35'
+                                : 'border-black/15 hover:border-black/30 focus:border-[#0067c0] focus:ring-1 focus:ring-[#0067c0]/25 dark:border-white/15 dark:hover:border-white/30 dark:focus:border-[#6cb6ff] dark:focus:ring-[#6cb6ff]/30'
                           }`}
                           aria-label={t('shortcutSettings.editShortcut', { command: localizedLabel })}
                           aria-invalid={rowConflicts.length > 0}
@@ -289,12 +289,12 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                           onBlur={() => stopRecording(b.id)}
                         />
                         {customized && !isRecording && (
-                          <span className="mt-0.5 block text-[10px] text-[#0f6cbd]">{t('shortcutSettings.modified')}</span>
+                          <span className="mt-0.5 block text-[10px] text-[#0f6cbd] dark:text-[#6cb6ff]">{t('shortcutSettings.modified')}</span>
                         )}
                         {rowConflicts.length > 0 && (
                           <div
                             id={conflictDescriptionId}
-                            className="mt-1 max-w-[180px] text-[11px] leading-4 text-[#c42b1c]"
+                            className="mt-1 max-w-[180px] text-[11px] leading-4 text-[#c42b1c] dark:text-[#ff7b72]"
                             role="alert"
                           >
                             {t('shortcutSettings.conflict', {
@@ -310,7 +310,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                         {customized && (
                           <button
                             type="button"
-                            className="text-[11px] text-[#0f6cbd] hover:underline"
+                            className="rounded-sm text-[11px] text-[#0f6cbd] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-[#6cb6ff]"
                             onClick={() => resetOne(b.id)}
                           >
                             {t('shortcutSettings.restore')}
@@ -334,7 +334,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
           {t('shortcutSettings.resetAll')}
         </button>
         <div className="flex items-center gap-2">
-          {savedFlash && <span className="text-[12px] text-green-600">{t('shortcutSettings.saved')}</span>}
+          {savedFlash && <span className="text-[12px] text-green-600 dark:text-emerald-400">{t('shortcutSettings.saved')}</span>}
           {onClose && (
             <button
               type="button"

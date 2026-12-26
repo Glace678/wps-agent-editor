@@ -129,7 +129,7 @@ export function WordTablePickerMenu({
               data-row={row}
               data-col={col}
               data-selected={isSelected ? 'true' : 'false'}
-              className="word-table-picker__cell h-[15px] w-[15px] rounded-[2px] transition-colors duration-75 outline-none"
+              className="word-table-picker__cell h-[15px] w-[15px] rounded-[2px] transition-colors duration-75 outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onPointerEnter={() => setHovered({ rows: row, cols: col })}
               onClick={() => handleSelect(row, col)}
             />
@@ -141,7 +141,7 @@ export function WordTablePickerMenu({
       <div className="mt-2 border-t border-black/10 pt-2 dark:border-white/10">
         <button
           type="button"
-          className="flex h-7 w-full items-center gap-2 rounded px-1.5 text-[12px] text-black/85 outline-none transition-colors hover:bg-black/5 active:bg-blue-600/15 active:text-blue-700 dark:text-white/90 dark:hover:bg-white/10 dark:active:bg-blue-600/25 dark:active:text-blue-300"
+          className="flex h-7 w-full items-center gap-2 rounded px-1.5 text-[12px] text-black/85 outline-none transition-colors hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-ring active:bg-blue-600/15 active:text-blue-700 dark:text-white/90 dark:hover:bg-white/10 dark:active:bg-blue-600/25 dark:active:text-blue-300"
           onClick={handleOpenDialog}
         >
           <div className="flex h-4 w-4 items-center justify-center text-blue-600 dark:text-blue-400">

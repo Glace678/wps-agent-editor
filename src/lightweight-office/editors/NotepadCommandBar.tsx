@@ -195,7 +195,7 @@ function MenuTrigger({
     <DropdownMenu.Trigger asChild>
       <button
         type="button"
-        className="flex h-7 min-w-12 w-auto shrink-0 items-center justify-start whitespace-nowrap rounded-[4px] px-2 text-[14px] leading-none text-inherit outline-none hover:bg-black/[0.06] focus-visible:bg-black/[0.06] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.07] dark:focus-visible:bg-white/[0.07] dark:data-[state=open]:bg-[#3b3b3b]"
+        className="flex h-7 min-w-12 w-auto shrink-0 items-center justify-start whitespace-nowrap rounded-[4px] px-2 text-[14px] leading-none text-inherit outline-none hover:bg-black/[0.06] focus-visible:bg-black/[0.06] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.07] dark:focus-visible:bg-white/[0.07] dark:data-[state=open]:bg-[#3b3b3b]"
         aria-label={label}
         data-testid={testId}
         data-menubar-top={menubarTop}
@@ -355,7 +355,7 @@ function FormattingMenu({ onFormat }: { onFormat: (command: string) => void }) {
         trigger={(
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] text-[13px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] text-[13px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.headingStyles')}
             data-testid="notepad-heading-menu"
           >
@@ -379,7 +379,7 @@ function FormattingMenu({ onFormat }: { onFormat: (command: string) => void }) {
         trigger={(
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.listStyles')}
             data-testid="notepad-list-menu"
           >
@@ -432,7 +432,7 @@ function TableInsertGrid({
             key={`${row}-${column}`}
             type="button"
             className={cn(
-              'notepad-table-size-cell h-5 w-5 outline-none',
+              'notepad-table-size-cell h-5 w-5 outline-none focus-visible:ring-2 focus-visible:ring-[#4f93e7]',
               selected && 'notepad-table-size-cell-selected',
             )}
             aria-label={t('notepad.tableCellLabel', { row, column })}
@@ -488,7 +488,7 @@ function TableInsertMenu({ onInsertTable }: { onInsertTable: (rows: number, colu
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-2 rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-2 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.insertTable')}
             data-testid="notepad-table-menu"
           >
@@ -531,7 +531,7 @@ function OverflowFormattingMenu({
       trigger={(
         <button
           type="button"
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
           aria-label={t('notepad.moreOptions')}
           data-testid="notepad-format-overflow"
         >
@@ -562,7 +562,7 @@ function OverflowFormattingMenu({
       <DropdownMenu.Sub>
         <CommandBarTooltip label={t('notepad.insertTable')}>
           <DropdownMenu.SubTrigger
-            className="flex h-8 w-11 shrink-0 cursor-default select-none items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] data-[highlighted]:bg-black/[0.07] data-[state=open]:bg-black/[0.09] dark:hover:bg-white/[0.08] dark:data-[highlighted]:bg-white/[0.08] dark:data-[state=open]:bg-white/[0.11]"
+            className="flex h-8 w-11 shrink-0 cursor-default select-none items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[highlighted]:bg-black/[0.07] data-[state=open]:bg-black/[0.09] dark:hover:bg-white/[0.08] dark:data-[highlighted]:bg-white/[0.08] dark:data-[state=open]:bg-white/[0.11]"
             aria-label={t('notepad.insertTable')}
             onMouseDown={(event) => event.preventDefault()}
           >

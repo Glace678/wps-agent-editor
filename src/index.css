@@ -4,6 +4,7 @@
 
 @layer base {
   :root {
+    color-scheme: light;
     --background: 0 0% 100%;
     --foreground: 220 13% 18%;
     --card: 0 0% 100%;
@@ -28,15 +29,20 @@
     --sidebar-foreground: 220 13% 18%;
   }
 
+  .light {
+    color-scheme: light;
+  }
+
   .dark {
+    color-scheme: dark;
     --background: 220 13% 12%;
     --foreground: 220 14% 90%;
     --card: 220 13% 14%;
     --card-foreground: 220 14% 90%;
     --popover: 220 13% 14%;
     --popover-foreground: 220 14% 90%;
-    --primary: 212 80% 56%;
-    --primary-foreground: 0 0% 100%;
+    --primary: 212 92% 68%;
+    --primary-foreground: 220 30% 10%;
     --secondary: 220 13% 18%;
     --secondary-foreground: 220 14% 90%;
     --muted: 220 13% 18%;
@@ -47,7 +53,7 @@
     --destructive-foreground: 220 14% 90%;
     --border: 220 13% 22%;
     --input: 220 13% 22%;
-    --ring: 212 80% 56%;
+    --ring: 212 92% 68%;
     --radius: 0.625rem;
     --sidebar: 220 13% 13%;
     --sidebar-foreground: 220 14% 90%;
@@ -192,6 +198,7 @@
 .notepad-markdown-preview pre { overflow: auto; padding: 0.75em; border-radius: 4px; }
 .notepad-markdown-preview pre code { padding: 0; background: transparent; }
 .notepad-markdown-preview a { color: #0067c0; text-decoration: underline; }
+.dark .notepad-markdown-preview a { color: #6cb6ff; }
 
 /* Windows 11 Notepad settings page - 朴素直接过渡 */
 @keyframes notepad-settings-page-enter {
@@ -831,5 +838,68 @@
   .animate-ellipsis-dot-3 {
     animation: none;
     opacity: 1;
+  }
+}
+
+@media (forced-colors: active) {
+  a,
+  .notepad-markdown-preview a {
+    color: LinkText;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  [role='tab'],
+  [role='button'] {
+    border: 1px solid ButtonText;
+    color: ButtonText;
+  }
+
+  input,
+  select,
+  textarea {
+    background-color: Field;
+    color: FieldText;
+    border-color: ButtonText;
+  }
+
+  .notepad-settings-page,
+  .notepad-settings-card,
+  [role='menu'],
+  [role='listbox'],
+  [role='dialog'] {
+    border: 1px solid CanvasText;
+  }
+
+  [aria-selected='true'],
+  [aria-pressed='true'],
+  [aria-checked='true'],
+  [data-state='open'],
+  [data-active='true'],
+  .notepad-settings-toggle.is-checked,
+  .notepad-settings-radio:checked,
+  .notepad-table-size-cell-selected {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+    color: HighlightText !important;
+    border-color: Highlight !important;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible,
+  [role='button']:focus-visible,
+  [role='tab']:focus-visible,
+  [role='menuitem']:focus-visible,
+  [role='menuitemcheckbox']:focus-visible,
+  [role='option']:focus-visible,
+  [role='separator']:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
   }
 }

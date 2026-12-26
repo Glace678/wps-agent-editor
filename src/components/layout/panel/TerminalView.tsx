@@ -18,6 +18,28 @@ interface TerminalSessionView {
 
 const TERMINAL_RESIZE_SETTLE_MS = 80
 
+const DARK_XTERM_THEME = {
+  background: '#00000000',
+  foreground: '#d4d4d4',
+  cursor: '#d4d4d4',
+  selectionBackground: '#264f78',
+} as const
+
+const LIGHT_XTERM_THEME = {
+  background: '#00000000',
+  foreground: '#1f2328',
+  cursor: '#1f2328',
+  selectionBackground: '#add6ff',
+} as const
+
+function isDocumentDarkTheme(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.documentElement?.classList?.contains('dark'))
+}
+
+function getXtermTheme(isDark: boolean) {
+  return isDark ? DARK_XTERM_THEME : LIGHT_XTERM_THEME
+}
+
 interface TerminalRuntime {
   terminal: XTermTerminal
   fitAddon: FitAddon
@@ -93,9 +115,29 @@ export function TerminalView({ active }: { active: boolean }) {
   const closedSessionIdsRef = useRef(new Set<string>())
   const initializedRef = useRef(false)
   const nextOrdinalRef = useRef(1)
+  const isDarkRef = useRef(isDocumentDarkTheme())
 
   sessionsRef.current = sessions
   activeSessionIdRef.current = activeSessionId
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.documentElement || typeof MutationObserver === 'undefined') {
+      return
+    }
+    const syncTerminalThemes = () => {
+      const nextIsDark = isDocumentDarkTheme()
+      if (isDarkRef.current === nextIsDark) return
+      isDarkRef.current = nextIsDark
+      const nextTheme = getXtermTheme(nextIsDark)
+      for (const runtime of runtimesRef.current.values()) {
+        runtime.terminal.options.theme = nextTheme
+      }
+    }
+    syncTerminalThemes()
+    const observer = new MutationObserver(syncTerminalThemes)
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    return () => observer.disconnect()
+  }, [])
 
   const disposeRuntime = useCallback((sessionId: string) => {
     const runtime = runtimesRef.current.get(sessionId)
@@ -164,12 +206,7 @@ export function TerminalView({ active }: { active: boolean }) {
             fontFamily: 'Cascadia Mono, Consolas, monospace',
             fontSize: 12,
             scrollback: 5000,
-            theme: {
-              background: '#00000000',
-              foreground: '#d4d4d4',
-              cursor: '#d4d4d4',
-              selectionBackground: '#264f78',
-            },
+            theme: getXtermTheme(isDarkRef.current),
           })
           const fitAddon = new FitAddon()
           const disposables: IDisposable[] = []
@@ -329,15 +366,19 @@ export function TerminalView({ active }: { active: boolean }) {
 
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#1e1e1e] text-[#d4d4d4]"
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground dark:bg-[#1e1e1e] dark:text-[#d4d4d4]"
       data-testid="terminal-view"
     >
-      <div className="flex h-7 shrink-0 items-center border-b border-white/10 bg-[#181818] px-1">
+      <div className="flex h-7 shrink-0 items-center border-b border-border bg-muted/60 px-1 dark:border-white/10 dark:bg-[#181818]">
         <div className="flex min-w-0 flex-1 items-center overflow-x-auto">
           {sessions.map((session) => (
             <div
               key={session.id}
-              className={`flex h-7 shrink-0 items-center border-r border-white/10 ${activeSessionId === session.id ? 'bg-[#1e1e1e]' : 'bg-[#181818]'}`}
+              className={`flex h-7 shrink-0 items-center border-r border-border dark:border-white/10 ${
+                activeSessionId === session.id
+                  ? 'bg-background text-foreground dark:bg-[#1e1e1e] dark:text-[#d4d4d4]'
+                  : 'bg-muted/60 text-muted-foreground dark:bg-[#181818] dark:text-zinc-400'
+              }`}
               role="tab"
               aria-selected={activeSessionId === session.id}
               data-testid={`terminal-tab-${session.ordinal}`}
@@ -345,16 +386,16 @@ export function TerminalView({ active }: { active: boolean }) {
             >
               <button
                 type="button"
-                className="flex h-full min-w-0 items-center gap-2 px-2 text-[11px]"
+                className="flex h-full min-w-0 items-center gap-2 px-2 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={() => setActiveSessionId(session.id)}
                 title={session.cwd || `${t('bottomPanel.terminal')} ${session.ordinal}`}
               >
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${session.status === 'running' ? 'bg-emerald-400' : session.status === 'starting' ? 'bg-amber-400' : 'bg-zinc-500'}`} />
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${session.status === 'running' ? 'bg-emerald-500 dark:bg-emerald-400' : session.status === 'starting' ? 'bg-amber-500 dark:bg-amber-400' : 'bg-zinc-400 dark:bg-zinc-500'}`} />
                 <span className="max-w-28 truncate">{t('bottomPanel.terminal')} {session.ordinal}</span>
               </button>
               <button
                 type="button"
-                className="mr-1 grid h-5 w-5 place-items-center text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="mr-1 grid h-5 w-5 place-items-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                 onClick={() => closeSession(session.id)}
                 aria-label={`${t('bottomPanel.killTerminal')} ${session.ordinal}`}
                 data-testid={`terminal-close-${session.ordinal}`}
@@ -368,7 +409,7 @@ export function TerminalView({ active }: { active: boolean }) {
           type="button"
           variant="ghost"
           size="icon"
-          className="h-6 w-6 shrink-0 text-zinc-300 hover:bg-white/10 hover:text-white"
+          className="h-6 w-6 shrink-0 text-muted-foreground hover:bg-accent hover:text-foreground dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
           onClick={createSession}
           disabled={sessions.length >= 4}
           aria-label={t('bottomPanel.terminal')}
