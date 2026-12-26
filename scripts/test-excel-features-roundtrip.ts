@@ -1495,6 +1495,160 @@ async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
   assert.equal(exportedCf[1].rules[0].formulae?.[0], 'NOT(ISERROR(SEARCH("say ""hi""",B1)))')
 }
 
+async function assertTop10AverageAndUniqueCfRoundtrip(): Promise<void> {
+  type CfRuleShape = {
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    cellrange?: Array<{ row: number[]; column: number[] }>
+    format?: { textColor: string | null; cellColor: string | null }
+  }
+
+  const expectedRules: CfRuleShape[] = [
+    {
+      type: 'default',
+      conditionName: 'top10',
+      conditionValue: ['5'],
+      cellrange: [{ row: [0, 9], column: [0, 0] }],
+      format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'top10_percent',
+      conditionValue: ['15'],
+      cellrange: [{ row: [0, 9], column: [1, 1] }],
+      format: { textColor: '#006100', cellColor: '#C6EFCE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'last10',
+      conditionValue: ['8'],
+      cellrange: [{ row: [0, 9], column: [2, 2] }],
+      format: { textColor: '#9C6500', cellColor: '#FFEB9C' },
+    },
+    {
+      type: 'default',
+      conditionName: 'last10_percent',
+      conditionValue: ['20'],
+      cellrange: [{ row: [0, 9], column: [3, 3] }],
+      format: { textColor: '#1F497D', cellColor: '#D9E1F2' },
+    },
+    {
+      type: 'default',
+      conditionName: 'aboveAverage',
+      conditionValue: ['aboveAverage'],
+      cellrange: [{ row: [0, 9], column: [4, 4] }],
+      format: { textColor: '#006100', cellColor: '#E2EFDA' },
+    },
+    {
+      type: 'default',
+      conditionName: 'belowAverage',
+      conditionValue: ['belowAverage'],
+      cellrange: [{ row: [0, 9], column: [5, 5] }],
+      format: { textColor: '#9C0006', cellColor: '#FCE4D6' },
+    },
+    {
+      type: 'default',
+      conditionName: 'duplicateValue',
+      conditionValue: ['0'],
+      cellrange: [{ row: [0, 9], column: [6, 6] }],
+      format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'duplicateValue',
+      conditionValue: ['1'],
+      cellrange: [{ row: [0, 9], column: [6, 6] }],
+      format: { textColor: '#006100', cellColor: '#C6EFCE' },
+    },
+  ]
+
+  const sourceSheets: Sheet[] = [{
+    name: 'ItemSelectionCF',
+    id: 'cf-item-selection',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: Array.from({ length: 10 }, (_, r) => ({ r, c: 0, v: { v: (r + 1) * 10, m: String((r + 1) * 10) } })),
+    luckysheet_conditionformat_save: expectedRules,
+  }]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sourceSheets)
+  const sheetXml = await (await JSZip.loadAsync(exportedBuf)).file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.ok(sheetXml.includes('type="top10"'))
+  assert.ok(sheetXml.includes('rank="5"'))
+  assert.ok(sheetXml.includes('percent="1"'))
+  assert.ok(sheetXml.includes('bottom="1"'))
+  assert.ok(sheetXml.includes('type="aboveAverage"'))
+  assert.ok(sheetXml.includes('aboveAverage="0"'))
+  assert.ok(sheetXml.includes('type="duplicateValues"'))
+  assert.ok(sheetXml.includes('type="uniqueValues"'))
+
+  const reimportedSheets = await xlsxBufferToSheets(exportedBuf)
+  const actualRules = (reimportedSheets[0].luckysheet_conditionformat_save ?? []) as CfRuleShape[]
+  assert.equal(actualRules.length, expectedRules.length)
+  assert.deepEqual(actualRules, expectedRules)
+
+  // Edge cases: invalid/missing rank clamps to 10; omitted aboveAverage defaults to true; synthetic above:false maps to belowAverage.
+  const edgeRules = collectFortuneConditionalFormats({
+    conditionalFormattings: [
+      {
+        ref: 'A1:A5',
+        rules: [
+          { type: 'top10', rank: undefined, style: { font: { color: { argb: 'FF112233' } } } },
+          { type: 'top10', rank: 0, bottom: true, style: {} },
+          { type: 'top10', rank: -5, percent: true, style: {} },
+          { type: 'top10', rank: Number.NaN, bottom: true, percent: true, style: {} },
+          { type: 'aboveAverage', style: {} },
+          { type: 'aboveAverage', above: false, style: {} },
+          { type: 'uniqueValues', style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' } } } },
+        ],
+      },
+    ],
+  } as unknown as ExcelJS.Worksheet, []) as CfRuleShape[] | undefined
+  assert.equal(edgeRules?.length, 7)
+  assert.equal(edgeRules?.[0].conditionName, 'top10')
+  assert.deepEqual(edgeRules?.[0].conditionValue, ['10'])
+  assert.equal(edgeRules?.[0].format?.textColor, '#112233')
+  assert.equal(edgeRules?.[1].conditionName, 'last10')
+  assert.deepEqual(edgeRules?.[1].conditionValue, ['10'])
+  assert.equal(edgeRules?.[2].conditionName, 'top10_percent')
+  assert.deepEqual(edgeRules?.[2].conditionValue, ['10'])
+  assert.equal(edgeRules?.[3].conditionName, 'last10_percent')
+  assert.deepEqual(edgeRules?.[3].conditionValue, ['10'])
+  assert.equal(edgeRules?.[4].conditionName, 'aboveAverage')
+  assert.deepEqual(edgeRules?.[4].conditionValue, ['aboveAverage'])
+  assert.equal(edgeRules?.[5].conditionName, 'belowAverage')
+  assert.deepEqual(edgeRules?.[5].conditionValue, ['belowAverage'])
+  assert.equal(edgeRules?.[6].conditionName, 'duplicateValue')
+  assert.deepEqual(edgeRules?.[6].conditionValue, ['1'])
+  assert.equal(edgeRules?.[6].format?.cellColor, '#C6EFCE')
+
+  // Export with invalid rank clamps to 10.
+  const invalidRankBuf = await sheetsToXlsxBuffer([{
+    name: 'InvalidRank',
+    id: 'cf-invalid-rank',
+    order: 0,
+    status: 1,
+    row: 10,
+    column: 5,
+    celldata: [{ r: 0, c: 0, v: { v: 1, m: '1' } }],
+    luckysheet_conditionformat_save: [{
+      type: 'default',
+      conditionName: 'top10',
+      conditionValue: ['not-a-number'],
+      cellrange: [{ row: [0, 4], column: [0, 0] }],
+      format: { textColor: '#AA0000', cellColor: null },
+    }],
+  }])
+  const [invalidRankReimported] = await xlsxBufferToSheets(invalidRankBuf)
+  const invalidRankRules = (invalidRankReimported.luckysheet_conditionformat_save ?? []) as CfRuleShape[]
+  assert.equal(invalidRankRules.length, 1)
+  assert.equal(invalidRankRules[0].conditionName, 'top10')
+  assert.deepEqual(invalidRankRules[0].conditionValue, ['10'])
+}
+
 async function assertMergedCellEdgeBordersAndBorderNone(): Promise<void> {
   const sheets: Sheet[] = [{
     name: 'MergedBorders',
@@ -1805,6 +1959,7 @@ async function main() {
   await assertBoundedValidationAndRangeCoalescing()
   await assertBlankCellCommentsFallback()
   await assertConditionalFormatDxfAndRulesRoundtrip()
+  await assertTop10AverageAndUniqueCfRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
