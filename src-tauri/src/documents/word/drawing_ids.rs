@@ -8,7 +8,8 @@ pub(super) struct DrawingIds(NumericIds);
 impl DrawingIds {
     pub(super) fn for_package(package: &Package<'_>) -> AppResult<Option<Self>> {
         let has_vml = package.cached_parts.iter().any(|(name, bytes)| {
-            is_word_content_part(name) && std::str::from_utf8(bytes).is_ok_and(contains_vml_markup)
+            package.is_word_content_part(name)
+                && std::str::from_utf8(bytes).is_ok_and(contains_vml_markup)
         });
         if !has_vml {
             return Ok(None);
@@ -20,11 +21,18 @@ impl DrawingIds {
         // a single scratch buffer for the other XML parts (e.g. comments and headers).
         for index in 0..archive.len() {
             let mut part = archive.by_index(index).map_err(zip_error)?;
-            let name = part.name().to_owned();
-            if !name.starts_with("word/") || !name.ends_with(".xml") {
+            if part.is_dir() {
                 continue;
             }
-            let bytes = if let Some(cached) = package.cached_parts.get(&name) {
+            let name = part.name().to_owned();
+            let lower = name.to_ascii_lowercase();
+            let is_word_xml = (lower.starts_with("word/") && lower.ends_with(".xml"))
+                || package.is_word_content_part(&name);
+            if !is_word_xml {
+                continue;
+            }
+            let canonical_name = package.resolve_part_name(&name).unwrap_or(name.as_str());
+            let bytes = if let Some(cached) = package.cached_parts.get(canonical_name) {
                 cached.as_slice()
             } else {
                 if part.size() > MAX_XML_BYTES as u64 {
