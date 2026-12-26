@@ -94,6 +94,29 @@ export function computeMountedPdfPages(
   return mounted
 }
 
+/**
+ * Batch geometry reads before transform writes for transparent PDF text lines
+ * so the browser performs at most one layout pass per alignment update.
+ */
+export function alignPdfTextLines(root: ParentNode): void {
+  const pending: Array<{ content: HTMLElement; nextTransform: string }> = []
+  root.querySelectorAll<HTMLElement>('[data-pdf-text-line]').forEach((element) => {
+    const content = element.querySelector<HTMLElement>('[data-pdf-text-line-content]')
+    if (!content) return
+    const natural = content.offsetWidth
+    const targetWidth = element.clientWidth
+    if (natural <= 0 || targetWidth <= 0) return
+    const ratio = targetWidth / natural
+    const nextTransform = Math.abs(ratio - 1) < 0.005 ? '' : `scaleX(${ratio})`
+    pending.push({ content, nextTransform })
+  })
+  for (const { content, nextTransform } of pending) {
+    if (content.style.transform !== nextTransform) {
+      content.style.transform = nextTransform
+    }
+  }
+}
+
 export interface DragState {
   annotationId: string
   startX: number
@@ -1623,15 +1646,7 @@ export function PdfViewer({
   useLayoutEffect(() => {
     const root = rootRef.current
     if (!root) return
-    root.querySelectorAll<HTMLElement>('[data-pdf-text-line]').forEach((element) => {
-      const content = element.querySelector<HTMLElement>('[data-pdf-text-line-content]')
-      if (!content) return
-      const natural = content.offsetWidth
-      const targetWidth = element.clientWidth
-      if (natural <= 0 || targetWidth <= 0) return
-      const ratio = targetWidth / natural
-      content.style.transform = Math.abs(ratio - 1) < 0.005 ? '' : `scaleX(${ratio})`
-    })
+    alignPdfTextLines(root)
   }, [displayWidth, rotation, textLayerVersion, pages.length, textViewport])
 
   useLayoutEffect(() => {
