@@ -1259,6 +1259,7 @@ const TOOLBAR_ITEM_NAME_TO_TEXT_KEY: Record<string, WordToolbarTextKey> = {
 interface LiveToolbarItemLike {
   name?: { value?: string }
   tooltip?: { value?: string }
+  attributes?: { value?: Record<string, unknown> }
 }
 
 interface LiveSuperToolbarLike {
@@ -1286,9 +1287,23 @@ export function syncWordToolbarLanguage(
   const allItems = [...(toolbar.toolbarItems ?? []), ...(toolbar.overflowItems ?? [])]
   for (const item of allItems) {
     const name = item?.name?.value
-    if (!name || !item.tooltip || typeof item.tooltip !== 'object') continue
+    if (!name) continue
     const textKey = TOOLBAR_ITEM_NAME_TO_TEXT_KEY[name]
-    if (textKey) item.tooltip.value = texts[textKey]
+    if (!textKey) continue
+    const localizedLabel = texts[textKey]
+    if (item.tooltip && typeof item.tooltip === 'object') {
+      item.tooltip.value = localizedLabel
+    }
+    if (name === 'link' && item.attributes && typeof item.attributes === 'object') {
+      const currentAttrs =
+        item.attributes.value && typeof item.attributes.value === 'object'
+          ? item.attributes.value
+          : {}
+      item.attributes.value = {
+        ...currentAttrs,
+        ariaLabel: localizedLabel,
+      }
+    }
   }
 }
 
