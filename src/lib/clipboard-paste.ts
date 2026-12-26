@@ -12,7 +12,7 @@ const HINT_VISIBLE_MS = 2500
 
 let hintTimer: ReturnType<typeof setTimeout> | null = null
 
-function showPasteHint(message: string): void {
+export function showPasteHint(message: string): void {
   let host = document.getElementById(HINT_ID)
   if (!host) {
     host = document.createElement('div')
@@ -42,17 +42,29 @@ function isEditable(target: Element): boolean {
   return target.getAttribute('contenteditable') === 'true'
 }
 
-export async function performClipboardPaste(hintMessage: string): Promise<void> {
-  let text: string | null = null
+export type ClipboardTextReadResult =
+  | { ok: true; text: string }
+  | { ok: false }
+
+export async function readClipboardText(): Promise<ClipboardTextReadResult> {
   try {
-    text = await navigator.clipboard.readText()
+    const text = await navigator.clipboard.readText()
+    return { ok: true, text }
   } catch {
     // Permission denied / unavailable (non-secure context): the native
     // shortcut is the remaining option.
+    return { ok: false }
+  }
+}
+
+export async function performClipboardPaste(hintMessage: string): Promise<void> {
+  const read = await readClipboardText()
+  if (!read.ok) {
     showPasteHint(hintMessage)
     return
   }
 
+  const { text } = read
   if (!text) return // empty clipboard: nothing to paste, stay silent
 
   const target = document.activeElement instanceof Element ? document.activeElement : null

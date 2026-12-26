@@ -2,9 +2,14 @@ import { desktopApi } from '@/platform'
 import { Suspense, lazy, useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
-import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
+import {
+  useOfficeShortcuts,
+  type OfficeActionInvocation,
+  type ShortcutHandlerMap,
+} from '@/lib/office-shortcuts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { documentBridge, type WordEditMenuAction } from './agent/document-bridge'
 import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
 import { useModalDialog } from '@/lib/use-modal-dialog'
@@ -82,6 +87,17 @@ export function useBinaryDocShortcuts(
 
   const handlers = useMemo<ShortcutHandlerMap>(() => {
     if (!kind) return {}
+    const runWordEditMenuAction = (
+      action: WordEditMenuAction,
+      invocation?: OfficeActionInvocation,
+    ): boolean => {
+      // Keep native WebView / editor handling for keyboard shortcuts.
+      // Only top-menu invocations route through the SuperDoc command bridge.
+      if (invocation?.source !== 'menu' || kind !== 'word') return false
+      return documentBridge.executeWordEditAction(action, {
+        pasteHint: invocation.pasteHint,
+      })
+    }
     return {
       save: () => {
         const pending = saveRef.current?.()
@@ -126,13 +142,14 @@ export function useBinaryDocShortcuts(
         void desktopApi.app.close()
       },
       // Zoom: Word stays with DocumentZoom; Excel delegates to Fortune Sheet.
-      // Clipboard roles stay with the native webview when we return false.
-      cut: () => false,
-      copy: () => false,
-      paste: () => false,
-      selectAll: () => false,
-      undo: () => false,
-      redo: () => false,
+      // Keyboard clipboard/history chords stay with the native webview (return false),
+      // while menu clicks in Word route through the SuperDoc edit-action bridge.
+      cut: (invocation) => runWordEditMenuAction('cut', invocation),
+      copy: (invocation) => runWordEditMenuAction('copy', invocation),
+      paste: (invocation) => runWordEditMenuAction('paste', invocation),
+      selectAll: (invocation) => runWordEditMenuAction('selectAll', invocation),
+      undo: (invocation) => runWordEditMenuAction('undo', invocation),
+      redo: (invocation) => runWordEditMenuAction('redo', invocation),
     }
   }, [kind, printRef, saveRef, setCurrentFile, tabNav])
 

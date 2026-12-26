@@ -15,7 +15,8 @@ import {
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
-import { documentBridge } from '../agent/document-bridge'
+import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
+import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
@@ -315,6 +316,69 @@ function isWordToolbarControlTarget(target: EventTarget | null): boolean {
   )
 }
 
+function isAppMenuTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(
+    target.closest(
+      '[role="menubar"], [role="menu"], [role="menuitem"], [data-radix-popper-content-wrapper]',
+    ),
+  )
+}
+
+type WordCommandEditor = Editor & {
+  commands?: Record<string, (...args: unknown[]) => unknown>
+  state?: {
+    doc?: {
+      content?: { size?: number }
+      textBetween?: (from: number, to: number, blockSeparator?: string) => string
+    }
+    selection?: { from: number; to: number }
+    tr?: {
+      deleteSelection: () => { scrollIntoView: () => unknown }
+      insertText: (text: string, from?: number, to?: number) => { scrollIntoView: () => unknown }
+    }
+  }
+  view?: {
+    dom?: HTMLElement | null
+    focus?: () => void
+    dispatch?: (tr: unknown) => void
+    composing?: boolean
+  }
+}
+
+function focusWordEditor(editor: WordCommandEditor): void {
+  try {
+    editor.view?.focus?.()
+  } catch {
+    /* ignore focus errors during view transitions */
+  }
+  const dom = editor.view?.dom
+  if (dom && globalThis.document.activeElement !== dom) {
+    try {
+      if (typeof editor.commands?.focus === 'function') {
+        editor.commands.focus()
+      } else {
+        dom.focus({ preventScroll: true })
+      }
+    } catch {
+      /* best-effort focus restore */
+    }
+  }
+}
+
+function getSelectedWordText(editor: WordCommandEditor): string {
+  const sel = editor.state?.selection
+  const doc = editor.state?.doc
+  if (!sel || !doc || sel.from >= sel.to || typeof doc.textBetween !== 'function') {
+    return ''
+  }
+  try {
+    return doc.textBetween(sel.from, sel.to, '\n')
+  } catch {
+    return ''
+  }
+}
+
 const NON_EDIT_KEYS = new Set([
   'Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock',
   'Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
@@ -398,6 +462,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [agentPointer, setAgentPointer] = useState<{ label: string; left: number; top: number } | null>(null)
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
   const editorRef = useRef<Editor | null>(null)
+  const lastNonMenuFocusRef = useRef<Element | null>(null)
   const [viewMode, setViewMode] = useState<WordViewMode>('page')
   const viewModeRef = useRef<WordViewMode>(viewMode)
   viewModeRef.current = viewMode
@@ -1069,6 +1134,232 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [editorInstance, superdocInstance])
+
+  // Track the last non-menu focused element so top-bar Edit menu clicks do not
+  // steal actions intended for Agent Chat, Search, or modal inputs.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      if (!(event.target instanceof Element)) return
+      if (isAppMenuTarget(event.target)) return
+      lastNonMenuFocusRef.current = event.target
+    }
+    globalThis.document.addEventListener('focusin', onFocusIn, true)
+    return () => globalThis.document.removeEventListener('focusin', onFocusIn, true)
+  }, [])
+
+  // Register Word Edit-menu command bridge (Undo, Redo, Cut, Copy, Paste, Select All).
+  useEffect(() => {
+    if (!editorInstance && !superdocInstance) {
+      documentBridge.setWordEditHandler(null)
+      return
+    }
+
+    const isWordSurfaceTarget = (target: EventTarget | null, activeEditor: WordCommandEditor): boolean => {
+      if (!(target instanceof Node)) return false
+      const dom = activeEditor.view?.dom ?? null
+      if (dom && dom.contains(target)) return true
+      const root = editorRootRef.current
+      if (!root || !root.contains(target)) return false
+      return !isEditableFormControl(target) && !isWordToolbarControlTarget(target)
+    }
+
+    const isForeignEditableOrPanel = (target: EventTarget | null, activeEditor: WordCommandEditor): boolean => {
+      if (!(target instanceof Element)) return false
+      if (isAppMenuTarget(target)) return false
+      if (isWordSurfaceTarget(target, activeEditor)) return false
+      if (isEditableFormControl(target) || isUnrelatedPanelTarget(target) || isWordToolbarControlTarget(target)) {
+        return true
+      }
+      return target instanceof HTMLElement && target.isContentEditable
+    }
+
+    const handleWordEditAction = (
+      action: WordEditMenuAction,
+      options?: { pasteHint?: string },
+    ): boolean => {
+      if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return false
+      const activeEditor = resolveWordEditor(
+        editorRef.current ?? editorInstance,
+        instanceRef.current ?? superdocInstance,
+      ) as WordCommandEditor | null
+      if (!activeEditor) return false
+
+      const activeEl = globalThis.document.activeElement
+      if (isForeignEditableOrPanel(activeEl, activeEditor)) return false
+      if (!isWordSurfaceTarget(activeEl, activeEditor)) {
+        const lastFocus = lastNonMenuFocusRef.current
+        if (lastFocus && lastFocus.isConnected && isForeignEditableOrPanel(lastFocus, activeEditor)) {
+          return false
+        }
+      }
+
+      const cmds = activeEditor.commands
+
+      if (action === 'undo' || action === 'redo') {
+        if (isComposingRef.current || activeEditor.view?.composing) return false
+        focusWordEditor(activeEditor)
+        armDirtyTracking()
+        const fn = cmds?.[action]
+        if (typeof fn === 'function') {
+          try {
+            fn.call(cmds)
+          } catch {
+            globalThis.document.execCommand(action)
+          }
+        } else {
+          globalThis.document.execCommand(action)
+        }
+        focusWordEditor(activeEditor)
+        return true
+      }
+
+      if (action === 'selectAll') {
+        focusWordEditor(activeEditor)
+        if (typeof cmds?.selectAll === 'function') {
+          try {
+            cmds.selectAll()
+          } catch {
+            globalThis.document.execCommand('selectAll')
+          }
+        } else if (
+          typeof cmds?.setTextSelection === 'function'
+          && typeof activeEditor.state?.doc?.content?.size === 'number'
+        ) {
+          cmds.setTextSelection({ from: 0, to: activeEditor.state.doc.content.size })
+        } else {
+          globalThis.document.execCommand('selectAll')
+        }
+        focusWordEditor(activeEditor)
+        return true
+      }
+
+      if (action === 'copy') {
+        focusWordEditor(activeEditor)
+        const selectedText = getSelectedWordText(activeEditor)
+        let copied = false
+        try {
+          copied = globalThis.document.execCommand('copy')
+        } catch {
+          copied = false
+        }
+        if (!copied && selectedText) {
+          void navigator.clipboard?.writeText?.(selectedText).catch(() => {})
+        }
+        focusWordEditor(activeEditor)
+        return true
+      }
+
+      if (action === 'cut') {
+        focusWordEditor(activeEditor)
+        const sel = activeEditor.state?.selection
+        if (!sel || sel.from === sel.to) return true
+        const beforeDoc = activeEditor.state?.doc
+        const selectedText = getSelectedWordText(activeEditor)
+        armDirtyTracking()
+        try {
+          globalThis.document.execCommand('cut')
+        } catch {
+          /* fall through to direct ProseMirror deletion */
+        }
+        if (activeEditor.state?.doc === beforeDoc) {
+          if (selectedText) {
+            void navigator.clipboard?.writeText?.(selectedText).catch(() => {})
+          }
+          if (typeof cmds?.deleteSelection === 'function') {
+            try {
+              cmds.deleteSelection()
+            } catch {
+              if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
+                activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
+              }
+            }
+          } else if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
+            activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
+          }
+        }
+        focusWordEditor(activeEditor)
+        return true
+      }
+
+      if (action === 'paste') {
+        focusWordEditor(activeEditor)
+        armDirtyTracking()
+        const beforeDoc = activeEditor.state?.doc
+        let pasted = false
+        try {
+          pasted = globalThis.document.execCommand('paste')
+        } catch {
+          pasted = false
+        }
+        if (pasted && activeEditor.state?.doc !== beforeDoc) {
+          focusWordEditor(activeEditor)
+          return true
+        }
+
+        const capturedLoadKey = activeLoadKeyRef.current
+        const hint = options?.pasteHint ?? 'Press Ctrl+V to paste'
+        void (async () => {
+          const read = await readClipboardText()
+          if (activeLoadKeyRef.current !== capturedLoadKey) return
+          if (!read.ok) {
+            showPasteHint(hint)
+            return
+          }
+          if (!read.text) return
+
+          const currentEditor = resolveWordEditor(
+            editorRef.current ?? editorInstance,
+            instanceRef.current ?? superdocInstance,
+          ) as WordCommandEditor | null
+          if (!currentEditor) return
+          focusWordEditor(currentEditor)
+          armDirtyTracking()
+
+          const docBeforeInsert = currentEditor.state?.doc
+          let inserted = false
+          const isSingleLine = !/[\r\n]/.test(read.text)
+          if (isSingleLine && currentEditor.state?.tr && currentEditor.view?.dispatch) {
+            try {
+              const sel = currentEditor.state.selection
+              const tr = sel
+                ? currentEditor.state.tr.insertText(read.text, sel.from, sel.to)
+                : currentEditor.state.tr.insertText(read.text)
+              currentEditor.view.dispatch(tr.scrollIntoView())
+              inserted = currentEditor.state?.doc !== docBeforeInsert
+            } catch {
+              inserted = false
+            }
+          }
+          if (!inserted) {
+            try {
+              if (typeof currentEditor.commands?.insertContent === 'function') {
+                const result = currentEditor.commands.insertContent(read.text, { contentType: 'text' })
+                inserted = result !== false && currentEditor.state?.doc !== docBeforeInsert
+              }
+            } catch {
+              inserted = false
+            }
+          }
+          if (!inserted && currentEditor.state?.tr && currentEditor.view?.dispatch) {
+            const sel = currentEditor.state.selection
+            const tr = sel
+              ? currentEditor.state.tr.insertText(read.text, sel.from, sel.to)
+              : currentEditor.state.tr.insertText(read.text)
+            currentEditor.view.dispatch(tr.scrollIntoView())
+          }
+          focusWordEditor(currentEditor)
+        })()
+        return true
+      }
+
+      return false
+    }
+
+    documentBridge.setWordEditHandler(handleWordEditAction)
+    return () => {
+      documentBridge.setWordEditHandler(null)
+    }
+  }, [armDirtyTracking, editorInstance, superdocInstance])
 
   useEffect(() => {
     onRegisterSave(async () => {

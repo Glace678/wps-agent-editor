@@ -30,6 +30,14 @@ import {
 export type { DocumentEditResult, PdfDocumentBridgeAdapter }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
+export type WordEditMenuAction = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
+export interface WordEditActionOptions {
+  pasteHint?: string
+}
+export type WordEditActionHandler = (
+  action: WordEditMenuAction,
+  options?: WordEditActionOptions,
+) => boolean
 export interface CodeEditorAdapter {
   getValue: () => string
   getPosition: () => { lineNumber: number; column: number } | null
@@ -75,6 +83,7 @@ const state: BridgeState = {
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
 const operationQueue = new LiveOperationQueue()
+let wordEditHandler: WordEditActionHandler | null = null
 // Run targets outlive the editor adapter. Closing or switching the editor is
 // not permission to bind a running conversation to a different document.
 interface RunTarget {
@@ -170,6 +179,18 @@ export const documentBridge = {
     state.pdfAdapter = null
   },
 
+  setWordEditHandler(handler: WordEditActionHandler | null) {
+    wordEditHandler = handler
+  },
+
+  executeWordEditAction(
+    action: WordEditMenuAction,
+    options?: WordEditActionOptions,
+  ): boolean {
+    if (state.kind !== 'word' || !wordEditHandler) return false
+    return wordEditHandler(action, options)
+  },
+
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
     changeIdentity('excel', filePath)
     state.kind = 'excel'
@@ -178,6 +199,7 @@ export const documentBridge = {
     state.superdoc = null
     state.codeEditor = null
     state.pdfAdapter = null
+    wordEditHandler = null
   },
 
   setPdf(text: string, filePath: string) {
@@ -190,6 +212,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
+    wordEditHandler = null
   },
 
   setPresentation(text: string, filePath: string) {
@@ -201,6 +224,7 @@ export const documentBridge = {
     state.workbook = null
     state.codeEditor = null
     state.pdfAdapter = null
+    wordEditHandler = null
   },
 
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
@@ -218,6 +242,7 @@ export const documentBridge = {
       state.superdoc = null
       state.workbook = null
       state.codeEditor = null
+      wordEditHandler = null
     }
     state.pdfAdapter = adapter
   },
@@ -231,6 +256,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
+    wordEditHandler = null
     if (!sameDocument) state.codeEditor = null
     if (sameDocument && source === 'user' && !suppressUserRevision) {
       state.revision += 1
@@ -250,6 +276,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
+    wordEditHandler = null
     state.plainText = editor.getValue()
     notifyPlainTextListeners()
   },
@@ -275,6 +302,7 @@ export const documentBridge = {
     state.pdfText = ''
     state.presentationText = ''
     state.plainText = ''
+    wordEditHandler = null
   },
 
   isAgentMutating(): boolean {
