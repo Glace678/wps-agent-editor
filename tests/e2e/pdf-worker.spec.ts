@@ -1546,3 +1546,565 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
 })
+
+test('replaceBodyText preserves overlapping WAE notes, stamps, and unrelated pending Redact annotations across undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a 3-line PDF with an unrelated pending Redact annotation on Line 3.
+    const doc = new mupdf.PDFDocument()
+    const font = new mupdf.Font('Helvetica')
+    const fontRef = doc.addSimpleFont(font)
+    const resources = doc.newDictionary()
+    const fonts = doc.newDictionary()
+    fonts.put('F1', fontRef)
+    resources.put('Font', fonts)
+    const content = [
+      'BT /F1 16 Tf 40 340 Td (Line 1 Target) Tj ET',
+      'BT /F1 16 Tf 40 280 Td (Line 2 Middle) Tj ET',
+      'BT /F1 16 Tf 40 220 Td (Line 3 Unrelated) Tj ET',
+    ].join('\n')
+    const pageObj = doc.addPage([0, 0, 300, 400], 0, resources, content)
+    doc.insertPage(-1, pageObj)
+    const setupPage = doc.loadPage(0)
+    const pendingRedact = setupPage.createAnnotation('Redact')
+    pendingRedact.setRect([30, 160, 260, 200])
+    pendingRedact.update()
+    pendingRedact.destroy()
+    setupPage.destroy()
+    const initialBuf = doc.saveToBuffer('compress=yes')
+    const initialBytes = new Uint8Array(initialBuf.asUint8Array())
+    const initialArrayBuffer = initialBytes.slice().buffer
+    initialBuf.destroy()
+    doc.destroy()
+
+    // Create a tiny valid PNG for a WAE Stamp annotation
+    const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm.clear(180)
+    const pngBytes = new Uint8Array(pm.asPNG())
+    pm.destroy()
+
+    const client = new MuPdfWorkerClient(`isolate-body-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(initialArrayBuffer), disposeClient)
+      const beforeLayer = await withTimeout('before layer', client.loadTextLayer(0), disposeClient)
+      const line1 = beforeLayer.lines.find((line) => line.text.includes('Line 1 Target'))!
+
+      const noteId = crypto.randomUUID()
+      const stampId = crypto.randomUUID()
+      const replacedId = crypto.randomUUID()
+
+      // Place an overlapping WAE FreeText note directly over Line 1
+      await withTimeout('upsert note', client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: Math.max(line1.width, 0.4), height: Math.max(line1.height, 0.1) },
+        text: 'Overlapping WAE Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Also place an overlapping WAE Stamp annotation over Line 1
+      await withTimeout('create stamp', client.createImage({
+        id: stampId,
+        type: 'image',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: 0.2, height: 0.1 },
+        mimeType: 'image/png',
+      }, pngBytes.slice().buffer), disposeClient)
+
+      // Replace Line 1 body text
+      const replaced = await withTimeout('replaceBodyText', client.replaceBodyText(0, line1, {
+        id: replacedId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: line1.width, height: line1.height },
+        text: 'Line 1 Updated',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: line1.fontSize ?? 16,
+        underline: false,
+        color: '#000000',
+      }), disposeClient)
+
+      client.invalidateTextLayer(0)
+      const afterLayer = await withTimeout('after layer', client.loadTextLayer(0), disposeClient)
+      const savedAfterReplace = await withTimeout('save after replace', client.save(), disposeClient)
+
+      // Inspect raw saved PDF to verify unrelated Redact annotation, /AP, /WAE, and order
+      const inspectDoc = new mupdf.PDFDocument(new Uint8Array(savedAfterReplace.data))
+      const inspectPage = inspectDoc.loadPage(0)
+      const rawAnnots = inspectPage.getAnnotations()
+      const rawAnnotSummary = rawAnnots.map((annot) => {
+        const obj = annot.getObject()
+        const ap = obj.get('AP')
+        const wae = obj.get('WAE')
+        const entry = {
+          type: annot.getType(),
+          name: annot.getName(),
+          hasAP: !ap.isNull(),
+          hasWAE: !wae.isNull(),
+        }
+        wae.destroy()
+        ap.destroy()
+        obj.destroy()
+        return entry
+      })
+      rawAnnots.forEach((a) => a.destroy())
+      inspectPage.destroy()
+      inspectDoc.destroy()
+
+      // Undo and verify exact prior state (Line 1 restored, replacement removed, note & stamp & line 3 intact)
+      const undone = await withTimeout('undo', client.undo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const undoLayer = await withTimeout('undo layer', client.loadTextLayer(0), disposeClient)
+
+      // Redo and verify replacement re-applied with note & stamp & line 3 intact
+      const redone = await withTimeout('redo', client.redo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const redoLayer = await withTimeout('redo layer', client.loadTextLayer(0), disposeClient)
+
+      return {
+        keptNote: replaced.annotations.some((a) => a.id === noteId && a.type === 'text' && a.text === 'Overlapping WAE Note'),
+        keptStamp: replaced.annotations.some((a) => a.id === stampId && a.type === 'image'),
+        hasReplacement: replaced.annotations.some((a) => a.id === replacedId && a.type === 'text' && a.text === 'Line 1 Updated'),
+        keptLine3: afterLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        removedLine1: !afterLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        rawAnnotSummary,
+        undoRestoredLine1: undoLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        undoKeptLine3: undoLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        undoKeptNote: undone.annotations.some((a) => a.id === noteId),
+        undoKeptStamp: undone.annotations.some((a) => a.id === stampId),
+        undoRemovedReplacement: !undone.annotations.some((a) => a.id === replacedId),
+        redoRemovedLine1: !redoLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        redoKeptLine3: redoLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        redoKeptNote: redone.annotations.some((a) => a.id === noteId),
+        redoHasReplacement: redone.annotations.some((a) => a.id === replacedId),
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result.keptNote).toBe(true)
+  expect(result.keptStamp).toBe(true)
+  expect(result.hasReplacement).toBe(true)
+  expect(result.keptLine3).toBe(true)
+  expect(result.removedLine1).toBe(true)
+  // Unrelated Redact annotation + WAE note + WAE stamp preserved in original order before new FreeText
+  expect(result.rawAnnotSummary.map((a) => a.type)).toEqual(['Redact', 'FreeText', 'Stamp', 'FreeText'])
+  expect(result.rawAnnotSummary[1].hasAP).toBe(true)
+  expect(result.rawAnnotSummary[1].hasWAE).toBe(true)
+  expect(result.rawAnnotSummary[2].hasAP).toBe(true)
+  expect(result.rawAnnotSummary[2].hasWAE).toBe(true)
+  expect(result.undoRestoredLine1).toBe(true)
+  expect(result.undoKeptLine3).toBe(true)
+  expect(result.undoKeptNote).toBe(true)
+  expect(result.undoKeptStamp).toBe(true)
+  expect(result.undoRemovedReplacement).toBe(true)
+  expect(result.redoRemovedLine1).toBe(true)
+  expect(result.redoKeptLine3).toBe(true)
+  expect(result.redoKeptNote).toBe(true)
+  expect(result.redoHasReplacement).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+
+test('deletePageImage removes only the selected overlapping image while keeping the other image and WAE note across undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a PDF with 2 overlapping images (Im1 and Im2)
+    const doc = new mupdf.PDFDocument()
+    const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm1.clear(80)
+    const img1 = new mupdf.Image(pm1)
+    const imgRef1 = doc.addImage(img1)
+    img1.destroy()
+    pm1.destroy()
+
+    const pm2 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm2.clear(200)
+    const img2 = new mupdf.Image(pm2)
+    const imgRef2 = doc.addImage(img2)
+    img2.destroy()
+    pm2.destroy()
+
+    const resources = doc.newDictionary()
+    const xobjects = doc.newDictionary()
+    xobjects.put('Im1', imgRef1)
+    xobjects.put('Im2', imgRef2)
+    resources.put('XObject', xobjects)
+
+    const content = [
+      'q 100 0 0 80 40 100 cm /Im1 Do Q',
+      'q 100 0 0 80 80 120 cm /Im2 Do Q',
+    ].join('\n')
+
+    const pageObj = doc.addPage([0, 0, 300, 400], 0, resources, content)
+    doc.insertPage(-1, pageObj)
+    const buf = doc.saveToBuffer('compress=yes')
+    const bytes = new Uint8Array(buf.asUint8Array()).slice().buffer
+    buf.destroy()
+    doc.destroy()
+
+    const client = new MuPdfWorkerClient(`isolate-img-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(bytes), disposeClient)
+      const beforeLayer = await withTimeout('before layer', client.loadTextLayer(0), disposeClient)
+      const [imgRect1, imgRect2] = beforeLayer.images
+
+      const noteId = crypto.randomUUID()
+      // Add an overlapping WAE FreeText note on top of both images
+      await withTimeout('upsert note', client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: imgRect1.x, y: imgRect1.y, width: 0.35, height: 0.15 },
+        text: 'Image Overlay Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Delete only Im1
+      const deleted = await withTimeout('deletePageImage', client.deletePageImage(0, imgRect1), disposeClient)
+      client.invalidateTextLayer(0)
+      const afterLayer = await withTimeout('after layer', client.loadTextLayer(0), disposeClient)
+
+      // Undo -> both images + note restored
+      const undone = await withTimeout('undo', client.undo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const undoLayer = await withTimeout('undo layer', client.loadTextLayer(0), disposeClient)
+
+      // Redo -> only Im2 + note remain
+      const redone = await withTimeout('redo', client.redo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const redoLayer = await withTimeout('redo layer', client.loadTextLayer(0), disposeClient)
+
+      // Save and reopen
+      const saved = await withTimeout('save', client.save(), disposeClient)
+      client.dispose()
+
+      const reopenedClient = new MuPdfWorkerClient(`isolate-img-reopen-${crypto.randomUUID()}`)
+      try {
+        const reopened = await withTimeout('reopen', reopenedClient.open(saved.data.slice(0)), () => reopenedClient.dispose())
+        const reopenedLayer = await withTimeout('reopened layer', reopenedClient.loadTextLayer(0), () => reopenedClient.dispose())
+        return {
+          beforeImages: beforeLayer.images.length,
+          remainingImages: afterLayer.images.length,
+          remainingMatchesImg2: afterLayer.images.length === 1
+            && Math.abs(afterLayer.images[0].x - imgRect2.x) < 0.01
+            && Math.abs(afterLayer.images[0].y - imgRect2.y) < 0.01,
+          keptNote: deleted.annotations.some((a) => a.id === noteId && a.type === 'text' && a.text === 'Image Overlay Note'),
+          undoImages: undoLayer.images.length,
+          undoKeptNote: undone.annotations.some((a) => a.id === noteId),
+          redoImages: redoLayer.images.length,
+          redoKeptNote: redone.annotations.some((a) => a.id === noteId),
+          reopenedImages: reopenedLayer.images.length,
+          reopenedKeptNote: reopened.annotations.some((a) => a.id === noteId),
+        }
+      } finally {
+        reopenedClient.dispose()
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result).toEqual({
+    beforeImages: 2,
+    remainingImages: 1,
+    remainingMatchesImg2: true,
+    keptNote: true,
+    undoImages: 2,
+    undoKeptNote: true,
+    redoImages: 1,
+    redoKeptNote: true,
+    reopenedImages: 1,
+    reopenedKeptNote: true,
+  })
+  expect(pageErrors).toEqual([])
+})
+
+test('deletePageImage handles nested Form XObject images safely (stashes annotations when non-overlapping, preserves non-target images when overlapping)', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a 2-page PDF:
+    // Page 0: single image inside a Form XObject (non-overlapping -> safe stashed fallback)
+    // Page 1: two overlapping images inside a Form XObject (must NOT silently delete both)
+    const doc = new mupdf.PDFDocument()
+    const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm1.clear(90)
+    const img1 = new mupdf.Image(pm1)
+    const imgRef1 = doc.addImage(img1)
+    img1.destroy()
+    pm1.destroy()
+
+    const pm2 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm2.clear(210)
+    const img2 = new mupdf.Image(pm2)
+    const imgRef2 = doc.addImage(img2)
+    img2.destroy()
+    pm2.destroy()
+
+    const makeForm = (streamText: string) => {
+      const formRes = doc.newDictionary()
+      const formXObjs = doc.newDictionary()
+      formXObjs.put('Im1', imgRef1)
+      formXObjs.put('Im2', imgRef2)
+      formRes.put('XObject', formXObjs)
+      const formDict = doc.newDictionary()
+      formDict.put('Type', doc.newName('XObject'))
+      formDict.put('Subtype', doc.newName('Form'))
+      const bbox = doc.newArray()
+      bbox.push(doc.newInteger(0))
+      bbox.push(doc.newInteger(0))
+      bbox.push(doc.newInteger(300))
+      bbox.push(doc.newInteger(400))
+      formDict.put('BBox', bbox)
+      formDict.put('Resources', formRes)
+      return doc.addStream(streamText, formDict)
+    }
+
+    const formSolo = makeForm('q 100 0 0 80 40 200 cm /Im1 Do Q')
+    const res0 = doc.newDictionary()
+    const x0 = doc.newDictionary()
+    x0.put('Fm0', formSolo)
+    res0.put('XObject', x0)
+    doc.insertPage(-1, doc.addPage([0, 0, 300, 400], 0, res0, '/Fm0 Do'))
+
+    const formOverlap = makeForm('q 100 0 0 80 40 200 cm /Im1 Do Q\nq 100 0 0 80 80 220 cm /Im2 Do Q')
+    const res1 = doc.newDictionary()
+    const x1 = doc.newDictionary()
+    x1.put('Fm1', formOverlap)
+    res1.put('XObject', x1)
+    doc.insertPage(-1, doc.addPage([0, 0, 300, 400], 0, res1, '/Fm1 Do'))
+
+    const buf = doc.saveToBuffer('compress=yes')
+    const bytes = new Uint8Array(buf.asUint8Array()).slice().buffer
+    buf.destroy()
+    doc.destroy()
+
+    const client = new MuPdfWorkerClient(`form-xobj-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(bytes), disposeClient)
+      const layer0Before = await withTimeout('layer 0 before', client.loadTextLayer(0), disposeClient)
+      const layer1Before = await withTimeout('layer 1 before', client.loadTextLayer(1), disposeClient)
+
+      const note0Id = crypto.randomUUID()
+      await withTimeout('note 0', client.upsertText({
+        id: note0Id,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: layer0Before.images[0].x, y: layer0Before.images[0].y, width: 0.35, height: 0.15 },
+        text: 'Form Solo Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Page 0: non-overlapping Form XObject image -> safe fallback removes image and keeps note
+      const page0Deleted = await withTimeout('delete page 0 image', client.deletePageImage(0, layer0Before.images[0]), disposeClient)
+      client.invalidateTextLayer(0)
+      const layer0After = await withTimeout('layer 0 after', client.loadTextLayer(0), disposeClient)
+
+      // Page 1: overlapping Form XObject images -> refuses silent deletion with image-not-isolatable
+      let overlapErrorCode: string | null = null
+      try {
+        await withTimeout('delete page 1 image', client.deletePageImage(1, layer1Before.images[0]), disposeClient)
+      } catch (err) {
+        overlapErrorCode = (err as { code?: string }).code ?? 'unknown'
+      }
+      client.invalidateTextLayer(1)
+      const layer1After = await withTimeout('layer 1 after', client.loadTextLayer(1), disposeClient)
+
+      return {
+        page0ImagesBefore: layer0Before.images.length,
+        page0ImagesAfter: layer0After.images.length,
+        page0KeptNote: page0Deleted.annotations.some((a) => a.id === note0Id),
+        page1ImagesBefore: layer1Before.images.length,
+        page1ImagesAfter: layer1After.images.length,
+        overlapErrorCode,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result).toEqual({
+    page0ImagesBefore: 1,
+    page0ImagesAfter: 0,
+    page0KeptNote: true,
+    page1ImagesBefore: 2,
+    page1ImagesAfter: 2,
+    overlapErrorCode: 'image-not-isolatable',
+  })
+  expect(pageErrors).toEqual([])
+})
