@@ -101,6 +101,7 @@ export const STRUCTURAL_TESTS = [
   'test-session-cache-rate.ts',
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-measure-cache.mjs',
+  'test-superdoc-section-break-parity.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-terminal-resize-scheduling.mjs',
   'test-use-popover-scroll-focus.mjs',
