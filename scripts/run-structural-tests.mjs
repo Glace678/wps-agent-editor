@@ -103,6 +103,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-terminal-resize-scheduling.mjs',
+  'test-text-editor-shell-menu-actions.mjs',
   'test-use-popover-scroll-focus.mjs',
   'test-word-agent-ops.ts',
   'test-word-dom-observers.mjs',
@@ -127,6 +128,7 @@ const NEEDS_TSX = new Set([
   'test-office-shortcuts-listener.mjs',
   'test-pdf-memory-budgets.mjs',
   'test-presentation-inline-field.mjs',
+  'test-text-editor-shell-menu-actions.mjs',
   'test-use-popover-scroll-focus.mjs',
   'test-word-dom-observers.mjs',
 ])
