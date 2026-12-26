@@ -1,0 +1,642 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..bebb138 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -67590,56 +67590,159 @@ function jfrefreshgrid(ctx, data, range) {
+   }
+ }
+ 
++function getSortCellValue(cell) {
++  if (cell == null) return null;
++  if (cell.v != null) return cell.v;
++  if (cell.ct != null && cell.ct.t === "inlineStr" && Array.isArray(cell.ct.s)) {
++    return cell.ct.s.map(function (seg) {
++      return seg != null && seg.v != null ? String(seg.v) : "";
++    }).join("");
++  }
++  return cell.v;
++}
++function isSortHeaderTextCell(cell) {
++  if (cell == null || cell.mc != null || cell.f) return false;
++  var val = getSortCellValue(cell);
++  if (isRealNull(val)) return false;
++  if (typeof val === "boolean" || typeof val === "number") return false;
++  if (valueIsError(val) || isdatetime(val) || isRealNum(val)) return false;
++  return true;
++}
++function isSortNonTextDataCell(cell) {
++  if (cell == null || cell.mc != null) return false;
++  if (cell.f) return true;
++  var val = getSortCellValue(cell);
++  if (isRealNull(val)) return false;
++  if (typeof val === "boolean" || typeof val === "number") return true;
++  if (cell.ct != null && cell.ct.t === "d") return true;
++  if (isdatetime(val) || isRealNum(val)) return true;
++  return false;
++}
++function isSortHeaderRow(row1, row2, c1, c2) {
++  if (row1 == null || row2 == null) return false;
++  var row2HasNonText = false;
++  var row1AllBold = true;
++  var row2AllBold = true;
++  var row1AllFill = true;
++  var row2SameFill = true;
++  for (var c = c1; c <= c2; c += 1) {
++    var c1Cell = row1[c];
++    var c2Cell = row2[c];
++    if (!isSortHeaderTextCell(c1Cell)) {
++      return false;
++    }
++    if (isSortNonTextDataCell(c2Cell)) {
++      row2HasNonText = true;
++    }
++    var b1 = Boolean(c1Cell && (c1Cell.bl === 1 || c1Cell.bl === true));
++    var b2 = Boolean(c2Cell && (c2Cell.bl === 1 || c2Cell.bl === true));
++    if (!b1) row1AllBold = false;
++    if (!b2) row2AllBold = false;
++    var bg1 = c1Cell && typeof c1Cell.bg === "string" && c1Cell.bg.trim() !== "" ? c1Cell.bg.trim().toLowerCase() : "";
++    var bg2 = c2Cell && typeof c2Cell.bg === "string" && c2Cell.bg.trim() !== "" ? c2Cell.bg.trim().toLowerCase() : "";
++    if (!bg1) row1AllFill = false;
++    if (!bg1 || bg1 !== bg2) row2SameFill = false;
++  }
++  if (row2HasNonText) return true;
++  if (row1AllBold && !row2AllBold) return true;
++  if (row1AllFill && !row2SameFill) return true;
++  return false;
++}
+ function orderbydata(isAsc, index, data) {
+   if (isAsc == null) {
+     isAsc = true;
+   }
+-  var a = function a(x, y) {
+-    var x1 = x[index];
+-    var y1 = y[index];
+-    if (x[index] != null) {
+-      x1 = x[index].v;
+-    }
+-    if (y[index] != null) {
+-      y1 = y[index].v;
+-    }
+-    if (isRealNull(x1)) {
+-      return isAsc ? 1 : -1;
+-    }
+-    if (isRealNull(y1)) {
+-      return isAsc ? -1 : 1;
+-    }
+-    if (isdatetime(x1) && isdatetime(y1)) {
+-      return diff(x1, y1);
+-    }
+-    if (isRealNum(x1) && isRealNum(y1)) {
+-      var y1Value = numeral(y1).value();
+-      var x1Value = numeral(x1).value();
+-      if (y1Value == null || x1Value == null) return null;
+-      return x1Value - y1Value;
++  if (!Array.isArray(data) || data.length <= 1) {
++    return {
++      sortedData: _.clone(data || []),
++      rowOffsets: (data || []).map(function () {
++        return 0;
++      })
++    };
++  }
++  var entries = data.map(function (row, origIndex) {
++    var cell = row != null ? row[index] : null;
++    var val = getSortCellValue(cell);
++    var kind = 5;
++    var key = null;
++    if (!isRealNull(val)) {
++      if (typeof val === "boolean") {
++        kind = 3;
++        key = val ? 1 : 0;
++      } else if (typeof val === "number") {
++        if (!Number.isNaN(val)) {
++          kind = 0;
++          key = val;
++        } else {
++          kind = 4;
++          key = String(val);
++        }
++      } else if (valueIsError(val)) {
++        kind = 4;
++        key = String(val);
++      } else if (isdatetime(val)) {
++        kind = 1;
++        key = dayjs(val).valueOf();
++      } else if (isRealNum(val)) {
++        var numVal = Number(val);
++        if (!Number.isNaN(numVal)) {
++          kind = 0;
++          key = numVal;
++        } else {
++          var parsedNum = numeral(val).value();
++          if (parsedNum != null && !Number.isNaN(parsedNum)) {
++            kind = 0;
++            key = parsedNum;
++          } else {
++            kind = 2;
++            key = String(val);
++          }
++        }
++      } else {
++        kind = 2;
++        key = String(val);
++      }
+     }
+-    if (!isRealNum(x1) && !isRealNum(y1)) {
+-      return x1.localeCompare(y1, "zh");
++    return {
++      row: row,
++      origIndex: origIndex,
++      kind: kind,
++      key: key
++    };
++  });
++  entries.sort(function (ex, ey) {
++    var xBlank = ex.kind === 5;
++    var yBlank = ey.kind === 5;
++    if (xBlank && yBlank) {
++      return ex.origIndex - ey.origIndex;
+     }
+-    if (!isRealNum(x1)) {
++    if (xBlank) {
+       return 1;
+     }
+-    if (!isRealNum(y1)) {
++    if (yBlank) {
+       return -1;
+     }
+-    return 0;
+-  };
+-  var d = function d(x, y) {
+-    return a(y, x);
+-  };
+-  var sortedData = _.clone(data);
+-  sortedData.sort(isAsc ? a : d);
+-  var rowOffsets = sortedData.map(function (r, i) {
+-    var origIndex = _.findIndex(data, function (origR) {
+-      return origR === r;
+-    });
+-    return i - origIndex;
++    var cmp = 0;
++    if (ex.kind !== ey.kind) {
++      cmp = ex.kind - ey.kind;
++    } else if (ex.kind === 0 || ex.kind === 1 || ex.kind === 3) {
++      cmp = ex.key < ey.key ? -1 : ex.key > ey.key ? 1 : 0;
++    } else if (ex.kind === 2) {
++      cmp = ex.key.localeCompare(ey.key, "zh");
++    } else {
++      cmp = 0;
++    }
++    if (cmp !== 0) {
++      return isAsc ? cmp : -cmp;
++    }
++    return ex.origIndex - ey.origIndex;
+   });
++  var sortedData = new Array(entries.length);
++  var rowOffsets = new Array(entries.length);
++  for (var i = 0; i < entries.length; i += 1) {
++    sortedData[i] = entries[i].row;
++    rowOffsets[i] = i - entries[i].origIndex;
++  }
+   return {
+     sortedData: sortedData,
+     rowOffsets: rowOffsets
+@@ -67649,31 +67752,48 @@ function sortDataRange(ctx, sheetData, dataRange, index, isAsc, str, edr, stc, e
+   var _orderbydata = orderbydata(isAsc, index, dataRange),
+     sortedData = _orderbydata.sortedData,
+     rowOffsets = _orderbydata.rowOffsets;
++  var sortedRows = sortedData.map(function (row) {
++    return row.slice();
++  });
++  var formulaCells = [];
+   for (var r = str; r <= edr; r += 1) {
++    var moveOffset = rowOffsets[r - str];
+     for (var c = stc; c <= edc; c += 1) {
+-      var cell = sortedData[r - str][c - stc];
+-      if (cell === null || cell === void 0 ? void 0 : cell.f) {
+-        var _cell$ct;
+-        var moveOffset = rowOffsets[r - str];
+-        var func = cell === null || cell === void 0 ? void 0 : cell.f;
++      var cell = sortedRows[r - str][c - stc];
++      if (cell != null && cell.f) {
++        var func = cell.f;
+         if (moveOffset > 0) {
+           func = "=".concat(functionCopy(ctx, func, "down", moveOffset));
+         } else if (moveOffset < 0) {
+           func = "=".concat(functionCopy(ctx, func, "up", -moveOffset));
+         }
+-        var funcV = execfunction(ctx, func, r, c, undefined, undefined, true);
+-        var _funcV = _slicedToArray(funcV, 3);
+-        cell.v = _funcV[1];
+-        cell.f = _funcV[2];
+-        cell.m = update(((_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.fa) || "General", cell.v);
++        cell.f = func;
++        formulaCells.push({
++          r: r,
++          c: c,
++          cell: cell,
++          func: func
++        });
+       }
+       sheetData[r][c] = cell;
+     }
+   }
++  for (var fi = 0; fi < formulaCells.length; fi += 1) {
++    var fc = formulaCells[fi];
++    var _cell$ct;
++    var funcV = execfunction(ctx, fc.func, fc.r, fc.c, undefined, undefined, false);
++    var _funcV = _slicedToArray(funcV, 3);
++    fc.cell.v = _funcV[1];
++    fc.cell.f = _funcV[2];
++    fc.cell.m = update(((_cell$ct = fc.cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.fa) || "General", fc.cell.v);
++  }
+   jfrefreshgrid(ctx, sheetData, [{
+     row: [str, edr],
+     column: [stc, edc]
+   }]);
++  if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++    groupValuesRefresh(ctx);
++  }
+ }
+ function sortSelection(ctx, isAsc) {
+   var colIndex = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 0;
+@@ -67692,32 +67812,41 @@ function sortSelection(ctx, isAsc) {
+   var r2 = ctx.luckysheet_select_save[0].row[1];
+   var c1 = ctx.luckysheet_select_save[0].column[0];
+   var c2 = ctx.luckysheet_select_save[0].column[1];
+-  var str = null;
+-  var edr;
++  if (r1 >= r2) {
++    return;
++  }
++  var firstDataRow = null;
++  var lastDataRow = null;
+   for (var r = r1; r <= r2; r += 1) {
+-    if (d[r] != null && d[r][c1] != null) {
+-      var cell = d[r][c1];
+-      if (cell == null) return;
+-      if (cell.mc != null || isRealNull(cell.v)) {
+-        continue;
+-      }
+-      if (str == null && /[\u4e00-\u9fa5]+/g.test("".concat(cell.v))) {
+-        str = r + 1;
+-        edr = r + 1;
+-        continue;
++    if (d[r] == null) continue;
++    var rowHasValue = false;
++    for (var col = c1; col <= c2; col += 1) {
++      var cell = d[r][col];
++      if (cell != null && cell.mc == null && !isRealNull(getSortCellValue(cell))) {
++        rowHasValue = true;
++        break;
+       }
+-      if (str == null) {
+-        str = r;
++    }
++    if (rowHasValue) {
++      if (firstDataRow == null) {
++        firstDataRow = r;
+       }
+-      edr = r;
++      lastDataRow = r;
+     }
+   }
+-  if (str == null || str > r2) {
++  if (firstDataRow == null || lastDataRow == null || firstDataRow >= lastDataRow) {
++    return;
++  }
++  var str = firstDataRow;
++  var edr = lastDataRow;
++  if (isSortHeaderRow(d[firstDataRow], d[firstDataRow + 1], c1, c2)) {
++    str = firstDataRow + 1;
++  }
++  if (str >= edr || str > r2) {
+     return;
+   }
+   var hasMc = false;
+   var data = [];
+-  if (edr == null) return;
+   for (var _r = str; _r <= edr; _r += 1) {
+     var data_row = [];
+     for (var c = c1; c <= c2; c += 1) {
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..2af9628 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -67600,56 +67600,159 @@ function jfrefreshgrid(ctx, data, range) {
+   }
+ }
+ 
++function getSortCellValue(cell) {
++  if (cell == null) return null;
++  if (cell.v != null) return cell.v;
++  if (cell.ct != null && cell.ct.t === "inlineStr" && Array.isArray(cell.ct.s)) {
++    return cell.ct.s.map(function (seg) {
++      return seg != null && seg.v != null ? String(seg.v) : "";
++    }).join("");
++  }
++  return cell.v;
++}
++function isSortHeaderTextCell(cell) {
++  if (cell == null || cell.mc != null || cell.f) return false;
++  var val = getSortCellValue(cell);
++  if (isRealNull(val)) return false;
++  if (typeof val === "boolean" || typeof val === "number") return false;
++  if (valueIsError(val) || isdatetime(val) || isRealNum(val)) return false;
++  return true;
++}
++function isSortNonTextDataCell(cell) {
++  if (cell == null || cell.mc != null) return false;
++  if (cell.f) return true;
++  var val = getSortCellValue(cell);
++  if (isRealNull(val)) return false;
++  if (typeof val === "boolean" || typeof val === "number") return true;
++  if (cell.ct != null && cell.ct.t === "d") return true;
++  if (isdatetime(val) || isRealNum(val)) return true;
++  return false;
++}
++function isSortHeaderRow(row1, row2, c1, c2) {
++  if (row1 == null || row2 == null) return false;
++  var row2HasNonText = false;
++  var row1AllBold = true;
++  var row2AllBold = true;
++  var row1AllFill = true;
++  var row2SameFill = true;
++  for (var c = c1; c <= c2; c += 1) {
++    var c1Cell = row1[c];
++    var c2Cell = row2[c];
++    if (!isSortHeaderTextCell(c1Cell)) {
++      return false;
++    }
++    if (isSortNonTextDataCell(c2Cell)) {
++      row2HasNonText = true;
++    }
++    var b1 = Boolean(c1Cell && (c1Cell.bl === 1 || c1Cell.bl === true));
++    var b2 = Boolean(c2Cell && (c2Cell.bl === 1 || c2Cell.bl === true));
++    if (!b1) row1AllBold = false;
++    if (!b2) row2AllBold = false;
++    var bg1 = c1Cell && typeof c1Cell.bg === "string" && c1Cell.bg.trim() !== "" ? c1Cell.bg.trim().toLowerCase() : "";
++    var bg2 = c2Cell && typeof c2Cell.bg === "string" && c2Cell.bg.trim() !== "" ? c2Cell.bg.trim().toLowerCase() : "";
++    if (!bg1) row1AllFill = false;
++    if (!bg1 || bg1 !== bg2) row2SameFill = false;
++  }
++  if (row2HasNonText) return true;
++  if (row1AllBold && !row2AllBold) return true;
++  if (row1AllFill && !row2SameFill) return true;
++  return false;
++}
+ function orderbydata(isAsc, index, data) {
+   if (isAsc == null) {
+     isAsc = true;
+   }
+-  var a = function a(x, y) {
+-    var x1 = x[index];
+-    var y1 = y[index];
+-    if (x[index] != null) {
+-      x1 = x[index].v;
+-    }
+-    if (y[index] != null) {
+-      y1 = y[index].v;
+-    }
+-    if (isRealNull(x1)) {
+-      return isAsc ? 1 : -1;
+-    }
+-    if (isRealNull(y1)) {
+-      return isAsc ? -1 : 1;
+-    }
+-    if (isdatetime(x1) && isdatetime(y1)) {
+-      return diff(x1, y1);
+-    }
+-    if (isRealNum(x1) && isRealNum(y1)) {
+-      var y1Value = numeral__default['default'](y1).value();
+-      var x1Value = numeral__default['default'](x1).value();
+-      if (y1Value == null || x1Value == null) return null;
+-      return x1Value - y1Value;
++  if (!Array.isArray(data) || data.length <= 1) {
++    return {
++      sortedData: ___default['default'].clone(data || []),
++      rowOffsets: (data || []).map(function () {
++        return 0;
++      })
++    };
++  }
++  var entries = data.map(function (row, origIndex) {
++    var cell = row != null ? row[index] : null;
++    var val = getSortCellValue(cell);
++    var kind = 5;
++    var key = null;
++    if (!isRealNull(val)) {
++      if (typeof val === "boolean") {
++        kind = 3;
++        key = val ? 1 : 0;
++      } else if (typeof val === "number") {
++        if (!Number.isNaN(val)) {
++          kind = 0;
++          key = val;
++        } else {
++          kind = 4;
++          key = String(val);
++        }
++      } else if (valueIsError(val)) {
++        kind = 4;
++        key = String(val);
++      } else if (isdatetime(val)) {
++        kind = 1;
++        key = dayjs__default['default'](val).valueOf();
++      } else if (isRealNum(val)) {
++        var numVal = Number(val);
++        if (!Number.isNaN(numVal)) {
++          kind = 0;
++          key = numVal;
++        } else {
++          var parsedNum = numeral__default['default'](val).value();
++          if (parsedNum != null && !Number.isNaN(parsedNum)) {
++            kind = 0;
++            key = parsedNum;
++          } else {
++            kind = 2;
++            key = String(val);
++          }
++        }
++      } else {
++        kind = 2;
++        key = String(val);
++      }
+     }
+-    if (!isRealNum(x1) && !isRealNum(y1)) {
+-      return x1.localeCompare(y1, "zh");
++    return {
++      row: row,
++      origIndex: origIndex,
++      kind: kind,
++      key: key
++    };
++  });
++  entries.sort(function (ex, ey) {
++    var xBlank = ex.kind === 5;
++    var yBlank = ey.kind === 5;
++    if (xBlank && yBlank) {
++      return ex.origIndex - ey.origIndex;
+     }
+-    if (!isRealNum(x1)) {
++    if (xBlank) {
+       return 1;
+     }
+-    if (!isRealNum(y1)) {
++    if (yBlank) {
+       return -1;
+     }
+-    return 0;
+-  };
+-  var d = function d(x, y) {
+-    return a(y, x);
+-  };
+-  var sortedData = ___default['default'].clone(data);
+-  sortedData.sort(isAsc ? a : d);
+-  var rowOffsets = sortedData.map(function (r, i) {
+-    var origIndex = ___default['default'].findIndex(data, function (origR) {
+-      return origR === r;
+-    });
+-    return i - origIndex;
++    var cmp = 0;
++    if (ex.kind !== ey.kind) {
++      cmp = ex.kind - ey.kind;
++    } else if (ex.kind === 0 || ex.kind === 1 || ex.kind === 3) {
++      cmp = ex.key < ey.key ? -1 : ex.key > ey.key ? 1 : 0;
++    } else if (ex.kind === 2) {
++      cmp = ex.key.localeCompare(ey.key, "zh");
++    } else {
++      cmp = 0;
++    }
++    if (cmp !== 0) {
++      return isAsc ? cmp : -cmp;
++    }
++    return ex.origIndex - ey.origIndex;
+   });
++  var sortedData = new Array(entries.length);
++  var rowOffsets = new Array(entries.length);
++  for (var i = 0; i < entries.length; i += 1) {
++    sortedData[i] = entries[i].row;
++    rowOffsets[i] = i - entries[i].origIndex;
++  }
+   return {
+     sortedData: sortedData,
+     rowOffsets: rowOffsets
+@@ -67659,31 +67762,48 @@ function sortDataRange(ctx, sheetData, dataRange, index, isAsc, str, edr, stc, e
+   var _orderbydata = orderbydata(isAsc, index, dataRange),
+     sortedData = _orderbydata.sortedData,
+     rowOffsets = _orderbydata.rowOffsets;
++  var sortedRows = sortedData.map(function (row) {
++    return row.slice();
++  });
++  var formulaCells = [];
+   for (var r = str; r <= edr; r += 1) {
++    var moveOffset = rowOffsets[r - str];
+     for (var c = stc; c <= edc; c += 1) {
+-      var cell = sortedData[r - str][c - stc];
+-      if (cell === null || cell === void 0 ? void 0 : cell.f) {
+-        var _cell$ct;
+-        var moveOffset = rowOffsets[r - str];
+-        var func = cell === null || cell === void 0 ? void 0 : cell.f;
++      var cell = sortedRows[r - str][c - stc];
++      if (cell != null && cell.f) {
++        var func = cell.f;
+         if (moveOffset > 0) {
+           func = "=".concat(functionCopy(ctx, func, "down", moveOffset));
+         } else if (moveOffset < 0) {
+           func = "=".concat(functionCopy(ctx, func, "up", -moveOffset));
+         }
+-        var funcV = execfunction(ctx, func, r, c, undefined, undefined, true);
+-        var _funcV = _slicedToArray(funcV, 3);
+-        cell.v = _funcV[1];
+-        cell.f = _funcV[2];
+-        cell.m = update(((_cell$ct = cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.fa) || "General", cell.v);
++        cell.f = func;
++        formulaCells.push({
++          r: r,
++          c: c,
++          cell: cell,
++          func: func
++        });
+       }
+       sheetData[r][c] = cell;
+     }
+   }
++  for (var fi = 0; fi < formulaCells.length; fi += 1) {
++    var fc = formulaCells[fi];
++    var _cell$ct;
++    var funcV = execfunction(ctx, fc.func, fc.r, fc.c, undefined, undefined, false);
++    var _funcV = _slicedToArray(funcV, 3);
++    fc.cell.v = _funcV[1];
++    fc.cell.f = _funcV[2];
++    fc.cell.m = update(((_cell$ct = fc.cell.ct) === null || _cell$ct === void 0 ? void 0 : _cell$ct.fa) || "General", fc.cell.v);
++  }
+   jfrefreshgrid(ctx, sheetData, [{
+     row: [str, edr],
+     column: [stc, edc]
+   }]);
++  if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
++    groupValuesRefresh(ctx);
++  }
+ }
+ function sortSelection(ctx, isAsc) {
+   var colIndex = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 0;
+@@ -67702,32 +67822,41 @@ function sortSelection(ctx, isAsc) {
+   var r2 = ctx.luckysheet_select_save[0].row[1];
+   var c1 = ctx.luckysheet_select_save[0].column[0];
+   var c2 = ctx.luckysheet_select_save[0].column[1];
+-  var str = null;
+-  var edr;
++  if (r1 >= r2) {
++    return;
++  }
++  var firstDataRow = null;
++  var lastDataRow = null;
+   for (var r = r1; r <= r2; r += 1) {
+-    if (d[r] != null && d[r][c1] != null) {
+-      var cell = d[r][c1];
+-      if (cell == null) return;
+-      if (cell.mc != null || isRealNull(cell.v)) {
+-        continue;
+-      }
+-      if (str == null && /[\u4e00-\u9fa5]+/g.test("".concat(cell.v))) {
+-        str = r + 1;
+-        edr = r + 1;
+-        continue;
++    if (d[r] == null) continue;
++    var rowHasValue = false;
++    for (var col = c1; col <= c2; col += 1) {
++      var cell = d[r][col];
++      if (cell != null && cell.mc == null && !isRealNull(getSortCellValue(cell))) {
++        rowHasValue = true;
++        break;
+       }
+-      if (str == null) {
+-        str = r;
++    }
++    if (rowHasValue) {
++      if (firstDataRow == null) {
++        firstDataRow = r;
+       }
+-      edr = r;
++      lastDataRow = r;
+     }
+   }
+-  if (str == null || str > r2) {
++  if (firstDataRow == null || lastDataRow == null || firstDataRow >= lastDataRow) {
++    return;
++  }
++  var str = firstDataRow;
++  var edr = lastDataRow;
++  if (isSortHeaderRow(d[firstDataRow], d[firstDataRow + 1], c1, c2)) {
++    str = firstDataRow + 1;
++  }
++  if (str >= edr || str > r2) {
+     return;
+   }
+   var hasMc = false;
+   var data = [];
+-  if (edr == null) return;
+   for (var _r = str; _r <= edr; _r += 1) {
+     var data_row = [];
+     for (var c = c1; c <= c2; c += 1) {
