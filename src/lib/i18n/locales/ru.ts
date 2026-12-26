@@ -318,6 +318,7 @@ export const ru = {
   },
   taskStatus: {
     processing: 'Обработка...',
+    retryable: 'Можно повторить',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama (локально)',

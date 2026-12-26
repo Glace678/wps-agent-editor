@@ -6,6 +6,7 @@ import type {
   ConversationSummary,
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
+import type { TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
@@ -41,6 +42,8 @@ interface AgentState {
   activeRunId: string | null
   isStopping: boolean
   taskStatus: string
+  taskStatusTone: TaskStatusTone
+  taskStatusRetryable: boolean
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
@@ -69,7 +72,7 @@ interface AgentState {
   setIsRunning: (v: boolean) => void
   setActiveRunId: (runId: string | null) => void
   setIsStopping: (v: boolean) => void
-  setTaskStatus: (status: string) => void
+  setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
   setDraft: (agentId: string, value: string) => void
   appendDraft: (agentId: string, value: string) => void
   addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
@@ -161,6 +164,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   activeRunId: null,
   isStopping: false,
   taskStatus: '',
+  taskStatusTone: 'idle',
+  taskStatusRetryable: false,
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
@@ -258,7 +263,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     })
     return { messages: { ...state.messages, [agentId]: next } }
   }),
-  settleStreamingMessages: (runId, outcome) => set((state) => {
+  settleStreamingMessages: (runId, _outcome) => set((state) => {
     if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
@@ -269,7 +274,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       changed = true
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
-        if (outcome === 'cancelled' && !message.content.trim()) return []
+        if (!message.content.trim()) return []
         return [{ ...message, streamingRunId: undefined, streamingOwnerRunId: undefined }]
       })
     }
@@ -337,7 +342,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { activeRunId: runId }
   }),
   setIsStopping: (v) => set({ isStopping: v }),
-  setTaskStatus: (status) => set({ taskStatus: status }),
+  setTaskStatus: (status, tone, options) => set({
+    taskStatus: status,
+    taskStatusTone: status ? (tone ?? 'idle') : 'idle',
+    taskStatusRetryable: status && tone === 'error' ? Boolean(options?.retryable) : false,
+  }),
   setDraft: (agentId, value) => set((state) => ({
     drafts: { ...state.drafts, [agentId]: value },
   })),

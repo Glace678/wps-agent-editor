@@ -318,6 +318,7 @@ export const zhCN = {
   },
   taskStatus: {
     processing: '正在处理...',
+    retryable: '可重试',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama（本地）',
