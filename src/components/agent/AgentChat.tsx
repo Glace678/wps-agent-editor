@@ -14,6 +14,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AgentAttachment, AgentReasoningSelection } from '@/types/agent'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
@@ -46,10 +47,20 @@ const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
   neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
 }
 
-const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: string }) {
+const SessionCachePill = memo(function SessionCachePill({
+  agentId,
+  providerId,
+  model,
+}: {
+  agentId: string
+  providerId?: string
+  model?: string
+}) {
   const { t } = useTranslation()
   // Return a primitive key so stream deltas with no cacheUsage update never re-render this pill.
-  const summaryKey = useAgentStore((state) => summarizeSessionCacheKey(state.messages[agentId]))
+  const summaryKey = useAgentStore((state) =>
+    summarizeSessionCacheKey(state.messages[agentId], { providerId, model }),
+  )
   const metrics = parseSessionCacheSummary(summaryKey)
   if (!metrics) return null
 
@@ -129,7 +140,8 @@ const AgentComposerInput = memo(function AgentComposerInput({
       value={input}
       onChange={(event) => setDraft(agentId, event.target.value)}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+        if (isImeComposing(event)) return
+        if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault()
           onSubmit()
         }
@@ -145,6 +157,7 @@ interface AgentComposerSendButtonProps {
   agentId: string
   hasAttachments: boolean
   isRunning: boolean
+  isStopping?: boolean
   onStop: () => void
   onSend: () => void
 }
@@ -153,12 +166,13 @@ const AgentComposerSendButton = memo(function AgentComposerSendButton({
   agentId,
   hasAttachments,
   isRunning,
+  isStopping = false,
   onStop,
   onSend,
 }: AgentComposerSendButtonProps) {
   const { t } = useTranslation()
   const hasDraftText = useAgentStore((state) => Boolean((state.drafts[agentId] ?? '').trim()))
-  const isDisabled = !isRunning && !hasDraftText && !hasAttachments
+  const isDisabled = isRunning ? isStopping : (!hasDraftText && !hasAttachments)
 
   return (
     <Tooltip>
@@ -200,6 +214,7 @@ interface AgentChatProps {
   isImportingCodex: boolean
   codexImportResult: CodexImportResult | null
   isRunning: boolean
+  isStopping?: boolean
   onStop: () => void
   onSend: (content: string, attachments: AgentAttachment[]) => void
   onSelectModel: (providerId: string, model: string) => Promise<void>
@@ -225,6 +240,7 @@ export function AgentChat({
   isImportingCodex,
   codexImportResult,
   isRunning,
+  isStopping = false,
   onStop,
   onSend,
   onSelectModel,
@@ -351,6 +367,7 @@ export function AgentChat({
             currentMessageCount={historyCount}
             isImportingCodex={isImportingCodex}
             importResult={codexImportResult}
+            isRunning={isRunning}
             onClose={() => setShowHistory(false)}
             onClear={onClearHistory}
             onNew={onNewConversation}
@@ -506,11 +523,16 @@ export function AgentChat({
 
               {/* Action Button (Send / Stop) + Conversation Cache Pill */}
               <div className="flex shrink-0 items-center gap-1.5">
-                <SessionCachePill agentId={agentId} />
+                <SessionCachePill
+                  agentId={agentId}
+                  providerId={currentAgent?.providerId}
+                  model={currentAgent?.model}
+                />
                 <AgentComposerSendButton
                   agentId={agentId}
                   hasAttachments={attachments.length > 0}
                   isRunning={isRunning}
+                  isStopping={isStopping}
                   onStop={onStop}
                   onSend={handleSend}
                 />

@@ -163,14 +163,28 @@ export function excelSelectionUsesFontColor(
   api: WorkbookInstance,
   target: ExcelFontColorTarget,
   color: string | undefined,
+  preloadedSheet?: ReturnType<typeof getExcelSheet>,
 ) {
   const expected = comparableExcelColor(color)
   const { selection, sheetId } = target
+  const sheetData = (preloadedSheet !== undefined ? preloadedSheet : getExcelSheet(api, sheetId))?.data
+  let lastRawFc: unknown = undefined
+  let lastComparableFc: string | null = null
   for (const range of selection) {
     for (let row = range.row[0]; row <= range.row[1]; row += 1) {
+      const rowData = sheetData?.[row]
       for (let column = range.column[0]; column <= range.column[1]; column += 1) {
-        const cell = getExcelCellFromSheet(api, row, column, sheetId)
-        if (comparableExcelColor(cell?.fc) !== expected) {
+        const cell = rowData?.[column] ?? null
+        const rawFc = cell?.fc
+        let cellComparableFc: string | null
+        if (rawFc === lastRawFc) {
+          cellComparableFc = lastComparableFc
+        } else {
+          lastRawFc = rawFc
+          cellComparableFc = comparableExcelColor(rawFc)
+          lastComparableFc = cellComparableFc
+        }
+        if (cellComparableFc !== expected) {
           return false
         }
         const ct = cell?.ct
@@ -191,9 +205,11 @@ export function applyExcelFontColorToSelection(
   api: WorkbookInstance,
   target: ExcelFontColorTarget,
   color: string | undefined,
+  preloadedSheet?: ReturnType<typeof getExcelSheet>,
 ) {
   const { selection, sheetId } = target
   const sheetOption = sheetId ? { id: sheetId } : undefined
+  const sheetData = (preloadedSheet !== undefined ? preloadedSheet : getExcelSheet(api, sheetId))?.data
   const calls: Parameters<WorkbookInstance['batchCallApis']>[0] = [{
     name: 'setCellFormatByRange',
     args: sheetOption
@@ -203,8 +219,10 @@ export function applyExcelFontColorToSelection(
 
   for (const range of selection) {
     for (let row = range.row[0]; row <= range.row[1]; row += 1) {
+      const rowData = sheetData?.[row]
+      if (!rowData) continue
       for (let column = range.column[0]; column <= range.column[1]; column += 1) {
-        const ct = getExcelCellFromSheet(api, row, column, sheetId)?.ct
+        const ct = rowData[column]?.ct
         if (ct?.t !== 'inlineStr' || !Array.isArray(ct.s)) continue
         calls.push({
           name: 'setCellFormat',
