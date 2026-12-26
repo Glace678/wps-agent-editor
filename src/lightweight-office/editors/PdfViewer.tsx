@@ -1594,10 +1594,14 @@ export function PdfViewer({
     }
   }, [filePath])
   const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
+  const handleSaveJournalState = useCallback(({ canUndo, canRedo }: { canUndo: boolean; canRedo: boolean }) => {
+    setCanUndoEdit(canUndo)
+    setCanRedoEdit(canRedo)
+  }, [])
   const { saving, saveInlineText } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
     mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
-    preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
+    preserveViewForReload, requestReload, onSaveSuccess, onJournalState: handleSaveJournalState, onRegisterSave,
   })
 
   usePdfBridgeAdapter({

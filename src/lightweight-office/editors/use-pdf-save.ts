@@ -26,6 +26,7 @@ interface PdfSaveInputs {
   preserveViewForReload: () => void
   requestReload: () => void
   onSaveSuccess: () => void
+  onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
 }
 
@@ -36,7 +37,7 @@ function staleDocument(): MuPdfClientError {
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
   mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
-  preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
+  preserveViewForReload, requestReload, onSaveSuccess, onJournalState, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
   const savingOwner = useRef<MuPdfWorkerClient | null>(null)
@@ -75,6 +76,9 @@ export function usePdfSave({
       const epoch = editEpochRef.current
       const result = await client.save()
       if (!current()) throw staleDocument()
+      if (typeof result.canUndo === 'boolean' && typeof result.canRedo === 'boolean') {
+        onJournalState?.({ canUndo: result.canUndo, canRedo: result.canRedo })
+      }
       await desktopApi.documents.saveBinary(target.path, new Uint8Array(result.data))
       if (!current()) return
       const sameTarget = samePath(target.path, filePath)
@@ -121,7 +125,7 @@ export function usePdfSave({
       }
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts, hasSignatures,
-    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
+    hasUncommittedText, language, mutationQueueRef, onJournalState, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)

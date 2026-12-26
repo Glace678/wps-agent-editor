@@ -4,6 +4,7 @@ import { replaceBodyText, upsertTextAnnotation, withOperation } from '../src/lig
 import { denormalizeRect, pageBounds } from '../src/lightweight-office/pdf/mupdf-geometry'
 import type { PdfNormalizedRect, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 
 interface StructuredChar {
   c: string
@@ -36,7 +37,7 @@ function createState(pdfBytes: Uint8Array): OpenDocumentState {
     encrypted: false,
     authenticated: true,
     journalEnabled: true,
-    fonts: new Map(),
+    fonts: new PdfFontLruCache(),
     fontDescriptors: new Map(),
   }
 }

@@ -6,6 +6,7 @@ import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { MAX_SAVE_BYTES } from '../src/lightweight-office/pdf/worker/wae-limits'
 
 function createSamplePdf(saveOptions = ''): ArrayBuffer {
@@ -71,7 +72,7 @@ function verifySaveUndoRedo(label: string, pdfBytes: ArrayBuffer, password?: str
     encrypted: Boolean(password),
     authenticated: !password,
     journalEnabled: false,
-    fonts: new Map(),
+    fonts: new PdfFontLruCache(),
     fontDescriptors: new Map(),
   }
 
@@ -162,7 +163,7 @@ function verifyErrorGuardsAndNoLiveMutation(): void {
     encrypted,
     authenticated: true,
     journalEnabled: true,
-    fonts: new Map(),
+    fonts: new PdfFontLruCache(),
     fontDescriptors: new Map(),
     document: {
       beginImplicitOperation() {

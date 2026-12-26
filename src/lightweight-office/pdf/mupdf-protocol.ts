@@ -223,6 +223,10 @@ export interface PdfRenderResult {
 
 export interface PdfSaveResult {
   data: ArrayBuffer
+  canUndo?: boolean
+  canRedo?: boolean
+  dirty?: boolean
+  checkpointed?: boolean
 }
 
 /** 一行可选文字（坐标已归一化到页面 CropBox 的 0..1，未旋转坐标系） */
@@ -264,6 +268,9 @@ export interface PdfTextParagraph extends PdfTextLine {
 export interface PdfWorkerMemoryTelemetry {
   wasmMemoryBytes?: number
   shrinkStoreCalls?: number
+  cachedCustomFonts?: number
+  cachedCustomFontBytes?: number
+  journalSteps?: number
 }
 
 export type PdfWorkerSuccess = {
@@ -357,6 +364,10 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
       && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+      && (value.canUndo === undefined || typeof value.canUndo === 'boolean')
+      && (value.canRedo === undefined || typeof value.canRedo === 'boolean')
+      && (value.dirty === undefined || typeof value.dirty === 'boolean')
+      && (value.checkpointed === undefined || typeof value.checkpointed === 'boolean')
     case 'extractText': return typeof value === 'string'
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>

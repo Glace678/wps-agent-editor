@@ -1,7 +1,8 @@
 import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
-import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
+import { PdfFontLruCache } from './worker/font-cache'
+import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
+import { getJournalStepCount, mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
 import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
@@ -45,6 +46,11 @@ function collectWorkerTelemetry(): PdfWorkerMemoryTelemetry {
   return {
     ...(wasmMemoryBytes !== null ? { wasmMemoryBytes } : {}),
     shrinkStoreCalls: getShrinkStoreCalls(),
+    ...(current ? {
+      cachedCustomFonts: current.fonts.customSize,
+      cachedCustomFontBytes: current.fonts.customBytes,
+      journalSteps: getJournalStepCount(current),
+    } : {}),
   }
 }
 
@@ -52,7 +58,8 @@ function disposeCurrent(): void {
   renderedPixelsSinceTrim = 0
   renderCountSinceTrim = 0
   if (!current) return
-  for (const font of current.fonts.values()) destroyObject(font)
+  current.fonts.clear()
+  current.fontDescriptors.clear()
   destroyObject(current.document)
   current = null
   try {
@@ -94,14 +101,18 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     try {
       const needsPassword = document.needsPassword()
       const encryption = needsPassword ? undefined : document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+      const fontDescriptors = new Map<string, import('./mupdf-protocol').PdfFontDescriptor>()
       const next: OpenDocumentState = {
         documentId: request.documentId,
         document,
         encrypted: needsPassword || Boolean(encryption && encryption !== 'none'),
         authenticated: !needsPassword,
         journalEnabled: false,
-        fonts: new Map(),
-        fontDescriptors: new Map(),
+        savedJournalPosition: 0,
+        fonts: new PdfFontLruCache<CachedMuPdfFont>({
+          onEvict: (fontId) => { fontDescriptors.delete(fontId) },
+        }),
+        fontDescriptors,
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,

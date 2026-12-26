@@ -1,11 +1,11 @@
 import type { PdfExtractTextOptions, PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
-import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
+import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
+import { checkpointDocumentJournal, getJournalStepCount, journalState, pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
 
 export function renderPage(
   state: OpenDocumentState,
@@ -364,7 +364,13 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
       if (buffer.length > MAX_SAVE_BYTES) {
         throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
       }
-      return { data: copyArrayBuffer(buffer.asUint8Array()) }
+      const data = copyArrayBuffer(buffer.asUint8Array())
+      trimStore(0)
+      return {
+        data,
+        ...journalState(state),
+        checkpointed: false,
+      }
     } finally {
       destroyObject(buffer)
     }
@@ -396,7 +402,28 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
     if (finalBuffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
     }
-    return { data: copyArrayBuffer(finalBuffer.asUint8Array()) }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    const checkpointThreshold = state.saveCheckpointJournalSteps ?? DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS
+    let checkpointed = false
+    if (
+      state.journalEnabled
+      && Number.isFinite(checkpointThreshold)
+      && checkpointThreshold > 0
+      && getJournalStepCount(state) >= checkpointThreshold
+    ) {
+      checkpointed = checkpointDocumentJournal(state, {
+        markSaved: true,
+        serializedBuffer: finalBuffer,
+      })
+    }
+    if (!checkpointed) {
+      trimStore(0)
+    }
+    return {
+      data,
+      ...journalState(state),
+      checkpointed,
+    }
   } finally {
     destroyObject(finalBuffer)
     destroyObject(scratch)
