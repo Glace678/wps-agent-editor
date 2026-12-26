@@ -673,3 +673,132 @@ fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
     assert!(xml.contains("<w:drawing"));
     assert!(!xml.contains("<v:shape"));
 }
+
+#[test]
+fn skips_tables_with_disallowed_or_oversized_tbl_border_attributes() {
+    let disallowed_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:custom="1"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    );
+    let disallowed_pkg = minimal_package(&disallowed_doc, &[]);
+    let disallowed_result = normalize_package(disallowed_pkg.clone()).unwrap();
+    assert_eq!(disallowed_result.normalized_table_count, 0);
+    assert_eq!(disallowed_result.data, disallowed_pkg);
+
+    // Oversized allowed attribute on w:tblBorders with enough cells that naive
+    // materialization exceeds MAX_XML_BYTES in XmlDocument::serialize.
+    let huge_color = "A".repeat(20_000);
+    let mut oversized_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:color="{huge_color}"/><w:left w:val="single" w:color="{huge_color}"/><w:bottom w:val="single" w:color="{huge_color}"/><w:right w:val="single" w:color="{huge_color}"/><w:insideH w:val="single" w:color="{huge_color}"/><w:insideV w:val="single" w:color="{huge_color}"/></w:tblBorders></w:tblPr><w:tblGrid>"#,
+    );
+    for _ in 0..10 {
+        oversized_doc.push_str("<w:gridCol/>");
+    }
+    oversized_doc.push_str("</w:tblGrid>");
+    for row in 0..100 {
+        oversized_doc.push_str("<w:tr>");
+        for col in 0..10 {
+            if row == 0 && col == 0 {
+                oversized_doc.push_str(
+                    r#"<w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>"#,
+                );
+            } else {
+                oversized_doc.push_str("<w:tc><w:p/></w:tc>");
+            }
+        }
+        oversized_doc.push_str("</w:tr>");
+    }
+    oversized_doc.push_str("</w:tbl></w:body></w:document>");
+
+    let oversized_pkg = minimal_package(&oversized_doc, &[]);
+    let oversized_result = normalize_package(oversized_pkg.clone()).unwrap();
+    assert_eq!(oversized_result.normalized_table_count, 0);
+    assert_eq!(oversized_result.data, oversized_pkg);
+}
+
+#[test]
+fn skips_large_cell_count_table_exceeding_border_expansion_budget() {
+    // Valid short CT_Border attributes (~400 bytes per side, under the per-border cap),
+    // but 12,000 cells (~19.7 MiB materialized) would exceed both the expansion budget
+    // and MAX_XML_BYTES if normalized.
+    let padded_color = "F".repeat(380);
+    let mut doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:color="{padded_color}"/><w:left w:val="single" w:color="{padded_color}"/><w:bottom w:val="single" w:color="{padded_color}"/><w:right w:val="single" w:color="{padded_color}"/><w:insideH w:val="single" w:color="{padded_color}"/><w:insideV w:val="single" w:color="{padded_color}"/></w:tblBorders></w:tblPr><w:tblGrid>"#,
+    );
+    let cols = 100;
+    let rows = 120;
+    for _ in 0..cols {
+        doc.push_str("<w:gridCol/>");
+    }
+    doc.push_str("</w:tblGrid>");
+    for row in 0..rows {
+        doc.push_str("<w:tr>");
+        for col in 0..cols {
+            if row == 0 && col == 0 {
+                doc.push_str(
+                    r#"<w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>"#,
+                );
+            } else {
+                doc.push_str("<w:tc><w:p/></w:tc>");
+            }
+        }
+        doc.push_str("</w:tr>");
+    }
+    doc.push_str("</w:tbl></w:body></w:document>");
+
+    let pkg = minimal_package(&doc, &[]);
+    let result = normalize_package(pkg.clone()).unwrap();
+    assert_eq!(result.normalized_table_count, 0);
+    assert_eq!(result.data, pkg);
+}
+
+#[test]
+fn normalizes_tables_with_standard_ct_border_attributes_and_shared_budget() {
+    let standard_attrs = r#"w:val="single" w:color="336699" w:themeColor="accent1" w:themeTint="80" w:themeShade="BF" w:sz="6" w:space="0" w:shadow="0" w:frame="0""#;
+    let valid_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top {standard_attrs}/><w:left {standard_attrs}/><w:bottom {standard_attrs}/><w:right {standard_attrs}/><w:insideH {standard_attrs}/><w:insideV {standard_attrs}/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    );
+    let valid_pkg = minimal_package(&valid_doc, &[]);
+    let normalized = normalize_package(valid_pkg).unwrap();
+    assert_eq!(normalized.normalized_table_count, 1);
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(xml.contains(r#"w:themeColor="accent1""#));
+    assert!(xml.contains(r#"w:frame="0""#));
+
+    // Two tables in the same document each using ~2.5 MiB of expansion:
+    // the first fits inside the 4 MiB cumulative budget, the second is skipped.
+    let padded_color = "C".repeat(380);
+    let make_table = || {
+        let mut tbl = format!(
+            r#"<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:color="{padded_color}"/><w:left w:val="single" w:color="{padded_color}"/><w:bottom w:val="single" w:color="{padded_color}"/><w:right w:val="single" w:color="{padded_color}"/><w:insideH w:val="single" w:color="{padded_color}"/><w:insideV w:val="single" w:color="{padded_color}"/></w:tblBorders></w:tblPr><w:tblGrid>"#,
+        );
+        let cols = 50;
+        let rows = 32; // 1,600 cells * ~1,650 bytes ~= 2.64 MiB
+        for _ in 0..cols {
+            tbl.push_str("<w:gridCol/>");
+        }
+        tbl.push_str("</w:tblGrid>");
+        for row in 0..rows {
+            tbl.push_str("<w:tr>");
+            for col in 0..cols {
+                if row == 0 && col == 0 {
+                    tbl.push_str(
+                        r#"<w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>"#,
+                    );
+                } else {
+                    tbl.push_str("<w:tc><w:p/></w:tc>");
+                }
+            }
+            tbl.push_str("</w:tr>");
+        }
+        tbl.push_str("</w:tbl>");
+        tbl
+    };
+    let multi_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body>{}{}</w:body></w:document>"#,
+        make_table(),
+        make_table(),
+    );
+    let multi_pkg = minimal_package(&multi_doc, &[]);
+    let multi_result = normalize_package(multi_pkg).unwrap();
+    assert_eq!(multi_result.normalized_table_count, 1);
+}
