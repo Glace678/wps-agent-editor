@@ -203,6 +203,26 @@ test('invokeOfficeAction runs same registered handlers as keyboard (menu bridge)
   assert.deepEqual(seen, ['save', 'print'])
 })
 
+test('distinguishes keyboard dispatch from menu invocation source', () => {
+  const seen = []
+  __setActiveForTests('word', {
+    undo: (invocation) => {
+      seen.push(invocation?.source ?? 'none')
+      return invocation?.source === 'menu'
+    },
+    paste: (invocation) => {
+      seen.push(`${invocation?.source ?? 'none'}:${invocation?.pasteHint ?? ''}`)
+      return invocation?.source === 'menu'
+    },
+  })
+  const keyUndo = dispatchOfficeShortcut(keyEvent({ key: 'z', ctrlKey: true }))
+  assert.equal(keyUndo.matched, true)
+  assert.equal(keyUndo.handled, false)
+  assert.equal(invokeOfficeAction('undo', { source: 'menu' }), true)
+  assert.equal(invokeOfficeAction('paste', { source: 'menu', pasteHint: 'Use Ctrl+V' }), true)
+  assert.deepEqual(seen, ['keyboard', 'menu', 'menu:Use Ctrl+V'])
+})
+
 test('zoom chord without handler is matched but not handled (DocumentZoom owns zoom)', () => {
   __setActiveForTests('word', {
     save: () => {},

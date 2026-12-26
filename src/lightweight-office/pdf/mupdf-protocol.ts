@@ -2,6 +2,8 @@ export type PdfRotation = 0 | 90 | 180 | 270
 
 export type PdfTextAlign = 'left' | 'center' | 'right'
 
+export type PdfRenderFormat = 'bitmap' | 'png'
+
 export interface PdfPageInfo {
   index: number
   width: number
@@ -88,6 +90,7 @@ export interface PdfOpenResult {
 
 export interface PdfMutationResult {
   annotations: PdfAnnotationRecord[]
+  pages?: PdfPageInfo[]
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
@@ -98,10 +101,32 @@ export interface PdfAuxFontPayload {
   data?: ArrayBuffer
 }
 
+export type PdfBatchReplaceStep =
+  | {
+      kind: 'annotation'
+      annotation: PdfTextAnnotationRecord
+      fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
+    }
+  | {
+      kind: 'delete'
+      annotationId: string
+    }
+  | {
+      kind: 'body'
+      pageIndex: number
+      redactionRect: PdfNormalizedRect
+      redactionRects?: PdfNormalizedRect[]
+      annotation: PdfTextAnnotationRecord
+      fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
+    }
+
 export interface PdfExtractTextOptions {
   startPage?: number
   endPage?: number
   search?: string
+  signal?: AbortSignal
 }
 
 export interface PdfSearchMatch {
@@ -148,6 +173,8 @@ export type PdfWorkerRequest =
       rotation: PdfRotation
       priority?: 'high' | 'low'
       epoch?: number
+      includeWaeAnnotations?: boolean
+      format?: PdfRenderFormat
     }
   | {
       type: 'extractText'
@@ -177,6 +204,13 @@ export type PdfWorkerRequest =
       documentId: string
       pageIndex: number
       priority?: 'high' | 'low'
+    }
+  | {
+      type: 'renderStampPreview'
+      requestId: string
+      documentId: string
+      annotationId: string
+      pageIndex?: number
     }
   | {
       type: 'cancelRenders'
@@ -214,6 +248,12 @@ export type PdfWorkerRequest =
       auxFonts?: PdfAuxFontPayload[]
     }
   | {
+      type: 'batchReplaceText'
+      requestId: string
+      documentId: string
+      steps: PdfBatchReplaceStep[]
+    }
+  | {
       type: 'createImage'
       requestId: string
       documentId: string
@@ -240,7 +280,68 @@ export type PdfWorkerRequest =
       rect: PdfNormalizedRect
     }
   | {
-      type: 'undo' | 'redo' | 'save' | 'close'
+      type: 'replacePageImage'
+      requestId: string
+      documentId: string
+      pageIndex: number
+      rect: PdfNormalizedRect
+      annotation: PdfImageAnnotationRecord
+      imageData: ArrayBuffer
+    }
+  | {
+      type: 'rotatePages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
+      delta: 90 | 180 | 270
+    }
+  | {
+      type: 'insertBlankPage'
+      requestId: string
+      documentId: string
+      index: number
+      width?: number
+      height?: number
+    }
+  | {
+      type: 'deletePages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
+    }
+  | {
+      type: 'reorderPages'
+      requestId: string
+      documentId: string
+      order: number[]
+    }
+  | {
+      type: 'mergePdf'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+      insertAt?: number
+    }
+  | {
+      type: 'extractPages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
+    }
+  | {
+      type: 'save'
+      requestId: string
+      documentId: string
+      ephemeralThresholdBytes?: number
+    }
+  | {
+      type: 'optimizeSavedPdf'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+    }
+  | {
+      type: 'undo' | 'redo' | 'markSaved' | 'close'
       requestId: string
       documentId: string
     }
@@ -249,11 +350,23 @@ export interface PdfRenderResult {
   pageIndex: number
   width: number
   height: number
-  png: ArrayBuffer
+  bitmap?: ImageBitmap
+  rgba?: ArrayBuffer
+  png?: ArrayBuffer
+}
+
+export interface PdfStampPreviewResult {
+  annotationId: string
+  previewPng: ArrayBuffer
 }
 
 export interface PdfSaveResult {
   data: ArrayBuffer
+  needsOptimization?: boolean
+  canUndo?: boolean
+  canRedo?: boolean
+  dirty?: boolean
+  checkpointed?: boolean
 }
 
 /** 一行可选文字（坐标已归一化到页面 CropBox 的 0..1，未旋转坐标系） */
@@ -295,6 +408,9 @@ export interface PdfTextParagraph extends PdfTextLine {
 export interface PdfWorkerMemoryTelemetry {
   wasmMemoryBytes?: number
   shrinkStoreCalls?: number
+  cachedCustomFonts?: number
+  cachedCustomFontBytes?: number
+  journalSteps?: number
 }
 
 export type PdfWorkerSuccess = {
@@ -313,6 +429,7 @@ export type PdfWorkerFailure = {
     code: string
     message: string
   }
+  telemetry?: PdfWorkerMemoryTelemetry
 }
 
 export type PdfWorkerResponse = PdfWorkerSuccess | PdfWorkerFailure
@@ -363,15 +480,22 @@ function annotation(value: unknown): boolean {
     && (value.font.style === 'normal' || value.font.style === 'italic' || value.font.style === 'oblique')
 }
 
+function validPageInfo(page: unknown): boolean {
+  return record(page)
+    && Number.isInteger(page.index)
+    && Number.isFinite(page.width)
+    && Number.isFinite(page.height)
+}
+
 export function isPdfMutationResult(value: unknown): value is PdfMutationResult {
   return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
     && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
+    && (value.pages === undefined || (Array.isArray(value.pages) && value.pages.every(validPageInfo)))
 }
 
 function openResult(value: unknown): boolean {
   return record(value) && ['encrypted', 'hasSignatures', 'canAnnotate', 'needsPassword'].every((key) => typeof value[key] === 'boolean')
-    && Array.isArray(value.pages) && value.pages.every((page: unknown) => record(page)
-      && Number.isInteger(page.index) && Number.isFinite(page.width) && Number.isFinite(page.height))
+    && Array.isArray(value.pages) && value.pages.every(validPageInfo)
     && isPdfMutationResult(value)
 }
 
@@ -381,13 +505,44 @@ function hasHeader(value: unknown, bytes: readonly number[]): boolean {
   return bytes.every((byte, index) => header[index] === byte)
 }
 
+function validRenderResult(value: unknown): boolean {
+  if (
+    !record(value)
+    || !Number.isInteger(value.pageIndex)
+    || (value.pageIndex as number) < 0
+    || !Number.isInteger(value.width)
+    || (value.width as number) <= 0
+    || !Number.isInteger(value.height)
+    || (value.height as number) <= 0
+  ) {
+    return false
+  }
+  const width = value.width as number
+  const height = value.height as number
+  const hasBitmap = typeof ImageBitmap !== 'undefined'
+    && value.bitmap instanceof ImageBitmap
+    && value.bitmap.width === width
+    && value.bitmap.height === height
+  const hasRgba = value.rgba instanceof ArrayBuffer
+    && value.rgba.byteLength === width * height * 4
+  const hasPng = hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
+  return hasBitmap || hasRgba || hasPng
+}
+
 export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): boolean {
   switch (type) {
     case 'open': return openResult(value)
     case 'authenticate': return record(value) && (value.authenticated === false || (value.authenticated === true && openResult(value.document)))
-    case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
-      && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
+    case 'render': return validRenderResult(value)
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+      && (value.needsOptimization === undefined || typeof value.needsOptimization === 'boolean')
+      && (value.canUndo === undefined || typeof value.canUndo === 'boolean')
+      && (value.canRedo === undefined || typeof value.canRedo === 'boolean')
+      && (value.dirty === undefined || typeof value.dirty === 'boolean')
+      && (value.checkpointed === undefined || typeof value.checkpointed === 'boolean')
+    case 'optimizeSavedPdf':
+    case 'extractPages':
+      return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'searchText': return record(value)
       && typeof value.query === 'string'
@@ -404,6 +559,8 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
           && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
         ))
       ))
+    case 'renderStampPreview': return record(value) && typeof value.annotationId === 'string'
+      && hasHeader(value.previewPng, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))

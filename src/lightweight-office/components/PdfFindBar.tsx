@@ -2,6 +2,7 @@ import type { RefObject } from 'react'
 import { ChevronDown, ChevronUp, Loader2, Search, X } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { pdfMessage } from '../pdf/pdf-messages'
 
 interface PdfFindBarProps {
@@ -51,6 +52,7 @@ export function PdfFindBar({
       aria-label={t('pdfViewer.toolbarFind')}
       className="pointer-events-auto absolute right-5 top-2 z-30 flex max-w-[min(360px,calc(100%-2rem))] flex-col gap-1 rounded-lg border border-black/15 bg-background/95 p-1.5 shadow-lg backdrop-blur-sm dark:border-white/15"
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
@@ -71,6 +73,7 @@ export function PdfFindBar({
             className="h-7 w-44 min-w-0 flex-1 rounded-[4px] border border-black/15 bg-transparent pl-7 pr-2 text-[12px] text-foreground outline-none placeholder:text-muted-foreground/70 focus:border-[#4f93e7] focus:ring-1 focus:ring-[#4f93e7] dark:border-white/20"
             onChange={(event) => onQueryChange(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return
               if (event.key === 'Enter') {
                 event.preventDefault()
                 event.stopPropagation()

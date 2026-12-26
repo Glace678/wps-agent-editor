@@ -3,6 +3,7 @@ import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import {
   validPdfResult,
   type PdfOpenResult,
@@ -78,7 +79,8 @@ function makeDocState(bytes: Uint8Array): OpenDocumentState {
     encrypted: false,
     authenticated: true,
     journalEnabled: false,
-    fonts: new Map(),
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
     fontDescriptors: new Map(),
   }
 }
@@ -334,12 +336,19 @@ async function testPdfViewerFindFlow(): Promise<void> {
             break
           }
           case 'render':
-            result = {
-              pageIndex: req.pageIndex,
-              width: 300,
-              height: 400,
-              png: VALID_PNG.buffer.slice(0),
-            }
+            result = req.format === 'png'
+              ? {
+                  pageIndex: req.pageIndex,
+                  width: 300,
+                  height: 400,
+                  png: VALID_PNG.buffer.slice(0),
+                }
+              : {
+                  pageIndex: req.pageIndex,
+                  width: 1,
+                  height: 1,
+                  rgba: new Uint8Array([255, 255, 255, 255]).buffer,
+                }
             break
           case 'loadTextLayer':
             result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
@@ -386,8 +395,7 @@ async function testPdfViewerFindFlow(): Promise<void> {
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
   }
 
-  const { desktopApi } = await import('../src/platform/desktop')
-  const { configureTauriBindings } = await import('../src/platform/transport')
+  const { configureTauriBindings, desktopApi } = await import('../src/platform')
   const { act, createElement } = await import('react')
   const { createRoot } = await import('react-dom/client')
   const viewerModulePath = '../src/lightweight-office/editors/PdfViewer'

@@ -318,10 +318,10 @@ pub fn rename_file(
             Some(path.to_path_buf()),
         ));
     }
-    let case_only = cfg!(windows)
-        && path.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase();
-    if !case_only && target.exists() {
-        return Ok((FileOperationResult::failure("name-exists"), None));
+    if let Ok(target_meta) = std::fs::symlink_metadata(&target) {
+        if !is_case_only_rename(path, &target, &target_meta) {
+            return Ok((FileOperationResult::failure("name-exists"), None));
+        }
     }
     match std::fs::rename(path, &target) {
         Ok(()) => Ok((
@@ -453,15 +453,45 @@ fn is_supported(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn is_case_only_rename(path: &Path, target: &Path, _target_meta: &std::fs::Metadata) -> bool {
+    path.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn is_case_only_rename(path: &Path, target: &Path, target_meta: &std::fs::Metadata) -> bool {
+    if path.to_string_lossy().to_lowercase() != target.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    is_same_inode(path, target_meta)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_case_only_rename(_path: &Path, _target: &Path, _target_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn is_same_inode(path: &Path, target_meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::symlink_metadata(path)
+        .map(|source_meta| {
+            source_meta.dev() == target_meta.dev() && source_meta.ino() == target_meta.ino()
+        })
+        .unwrap_or(false)
+}
+
 fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= 255
         && name != "."
         && name != ".."
         && !name.ends_with('.')
         && !name.ends_with(' ')
         && !name
             .chars()
-            .any(|character| "\\/:*?\"<>|".contains(character))
+            .any(|character| character.is_control() || "\\/:*?\"<>|".contains(character))
         && !matches!(
             name.split('.')
                 .next()
@@ -512,5 +542,137 @@ mod rename_tests {
         assert_eq!(error.code, codes::EXECUTABLE_FILE_BLOCKED);
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "notes");
         assert!(!dir.path().join("notes.EXE").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_rejects_collision_with_broken_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("source.txt");
+        let broken_link = dir.path().join("target.txt");
+        std::fs::write(&original, "keep-me").unwrap();
+        symlink(dir.path().join("does-not-exist.txt"), &broken_link).unwrap();
+        assert!(!broken_link.exists());
+        assert!(std::fs::symlink_metadata(&broken_link).is_ok());
+
+        let (result, renamed_path) = rename_file(&original, "target.txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("name-exists"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep-me");
+        assert!(std::fs::symlink_metadata(&broken_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_same_inode_distinguishes_same_file_from_distinct_entries() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Notes.txt");
+        let second = dir.path().join("other.txt");
+        let broken = dir.path().join("broken.txt");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+        symlink(dir.path().join("missing.txt"), &broken).unwrap();
+
+        let first_meta = std::fs::symlink_metadata(&first).unwrap();
+        let second_meta = std::fs::symlink_metadata(&second).unwrap();
+        let broken_meta = std::fs::symlink_metadata(&broken).unwrap();
+
+        assert!(is_same_inode(&first, &first_meta));
+        assert!(!is_same_inode(&first, &second_meta));
+        assert!(!is_same_inode(&first, &broken_meta));
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn rename_rejects_case_only_collision_with_distinct_file_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("Notes.txt");
+        let lower = dir.path().join("notes.txt");
+        std::fs::write(&upper, "upper").unwrap();
+        std::fs::write(&lower, "lower").unwrap();
+
+        let (result, renamed_path) = rename_file(&upper, "notes.txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("name-exists"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&upper).unwrap(), "upper");
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), "lower");
+    }
+
+    #[test]
+    fn rename_allows_case_only_rename_without_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("Notes.txt");
+        std::fs::write(&upper, "hello").unwrap();
+
+        let (result, renamed_path) = rename_file(&upper, "notes.txt").unwrap();
+        assert!(result.success);
+        assert_eq!(result.error_code, None);
+        let expected = dir.path().join("notes.txt");
+        assert_eq!(renamed_path.as_deref(), Some(expected.as_path()));
+        assert_eq!(std::fs::read_to_string(&expected).unwrap(), "hello");
+    }
+
+    #[test]
+    fn valid_file_name_rejects_control_characters_and_oversized_names() {
+        assert!(!valid_file_name("bad\0name.txt"));
+        assert!(!valid_file_name("bad\x01name.txt"));
+        assert!(!valid_file_name("bad\x1fname.txt"));
+        assert!(!valid_file_name("bad\x7fname.txt"));
+        assert!(!valid_file_name("bad\nname.txt"));
+        assert!(!valid_file_name("bad\rname.txt"));
+        assert!(!valid_file_name("bad\tname.txt"));
+
+        let max_len = format!("{}.txt", "a".repeat(251));
+        assert_eq!(max_len.len(), 255);
+        assert!(valid_file_name(&max_len));
+
+        let too_long_256 = format!("{}.txt", "a".repeat(252));
+        assert_eq!(too_long_256.len(), 256);
+        assert!(!valid_file_name(&too_long_256));
+
+        let too_long_300 = format!("{}.txt", "a".repeat(296));
+        assert_eq!(too_long_300.len(), 300);
+        assert!(!valid_file_name(&too_long_300));
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "notes").unwrap();
+
+        let (ctrl_result, ctrl_path) = rename_file(&original, "bad\0name.txt").unwrap();
+        assert!(!ctrl_result.success);
+        assert_eq!(ctrl_result.error_code, Some("invalid-name"));
+        assert!(ctrl_path.is_none());
+
+        let (len_result, len_path) = rename_file(&original, &too_long_300).unwrap();
+        assert!(!len_result.success);
+        assert_eq!(len_result.error_code, Some("invalid-name"));
+        assert!(len_path.is_none());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "notes");
+    }
+
+    #[test]
+    fn valid_file_name_preserves_valid_unicode_filenames() {
+        assert!(valid_file_name("会议纪要.docx"));
+        assert!(valid_file_name("résumé-2026.md"));
+        assert!(valid_file_name("日本語ファイル.txt"));
+        assert!(valid_file_name("🚀 notes.md"));
+
+        // 85 CJK chars * 3 bytes = 255 bytes (allowed); 86 * 3 = 258 bytes (rejected)
+        let unicode_255 = "文".repeat(85);
+        assert_eq!(unicode_255.len(), 255);
+        assert!(valid_file_name(&unicode_255));
+
+        let unicode_258 = "文".repeat(86);
+        assert_eq!(unicode_258.len(), 258);
+        assert!(!valid_file_name(&unicode_258));
     }
 }

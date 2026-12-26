@@ -1,4 +1,4 @@
-import { Trash2 } from 'lucide-react'
+import { RefreshCw, Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { PdfNormalizedRect, PdfPageImage, PdfRotation, PdfTextLine, PdfTextParagraph } from '../pdf/mupdf-protocol'
 import { pdfCanonicalToViewRect } from '../pdf/pdf-coordinates'
@@ -52,13 +52,15 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
   )
 }
 
-export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, onSelect, onDelete }: {
+export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
   pageIndex: number
   images: PdfPageImage[]
   selectedIndex: number | null
   deleteLabel: string
+  replaceLabel?: string
   onSelect: (index: number, rect: PdfPageImage) => void
   onDelete: () => void
+  onReplace?: () => void
 }) {
   return (
     <div
@@ -94,26 +96,93 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
             }}
           >
             {isSelectedImg && (
-              <button
-                type="button"
-                data-testid="pdf-page-image-delete-btn"
-                title={deleteLabel}
-                className="absolute -right-2 -top-2 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
-                onPointerDown={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                }}
-                onClick={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  onDelete()
-                }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              <div className="absolute -right-2 -top-2 z-20 flex items-center gap-1">
+                {onReplace && (
+                  <button
+                    type="button"
+                    data-testid="pdf-page-image-replace-btn"
+                    title={replaceLabel}
+                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90"
+                    onPointerDown={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                    }}
+                    onClick={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      onReplace()
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="pdf-page-image-delete-btn"
+                  title={deleteLabel}
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
+                  onPointerDown={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                  }}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    onDelete()
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         )
+      })}
+    </div>
+  )
+}
+
+export function PdfMatchHighlightLayer({
+  pageIndex,
+  matches,
+  activeMatchIndex,
+  rotation,
+}: {
+  pageIndex: number
+  matches: readonly PdfPageSearchMatch[]
+  activeMatchIndex: number
+  rotation: PdfRotation
+}) {
+  if (matches.length === 0) return null
+  return (
+    <div
+      className="pointer-events-none absolute inset-0"
+      data-testid={`pdf-search-highlights-${pageIndex}`}
+    >
+      {matches.map((match) => {
+        const isActive = match.matchIndex === activeMatchIndex
+        return match.rects.map((rect, rectIndex) => {
+          const viewRect = pdfCanonicalToViewRect(rect, rotation)
+          return (
+            <div
+              key={`${match.matchIndex}-${rectIndex}`}
+              data-pdf-search-match={match.matchIndex}
+              data-pdf-search-active={isActive ? 'true' : undefined}
+              className={cn(
+                'absolute rounded-[2px] mix-blend-multiply',
+                isActive
+                  ? 'bg-amber-500/60 ring-1 ring-amber-600/80'
+                  : 'bg-yellow-300/45',
+              )}
+              style={{
+                left: `${viewRect.x * 100}%`,
+                top: `${viewRect.y * 100}%`,
+                width: `${viewRect.width * 100}%`,
+                height: `${viewRect.height * 100}%`,
+              }}
+            />
+          )
+        })
       })}
     </div>
   )
@@ -162,52 +231,6 @@ export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, hint
           }}
         />
       ))}
-    </div>
-  )
-}
-
-export function PdfMatchHighlightLayer({
-  pageIndex,
-  matches,
-  activeMatchIndex,
-  rotation,
-}: {
-  pageIndex: number
-  matches: readonly PdfPageSearchMatch[]
-  activeMatchIndex: number
-  rotation: PdfRotation
-}) {
-  if (matches.length === 0) return null
-  return (
-    <div
-      className="pointer-events-none absolute inset-0"
-      data-testid={`pdf-search-highlights-${pageIndex}`}
-    >
-      {matches.map((match) => {
-        const isActive = match.matchIndex === activeMatchIndex
-        return match.rects.map((rect, rectIndex) => {
-          const viewRect = pdfCanonicalToViewRect(rect, rotation)
-          return (
-            <div
-              key={`${match.matchIndex}-${rectIndex}`}
-              data-pdf-search-match={match.matchIndex}
-              data-pdf-search-active={isActive ? 'true' : undefined}
-              className={cn(
-                'absolute rounded-[2px] mix-blend-multiply',
-                isActive
-                  ? 'bg-amber-500/60 ring-1 ring-amber-600/80'
-                  : 'bg-yellow-300/45',
-              )}
-              style={{
-                left: `${viewRect.x * 100}%`,
-                top: `${viewRect.y * 100}%`,
-                width: `${viewRect.width * 100}%`,
-                height: `${viewRect.height * 100}%`,
-              }}
-            />
-          )
-        })
-      })}
     </div>
   )
 }
