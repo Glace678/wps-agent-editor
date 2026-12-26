@@ -29,6 +29,7 @@ function loadFont(
   }
 
   let font: InstanceType<typeof mupdf.Font>
+  let byteLength = 0
   if (descriptor.fontId.startsWith('builtin:')) {
     const name = descriptor.fontId.slice('builtin:'.length)
     if (!BUILTIN_PDF_FONTS.has(name)) {
@@ -42,9 +43,10 @@ function loadFont(
     if (fontData.byteLength > MAX_FONT_BYTES) {
       throw new PdfWorkerError('font-too-large', 'The selected font exceeds 32 MiB')
     }
+    byteLength = fontData.byteLength
     font = new mupdf.Font(descriptor.familyName, fontData, descriptor.faceIndex)
   }
-  state.fonts.set(descriptor.fontId, font)
+  state.fonts.set(descriptor.fontId, font, byteLength)
   state.fontDescriptors.set(descriptor.fontId, descriptor)
   return font
 }
@@ -172,18 +174,26 @@ export function applyTextAppearance(
   let height = Math.max(1, rect[3] - rect[1])
   const fontSize = Math.min(Math.max(record.fontSize, 0.1), 288)
   const defaultColor = colorComponents(record.color)
-  const font = loadFont(state, record.font, fontData)
-  if (auxFonts) {
-    for (const aux of auxFonts) {
-      if (state.fonts.has(aux.descriptor.fontId) || aux.descriptor.fontId.startsWith('builtin:') || (aux.data && aux.data.byteLength > 0)) {
-        try {
-          loadFont(state, aux.descriptor, aux.data)
-        } catch (error) {
-          console.warn('Could not load auxiliary PDF font', aux.descriptor.fontId, error)
+  const pinnedFontIds: string[] = []
+  const pinFont = (fontId: string) => {
+    state.fonts.pin(fontId)
+    pinnedFontIds.push(fontId)
+  }
+  try {
+    pinFont(record.font.fontId)
+    const font = loadFont(state, record.font, fontData)
+    if (auxFonts) {
+      for (const aux of auxFonts) {
+        if (state.fonts.has(aux.descriptor.fontId) || aux.descriptor.fontId.startsWith('builtin:') || (aux.data && aux.data.byteLength > 0)) {
+          pinFont(aux.descriptor.fontId)
+          try {
+            loadFont(state, aux.descriptor, aux.data)
+          } catch (error) {
+            console.warn('Could not load auxiliary PDF font', aux.descriptor.fontId, error)
+          }
         }
       }
     }
-  }
   const baseBold = record.font.weight >= 700
   const baseItalic = record.font.style !== 'normal'
   const padding = record.baseline === undefined ? Math.min(4, width / 8, height / 8) : 0
@@ -458,4 +468,8 @@ export function applyTextAppearance(
       displayList,
     )
   })
+  } finally {
+    for (const fontId of pinnedFontIds) state.fonts.unpin(fontId)
+    state.fonts.evictIfNeeded()
+  }
 }

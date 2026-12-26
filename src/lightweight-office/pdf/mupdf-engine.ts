@@ -1,7 +1,10 @@
 
 import type { PdfFontDescriptor } from './mupdf-protocol'
+import { PdfFontLruCache } from './worker/font-cache'
 
 type MuPdfApi = typeof import('mupdf').default
+
+export type CachedMuPdfFont = InstanceType<typeof mupdf.Font>
 
 export interface OpenDocumentState {
   documentId: string
@@ -9,7 +12,14 @@ export interface OpenDocumentState {
   encrypted: boolean
   authenticated: boolean
   journalEnabled: boolean
-  fonts: Map<string, InstanceType<typeof mupdf.Font>>
+  /**
+   * Journal position corresponding to the last saved state, or `null` when
+   * edits exist prior to a mid-session checkpoint so `dirty` remains `true`.
+   */
+  savedJournalPosition?: number | null
+  maxJournalSteps?: number
+  saveCheckpointJournalSteps?: number
+  fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
 }
 

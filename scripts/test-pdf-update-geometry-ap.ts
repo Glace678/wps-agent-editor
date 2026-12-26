@@ -3,6 +3,7 @@ import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '
 import { createImageAnnotation, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { readWaeRecord } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import type { PdfImageAnnotationRecord, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 
 interface AppearanceSnapshot {
@@ -26,7 +27,7 @@ function createState(): OpenDocumentState {
     encrypted: false,
     authenticated: true,
     journalEnabled: true,
-    fonts: new Map(),
+    fonts: new PdfFontLruCache(),
     fontDescriptors: new Map(),
   }
 }

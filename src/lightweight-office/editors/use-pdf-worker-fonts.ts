@@ -128,18 +128,15 @@ export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {
     if (toPreload.length > 1) {
       await Promise.allSettled(toPreload.map((fontId) => readCachedSystemFont(fontId)))
     }
-    return withWorkerFont(owner, record.font.fontId, (primaryBytes) => {
+    const allFontIds = [record.font.fontId, ...extras.map((item) => item.fontId)]
+    return withWorkerFont.withFonts(owner, allFontIds, (bytesByFontId) => {
+      const primaryBytes = bytesByFontId.get(record.font.fontId)
       if (extras.length === 0) return apply(primaryBytes)
-      const collected: PdfAuxFontPayload[] = []
-      const loadNext = (index: number): Promise<T> => {
-        if (index >= extras.length) return apply(primaryBytes, collected)
-        const descriptor = extras[index]
-        return withWorkerFont(owner, descriptor.fontId, (bytes) => {
-          collected.push(bytes ? { descriptor, data: bytes } : { descriptor })
-          return loadNext(index + 1)
-        })
-      }
-      return loadNext(0)
+      const collected: PdfAuxFontPayload[] = extras.map((descriptor) => {
+        const bytes = bytesByFontId.get(descriptor.fontId)
+        return bytes ? { descriptor, data: bytes } : { descriptor }
+      })
+      return apply(primaryBytes, collected)
     })
   }, [collectAuxFonts, withWorkerFont])
 

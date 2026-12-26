@@ -1,0 +1,472 @@
+import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import {
+  getShrinkStoreCalls,
+  initializeMuPdf,
+  mupdf,
+  PdfWorkerError,
+  type CachedMuPdfFont,
+  type OpenDocumentState,
+} from '../src/lightweight-office/pdf/mupdf-engine'
+import {
+  getJournalStepCount,
+  journalState,
+  mutationResult,
+  openResult,
+} from '../src/lightweight-office/pdf/mupdf-annotations'
+import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
+import type { PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
+import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import {
+  DEFAULT_MAX_CACHED_CUSTOM_FONT_BYTES,
+  DEFAULT_MAX_CACHED_CUSTOM_FONTS,
+  DEFAULT_MAX_JOURNAL_STEPS,
+  DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS,
+  MAX_FONT_BYTES,
+} from '../src/lightweight-office/pdf/worker/wae-limits'
+
+function createSamplePdf(saveOptions = ''): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const page = own(doc.addPage([0, 0, 300, 400], 0, { Font: { F1: font } }, 'BT /F1 12 Tf 30 350 Td (Hello PDF) Tj ET'))
+    doc.insertPage(-1, page)
+    const buffer = own(doc.saveToBuffer(saveOptions))
+    return Uint8Array.from(buffer.asUint8Array()).buffer
+  })
+}
+
+function makeTextAnnotation(id: string, text: string, font?: PdfFontDescriptor): PdfTextAnnotationRecord {
+  return {
+    id,
+    type: 'text',
+    pageIndex: 0,
+    rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.15 },
+    text,
+    font: font ?? {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal',
+    },
+    fontSize: 14,
+    underline: false,
+    color: '#112233',
+    align: 'left',
+  }
+}
+
+function testFontLruEvictionPinningAndBuiltins(): void {
+  // Single-font validation limit must remain 32 MiB.
+  assert.equal(MAX_FONT_BYTES, 32 * 1024 * 1024)
+  assert.equal(DEFAULT_MAX_CACHED_CUSTOM_FONTS, 8)
+  assert.equal(DEFAULT_MAX_CACHED_CUSTOM_FONT_BYTES, 48 * 1024 * 1024)
+
+  const destroyed: string[] = []
+  const evicted: string[] = []
+  const makeHandle = (id: string) => ({
+    id,
+    destroy: () => { destroyed.push(id) },
+  })
+
+  // 1. Entry cap + LRU recency ordering + built-in exemption.
+  const entryCache = new PdfFontLruCache<{ id: string; destroy(): void }>({
+    maxEntries: 3,
+    maxBytes: 100 * 1024 * 1024,
+    onEvict: (fontId) => { evicted.push(fontId) },
+  })
+  entryCache.set('builtin:Helvetica', makeHandle('builtin:Helvetica'), 0)
+  entryCache.set('builtin:Helvetica-Bold', makeHandle('builtin:Helvetica-Bold'), 0)
+  assert.equal(entryCache.builtinSize, 2)
+  assert.equal(entryCache.customSize, 0)
+  assert.equal(entryCache.customBytes, 0)
+
+  entryCache.set('sys:f1', makeHandle('sys:f1'), 1024)
+  entryCache.set('sys:f2', makeHandle('sys:f2'), 1024)
+  entryCache.set('sys:f3', makeHandle('sys:f3'), 1024)
+  // Touch f1 so f2 becomes the LRU victim.
+  assert.equal(entryCache.get('sys:f1')?.id, 'sys:f1')
+  entryCache.set('sys:f4', makeHandle('sys:f4'), 1024)
+
+  assert.equal(entryCache.customSize, 3)
+  assert.equal(entryCache.has('sys:f1'), true)
+  assert.equal(entryCache.has('sys:f2'), false)
+  assert.equal(entryCache.has('sys:f3'), true)
+  assert.equal(entryCache.has('sys:f4'), true)
+  assert.equal(entryCache.has('builtin:Helvetica'), true, 'built-in Helvetica must be exempt from eviction')
+  assert.equal(entryCache.has('builtin:Helvetica-Bold'), true, 'built-in Helvetica-Bold must be exempt from eviction')
+  assert.deepEqual(evicted, ['sys:f2'])
+  assert.deepEqual(destroyed, ['sys:f2'])
+
+  // 2. Byte cap eviction (48 MiB budget with 20 MiB fonts).
+  destroyed.length = 0
+  evicted.length = 0
+  const byteCache = new PdfFontLruCache<{ id: string; destroy(): void }>({
+    maxEntries: 8,
+    maxBytes: 48 * 1024 * 1024,
+    onEvict: (fontId) => { evicted.push(fontId) },
+  })
+  const twentyMiB = 20 * 1024 * 1024
+  byteCache.set('sys:cjk-1', makeHandle('sys:cjk-1'), twentyMiB)
+  byteCache.set('sys:cjk-2', makeHandle('sys:cjk-2'), twentyMiB)
+  assert.equal(byteCache.customBytes, 40 * 1024 * 1024)
+  // Inserting a 3rd 20 MiB font brings total to 60 MiB > 48 MiB -> evicts cjk-1.
+  byteCache.set('sys:cjk-3', makeHandle('sys:cjk-3'), twentyMiB)
+  assert.equal(byteCache.customSize, 2)
+  assert.equal(byteCache.customBytes, 40 * 1024 * 1024)
+  assert.equal(byteCache.has('sys:cjk-1'), false)
+  assert.equal(byteCache.has('sys:cjk-2'), true)
+  assert.equal(byteCache.has('sys:cjk-3'), true)
+  assert.deepEqual(evicted, ['sys:cjk-1'])
+  assert.deepEqual(destroyed, ['sys:cjk-1'])
+
+  // 3. Pinning protects active primary + auxiliary fonts during an operation.
+  destroyed.length = 0
+  evicted.length = 0
+  byteCache.pin('sys:cjk-2')
+  byteCache.pin('sys:cjk-3')
+  byteCache.pin('sys:cjk-4')
+  byteCache.set('sys:cjk-4', makeHandle('sys:cjk-4'), twentyMiB)
+  // All three are pinned, so none may be evicted yet.
+  assert.equal(byteCache.customSize, 3)
+  assert.equal(evicted.length, 0)
+  assert.equal(destroyed.length, 0)
+  // Unpin and run deferred eviction -> oldest unpinned (cjk-2) is evicted.
+  byteCache.unpin('sys:cjk-2')
+  byteCache.unpin('sys:cjk-3')
+  byteCache.unpin('sys:cjk-4')
+  const deferred = byteCache.evictIfNeeded()
+  assert.equal(deferred, 1)
+  assert.equal(byteCache.customSize, 2)
+  assert.equal(byteCache.customBytes, 40 * 1024 * 1024)
+  assert.deepEqual(evicted, ['sys:cjk-2'])
+  assert.deepEqual(destroyed, ['sys:cjk-2'])
+
+  // 4. clear() destroys both built-ins and remaining custom handles.
+  destroyed.length = 0
+  entryCache.clear()
+  assert.equal(entryCache.size, 0)
+  assert.equal(entryCache.customBytes, 0)
+  assert.equal(destroyed.includes('builtin:Helvetica'), true)
+  assert.equal(destroyed.includes('builtin:Helvetica-Bold'), true)
+  assert.equal(destroyed.includes('sys:f1'), true)
+  assert.equal(destroyed.includes('sys:f3'), true)
+  assert.equal(destroyed.includes('sys:f4'), true)
+
+  byteCache.clear()
+}
+
+async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
+  let reads = 0
+  const transfer = createWorkerFontTransfer(async (fontId) => {
+    reads += 1
+    return Uint8Array.from([fontId.charCodeAt(fontId.length - 1), 1, 2, 3])
+  })
+  const workerOwner = {}
+
+  // First call: sends bytes and marks font installed.
+  let seenBuffers = 0
+  await transfer(workerOwner, 'sys:fontA', async (bytes) => {
+    assert.ok(bytes instanceof ArrayBuffer && bytes.byteLength === 4)
+    seenBuffers += 1
+  })
+  assert.equal(reads, 1)
+  assert.equal(seenBuffers, 1)
+
+  // Second call: omits bytes (assumed cached on worker).
+  await transfer(workerOwner, 'sys:fontA', async (bytes) => {
+    assert.equal(bytes, undefined)
+  })
+  assert.equal(reads, 1)
+
+  // Third call: worker evicted fontA and throws font-data-required -> transparent retry with fresh bytes.
+  let attempts = 0
+  const result = await transfer(workerOwner, 'sys:fontA', async (bytes) => {
+    attempts += 1
+    if (attempts === 1) {
+      assert.equal(bytes, undefined)
+      throw new MuPdfClientError('font-data-required', 'The selected font has not been loaded')
+    }
+    assert.ok(bytes instanceof ArrayBuffer && bytes.byteLength === 4)
+    return 'recovered'
+  })
+  assert.equal(result, 'recovered')
+  assert.equal(attempts, 2)
+  assert.equal(reads, 2)
+
+  // Batch primary + aux retry: both assumed installed, worker evicts primary -> single retry transfers fresh buffers for both.
+  await transfer.withFonts(workerOwner, ['sys:fontA', 'sys:fontB'], async (map) => {
+    assert.equal(map.has('sys:fontA'), false)
+    assert.equal(map.has('sys:fontB'), true)
+  })
+  let batchAttempts = 0
+  const batchResult = await transfer.withFonts(workerOwner, ['sys:fontA', 'sys:fontB'], async (map) => {
+    batchAttempts += 1
+    if (batchAttempts === 1) {
+      assert.equal(map.size, 0)
+      throw new PdfWorkerError('font-data-required', 'The selected font has not been loaded')
+    }
+    assert.equal(map.size, 2)
+    assert.equal(map.get('sys:fontA')?.byteLength, 4)
+    assert.equal(map.get('sys:fontB')?.byteLength, 4)
+    return 'batch-recovered'
+  })
+  assert.equal(batchResult, 'batch-recovered')
+  assert.equal(batchAttempts, 2)
+
+  // Non-font-data-required errors must not trigger a retry.
+  let errorAttempts = 0
+  await assert.rejects(
+    () => transfer(workerOwner, 'sys:fontA', async () => {
+      errorAttempts += 1
+      throw new MuPdfClientError('invalid-font', 'Unsupported font')
+    }),
+    (err: unknown) => err instanceof MuPdfClientError && err.code === 'invalid-font',
+  )
+  assert.equal(errorAttempts, 1)
+}
+
+function testRealMuPdfFontPinningAndEviction(): void {
+  const candidateFonts = [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf',
+  ].filter((p) => fs.existsSync(p))
+  if (candidateFonts.length < 2) return
+
+  const fontBytesA = fs.readFileSync(candidateFonts[0]!)
+  const fontBytesB = fs.readFileSync(candidateFonts[1]!)
+  const pdfBytes = createSamplePdf()
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const fontDescriptors = new Map<string, PdfFontDescriptor>()
+  const evictedIds: string[] = []
+  // Tight byte cap: enough for 1 font, forcing eviction when a 2nd font is loaded.
+  const tightCap = Math.max(fontBytesA.byteLength, fontBytesB.byteLength) + 1024
+  const state: OpenDocumentState = {
+    documentId: 'real-font-eviction',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache<CachedMuPdfFont>({
+      maxEntries: 8,
+      maxBytes: tightCap,
+      onEvict: (id) => {
+        evictedIds.push(id)
+        fontDescriptors.delete(id)
+      },
+    }),
+    fontDescriptors,
+  }
+  try {
+    openResult(state)
+    const id = crypto.randomUUID()
+    const descA: PdfFontDescriptor = { fontId: 'sys:dejavu-a', familyName: 'DejaVu Sans', faceIndex: 0, weight: 400, style: 'normal' }
+    const descB: PdfFontDescriptor = { fontId: 'sys:dejavu-b', familyName: 'DejaVu Sans Bold', faceIndex: 0, weight: 700, style: 'normal' }
+
+    // Apply with both primary (A) and aux (B) simultaneously: pinning keeps both alive during applyTextAppearance,
+    // then deferred eviction trims cache back to <= tightCap afterward.
+    withOperation(state, 'Apply with primary and aux', () => {
+      upsertTextAnnotation(
+        state,
+        makeTextAnnotation(id, 'Pinned primary and aux', descA),
+        Uint8Array.from(fontBytesA).buffer,
+        [{ descriptor: descB, data: Uint8Array.from(fontBytesB).buffer }],
+      )
+    })
+    assert.ok(state.fonts.customBytes <= tightCap, 'deferred eviction must restore byte budget after unpin')
+    assert.equal(state.fonts.customSize, 1)
+    assert.deepEqual(evictedIds, ['sys:dejavu-a'])
+    assert.equal(state.fontDescriptors.has('sys:dejavu-a'), false)
+
+    // Reusing evicted font without bytes throws font-data-required.
+    assert.throws(
+      () => withOperation(state, 'Reuse evicted font without bytes', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(id, 'Missing bytes', descA))
+      }),
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'font-data-required',
+    )
+
+    // Providing fresh bytes reloads it transparently and evicts B.
+    withOperation(state, 'Reload evicted font', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(id, 'Reloaded A', descA), Uint8Array.from(fontBytesA).buffer)
+    })
+    assert.equal(state.fonts.has('sys:dejavu-a'), true)
+    assert.equal(state.fonts.has('sys:dejavu-b'), false)
+    assert.ok(state.fonts.customBytes <= tightCap)
+  } finally {
+    state.fonts.clear()
+    destroyObject(state.document)
+  }
+}
+
+function testJournalCheckpointingAndDirtyAccuracy(): void {
+  assert.equal(DEFAULT_MAX_JOURNAL_STEPS, 50)
+  assert.equal(DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, 20)
+
+  // 1. Hard step cap in withOperation keeps steps bounded and keeps dirty=true (savedJournalPosition=null).
+  const pdfBytes = createSamplePdf()
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const state: OpenDocumentState = {
+    documentId: 'journal-cap-test',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    maxJournalSteps: 10,
+    saveCheckpointJournalSteps: 5,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    openResult(state)
+    const annotId = crypto.randomUUID()
+    const shrinkBefore = getShrinkStoreCalls()
+
+    for (let i = 1; i <= 25; i += 1) {
+      withOperation(state, `Edit ${i}`, () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, `Step ${i}`))
+      })
+      const steps = getJournalStepCount(state)
+      assert.ok(steps < 10, `journal steps must stay strictly below cap 10 after edit ${i}, got ${steps}`)
+      const js = journalState(state)
+      assert.equal(js.dirty, true, `dirty must remain true after edit ${i} even across checkpoints`)
+    }
+    assert.equal(getJournalStepCount(state), 5, 'after 25 edits with cap 10, expected 5 steps since last checkpoint')
+    assert.equal(state.savedJournalPosition, null, 'mid-edit checkpoint must mark savedJournalPosition as null')
+    assert.ok(getShrinkStoreCalls() >= shrinkBefore + 2, 'checkpointing must call trimStore(0)')
+
+    // 2. Post-save checkpointing when steps >= saveCheckpointJournalSteps (5 >= 5).
+    const saved = saveDocument(state)
+    assert.equal(saved.checkpointed, true, 'saveDocument must checkpoint when steps >= threshold')
+    assert.equal(saved.canUndo, false)
+    assert.equal(saved.canRedo, false)
+    assert.equal(saved.dirty, false)
+    assert.equal(getJournalStepCount(state), 0, 'journal steps must reset to 0 after post-save checkpoint')
+    assert.equal(state.savedJournalPosition, 0, 'post-save checkpoint must reset savedJournalPosition to 0')
+
+    // 3. Edits after post-save checkpoint track dirty/undo/redo accurately.
+    withOperation(state, 'Edit after save checkpoint', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Step 26'))
+    })
+    const afterEdit26 = mutationResult(state)
+    assert.equal(afterEdit26.dirty, true)
+    assert.equal(afterEdit26.canUndo, true)
+    assert.equal(afterEdit26.canRedo, false)
+
+    state.document.undo()
+    const afterUndo26 = mutationResult(state)
+    assert.equal(afterUndo26.dirty, false, 'undoing back to post-save checkpoint must clear dirty')
+    assert.equal(afterUndo26.canUndo, false)
+    assert.equal(afterUndo26.canRedo, true)
+
+    // 4. Below-threshold save keeps recent edits undoable.
+    state.document.redo()
+    const smallSave = saveDocument(state)
+    assert.equal(smallSave.checkpointed, false, 'saveDocument must not checkpoint when steps < threshold')
+    assert.equal(smallSave.canUndo, true)
+    assert.equal(getJournalStepCount(state), 1)
+
+    // Verify final saved PDF persisted the latest edit cleanly.
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(smallSave.data)))
+      const page = own(reopened.loadPage(0))
+      const annots = page.getAnnotations()
+      try {
+        assert.equal(annots.length, 1)
+        assert.equal(annots[0]!.getContents(), 'Step 26')
+      } finally {
+        annots.forEach(destroyObject)
+      }
+    })
+  } finally {
+    state.fonts.clear()
+    destroyObject(state.document)
+  }
+
+  // 5. 100 edits + save with default thresholds stays bounded.
+  const doc100 = new mupdf.PDFDocument(new Uint8Array(createSamplePdf()))
+  const state100: OpenDocumentState = {
+    documentId: 'journal-100-edits',
+    document: doc100,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    openResult(state100)
+    const annotId = crypto.randomUUID()
+    let maxObservedSteps = 0
+    for (let i = 1; i <= 100; i += 1) {
+      withOperation(state100, `Edit ${i}`, () => {
+        upsertTextAnnotation(state100, makeTextAnnotation(annotId, `Edit ${i}`))
+      })
+      maxObservedSteps = Math.max(maxObservedSteps, getJournalStepCount(state100))
+    }
+    assert.ok(maxObservedSteps < DEFAULT_MAX_JOURNAL_STEPS, `max observed steps ${maxObservedSteps} must stay below ${DEFAULT_MAX_JOURNAL_STEPS}`)
+    const saved100 = saveDocument(state100)
+    assert.ok(saved100.data.byteLength > 0)
+    assert.equal(getJournalStepCount(state100), 0, 'post-save journal steps after 100 edits must be 0')
+  } finally {
+    state100.fonts.clear()
+    destroyObject(state100.document)
+  }
+
+  // 6. Encrypted PDF skips journal reopening safely without losing data or crashing.
+  const userPw = `pw-${crypto.randomUUID()}`
+  const encDoc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf(`encrypt=aes-256,user-password=${userPw},owner-password=owner-${userPw}`)))
+  const encState: OpenDocumentState = {
+    documentId: 'journal-encrypted',
+    document: encDoc,
+    encrypted: true,
+    authenticated: false,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    maxJournalSteps: 3,
+    saveCheckpointJournalSteps: 2,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    assert.ok(encDoc.authenticatePassword(userPw) > 0)
+    encState.authenticated = true
+    openResult(encState)
+    const annotId = crypto.randomUUID()
+    for (let i = 1; i <= 4; i += 1) {
+      withOperation(encState, `Enc edit ${i}`, () => {
+        upsertTextAnnotation(encState, makeTextAnnotation(annotId, `Enc ${i}`))
+      })
+    }
+    const encSave = saveDocument(encState)
+    assert.equal(encSave.checkpointed, false)
+    assert.equal(encSave.canUndo, true)
+  } finally {
+    encState.fonts.clear()
+    destroyObject(encState.document)
+  }
+}
+
+async function main(): Promise<void> {
+  await initializeMuPdf()
+  testFontLruEvictionPinningAndBuiltins()
+  await testTransparentClientRetryOnEvictedFont()
+  testRealMuPdfFontPinningAndEviction()
+  testJournalCheckpointingAndDirtyAccuracy()
+  console.log('test-pdf-font-lru-and-journal-checkpoint: all checks passed')
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exit(1)
+})

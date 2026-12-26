@@ -5,6 +5,10 @@ export const MAX_PAGE_SIDE = 16_384
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024
 export const MAX_IMAGE_PIXELS = 40_000_000
 export const MAX_FONT_BYTES = 32 * 1024 * 1024
+export const DEFAULT_MAX_CACHED_CUSTOM_FONTS = 8
+export const DEFAULT_MAX_CACHED_CUSTOM_FONT_BYTES = 48 * 1024 * 1024
+export const DEFAULT_MAX_JOURNAL_STEPS = 50
+export const DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS = 20
 export const MAX_SAVE_BYTES = 100 * 1024 * 1024
 export const WAE_METADATA_VERSION = 1
 // Bound the WAE annotation Payload so a malicious/complex PDF cannot make

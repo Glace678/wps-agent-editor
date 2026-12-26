@@ -50,6 +50,9 @@ export interface WorkerMemoryStats {
   cumulativePageCount: number
   recycleCount: number
   shrinkStoreCalls: number
+  cachedCustomFonts: number
+  cachedCustomFontBytes: number
+  journalSteps: number
 }
 
 const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
@@ -72,6 +75,9 @@ function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
       cumulativePageCount: 0,
       recycleCount: 0,
       shrinkStoreCalls: 0,
+      cachedCustomFonts: 0,
+      cachedCustomFontBytes: 0,
+      journalSteps: 0,
     }
     workerStatsMap.set(worker, stats)
   }
@@ -251,12 +257,27 @@ export class MuPdfWorkerClient {
       return
     }
     if (response.ok && response.telemetry) {
-      const { wasmMemoryBytes, shrinkStoreCalls } = response.telemetry
+      const {
+        wasmMemoryBytes,
+        shrinkStoreCalls,
+        cachedCustomFonts,
+        cachedCustomFontBytes,
+        journalSteps,
+      } = response.telemetry
       if (typeof wasmMemoryBytes === 'number' && Number.isFinite(wasmMemoryBytes) && wasmMemoryBytes > 0) {
         this.workerStats.wasmMemoryBytes = Math.max(this.workerStats.wasmMemoryBytes, wasmMemoryBytes)
       }
       if (typeof shrinkStoreCalls === 'number' && Number.isFinite(shrinkStoreCalls) && shrinkStoreCalls >= 0) {
         this.workerStats.shrinkStoreCalls = Math.max(this.workerStats.shrinkStoreCalls, shrinkStoreCalls)
+      }
+      if (typeof cachedCustomFonts === 'number' && Number.isFinite(cachedCustomFonts) && cachedCustomFonts >= 0) {
+        this.workerStats.cachedCustomFonts = cachedCustomFonts
+      }
+      if (typeof cachedCustomFontBytes === 'number' && Number.isFinite(cachedCustomFontBytes) && cachedCustomFontBytes >= 0) {
+        this.workerStats.cachedCustomFontBytes = cachedCustomFontBytes
+      }
+      if (typeof journalSteps === 'number' && Number.isFinite(journalSteps) && journalSteps >= 0) {
+        this.workerStats.journalSteps = journalSteps
       }
     }
     if (response.ok && type === 'open') {

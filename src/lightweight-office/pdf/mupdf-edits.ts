@@ -1,10 +1,10 @@
 import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
-import { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
+import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 import { destroyObject } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeRect } from './mupdf-geometry'
-import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
+import { checkpointDocumentJournal, findEditableAnnotation, getJournalStepCount, writeMetadata } from './mupdf-annotations'
 import { applyTextAppearance } from './mupdf-appearance'
 
 export function withOperation(
@@ -22,6 +22,15 @@ export function withOperation(
   } catch (error) {
     state.document.abandonOperation()
     throw error
+  }
+  const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
+  if (
+    !state.encrypted
+    && Number.isFinite(maxSteps)
+    && maxSteps > 0
+    && getJournalStepCount(state) >= maxSteps
+  ) {
+    checkpointDocumentJournal(state, { markSaved: false })
   }
 }
 

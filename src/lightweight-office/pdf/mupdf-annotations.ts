@@ -1,7 +1,7 @@
 import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
-import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
+import { copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
@@ -193,13 +193,68 @@ function inspectDocumentPages(state: OpenDocumentState): {
   return { pages, annotations, hasSignatures }
 }
 
-function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
-  if (!state.journalEnabled) return { canUndo: false, canRedo: false, dirty: false }
+export function getJournalStepCount(state: OpenDocumentState): number {
+  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') return 0
+  return state.document.getJournal().steps.length
+}
+
+export function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
+  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
+    return { canUndo: false, canRedo: false, dirty: false }
+  }
   const journal = state.document.getJournal()
+  const savedPosition = state.savedJournalPosition === undefined ? 0 : state.savedJournalPosition
   return {
-    canUndo: state.document.canUndo(),
-    canRedo: state.document.canRedo(),
-    dirty: journal.position > 0,
+    canUndo: typeof state.document.canUndo === 'function' ? state.document.canUndo() : false,
+    canRedo: typeof state.document.canRedo === 'function' ? state.document.canRedo() : false,
+    dirty: savedPosition === null ? true : journal.position !== savedPosition,
+  }
+}
+
+export interface CheckpointJournalOptions {
+  /**
+   * True when checkpointing at a save boundary (`savedJournalPosition = 0`, `dirty = false`).
+   * False when checkpointing mid-session after unsaved edits (`savedJournalPosition = null`, `dirty = true`).
+   */
+  markSaved?: boolean
+  /** Optional already-serialized PDF buffer (e.g. `finalBuffer` from `saveDocument`) to avoid re-serializing. */
+  serializedBuffer?: InstanceType<typeof mupdf.Buffer>
+}
+
+/**
+ * MuPDF WASM does not expose partial journal trimming, so we checkpoint by
+ * reopening a clean journaled PDFDocument from the current serialized state,
+ * destroying the previous handle, and trimming the shared MuPDF store.
+ *
+ * Encrypted documents are skipped because the worker does not retain user
+ * passwords after unlock and cannot reopen an encrypted buffer.
+ */
+export function checkpointDocumentJournal(
+  state: OpenDocumentState,
+  options?: CheckpointJournalOptions,
+): boolean {
+  if (!state.journalEnabled || state.encrypted) return false
+  let ownedBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  let replacement: InstanceType<typeof mupdf.PDFDocument> | undefined
+  try {
+    const sourceBuffer = options?.serializedBuffer
+      ?? (ownedBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes'))
+    if (sourceBuffer.length <= 0) return false
+    replacement = new mupdf.PDFDocument(sourceBuffer)
+    replacement.enableJournal()
+    const previous = state.document
+    state.document = replacement
+    replacement = undefined
+    state.savedJournalPosition = options?.markSaved ? 0 : null
+    destroyObject(previous)
+    trimStore(0)
+    return true
+  } catch (error) {
+    console.warn('Could not checkpoint the MuPDF journal', error)
+    destroyObject(replacement)
+    return false
+  } finally {
+    destroyObject(ownedBuffer)
   }
 }
 
@@ -209,6 +264,7 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
     try {
       state.document.enableJournal()
       state.journalEnabled = true
+      if (state.savedJournalPosition === undefined) state.savedJournalPosition = 0
     } catch {
       state.journalEnabled = false
     }

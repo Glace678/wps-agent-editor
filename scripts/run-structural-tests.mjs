@@ -73,6 +73,7 @@ export const STRUCTURAL_TESTS = [
   'test-office-shortcuts-listener.mjs',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
+  'test-pdf-font-lru-and-journal-checkpoint.ts',
   'test-pdf-font-normalization.ts',
   'test-pdf-inline-edit-dom.ts',
   'test-pdf-memory-budgets.mjs',
