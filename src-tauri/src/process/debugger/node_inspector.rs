@@ -1,7 +1,89 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::mpsc::RecvTimeoutError;
 use std::thread::JoinHandle;
+
+pub(super) const NODE_REQUEST_QUEUE_CAPACITY: usize = 64;
+pub(super) const MAX_PENDING_NODE_EVALUATIONS: usize = 32;
+pub(super) const NODE_EVALUATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PendingNodeEvaluations {
+    entries: HashMap<u64, (String, Instant)>,
+    max_in_flight: usize,
+    timeout: Duration,
+}
+
+impl PendingNodeEvaluations {
+    fn new(max_in_flight: usize, timeout: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_in_flight,
+            timeout,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.entries.len() >= self.max_in_flight
+    }
+
+    fn insert(&mut self, command_id: u64, eval_id: String, now: Instant) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.entries.insert(command_id, (eval_id, now));
+        true
+    }
+
+    fn remove(&mut self, command_id: u64) -> Option<String> {
+        self.entries.remove(&command_id).map(|(eval_id, _)| eval_id)
+    }
+
+    fn evict_expired(&mut self, now: Instant) -> Vec<String> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let timeout = self.timeout;
+        let mut expired = Vec::new();
+        self.entries.retain(|_, (eval_id, started_at)| {
+            if now.saturating_duration_since(*started_at) >= timeout {
+                expired.push(eval_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn evict_and_emit_expired_evaluations(
+    session: &DebugSession,
+    pending_evaluations: &mut PendingNodeEvaluations,
+    now: Instant,
+) -> usize {
+    let expired = pending_evaluations.evict_expired(now);
+    let count = expired.len();
+    for eval_id in expired {
+        let _ = emit_event(
+            session,
+            json!({
+                "event": "eval-result",
+                "id": eval_id,
+                "error": "Debug evaluation timed out",
+            }),
+        );
+    }
+    count
+}
 
 #[derive(Default)]
 struct PreStartBuffer {
@@ -377,7 +459,7 @@ pub(super) fn start_node(
     };
 
     let child = Mutex::new(DebugChild::new(child));
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
     let session = Arc::new(DebugSession {
         id: id.clone(),
         window_label: label.clone(),
@@ -441,7 +523,10 @@ fn spawn_node_loop(
         .name(format!("node-inspector-{session_id}"))
         .spawn(move || {
             let mut command_id = 0_u64;
-            let mut pending_evaluations: HashMap<u64, String> = HashMap::new();
+            let mut pending_evaluations = PendingNodeEvaluations::new(
+                MAX_PENDING_NODE_EVALUATIONS,
+                NODE_EVALUATION_TIMEOUT,
+            );
             let mut pending_breakpoints: HashMap<u64, (String, u32)> = HashMap::new();
             let mut top_call_frame: Option<String> = None;
             let mut startup_pause = true;
@@ -481,6 +566,13 @@ fn spawn_node_loop(
             );
 
             loop {
+                if !pending_evaluations.is_empty() {
+                    evict_and_emit_expired_evaluations(
+                        &session,
+                        &mut pending_evaluations,
+                        Instant::now(),
+                    );
+                }
                 while let Ok(request) = receiver.try_recv() {
                     match request {
                         NodeRequest::Stop => {
@@ -497,6 +589,23 @@ fn spawn_node_loop(
                             let _ = send_cdp(&mut socket, &mut command_id, method, json!({}));
                         }
                         NodeRequest::Evaluate { expression, id } => {
+                            let now = Instant::now();
+                            evict_and_emit_expired_evaluations(
+                                &session,
+                                &mut pending_evaluations,
+                                now,
+                            );
+                            if pending_evaluations.is_full() {
+                                let _ = emit_event(
+                                    &session,
+                                    json!({
+                                        "event": "eval-result",
+                                        "id": id,
+                                        "error": "Too many pending debug evaluations",
+                                    }),
+                                );
+                                continue;
+                            }
                             let (method, params) = if let Some(frame) = &top_call_frame {
                                 (
                                     "Debugger.evaluateOnCallFrame",
@@ -510,7 +619,7 @@ fn spawn_node_loop(
                             };
                             match send_cdp(&mut socket, &mut command_id, method, params) {
                                 Ok(command_id) => {
-                                    pending_evaluations.insert(command_id, id);
+                                    let _ = pending_evaluations.insert(command_id, id, now);
                                 }
                                 Err(error) => {
                                     let _ = emit_event(
@@ -544,7 +653,7 @@ fn spawn_node_loop(
                             continue;
                         };
                         if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                            if let Some(eval_id) = pending_evaluations.remove(&id) {
+                            if let Some(eval_id) = pending_evaluations.remove(id) {
                                 emit_node_evaluation(&session, &eval_id, &message);
                             }
                             if let Some((file, requested_line)) = pending_breakpoints.remove(&id) {
@@ -811,4 +920,141 @@ fn is_inspector_boilerplate(line: &str) -> bool {
         || line.starts_with("For help, see:")
         || line == "Debugger attached."
         || line.starts_with("Waiting for the debugger to disconnect")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_node_request_channel_rejects_full_and_disconnected_senders() {
+        let (sender, receiver) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
+        for index in 0..NODE_REQUEST_QUEUE_CAPACITY {
+            try_send_node_request(
+                &sender,
+                NodeRequest::Evaluate {
+                    expression: format!("1 + {index}"),
+                    id: format!("eval-{index}"),
+                },
+            )
+            .expect("queue should accept requests up to capacity");
+        }
+
+        let cmd_error =
+            try_send_node_request(&sender, NodeRequest::Command(DebugCommand::Continue))
+                .unwrap_err();
+        assert_eq!(cmd_error.code, codes::DEBUGGER_BUSY);
+
+        let eval_error = try_send_node_request(
+            &sender,
+            NodeRequest::Evaluate {
+                expression: "42".into(),
+                id: "eval-overflow".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(eval_error.code, codes::DEBUGGER_BUSY);
+
+        drop(receiver);
+        let ended_error =
+            try_send_node_request(&sender, NodeRequest::Command(DebugCommand::StepOver))
+                .unwrap_err();
+        assert_eq!(ended_error.code, codes::SESSION_ENDED);
+    }
+
+    #[test]
+    fn stop_session_terminates_child_even_when_node_channel_is_full() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        sender
+            .try_send(NodeRequest::Command(DebugCommand::Continue))
+            .expect("fill bounded channel");
+        let (channel, events) = super::super::tests::capturing_channel();
+        let session = super::super::tests::test_session_with_channel(
+            "test-node-full-stop",
+            "full-stop-session",
+            super::super::tests::spawn_test_child(),
+            channel,
+            DebugControl::Node(sender),
+        );
+
+        stop_session(&session);
+        assert!(session.stopping.load(Ordering::SeqCst));
+        assert!(
+            try_reap_child(&session).unwrap().is_some(),
+            "stop_session must still terminate the child when the request channel is full"
+        );
+        assert!(
+            events.lock().iter().any(|event| event["event"] == "exit"),
+            "stop_session must still emit an exit event when the request channel is full"
+        );
+    }
+
+    #[test]
+    fn pending_evaluations_enforces_in_flight_cap() {
+        let mut pending =
+            PendingNodeEvaluations::new(MAX_PENDING_NODE_EVALUATIONS, NODE_EVALUATION_TIMEOUT);
+        let now = Instant::now();
+
+        for i in 0..MAX_PENDING_NODE_EVALUATIONS {
+            assert!(pending.insert(i as u64, format!("eval-{i}"), now));
+        }
+        assert!(pending.is_full());
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+        assert!(!pending.insert(
+            MAX_PENDING_NODE_EVALUATIONS as u64,
+            "eval-overflow".into(),
+            now
+        ));
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+
+        assert_eq!(pending.remove(0), Some("eval-0".into()));
+        assert!(!pending.is_full());
+        assert!(pending.insert(
+            MAX_PENDING_NODE_EVALUATIONS as u64,
+            "eval-after-free".into(),
+            now
+        ));
+        assert_eq!(pending.len(), MAX_PENDING_NODE_EVALUATIONS);
+    }
+
+    #[test]
+    fn pending_evaluations_evicts_timed_out_entries_and_emits_error_events() {
+        let (sender, _receiver) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
+        let (channel, events) = super::super::tests::capturing_channel();
+        let session = super::super::tests::test_session_with_channel(
+            "test-node-eval-timeout",
+            "eval-timeout-session",
+            super::super::tests::spawn_test_child(),
+            channel,
+            DebugControl::Node(sender),
+        );
+
+        let mut pending =
+            PendingNodeEvaluations::new(MAX_PENDING_NODE_EVALUATIONS, NODE_EVALUATION_TIMEOUT);
+        let base = Instant::now();
+        assert!(pending.insert(1, "stale-1".into(), base));
+        assert!(pending.insert(2, "stale-2".into(), base));
+        assert!(pending.insert(3, "fresh-3".into(), base + Duration::from_secs(20)));
+
+        let evicted = evict_and_emit_expired_evaluations(
+            &session,
+            &mut pending,
+            base + NODE_EVALUATION_TIMEOUT,
+        );
+        assert_eq!(evicted, 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.remove(3), Some("fresh-3".into()));
+
+        let recorded = events.lock();
+        let mut timed_out_ids: Vec<&str> = recorded
+            .iter()
+            .filter(|event| event["event"] == "eval-result" && event["error"].is_string())
+            .filter_map(|event| event["id"].as_str())
+            .collect();
+        timed_out_ids.sort_unstable();
+        assert_eq!(timed_out_ids, vec!["stale-1", "stale-2"]);
+        drop(recorded);
+
+        stop_session(&session);
+    }
 }

@@ -127,7 +127,7 @@ fn local_inspector_addr_accepts_ipv4_ipv6_and_localhost_only() {
     );
 }
 
-fn spawn_test_child() -> Child {
+pub(super) fn spawn_test_child() -> Child {
     #[cfg(windows)]
     let mut command = {
         let mut command = Command::new("cmd.exe");
@@ -153,7 +153,7 @@ fn spawn_test_child() -> Child {
 fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
     let child = spawn_test_child();
     let pid = child.id();
-    let (sender, _receiver) = mpsc::channel();
+    let (sender, _receiver) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
     Arc::new(DebugSession {
         id: id.to_owned(),
         window_label: window_label.to_owned(),
@@ -210,7 +210,7 @@ fn remove_session_only_evicts_matching_arc_instance() {
     stop_session(&second);
 }
 
-fn capturing_channel() -> (Channel<Value>, Arc<Mutex<Vec<Value>>>) {
+pub(super) fn capturing_channel() -> (Channel<Value>, Arc<Mutex<Vec<Value>>>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let sink = captured.clone();
     let channel = Channel::new(move |body| {
@@ -260,7 +260,7 @@ fn spawn_exiting_child() -> Child {
     child
 }
 
-fn test_session_with_channel(
+pub(super) fn test_session_with_channel(
     window_label: &str,
     id: &str,
     child: Child,
@@ -381,7 +381,7 @@ fn startup_emits_started_before_buffered_python_and_node_output() {
     //    must be buffered and flushed strictly after `started`, before stdout.
     let (node_channel, node_events) = capturing_channel();
     let node_child = spawn_exiting_child();
-    let (node_tx, _node_rx) = mpsc::channel();
+    let (node_tx, _node_rx) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
     let node_session = test_session_with_channel(
         "test-start-node",
         "node-order",
@@ -448,7 +448,7 @@ fn startup_emits_started_before_buffered_python_and_node_output() {
 fn exit_waits_for_readers_to_drain_final_output_before_eof() {
     let (channel, events) = capturing_channel();
     let child = spawn_exiting_child();
-    let (tx, _rx) = mpsc::channel();
+    let (tx, _rx) = mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY);
     let session = test_session_with_channel(
         "test-exit-drain",
         "drain-session",
@@ -514,7 +514,7 @@ fn rapid_chunks_coalesce_in_output_reader_and_node_stderr_reader() {
         "coalesce-out",
         spawn_exiting_child(),
         out_channel,
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY).0),
     );
     let out_reader = ChunkedReader {
         chunks: chunks.clone().into(),
@@ -585,7 +585,7 @@ fn readers_exit_immediately_after_channel_send_error_while_pipe_stays_open() {
         "send-err-out",
         spawn_exiting_child(),
         channel,
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY).0),
     );
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let pipe = OpenPipeReader {
@@ -678,7 +678,7 @@ fn emit_event_and_emit_raw_stringify_unsafe_ints_only() {
         "ints-session",
         spawn_exiting_child(),
         channel.clone(),
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(mpsc::sync_channel(NODE_REQUEST_QUEUE_CAPACITY).0),
     );
 
     let payload = json!({
