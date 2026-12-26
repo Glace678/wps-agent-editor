@@ -1,0 +1,1011 @@
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/error.js b/node_modules/@fortune-sheet/formula-parser/es/error.js
+index aecd95e..11d01f0 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/error.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/error.js
+@@ -1,3 +1,4 @@
++import * as formulajs from "@formulajs/formulajs";
+ var _errors;
+ 
+ function _defineProperty(obj, key, value) { if (key in obj) { Object.defineProperty(obj, key, { value: value, enumerable: true, configurable: true, writable: true }); } else { obj[key] = value; } return obj; }
+@@ -11,6 +12,17 @@ export var ERROR_NUM = "NUM";
+ export var ERROR_REF = "REF";
+ export var ERROR_VALUE = "VALUE";
+ var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
++var formulajsErrors = (formulajs.utils || (formulajs["default"] && formulajs["default"].utils) || {}).errors || {};
++var formulaErrorMap = {
++  "#ERROR!": formulajsErrors.error,
++  "#DIV/0!": formulajsErrors.div0,
++  "#NAME?": formulajsErrors.name,
++  "#N/A": formulajsErrors.na,
++  "#NULL!": formulajsErrors.nil,
++  "#NUM!": formulajsErrors.num,
++  "#REF!": formulajsErrors.ref,
++  "#VALUE!": formulajsErrors.value
++};
+ /**
+  * Return error type based on provided error id.
+  *
+@@ -47,3 +59,38 @@ export function isValidStrict(type) {
+ 
+   return valid;
+ }
++
++export function createError(type) {
++  var normalized = error(type);
++  if (normalized && formulaErrorMap[normalized]) {
++    return formulaErrorMap[normalized];
++  }
++  return new Error(normalized || "#ERROR!");
++}
++
++export function toFormulaError(value) {
++  if (value instanceof Error) {
++    var normalized = error(value.message);
++    if (normalized && formulaErrorMap[normalized]) {
++      return formulaErrorMap[normalized];
++    }
++    return value;
++  }
++
++  if (typeof value === "string" && isValidStrict(value)) {
++    return createError(value);
++  }
++
++  return null;
++}
++
++export function firstError(values) {
++  for (var i = 0; i < values.length; i++) {
++    var err = toFormulaError(values[i]);
++    if (err) {
++      return err;
++    }
++  }
++
++  return null;
++}
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
+index 8618270..e28c273 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
+@@ -1,7 +1,13 @@
+ import { toNumber } from "./../../helper/number";
+-import { ERROR_VALUE } from "./../../error";
++import { ERROR_VALUE, createError, firstError } from "./../../error";
+ export var SYMBOL = "+";
+ export default function func(first) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -11,7 +17,7 @@ export default function func(first) {
+   }, toNumber(first || 0));
+ 
+   if (isNaN(result)) {
+-    throw Error(ERROR_VALUE);
++    return createError(ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/ampersand.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/ampersand.js
+index 0f7ee1f..bc32e5b 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/ampersand.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/ampersand.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = "&";
+ export default function func() {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, params = new Array(_len), _key = 0; _key < _len; _key++) {
+     params[_key] = arguments[_key];
+   }
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/divide.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/divide.js
+index 3c997e7..6f79f1f 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/divide.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/divide.js
+@@ -1,21 +1,39 @@
+ import { toNumber } from "./../../helper/number";
+-import { ERROR_DIV_ZERO, ERROR_VALUE } from "./../../error";
++import { ERROR_DIV_ZERO, ERROR_VALUE, createError, firstError } from "./../../error";
+ export var SYMBOL = "/";
+ export default function func(first) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+ 
+-  var result = rest.reduce(function (acc, value) {
+-    return acc / toNumber(value);
+-  }, toNumber(first));
++  var result = toNumber(first);
++
++  if (isNaN(result)) {
++    return createError(ERROR_VALUE);
++  }
++
++  for (var i = 0; i < rest.length; i++) {
++    var divisor = toNumber(rest[i]);
++
++    if (isNaN(divisor)) {
++      return createError(ERROR_VALUE);
++    }
++
++    if (divisor === 0) {
++      return createError(ERROR_DIV_ZERO);
++    }
+ 
+-  if (result === Infinity) {
+-    return ERROR_DIV_ZERO; // throw Error(ERROR_DIV_ZERO);
++    result = result / divisor;
+   }
+ 
+   if (isNaN(result)) {
+-    return ERROR_VALUE; // throw Error(ERROR_VALUE);
++    return createError(ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/equal.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/equal.js
+index 561ec3e..c5d6409 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/equal.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = "=";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 === exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
+index ef5b65b..0345fc2 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
+@@ -1,23 +1,43 @@
+ import * as formulajs from "@formulajs/formulajs";
+ import SUPPORTED_FORMULAS from "./../../supported-formulas";
+-import { ERROR_NAME } from "./../../error";
++import { ERROR_NAME, toFormulaError } from "./../../error";
++var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
++var ERROR_INSPECTING_FORMULAS = {
++  IFERROR: true,
++  IFNA: true,
++  ISERROR: true,
++  ISERR: true,
++  ISNA: true,
++  "ERROR.TYPE": true
++};
+ export var SYMBOL = SUPPORTED_FORMULAS;
+ export default function func(symbol) {
+   return function __formulaFunction() {
+     symbol = symbol.toUpperCase();
++    var callArgs = arguments;
++
++    if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0) {
++      callArgs = Array.prototype.slice.call(arguments);
++      var normalizedError = toFormulaError(callArgs[0]);
++
++      if (normalizedError) {
++        callArgs[0] = normalizedError;
++      }
++    }
++
+     var symbolParts = symbol.split(".");
+     var foundFormula = false;
+     var result;
+ 
+     if (symbolParts.length === 1) {
+-      if (formulajs[symbolParts[0]]) {
++      if (formulajsLib[symbolParts[0]]) {
+         foundFormula = true;
+-        result = formulajs[symbolParts[0]].apply(formulajs, arguments);
++        result = formulajsLib[symbolParts[0]].apply(formulajsLib, callArgs);
+       }
+     } else {
+       var length = symbolParts.length;
+       var index = 0;
+-      var nestedFormula = formulajs;
++      var nestedFormula = formulajsLib;
+ 
+       while (index < length) {
+         nestedFormula = nestedFormula[symbolParts[index]];
+@@ -31,7 +51,7 @@ export default function func(symbol) {
+ 
+       if (nestedFormula) {
+         foundFormula = true;
+-        result = nestedFormula.apply(void 0, arguments);
++        result = nestedFormula.apply(void 0, callArgs);
+       }
+     }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than-or-equal.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than-or-equal.js
+index 5134871..e1ae34b 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than-or-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than-or-equal.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = ">=";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 >= exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js
+index 15b2ddb..a46e285 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = ">";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 > exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js
+index 0265fdc..771fa9c 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = "<=";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 <= exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js
+index 6177837..3a641f9 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = "<";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 < exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js
+index e20ea16..4c9ffe4 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js
+@@ -1,7 +1,13 @@
+ import { toNumber } from "./../../helper/number";
+-import { ERROR_VALUE } from "./../../error";
++import { ERROR_VALUE, createError, firstError } from "./../../error";
+ export var SYMBOL = "-";
+ export default function func(first) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -11,7 +17,7 @@ export default function func(first) {
+   }, toNumber(first));
+ 
+   if (isNaN(result)) {
+-    throw Error(ERROR_VALUE);
++    return createError(ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/multiply.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/multiply.js
+index 35f38cb..c175bc2 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/multiply.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/multiply.js
+@@ -1,7 +1,13 @@
+ import { toNumber } from "./../../helper/number";
+-import { ERROR_VALUE } from "./../../error";
++import { ERROR_VALUE, createError, firstError } from "./../../error";
+ export var SYMBOL = "*";
+ export default function func(first) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -11,7 +17,7 @@ export default function func(first) {
+   }, toNumber(first));
+ 
+   if (isNaN(result)) {
+-    throw Error(ERROR_VALUE);
++    return createError(ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/not-equal.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/not-equal.js
+index a344306..cb4822f 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/not-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/not-equal.js
+@@ -1,5 +1,12 @@
++import { firstError } from "./../../error";
+ export var SYMBOL = "<>";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 !== exp2;
+ }
+ func.SYMBOL = SYMBOL;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js
+index 6e2a78c..af75d25 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js
+@@ -1,11 +1,17 @@
+ import { toNumber } from "./../../helper/number";
+-import { ERROR_VALUE } from "./../../error";
++import { ERROR_VALUE, createError, firstError } from "./../../error";
+ export var SYMBOL = "^";
+ export default function func(exp1, exp2) {
++  var upstreamError = firstError(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   var result = Math.pow(toNumber(exp1), toNumber(exp2));
+ 
+   if (isNaN(result)) {
+-    throw Error(ERROR_VALUE);
++    return createError(ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
+index 9f98237..32e798f 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
+@@ -275,21 +275,33 @@ var parser = {
+         break;
+ 
+       case 19:
+-        var n1 = yy.invertNumber($$[$0]);
+-        this.$ = n1;
++        var err19 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
++        if (err19) {
++          this.$ = err19;
++        } else {
++          var n1 = yy.invertNumber($$[$0]);
++          this.$ = n1;
++
++          if (isNaN(this.$)) {
++            this.$ = 0;
++          }
+         }
+ 
+         break;
+ 
+       case 20:
+-        var n1 = yy.toNumber($$[$0]);
+-        this.$ = n1;
++        var err20 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
++        if (err20) {
++          this.$ = err20;
++        } else {
++          var n1 = yy.toNumber($$[$0]);
++          this.$ = n1;
++
++          if (isNaN(this.$)) {
++            this.$ = 0;
++          }
+         }
+ 
+         break;
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/parser.js b/node_modules/@fortune-sheet/formula-parser/es/parser.js
+index 132fba5..99ac650 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/parser.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/parser.js
+@@ -37,7 +37,7 @@ import evaluateByOperator from "./evaluate-by-operator/evaluate-by-operator";
+ import { Parser as GrammarParser } from "./grammar-parser/grammar-parser";
+ import { trimEdges } from "./helper/string";
+ import { toNumber, invertNumber } from "./helper/number";
+-import errorParser, { isValidStrict as isErrorValid, ERROR, ERROR_NAME, ERROR_VALUE } from "./error";
++import errorParser, { isValidStrict as isErrorValid, createError, toFormulaError, ERROR, ERROR_NAME, ERROR_VALUE } from "./error";
+ import { extractLabel, toLabel } from "./helper/cell";
+ /**
+  * @class Parser
+@@ -59,6 +59,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       toNumber: toNumber,
+       trimEdges: trimEdges,
+       invertNumber: invertNumber,
++      toFormulaError: toFormulaError,
+       throwError: function throwError(errorName) {
+         return _this._throwError(errorName);
+       },
+@@ -338,7 +339,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_throwError",
+     value: function _throwError(errorName) {
+       if (isErrorValid(errorName)) {
+-        throw Error(errorName);
++        return createError(errorName);
+       }
+ 
+       throw Error(ERROR);
+diff --git a/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js b/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
+index e3f8d76..8c928aa 100644
+--- a/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
++++ b/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
+@@ -1,3 +1,4 @@
+ import * as formulajs from "@formulajs/formulajs";
+-var SUPPORTED_FORMULAS = Object.keys(formulajs);
++var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
++var SUPPORTED_FORMULAS = Object.keys(formulajsLib);
+ export default SUPPORTED_FORMULAS;
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
+index 5e72dae..2603405 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/error.js
+@@ -6,6 +6,11 @@ Object.defineProperty(exports, "__esModule", {
+ exports.ERROR_VALUE = exports.ERROR_REF = exports.ERROR_NUM = exports.ERROR_NULL = exports.ERROR_NOT_AVAILABLE = exports.ERROR_NAME = exports.ERROR_DIV_ZERO = exports.ERROR = void 0;
+ exports["default"] = error;
+ exports.isValidStrict = isValidStrict;
++exports.createError = createError;
++exports.toFormulaError = toFormulaError;
++exports.firstError = firstError;
++
++var _formulajs = require("@formulajs/formulajs");
+ 
+ var _errors;
+ 
+@@ -28,6 +33,17 @@ exports.ERROR_REF = ERROR_REF;
+ var ERROR_VALUE = "VALUE";
+ exports.ERROR_VALUE = ERROR_VALUE;
+ var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
++var formulajsErrors = (_formulajs.utils || {}).errors || {};
++var formulaErrorMap = {
++  "#ERROR!": formulajsErrors.error,
++  "#DIV/0!": formulajsErrors.div0,
++  "#NAME?": formulajsErrors.name,
++  "#N/A": formulajsErrors.na,
++  "#NULL!": formulajsErrors.nil,
++  "#NUM!": formulajsErrors.num,
++  "#REF!": formulajsErrors.ref,
++  "#VALUE!": formulajsErrors.value
++};
+ /**
+  * Return error type based on provided error id.
+  *
+@@ -65,3 +81,38 @@ function isValidStrict(type) {
+ 
+   return valid;
+ }
++
++function createError(type) {
++  var normalized = error(type);
++  if (normalized && formulaErrorMap[normalized]) {
++    return formulaErrorMap[normalized];
++  }
++  return new Error(normalized || "#ERROR!");
++}
++
++function toFormulaError(value) {
++  if (value instanceof Error) {
++    var normalized = error(value.message);
++    if (normalized && formulaErrorMap[normalized]) {
++      return formulaErrorMap[normalized];
++    }
++    return value;
++  }
++
++  if (typeof value === "string" && isValidStrict(value)) {
++    return createError(value);
++  }
++
++  return null;
++}
++
++function firstError(values) {
++  for (var i = 0; i < values.length; i++) {
++    var err = toFormulaError(values[i]);
++    if (err) {
++      return err;
++    }
++  }
++
++  return null;
++}
+\ No newline at end of file
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
+index eb63c5b..7157121 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
+@@ -14,6 +14,12 @@ var SYMBOL = "+";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(first) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -23,7 +29,7 @@ function func(first) {
+   }, (0, _number.toNumber)(first || 0));
+ 
+   if (isNaN(result)) {
+-    throw Error(_error.ERROR_VALUE);
++    return (0, _error.createError)(_error.ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/ampersand.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/ampersand.js
+index b77abd0..5fd63ef 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/ampersand.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/ampersand.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = "&";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func() {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, params = new Array(_len), _key = 0; _key < _len; _key++) {
+     params[_key] = arguments[_key];
+   }
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/divide.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/divide.js
+index 5b02e8f..0c891da 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/divide.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/divide.js
+@@ -14,20 +14,38 @@ var SYMBOL = "/";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(first) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+ 
+-  var result = rest.reduce(function (acc, value) {
+-    return acc / (0, _number.toNumber)(value);
+-  }, (0, _number.toNumber)(first));
++  var result = (0, _number.toNumber)(first);
++
++  if (isNaN(result)) {
++    return (0, _error.createError)(_error.ERROR_VALUE);
++  }
++
++  for (var i = 0; i < rest.length; i++) {
++    var divisor = (0, _number.toNumber)(rest[i]);
++
++    if (isNaN(divisor)) {
++      return (0, _error.createError)(_error.ERROR_VALUE);
++    }
++
++    if (divisor === 0) {
++      return (0, _error.createError)(_error.ERROR_DIV_ZERO);
++    }
+ 
+-  if (result === Infinity) {
+-    return _error.ERROR_DIV_ZERO; // throw Error(ERROR_DIV_ZERO);
++    result = result / divisor;
+   }
+ 
+   if (isNaN(result)) {
+-    return _error.ERROR_VALUE; // throw Error(ERROR_VALUE);
++    return (0, _error.createError)(_error.ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/equal.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/equal.js
+index 6193e1e..dfb5522 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/equal.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = "=";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 === exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
+index b90678e..0ea4a85 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
+@@ -20,12 +20,31 @@ function _getRequireWildcardCache(nodeInterop) { if (typeof WeakMap !== "functio
+ 
+ function _interopRequireWildcard(obj, nodeInterop) { if (!nodeInterop && obj && obj.__esModule) { return obj; } if (obj === null || _typeof(obj) !== "object" && typeof obj !== "function") { return { "default": obj }; } var cache = _getRequireWildcardCache(nodeInterop); if (cache && cache.has(obj)) { return cache.get(obj); } var newObj = {}; var hasPropertyDescriptor = Object.defineProperty && Object.getOwnPropertyDescriptor; for (var key in obj) { if (key !== "default" && Object.prototype.hasOwnProperty.call(obj, key)) { var desc = hasPropertyDescriptor ? Object.getOwnPropertyDescriptor(obj, key) : null; if (desc && (desc.get || desc.set)) { Object.defineProperty(newObj, key, desc); } else { newObj[key] = obj[key]; } } } newObj["default"] = obj; if (cache) { cache.set(obj, newObj); } return newObj; }
+ 
++var ERROR_INSPECTING_FORMULAS = {
++  IFERROR: true,
++  IFNA: true,
++  ISERROR: true,
++  ISERR: true,
++  ISNA: true,
++  "ERROR.TYPE": true
++};
+ var SYMBOL = _supportedFormulas["default"];
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(symbol) {
+   return function __formulaFunction() {
+     symbol = symbol.toUpperCase();
++    var callArgs = arguments;
++
++    if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0) {
++      callArgs = Array.prototype.slice.call(arguments);
++      var normalizedError = (0, _error.toFormulaError)(callArgs[0]);
++
++      if (normalizedError) {
++        callArgs[0] = normalizedError;
++      }
++    }
++
+     var symbolParts = symbol.split(".");
+     var foundFormula = false;
+     var result;
+@@ -33,7 +52,7 @@ function func(symbol) {
+     if (symbolParts.length === 1) {
+       if (formulajs[symbolParts[0]]) {
+         foundFormula = true;
+-        result = formulajs[symbolParts[0]].apply(formulajs, arguments);
++        result = formulajs[symbolParts[0]].apply(formulajs, callArgs);
+       }
+     } else {
+       var length = symbolParts.length;
+@@ -52,7 +71,7 @@ function func(symbol) {
+ 
+       if (nestedFormula) {
+         foundFormula = true;
+-        result = nestedFormula.apply(void 0, arguments);
++        result = nestedFormula.apply(void 0, callArgs);
+       }
+     }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than-or-equal.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than-or-equal.js
+index 7fe7424..2595bba 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than-or-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than-or-equal.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = ">=";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 >= exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than.js
+index 3d345bb..cd46d85 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/greater-than.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = ">";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 > exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than-or-equal.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than-or-equal.js
+index 553b895..c9efc3b 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than-or-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than-or-equal.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = "<=";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 <= exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than.js
+index 054479a..8f99ce9 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/less-than.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = "<";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 < exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/minus.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/minus.js
+index 504e509..742ec48 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/minus.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/minus.js
+@@ -14,6 +14,12 @@ var SYMBOL = "-";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(first) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -23,7 +29,7 @@ function func(first) {
+   }, (0, _number.toNumber)(first));
+ 
+   if (isNaN(result)) {
+-    throw Error(_error.ERROR_VALUE);
++    return (0, _error.createError)(_error.ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/multiply.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/multiply.js
+index 1f046c4..7b4604e 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/multiply.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/multiply.js
+@@ -14,6 +14,12 @@ var SYMBOL = "*";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(first) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   for (var _len = arguments.length, rest = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) {
+     rest[_key - 1] = arguments[_key];
+   }
+@@ -23,7 +29,7 @@ function func(first) {
+   }, (0, _number.toNumber)(first));
+ 
+   if (isNaN(result)) {
+-    throw Error(_error.ERROR_VALUE);
++    return (0, _error.createError)(_error.ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/not-equal.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/not-equal.js
+index 2bc64f4..f0fa46a 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/not-equal.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/not-equal.js
+@@ -5,10 +5,19 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.SYMBOL = void 0;
+ exports["default"] = func;
++
++var _error = require("./../../error");
++
+ var SYMBOL = "<>";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   return exp1 !== exp2;
+ }
+ 
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/power.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/power.js
+index 51fae85..32f28e7 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/power.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/power.js
+@@ -14,10 +14,16 @@ var SYMBOL = "^";
+ exports.SYMBOL = SYMBOL;
+ 
+ function func(exp1, exp2) {
++  var upstreamError = (0, _error.firstError)(arguments);
++
++  if (upstreamError) {
++    return upstreamError;
++  }
++
+   var result = Math.pow((0, _number.toNumber)(exp1), (0, _number.toNumber)(exp2));
+ 
+   if (isNaN(result)) {
+-    throw Error(_error.ERROR_VALUE);
++    return (0, _error.createError)(_error.ERROR_VALUE);
+   }
+ 
+   return result;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
+index 3b3c220..58fa92b 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
+@@ -282,21 +282,33 @@ var parser = {
+         break;
+ 
+       case 19:
+-        var n1 = yy.invertNumber($$[$0]);
+-        this.$ = n1;
++        var err19 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
++        if (err19) {
++          this.$ = err19;
++        } else {
++          var n1 = yy.invertNumber($$[$0]);
++          this.$ = n1;
++
++          if (isNaN(this.$)) {
++            this.$ = 0;
++          }
+         }
+ 
+         break;
+ 
+       case 20:
+-        var n1 = yy.toNumber($$[$0]);
+-        this.$ = n1;
++        var err20 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
++        if (err20) {
++          this.$ = err20;
++        } else {
++          var n1 = yy.toNumber($$[$0]);
++          this.$ = n1;
++
++          if (isNaN(this.$)) {
++            this.$ = 0;
++          }
+         }
+ 
+         break;
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/parser.js b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
+index a028739..6466253 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/parser.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
+@@ -78,6 +78,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       toNumber: _number.toNumber,
+       trimEdges: _string.trimEdges,
+       invertNumber: _number.invertNumber,
++      toFormulaError: _error.toFormulaError,
+       throwError: function throwError(errorName) {
+         return _this._throwError(errorName);
+       },
+@@ -357,7 +358,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_throwError",
+     value: function _throwError(errorName) {
+       if ((0, _error.isValidStrict)(errorName)) {
+-        throw Error(errorName);
++        return (0, _error.createError)(errorName);
+       }
+ 
+       throw Error(_error.ERROR);
