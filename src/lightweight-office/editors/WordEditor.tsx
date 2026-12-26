@@ -960,13 +960,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   // Word 自管快捷键（Ctrl+=, Ctrl+-, Ctrl+0）以视口中心为焦点平稳缩放
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingRef.current || isImeComposingKeyEvent(e)) return
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
       if (hasOpenModalDialog()) return
       if (isUnrelatedPanelTarget(e.target)) return
-      const root = editorRootRef.current
-      if (isEditableFormControl(e.target) && !(root && e.target instanceof Node && root.contains(e.target))) {
-        return
-      }
+      if (isEditableFormControl(e.target)) return
       const isZoomIn = e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd'
       const isZoomOut = e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract'
       const isZoomReset = !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
