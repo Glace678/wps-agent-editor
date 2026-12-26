@@ -465,3 +465,89 @@ test('right agent sidebar collapse/expand syncs Excel live without GPU-layer fla
   expect(Math.abs(afterExpand!.canvasCssWidth - afterExpand!.containerWidth)).toBeLessThanOrEqual(2)
   expect(errors).toEqual([])
 })
+
+test('Word toolbar link button preserves aria-label and never renders undefined text', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+
+  await installDesktopMock(page, 'word')
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await page.locator('.superdoc-toolbar').waitFor()
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  const linkBtn = page.locator('.superdoc-toolbar [data-item="btn-link"]')
+  await expect(linkBtn).toBeVisible()
+
+  const auditToolbarItems = async () => page.evaluate(() => {
+    const items = Array.from(document.querySelectorAll<HTMLElement>('.superdoc-toolbar .sd-toolbar-item'))
+    const undefinedItems = items
+      .map((el) => ({
+        item: el.querySelector<HTMLElement>('[data-item]')?.getAttribute('data-item') ?? null,
+        aria: el.getAttribute('aria-label'),
+        text: (el.textContent ?? '').trim(),
+      }))
+      .filter((entry) => /undefined/i.test(entry.text) || (entry.aria !== null && /undefined/i.test(entry.aria)))
+    const linkEl = document.querySelector<HTMLElement>('.superdoc-toolbar [data-item="btn-link"]')
+      ?.closest<HTMLElement>('.sd-toolbar-item')
+    return {
+      totalItems: items.length,
+      undefinedItems,
+      linkAria: linkEl?.getAttribute('aria-label') ?? null,
+      linkText: (linkEl?.textContent ?? '').trim(),
+    }
+  })
+
+  const initialAudit = await auditToolbarItems()
+  expect(initialAudit.totalItems).toBeGreaterThan(5)
+  expect(initialAudit.undefinedItems).toEqual([])
+  expect(initialAudit.linkAria).toBeTruthy()
+  expect(initialAudit.linkText).not.toMatch(/undefined/i)
+
+  // Click into the visible document line to trigger selection sync (handlers.link / onDeactivate).
+  const firstLine = await page.evaluate(() => {
+    const line = document.querySelector<HTMLElement>('.superdoc-line')
+    if (!line) return null
+    const rect = line.getBoundingClientRect()
+    return { x: rect.left + Math.min(80, rect.width / 2), y: rect.top + rect.height / 2 }
+  })
+  expect(firstLine).not.toBeNull()
+  if (firstLine) {
+    await page.mouse.click(firstLine.x, firstLine.y)
+  }
+
+  // Open the link popover, insert a hyperlink, then move selection off and back onto it.
+  await linkBtn.click()
+  const linkInput = page.locator('.link-input-ctn input[name="link"]')
+  await expect(linkInput).toBeVisible()
+  const textInput = page.locator('.link-input-ctn input[name="text"]')
+  if (await textInput.isVisible()) {
+    await textInput.fill('Example Link')
+  }
+  await linkInput.fill('https://example.com')
+  await page.locator('.link-input-ctn .sd-submit-btn').click()
+
+  const afterLinkAudit = await auditToolbarItems()
+  expect(afterLinkAudit.undefinedItems).toEqual([])
+  expect(afterLinkAudit.linkAria).toBeTruthy()
+  expect(afterLinkAudit.linkText).not.toMatch(/undefined/i)
+
+  // Move cursor onto the hyperlink (ArrowLeft) and then off it to exercise both onActivate and onDeactivate.
+  await page.keyboard.press('ArrowLeft')
+  const onLinkAudit = await auditToolbarItems()
+  expect(onLinkAudit.undefinedItems).toEqual([])
+  expect(onLinkAudit.linkAria).toBeTruthy()
+  expect(onLinkAudit.linkText).not.toMatch(/undefined/i)
+
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.type(' plain text')
+
+  const afterDeactivateAudit = await auditToolbarItems()
+  expect(afterDeactivateAudit.undefinedItems).toEqual([])
+  expect(afterDeactivateAudit.linkAria).toBeTruthy()
+  expect(afterDeactivateAudit.linkText).not.toMatch(/undefined/i)
+  if (process.env.WAE_LINK_ARIA_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_LINK_ARIA_SCREENSHOT })
+  }
+  expect(errors).toEqual([])
+})

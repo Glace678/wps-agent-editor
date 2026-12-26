@@ -173,39 +173,46 @@ type FortuneRangeSelection = {
   column?: number[]
 }
 
-/** Convert a numeric Fortune border side back to an ExcelJS side. */
-function fortuneSideToExcel(
-  side: FortuneBorderSide | null | undefined,
-): Partial<ExcelJS.Border> | undefined {
-  if (!side) return undefined
-  const styleName = FORTUNE_BORDER_CODE_TO_EXCEL[side.style] as ExcelJS.BorderStyle | undefined
-  if (!styleName) return undefined
-  return {
-    style: styleName,
-    color: { argb: fortuneColorToArgb(side.color) ?? 'FF000000' },
-  }
+type RowBorderMap = Map<number, Map<number, MutableBorderSides>>
+
+type CachedExcelSide = {
+  key: string
+  excel: Partial<ExcelJS.Border>
 }
 
-const borderKey = (r: number, c: number): string => `${r}_${c}`
+function getOrCreateRow(map: RowBorderMap, r: number): Map<number, MutableBorderSides> {
+  let rowMap = map.get(r)
+  if (!rowMap) {
+    rowMap = new Map<number, MutableBorderSides>()
+    map.set(r, rowMap)
+  }
+  return rowMap
+}
+
+function rowBorderSides(
+  rowMap: Map<number, MutableBorderSides>,
+  c: number,
+): MutableBorderSides {
+  let sides = rowMap.get(c)
+  if (!sides) {
+    sides = {}
+    rowMap.set(c, sides)
+  }
+  return sides
+}
 
 function borderSides(
-  map: Map<string, MutableBorderSides>,
+  map: RowBorderMap,
   r: number,
   c: number,
 ): MutableBorderSides {
-  const key = borderKey(r, c)
-  let sides = map.get(key)
-  if (!sides) {
-    sides = {}
-    map.set(key, sides)
-  }
-  return sides
+  return rowBorderSides(getOrCreateRow(map, r), c)
 }
 
 /** Expand a range-form borderInfo entry into per-cell sides in `map`. */
 function materializeRangeBorder(
   entry: FortuneBorderRangeEntry,
-  map: Map<string, MutableBorderSides>,
+  map: RowBorderMap,
 ): void {
   const borderType = entry.borderType ?? 'border-all'
 
@@ -224,21 +231,34 @@ function materializeRangeBorder(
       const c2 = Math.max(columns[0], columns[1])
       if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) continue
       for (let r = r1; r <= r2; r += 1) {
+        const rowMap = map.get(r)
+        if (!rowMap) continue
         for (let c = c1; c <= c2; c += 1) {
-          map.delete(borderKey(r, c))
+          rowMap.delete(c)
         }
+        if (rowMap.size === 0) map.delete(r)
       }
       // Also strip touching outer edges from immediate neighbor cells.
-      for (let c = c1; c <= c2; c += 1) {
-        const above = map.get(borderKey(r1 - 1, c))
-        if (above) delete above.b
-        const below = map.get(borderKey(r2 + 1, c))
-        if (below) delete below.t
+      const aboveRow = map.get(r1 - 1)
+      if (aboveRow) {
+        for (let c = c1; c <= c2; c += 1) {
+          const above = aboveRow.get(c)
+          if (above) delete above.b
+        }
+      }
+      const belowRow = map.get(r2 + 1)
+      if (belowRow) {
+        for (let c = c1; c <= c2; c += 1) {
+          const below = belowRow.get(c)
+          if (below) delete below.t
+        }
       }
       for (let r = r1; r <= r2; r += 1) {
-        const left = map.get(borderKey(r, c1 - 1))
+        const rowMap = map.get(r)
+        if (!rowMap) continue
+        const left = rowMap.get(c1 - 1)
         if (left) delete left.r
-        const right = map.get(borderKey(r, c2 + 1))
+        const right = rowMap.get(c2 + 1)
         if (right) delete right.l
       }
     }
@@ -248,7 +268,8 @@ function materializeRangeBorder(
   const code = Number(entry.style)
   if (!FORTUNE_BORDER_CODE_TO_EXCEL[code]) return
   const color = normalizeRgb(entry.color) ?? '000000'
-  const side = (): FortuneBorderSide => ({ style: code, color: `#${color}` })
+  // Share one immutable side descriptor across all edges in this range entry.
+  const sharedSide: FortuneBorderSide = { style: code, color: `#${color}` }
 
   for (const selection of entry.range ?? []) {
     const rows = selection.row
@@ -262,50 +283,59 @@ function materializeRangeBorder(
     const c2 = Math.max(columns[0], columns[1])
     if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) continue
 
-    const setTop = (r: number, c: number) => { borderSides(map, r, c).t = side() }
-    const setBottom = (r: number, c: number) => { borderSides(map, r, c).b = side() }
-    const setLeft = (r: number, c: number) => { borderSides(map, r, c).l = side() }
-    const setRight = (r: number, c: number) => { borderSides(map, r, c).r = side() }
-
     const applyHorizontalInside = () => {
-      for (let c = c1; c <= c2; c += 1) {
-        for (let r = r1; r < r2; r += 1) {
-          setBottom(r, c)
-          setTop(r + 1, c)
+      for (let r = r1; r < r2; r += 1) {
+        const upperRow = getOrCreateRow(map, r)
+        const lowerRow = getOrCreateRow(map, r + 1)
+        for (let c = c1; c <= c2; c += 1) {
+          rowBorderSides(upperRow, c).b = sharedSide
+          rowBorderSides(lowerRow, c).t = sharedSide
         }
       }
     }
     const applyVerticalInside = () => {
       for (let r = r1; r <= r2; r += 1) {
+        const rowMap = getOrCreateRow(map, r)
         for (let c = c1; c < c2; c += 1) {
-          setRight(r, c)
-          setLeft(r, c + 1)
+          rowBorderSides(rowMap, c).r = sharedSide
+          rowBorderSides(rowMap, c + 1).l = sharedSide
         }
       }
     }
     const applyOuter = () => {
+      const topRow = getOrCreateRow(map, r1)
+      const bottomRow = r2 === r1 ? topRow : getOrCreateRow(map, r2)
       for (let c = c1; c <= c2; c += 1) {
-        setTop(r1, c)
-        setBottom(r2, c)
+        rowBorderSides(topRow, c).t = sharedSide
+        rowBorderSides(bottomRow, c).b = sharedSide
       }
       for (let r = r1; r <= r2; r += 1) {
-        setLeft(r, c1)
-        setRight(r, c2)
+        const rowMap = getOrCreateRow(map, r)
+        rowBorderSides(rowMap, c1).l = sharedSide
+        rowBorderSides(rowMap, c2).r = sharedSide
       }
     }
 
     switch (borderType) {
-      case 'border-top':
-        for (let c = c1; c <= c2; c += 1) setTop(r1, c)
+      case 'border-top': {
+        const topRow = getOrCreateRow(map, r1)
+        for (let c = c1; c <= c2; c += 1) rowBorderSides(topRow, c).t = sharedSide
         break
-      case 'border-bottom':
-        for (let c = c1; c <= c2; c += 1) setBottom(r2, c)
+      }
+      case 'border-bottom': {
+        const bottomRow = getOrCreateRow(map, r2)
+        for (let c = c1; c <= c2; c += 1) rowBorderSides(bottomRow, c).b = sharedSide
         break
+      }
       case 'border-left':
-        for (let r = r1; r <= r2; r += 1) setLeft(r, c1)
+        for (let r = r1; r <= r2; r += 1) {
+          rowBorderSides(getOrCreateRow(map, r), c1).l = sharedSide
+        }
         break
       case 'border-right':
-        for (let r = r1; r <= r2; r += 1) setRight(r, c2)
+        for (let r = r1; r <= r2; r += 1) {
+          rowBorderSides(getOrCreateRow(map, r), c2).r = sharedSide
+        }
         break
       case 'border-outside':
         applyOuter()
@@ -321,9 +351,16 @@ function materializeRangeBorder(
         applyVerticalInside()
         break
       case 'border-all':
-        applyOuter()
-        applyHorizontalInside()
-        applyVerticalInside()
+        for (let r = r1; r <= r2; r += 1) {
+          const rowMap = getOrCreateRow(map, r)
+          for (let c = c1; c <= c2; c += 1) {
+            const sides = rowBorderSides(rowMap, c)
+            sides.t = sharedSide
+            sides.b = sharedSide
+            sides.l = sharedSide
+            sides.r = sharedSide
+          }
+        }
         break
       default:
         // Diagonal/unknown types are not expanded into box borders.
@@ -337,7 +374,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
   const borderInfo = sheet.config?.borderInfo
   if (!borderInfo || borderInfo.length === 0) return
 
-  const map = new Map<string, MutableBorderSides>()
+  const map: RowBorderMap = new Map()
   for (const entry of borderInfo) {
     if (!entry || typeof entry !== 'object') continue
     if ((entry as { rangeType?: string }).rangeType === 'cell') {
@@ -357,17 +394,136 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     }
   }
 
-  for (const [key, sides] of map) {
-    const [rText, cText] = key.split('_')
-    const r = Number(rText)
-    const c = Number(cText)
-    if (!validCellCoord(r, c)) continue
-    const top = fortuneSideToExcel(sides.t)
-    const left = fortuneSideToExcel(sides.l)
-    const bottom = fortuneSideToExcel(sides.b)
-    const right = fortuneSideToExcel(sides.r)
-    if (!top && !left && !bottom && !right) continue
-    const excelCell = worksheet.getCell(r + 1, c + 1)
-    excelCell.border = { top, left, bottom, right }
+  type CachedCompositeBorder = {
+    border: Partial<ExcelJS.Borders>
+    borderOnlyByType: Map<ExcelJS.ValueType, Partial<ExcelJS.Style>>
+    styledByExisting: WeakMap<object, Map<ExcelJS.ValueType, Partial<ExcelJS.Style>>>
+  }
+
+  const sideByRef = new Map<FortuneBorderSide, CachedExcelSide | null>()
+  const sideByKey = new Map<string, CachedExcelSide>()
+  const compositeCache = new Map<string, CachedCompositeBorder>()
+
+  const toCachedExcelSide = (
+    side: FortuneBorderSide | null | undefined,
+  ): CachedExcelSide | undefined => {
+    if (!side) return undefined
+    const cachedByRef = sideByRef.get(side)
+    if (cachedByRef !== undefined) return cachedByRef ?? undefined
+    const styleName = FORTUNE_BORDER_CODE_TO_EXCEL[side.style] as ExcelJS.BorderStyle | undefined
+    if (!styleName) {
+      sideByRef.set(side, null)
+      return undefined
+    }
+    const argb = fortuneColorToArgb(side.color) ?? 'FF000000'
+    const key = `${styleName}:${argb}`
+    let entry = sideByKey.get(key)
+    if (!entry) {
+      entry = {
+        key,
+        excel: {
+          style: styleName,
+          color: { argb },
+        },
+      }
+      sideByKey.set(key, entry)
+    }
+    sideByRef.set(side, entry)
+    return entry
+  }
+
+  let lastT: FortuneBorderSide | undefined
+  let lastL: FortuneBorderSide | undefined
+  let lastB: FortuneBorderSide | undefined
+  let lastR: FortuneBorderSide | undefined
+  let lastComposite: CachedCompositeBorder | null | undefined
+
+  for (const [r, rowMap] of map) {
+    if (rowMap.size === 0 || !validCellCoord(r, 0)) continue
+    let row: ExcelJS.Row | undefined
+    for (const [c, sides] of rowMap) {
+      if (!validCellCoord(r, c)) continue
+      let composite: CachedCompositeBorder | null
+      if (
+        lastComposite !== undefined
+        && sides.t === lastT
+        && sides.l === lastL
+        && sides.b === lastB
+        && sides.r === lastR
+      ) {
+        composite = lastComposite
+      } else {
+        const topEntry = toCachedExcelSide(sides.t)
+        const leftEntry = toCachedExcelSide(sides.l)
+        const bottomEntry = toCachedExcelSide(sides.b)
+        const rightEntry = toCachedExcelSide(sides.r)
+        if (!topEntry && !leftEntry && !bottomEntry && !rightEntry) {
+          composite = null
+        } else {
+          const compositeKey = `${topEntry?.key ?? ''}|${leftEntry?.key ?? ''}|${bottomEntry?.key ?? ''}|${rightEntry?.key ?? ''}`
+          let cached = compositeCache.get(compositeKey)
+          if (!cached) {
+            const border: Partial<ExcelJS.Borders> = {}
+            if (topEntry) border.top = topEntry.excel
+            if (leftEntry) border.left = leftEntry.excel
+            if (bottomEntry) border.bottom = bottomEntry.excel
+            if (rightEntry) border.right = rightEntry.excel
+            cached = {
+              border,
+              borderOnlyByType: new Map(),
+              styledByExisting: new WeakMap(),
+            }
+            compositeCache.set(compositeKey, cached)
+          }
+          composite = cached
+        }
+        lastT = sides.t
+        lastL = sides.l
+        lastB = sides.b
+        lastR = sides.r
+        lastComposite = composite
+      }
+      if (!composite) continue
+
+      const { border, borderOnlyByType, styledByExisting } = composite
+      if (!row) row = worksheet.getRow(r + 1)
+      const excelCell = row.getCell(c + 1)
+      const existingStyle = excelCell.style
+      const hasOtherStyle = existingStyle !== undefined
+        && (existingStyle.font !== undefined
+          || existingStyle.fill !== undefined
+          || existingStyle.alignment !== undefined
+          || existingStyle.numFmt !== undefined
+          || existingStyle.protection !== undefined)
+      const cellType = excelCell.type
+
+      if (!hasOtherStyle) {
+        // Share an immutable border-only style object per (border, cellType)
+        // so ExcelJS StylesXform.weakMap hits in O(1) during serialization,
+        // while also detaching merged slave cells from master.style.
+        let sharedStyle = borderOnlyByType.get(cellType)
+        if (!sharedStyle) {
+          sharedStyle = { border }
+          borderOnlyByType.set(cellType, sharedStyle)
+        }
+        excelCell.style = sharedStyle
+      } else {
+        // Copy-on-write per (existingStyle, border, cellType) so attaching a
+        // border never mutates a workbook-shared style object (or a merged
+        // master/slave style) while still sharing identical styled+bordered
+        // combinations in O(1) for ExcelJS StylesXform.
+        let byType = styledByExisting.get(existingStyle)
+        if (!byType) {
+          byType = new Map()
+          styledByExisting.set(existingStyle, byType)
+        }
+        let combinedStyle = byType.get(cellType)
+        if (!combinedStyle) {
+          combinedStyle = { ...existingStyle, border }
+          byType.set(cellType, combinedStyle)
+        }
+        excelCell.style = combinedStyle
+      }
+    }
   }
 }

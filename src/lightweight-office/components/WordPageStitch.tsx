@@ -17,6 +17,24 @@ export interface PresentationEditorLike {
     zoom?: number
     virtualization?: VirtualizationOptionsLike
   } | null | undefined
+  scrollToPosition?: (
+    pos: number,
+    options?: {
+      behavior?: ScrollBehavior
+      block?: ScrollLogicalPosition
+      ifNeeded?: boolean
+      suppressSelectionSyncScroll?: boolean
+    },
+  ) => boolean
+  scrollToPositionAsync?: (
+    pos: number,
+    options?: {
+      behavior?: ScrollBehavior
+      block?: ScrollLogicalPosition
+      ifNeeded?: boolean
+      suppressSelectionSyncScroll?: boolean
+    },
+  ) => Promise<boolean>
   on?: (event: string, handler: () => void) => unknown
   off?: (event: string, handler: () => void) => unknown
 }
@@ -53,7 +71,84 @@ const MIN_GAP_PX = 6
 /** 拼接后接缝命中带高度（以接缝为中心） */
 const SEAM_BAND_PX = 8
 /** 拼接切换后等待引擎异步重排的最大帧数（rAF 轮询滚动锚定） */
-const SETTLE_FRAMES = 60
+export const SETTLE_FRAMES = 60
+/** 滚动位置实际位移小于此阈值时视为触顶/触底夹紧（兼容高分屏子像素取整） */
+const SCROLL_CLAMP_EPSILON_PX = 0.5
+
+export interface ScrollAnchorSettleOptions {
+  host: HTMLElement
+  scrollEl: HTMLElement
+  upperIndex: number
+  anchorDelta: number
+  scheduleRefresh: () => void
+  rafHandleRef: { current: number | null }
+  maxFrames?: number
+}
+
+/**
+ * 拼接/拆分切换后通过 rAF 轮询校正锚定页相对滚动容器的垂直偏移。
+ * 每帧推进 attempts 以确保始终受 maxFrames 上限约束；若 scrollTop 写入后
+ * 实际位移小于 0.5px（已触顶/触底夹紧），则立即结束轮询避免空转。
+ */
+export function startScrollAnchorSettle({
+  host,
+  scrollEl,
+  upperIndex,
+  anchorDelta,
+  scheduleRefresh,
+  rafHandleRef,
+  maxFrames = SETTLE_FRAMES,
+}: ScrollAnchorSettleOptions): void {
+  let attempts = 0
+  const settle = () => {
+    if (!host.isConnected) {
+      rafHandleRef.current = null
+      return
+    }
+    attempts += 1
+    const el = host.querySelector<HTMLElement>(`.superdoc-page[data-page-index="${upperIndex}"]`)
+    if (el) {
+      const delta = el.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
+      const drift = delta - anchorDelta
+      if (Math.abs(drift) > 1) {
+        const prevTop = scrollEl.scrollTop
+        scrollEl.scrollTop += drift
+        scheduleRefresh()
+        if (Math.abs(scrollEl.scrollTop - prevTop) < SCROLL_CLAMP_EPSILON_PX) {
+          rafHandleRef.current = null
+          return
+        }
+      }
+    }
+    if (attempts < maxFrames) {
+      rafHandleRef.current = requestAnimationFrame(settle)
+    } else {
+      rafHandleRef.current = null
+    }
+  }
+  rafHandleRef.current = requestAnimationFrame(settle)
+}
+const PAGE_OR_HOST_SELECTOR = '.superdoc-page, .presentation-editor__pages'
+
+function nodeContainsPageOrHost(node: Node): boolean {
+  if (!(node instanceof Element)) return false
+  if (node.matches(PAGE_OR_HOST_SELECTOR)) return true
+  return node.childElementCount > 0 && node.querySelector(PAGE_OR_HOST_SELECTOR) !== null
+}
+
+function mutationAffectsPages(mutations: MutationRecord[], overlay: HTMLElement): boolean {
+  for (const m of mutations) {
+    if (m.type !== 'childList') continue
+    if (m.target instanceof Node && overlay.contains(m.target)) continue
+    for (const node of m.addedNodes) {
+      if (nodeContainsPageOrHost(node)) return true
+    }
+    for (const node of m.removedNodes) {
+      if (nodeContainsPageOrHost(node)) return true
+    }
+  }
+  return false
+}
 
 /** 仿 Word「隐藏空白」光标：两枚箭头指向中线（拼接）/背离中线（拆分），白描边保证深浅背景均可见 */
 function makeCursor(paths: string): string {
@@ -155,13 +250,22 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
     const { clipEl } = resolveHostBoxes(host, container)
     const viewRect = (clipEl ?? host).getBoundingClientRect()
     const next: Band[] = []
+    const pageRects = new Map<HTMLElement, DOMRect>()
+    const getPageRect = (el: HTMLElement): DOMRect => {
+      let rect = pageRects.get(el)
+      if (!rect) {
+        rect = el.getBoundingClientRect()
+        pageRects.set(el, rect)
+      }
+      return rect
+    }
     for (let i = 0; i + 1 < pages.length; i++) {
       const a = pages[i]
       const b = pages[i + 1]
       // 虚拟化 pinned 页与窗口页之间隔着占位 spacer，不是真实相邻间隙
       if (b.index !== a.index + 1) continue
-      const ra = a.el.getBoundingClientRect()
-      const rb = b.el.getBoundingClientRect()
+      const ra = getPageRect(a.el)
+      const rb = getPageRect(b.el)
       const gap = rb.top - ra.bottom
       let bandTop: number
       let bandHeight: number
@@ -263,31 +367,65 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
         attributeFilter: ['data-panel-resizing'],
       })
     }
+    const observedPages = new Set<HTMLElement>()
+    let observedHost: HTMLElement | null = null
     const ro = new ResizeObserver(scheduleRefresh)
     ro.observe(container)
+
+    const syncObservedPages = () => {
+      const host = container.querySelector<HTMLElement>('.presentation-editor__pages')
+      if (host !== observedHost) {
+        if (observedHost) ro.unobserve(observedHost)
+        observedHost = host
+        if (observedHost) ro.observe(observedHost)
+      }
+      const currentPages = host
+        ? Array.from(host.querySelectorAll<HTMLElement>('.superdoc-page'))
+        : []
+      const nextSet = new Set(currentPages)
+      for (const page of observedPages) {
+        if (!nextSet.has(page)) {
+          ro.unobserve(page)
+          observedPages.delete(page)
+        }
+      }
+      for (const page of currentPages) {
+        if (!observedPages.has(page)) {
+          ro.observe(page)
+          observedPages.add(page)
+        }
+      }
+    }
+    syncObservedPages()
+
     // scroll 不冒泡但可捕获：在容器上捕获内部 .superdoc__sub-document 的滚动
     container.addEventListener('scroll', scheduleRefresh, { capture: true, passive: true })
     window.addEventListener('resize', scheduleRefresh)
-    // 虚拟化随滚动增删页、编辑时 painter 补写样式，DOM 观察兜底所有重绘时机
+    // 仅观察页面或页面宿主节点的增删，避免光标/选区样式变化与输入文本编辑触发全页几何重算；
+    // 页面高度变化交由 ResizeObserver 捕获并在单次 rAF 内合并读取。
     const mo = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.target instanceof Node && overlay.contains(m.target)) continue
-        scheduleRefresh()
-        return
-      }
+      if (!mutationAffectsPages(mutations, overlay)) return
+      syncObservedPages()
+      scheduleRefresh()
     })
-    mo.observe(container, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+    mo.observe(container, { childList: true, subtree: true })
+    const handleLayoutUpdate = () => {
+      syncObservedPages()
+      scheduleRefresh()
+    }
     const presentation = superdoc ? resolvePresentationEditor(superdoc) : null
-    presentation?.on?.('zoomChange', scheduleRefresh)
-    presentation?.on?.('paginationUpdate', scheduleRefresh)
+    presentation?.on?.('zoomChange', handleLayoutUpdate)
+    presentation?.on?.('paginationUpdate', handleLayoutUpdate)
     return () => {
       ro.disconnect()
+      observedPages.clear()
+      observedHost = null
       mo.disconnect()
       panelResizeObserver?.disconnect()
       container.removeEventListener('scroll', scheduleRefresh, { capture: true })
       window.removeEventListener('resize', scheduleRefresh)
-      presentation?.off?.('zoomChange', scheduleRefresh)
-      presentation?.off?.('paginationUpdate', scheduleRefresh)
+      presentation?.off?.('zoomChange', handleLayoutUpdate)
+      presentation?.off?.('paginationUpdate', handleLayoutUpdate)
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current)
         rafRef.current = null
@@ -360,30 +498,18 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
       }
 
       setStitched(goStitch)
+      scheduleRefresh()
       showHint(t(goStitch ? 'wordLayout.whiteSpaceHidden' : 'wordLayout.whiteSpaceShown'))
 
       if (anchorDelta != null && scrollEl && host) {
-        let attempts = 0
-        const settle = () => {
-          if (!host.isConnected) {
-            settleRafRef.current = null
-            return
-          }
-          const el = host.querySelector<HTMLElement>(`.superdoc-page[data-page-index="${upperIndex}"]`)
-          if (el) {
-            const delta = el.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
-            const drift = delta - anchorDelta
-            if (Math.abs(drift) > 1) {
-              scrollEl.scrollTop += drift
-              scheduleRefresh()
-              settleRafRef.current = requestAnimationFrame(settle)
-              return
-            }
-          }
-          if (++attempts < SETTLE_FRAMES) settleRafRef.current = requestAnimationFrame(settle)
-          else settleRafRef.current = null
-        }
-        settleRafRef.current = requestAnimationFrame(settle)
+        startScrollAnchorSettle({
+          host,
+          scrollEl,
+          upperIndex,
+          anchorDelta,
+          scheduleRefresh,
+          rafHandleRef: settleRafRef,
+        })
       }
     },
     [superdoc, showHint, t, scheduleRefresh],

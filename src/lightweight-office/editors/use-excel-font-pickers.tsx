@@ -9,7 +9,7 @@ import { EXCEL_FONT_SIZE_LABEL_RE } from '../utils/excel-picker-labels'
 import { EXCEL_FONT_SIZE_MAX, EXCEL_FONT_SIZE_MIN, getExcelPickerCopyForPicker } from '../utils/excel-picker-copy'
 import { getExcelToolbarPickerKindForPicker } from '../utils/excel-picker-kind'
 import { collectSystemFontDisplayNames, fitExcelToolbarPickerWidth, orderExcelFontPickerOptions } from '../utils/excel-picker-width'
-import { getExcelCellFromSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
+import { getExcelSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
 import { CHINESE_FONT_SIZES, EXCEL_NUMERIC_FONT_SIZES, parseChineseOrNumericFontSize } from '../utils/chinese-font-sizes'
 
 function normalizeExcelPickerSearchText(value: string) {
@@ -55,14 +55,17 @@ export function useExcelFontPickers({
       value: string | number,
       selection: NonNullable<ReturnType<WorkbookInstance['getSelection']>>,
     ) => {
+      const sheetData = getExcelSheet(api)?.data
       const calls: Parameters<WorkbookInstance['batchCallApis']>[0] = [{
         name: 'setCellFormatByRange',
         args: [attribute, value, selection],
       }]
       for (const range of selection) {
         for (let row = range.row[0]; row <= range.row[1]; row += 1) {
+          const rowData = sheetData?.[row]
+          if (!rowData) continue
           for (let column = range.column[0]; column <= range.column[1]; column += 1) {
-            const ct = getExcelCellFromSheet(api, row, column)?.ct
+            const ct = rowData[column]?.ct
             if (ct?.t !== 'inlineStr' || !Array.isArray(ct.s)) continue
             calls.push({
               name: 'setCellFormat',
@@ -82,6 +85,8 @@ export function useExcelFontPickers({
     }
 
     const mountedColorPickers = new Set<HTMLElement>()
+    const decoratedPopupCleanups = new Map<HTMLElement, () => void>()
+    let activeInlineEditCleanup: (() => void) | null = null
 
     const decoratePicker = (popup: HTMLElement) => {
       if (popup.dataset.excelPickerSearchReady === 'true') return
@@ -98,6 +103,9 @@ export function useExcelFontPickers({
 
       popup.dataset.excelPickerSearchReady = 'true'
       popup.dataset.excelPickerKind = kind
+      const controller = new AbortController()
+      const { signal } = controller
+      let focusFrame: number | null = null
 
       if (kind === 'font-size') {
         // Font size dropdown: WPS-style Chinese typography sizes (初号–八号) followed by numeric pt sizes.
@@ -211,10 +219,11 @@ export function useExcelFontPickers({
             closePicker()
             shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
           }
-        })
+        }, { signal })
 
         const activeOption = options[activeIndex]
-        requestAnimationFrame(() => {
+        focusFrame = requestAnimationFrame(() => {
+          focusFrame = null
           if (!popup.isConnected) return
           if (activeOption) {
             activeOption.scrollIntoView({ block: 'nearest' })
@@ -222,6 +231,19 @@ export function useExcelFontPickers({
           } else {
             popup.focus({ preventScroll: true })
           }
+        })
+
+        decoratedPopupCleanups.set(popup, () => {
+          controller.abort()
+          if (focusFrame !== null) {
+            cancelAnimationFrame(focusFrame)
+            focusFrame = null
+          }
+          for (const option of options) {
+            option.onclick = null
+          }
+          delete popup.dataset.excelPickerSearchReady
+          delete popup.dataset.excelPickerKind
         })
         return
       }
@@ -406,12 +428,12 @@ export function useExcelFontPickers({
       input.addEventListener('input', (event) => {
         event.stopPropagation()
         filterOptions(true)
-      })
-      input.addEventListener('change', (event) => event.stopPropagation())
-      input.addEventListener('beforeinput', (event) => event.stopPropagation())
-      input.addEventListener('compositionstart', (event) => event.stopPropagation())
-      input.addEventListener('compositionupdate', (event) => event.stopPropagation())
-      input.addEventListener('compositionend', (event) => event.stopPropagation())
+      }, { signal })
+      input.addEventListener('change', (event) => event.stopPropagation(), { signal })
+      input.addEventListener('beforeinput', (event) => event.stopPropagation(), { signal })
+      input.addEventListener('compositionstart', (event) => event.stopPropagation(), { signal })
+      input.addEventListener('compositionupdate', (event) => event.stopPropagation(), { signal })
+      input.addEventListener('compositionend', (event) => event.stopPropagation(), { signal })
       input.addEventListener('keydown', (event) => {
         // Fortune's worksheet keyboard handler is attached above this popup.
         // Keep normal typing inside the editable picker instead of letting the
@@ -443,13 +465,26 @@ export function useExcelFontPickers({
           event.preventDefault()
           closePicker()
         }
-      })
-      input.addEventListener('keyup', (event) => event.stopPropagation())
-      input.addEventListener('keypress', (event) => event.stopPropagation())
+      }, { signal })
+      input.addEventListener('keyup', (event) => event.stopPropagation(), { signal })
+      input.addEventListener('keypress', (event) => event.stopPropagation(), { signal })
 
       filterOptions(true)
-      requestAnimationFrame(() => {
+      focusFrame = requestAnimationFrame(() => {
+        focusFrame = null
         if (popup.isConnected) input.focus({ preventScroll: true })
+      })
+
+      decoratedPopupCleanups.set(popup, () => {
+        controller.abort()
+        if (focusFrame !== null) {
+          cancelAnimationFrame(focusFrame)
+          focusFrame = null
+        }
+        searchHeader.remove()
+        empty.remove()
+        delete popup.dataset.excelPickerSearchReady
+        delete popup.dataset.excelPickerKind
       })
     }
 
@@ -528,7 +563,13 @@ export function useExcelFontPickers({
         cleanup()
       }
 
+      let inlineFocusFrame: number | null = null
       const cleanup = () => {
+        if (activeInlineEditCleanup === cleanup) activeInlineEditCleanup = null
+        if (inlineFocusFrame !== null) {
+          cancelAnimationFrame(inlineFocusFrame)
+          inlineFocusFrame = null
+        }
         if (input) {
           input.style.display = 'none'
           input.removeEventListener('keydown', onKeyDown)
@@ -541,6 +582,8 @@ export function useExcelFontPickers({
         delete button.dataset.excelFontSizeEditing
         if (combo) delete combo.dataset.excelFontSizeEditing
       }
+      activeInlineEditCleanup?.()
+      activeInlineEditCleanup = cleanup
 
       const onKeyDown = (e: KeyboardEvent) => {
         e.stopPropagation()
@@ -573,7 +616,8 @@ export function useExcelFontPickers({
       input.addEventListener('blur', onBlur)
       input.addEventListener('input', onInput)
 
-      requestAnimationFrame(() => {
+      inlineFocusFrame = requestAnimationFrame(() => {
+        inlineFocusFrame = null
         if (input && input.isConnected) {
           input.focus({ preventScroll: true })
           input.select()
@@ -636,6 +680,12 @@ export function useExcelFontPickers({
     }
 
     const decorateOpenPickers = () => {
+      for (const [popup, cleanup] of Array.from(decoratedPopupCleanups)) {
+        if (!popup.isConnected || !shell.contains(popup)) {
+          cleanup()
+          decoratedPopupCleanups.delete(popup)
+        }
+      }
       for (const tracked of Array.from(mountedColorPickers)) {
         if (!tracked.isConnected || !shell.contains(tracked)) {
           unmountExcelCircularColorPicker(tracked)
@@ -697,7 +747,10 @@ export function useExcelFontPickers({
           }
         }
         for (const removed of record.removedNodes) {
-          if (mountedColorPickers.size > 0 && isPickerRelevantNode(removed)) {
+          if (
+            (mountedColorPickers.size > 0 || decoratedPopupCleanups.size > 0)
+            && isPickerRelevantNode(removed)
+          ) {
             schedulePickerDecoration()
             return
           }
@@ -718,6 +771,12 @@ export function useExcelFontPickers({
       shell.removeEventListener('click', handleColorButtonClick, true)
       shell.removeEventListener('click', handleToolbarComboClick, true)
       if (decorationTimer !== null) window.clearTimeout(decorationTimer)
+      activeInlineEditCleanup?.()
+      activeInlineEditCleanup = null
+      for (const cleanup of decoratedPopupCleanups.values()) {
+        cleanup()
+      }
+      decoratedPopupCleanups.clear()
       for (const tracked of mountedColorPickers) {
         unmountExcelCircularColorPicker(tracked)
       }

@@ -37,9 +37,11 @@ const VISUAL_ORDER = [
   'undo',
   'redo',
   'search',
+  'zoom',
+  'documentMode',
+  'addComment',
   'acceptTrackedChangeBySelection',
   'rejectTrackedChangeOnSelection',
-  'zoom',
   'fontFamily',
   'fontSize',
   'bold',
@@ -66,6 +68,8 @@ const VISUAL_ORDER = [
 
 /** 首次出现前的兜底值；出现后会被当前主题下的 DOM 实测宽度替代。 */
 const FALLBACK_ITEM_WIDTHS: Record<string, number> = {
+  documentMode: 92,
+  addComment: 34,
   zoom: 56,
   fontFamily: 160,
   // Keep the first pass aligned with the compact Word CSS before the browser
@@ -119,6 +123,14 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     return container.querySelector<HTMLElement>('.superdoc-toolbar')
   }
 
+  const readWrapperItemName = (wrapper: HTMLElement): string => {
+    const marker = wrapper.querySelector<HTMLElement>("[data-item^='btn-']")
+    const markerName = marker?.dataset.item
+    if (markerName?.startsWith('btn-')) return markerName.slice(4)
+    if (wrapper.querySelector('.sd-toolbar-item--doc-mode')) return 'documentMode'
+    return ''
+  }
+
   const measureRenderedToolbar = () => {
     const row = toolbarRow()
     if (!row) return
@@ -133,12 +145,11 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     if (measuredOverflowSlot > 0) overflowSlotWidth = measuredOverflowSlot
 
     for (const wrapper of row.querySelectorAll<HTMLElement>('.sd-toolbar-item-ctn')) {
-      const marker = wrapper.querySelector<HTMLElement>("[data-item^='btn-']")
-      const markerName = marker?.dataset.item
+      const name = readWrapperItemName(wrapper)
       const cs = getComputedStyle(wrapper)
       const width = wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
-      if (markerName?.startsWith('btn-') && width > 0) {
-        measuredItemWidths.set(markerName.slice(4), width)
+      if (name && width > 0) {
+        measuredItemWidths.set(name, width)
       }
     }
   }
@@ -197,8 +208,7 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     const uncountedSideWidth = Array.from(toolbarRow()?.querySelectorAll<HTMLElement>(
       ":scope > [data-toolbar-position='left'] .sd-toolbar-item-ctn, :scope > [data-toolbar-position='right'] .sd-toolbar-item-ctn",
     ) ?? []).reduce((sum, wrapper) => {
-      const marker = wrapper.querySelector<HTMLElement>("[data-item^='btn-']")
-      const name = marker?.dataset.item?.slice(4) ?? ''
+      const name = readWrapperItemName(wrapper)
       if (name && orderedNames.has(name)) return sum
       const cs = getComputedStyle(wrapper)
       return sum + wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)

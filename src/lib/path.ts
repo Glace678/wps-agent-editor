@@ -41,9 +41,15 @@ export function extensionOf(path: string): string {
   return name.slice(dot + 1).toLowerCase()
 }
 
-/** Backslashes → forward slashes; repeated separators collapsed to one. */
+/**
+ * Backslashes → forward slashes; repeated interior separators collapsed to one.
+ * Leading UNC prefixes (`\\host` or `//host`) keep their leading `//` so UNC
+ * share paths never collide with POSIX root paths.
+ */
 export function normalizePath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]/.test(path)
+  const normalized = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  return isUnc ? `/${normalized}` : normalized
 }
 
 /**

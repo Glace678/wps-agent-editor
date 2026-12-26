@@ -13,7 +13,8 @@ export type PdfWorkerWarning = 'waiting' | 'fatal' | null
 
 interface DocumentView {
   language: LanguageCode
-  reset: () => void
+  saveView?: (filePath: string) => void
+  reset: (filePath: string) => void
   release: () => void
   ready: (result: PdfOpenResult, stat: FileStatInfo) => void
   failed: (message: string, code?: string) => void
@@ -26,9 +27,19 @@ interface DocumentView {
 async function readPdf(
   filePath: string, client: MuPdfWorkerClient, current: () => boolean, language: () => LanguageCode,
 ) {
-  const [bytes, stat] = await Promise.all([readFileBytes(filePath), desktopApi.files.stat(filePath)])
-  if (!current()) return null
-  let result = await client.open(standaloneBuffer(bytes))
+  let [bytes, stat]: [Uint8Array | null, FileStatInfo] = await Promise.all([
+    readFileBytes(filePath, { clone: true }),
+    desktopApi.files.stat(filePath),
+  ])
+  if (!current() || !bytes) {
+    bytes = null
+    return null
+  }
+  const openBuffer = standaloneBuffer(bytes, { allowTransfer: true })
+  // Drop local Uint8Array reference before transferring to the worker and
+  // before any synchronous password prompt loop.
+  bytes = null
+  let result = await client.open(openBuffer)
   let retry = false
   while (current() && result.needsPassword) {
     const password = window.prompt(pdfMessage(language(), retry ? 'passwordRetry' : 'encryptedPrompt'))
@@ -57,7 +68,7 @@ export function usePdfDocumentSession(
     const current = () => active && clientRef.current === client
     if (recovery.current.path !== filePath) recovery.current = { path: filePath, attempts: 0 }
     documentBridge.clear()
-    latest.current.reset()
+    latest.current.reset(filePath)
 
     const stopLate = client.onLateMutation(({ result, type }) => {
       if (!current()) return
@@ -93,6 +104,7 @@ export function usePdfDocumentSession(
 
     return () => {
       active = false
+      latest.current.saveView?.(filePath)
       stopLate()
       stopRecovered()
       stopDegraded()

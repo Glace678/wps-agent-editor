@@ -1,8 +1,10 @@
 ﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
   AppApi,
   DesktopApi,
+  DesktopChannel,
   DesktopPlatform,
   DocumentsApi,
   FileClipboardResult,
@@ -19,19 +21,22 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveDocumentResult,
   SystemFontFace,
+  TerminalEvent,
 } from '@/types/desktop-api'
 import type { AgentConfig } from '@/types/agent'
-import type {
-  CustomProviderConnectionTestResult,
-} from '@/types/provider'
 import type {
   CodexImportResult,
   ConversationRecord,
   ConversationSummary,
+  CustomProviderTestInput,
+  CustomProviderTestResult,
   PresentationEditMetadata,
   PresentationEditResponseMetadata,
+  TerminalStartResult,
 } from '@/types/generated'
+import { notifyFileMutated } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -176,6 +181,23 @@ function successResult(value: unknown): { success: boolean } {
   return { success: value === true }
 }
 
+function invokeSafely<T>(
+  label: string,
+  handler: (payload: T) => unknown,
+  payload: T,
+): void {
+  try {
+    const result = handler(payload)
+    if (result !== undefined && result !== null && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        console.error(label, AppError.from(error))
+      })
+    }
+  } catch (error: unknown) {
+    console.error(label, AppError.from(error))
+  }
+}
+
 /**
  * Build a streaming channel that forwards only events matching `predicate`
  * (review R3). The chat / runTask / debugStart / terminalStart channel blocks
@@ -184,11 +206,38 @@ function successResult(value: unknown): { success: boolean } {
  */
 function filteredChannel<T>(
   predicate: (event: unknown) => boolean,
-  onEvent: (event: T) => void,
-) {
+  onEvent: (event: T) => unknown,
+  label = 'channel',
+): DesktopChannel<T> {
   return desktopTransport.channel<T>((event: unknown) => {
-    if (predicate(event)) onEvent(event as T)
+    let matched = false
+    try {
+      matched = predicate(event)
+    } catch (error: unknown) {
+      console.error(`[desktop-channel] ${label} predicate failed`, AppError.from(error))
+      return
+    }
+    if (!matched) return
+    invokeSafely(`[desktop-channel] ${label} handler failed`, onEvent, event as T)
   })
+}
+
+const activeDebugChannels = new Map<string, DesktopChannel<RoutedDebugEvent>>()
+const activeTerminalChannels = new Map<string, DesktopChannel<TerminalEvent>>()
+
+function detachTrackedChannel<T>(
+  registry: Map<string, DesktopChannel<T>>,
+  sessionId: string,
+  expectedChannel?: DesktopChannel<T>,
+): void {
+  if (expectedChannel) {
+    expectedChannel.onmessage = null
+  }
+  const current = registry.get(sessionId)
+  if (!current) return
+  if (expectedChannel && current !== expectedChannel) return
+  current.onmessage = null
+  registry.delete(sessionId)
 }
 
 /** Minimal guard for the { summary, messages } conversation record shape. */
@@ -315,15 +364,25 @@ const files: FilesApi = {
       DESKTOP_COMMANDS.files.rename,
       { ...accessArgs(filePath), newName },
     )
-    if (result.success) forgetFileGrant(filePath)
-    return fileMutationResult(result, 'files.rename')
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
+    const normalized = fileMutationResult(result, 'files.rename')
+    if (normalized.success && normalized.path && normalized.path !== filePath) {
+      notifyFileMutated(normalized.path)
+    }
+    return normalized
   },
   async delete(filePath) {
     const result = await invokeDesktop<FileMutationResult>(
       DESKTOP_COMMANDS.files.delete,
       accessArgs(filePath),
     )
-    if (result.success) forgetFileGrant(filePath)
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
     return fileMutationResult(result, 'files.delete')
   },
   async showInFolder(filePath) {
@@ -379,6 +438,9 @@ const files: FilesApi = {
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
+    }
+    if (value.success) {
+      notifyFileMutated(filePath)
     }
     return value as unknown as FileRevealResult
   },
@@ -446,7 +508,33 @@ function preparedPresentation(
   }
 }
 
-async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]) {
+type SaveHistoryWarningListener = (warning: string | null) => void
+const saveHistoryWarningListeners = new Set<SaveHistoryWarningListener>()
+
+export function subscribeSaveHistoryWarning(listener: SaveHistoryWarningListener): () => void {
+  saveHistoryWarningListeners.add(listener)
+  return () => {
+    saveHistoryWarningListeners.delete(listener)
+  }
+}
+
+function reportSaveHistoryWarning(warning: string | null): void {
+  for (const listener of saveHistoryWarningListeners) {
+    try {
+      listener(warning)
+    } catch (error) {
+      console.warn('[documents] Save warning listener threw:', error)
+    }
+  }
+}
+
+function extractHistoryWarning(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.historyWarning !== 'string') return undefined
+  const trimmed = value.historyWarning.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]): Promise<SaveDocumentResult> {
   const bytes = toUint8Array(data)
   const grantId = getFileGrantId(filePath)
   if (!grantId) {
@@ -457,8 +545,16 @@ async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveB
     })
   }
   const headers: Record<string, string> = { 'x-wae-grant-id': grantId }
-  await desktopTransport.invoke<void>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
-  return { success: true }
+  const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
+  if (value !== null && value !== undefined) {
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.saveBinary returned invalid data', details: value })
+    }
+  }
+  const success = isRecord(value) && typeof value.success === 'boolean' ? value.success : true
+  const historyWarning = extractHistoryWarning(value)
+  reportSaveHistoryWarning(historyWarning ?? null)
+  return historyWarning ? { success, historyWarning } : { success }
 }
 
 function pngDataUrlBytes(dataUrl: string): Uint8Array {
@@ -529,11 +625,13 @@ const documents: DocumentsApi = {
       DESKTOP_COMMANDS.documents.saveText,
       { ...accessArgs(filePath), text, encoding },
     )
-    // Backend resolves to `{ success: true }` (commands/documents.rs).
+    // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.saveText returned invalid data', details: value })
     }
-    return { success: value.success }
+    const historyWarning = extractHistoryWarning(value)
+    reportSaveHistoryWarning(historyWarning ?? null)
+    return historyWarning ? { success: value.success, historyWarning } : { success: value.success }
   },
   async listFonts(language) {
     const value = await invokeDesktop<unknown>(
@@ -651,24 +749,42 @@ const agents: AgentsApi = {
     },
   },
   async chat({ agentId, messages, conversationId, runId, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult | { error: string }>(DESKTOP_COMMANDS.agents.chat, {
-      request: { agentId, messages, conversationId, runId },
-      onEvent: filteredChannel<AgentCollaborationEvent>(
-        (event) => isRecord(event) && event.runId === runId,
-        onEvent,
-      ),
-    })
-    return { runId, result }
+    const channel = filteredChannel<AgentCollaborationEvent>(
+      (event) => isRecord(event) && event.runId === runId,
+      onEvent,
+      'agents.chat',
+    )
+    try {
+      const result = await desktopTransport.invoke<AgentTaskResult>(
+        DESKTOP_COMMANDS.agents.chat,
+        {
+          request: { agentId, messages, conversationId, runId },
+          onEvent: channel,
+        },
+      )
+      return { runId, result }
+    } finally {
+      channel.onmessage = null
+    }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
-    const result = await desktopTransport.invoke<AgentTaskResult[] | { error: string }>(DESKTOP_COMMANDS.agents.runTask, {
-      request: { agentIds, task, runId, rootAgentId, mode },
-      onEvent: filteredChannel<AgentCollaborationEvent>(
-        (event) => isRecord(event) && event.runId === runId,
-        onEvent,
-      ),
-    })
-    return { runId, result }
+    const channel = filteredChannel<AgentCollaborationEvent>(
+      (event) => isRecord(event) && event.runId === runId,
+      onEvent,
+      'agents.runTask',
+    )
+    try {
+      const result = await desktopTransport.invoke<AgentTaskResult[]>(
+        DESKTOP_COMMANDS.agents.runTask,
+        {
+          request: { agentIds, task, runId, rootAgentId, mode },
+          onEvent: channel,
+        },
+      )
+      return { runId, result }
+    } finally {
+      channel.onmessage = null
+    }
   },
   async cancel(runId) {
     const result = await invokeDesktop<unknown>(
@@ -726,8 +842,29 @@ const providerCore: Omit<ProvidersApi, 'auth' | 'custom'> = {
       DESKTOP_COMMANDS.providers.setBaseURL,
       { input: { providerId, baseUrl: baseURL } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
+}
+
+const providerMutationListeners = new Set<() => void>()
+
+export function onProviderCatalogMutated(listener: () => void): () => void {
+  providerMutationListeners.add(listener)
+  return () => {
+    providerMutationListeners.delete(listener)
+  }
+}
+
+function notifyProviderCatalogMutated(): void {
+  for (const listener of providerMutationListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[desktop] provider catalog mutation listener failed:', error)
+    }
+  }
 }
 
 const auth: ProvidersApi['auth'] = {
@@ -740,14 +877,18 @@ const auth: ProvidersApi['auth'] = {
       DESKTOP_COMMANDS.providers.authSet,
       { input: { providerId, apiKey } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
   async remove(providerId) {
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.providers.authRemove,
       { providerId },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
 }
 
@@ -764,16 +905,21 @@ const custom: ProvidersApi['custom'] = {
       DESKTOP_COMMANDS.providers.customSave,
       toCustomProviderSaveArgs(provider),
     )
+    notifyProviderCatalogMutated()
     return custom.list()
   },
-  testConnection(baseURL, apiKey) {
-    return invokeDesktop<CustomProviderConnectionTestResult>(
+  testConnection(baseURL, apiKey, protocol) {
+    const input: CustomProviderTestInput = protocol === undefined
+      ? { baseUrl: baseURL, apiKey }
+      : { baseUrl: baseURL, apiKey, protocol }
+    return invokeDesktop<CustomProviderTestResult>(
       DESKTOP_COMMANDS.providers.customTestConnection,
-      { input: { baseUrl: baseURL, apiKey } },
+      { input },
     )
   },
   async delete(id) {
     await desktopTransport.invoke<boolean>(DESKTOP_COMMANDS.providers.customDelete, { id })
+    notifyProviderCatalogMutated()
     return custom.list()
   },
 }
@@ -786,19 +932,50 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.runCode,
     accessArgs(filePath),
   ),
-  debugStart(sessionId, filePath, breakpoints, onEvent) {
-    return desktopTransport.invoke(DESKTOP_COMMANDS.process.debugStart, {
-      request: { sessionId, ...accessArgs(filePath), breakpoints },
-      onEvent: filteredChannel(
-        (event) => isRecord(event) && event.sessionId === sessionId,
-        onEvent,
-      ),
-    })
+  async debugStart(sessionId, filePath, breakpoints, onEvent) {
+    const fileAccess = accessArgs(filePath)
+    const channel = filteredChannel<RoutedDebugEvent>(
+      (event) => isRecord(event) && event.sessionId === sessionId,
+      (event) => {
+        try {
+          return onEvent(event)
+        } finally {
+          if (event.event === 'exit') {
+            detachTrackedChannel(activeDebugChannels, sessionId, channel)
+          }
+        }
+      },
+      'process.debugStart',
+    )
+    detachTrackedChannel(activeDebugChannels, sessionId)
+    activeDebugChannels.set(sessionId, channel)
+    try {
+      const result = await desktopTransport.invoke<DebugStartResult>(
+        DESKTOP_COMMANDS.process.debugStart,
+        {
+          request: { sessionId, ...fileAccess, breakpoints },
+          onEvent: channel,
+        },
+      )
+      if (!result?.ok) {
+        detachTrackedChannel(activeDebugChannels, sessionId, channel)
+      }
+      return result
+    } catch (error) {
+      detachTrackedChannel(activeDebugChannels, sessionId, channel)
+      throw error
+    }
   },
-  debugStop: (sessionId) => invokeDesktop(
-    DESKTOP_COMMANDS.process.debugStop,
-    { sessionId },
-  ),
+  async debugStop(sessionId) {
+    try {
+      return await invokeDesktop<{ success: boolean }>(
+        DESKTOP_COMMANDS.process.debugStop,
+        { sessionId },
+      )
+    } finally {
+      detachTrackedChannel(activeDebugChannels, sessionId)
+    }
+  },
   debugCommand: (sessionId, command) => invokeDesktop(
     DESKTOP_COMMANDS.process.debugCommand,
     { request: { sessionId, command } },
@@ -807,20 +984,44 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.debugEvaluate,
     { request: { sessionId, expression, id } },
   ),
-  terminalStart(sessionId, options, onEvent) {
+  async terminalStart(sessionId, options, onEvent) {
     const cwd = options?.cwd ? accessArgs(options.cwd) : undefined
-    return desktopTransport.invoke(DESKTOP_COMMANDS.process.terminalStart, {
-      request: {
-        sessionId,
-        cols: options?.cols,
-        rows: options?.rows,
-        ...(cwd ? { cwd: cwd.path, grantId: cwd.grantId } : {}),
+    const channel = filteredChannel<TerminalEvent>(
+      (event) => isRecord(event) && event.sessionId === sessionId,
+      (event) => {
+        try {
+          return onEvent(event)
+        } finally {
+          if (event.type === 'exit') {
+            detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+          }
+        }
       },
-      onEvent: filteredChannel(
-        (event) => isRecord(event) && event.sessionId === sessionId,
-        onEvent,
-      ),
-    })
+      'process.terminalStart',
+    )
+    detachTrackedChannel(activeTerminalChannels, sessionId)
+    activeTerminalChannels.set(sessionId, channel)
+    try {
+      const result = await desktopTransport.invoke<TerminalStartResult>(
+        DESKTOP_COMMANDS.process.terminalStart,
+        {
+          request: {
+            sessionId,
+            cols: options?.cols,
+            rows: options?.rows,
+            ...(cwd ? { cwd: cwd.path, grantId: cwd.grantId } : {}),
+          },
+          onEvent: channel,
+        },
+      )
+      if (!result?.started) {
+        detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+      }
+      return result
+    } catch (error) {
+      detachTrackedChannel(activeTerminalChannels, sessionId, channel)
+      throw error
+    }
   },
   terminalWrite: (sessionId, data) => invokeDesktop(
     DESKTOP_COMMANDS.process.terminalWrite,
@@ -830,10 +1031,16 @@ const processApi: ProcessApi = {
     DESKTOP_COMMANDS.process.terminalResize,
     { request: { sessionId, cols, rows } },
   ),
-  terminalKill: (sessionId) => invokeDesktop(
-    DESKTOP_COMMANDS.process.terminalKill,
-    { sessionId },
-  ),
+  async terminalKill(sessionId) {
+    try {
+      return await invokeDesktop<{ success: boolean }>(
+        DESKTOP_COMMANDS.process.terminalKill,
+        { sessionId },
+      )
+    } finally {
+      detachTrackedChannel(activeTerminalChannels, sessionId)
+    }
+  },
 }
 
 async function appVoid(
@@ -865,6 +1072,16 @@ function assertSafeExternalUrl(url: string): void {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new AppError({ code: 'invalid-argument', message: `openUrl rejected: unsupported scheme "${parsed.protocol}"` })
   }
+}
+
+export interface AppListenOptions {
+  signal?: AbortSignal
+}
+
+function resolveAbortSignal(options?: AppListenOptions | AbortSignal): AbortSignal | undefined {
+  if (!options) return undefined
+  if (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) return options
+  return 'signal' in options ? options.signal : undefined
 }
 
 // setLanguage / setTheme / performMenuAction / openUrl resolve here as a
@@ -913,12 +1130,10 @@ const app: AppApi = {
   close: () => appVoid(DESKTOP_COMMANDS.app.close),
   confirmClose: () => appVoid(DESKTOP_COMMANDS.app.closeConfirm),
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
+  ackQuit: () => appVoid(DESKTOP_COMMANDS.app.quitAck),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
-  confirmReload: (force = false) => appVoid(
-    DESKTOP_COMMANDS.app.reloadConfirm,
-    { request: { force } },
-  ),
+  confirmReload: (force?: boolean) => appVoid(DESKTOP_COMMANDS.app.reloadConfirm, { force: Boolean(force) }),
   checkForUpdate: async () => {
     const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.checkForUpdate)
     if (!isRecord(value)
@@ -935,7 +1150,64 @@ const app: AppApi = {
     return values.map((value) => grantedPath(value, 'app.takeStartupFiles'))
   },
   takeRecoveryNotices: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.takeRecoveryNotices),
-  listen: (channel, callback) => desktopTransport.listen(channel, callback),
+  async listen<T>(
+    channel: string,
+    callback: (payload: T) => void,
+    options?: AppListenOptions | AbortSignal,
+  ): Promise<() => void> {
+    const signal = resolveAbortSignal(options)
+    let disposed = signal?.aborted === true
+    let rawUnlisten: (() => void) | undefined
+
+    const unlisten = (): void => {
+      if (disposed) {
+        if (rawUnlisten) {
+          const dispose = rawUnlisten
+          rawUnlisten = undefined
+          dispose()
+        }
+        return
+      }
+      disposed = true
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      const dispose = rawUnlisten
+      rawUnlisten = undefined
+      dispose?.()
+    }
+
+    const onAbort = (): void => {
+      unlisten()
+    }
+
+    if (disposed) {
+      return unlisten
+    }
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    try {
+      const dispose = await desktopTransport.listen<T>(channel, (payload) => {
+        if (disposed) return
+        invokeSafely(`[desktop-event] Handler failed for ${channel}`, callback, payload)
+      })
+      if (disposed) {
+        dispose()
+        return unlisten
+      }
+      rawUnlisten = dispose
+      return unlisten
+    } catch (error: unknown) {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      disposed = true
+      throw error
+    }
+  },
 }
 
 export const desktopApi: DesktopApi = {
