@@ -3,8 +3,8 @@ use crate::{
     providers::{
         catalog::{builtin_provider, builtin_providers, has_unresolved_url_template},
         store::{
-            is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
-            ProviderDefinition, ProviderModel, ProviderProtocol,
+            is_loopback_base_url, validate_base_url, validate_provider_egress_url, AuthStatus,
+            CustomProviderConfig, ProviderDefinition, ProviderModel, ProviderProtocol,
         },
     },
     state::AppState,
@@ -112,11 +112,18 @@ pub async fn providers_detect_ollama(
     base_url: Option<String>,
     state: State<'_, AppState>,
 ) -> AppResult<ProviderDefinition> {
-    let base_url = validate_base_url(base_url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"))?;
+    detect_ollama_with_client(&state.providers.client, base_url).await
+}
+
+async fn detect_ollama_with_client(
+    client: &reqwest::Client,
+    base_url: Option<String>,
+) -> AppResult<ProviderDefinition> {
+    let base_url =
+        validate_provider_egress_url(base_url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"))
+            .await?;
     let root = base_url.strip_suffix("/v1").unwrap_or(&base_url);
-    let response = state
-        .providers
-        .client
+    let response = client
         .get(format!("{root}/api/tags"))
         // Bounded JSON call: per-request timeout since the shared client no
         // longer carries a whole-request timeout (wps_06 A1).
@@ -263,6 +270,16 @@ async fn run_custom_provider_test(
             error: Some("missing-api-key"),
         };
     }
+    let base_url = match validate_provider_egress_url(&base_url).await {
+        Ok(base_url) => base_url,
+        Err(_) => {
+            return CustomProviderTestResult {
+                success: false,
+                models: vec![],
+                error: Some("invalid-base-url"),
+            }
+        }
+    };
     let (url, request) = match protocol {
         ProviderProtocol::Anthropic => {
             let root = base_url.trim_end_matches('/');
@@ -1074,5 +1091,45 @@ mod tests {
             !received_request.load(Ordering::SeqCst),
             "Bedrock custom test must not issue any HTTP request"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_test_and_detect_ollama_reject_blocked_metadata_and_rfc1918_targets() {
+        let client = reqwest::Client::new();
+
+        for blocked in [
+            "https://169.254.169.254/v1",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+        ] {
+            let custom_result = run_custom_provider_test(
+                &client,
+                CustomProviderTestInput {
+                    base_url: blocked.into(),
+                    api_key: "sk-test-key".into(),
+                    protocol: Some(ProviderProtocol::OpenaiCompatible),
+                },
+            )
+            .await;
+            assert!(
+                !custom_result.success,
+                "custom test should reject {blocked}"
+            );
+            assert_eq!(
+                custom_result.error,
+                Some("invalid-base-url"),
+                "custom test should map {blocked} to invalid-base-url"
+            );
+
+            let ollama_err = detect_ollama_with_client(&client, Some(blocked.into()))
+                .await
+                .expect_err(&format!("detect_ollama should reject {blocked}"));
+            assert_eq!(
+                ollama_err.code,
+                crate::error::codes::INVALID_BASE_URL,
+                "detect_ollama should return INVALID_BASE_URL for {blocked}"
+            );
+        }
     }
 }

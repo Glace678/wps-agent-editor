@@ -1,8 +1,8 @@
 use crate::{
     error::{AppError, AppResult},
     state::{
-        atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
-        DATA_SCHEMA_VERSION,
+        atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
+        RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::RwLock;
@@ -10,6 +10,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -308,8 +310,69 @@ impl ProviderStore {
         let credential_index_path = app_data_dir.join("credential-index.json");
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
+        let mut valid_custom = Vec::with_capacity(custom.providers.len());
+        let mut dropped_custom = Vec::new();
+        for mut provider in custom.providers {
+            match validate_base_url(&provider.base_url) {
+                Ok(normalized) => {
+                    provider.base_url = normalized;
+                    valid_custom.push(provider);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' with invalid base URL on startup: {error}",
+                        provider.id
+                    );
+                    dropped_custom.push(provider.id);
+                }
+            }
+        }
+        if !dropped_custom.is_empty() {
+            push_recovery_notice(
+                &notices,
+                "custom provider",
+                "skipped-invalid-url",
+                &custom_path,
+                format!(
+                    "Skipped {} custom provider(s) with invalid base URL: {}",
+                    dropped_custom.len(),
+                    dropped_custom.join(", ")
+                ),
+            );
+        }
+
         let base_urls: BaseUrlFile =
             read_versioned_json(&base_url_path, "provider base URL", &notices)?;
+        let mut valid_base_urls = HashMap::with_capacity(base_urls.overrides.len());
+        let mut dropped_overrides = Vec::new();
+        for (provider_id, url) in base_urls.overrides {
+            match validate_base_url(&url) {
+                Ok(normalized) => {
+                    valid_base_urls.insert(provider_id, normalized);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping base URL override for provider '{provider_id}' on startup: {error}"
+                    );
+                    dropped_overrides.push(provider_id);
+                }
+            }
+        }
+        if !dropped_overrides.is_empty() {
+            dropped_overrides.sort();
+            push_recovery_notice(
+                &notices,
+                "provider base URL",
+                "skipped-invalid-url",
+                &base_url_path,
+                format!(
+                    "Skipped {} provider base URL override(s) with invalid URL: {}",
+                    dropped_overrides.len(),
+                    dropped_overrides.join(", ")
+                ),
+            );
+        }
+
         let credential_index: CredentialIndexFile =
             read_versioned_json(&credential_index_path, "credential index", &notices)?;
         let client = Client::builder()
@@ -328,8 +391,8 @@ impl ProviderStore {
             custom_path,
             base_url_path,
             credential_index_path,
-            custom: RwLock::new(custom.providers),
-            base_urls: RwLock::new(base_urls.overrides),
+            custom: RwLock::new(valid_custom),
+            base_urls: RwLock::new(valid_base_urls),
             credential_index: RwLock::new(CredentialIndexState::new(credential_index.providers)),
             credential_index_write_lock: tokio::sync::Mutex::new(()),
             api_key_cache: RwLock::new(ApiKeyCacheState::default()),
@@ -451,6 +514,13 @@ impl ProviderStore {
 
     pub fn base_url(&self, provider_id: &str) -> Option<String> {
         self.base_urls.read().get(provider_id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_unvalidated_base_url_for_test(&self, provider_id: &str, base_url: &str) {
+        self.base_urls
+            .write()
+            .insert(provider_id.to_owned(), base_url.to_owned());
     }
 
     pub async fn auth_status(&self) -> AppResult<HashMap<String, AuthStatus>> {
@@ -784,6 +854,59 @@ pub(crate) fn is_loopback_base_url(value: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        // Shared address space / CGNAT (100.64.0.0/10), including cloud metadata 100.100.100.200.
+        || (a == 100 && (b & 0b1100_0000) == 64)
+        // IETF protocol assignments (192.0.0.0/24).
+        || (a == 192 && b == 0 && c == 0)
+        // Benchmarking (198.18.0.0/15).
+        || (a == 198 && (b & 0xfe) == 18)
+        // Reserved / future use (240.0.0.0/4).
+        || a >= 240
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    // Reject all IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::a.b.c.d) addresses.
+    if ip.to_ipv4_mapped().is_some() || ip.to_ipv4().is_some() {
+        return true;
+    }
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique-local IPv6 (fc00::/7).
+        || (segments[0] & 0xfe00) == 0xfc00
+        // Link-local IPv6 (fe80::/10).
+        || (segments[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local IPv6 (fec0::/10).
+        || (segments[0] & 0xffc0) == 0xfec0
+        // Documentation (2001:db8::/32).
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // IPv4/IPv6 translation well-known prefix (64:ff9b::/96).
+        || (segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0)
+}
+
+pub(crate) fn is_blocked_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
 pub fn validate_base_url(value: &str) -> AppResult<String> {
     let mut url = Url::parse(value.trim())?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -799,9 +922,81 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
             "Provider URLs must use HTTPS; HTTP is allowed only for loopback hosts",
         ));
     }
+    if !is_loopback {
+        match url.host() {
+            Some(url::Host::Ipv4(ip)) if is_blocked_egress_ip(IpAddr::V4(ip)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target private, link-local, or internal IP addresses",
+                ));
+            }
+            Some(url::Host::Ipv6(ip)) if is_blocked_egress_ip(IpAddr::V6(ip)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target private, link-local, or internal IP addresses",
+                ));
+            }
+            None => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URL must include a valid host",
+                ));
+            }
+            _ => {}
+        }
+    }
     url.set_query(None);
     url.set_fragment(None);
     let normalized = url.as_str().trim_end_matches('/').to_owned();
+    Ok(normalized)
+}
+
+pub async fn validate_provider_egress_url(value: &str) -> AppResult<String> {
+    validate_provider_egress_url_with_resolver(value, |host, port| async move {
+        let addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    format!("Failed to resolve provider host {host}: {error}"),
+                )
+            })?;
+        Ok(addrs.map(|addr| addr.ip()).collect())
+    })
+    .await
+}
+
+async fn validate_provider_egress_url_with_resolver<F, Fut>(
+    value: &str,
+    resolver: F,
+) -> AppResult<String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = AppResult<Vec<IpAddr>>>,
+{
+    let normalized = validate_base_url(value)?;
+    let url = Url::parse(&normalized)?;
+    if is_loopback_url(&url) {
+        return Ok(normalized);
+    }
+    let Some(url::Host::Domain(domain)) = url.host() else {
+        // Non-loopback IP literals were already validated by `validate_base_url`.
+        return Ok(normalized);
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let resolved_ips = resolver(domain.to_owned(), port).await?;
+    if resolved_ips.is_empty() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BASE_URL,
+            format!("Provider host {domain} did not resolve to any IP address"),
+        ));
+    }
+    if resolved_ips.iter().copied().any(is_blocked_egress_ip) {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BASE_URL,
+            format!("Provider host {domain} resolves to a blocked internal IP address"),
+        ));
+    }
     Ok(normalized)
 }
 
@@ -1366,5 +1561,186 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
         }
+    }
+
+    #[test]
+    fn validate_base_url_rejects_internal_metadata_and_ipv4_mapped_targets() {
+        for blocked in [
+            "https://169.254.169.254/v1",
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
+            "https://0.0.0.0/v1",
+            "https://224.0.0.1/v1",
+            "https://[fe80::1]/v1",
+            "https://[fc00::1]/v1",
+            "https://[fd12:3456::1]/v1",
+            "https://[::]/v1",
+            "https://[ff02::1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::ffff:10.0.0.1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+        ] {
+            let err = validate_base_url(blocked)
+                .expect_err(&format!("expected {blocked} to be rejected"));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_BASE_URL,
+                "unexpected error code for {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://api.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1",
+        ] {
+            assert!(
+                validate_base_url(allowed).is_ok(),
+                "expected {allowed} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn new_with_recovery_drops_tampered_urls_and_records_notices() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-tampered-http",
+                    "name": "Tampered HTTP",
+                    "baseUrl": "http://evil.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-tampered-metadata",
+                    "name": "Tampered Metadata",
+                    "baseUrl": "https://169.254.169.254/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        });
+        std::fs::write(
+            temp.path().join("custom-providers.json"),
+            serde_json::to_vec(&custom_json).unwrap(),
+        )
+        .unwrap();
+
+        let base_urls_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "https://169.254.169.254/v1",
+                "anthropic": "http://attacker.example/v1",
+                "ollama": "http://127.0.0.1:11434/v1/",
+                "google": "https://gateway.example.com/v1/"
+            }
+        });
+        std::fs::write(
+            temp.path().join("provider-base-urls.json"),
+            serde_json::to_vec(&base_urls_json).unwrap(),
+        )
+        .unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        assert!(store.custom_get("custom-tampered-http").is_none());
+        assert!(store.custom_get("custom-tampered-metadata").is_none());
+        assert_eq!(
+            store
+                .custom_get("custom-valid")
+                .expect("valid custom provider preserved")
+                .base_url,
+            "https://api.example.com/v1"
+        );
+
+        assert!(store.base_url("openai").is_none());
+        assert!(store.base_url("anthropic").is_none());
+        assert_eq!(
+            store.base_url("ollama").as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded
+            .iter()
+            .any(|notice| notice.resource == "custom provider"
+                && notice.action == "skipped-invalid-url"));
+        assert!(recorded
+            .iter()
+            .any(|notice| notice.resource == "provider base URL"
+                && notice.action == "skipped-invalid-url"));
+    }
+
+    #[tokio::test]
+    async fn validate_provider_egress_url_blocks_resolved_internal_ips_and_allows_loopback() {
+        // Explicit loopback hosts succeed without invoking DNS resolution.
+        for loopback in [
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1",
+        ] {
+            let resolved = validate_provider_egress_url(loopback)
+                .await
+                .expect("loopback URL should succeed without network");
+            assert_eq!(resolved, loopback);
+        }
+
+        // Blocked resolved IPs (metadata, RFC1918, loopback via domain, IPv4-mapped IPv6) fail.
+        for blocked_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+        ] {
+            let err = validate_provider_egress_url_with_resolver(
+                "https://rebind.example.com/v1",
+                move |_host, _port| async move {
+                    Ok(vec![
+                        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                        blocked_ip,
+                    ])
+                },
+            )
+            .await
+            .expect_err(&format!("expected resolved IP {blocked_ip} to be blocked"));
+            assert_eq!(err.code, crate::error::codes::INVALID_BASE_URL);
+        }
+
+        // Public resolved IPs succeed.
+        let ok = validate_provider_egress_url_with_resolver(
+            "https://api.example.com/v1/",
+            |_host, _port| async move { Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]) },
+        )
+        .await
+        .expect("public resolved IP should succeed");
+        assert_eq!(ok, "https://api.example.com/v1");
     }
 }

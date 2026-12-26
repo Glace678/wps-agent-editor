@@ -12,7 +12,7 @@ use crate::{
     providers::{
         catalog::{builtin_provider, has_unresolved_url_template},
         sse_limits::{SseEvent, SseFrames, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
-        store::{ProviderProtocol, ProviderStore},
+        store::{validate_provider_egress_url, ProviderProtocol, ProviderStore},
     },
 };
 use futures_util::StreamExt;
@@ -152,7 +152,7 @@ pub async fn complete_streaming(
     if cancellation.is_cancelled() {
         return Err(cancelled_error());
     }
-    let provider = resolve_provider(store, &agent.provider_id)?;
+    let mut provider = resolve_provider(store, &agent.provider_id)?;
     let model = agent.model.trim();
     if model.is_empty() {
         return Err(AppError::new(
@@ -181,6 +181,7 @@ pub async fn complete_streaming(
             ),
         ));
     }
+    provider.api = validate_provider_egress_url(&provider.api).await?;
     let context = CompletionContext {
         conversation_id,
         cancellation,
@@ -332,3 +333,53 @@ pub fn cancelled_error() -> AppError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod egress_validation_tests {
+    use super::*;
+
+    fn agent_for_provider(provider_id: &str) -> AgentConfig {
+        AgentConfig {
+            id: "test-agent".to_owned(),
+            name: "Test Agent".to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: provider_id.to_owned(),
+            model: "test-model".to_owned(),
+            reasoning: None,
+            color: "#000000".to_owned(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_rejects_blocked_persisted_url_before_dispatch_or_keyring() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+        for blocked_url in [
+            "https://169.254.169.254/v1",
+            "https://10.0.0.1/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "http://attacker.example/v1",
+        ] {
+            store.insert_unvalidated_base_url_for_test("openai", blocked_url);
+            let error = complete_streaming(
+                &store,
+                &agent_for_provider("openai"),
+                &[ProviderMessage::new("user", "hello")],
+                "conv-1",
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect_err(&format!("expected {blocked_url} to be rejected"));
+            assert_eq!(
+                error.code,
+                codes::INVALID_BASE_URL,
+                "expected INVALID_BASE_URL before keyring/HTTP dispatch for {blocked_url}"
+            );
+        }
+    }
+}
