@@ -109,6 +109,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-font-size-input.ts',
   'test-word-memory-cleanup.ts',
   'test-word-print-controller.ts',
+  'test-word-save-export-guard.ts',
   'test-word-toolbar-overflow.mjs',
 ]
 
