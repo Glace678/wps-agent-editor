@@ -6,6 +6,13 @@ import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { decorateExcelToolbarShortcuts } from '../utils/excel-toolbar-shortcuts'
 import { registerDocumentZoomOverride, type DocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
+import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
+  consumeWheelZoomSteps,
+  createWheelZoomGestureState,
+  normalizeWheelZoomDelta,
+} from '@/components/layout/modules/document-zoom-wheel'
 
 interface ExcelViewportLayoutOptions {
   shellRef: React.RefObject<HTMLDivElement>
@@ -140,21 +147,43 @@ export function useExcelViewportLayout({
       '.fortune-zoom-container > .fortune-zoom-button[role="button"]',
     )
 
+    let wheelZoomGesture = createWheelZoomGestureState()
+    let wheelZoomIdleTimer: ReturnType<typeof setTimeout> | null = null
+
     const handleNativeZoomWheel = (event: WheelEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return
+      if (!(event.ctrlKey || event.metaKey)) return
+
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
 
       const buttons = getZoomStepButtons()
-      const button = event.deltaY < 0
+      const button = delta < 0
         ? buttons.item(buttons.length - 1)
         : buttons.item(0)
       if (!button) return
 
       event.preventDefault()
       event.stopPropagation()
-      button.click()
+
+      wheelZoomGesture = accumulateWheelZoomDelta(wheelZoomGesture, delta)
+      if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
+      wheelZoomIdleTimer = setTimeout(() => {
+        wheelZoomGesture = createWheelZoomGestureState()
+        wheelZoomIdleTimer = null
+      }, WHEEL_ZOOM_GESTURE_IDLE_MS)
+
+      const { steps, remainder } = consumeWheelZoomSteps(wheelZoomGesture.accumulatedDelta)
+      wheelZoomGesture = {
+        accumulatedDelta: remainder,
+        direction: remainder === 0 ? 0 : wheelZoomGesture.direction,
+      }
+      const stepCount = Math.abs(steps)
+      for (let i = 0; i < stepCount; i += 1) {
+        button.click()
+      }
     }
 
-    // 菜单缩放桥：in/out 点原生步进按钮；reset 打开比例预设菜单选 100%。
+    // 菜单缩放桥：in/out 点原生步进按钮；reset 若预设菜单未展开则先展开再选 100%。
     const triggerFortuneZoom = (command: DocumentZoomCommand) => {
       if (command === 'zoomIn' || command === 'zoomOut') {
         const buttons = getZoomStepButtons()
@@ -164,14 +193,45 @@ export function useExcelViewportLayout({
         button?.click()
         return
       }
-      const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
-      if (!ratioCurrent) return
-      flushSync(() => {
-        ratioCurrent.click()
-      })
-      const items = shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item')
-      const resetItem = Array.from(items).find((item) => item.textContent?.trim() === '100%')
+      const findResetItem = () =>
+        Array.from(shell.querySelectorAll<HTMLElement>('.fortune-zoom-ratio-item'))
+          .find((item) => item.textContent?.trim() === '100%')
+
+      let resetItem = findResetItem()
+      if (!resetItem) {
+        const ratioCurrent = shell.querySelector<HTMLElement>('.fortune-zoom-ratio-current')
+        if (!ratioCurrent) return
+        flushSync(() => {
+          ratioCurrent.click()
+        })
+        resetItem = findResetItem()
+      }
       if (resetItem) resetItem.click()
+    }
+
+    const handleNativeZoomKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+
+      const zoomInPressed = event.key === '+'
+        || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
+      const zoomOutPressed = !zoomInPressed
+        && !event.shiftKey
+        && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')
+      const zoomResetPressed = !zoomInPressed
+        && !zoomOutPressed
+        && !event.shiftKey
+        && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')
+      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
+
+      event.preventDefault()
+      event.stopPropagation()
+      if (zoomInPressed) {
+        triggerFortuneZoom('zoomIn')
+      } else if (zoomOutPressed) {
+        triggerFortuneZoom('zoomOut')
+      } else {
+        triggerFortuneZoom('zoomReset')
+      }
     }
     const disposeZoomBridge = registerDocumentZoomOverride({
       zoomIn: () => triggerFortuneZoom('zoomIn'),
@@ -533,6 +593,7 @@ export function useExcelViewportLayout({
       capture: true,
       passive: false,
     })
+    shell.addEventListener('keydown', handleNativeZoomKeyDown, true)
     shell.addEventListener('keydown', handleDialogKeyDown, true)
     shell.addEventListener('click', handleDialogClick, true)
 
@@ -550,7 +611,9 @@ export function useExcelViewportLayout({
       if (toolbarShortcutRaf !== null) cancelAnimationFrame(toolbarShortcutRaf)
       if (toolbarShortcutLateA !== null) window.clearTimeout(toolbarShortcutLateA)
       if (toolbarShortcutLateB !== null) window.clearTimeout(toolbarShortcutLateB)
+      if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
+      shell.removeEventListener('keydown', handleNativeZoomKeyDown, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
       if (viewportResizeFrame !== null) cancelAnimationFrame(viewportResizeFrame)

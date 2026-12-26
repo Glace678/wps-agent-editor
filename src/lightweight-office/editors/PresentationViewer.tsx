@@ -16,6 +16,13 @@ import './presentation-viewer.css'
 import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
+import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
+  consumeWheelZoomSteps,
+  createWheelZoomGestureState,
+  normalizeWheelZoomDelta,
+} from '@/components/layout/modules/document-zoom-wheel'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import { PresentationToolbarTooltip } from './presentation-controls'
 import { usePresentationSlides } from './use-presentation-slides'
@@ -367,13 +374,32 @@ export function PresentationViewer({
     const stage = stageRef.current
     if (!stage) return
 
+    let wheelZoomGesture = createWheelZoomGestureState()
+    let wheelZoomIdleTimer: number | null = null
+
     const onStageWheel = (event: WheelEvent) => {
       if (editDialogMode !== null) return
       if (event.ctrlKey || event.metaKey) {
         if (isPresenting) return
         event.preventDefault()
-        if (event.deltaY !== 0) {
-          adjustZoom(event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP)
+        event.stopPropagation()
+        const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+        if (delta === 0) return
+
+        wheelZoomGesture = accumulateWheelZoomDelta(wheelZoomGesture, delta)
+        if (wheelZoomIdleTimer !== null) window.clearTimeout(wheelZoomIdleTimer)
+        wheelZoomIdleTimer = window.setTimeout(() => {
+          wheelZoomGesture = createWheelZoomGestureState()
+          wheelZoomIdleTimer = null
+        }, WHEEL_ZOOM_GESTURE_IDLE_MS)
+
+        const { steps, remainder } = consumeWheelZoomSteps(wheelZoomGesture.accumulatedDelta)
+        wheelZoomGesture = {
+          accumulatedDelta: remainder,
+          direction: remainder === 0 ? 0 : wheelZoomGesture.direction,
+        }
+        if (steps !== 0) {
+          adjustZoom(-steps * ZOOM_STEP)
         }
         return
       }
@@ -419,7 +445,10 @@ export function PresentationViewer({
     }
 
     stage.addEventListener('wheel', onStageWheel, { passive: false })
-    return () => stage.removeEventListener('wheel', onStageWheel)
+    return () => {
+      stage.removeEventListener('wheel', onStageWheel)
+      if (wheelZoomIdleTimer !== null) window.clearTimeout(wheelZoomIdleTimer)
+    }
   }, [adjustZoom, editDialogMode, goToSlide, isPresenting])
 
   const { startThumbnailResize, onThumbnailResizeKeyDown } = usePresentationThumbnailResize({
@@ -463,17 +492,19 @@ export function PresentationViewer({
 
       const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
       if (hasZoomModifier && !isPresenting) {
-        if (event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd') {
+        const zoomInPressed = event.key === '+'
+          || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
+        if (zoomInPressed) {
           event.preventDefault()
           adjustZoom(ZOOM_STEP)
           return
         }
-        if (event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract') {
+        if (!event.shiftKey && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')) {
           event.preventDefault()
           adjustZoom(-ZOOM_STEP)
           return
         }
-        if (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') {
+        if (!event.shiftKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')) {
           event.preventDefault()
           setZoom(100)
           return

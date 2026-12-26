@@ -9,7 +9,10 @@ import type { Editor, SuperDocInstance } from '@superdoc-dev/react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
   consumeWheelZoomSteps,
+  createWheelZoomGestureState,
   normalizeWheelZoomDelta,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -905,7 +908,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     let wheelRaf: number | null = null
     let wheelTimer: number | null = null
-    let accumulatedDelta = 0
+    let wheelIdleTimer: number | null = null
+    let wheelGesture = createWheelZoomGestureState()
     let lastFlushAt = Number.NEGATIVE_INFINITY
     let lastClientX = 0
     let lastClientY = 0
@@ -913,8 +917,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const flushWheel = () => {
       wheelRaf = null
       lastFlushAt = performance.now()
-      const { steps, remainder } = consumeWheelZoomSteps(accumulatedDelta)
-      accumulatedDelta = remainder
+      const { steps, remainder } = consumeWheelZoomSteps(wheelGesture.accumulatedDelta)
+      wheelGesture = {
+        accumulatedDelta: remainder,
+        direction: remainder === 0 ? 0 : wheelGesture.direction,
+      }
       if (steps === 0) return
 
       const currentPercent = Math.round(zoomRef.current * 100)
@@ -934,7 +941,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
       lastClientX = e.clientX
       lastClientY = e.clientY
-      accumulatedDelta += delta
+      wheelGesture = accumulateWheelZoomDelta(wheelGesture, delta)
+
+      if (wheelIdleTimer !== null) window.clearTimeout(wheelIdleTimer)
+      wheelIdleTimer = window.setTimeout(() => {
+        wheelGesture = createWheelZoomGestureState()
+        wheelIdleTimer = null
+      }, WHEEL_ZOOM_GESTURE_IDLE_MS)
 
       if (wheelRaf === null && wheelTimer === null) {
         const wait = 16 - (performance.now() - lastFlushAt)
@@ -954,6 +967,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       root.removeEventListener('wheel', onWheel)
       if (wheelRaf !== null) cancelAnimationFrame(wheelRaf)
       if (wheelTimer !== null) window.clearTimeout(wheelTimer)
+      if (wheelIdleTimer !== null) window.clearTimeout(wheelIdleTimer)
     }
   }, [applyZoomWithAnchor])
 
