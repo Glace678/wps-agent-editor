@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
-import { searchProviders } from '@/lib/provider-search'
+import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { usePopover } from '@/hooks/use-popover'
@@ -26,9 +26,13 @@ export function AgentProviderPicker({
   const { language, t } = useTranslation()
   const [query, setQuery] = useState('')
 
+  const searchIndex = useMemo(
+    () => createProviderSearchIndex(providers, language),
+    [language, providers],
+  )
   const filteredProviders = useMemo(
-    () => searchProviders(providers, query, language).map(({ provider }) => provider),
-    [language, providers, query],
+    () => searchProviderIndex(searchIndex, query).map(({ provider }) => provider),
+    [query, searchIndex],
   )
   const selectedProvider = providers.find((provider) => provider.id === value)
   const selectedLabel = selectedProvider

@@ -19,6 +19,68 @@ import type { AuthStatus, ProviderDefinition, ProviderModel } from '@/types/prov
 const INITIAL_VISIBLE_MODELS = 80
 const VISIBLE_MODELS_STEP = 80
 const LOAD_MORE_THRESHOLD_PX = 120
+const OLLAMA_DETECT_CACHE_TTL_MS = 30_000
+
+interface OllamaDetectResult {
+  available: boolean
+  models: string[]
+}
+
+interface OllamaDetectCacheEntry {
+  value: OllamaDetectResult
+  expiresAt: number
+}
+
+const ollamaDetectCache = new Map<string, OllamaDetectCacheEntry>()
+const ollamaDetectInFlight = new Map<string, Promise<OllamaDetectResult>>()
+
+function getOllamaCacheKey(api: string | undefined): string {
+  return api ?? ''
+}
+
+function getCachedOllamaDetection(api: string | undefined): OllamaDetectResult | null {
+  const key = getOllamaCacheKey(api)
+  const entry = ollamaDetectCache.get(key)
+  if (!entry) return null
+  if (entry.expiresAt <= Date.now()) {
+    ollamaDetectCache.delete(key)
+    return null
+  }
+  return entry.value
+}
+
+function detectOllamaWithCache(
+  api: string | undefined,
+  probe: () => Promise<OllamaDetectResult>,
+): Promise<OllamaDetectResult> {
+  const cached = getCachedOllamaDetection(api)
+  if (cached) return Promise.resolve(cached)
+
+  const key = getOllamaCacheKey(api)
+  const existing = ollamaDetectInFlight.get(key)
+  if (existing) return existing
+
+  const promise = probe()
+    .then((result) => {
+      const normalized: OllamaDetectResult = {
+        available: Boolean(result?.available),
+        models: Array.isArray(result?.models) ? result.models : [],
+      }
+      ollamaDetectCache.set(key, {
+        value: normalized,
+        expiresAt: Date.now() + OLLAMA_DETECT_CACHE_TTL_MS,
+      })
+      return normalized
+    })
+    .finally(() => {
+      if (ollamaDetectInFlight.get(key) === promise) {
+        ollamaDetectInFlight.delete(key)
+      }
+    })
+
+  ollamaDetectInFlight.set(key, promise)
+  return promise
+}
 
 interface ModelPickerGroup {
   provider: ProviderDefinition
@@ -87,8 +149,9 @@ export function AgentModelPicker({
     void Promise.all([
       loadProviderCatalog(),
       desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
-    ]).then(async ([list, authStatus]) => {
-      let configured = list.filter(
+    ]).then(([list, authStatus]) => {
+      if (cancelled) return
+      const configured = list.filter(
         (provider) => provider.isLocal === true
           || (authStatus[provider.id]?.configured === true
             && authStatus[provider.id]?.type === 'api'),
@@ -97,20 +160,36 @@ export function AgentModelPicker({
       const ollama = configured.find(
         (provider) => provider.id === 'ollama' && provider.models.length === 0,
       )
-      if (ollama) {
-        try {
-          const detected = await desktopApi.providers.detectOllama(ollama.api)
-          if (detected.available) {
-            configured = configured.map((provider) => provider.id === 'ollama'
-              ? { ...provider, models: detected.models.map((id) => ({ id, name: id })) }
-              : provider)
-          }
-        } catch {
-          // Keep the configured provider visible even if local discovery is unavailable.
-        }
-      }
+      const cachedOllama = ollama ? getCachedOllamaDetection(ollama.api) : null
+      const initialProviders = cachedOllama?.available
+        ? configured.map((provider) => (
+            provider.id === 'ollama'
+              ? { ...provider, models: cachedOllama.models.map((id) => ({ id, name: id })) }
+              : provider
+          ))
+        : configured
 
-      if (!cancelled) setProviders(configured)
+      setProviders(initialProviders)
+      setLoading(false)
+
+      if (ollama && !cachedOllama) {
+        void detectOllamaWithCache(ollama.api, async () => {
+          try {
+            return await desktopApi.providers.detectOllama(ollama.api)
+          } catch {
+            // Keep the configured provider visible even if local discovery is unavailable.
+            return { available: false, models: [] }
+          }
+        }).then((detected) => {
+          if (!cancelled && detected.available) {
+            setProviders((current) => current.map((provider) => (
+              provider.id === 'ollama' && provider.api === ollama.api
+                ? { ...provider, models: detected.models.map((id) => ({ id, name: id })) }
+                : provider
+            )))
+          }
+        })
+      }
     }).catch(() => {
       if (!cancelled) setProviders([])
     }).finally(() => {

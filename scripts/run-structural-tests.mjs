@@ -23,6 +23,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-markdown-streaming.ts',
   'test-agent-model-picker-search.ts',
   'test-agent-model-picker.ts',
+  'test-agent-provider-and-ollama-perf.ts',
   'test-agent-store-state.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
