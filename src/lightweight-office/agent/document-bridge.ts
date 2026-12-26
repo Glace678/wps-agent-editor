@@ -2,11 +2,15 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { SuperDocInstance } from '@superdoc-dev/react'
 import type {
   AgentEditCommand,
+  DocumentEditDiffItem,
+  DocumentEditPreview,
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
+  DocumentLocateTarget,
   DocumentOperationResult,
   DocumentPosition,
+  DocumentPreviewResult,
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
@@ -22,6 +26,8 @@ import {
   replaceWordTextEnhanced,
 } from './word-document-ops'
 import {
+  formatA1Ref,
+  parseA1Ref,
   readExcelDocument,
   setExcelCellsBatch,
   setExcelCellValue,
@@ -303,6 +309,115 @@ export const documentBridge = {
     return { ...state }
   },
 
+  async preview(
+    command: AgentEditCommand,
+    isSelected: (path: string) => boolean = () => true,
+  ): Promise<DocumentPreviewResult> {
+    const operationId = command.operationId ?? crypto.randomUUID()
+    const operation = { ...command, operationId }
+    const runId = operation.runId
+    const boundTarget = runId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    if (
+      boundTarget
+      && boundTarget.generation === null
+      && boundTarget.filePath !== null
+      && state.filePath !== null
+      && isSamePath(boundTarget.filePath, state.filePath)
+    ) {
+      boundTarget.generation = documentGeneration
+    }
+    const expectedGen = boundTarget ? boundTarget.generation : documentGeneration
+    const target = boundTarget ? boundTarget.filePath : state.filePath
+    const isCurrent = expectedGen !== null
+      && expectedGen === documentGeneration
+      && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
+    if (!isCurrent) {
+      return { ok: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' }
+    }
+    const expectedRevision = operation.baseRevision !== undefined
+      ? operation.baseRevision
+      : (operation.runId ? runRevisions.get(operation.runId) : undefined)
+    if (expectedRevision !== undefined && expectedRevision !== state.revision) {
+      return {
+        ok: false,
+        conflict: true,
+        operationId,
+        revision: state.revision,
+        error: `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`,
+      }
+    }
+    if (state.kind === 'presentation' && operation.action !== 'readDocument') {
+      return { ok: false, operationId, error: 'READ_ONLY_PRESENTATION' }
+    }
+    return buildCommandPreview(operation, documentGeneration)
+  },
+
+  locate(target?: DocumentLocateTarget): boolean {
+    if (!target) return false
+    try {
+      if (target.kind === 'text' && state.codeEditor) {
+        if (typeof target.line === 'number' && typeof target.column === 'number') {
+          const pos = { lineNumber: Math.max(1, target.line), column: Math.max(1, target.column) }
+          state.codeEditor.setPosition(pos)
+          state.codeEditor.revealPositionInCenter(pos)
+          return true
+        }
+        if (target.search) {
+          const val = state.codeEditor.getValue()
+          const idx = val.indexOf(target.search)
+          if (idx >= 0) {
+            const pos = offsetToCodePosition(val, idx)
+            state.codeEditor.setPosition(pos)
+            state.codeEditor.revealPositionInCenter(pos)
+            return true
+          }
+        }
+        return false
+      }
+      if (target.kind === 'word' && state.superdoc?.activeEditor) {
+        const editor = state.superdoc.activeEditor as any
+        if (typeof editor.commands?.focus === 'function') {
+          editor.commands.focus()
+        }
+        if (target.search && editor.state?.doc?.descendants) {
+          let foundPos: number | null = null
+          editor.state.doc.descendants((node: any, pos: number) => {
+            if (foundPos !== null) return false
+            if (node?.isText && typeof node.text === 'string') {
+              const offset = node.text.indexOf(target.search!)
+              if (offset >= 0) {
+                foundPos = pos + offset
+                return false
+              }
+            }
+            return true
+          })
+          if (foundPos !== null && typeof editor.commands?.setTextSelection === 'function') {
+            editor.commands.setTextSelection({ from: foundPos, to: foundPos + target.search.length })
+          }
+        }
+        return true
+      }
+      if (target.kind === 'excel' && state.workbook) {
+        const wb = state.workbook as any
+        if (target.sheet && typeof wb.activateSheet === 'function' && typeof wb.getAllSheets === 'function') {
+          const sheets = wb.getAllSheets()
+          const matched = Array.isArray(sheets)
+            ? sheets.find((s: any) => String(s?.name ?? '').toLowerCase() === target.sheet!.toLowerCase())
+            : undefined
+          if (matched?.id) wb.activateSheet({ id: matched.id })
+        }
+        if (typeof target.row === 'number' && typeof target.col === 'number' && typeof wb.setSelection === 'function') {
+          wb.setSelection([{ row: [target.row, target.row], column: [target.col, target.col] }])
+        }
+        return true
+      }
+      return false
+    } catch {
+      return false
+    }
+  },
+
   async execute(
     command: AgentEditCommand,
     isSelected: (path: string) => boolean = () => true,
@@ -327,7 +442,7 @@ export const documentBridge = {
     const target = boundTarget ? boundTarget.filePath : state.filePath
     const stillCurrent = () => {
       latchBoundGeneration()
-      const expectedGen = boundTarget ? boundTarget.generation : generation
+      const expectedGen = operation.expectedGeneration ?? (boundTarget ? boundTarget.generation : generation)
       return expectedGen !== null
         && expectedGen === documentGeneration
         && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
@@ -337,16 +452,21 @@ export const documentBridge = {
       { operationId, runId: command.runId },
       async () => {
         if (!stillCurrent()) return stale()
-        const expectedRevision = operation.runId
-          ? runRevisions.get(operation.runId) ?? operation.baseRevision
-          : operation.baseRevision
-        if (expectedRevision !== undefined && expectedRevision !== state.revision) {
-          const message = `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`
+        const runRev = operation.runId ? runRevisions.get(operation.runId) : undefined
+        const expectedRevision = operation.baseRevision !== undefined ? operation.baseRevision : runRev
+        if (
+          (expectedRevision !== undefined && expectedRevision !== state.revision)
+          || (runRev !== undefined && runRev !== state.revision)
+        ) {
+          const expected = expectedRevision !== undefined && expectedRevision !== state.revision
+            ? expectedRevision
+            : runRev!
+          const message = `Document revision conflict: expected ${expected}, current ${state.revision}`
           emitDocumentEvent('conflict', operation, {
-            baseRevision: expectedRevision,
+            baseRevision: expected,
             message,
           })
-          return { success: false, operationId, revision: state.revision, error: message }
+          return { success: false, conflict: true, operationId, revision: state.revision, error: message }
         }
         if (operation.runId && !runRevisions.has(operation.runId)) {
           runRevisions.set(operation.runId, state.revision)
@@ -1023,4 +1143,400 @@ function setCell(command: AgentEditCommand): unknown {
 function setCells(command: AgentEditCommand): unknown {
   if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
   return setExcelCellsBatch(state.workbook, command)
+}
+
+const MAX_PREVIEW_SNIPPET_CHARS = 600
+
+function clipPreviewText(value: string, maxChars = MAX_PREVIEW_SNIPPET_CHARS): string {
+  if (value.length <= maxChars) return value
+  return `${value.slice(0, maxChars)}…`
+}
+
+function getWordTextForPreview(blockIndex?: number): string {
+  const editor = state.superdoc?.activeEditor as any
+  const doc = editor?.state?.doc
+  if (!doc) return ''
+  if (typeof blockIndex === 'number' && blockIndex >= 1 && typeof doc.childCount === 'number' && typeof doc.child === 'function') {
+    const idx = blockIndex - 1
+    if (idx >= 0 && idx < doc.childCount) {
+      return String(doc.child(idx)?.textContent ?? '')
+    }
+  }
+  if (typeof doc.textContent === 'string') return doc.textContent
+  const chunks: string[] = []
+  if (typeof doc.descendants === 'function') {
+    doc.descendants((node: any) => {
+      if (node?.isText && typeof node.text === 'string') chunks.push(node.text)
+    })
+  }
+  return chunks.join('')
+}
+
+function readExcelCellPreview(
+  sheetName: string | undefined,
+  row: number,
+  col: number,
+): { sheet: string; value: string } {
+  const wb = state.workbook as any
+  if (!wb) return { sheet: sheetName ?? 'Sheet1', value: '' }
+  const allSheets = typeof wb.getAllSheets === 'function' ? wb.getAllSheets() : []
+  const activeSheet = typeof wb.getSheet === 'function' ? wb.getSheet() : allSheets[0]
+  const targetSheet = sheetName
+    ? (Array.isArray(allSheets)
+      ? allSheets.find((s: any) => String(s?.name ?? '').toLowerCase() === sheetName.toLowerCase())
+      : undefined)
+    : activeSheet ?? allSheets[0]
+  const resolvedName = String(targetSheet?.name ?? sheetName ?? 'Sheet1')
+  let cell: any = null
+  if (Array.isArray(targetSheet?.data) && Array.isArray(targetSheet.data[row])) {
+    cell = targetSheet.data[row][col]
+  } else if (Array.isArray(targetSheet?.celldata)) {
+    const entry = targetSheet.celldata.find((item: any) => item?.r === row && item?.c === col)
+    cell = entry?.v ?? null
+  }
+  if (cell == null) return { sheet: resolvedName, value: '' }
+  const formula = typeof cell.f === 'string' && cell.f.trim() ? cell.f.trim() : ''
+  const display = cell.m !== undefined && cell.m !== null && String(cell.m) !== ''
+    ? String(cell.m)
+    : cell.v !== undefined && cell.v !== null
+      ? String(cell.v)
+      : ''
+  if (formula) {
+    const normalized = formula.startsWith('=') ? formula : `=${formula}`
+    return { sheet: resolvedName, value: display ? `${display} [${normalized}]` : normalized }
+  }
+  return { sheet: resolvedName, value: display }
+}
+
+function extractCodeRangeSlice(
+  value: string,
+  start: { lineNumber: number; column: number },
+  end: { lineNumber: number; column: number },
+): string {
+  const lines = value.split('\n')
+  const startLineIdx = Math.max(0, Math.min(lines.length - 1, start.lineNumber - 1))
+  const endLineIdx = Math.max(startLineIdx, Math.min(lines.length - 1, end.lineNumber - 1))
+  if (startLineIdx === endLineIdx) {
+    return (lines[startLineIdx] ?? '').slice(Math.max(0, start.column - 1), Math.max(0, end.column - 1))
+  }
+  const parts: string[] = []
+  parts.push((lines[startLineIdx] ?? '').slice(Math.max(0, start.column - 1)))
+  for (let i = startLineIdx + 1; i < endLineIdx; i++) {
+    parts.push(lines[i] ?? '')
+  }
+  parts.push((lines[endLineIdx] ?? '').slice(0, Math.max(0, end.column - 1)))
+  return parts.join('\n')
+}
+
+async function buildSingleCommandDiffs(
+  command: AgentEditCommand,
+): Promise<{ ok: true; diffs: DocumentEditDiffItem[] } | { ok: false; error: string }> {
+  const validationError = validateBatchSubCommand(command)
+  if (validationError) {
+    return { ok: false, error: validationError }
+  }
+
+  if (
+    command.action === 'insertCodeText'
+    || command.action === 'replaceCodeRange'
+    || command.action === 'deleteCodeRange'
+  ) {
+    const editor = state.codeEditor
+    if (!editor) return { ok: false, error: 'Code editor not ready' }
+    const start = (command.line !== undefined || command.column !== undefined)
+      ? validateCodePosition(editor, command.line, command.column)
+      : validateCodePosition(editor, codePosition(command).lineNumber, codePosition(command).column)
+    if (!start) return { ok: false, error: 'INVALID_RANGE' }
+    const end = (command.endLine !== undefined || command.endColumn !== undefined)
+      ? validateCodePosition(editor, command.endLine, command.endColumn)
+      : { ...start }
+    if (!end || !positionsOrdered(start, end)) return { ok: false, error: 'INVALID_RANGE' }
+    const before = extractCodeRangeSlice(editor.getValue(), start, end)
+    const after = command.action === 'deleteCodeRange'
+      ? ''
+      : command.action === 'replaceCodeRange'
+        ? (command.replace ?? command.text ?? '')
+        : (command.text ?? '')
+    const location = start.lineNumber === end.lineNumber && start.column === end.column
+      ? `L${start.lineNumber}:${start.column}`
+      : `L${start.lineNumber}:${start.column}-L${end.lineNumber}:${end.column}`
+    return {
+      ok: true,
+      diffs: [{
+        action: command.action,
+        location,
+        before: clipPreviewText(before),
+        after: clipPreviewText(after),
+        locate: { kind: 'text', line: start.lineNumber, column: start.column },
+      }],
+    }
+  }
+
+  if (command.action === 'setCellValue') {
+    const parsed = command.ref ? parseA1Ref(command.ref) : null
+    const row = parsed ? parsed.row : finiteInt(command.row)
+    const col = parsed ? parsed.col : finiteInt(command.col)
+    if (row === null || col === null || row < 0 || col < 0) {
+      return { ok: false, error: 'INVALID_CELL_REFERENCE' }
+    }
+    const ref = parsed?.ref ?? formatA1Ref(row, col)
+    const sheetHint = parsed?.sheet ?? command.sheet
+    const existing = readExcelCellPreview(sheetHint, row, col)
+    const after = command.value === null || command.value === undefined ? '' : String(command.value)
+    return {
+      ok: true,
+      diffs: [{
+        action: 'setCellValue',
+        location: `${existing.sheet}!${ref}`,
+        before: clipPreviewText(existing.value),
+        after: clipPreviewText(after),
+        locate: { kind: 'excel', sheet: existing.sheet, row, col, ref },
+      }],
+    }
+  }
+
+  if (command.action === 'setCells') {
+    const cells = Array.isArray(command.cells) ? command.cells : []
+    if (cells.length === 0) return { ok: false, error: 'set_cells requires a non-empty cells array' }
+    const diffs: DocumentEditDiffItem[] = []
+    for (const item of cells) {
+      const parsed = item.ref ? parseA1Ref(item.ref) : null
+      const row = parsed ? parsed.row : finiteInt(item.row)
+      const col = parsed ? parsed.col : finiteInt(item.col)
+      if (row === null || col === null || row < 0 || col < 0) {
+        return { ok: false, error: 'INVALID_CELL_REFERENCE' }
+      }
+      const ref = parsed?.ref ?? formatA1Ref(row, col)
+      const sheetHint = parsed?.sheet ?? item.sheet ?? command.sheet
+      const existing = readExcelCellPreview(sheetHint, row, col)
+      const after = item.value === null || item.value === undefined ? '' : String(item.value)
+      diffs.push({
+        action: 'setCellValue',
+        location: `${existing.sheet}!${ref}`,
+        before: clipPreviewText(existing.value),
+        after: clipPreviewText(after),
+        locate: { kind: 'excel', sheet: existing.sheet, row, col, ref },
+      })
+    }
+    return { ok: true, diffs }
+  }
+
+  if (command.action === 'replaceText') {
+    const search = command.search ?? ''
+    const replace = command.replace ?? ''
+    if (!search) return { ok: false, error: 'Empty search' }
+
+    if (state.kind === 'text') {
+      const content = state.codeEditor ? state.codeEditor.getValue() : state.plainText
+      const idx = content.indexOf(search)
+      const pos = idx >= 0 ? offsetToCodePosition(content, idx) : { lineNumber: 1, column: 1 }
+      return {
+        ok: true,
+        diffs: [{
+          action: 'replaceText',
+          location: idx >= 0 ? `L${pos.lineNumber}:${pos.column}` : 'text',
+          before: clipPreviewText(search),
+          after: clipPreviewText(replace),
+          locate: { kind: 'text', line: pos.lineNumber, column: pos.column, search },
+        }],
+      }
+    }
+
+    if (state.kind === 'pdf') {
+      return {
+        ok: true,
+        diffs: [{
+          action: 'replaceText',
+          location: command.startPage ? `P${command.startPage}` : 'PDF',
+          before: clipPreviewText(search),
+          after: clipPreviewText(replace),
+          locate: { kind: 'pdf', search, page: command.startPage },
+        }],
+      }
+    }
+
+    const location = typeof command.blockIndex === 'number'
+      ? `Block #${command.blockIndex}`
+      : 'Word'
+    return {
+      ok: true,
+      diffs: [{
+        action: 'replaceText',
+        location,
+        before: clipPreviewText(search),
+        after: clipPreviewText(replace),
+        locate: { kind: 'word', blockIndex: command.blockIndex, search },
+      }],
+    }
+  }
+
+  if (command.action === 'insertText' || command.action === 'appendParagraph') {
+    const text = command.text ?? ''
+    const posLabel = command.action === 'appendParagraph'
+      ? 'end'
+      : command.afterBlock !== undefined
+        ? `after Block #${command.afterBlock}`
+        : command.beforeBlock !== undefined
+          ? `before Block #${command.beforeBlock}`
+          : (command.position ?? 'cursor')
+    if (state.kind === 'text') {
+      const pos = state.codeEditor ? codePosition(command) : { lineNumber: 1, column: 1 }
+      return {
+        ok: true,
+        diffs: [{
+          action: command.action,
+          location: state.codeEditor ? `L${pos.lineNumber}:${pos.column}` : posLabel,
+          before: '',
+          after: clipPreviewText(text),
+          locate: { kind: 'text', line: pos.lineNumber, column: pos.column },
+        }],
+      }
+    }
+    if (state.kind === 'pdf') {
+      return {
+        ok: true,
+        diffs: [{
+          action: command.action,
+          location: `PDF (${posLabel})`,
+          before: '',
+          after: clipPreviewText(text),
+          locate: { kind: 'pdf', page: command.startPage },
+        }],
+      }
+    }
+    return {
+      ok: true,
+      diffs: [{
+        action: command.action,
+        location: posLabel,
+        before: '',
+        after: clipPreviewText(text),
+        locate: { kind: 'word', blockIndex: command.afterBlock ?? command.beforeBlock },
+      }],
+    }
+  }
+
+  if (command.action === 'formatText') {
+    const styleParts: string[] = []
+    if (command.bold !== undefined) styleParts.push(`bold:${command.bold}`)
+    if (command.italic !== undefined) styleParts.push(`italic:${command.italic}`)
+    if (command.underline !== undefined) styleParts.push(`underline:${command.underline}`)
+    if (command.strike !== undefined) styleParts.push(`strike:${command.strike}`)
+    if (command.color) styleParts.push(`color:${command.color}`)
+    if (command.highlight) styleParts.push(`highlight:${command.highlight}`)
+    if (command.fontFamily) styleParts.push(`font:${command.fontFamily}`)
+    if (command.fontSize) styleParts.push(`size:${command.fontSize}`)
+    if (command.align) styleParts.push(`align:${command.align}`)
+    if (command.headingLevel !== undefined) styleParts.push(`H${command.headingLevel}`)
+    const targetText = command.search ?? getWordTextForPreview(command.blockIndex)
+    return {
+      ok: true,
+      diffs: [{
+        action: 'formatText',
+        location: command.blockIndex !== undefined ? `Block #${command.blockIndex}` : 'Word',
+        before: clipPreviewText(targetText),
+        after: clipPreviewText(styleParts.join(', ') || 'format'),
+        locate: { kind: 'word', blockIndex: command.blockIndex, search: command.search },
+      }],
+    }
+  }
+
+  if (command.action === 'editTable') {
+    const tableLoc = command.tableIndex !== undefined
+      ? `Table #${command.tableIndex}${command.row !== undefined && command.col !== undefined ? ` (${command.row},${command.col})` : ''}`
+      : 'Table'
+    const afterSummary = command.text
+      ?? (command.headers ? command.headers.join(' | ') : '')
+      ?? (command.operation ?? 'editTable')
+    return {
+      ok: true,
+      diffs: [{
+        action: 'editTable',
+        location: tableLoc,
+        before: '',
+        after: clipPreviewText(afterSummary || (command.operation ?? 'editTable')),
+        locate: { kind: 'word', blockIndex: command.afterBlock },
+      }],
+    }
+  }
+
+  if (command.action === 'deleteBlock') {
+    const blockText = getWordTextForPreview(command.blockIndex)
+    return {
+      ok: true,
+      diffs: [{
+        action: 'deleteBlock',
+        location: command.blockIndex !== undefined ? `Block #${command.blockIndex}` : 'Block',
+        before: clipPreviewText(blockText),
+        after: '',
+        locate: { kind: 'word', blockIndex: command.blockIndex },
+      }],
+    }
+  }
+
+  return {
+    ok: true,
+    diffs: [{
+      action: command.action,
+      location: state.kind,
+      before: '',
+      after: clipPreviewText(command.text ?? command.replace ?? ''),
+    }],
+  }
+}
+
+async function buildCommandPreview(
+  command: AgentEditCommand,
+  generation: number,
+): Promise<DocumentPreviewResult> {
+  const operationId = command.operationId ?? crypto.randomUUID()
+  const diffs: DocumentEditDiffItem[] = []
+
+  if (command.action === 'batchEdits') {
+    const items = Array.isArray(command.edits) ? command.edits : []
+    if (items.length === 0) {
+      return { ok: false, operationId, error: 'batch_edits requires a non-empty edits array' }
+    }
+    for (let i = 0; i < items.length; i++) {
+      const rawItem = items[i]
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        return { ok: false, operationId, error: `Edit #${i + 1} must be an object` }
+      }
+      const sub = normalizeBatchSubCommand(rawItem, command)
+      if (!sub || sub.action === 'batchEdits') {
+        return { ok: false, operationId, error: `Edit #${i + 1} has unsupported action` }
+      }
+      const subPreview = await buildSingleCommandDiffs(sub)
+      if (!subPreview.ok) {
+        return { ok: false, operationId, error: subPreview.error }
+      }
+      diffs.push(...subPreview.diffs)
+    }
+  } else {
+    const single = await buildSingleCommandDiffs(command)
+    if (!single.ok) {
+      return { ok: false, operationId, error: single.error }
+    }
+    diffs.push(...single.diffs)
+  }
+
+  const first = diffs[0]
+  const location = diffs.length > 1
+    ? `${first?.location ?? state.kind} (+${diffs.length - 1})`
+    : (first?.location ?? state.kind)
+  const preview: DocumentEditPreview = {
+    operationId,
+    action: command.action,
+    documentPath: state.filePath,
+    documentKind: state.kind,
+    baseRevision: state.revision,
+    generation,
+    summary: command.action === 'batchEdits'
+      ? `batchEdits (${diffs.length})`
+      : command.action,
+    location,
+    diffs,
+    locate: first?.locate,
+  }
+  return { ok: true, preview }
 }

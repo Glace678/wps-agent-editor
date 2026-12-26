@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,8 +17,12 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { AnimatedEllipsis } from '@/components/ui/animated-ellipsis'
 import { ProviderLogo } from './ProviderLogo'
+import { DocumentEditCard, EditPolicyToggle } from './DocumentEditCard'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { documentBridge } from '@/lightweight-office/agent/document-bridge'
+import { editApprovalGate } from '@/lightweight-office/agent/edit-approval-gate'
+import { useAgentStore } from '@/stores/agent.store'
 import {
   buildCollaborationTranscript,
   isSystemLineKey,
@@ -31,6 +35,7 @@ import type {
   AgentConfig,
   CollaborationMode,
 } from '@/types/agent'
+import type { DocumentLocateTarget } from '@/types/document'
 import type { ProviderDefinition } from '@/types/provider'
 
 interface CollaborationChatProps {
@@ -283,6 +288,17 @@ export function CollaborationChat({
     [providers],
   )
 
+  const documentEditCards = useAgentStore((state) => state.documentEditCards)
+  const editCardsByOperationId = useMemo(
+    () => new Map(documentEditCards.map((card) => [card.operationId, card])),
+    [documentEditCards],
+  )
+
+  const handleLocate = useCallback((target?: DocumentLocateTarget) => {
+    if (!target) return
+    documentBridge.locate(target)
+  }, [])
+
   const items = useMemo(
     () => buildCollaborationTranscript(events, agents, mode),
     [events, agents, mode],
@@ -437,6 +453,11 @@ export function CollaborationChat({
           </div>
         </header>
 
+        {/* Document Edit Confirmation Policy Strip */}
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/40 bg-muted/20 px-2.5 py-1">
+          <EditPolicyToggle />
+        </div>
+
         {/* WeChat-style transcript */}
         <ScrollArea className="min-h-0 flex-1" data-testid="collaboration-transcript">
           <div className="space-y-3 px-3 py-3">
@@ -477,6 +498,33 @@ export function CollaborationChat({
                     providers={providers}
                     providersById={providersById}
                   />
+                )
+              }
+
+              if (item.kind === 'document-edit') {
+                const liveCard = editCardsByOperationId.get(item.operationId)
+                const requestId = item.requestId ?? liveCard?.requestId
+                const preview = item.preview ?? liveCard?.preview
+                const status = liveCard?.status ?? item.status
+                return (
+                  <div key={item.key} className="flex items-start gap-2" data-testid="collaboration-document-edit">
+                    <AgentAvatar identity={item.agent} providersById={providersById} />
+                    <div className="min-w-0 flex-1">
+                      <DocumentEditCard
+                        action={item.action}
+                        status={status}
+                        agentName={item.agent.agentName || item.agent.agentId}
+                        preview={preview}
+                        error={item.error ?? liveCard?.error}
+                        rejectedByUser={item.rejectedByUser ?? liveCard?.rejectedByUser}
+                        autoApplied={item.autoApplied ?? liveCard?.autoApplied}
+                        canAct={Boolean(requestId && editApprovalGate.hasPending(requestId))}
+                        onApprove={requestId ? () => editApprovalGate.approve(requestId) : undefined}
+                        onReject={requestId ? () => editApprovalGate.reject(requestId) : undefined}
+                        onLocate={handleLocate}
+                      />
+                    </div>
+                  </div>
                 )
               }
 

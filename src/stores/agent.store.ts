@@ -1,5 +1,12 @@
 import { create } from 'zustand'
-import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage } from '@/types/agent'
+import type {
+  AgentAttachment,
+  AgentCollaborationEvent,
+  AgentConfig,
+  AgentEditPolicy,
+  ChatMessage,
+  DocumentEditCardRecord,
+} from '@/types/agent'
 import type {
   CodexImportResult,
   ConversationRecord,
@@ -10,7 +17,31 @@ import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
 const MAX_CLOSED_RUN_IDS = 64
+const MAX_DOCUMENT_EDIT_CARDS = 200
+const AGENT_EDIT_POLICY_STORAGE_KEY = 'wae.agentEditPolicy'
 const closedRunIds = new Set<string>()
+
+function readPersistedEditPolicy(): AgentEditPolicy {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(AGENT_EDIT_POLICY_STORAGE_KEY)
+      if (raw === 'auto-apply' || raw === 'confirm') return raw
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+  return 'confirm'
+}
+
+function writePersistedEditPolicy(policy: AgentEditPolicy): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(AGENT_EDIT_POLICY_STORAGE_KEY, policy)
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
 
 function markRunClosed(runId: string | null | undefined): void {
   if (!runId) return
@@ -44,6 +75,8 @@ interface AgentState {
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
+  editPolicy: AgentEditPolicy
+  documentEditCards: DocumentEditCardRecord[]
 
   setAgents: (agents: AgentConfig[]) => void
   setActiveAgentId: (id: string | null) => void
@@ -78,6 +111,13 @@ interface AgentState {
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
   addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
   clearCollaborationEvents: () => void
+  setEditPolicy: (policy: AgentEditPolicy) => void
+  upsertDocumentEditCard: (card: DocumentEditCardRecord) => void
+  updateDocumentEditCard: (
+    idOrOperationId: string,
+    patch: Partial<Pick<DocumentEditCardRecord, 'status' | 'error' | 'rejectedByUser' | 'autoApplied'>>,
+  ) => void
+  clearDocumentEditCards: (agentId?: string) => void
 }
 
 function findDuplicateCollaborationEventIndex(
@@ -164,6 +204,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
+  editPolicy: readPersistedEditPolicy(),
+  documentEditCards: [],
 
   setAgents: (agents) => set({ agents }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
@@ -383,4 +425,36 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
   )),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
+  setEditPolicy: (policy) => {
+    writePersistedEditPolicy(policy)
+    set({ editPolicy: policy })
+  },
+  upsertDocumentEditCard: (card) => set((state) => {
+    const idx = state.documentEditCards.findIndex(
+      (item) => item.id === card.id || (card.operationId && item.operationId === card.operationId),
+    )
+    const next = idx >= 0
+      ? state.documentEditCards.map((item, i) => (i === idx ? { ...item, ...card } : item))
+      : [...state.documentEditCards, card]
+    const trimmed = next.length > MAX_DOCUMENT_EDIT_CARDS
+      ? next.slice(next.length - MAX_DOCUMENT_EDIT_CARDS)
+      : next
+    return { documentEditCards: trimmed }
+  }),
+  updateDocumentEditCard: (idOrOperationId, patch) => set((state) => {
+    let changed = false
+    const next = state.documentEditCards.map((item) => {
+      if (item.id !== idOrOperationId && item.operationId !== idOrOperationId && item.requestId !== idOrOperationId) {
+        return item
+      }
+      changed = true
+      return { ...item, ...patch }
+    })
+    return changed ? { documentEditCards: next } : state
+  }),
+  clearDocumentEditCards: (agentId) => set((state) => {
+    if (!agentId) return { documentEditCards: [] }
+    const next = state.documentEditCards.filter((item) => item.agentId !== agentId)
+    return next.length === state.documentEditCards.length ? state : { documentEditCards: next }
+  }),
 }))

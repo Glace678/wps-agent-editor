@@ -1,5 +1,32 @@
 import type { ProviderReasoningEffort } from './provider'
-import type { DocumentEngine, DocumentPosition, DocumentRange } from './document'
+import type { DocumentEditPreview, DocumentEngine, DocumentPosition, DocumentRange } from './document'
+
+/** Policy governing whether mutating AI document edits require user confirmation. */
+export type AgentEditPolicy = 'confirm' | 'auto-apply'
+
+export type DocumentEditCardStatus =
+  | 'pending'
+  | 'applied'
+  | 'rejected'
+  | 'cancelled'
+  | 'stale'
+  | 'error'
+
+export interface DocumentEditCardRecord {
+  id: string
+  requestId: string
+  operationId: string
+  runId?: string
+  agentId?: string
+  agentName?: string
+  action: string
+  status: DocumentEditCardStatus
+  preview: DocumentEditPreview
+  timestamp: number
+  error?: string
+  rejectedByUser?: boolean
+  autoApplied?: boolean
+}
 
 export type AgentReasoningSelection =
   | { kind: 'auto' }

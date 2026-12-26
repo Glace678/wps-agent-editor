@@ -4,7 +4,9 @@ import type {
   AgentCollaborationEventType,
   AgentConfig,
   CollaborationMode,
+  DocumentEditCardStatus,
 } from '@/types/agent'
+import type { DocumentEditPreview } from '@/types/document'
 import { resolveAgentIdentity, type AgentIdentity } from './agent-model'
 
 /** A right-aligned bubble: the user task that started the collaboration. */
@@ -65,6 +67,21 @@ export interface SystemTranscriptItem {
   params: Record<string, string>
 }
 
+/** Interactive confirmation and structured diff card for a mutating document edit. */
+export interface DocumentEditTranscriptItem {
+  kind: 'document-edit'
+  key: string
+  operationId: string
+  requestId?: string
+  agent: AgentIdentity
+  action: string
+  status: DocumentEditCardStatus
+  preview?: DocumentEditPreview
+  error?: string
+  rejectedByUser?: boolean
+  autoApplied?: boolean
+}
+
 const SYSTEM_LINE_KEYS: readonly SystemLineKey[] = [
   'directorReady',
   'synthesizerReady',
@@ -92,6 +109,7 @@ export type TranscriptItem =
   | TypingTranscriptItem
   | DelegationTranscriptItem
   | SystemTranscriptItem
+  | DocumentEditTranscriptItem
 
 type InternalItem =
   | (TaskTranscriptItem & { hidden?: boolean })
@@ -99,6 +117,7 @@ type InternalItem =
   | (TypingTranscriptItem & { hidden?: boolean })
   | (DelegationTranscriptItem & { hidden?: boolean })
   | (SystemTranscriptItem & { hidden?: boolean })
+  | (DocumentEditTranscriptItem & { hidden?: boolean })
 
 const TOOL_BLOCK = /```tool[\s\S]*?```/gi
 const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer):/
@@ -261,6 +280,18 @@ interface TranscriptContext {
     providerId?: string
     model?: string
   }): AgentIdentity
+  upsertDocumentEdit(
+    event: AgentCollaborationEvent,
+    patch: {
+      status: DocumentEditCardStatus
+      requestId?: string
+      preview?: DocumentEditPreview
+      error?: string
+      rejectedByUser?: boolean
+      autoApplied?: boolean
+    },
+  ): void
+  cancelPendingDocumentEdits(): void
 }
 
 function createTranscriptContext(
@@ -286,6 +317,7 @@ function createTranscriptContext(
   const settledSpeech = new Set<string>()
   const typingByAgent = new Map<string, string>()
   const typingByInvocation = new Map<string, string>()
+  const documentEditByOperation = new Map<string, string>()
 
   const identityOfRef: TranscriptContext['identityOfRef'] = (ref) =>
     resolveAgentIdentity(ref, agents)
@@ -436,6 +468,46 @@ function createTranscriptContext(
     },
     isSpeechSettled: (key) => settledSpeech.has(key),
     identityOfRef,
+    upsertDocumentEdit: (event, patch) => {
+      const opId = event.operationId || nextKey()
+      const existingKey = event.operationId ? documentEditByOperation.get(event.operationId) : undefined
+      if (existingKey) {
+        const existing = itemsByKey.get(existingKey)
+        if (existing && existing.kind === 'document-edit') {
+          existing.status = patch.status
+          if (patch.requestId !== undefined) existing.requestId = patch.requestId
+          if (patch.preview !== undefined) existing.preview = patch.preview
+          if (patch.error !== undefined) existing.error = patch.error
+          if (patch.rejectedByUser !== undefined) existing.rejectedByUser = patch.rejectedByUser
+          if (patch.autoApplied !== undefined) existing.autoApplied = patch.autoApplied
+          return
+        }
+      }
+      const key = nextKey()
+      pushItem({
+        kind: 'document-edit',
+        key,
+        operationId: opId,
+        requestId: patch.requestId,
+        agent: identityOfRef(event),
+        action: event.action || event.tool || 'edit',
+        status: patch.status,
+        preview: patch.preview,
+        error: patch.error,
+        rejectedByUser: patch.rejectedByUser,
+        autoApplied: patch.autoApplied,
+      })
+      if (event.operationId) {
+        documentEditByOperation.set(event.operationId, key)
+      }
+    },
+    cancelPendingDocumentEdits: () => {
+      for (const item of items) {
+        if (item.kind === 'document-edit' && item.status === 'pending') {
+          item.status = 'cancelled'
+        }
+      }
+    },
   }
 }
 
@@ -543,19 +615,87 @@ const onAgentTool: TranscriptEventHandler = (event, ctx) => {
   })
 }
 
+function isReadOnlyDocumentAction(action?: string): boolean {
+  return action === 'read_document' || action === 'readDocument'
+}
+
+function extractResultObject(result: unknown): Record<string, unknown> | null {
+  return result && typeof result === 'object' && !Array.isArray(result)
+    ? result as Record<string, unknown>
+    : null
+}
+
+function extractPreviewFromResult(result: unknown): DocumentEditPreview | undefined {
+  const obj = extractResultObject(result)
+  if (!obj) return undefined
+  const candidate = obj.preview
+  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    return candidate as DocumentEditPreview
+  }
+  return undefined
+}
+
+const onApprovalRequired: TranscriptEventHandler = (event, ctx) => {
+  ctx.settleTyping(event.agentId)
+  const resultObj = extractResultObject(event.result)
+  const requestId = typeof resultObj?.requestId === 'string' ? resultObj.requestId : undefined
+  const preview = extractPreviewFromResult(event.result)
+  ctx.upsertDocumentEdit(event, {
+    status: 'pending',
+    requestId,
+    preview,
+  })
+}
+
+const onRunPaused: TranscriptEventHandler = (event, ctx) => {
+  ctx.settleTyping(event.agentId)
+}
+
 const onDocumentOperationApplied: TranscriptEventHandler = (event, ctx) => {
   ctx.settleTyping(event.agentId)
-  ctx.pushSystem('documentApplied', 'info', {
-    agent: event.agentName || '',
-    action: event.action || '',
+  if (isReadOnlyDocumentAction(event.action)) {
+    ctx.pushSystem('documentApplied', 'info', {
+      agent: event.agentName || '',
+      action: event.action || '',
+    })
+    return
+  }
+  const resultObj = extractResultObject(event.result)
+  const preview = extractPreviewFromResult(event.result)
+  const autoApplied = resultObj?.autoApplied === true ? true : undefined
+  ctx.upsertDocumentEdit(event, {
+    status: 'applied',
+    preview,
+    autoApplied,
   })
 }
 
 const onDocumentOperationRejected: TranscriptEventHandler = (event, ctx) => {
   ctx.settleTyping(event.agentId)
-  ctx.pushSystem('documentRejected', 'warning', {
-    agent: event.agentName || '',
-    action: event.action || '',
+  if (isReadOnlyDocumentAction(event.action)) {
+    ctx.pushSystem('documentRejected', 'warning', {
+      agent: event.agentName || '',
+      action: event.action || '',
+    })
+    return
+  }
+  const resultObj = extractResultObject(event.result)
+  const rejectedByUser = resultObj?.rejectedByUser === true || event.phase === 'rejected-by-user'
+  const isStale = resultObj?.stale === true || resultObj?.conflict === true
+  const isCancelled = resultObj?.cancelled === true
+  const status: DocumentEditCardStatus = isStale
+    ? 'stale'
+    : isCancelled
+      ? 'cancelled'
+      : 'rejected'
+  const error = event.error
+    ?? (typeof resultObj?.error === 'string' ? resultObj.error : undefined)
+  const preview = extractPreviewFromResult(event.result)
+  ctx.upsertDocumentEdit(event, {
+    status,
+    preview,
+    error,
+    rejectedByUser,
   })
 }
 
@@ -583,6 +723,7 @@ const onRunComplete: TranscriptEventHandler = (_event, ctx) => {
 
 const onRunCancelled: TranscriptEventHandler = (_event, ctx) => {
   ctx.settleAllTyping()
+  ctx.cancelPendingDocumentEdits()
   // Cancel: end the typing spinner, but keep whatever partial answer arrived
   // as a still-streaming (unfinished-turn) bubble — the runCancelled warning
   // row itself carries the termination signal.
@@ -608,6 +749,8 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-answer': onAgentMessage,
   'agent-delegated': onAgentDelegated,
   'agent-tool': onAgentTool,
+  'approval-required': onApprovalRequired,
+  'run-paused': onRunPaused,
   'document-operation-applied': onDocumentOperationApplied,
   'document-operation-rejected': onDocumentOperationRejected,
   handoff: onHandoff,

@@ -1,4 +1,5 @@
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
+import { editApprovalGate } from '@/lightweight-office/agent/edit-approval-gate'
 import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
@@ -22,6 +23,7 @@ import {
 import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
+import { EditPolicyToggle } from './DocumentEditCard'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 import type { ConversationMessage } from '@/types/generated'
@@ -65,7 +67,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    addCollaborationEventBatch, clearCollaborationEvents,
+    addCollaborationEventBatch, clearCollaborationEvents, clearDocumentEditCards,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
@@ -446,17 +448,19 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       return
     }
     loadConversation(targetAgentId, conversation)
+    clearDocumentEditCards(targetAgentId)
     clearCollaborationEvents()
     setTaskStatus(t('agentUi.conversationLoaded', { title: conversation.summary.title }))
-  }, [activeAgentId, clearCollaborationEvents, isRunning, loadConversation, setTaskStatus, t])
+  }, [activeAgentId, clearCollaborationEvents, clearDocumentEditCards, isRunning, loadConversation, setTaskStatus, t])
 
   const handleNewConversation = useCallback(() => {
     if (!activeAgentId || isRunning) return
     loadRequestSeqRef.current += 1
     clearMessages(activeAgentId)
+    clearDocumentEditCards(activeAgentId)
     clearCollaborationEvents()
     setTaskStatus('')
-  }, [activeAgentId, clearCollaborationEvents, clearMessages, isRunning, setTaskStatus])
+  }, [activeAgentId, clearCollaborationEvents, clearDocumentEditCards, clearMessages, isRunning, setTaskStatus])
 
   const handleDeleteConversation = useCallback(async () => {
     if (!activeAgentId || !activeConversationId || isRunning || useAgentStore.getState().isRunning) return
@@ -477,10 +481,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       && useAgentStore.getState().activeAgentId === targetAgentId
     ) {
       clearMessages(targetAgentId)
+      clearDocumentEditCards(targetAgentId)
       clearCollaborationEvents()
       setTaskStatus('')
     }
-  }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
+  }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearDocumentEditCards, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
 
   const handleMultiAgent = useCallback(async (
     task: string,
@@ -564,6 +569,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleStop = useCallback(() => {
     if (!activeRunId || isStopping) return
     const targetRunId = activeRunId
+    editApprovalGate.cancelRun(targetRunId)
     flushPendingCollaborationEvents()
     flushPendingStreamDeltas()
     setIsStopping(true)
@@ -719,6 +725,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           onEdit={(agent) => { setEditingAgent(agent); setShowConfig(true) }}
           providers={providers}
         />
+
+        {/* Document Edit Confirmation Policy Strip */}
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/40 bg-muted/20 px-2.5 py-1">
+          <EditPolicyToggle />
+        </div>
 
         {/* Chat Area (Dominant Workspace) */}
         <AgentChat

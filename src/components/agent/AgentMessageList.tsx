@@ -6,10 +6,20 @@ import { FileIcon } from '@/components/file-manager/FileIcon'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
 
-type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
+type ListProps = {
+  messages: ChatMessage[]
+  agentName: string
+  agentColor: string
+  hasStructuredEditCards?: boolean
+}
 type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
 
-export const AgentMessageList = memo(function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
+export const AgentMessageList = memo(function AgentMessageList({
+  messages,
+  agentName,
+  agentColor,
+  hasStructuredEditCards = false,
+}: ListProps) {
   const { t } = useTranslation()
   return (
     <>
@@ -19,6 +29,7 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
           msg={msg}
           agentName={agentName}
           agentColor={agentColor}
+          hasStructuredEditCards={hasStructuredEditCards}
           t={t}
         />
       ))}
@@ -27,7 +38,13 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
 })
 
 // Stream updates replace just their target message. Finished rows retain their object identity.
-const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {
+const MessageBubble = memo(function MessageBubble({
+  msg,
+  agentName,
+  agentColor,
+  hasStructuredEditCards,
+  t,
+}: BubbleProps) {
   const isUser = msg.role === 'user'
   const attachments = msg.attachments ?? msg.attachmentPreviews
   const content = msg.content ?? ''
@@ -99,7 +116,7 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
             only available signal. Once the wire message carries structured
             tool metadata, switch this to `msg.toolCalls?.length`
             (review §07-26B). */}
-        {!isUser && content.includes('```tool') && (
+        {!isUser && !hasStructuredEditCards && content.includes('```tool') && (
           <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
             <Wrench className="h-3 w-3 text-amber-500" />
             <span>{t('agentUi.documentOperationExecuted')}</span>
