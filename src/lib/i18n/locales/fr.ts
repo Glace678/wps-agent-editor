@@ -341,6 +341,9 @@ export const fr = {
     screenshotCopyFailed: 'Impossible de copier la capture dans le presse-papiers',
     screenshotPreview: 'Aperçu de la capture d’écran',
     insertFunction: "Insérer une fonction",
+    unsupportedChartsBanner: 'Ce classeur contient des graphiques Excel intégrés qui ne sont pas pris en charge. L’enregistrement écrasera le fichier sans les graphiques — utilisez Enregistrer sous pour conserver l’original.',
+    unsupportedChartsSaveConfirm: 'Ce classeur contient des graphiques Excel intégrés qui ne sont pas pris en charge. L’écrasement du fichier d’origine supprimera définitivement tous les graphiques. Continuer quand même ?',
+    dismissChartWarning: 'Fermer l’avertissement',
   },
   agentUi: {
     addAttachment: 'Joindre des fichiers',

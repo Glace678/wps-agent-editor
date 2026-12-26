@@ -1,10 +1,11 @@
 import { desktopApi } from '@/platform'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, X } from 'lucide-react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
-import type { Op, Sheet } from '@fortune-sheet/core'
+import { defaultSettings, type Op, type Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
@@ -14,11 +15,12 @@ import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
-import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
+import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheetsWithMetadata } from '../utils/xlsx-convert'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
   invalidateCachedWorkbookSheets,
+  normalizeWorkbookCacheKey,
   setCachedWorkbookSheets,
 } from '../utils/xlsx-workbook-cache'
 import { createFallbackSystemFontFaces, getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
@@ -41,6 +43,12 @@ interface ExcelEditorProps {
 }
 
 const DIRTY_CHECK_SETTLE_MS = 120
+
+// Fortune Sheet's default cellContextMenu exposes an unimplemented "chart"
+// entry with no handler in @fortune-sheet/react; omit it explicitly.
+const EXCEL_CELL_CONTEXT_MENU = (defaultSettings.cellContextMenu ?? []).filter(
+  (item) => item !== 'chart',
+)
 
 const INITIAL_CONTENT_ROOT_PATHS = new Set([
   'data',
@@ -102,6 +110,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
   const [watchInitialEdits, setWatchInitialEdits] = useState(true)
   const [error, setError] = useState(false)
+  const [unsupportedChartCount, setUnsupportedChartCount] = useState(0)
+  const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
+  const hasUnsupportedChartsRef = useRef(false)
+  const hasUnsupportedCharts = unsupportedChartCount > 0
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
   // when async system font discovery finishes — zero remount, zero flicker.
@@ -196,6 +208,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     setSheets(null)
     setWatchInitialEdits(true)
     setError(false)
+    setUnsupportedChartCount(0)
+    setChartWarningDismissed(false)
+    hasUnsupportedChartsRef.current = false
     workbookRef.current = null
     readyRef.current = false
     mountedWorkbookRef.current = false
@@ -241,10 +256,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           : null
         let loaded: Sheet[]
         let provisionalFingerprint: string
+        let chartCount = 0
         if (cachedHit) {
           prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
+          chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
         } else {
           let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
           prefetchedBuffer = null
@@ -253,9 +270,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             return
           }
           try {
-            loaded = sourceExtension === 'csv'
-              ? csvBufferToSheets(buffer)
-              : await xlsxBufferToSheets(buffer)
+            if (sourceExtension === 'csv') {
+              loaded = csvBufferToSheets(buffer)
+            } else {
+              const imported = await xlsxBufferToSheetsWithMetadata(buffer)
+              loaded = imported.sheets
+              chartCount = imported.unsupportedChartCount
+            }
           } finally {
             buffer = null
           }
@@ -264,9 +285,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           if (cancelled) return
           provisionalFingerprint = fingerprintExcelSheets(loaded)
           if (openStat.exists) {
-            setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint)
+            setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
+              hasUnsupportedCharts: chartCount > 0,
+              unsupportedChartCount: chartCount,
+            })
           }
         }
+        hasUnsupportedChartsRef.current = chartCount > 0
+        setUnsupportedChartCount(chartCount)
         sheetsRef.current = loaded
         lastContentSnapshotRef.current = loaded
         // Provisional baseline until Fortune expands the model after mount.
@@ -321,6 +347,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
           target = selected.path
         }
+        const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
+        if (hasUnsupportedChartsRef.current && overwritesOriginal) {
+          const confirmed = window.confirm(t('excelEditor.unsupportedChartsSaveConfirm'))
+          if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
+        }
         // Snapshot after confirmation. Edits to the same tab while serializing
         // or writing must remain dirty instead of being mistaken for saved.
         const snapshot = workbookRef.current?.getAllSheets()
@@ -341,6 +372,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         invalidateCachedWorkbookSheets(filePath)
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
+        if (overwritesOriginal && hasUnsupportedChartsRef.current) {
+          hasUnsupportedChartsRef.current = false
+          setUnsupportedChartCount(0)
+        }
         savePathRef.current = target
         try {
           const stat = await desktopApi.files.stat(target)
@@ -597,26 +632,51 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }
 
   return (
-    <div
-      ref={shellRef}
-      // No permanent transform/will-change here: a persistently composited
-      // layer is exempt from Chromium's device-pixel snapping, and at
-      // fractional DPR (Windows 125%/134%/150%) the whole worksheet canvas
-      // gets bilinearly resampled into soft, blurry text. Promotion is applied
-      // only while panels animate (see fortune-sheet-theme.css).
-      className="excel-editor-shell h-full min-h-0 w-full"
-      data-manages-document-zoom
-      data-testid="excel-editor-shell"
-    >
-      <Workbook
-        key={`${filePath}:${reloadToken}:${workbookLanguage}`}
-        ref={handleWorkbookRef}
-        data={workbookData}
-        onChange={handleChange}
-        onOp={watchInitialEdits ? handleInitialOperations : undefined}
-        lang={workbookLanguage}
-        defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
-      />
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {hasUnsupportedCharts && !chartWarningDismissed && (
+        <div
+          role="alert"
+          data-testid="excel-unsupported-charts-banner"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span className="leading-snug">{t('excelEditor.unsupportedChartsBanner')}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setChartWarningDismissed(true)}
+            aria-label={t('excelEditor.dismissChartWarning')}
+            title={t('excelEditor.dismissChartWarning')}
+            data-testid="excel-unsupported-charts-dismiss"
+            className="shrink-0 rounded p-0.5 text-amber-800/80 transition-colors hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200/80 dark:hover:bg-amber-400/20 dark:hover:text-amber-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      <div
+        ref={shellRef}
+        // No permanent transform/will-change here: a persistently composited
+        // layer is exempt from Chromium's device-pixel snapping, and at
+        // fractional DPR (Windows 125%/134%/150%) the whole worksheet canvas
+        // gets bilinearly resampled into soft, blurry text. Promotion is applied
+        // only while panels animate (see fortune-sheet-theme.css).
+        className="excel-editor-shell min-h-0 w-full flex-1"
+        data-manages-document-zoom
+        data-testid="excel-editor-shell"
+      >
+        <Workbook
+          key={`${filePath}:${reloadToken}:${workbookLanguage}`}
+          ref={handleWorkbookRef}
+          data={workbookData}
+          cellContextMenu={EXCEL_CELL_CONTEXT_MENU}
+          onChange={handleChange}
+          onOp={watchInitialEdits ? handleInitialOperations : undefined}
+          lang={workbookLanguage}
+          defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
+        />
+      </div>
     </div>
   )
 }
