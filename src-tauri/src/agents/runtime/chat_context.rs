@@ -3,8 +3,8 @@ use super::*;
 const PORTABLE_CONTINUATION_MARKER: &str = "This is a portable continuation of a longer saved conversation. The host retained the original request and the most recent context while omitting older messages to stay compatible with external model limits. Continue the current task from the retained context. Do not claim to remember omitted details; ask for a specific missing detail only when it is essential.";
 const PORTABLE_LOW_WATERMARK_NUM: usize = 65;
 const PORTABLE_LOW_WATERMARK_DEN: usize = 100;
-const MAX_BATCH_EDITS: usize = 64;
-const MAX_SET_CELLS: usize = 500;
+pub(super) const MAX_BATCH_EDITS: usize = 64;
+pub(super) const MAX_SET_CELLS: usize = 500;
 
 pub(super) async fn build_provider_messages(
     runtime: &AgentRuntime,
@@ -471,28 +471,73 @@ fn validate_cell_scalar(value: &Value) -> AppResult<()> {
     }
 }
 
-pub(super) fn build_document_command(
-    call: &ParsedToolCall,
-    run_id: &str,
-    agent: &AgentConfig,
-    operation_id: &str,
-) -> AppResult<Value> {
+fn resolve_batch_sub_edit_tool(entry: &Map<String, Value>) -> AppResult<&'static str> {
+    let raw_name = match (entry.get("action"), entry.get("tool")) {
+        (Some(action), Some(tool)) => {
+            let action_str = action.as_str().ok_or_else(|| {
+                AppError::invalid("Each entry in batch_edits.edits must have a string action")
+            })?;
+            let tool_str = tool.as_str().ok_or_else(|| {
+                AppError::invalid("Each entry in batch_edits.edits must have a string tool")
+            })?;
+            if normalize_batch_tool_name(action_str) != normalize_batch_tool_name(tool_str) {
+                return Err(AppError::invalid(
+                    "batch_edits entry action and tool must match",
+                ));
+            }
+            tool_str
+        }
+        (Some(action), None) => action.as_str().ok_or_else(|| {
+            AppError::invalid("Each entry in batch_edits.edits must have a string action")
+        })?,
+        (None, Some(tool)) => tool.as_str().ok_or_else(|| {
+            AppError::invalid("Each entry in batch_edits.edits must have a string tool")
+        })?,
+        (None, None) => {
+            return Err(AppError::invalid(
+                "Each entry in batch_edits.edits must specify a document tool or action",
+            ));
+        }
+    };
+    let Some(tool_name) = normalize_batch_tool_name(raw_name) else {
+        return Err(AppError::invalid(format!(
+            "Unsupported document tool in batch_edits: {raw_name}"
+        )));
+    };
+    if tool_name == "batch_edits" {
+        return Err(AppError::invalid(
+            "Nested batch_edits entries are not allowed",
+        ));
+    }
+    if !is_document_tool(tool_name) {
+        return Err(AppError::invalid(format!(
+            "Unsupported document tool in batch_edits: {raw_name}"
+        )));
+    }
+    Ok(tool_name)
+}
+
+fn build_document_command_body(
+    tool: &str,
+    args: &Map<String, Value>,
+    allow_batch: bool,
+    cumulative_cells: Option<&mut usize>,
+) -> AppResult<Map<String, Value>> {
     let mut command = Map::new();
-    let action = match call.tool.as_str() {
+    let action = match tool {
         "read_document" => {
             for field in ["startBlock", "endBlock", "startPage", "endPage", "maxRows"] {
-                copy_optional_u64(&call.args, &mut command, field)?;
+                copy_optional_u64(args, &mut command, field)?;
             }
             for field in ["search", "sheet"] {
-                copy_optional_string(&call.args, &mut command, field)?;
+                copy_optional_string(args, &mut command, field)?;
             }
             "readDocument"
         }
         "insert_text" => {
-            let text = required_string(&call.args, "text", false)?;
+            let text = required_string(args, "text", false)?;
             command.insert("text".to_owned(), Value::String(text));
-            let position = call
-                .args
+            let position = args
                 .get("position")
                 .and_then(Value::as_str)
                 .unwrap_or("cursor");
@@ -502,54 +547,49 @@ pub(super) fn build_document_command(
                 ));
             }
             command.insert("position".to_owned(), Value::String(position.to_owned()));
-            copy_optional_u64(&call.args, &mut command, "afterBlock")?;
-            copy_optional_u64(&call.args, &mut command, "beforeBlock")?;
-            copy_optional_format(&call.args, &mut command)?;
+            copy_optional_u64(args, &mut command, "afterBlock")?;
+            copy_optional_u64(args, &mut command, "beforeBlock")?;
+            copy_optional_format(args, &mut command)?;
             "insertText"
         }
         "append_paragraph" => {
             command.insert(
                 "text".to_owned(),
-                Value::String(required_string(&call.args, "text", false)?),
+                Value::String(required_string(args, "text", false)?),
             );
-            copy_optional_format(&call.args, &mut command)?;
+            copy_optional_format(args, &mut command)?;
             "appendParagraph"
         }
         "replace_text" => {
             command.insert(
                 "search".to_owned(),
-                Value::String(required_string(&call.args, "search", true)?),
+                Value::String(required_string(args, "search", true)?),
             );
             command.insert(
                 "replace".to_owned(),
-                Value::String(required_string(&call.args, "replace", false)?),
+                Value::String(required_string(args, "replace", false)?),
             );
             command.insert(
                 "all".to_owned(),
-                Value::Bool(
-                    call.args
-                        .get("all")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                ),
+                Value::Bool(args.get("all").and_then(Value::as_bool).unwrap_or(false)),
             );
-            copy_optional_u64(&call.args, &mut command, "blockIndex")?;
-            copy_optional_u64(&call.args, &mut command, "occurrence")?;
-            copy_optional_string(&call.args, &mut command, "before")?;
-            copy_optional_string(&call.args, &mut command, "after")?;
+            copy_optional_u64(args, &mut command, "blockIndex")?;
+            copy_optional_u64(args, &mut command, "occurrence")?;
+            copy_optional_string(args, &mut command, "before")?;
+            copy_optional_string(args, &mut command, "after")?;
             "replaceText"
         }
         "format_text" => {
             for field in ["search", "color", "highlight", "fontFamily"] {
-                copy_optional_string(&call.args, &mut command, field)?;
+                copy_optional_string(args, &mut command, field)?;
             }
             for field in ["blockIndex", "occurrence", "headingLevel"] {
-                copy_optional_u64(&call.args, &mut command, field)?;
+                copy_optional_u64(args, &mut command, field)?;
             }
             for field in ["bold", "italic", "underline", "strike"] {
-                copy_optional_bool(&call.args, &mut command, field)?;
+                copy_optional_bool(args, &mut command, field)?;
             }
-            if let Some(raw) = call.args.get("fontSize") {
+            if let Some(raw) = args.get("fontSize") {
                 if !raw.is_null() {
                     let size = raw
                         .as_f64()
@@ -560,7 +600,7 @@ pub(super) fn build_document_command(
                     command.insert("fontSize".to_owned(), Value::from(size));
                 }
             }
-            if let Some(raw) = call.args.get("align") {
+            if let Some(raw) = args.get("align") {
                 if !raw.is_null() {
                     let align = raw
                         .as_str()
@@ -576,13 +616,13 @@ pub(super) fn build_document_command(
             "formatText"
         }
         "edit_table" => {
-            let operation = required_string(&call.args, "operation", true)?;
+            let operation = required_string(args, "operation", true)?;
             command.insert("operation".to_owned(), Value::String(operation));
             for field in ["rows", "cols", "tableIndex", "row", "col", "afterBlock"] {
-                copy_optional_u64(&call.args, &mut command, field)?;
+                copy_optional_u64(args, &mut command, field)?;
             }
-            copy_optional_string(&call.args, &mut command, "text")?;
-            if let Some(raw) = call.args.get("position") {
+            copy_optional_string(args, &mut command, "text")?;
+            if let Some(raw) = args.get("position") {
                 if !raw.is_null() {
                     let position = raw
                         .as_str()
@@ -593,7 +633,7 @@ pub(super) fn build_document_command(
                     command.insert("position".to_owned(), Value::String(position.to_owned()));
                 }
             }
-            if let Some(headers) = call.args.get("headers") {
+            if let Some(headers) = args.get("headers") {
                 if !headers.is_null() {
                     let items = headers.as_array().ok_or_else(|| {
                         AppError::invalid("edit_table headers must be an array of strings")
@@ -606,7 +646,7 @@ pub(super) fn build_document_command(
                     command.insert("headers".to_owned(), Value::Array(items.clone()));
                 }
             }
-            if let Some(data) = call.args.get("data") {
+            if let Some(data) = args.get("data") {
                 if !data.is_null() {
                     let rows = data.as_array().ok_or_else(|| {
                         AppError::invalid("edit_table data must be a 2D array of strings")
@@ -625,8 +665,7 @@ pub(super) fn build_document_command(
             "editTable"
         }
         "delete_block" => {
-            let block_index = call
-                .args
+            let block_index = args
                 .get("blockIndex")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| {
@@ -636,8 +675,12 @@ pub(super) fn build_document_command(
             "deleteBlock"
         }
         "batch_edits" => {
-            let edits = call
-                .args
+            if !allow_batch {
+                return Err(AppError::invalid(
+                    "Nested batch_edits entries are not allowed",
+                ));
+            }
+            let edits = args
                 .get("edits")
                 .and_then(Value::as_array)
                 .ok_or_else(|| AppError::invalid("batch_edits requires an edits array"))?;
@@ -646,113 +689,64 @@ pub(super) fn build_document_command(
                     "batch_edits requires between 1 and {MAX_BATCH_EDITS} edit entries"
                 )));
             }
+            let mut batch_cell_count = 0usize;
             let mut validated_edits = Vec::with_capacity(edits.len());
             for entry_value in edits {
                 let entry = entry_value.as_object().ok_or_else(|| {
                     AppError::invalid("Each entry in batch_edits.edits must be an object")
                 })?;
-                let raw_name = match (entry.get("action"), entry.get("tool")) {
-                    (Some(action), Some(tool)) => {
-                        let action_str = action.as_str().ok_or_else(|| {
-                            AppError::invalid(
-                                "Each entry in batch_edits.edits must have a string action",
-                            )
-                        })?;
-                        let tool_str = tool.as_str().ok_or_else(|| {
-                            AppError::invalid(
-                                "Each entry in batch_edits.edits must have a string tool",
-                            )
-                        })?;
-                        if normalize_batch_tool_name(action_str)
-                            != normalize_batch_tool_name(tool_str)
-                        {
-                            return Err(AppError::invalid(
-                                "batch_edits entry action and tool must match",
-                            ));
-                        }
-                        tool_str
-                    }
-                    (Some(action), None) => action.as_str().ok_or_else(|| {
-                        AppError::invalid(
-                            "Each entry in batch_edits.edits must have a string action",
-                        )
-                    })?,
-                    (None, Some(tool)) => tool.as_str().ok_or_else(|| {
-                        AppError::invalid("Each entry in batch_edits.edits must have a string tool")
-                    })?,
-                    (None, None) => {
-                        return Err(AppError::invalid(
-                            "Each entry in batch_edits.edits must specify a document tool or action",
-                        ));
-                    }
-                };
-                let Some(tool_name) = normalize_batch_tool_name(raw_name) else {
-                    return Err(AppError::invalid(format!(
-                        "Unsupported document tool in batch_edits: {raw_name}"
-                    )));
-                };
-                if tool_name == "batch_edits" {
-                    return Err(AppError::invalid(
-                        "Nested batch_edits entries are not allowed",
-                    ));
-                }
-                if !is_document_tool(tool_name) {
-                    return Err(AppError::invalid(format!(
-                        "Unsupported document tool in batch_edits: {raw_name}"
-                    )));
-                }
+                let tool_name = resolve_batch_sub_edit_tool(entry)?;
                 let sub_args = match entry.get("args") {
-                    Some(raw_args) => raw_args
-                        .as_object()
-                        .ok_or_else(|| {
-                            AppError::invalid("batch_edits entry args must be an object")
-                        })?
-                        .clone(),
-                    None => entry.clone(),
+                    Some(raw_args) => raw_args.as_object().ok_or_else(|| {
+                        AppError::invalid("batch_edits entry args must be an object")
+                    })?,
+                    None => entry,
                 };
-                let sub_call = ParsedToolCall {
-                    tool: tool_name.to_owned(),
-                    args: sub_args,
-                };
-                validated_edits.push(build_document_command(
-                    &sub_call,
-                    run_id,
-                    agent,
-                    operation_id,
-                )?);
+                let normalized_sub = build_document_command_body(
+                    tool_name,
+                    sub_args,
+                    false,
+                    Some(&mut batch_cell_count),
+                )?;
+                validated_edits.push(Value::Object(normalized_sub));
             }
             command.insert("edits".to_owned(), Value::Array(validated_edits));
             "batchEdits"
         }
         "set_cell_value" => {
-            let has_ref = call
-                .args
+            let has_ref = args
                 .get("ref")
                 .and_then(Value::as_str)
                 .is_some_and(|value| !value.trim().is_empty());
-            let has_rc = call.args.get("row").and_then(Value::as_u64).is_some()
-                && call.args.get("col").and_then(Value::as_u64).is_some();
+            let has_rc = args.get("row").and_then(Value::as_u64).is_some()
+                && args.get("col").and_then(Value::as_u64).is_some();
             if !has_ref && !has_rc {
                 return Err(AppError::invalid(
                     "set_cell_value requires either a non-empty ref or integer row and col",
                 ));
             }
-            let value = call
-                .args
+            let value = args
                 .get("value")
                 .ok_or_else(|| AppError::invalid("set_cell_value requires a value argument"))?;
             validate_cell_scalar(value)?;
-            copy_optional_string(&call.args, &mut command, "ref")?;
-            copy_optional_u64(&call.args, &mut command, "row")?;
-            copy_optional_u64(&call.args, &mut command, "col")?;
-            copy_optional_string(&call.args, &mut command, "sheet")?;
-            copy_optional_bool(&call.args, &mut command, "allowOverwriteFormula")?;
+            if let Some(total_cells) = cumulative_cells {
+                *total_cells = total_cells.saturating_add(1);
+                if *total_cells > MAX_SET_CELLS {
+                    return Err(AppError::invalid(format!(
+                        "batch_edits exceeds the maximum of {MAX_SET_CELLS} total cell updates"
+                    )));
+                }
+            }
+            copy_optional_string(args, &mut command, "ref")?;
+            copy_optional_u64(args, &mut command, "row")?;
+            copy_optional_u64(args, &mut command, "col")?;
+            copy_optional_string(args, &mut command, "sheet")?;
+            copy_optional_bool(args, &mut command, "allowOverwriteFormula")?;
             command.insert("value".to_owned(), value.clone());
             "setCellValue"
         }
         "set_cells" => {
-            let cells = call
-                .args
+            let cells = args
                 .get("cells")
                 .and_then(Value::as_array)
                 .ok_or_else(|| AppError::invalid("set_cells requires a cells array"))?;
@@ -761,6 +755,15 @@ pub(super) fn build_document_command(
                     "set_cells requires between 1 and {MAX_SET_CELLS} cell entries"
                 )));
             }
+            if let Some(total_cells) = cumulative_cells {
+                *total_cells = total_cells.saturating_add(cells.len());
+                if *total_cells > MAX_SET_CELLS {
+                    return Err(AppError::invalid(format!(
+                        "batch_edits exceeds the maximum of {MAX_SET_CELLS} total cell updates"
+                    )));
+                }
+            }
+            let mut normalized_cells = Vec::with_capacity(cells.len());
             for cell in cells {
                 let object = cell
                     .as_object()
@@ -776,18 +779,37 @@ pub(super) fn build_document_command(
                         "Each set_cells entry requires ref or row and col",
                     ));
                 }
+                let mut normalized_cell = Map::new();
+                copy_optional_string(object, &mut normalized_cell, "ref")?;
+                copy_optional_u64(object, &mut normalized_cell, "row")?;
+                copy_optional_u64(object, &mut normalized_cell, "col")?;
+                copy_optional_string(object, &mut normalized_cell, "sheet")?;
+                copy_optional_bool(object, &mut normalized_cell, "allowOverwriteFormula")?;
                 if let Some(value) = object.get("value") {
                     validate_cell_scalar(value)?;
+                    normalized_cell.insert("value".to_owned(), value.clone());
                 }
+                copy_optional_string(object, &mut normalized_cell, "text")?;
+                normalized_cells.push(Value::Object(normalized_cell));
             }
-            copy_optional_string(&call.args, &mut command, "sheet")?;
-            copy_optional_bool(&call.args, &mut command, "allowOverwriteFormula")?;
-            command.insert("cells".to_owned(), Value::Array(cells.clone()));
+            copy_optional_string(args, &mut command, "sheet")?;
+            copy_optional_bool(args, &mut command, "allowOverwriteFormula")?;
+            command.insert("cells".to_owned(), Value::Array(normalized_cells));
             "setCells"
         }
         _ => return Err(AppError::invalid("Unsupported document tool")),
     };
     command.insert("action".to_owned(), Value::String(action.to_owned()));
+    Ok(command)
+}
+
+pub(super) fn build_document_command(
+    call: &ParsedToolCall,
+    run_id: &str,
+    agent: &AgentConfig,
+    operation_id: &str,
+) -> AppResult<Value> {
+    let mut command = build_document_command_body(&call.tool, &call.args, true, None)?;
     command.insert(
         "operationId".to_owned(),
         Value::String(operation_id.to_owned()),
