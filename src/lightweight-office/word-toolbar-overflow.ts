@@ -37,6 +37,8 @@ const VISUAL_ORDER = [
   'undo',
   'redo',
   'search',
+  'documentMode',
+  'addComment',
   'acceptTrackedChangeBySelection',
   'rejectTrackedChangeOnSelection',
   'zoom',
@@ -66,6 +68,8 @@ const VISUAL_ORDER = [
 
 /** 首次出现前的兜底值；出现后会被当前主题下的 DOM 实测宽度替代。 */
 const FALLBACK_ITEM_WIDTHS: Record<string, number> = {
+  documentMode: 92,
+  addComment: 34,
   zoom: 56,
   fontFamily: 160,
   // Keep the first pass aligned with the compact Word CSS before the browser

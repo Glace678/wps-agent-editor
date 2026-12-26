@@ -57,6 +57,7 @@ const WORD_TOOLBAR_TEXT_KEYS = [
   'documentEditingModeDescription',
   'documentSuggestingModeDescription',
   'documentViewingModeDescription',
+  'addComment',
 ] as const
 
 export type WordToolbarTextKey = (typeof WORD_TOOLBAR_TEXT_KEYS)[number]
@@ -135,6 +136,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: '直接编辑文档',
     documentSuggestingModeDescription: '将编辑内容记录为修订',
     documentViewingModeDescription: '仅查看文档的最终版本',
+    addComment: '新建批注',
   },
   en: {
     undo: 'Undo',
@@ -192,6 +194,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Edit document directly',
     documentSuggestingModeDescription: 'Edits become suggestions',
     documentViewingModeDescription: 'View clean version of document only',
+    addComment: 'Add comment',
   },
   ja: {
     undo: '元に戻す',
@@ -249,6 +252,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: '文書を直接編集します',
     documentSuggestingModeDescription: '編集内容を提案として記録します',
     documentViewingModeDescription: '文書の最終版のみを表示します',
+    addComment: 'コメントを追加',
   },
   es: {
     undo: 'Deshacer',
@@ -306,6 +310,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Editar el documento directamente',
     documentSuggestingModeDescription: 'Las ediciones se convierten en sugerencias',
     documentViewingModeDescription: 'Ver solo la versión final del documento',
+    addComment: 'Agregar comentario',
   },
   pt: {
     undo: 'Desfazer',
@@ -363,6 +368,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Editar o documento diretamente',
     documentSuggestingModeDescription: 'As edições se tornam sugestões',
     documentViewingModeDescription: 'Ver apenas a versão final do documento',
+    addComment: 'Adicionar comentário',
   },
   de: {
     undo: 'Rückgängig',
@@ -420,6 +426,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Dokument direkt bearbeiten',
     documentSuggestingModeDescription: 'Änderungen werden als Vorschläge erfasst',
     documentViewingModeDescription: 'Nur die endgültige Dokumentversion anzeigen',
+    addComment: 'Kommentar hinzufügen',
   },
   fr: {
     undo: 'Annuler',
@@ -477,6 +484,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Modifier directement le document',
     documentSuggestingModeDescription: 'Les modifications deviennent des suggestions',
     documentViewingModeDescription: 'Afficher uniquement la version finale du document',
+    addComment: 'Ajouter un commentaire',
   },
   ru: {
     undo: 'Отменить',
@@ -534,6 +542,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Редактировать документ напрямую',
     documentSuggestingModeDescription: 'Сохранять правки как предложения',
     documentViewingModeDescription: 'Показывать только окончательную версию документа',
+    addComment: 'Добавить примечание',
   },
   ar: {
     undo: 'تراجع',
@@ -591,11 +600,31 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'تحرير المستند مباشرةً',
     documentSuggestingModeDescription: 'تحويل التعديلات إلى اقتراحات',
     documentViewingModeDescription: 'عرض النسخة النهائية من المستند فقط',
+    addComment: 'إضافة تعليق',
   },
 } satisfies Record<LanguageCode, WordToolbarTexts>
 
 export function getWordToolbarTexts(language: LanguageCode): WordToolbarTexts {
   return WORD_TOOLBAR_TEXTS[language]
+}
+
+export type WordDocumentMode = 'editing' | 'suggesting' | 'viewing'
+
+const LOCALIZED_DOCUMENT_MODE_LABELS = new Map<string, WordDocumentMode>([
+  ['editing', 'editing'],
+  ['suggesting', 'suggesting'],
+  ['viewing', 'viewing'],
+])
+
+for (const texts of Object.values(WORD_TOOLBAR_TEXTS)) {
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentEditingMode.trim().toLowerCase(), 'editing')
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentSuggestingMode.trim().toLowerCase(), 'suggesting')
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentViewingMode.trim().toLowerCase(), 'viewing')
+}
+
+export function resolveWordDocumentModeFromLabel(value: unknown): WordDocumentMode | null {
+  if (typeof value !== 'string') return null
+  return LOCALIZED_DOCUMENT_MODE_LABELS.get(value.trim().toLowerCase()) ?? null
 }
 
 const disabledTooltipMarkers = new Set(
@@ -1254,6 +1283,7 @@ const TOOLBAR_ITEM_NAME_TO_TEXT_KEY: Record<string, WordToolbarTextKey> = {
   zoom: 'zoom',
   acceptTrackedChangeBySelection: 'trackChangesAccept',
   rejectTrackedChangeOnSelection: 'trackChangesReject',
+  addComment: 'addComment',
 }
 
 interface LiveToolbarItemLike {
@@ -1265,6 +1295,7 @@ interface LiveSuperToolbarLike {
   config?: { texts?: Record<string, string> }
   toolbarItems?: LiveToolbarItemLike[]
   overflowItems?: LiveToolbarItemLike[]
+  updateToolbarState?: () => void
 }
 
 /**
@@ -1290,6 +1321,7 @@ export function syncWordToolbarLanguage(
     const textKey = TOOLBAR_ITEM_NAME_TO_TEXT_KEY[name]
     if (textKey) item.tooltip.value = texts[textKey]
   }
+  toolbar.updateToolbarState?.()
 }
 
 /**

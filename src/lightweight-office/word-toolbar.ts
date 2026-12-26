@@ -1,7 +1,7 @@
 import type { SystemFontFace } from './utils/system-fonts'
 import { getOrderedFontFamilyEntries } from './utils/system-fonts'
 import type { LanguageCode } from '../lib/i18n'
-import { getWordToolbarTexts } from './word-toolbar-i18n'
+import { getWordToolbarTexts, resolveWordDocumentModeFromLabel } from './word-toolbar-i18n'
 
 /**
  * SuperDoc 完整工具栏配置。
@@ -51,6 +51,8 @@ export const FULL_WORD_TOOLBAR_GROUPS = {
   right: [
     'formattingMarks',
     'zoom',
+    'documentMode',
+    'addComment',
     'acceptTrackedChangeBySelection',
     'rejectTrackedChangeOnSelection',
   ],
@@ -62,6 +64,12 @@ export const FULL_WORD_TOOLBAR_GROUPS = {
  */
 const HORIZONTAL_OVERFLOW_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><path d="M8 256a56 56 0 1 1 112 0A56 56 0 1 1 8 256zm160 0a56 56 0 1 1 112 0 56 56 0 1 1-112 0zm160 0a56 56 0 1 1 112 0 56 56 0 1 1-112 0z"/></svg>'
+
+/**
+ * 新建批注工具栏图标（与 SuperDoc 内置图标一致：不带 fill，由工具栏文字颜色着色）。
+ */
+const ADD_COMMENT_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><path d="M160 368c26.5 0 48 21.5 48 48l0 16 72.5-54.4c8.3-6.2 18.4-9.6 28.8-9.6L448 368c8.8 0 16-7.2 16-16l0-288c0-8.8-7.2-16-16-16L64 48c-8.8 0-16 7.2-16 16l0 288c0 8.8 7.2 16 16 16l96 0zm48 124l-.2 .2-5.1 3.8-17.1 12.8c-4.8 3.6-11.3 4.2-16.8 1.5s-8.8-8.2-8.8-14.3l0-21.3 0-6.4 0-.3 0-4 0-48-48 0-48 0c-35.3 0-64-28.7-64-64L0 64C0 28.7 28.7 0 64 0L448 0c35.3 0 64 28.7 64 64l0 288c0 35.3-28.7 64-64 64l-138.7 0L208 492zM232 120c0-13.3 10.7-24 24-24s24 10.7 24 24l0 64 64 0c13.3 0 24 10.7 24 24s-10.7 24-24 24l-64 0 0 64c0 13.3-10.7 24-24 24s-24-10.7-24-24l0-64-64 0c-13.3 0-24-10.7-24-24s10.7-24 24-24l64 0 0-64z"/></svg>'
 
 export interface WordToolbarFontOption {
   label: string
@@ -144,11 +152,57 @@ export function syncWordToolbarFonts(
   return updated
 }
 
+export interface WordEditorModuleOptions {
+  onAddComment?: () => void
+}
+
+interface SuperdocCommandToolbarLike {
+  emitCommand?: (payload: {
+    item?: { name?: { value?: string } | string }
+    argument?: unknown
+    option?: unknown
+  }) => unknown
+}
+
+/**
+ * SuperDoc 1.44's built-in `documentMode` dropdown emits the localized option
+ * `label` (e.g. "修订") to `emitCommand`, whereas its headless `document-mode`
+ * executor only accepts canonical `'editing' | 'suggesting' | 'viewing'`.
+ * Normalize localized labels before delegating to the original `emitCommand`.
+ */
+export function installWordDocumentModeCommandPolicy(
+  toolbar: SuperdocCommandToolbarLike | null | undefined,
+): () => void {
+  if (!toolbar || typeof toolbar.emitCommand !== 'function') return () => {}
+  const original = toolbar.emitCommand
+  const wrapped: NonNullable<SuperdocCommandToolbarLike['emitCommand']> = function (
+    this: unknown,
+    payload,
+  ) {
+    const name = readItemName(payload?.item)
+    if (name === 'documentMode') {
+      const normalized = resolveWordDocumentModeFromLabel(payload?.argument)
+      if (normalized) {
+        return original.call(this, { ...payload, argument: normalized })
+      }
+    }
+    return original.call(this, payload)
+  }
+  toolbar.emitCommand = wrapped
+  return () => {
+    if (toolbar.emitCommand === wrapped) {
+      toolbar.emitCommand = original
+    }
+  }
+}
+
 export function createFullWordEditorModules(
   fontFaces: readonly SystemFontFace[],
   language: LanguageCode,
+  options?: WordEditorModuleOptions,
 ) {
   const fonts = buildWordToolbarFonts(fontFaces)
+  const texts = getWordToolbarTexts(language)
 
   return {
     toolbar: {
@@ -165,12 +219,32 @@ export function createFullWordEditorModules(
         center: [...FULL_WORD_TOOLBAR_GROUPS.center],
         right: [...FULL_WORD_TOOLBAR_GROUPS.right],
       },
-      texts: getWordToolbarTexts(language),
+      customButtons: [
+        {
+          type: 'button' as const,
+          name: 'addComment',
+          command: () => {
+            options?.onAddComment?.()
+          },
+          icon: ADD_COMMENT_ICON_SVG,
+          tooltip: texts.addComment,
+          attributes: {
+            ariaLabel: texts.addComment,
+            'data-item': 'btn-addComment',
+          },
+        },
+      ],
+      texts,
       fonts,
     },
     // 启用内置查找/替换浮层（工具栏 search 会用到）
     surfaces: {
       findReplace: true,
+    },
+    comments: {
+      readOnly: false,
+      allowResolve: true,
+      displayMode: 'auto' as const,
     },
     trackChanges: {
       enabled: true,

@@ -5,7 +5,7 @@ import '../word-color-picker.css'
 import { SuperDocEditor } from '@superdoc-dev/react'
 import { MousePointer2 } from 'lucide-react'
 import DOMPurify from 'dompurify'
-import type { Editor, SuperDocInstance } from '@superdoc-dev/react'
+import type { DocumentMode, Editor, SuperDocInstance } from '@superdoc-dev/react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
@@ -27,9 +27,14 @@ import {
   loadSystemFontFaces,
   type SystemFontFace,
 } from '../utils/system-fonts'
-import { createFullWordEditorModules, syncWordToolbarFonts } from '../word-toolbar'
+import {
+  createFullWordEditorModules,
+  installWordDocumentModeCommandPolicy,
+  syncWordToolbarFonts,
+} from '../word-toolbar'
 import {
   installWordToolbarTooltipLocalization,
+  resolveWordDocumentModeFromLabel,
   syncWordToolbarLanguage,
 } from '../word-toolbar-i18n'
 import { installWordToolbarOverflowPolicy } from '../word-toolbar-overflow'
@@ -260,11 +265,30 @@ const WORD_FONT_EMPTY_TEXTS: Record<LanguageCode, string> = {
 
 const SUPERDOC_TELEMETRY_DISABLED = { enabled: false }
 
+const MUTATING_COMMENT_EVENTS = new Set([
+  'add',
+  'new',
+  'update',
+  'deleted',
+  'resolved',
+  'change-accepted',
+  'change-rejected',
+])
+
 type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordToolbarResizeCleanup?: () => void
   __wordToolbarOverflowCleanup?: () => void
   __wordFontColorPickerCleanup?: () => void
-  toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & { config?: { texts?: Record<string, string> } }) | null
+  __wordDocumentModeCleanup?: () => void
+  __wordCommentsDirtyCleanup?: () => void
+  toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
+    config?: { texts?: Record<string, string> }
+    emitCommand?: (payload: {
+      item?: { name?: { value?: string } | string }
+      argument?: unknown
+      option?: unknown
+    }) => unknown
+  }) | null
   activeEditor?: Editor | null
   editor?: Editor | null
 }
@@ -283,9 +307,13 @@ function cleanupWordInstanceHooks(inst: WordSuperdocWithCleanups | null): void {
   inst.__wordToolbarResizeCleanup?.()
   inst.__wordToolbarOverflowCleanup?.()
   inst.__wordFontColorPickerCleanup?.()
+  inst.__wordDocumentModeCleanup?.()
+  inst.__wordCommentsDirtyCleanup?.()
   delete inst.__wordToolbarResizeCleanup
   delete inst.__wordToolbarOverflowCleanup
   delete inst.__wordFontColorPickerCleanup
+  delete inst.__wordDocumentModeCleanup
+  delete inst.__wordCommentsDirtyCleanup
 }
 
 function isEditableFormControl(target: EventTarget | null): boolean {
@@ -310,7 +338,7 @@ function isWordToolbarControlTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   return Boolean(
     target.closest(
-      '.superdoc-toolbar, .sd-toolbar-dropdown-menu, .toolbar-dropdown-menu, .sd-font-combobox__listbox, .word-table-picker, .word-font-color-picker, .sd-find-replace, .link-input-ctn, .context-menu',
+      '.superdoc-toolbar, .sd-toolbar-dropdown-menu, .toolbar-dropdown-menu, .sd-font-combobox__listbox, .word-table-picker, .word-font-color-picker, .sd-find-replace, .link-input-ctn, .context-menu, .superdoc__right-sidebar, .superdoc__compact-comment-popover',
     ),
   )
 }
@@ -366,12 +394,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
+  const onDirtyRef = useRef(onDirty)
+  onDirtyRef.current = onDirty
+  const [documentMode, setDocumentMode] = useState<DocumentMode>('editing')
+  const documentModeRef = useRef<DocumentMode>(documentMode)
+  documentModeRef.current = documentMode
+  const handleAddCommentRef = useRef<() => void>(() => {})
   const [wordFontFaces, setWordFontFaces] = useState<SystemFontFace[]>(
     () => getCachedSystemFontFaces(language) ?? createFallbackSystemFontFaces(language),
   )
   const [wordEditorModules, setWordEditorModules] = useState<ReturnType<typeof createFullWordEditorModules>>(() => {
     const initialFaces = getCachedSystemFontFaces(language) ?? createFallbackSystemFontFaces(language)
-    return createFullWordEditorModules(initialFaces, language)
+    return createFullWordEditorModules(initialFaces, language, {
+      onAddComment: () => handleAddCommentRef.current(),
+    })
   })
   const modulesLanguageRef = useRef<LanguageCode>(language)
   const lastTransactionRef = useRef<{
@@ -414,6 +450,22 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
     isInitializedRef.current = true
   }, [])
+
+  handleAddCommentRef.current = () => {
+    const inst = instanceRef.current
+    if (!inst || documentModeRef.current === 'viewing') return
+    armDirtyTracking()
+    // Defer past the toolbar button's click event bubble; SuperDoc's comment
+    // composer mounts with a document click-outside listener that otherwise
+    // catches this same click and immediately cancels the pending comment.
+    window.setTimeout(() => {
+      if (instanceRef.current !== inst || documentModeRef.current === 'viewing') return
+      const commentsStore = (inst as unknown as {
+        commentsStore?: { showAddComment?: (superdoc: SuperDocInstance) => unknown } | null
+      }).commentsStore
+      commentsStore?.showAddComment?.(inst)
+    }, 0)
+  }
 
   const refreshWordViewSnapshot = useCallback((editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current)) => {
     if (!editor) return
@@ -723,6 +775,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     setSuperdocInstance(null)
     setEditorInstance(null)
     setTotalPages(null)
+    setDocumentMode('editing')
     setViewMode('page')
     setViewSnapshot({ html: '', outline: [] })
     documentBridge.clear()
@@ -736,7 +789,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       const cached = getCachedSystemFontFaces(languageRef.current)
       if (cached) {
         modulesLanguageRef.current = languageRef.current
-        setWordEditorModules(createFullWordEditorModules(cached, languageRef.current))
+        setWordEditorModules(createFullWordEditorModules(cached, languageRef.current, {
+          onAddComment: () => handleAddCommentRef.current(),
+        }))
       }
     }
 
@@ -1191,6 +1246,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     <div
       ref={editorRootRef}
       className="word-editor-panel relative h-full min-h-0 w-full flex-1"
+      data-word-document-mode={documentMode}
       data-word-view-mode={viewMode}
       data-word-eye-care={eyeCare ? 'true' : 'false'}
       data-manages-document-zoom
@@ -1202,7 +1258,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}
           contained
           document={document}
-          documentMode="editing"
+          documentMode={documentMode}
           role="editor"
           telemetry={SUPERDOC_TELEMETRY_DISABLED}
           zoom={zoomConfig}
@@ -1256,6 +1312,36 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             // 右端项（格式标记、文档模式等）优先收进「⋯」——覆盖 SuperDoc
             // 内置的「小屏先藏字体字号」降级清单。
             const toolbar = nextInst.toolbar
+            const uninstallDocumentModeCommandPolicy =
+              installWordDocumentModeCommandPolicy(toolbar)
+            const handleDocumentModeChange = (modeEvent?: { documentMode?: unknown }) => {
+              if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+              const nextMode = resolveWordDocumentModeFromLabel(modeEvent?.documentMode)
+              if (nextMode) {
+                setDocumentMode((current) => (current === nextMode ? current : nextMode))
+              }
+            }
+            nextInst.on?.('document-mode-change', handleDocumentModeChange)
+            nextInst.__wordDocumentModeCleanup = () => {
+              nextInst.off?.('document-mode-change', handleDocumentModeChange)
+              uninstallDocumentModeCommandPolicy()
+            }
+
+            const handleCommentsUpdate = (commentEvent?: { type?: unknown }) => {
+              if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+              const eventType = typeof commentEvent?.type === 'string' ? commentEvent.type : ''
+              if (!MUTATING_COMMENT_EVENTS.has(eventType)) return
+              if (!isInitializedRef.current) return
+              if (!documentBridge.isAgentMutating()) {
+                documentBridge.markUserEdit()
+              }
+              onDirtyRef.current()
+            }
+            nextInst.on?.('comments-update', handleCommentsUpdate)
+            nextInst.__wordCommentsDirtyCleanup = () => {
+              nextInst.off?.('comments-update', handleCommentsUpdate)
+            }
+
             nextInst.__wordToolbarOverflowCleanup =
               installWordToolbarOverflowPolicy(toolbar)
 
