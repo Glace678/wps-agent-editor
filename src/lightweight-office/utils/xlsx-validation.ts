@@ -23,11 +23,26 @@ const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
   lessThanOrEqual: 'lessThanOrEqualTo',
 }
 
-// Guard against OOM hangs when a single validation rule spans a very wide and
-// tall rendered worksheet (e.g. full-sheet rules on large layouts).
-const MAX_VALIDATION_CELLS_PER_RULE = 100_000
+const DATE_DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
+  between: 'between',
+  notBetween: 'notBetween',
+  equal: 'equal',
+  notEqual: 'notEqualTo',
+  lessThan: 'earlierThan',
+  lessThanOrEqual: 'noLaterThan',
+  greaterThan: 'laterThan',
+  greaterThanOrEqual: 'noEarlierThan',
+}
 
-const PLAIN_SINGLE_CELL_RE = /^([A-Za-z]+)(\d+)$/
+const EXCEL_DATE_SERIAL_RE = /^\d+(?:\.\d+)?$/
+const ISO_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})(?:[T\s].*)?$/
+const EXCEL_MIN_DATE_SERIAL = 1
+const EXCEL_MAX_DATE_SERIAL = 2_958_465
+
+// Per-sheet total entry budget so multi-rule or full-column/full-row sheets
+// never exhaust memory when expanded into Fortune's per-cell dataVerification map.
+export const MAX_DATA_VERIFICATION_CELLS = 50_000
+
 const COLUMN_ONLY_RANGE_RE = /^([A-Za-z]+):([A-Za-z]+)$/
 const ROW_ONLY_RANGE_RE = /^(\d+):(\d+)$/
 const UNBOUNDED_SQREF_TOKEN_RE = /^\$?(?:[A-Za-z]+:\$?[A-Za-z]+|\d+:\$?\d+)$/
@@ -43,6 +58,47 @@ function columnLettersToIndex(text: string): number {
     index = index * 26 + digit
   }
   return index - 1
+}
+
+/**
+ * Fast-path parser for plain single-cell keys (`A2`, `BC1048576`) that ExcelJS
+ * emits when loading a workbook. Returns null for ranges, multi-area sqrefs,
+ * `$`-anchored refs, or sheet-qualified refs so the caller falls back to
+ * `parseValidationRange`.
+ */
+function parsePlainSingleCell(
+  address: string,
+  maxRow: number,
+  maxCol: number,
+): { r: number; c: number; inBounds: boolean } | null {
+  const len = address.length
+  if (len < 2) return null
+  let i = 0
+  let col = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code >= 65 && code <= 90) {
+      col = col * 26 + (code - 64)
+      i += 1
+    } else if (code >= 97 && code <= 122) {
+      col = col * 26 + (code - 96)
+      i += 1
+    } else {
+      break
+    }
+  }
+  if (i === 0 || i === len) return null
+  let row = 0
+  while (i < len) {
+    const code = address.charCodeAt(i)
+    if (code < 48 || code > 57) return null
+    row = row * 10 + (code - 48)
+    i += 1
+  }
+  if (row < 1) return null
+  const r = row - 1
+  const c = col - 1
+  return { r, c, inBounds: r <= maxRow && c <= maxCol }
 }
 
 /** Parse a validation sqref token, including column-only (`A:A`, `A:C`) and
@@ -255,6 +311,58 @@ function dvFormulaText(value: unknown): string {
   return text
 }
 
+/** Format a Date using UTC calendar fields so Excel dates never shift across time zones. */
+function formatUtcDateYmd(date: Date): string {
+  const year = String(date.getUTCFullYear()).padStart(4, '0')
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/** Convert an Excel 1900-epoch date serial number to a YYYY-MM-DD string. */
+function excelSerialToYmd(serial: number): string {
+  const ms = Math.round((serial - 25569) * 86_400_000)
+  const date = new Date(ms)
+  return Number.isFinite(date.getTime()) ? formatUtcDateYmd(date) : String(serial)
+}
+
+/** Normalize an Excel date validation bound to YYYY-MM-DD while leaving formulas intact. */
+function dvDateFormulaText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? formatUtcDateYmd(value) : ''
+  }
+  if (typeof value === 'number') {
+    if (
+      Number.isFinite(value)
+      && value >= EXCEL_MIN_DATE_SERIAL
+      && value <= EXCEL_MAX_DATE_SERIAL
+    ) {
+      return excelSerialToYmd(value)
+    }
+    return String(value)
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return ''
+    if (trimmed.startsWith('=')) return trimmed
+    if (EXCEL_DATE_SERIAL_RE.test(trimmed)) {
+      const serial = Number(trimmed)
+      if (
+        Number.isFinite(serial)
+        && serial >= EXCEL_MIN_DATE_SERIAL
+        && serial <= EXCEL_MAX_DATE_SERIAL
+      ) {
+        return excelSerialToYmd(serial)
+      }
+    }
+    const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed)
+    if (isoMatch) return isoMatch[1]
+    return dvFormulaText(value)
+  }
+  return dvFormulaText(value)
+}
+
 /** Build one frozen Fortune dataVerification entry from an ExcelJS validation. */
 function toFortuneDataVerificationEntry(
   dv: unknown,
@@ -265,13 +373,21 @@ function toFortuneDataVerificationEntry(
     formulae?: unknown[]
     showErrorMessage?: boolean
     showInputMessage?: boolean
+    promptTitle?: string
     prompt?: string
+    errorTitle?: string
+    error?: string
+    errorStyle?: string
   }
   if (!validation || !validation.type || !Array.isArray(validation.formulae)) return null
-  const operator = DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
-  const value1 = dvFormulaText(validation.formulae[0])
+  const isDate = validation.type === 'date'
+  const operator = isDate
+    ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
+    : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
+  const formatBound = isDate ? dvDateFormulaText : dvFormulaText
+  const value1 = formatBound(validation.formulae[0])
   const value2 = validation.formulae[1] !== undefined
-    ? dvFormulaText(validation.formulae[1])
+    ? formatBound(validation.formulae[1])
     : ''
 
   let type: string
@@ -311,11 +427,24 @@ function toFortuneDataVerificationEntry(
     hintShow: Boolean(validation.showInputMessage && validation.prompt),
   }
   if (entry.hintShow) entry.hintText = validation.prompt
+  if (typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0) {
+    entry.promptTitle = validation.promptTitle
+  }
+  if (typeof validation.errorTitle === 'string' && validation.errorTitle.length > 0) {
+    entry.errorTitle = validation.errorTitle
+  }
+  if (typeof validation.error === 'string' && validation.error.length > 0) {
+    entry.error = validation.error
+  }
+  if (typeof validation.errorStyle === 'string' && validation.errorStyle.length > 0) {
+    entry.errorStyle = validation.errorStyle
+  }
   return Object.freeze(entry)
 }
 
 /** F2: expand worksheet-level data validations into per-cell entries bounded to
- *  the rendered worksheet dimensions, sharing one frozen entry per rule. */
+ *  the rendered worksheet dimensions, sharing one frozen entry per rule and
+ *  enforcing a hard per-sheet entry budget. */
 export function collectFortuneDataVerification(
   worksheet: ExcelJS.Worksheet,
   rawModelOverride?: Record<string, unknown>,
@@ -339,23 +468,21 @@ export function collectFortuneDataVerification(
   const maxCol = Math.min(renderedCols - 1, EXCEL_MAX_COLUMN)
 
   const entryCache = new Map<object, Readonly<Record<string, unknown>> | null>()
-  const expandedByRule = new Map<object, number>()
   const result: Record<string, Readonly<Record<string, unknown>>> = {}
-  let hasResult = false
+  let entryCount = 0
+  let truncated = false
 
   for (const address in model) {
+    if (truncated) break
     if (!Object.prototype.hasOwnProperty.call(model, address)) continue
     const dv = model[address]
     if (!dv || typeof dv !== 'object') continue
 
     // Fast path for plain single-cell keys emitted by ExcelJS's loaded model
     // (`A2`, `A3`, ...): skip out-of-bounds rows/columns without range parsing.
-    const singleMatch = PLAIN_SINGLE_CELL_RE.exec(address)
-    if (singleMatch) {
-      const r = Number(singleMatch[2]) - 1
-      if (r < 0 || r > maxRow) continue
-      const c = columnLettersToIndex(singleMatch[1])
-      if (c < 0 || c > maxCol) continue
+    const single = parsePlainSingleCell(address, maxRow, maxCol)
+    if (single) {
+      if (!single.inBounds) continue
 
       let entry = entryCache.get(dv)
       if (entry === undefined) {
@@ -364,11 +491,15 @@ export function collectFortuneDataVerification(
       }
       if (!entry) continue
 
-      const expanded = expandedByRule.get(dv) ?? 0
-      if (expanded >= MAX_VALIDATION_CELLS_PER_RULE) continue
-      result[`${r}_${c}`] = entry
-      expandedByRule.set(dv, expanded + 1)
-      hasResult = true
+      const key = `${single.r}_${single.c}`
+      if (!Object.prototype.hasOwnProperty.call(result, key)) {
+        if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+          truncated = true
+          break
+        }
+        entryCount += 1
+      }
+      result[key] = entry
       continue
     }
 
@@ -379,11 +510,8 @@ export function collectFortuneDataVerification(
     }
     if (!entry) continue
 
-    let expanded = expandedByRule.get(dv) ?? 0
-    if (expanded >= MAX_VALIDATION_CELLS_PER_RULE) continue
-
     for (const part of address.trim().split(/\s+/)) {
-      if (expanded >= MAX_VALIDATION_CELLS_PER_RULE) break
+      if (truncated) break
       const range = parseValidationRange(part, maxRow, maxCol)
       if (!range) continue
       const r1 = Math.max(0, range.r1)
@@ -393,22 +521,32 @@ export function collectFortuneDataVerification(
       if (r1 > r2 || c1 > c2) continue
 
       for (let r = r1; r <= r2; r += 1) {
+        if (truncated) break
         for (let c = c1; c <= c2; c += 1) {
-          if (expanded >= MAX_VALIDATION_CELLS_PER_RULE) break
-          result[`${r}_${c}`] = entry
-          expanded += 1
-          hasResult = true
+          const key = `${r}_${c}`
+          if (!Object.prototype.hasOwnProperty.call(result, key)) {
+            if (entryCount >= MAX_DATA_VERIFICATION_CELLS) {
+              truncated = true
+              break
+            }
+            entryCount += 1
+          }
+          result[key] = entry
         }
-        if (expanded >= MAX_VALIDATION_CELLS_PER_RULE) break
       }
     }
-    expandedByRule.set(dv, expanded)
   }
 
-  return hasResult ? (result as Sheet['dataVerification']) : undefined
+  if (truncated) {
+    console.warn(
+      `[xlsx-validation] Data verification entries truncated at ${MAX_DATA_VERIFICATION_CELLS} cells for sheet "${worksheet.name ?? ''}"`,
+    )
+  }
+
+  return entryCount > 0 ? (result as Sheet['dataVerification']) : undefined
 }
 
-/** Reverse of DV_OPERATOR_TO_FORTUNE for export. */
+/** Reverse of DV_OPERATOR_TO_FORTUNE and DATE_DV_OPERATOR_TO_FORTUNE for export. */
 const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> = {
   between: 'between',
   notBetween: 'notBetween',
@@ -418,6 +556,10 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   lessThan: 'lessThan',
   greaterOrEqualTo: 'greaterThanOrEqual',
   lessThanOrEqualTo: 'lessThanOrEqual',
+  earlierThan: 'lessThan',
+  noLaterThan: 'lessThanOrEqual',
+  laterThan: 'greaterThan',
+  noEarlierThan: 'greaterThanOrEqual',
 }
 
 const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
@@ -457,7 +599,19 @@ function toExcelDataValidation(
     allowBlank: true,
     showErrorMessage: entry.prohibitInput !== false,
     showInputMessage: entry.hintShow === true,
+    promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
+      ? entry.promptTitle
+      : undefined,
     prompt: typeof entry.hintText === 'string' ? entry.hintText : undefined,
+    errorTitle: typeof entry.errorTitle === 'string' && entry.errorTitle.length > 0
+      ? entry.errorTitle
+      : undefined,
+    error: typeof entry.error === 'string' && entry.error.length > 0
+      ? entry.error
+      : undefined,
+    errorStyle: typeof entry.errorStyle === 'string' && entry.errorStyle.length > 0
+      ? entry.errorStyle
+      : undefined,
   }
   const operator = FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between'
   switch (entry.type) {
@@ -505,7 +659,11 @@ function validationSignature(validation: DataValidation): string {
     validation.allowBlank ?? false,
     validation.showErrorMessage ?? false,
     validation.showInputMessage ?? false,
+    validation.promptTitle ?? '',
     validation.prompt ?? '',
+    validation.errorTitle ?? '',
+    validation.error ?? '',
+    validation.errorStyle ?? '',
     validation.formulae ?? [],
   ])
 }

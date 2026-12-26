@@ -1,8 +1,8 @@
 use crate::{
     error::{AppError, AppResult},
     state::{
-        atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
-        DATA_SCHEMA_VERSION,
+        atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
+        RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::RwLock;
@@ -10,7 +10,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use url::Url;
@@ -195,6 +197,110 @@ impl CredentialIndexState {
     }
 }
 
+#[derive(Default)]
+struct ApiKeyCacheState {
+    entries: HashMap<String, String>,
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
+}
+
+impl ApiKeyCacheState {
+    fn get_with_revision(&self, provider_id: &str) -> (Option<String>, u64) {
+        let cached = self.entries.get(provider_id).cloned();
+        let revision = self.revisions.get(provider_id).copied().unwrap_or(0);
+        (cached, revision)
+    }
+
+    fn snapshot_revisions(&self, provider_ids: &HashSet<String>) -> HashMap<String, u64> {
+        provider_ids
+            .iter()
+            .map(|id| (id.clone(), self.revisions.get(id).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    fn contains_key(&self, provider_id: &str) -> bool {
+        self.entries.contains_key(provider_id)
+    }
+
+    fn bump_revision(&mut self, provider_id: &str) {
+        self.next_revision = self.next_revision.wrapping_add(1);
+        self.revisions
+            .insert(provider_id.to_owned(), self.next_revision);
+    }
+
+    fn insert(&mut self, provider_id: String, secret: String) {
+        self.bump_revision(&provider_id);
+        self.entries.insert(provider_id, secret);
+    }
+
+    fn remove(&mut self, provider_id: &str) {
+        self.bump_revision(provider_id);
+        self.entries.remove(provider_id);
+    }
+
+    fn remove_if_unchanged(&mut self, provider_id: &str, expected_revision: u64) {
+        let current = self.revisions.get(provider_id).copied().unwrap_or(0);
+        if current == expected_revision {
+            self.bump_revision(provider_id);
+            self.entries.remove(provider_id);
+        }
+    }
+
+    fn reconcile_loaded(
+        &mut self,
+        provider_id: String,
+        expected_revision: u64,
+        secret: String,
+    ) -> String {
+        let current = self.revisions.get(&provider_id).copied().unwrap_or(0);
+        if current == expected_revision {
+            self.entries.insert(provider_id, secret.clone());
+            secret
+        } else {
+            self.entries.get(&provider_id).cloned().unwrap_or(secret)
+        }
+    }
+
+    fn reconcile_status_secrets(
+        &mut self,
+        observed_secrets: HashMap<String, String>,
+        expected_revisions: &HashMap<String, u64>,
+    ) {
+        for (provider_id, secret) in observed_secrets {
+            let expected = expected_revisions.get(&provider_id).copied().unwrap_or(0);
+            let current = self.revisions.get(&provider_id).copied().unwrap_or(0);
+            if current == expected
+                && self.entries.get(&provider_id).map(String::as_str) != Some(secret.as_str())
+            {
+                self.bump_revision(&provider_id);
+                self.entries.insert(provider_id, secret);
+            }
+        }
+    }
+}
+
+trait CredentialBackend: Send + Sync {
+    fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error>;
+    fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error>;
+    fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error>;
+}
+
+struct OsKeyringBackend;
+
+impl CredentialBackend for OsKeyringBackend {
+    fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error> {
+        keyring::Entry::new(KEYRING_SERVICE, provider_id)?.get_password()
+    }
+
+    fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(KEYRING_SERVICE, provider_id)?.set_password(secret)
+    }
+
+    fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(KEYRING_SERVICE, provider_id)?.delete_credential()
+    }
+}
+
 pub struct ProviderStore {
     pub client: Client,
     custom_path: PathBuf,
@@ -203,7 +309,11 @@ pub struct ProviderStore {
     custom: RwLock<Vec<CustomProviderConfig>>,
     base_urls: RwLock<HashMap<String, String>>,
     credential_index: RwLock<CredentialIndexState>,
-    api_key_cache: RwLock<HashMap<String, String>>,
+    credential_index_write_lock: tokio::sync::Mutex<()>,
+    provider_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    provider_read_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    api_key_cache: RwLock<ApiKeyCacheState>,
+    credentials: Arc<dyn CredentialBackend>,
 }
 
 impl ProviderStore {
@@ -212,14 +322,99 @@ impl ProviderStore {
     }
 
     pub fn new_with_recovery(app_data_dir: PathBuf, notices: RecoveryNotices) -> AppResult<Self> {
+        Self::new_with_recovery_and_credentials(app_data_dir, notices, Arc::new(OsKeyringBackend))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(app_data_dir: PathBuf) -> AppResult<Self> {
+        Self::new_with_credentials(
+            app_data_dir,
+            Arc::new(tests::MemoryCredentialBackend::new()),
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_credentials(
+        app_data_dir: PathBuf,
+        credentials: Arc<dyn CredentialBackend>,
+    ) -> AppResult<Self> {
+        Self::new_with_recovery_and_credentials(app_data_dir, new_recovery_notices(), credentials)
+    }
+
+    fn new_with_recovery_and_credentials(
+        app_data_dir: PathBuf,
+        notices: RecoveryNotices,
+        credentials: Arc<dyn CredentialBackend>,
+    ) -> AppResult<Self> {
         let custom_path = app_data_dir.join("custom-providers.json");
         let base_url_path = app_data_dir.join("provider-base-urls.json");
         let credential_index_path = app_data_dir.join("credential-index.json");
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
+        let mut valid_custom = Vec::with_capacity(custom.providers.len());
+        let mut dropped_custom = Vec::new();
+        for mut provider in custom.providers {
+            match validate_base_url(&provider.base_url) {
+                Ok(normalized) => {
+                    provider.base_url = normalized;
+                    valid_custom.push(provider);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' with invalid base URL on startup: {error}",
+                        provider.id
+                    );
+                    dropped_custom.push(provider.id);
+                }
+            }
+        }
+        if !dropped_custom.is_empty() {
+            push_recovery_notice(
+                &notices,
+                "custom provider",
+                "skipped-invalid-url",
+                &custom_path,
+                format!(
+                    "Skipped {} custom provider(s) with invalid base URL: {}",
+                    dropped_custom.len(),
+                    dropped_custom.join(", ")
+                ),
+            );
+        }
+
         let base_urls: BaseUrlFile =
             read_versioned_json(&base_url_path, "provider base URL", &notices)?;
-        let credentials: CredentialIndexFile =
+        let mut valid_base_urls = HashMap::with_capacity(base_urls.overrides.len());
+        let mut dropped_overrides = Vec::new();
+        for (provider_id, url) in base_urls.overrides {
+            match validate_base_url(&url) {
+                Ok(normalized) => {
+                    valid_base_urls.insert(provider_id, normalized);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping base URL override for provider '{provider_id}' on startup: {error}"
+                    );
+                    dropped_overrides.push(provider_id);
+                }
+            }
+        }
+        if !dropped_overrides.is_empty() {
+            dropped_overrides.sort();
+            push_recovery_notice(
+                &notices,
+                "provider base URL",
+                "skipped-invalid-url",
+                &base_url_path,
+                format!(
+                    "Skipped {} provider base URL override(s) with invalid URL: {}",
+                    dropped_overrides.len(),
+                    dropped_overrides.join(", ")
+                ),
+            );
+        }
+
+        let credential_index: CredentialIndexFile =
             read_versioned_json(&credential_index_path, "credential index", &notices)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -237,11 +432,33 @@ impl ProviderStore {
             custom_path,
             base_url_path,
             credential_index_path,
-            custom: RwLock::new(custom.providers),
-            base_urls: RwLock::new(base_urls.overrides),
-            credential_index: RwLock::new(CredentialIndexState::new(credentials.providers)),
-            api_key_cache: RwLock::new(HashMap::new()),
+            custom: RwLock::new(valid_custom),
+            base_urls: RwLock::new(valid_base_urls),
+            credential_index: RwLock::new(CredentialIndexState::new(credential_index.providers)),
+            credential_index_write_lock: tokio::sync::Mutex::new(()),
+            provider_locks: parking_lot::Mutex::new(HashMap::new()),
+            provider_read_locks: parking_lot::Mutex::new(HashMap::new()),
+            api_key_cache: RwLock::new(ApiKeyCacheState::default()),
+            credentials,
         })
+    }
+
+    fn provider_lock(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.provider_locks.lock();
+        Arc::clone(
+            locks
+                .entry(provider_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn provider_read_lock(&self, provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.provider_read_locks.lock();
+        Arc::clone(
+            locks
+                .entry(provider_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn custom_list(&self) -> Vec<CustomProviderConfig> {
@@ -262,6 +479,8 @@ impl ProviderStore {
         }
         if provider.id.is_empty() {
             provider.id = format!("custom-{}", Uuid::new_v4());
+        } else {
+            provider.id = validate_provider_id(&provider.id)?.to_owned();
         }
         if !provider.id.starts_with("custom-") {
             return Err(AppError::invalid(
@@ -283,20 +502,33 @@ impl ProviderStore {
         Ok(provider)
     }
 
-    pub fn custom_delete(&self, id: &str) -> AppResult<bool> {
-        let mut providers = self.custom.write();
-        let mut candidate = providers.clone();
-        let original_len = candidate.len();
-        candidate.retain(|provider| provider.id != id);
-        let removed = candidate.len() != original_len;
+    pub async fn custom_delete(&self, id: &str) -> AppResult<bool> {
+        let id = validate_provider_id(id)?;
+        let removed = {
+            let mut providers = self.custom.write();
+            let mut candidate = providers.clone();
+            let original_len = candidate.len();
+            candidate.retain(|provider| provider.id != id);
+            let removed = candidate.len() != original_len;
+            if removed {
+                // Persist the custom-provider list before mutating memory so an I/O
+                // error never desyncs memory from disk, then drop the custom write
+                // guard before clearing any base-url override or stored credential.
+                self.persist_custom(&candidate)?;
+                *providers = candidate;
+            }
+            removed
+        };
         if removed {
-            // Persist the custom-provider list before mutating memory so an I/O
-            // error never desyncs memory from disk, then drop the custom write
-            // guard before clearing any base-url override.
-            self.persist_custom(&candidate)?;
-            *providers = candidate;
-            drop(providers);
             self.set_base_url(id, "")?;
+            // Guard keyring cleanup on index/cache membership so deleting a
+            // keyless local custom provider never touches the OS keyring (and
+            // never fails on headless Linux environments without Secret Service).
+            let has_stored_key = self.credential_index.read().providers.contains(id)
+                || self.api_key_cache.read().contains_key(id);
+            if has_stored_key {
+                self.remove_api_key(id).await?;
+            }
         }
         Ok(removed)
     }
@@ -310,12 +542,20 @@ impl ProviderStore {
     }
 
     pub fn set_base_url(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
+        let provider_id = validate_provider_id(provider_id)?;
         let normalized = if base_url.trim().is_empty() {
             String::new()
         } else {
             validate_base_url(base_url)?
         };
         let mut overrides = self.base_urls.write();
+        if normalized.is_empty() {
+            if !overrides.contains_key(provider_id) {
+                return Ok(normalized);
+            }
+        } else if overrides.get(provider_id).map(String::as_str) == Some(normalized.as_str()) {
+            return Ok(normalized);
+        }
         let mut candidate = overrides.clone();
         if normalized.is_empty() {
             candidate.remove(provider_id);
@@ -337,49 +577,80 @@ impl ProviderStore {
         self.base_urls.read().get(provider_id).cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_unvalidated_base_url_for_test(&self, provider_id: &str, base_url: &str) {
+        self.base_urls
+            .write()
+            .insert(provider_id.to_owned(), base_url.to_owned());
+    }
+
     pub async fn auth_status(&self) -> AppResult<HashMap<String, AuthStatus>> {
         let (indexed, snapshot_revisions) = self.credential_index.read().snapshot();
+        let cache_revisions = self.api_key_cache.read().snapshot_revisions(&indexed);
         // keyring lookups are blocking system calls (the OS credential store can be slow);
         // run them on the blocking thread pool instead of a tokio worker. Clone the snapshot
         // for the closure so `indexed` itself stays available for the post-await reconciliation.
         let indexed_for_blocking = indexed.clone();
-        let configured = tokio::task::spawn_blocking(move || -> AppResult<HashSet<String>> {
-            reconcile_credential_index(&indexed_for_blocking, |provider_id| {
-                let entry = keyring::Entry::new(KEYRING_SERVICE, provider_id)?;
-                match entry.get_password() {
-                    Ok(secret) => Ok(!secret.is_empty()),
-                    Err(keyring::Error::NoEntry) => Ok(false),
-                    Err(error) => Err(error.into()),
-                }
-            })
-        })
+        let credentials = Arc::clone(&self.credentials);
+        let (configured, observed_secrets) = tokio::task::spawn_blocking(
+            move || -> AppResult<(HashSet<String>, HashMap<String, String>)> {
+                let mut observed_secrets = HashMap::with_capacity(indexed_for_blocking.len());
+                let configured =
+                    reconcile_credential_index(&indexed_for_blocking, |provider_id| {
+                        match credentials.get_password(provider_id) {
+                            Ok(secret) if !secret.is_empty() => {
+                                observed_secrets.insert(provider_id.to_owned(), secret);
+                                Ok(true)
+                            }
+                            Ok(_) | Err(keyring::Error::NoEntry) => Ok(false),
+                            Err(error) => Err(error.into()),
+                        }
+                    })?;
+                Ok((configured, observed_secrets))
+            },
+        )
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
         let current = if configured != indexed {
-            let mut index = self.credential_index.write();
-            let candidate =
-                index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
-            let removed_ids = index
-                .providers
-                .difference(&candidate)
-                .cloned()
-                .collect::<Vec<_>>();
-            if candidate != index.providers {
-                self.persist_credential_index(&candidate)?;
-                index.providers = candidate;
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let (candidate, removed_ids, needs_persist) = {
+                let index = self.credential_index.read();
+                let candidate =
+                    index.merged_after_reconcile(&indexed, &snapshot_revisions, &configured);
+                let removed_ids = index
+                    .providers
+                    .difference(&candidate)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let needs_persist = candidate != index.providers;
+                (candidate, removed_ids, needs_persist)
+            };
+            if needs_persist {
+                self.persist_credential_index_async(candidate.clone())
+                    .await?;
+                let mut index = self.credential_index.write();
+                index.providers = candidate.clone();
+                for stale_id in &removed_ids {
+                    index.record_mutation(stale_id);
+                }
             }
-            let current = index.providers.clone();
-            drop(index);
+            drop(_write_guard);
             if !removed_ids.is_empty() {
                 let mut cache = self.api_key_cache.write();
                 for stale_id in removed_ids {
-                    cache.remove(&stale_id);
+                    let expected = cache_revisions.get(&stale_id).copied().unwrap_or(0);
+                    cache.remove_if_unchanged(&stale_id, expected);
                 }
             }
-            current
+            candidate
         } else {
             self.credential_index.read().providers.clone()
         };
+        if !observed_secrets.is_empty() {
+            self.api_key_cache
+                .write()
+                .reconcile_status_secrets(observed_secrets, &cache_revisions);
+        }
         Ok(current
             .iter()
             .map(|id| {
@@ -403,32 +674,38 @@ impl ProviderStore {
         let provider_id = provider_id.to_owned();
         let api_key = api_key.to_owned();
         let cached_api_key = api_key.clone();
+        // Serialize keyring FFI, credential index persistence, rollback, and cache updates
+        // per provider. Always acquire the per-provider lock before `credential_index_write_lock`.
+        let provider_lock = self.provider_lock(&provider_id);
+        let _provider_guard = provider_lock.lock().await;
         // Blocking keyring FFI on the blocking pool: read the previous secret, then write the
         // new one. We return `previous` so a later index-persist failure can roll the credential
         // back. Clone `provider_id` for the closure so the original stays usable for the index.
         let blocking_provider_id = provider_id.clone();
+        let credentials = Arc::clone(&self.credentials);
         let previous = tokio::task::spawn_blocking(move || -> AppResult<Option<String>> {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &blocking_provider_id)?;
-            let previous = match entry.get_password() {
+            let previous = match credentials.get_password(&blocking_provider_id) {
                 Ok(value) => Some(value),
                 Err(keyring::Error::NoEntry) => None,
                 Err(error) => return Err(error.into()),
             };
-            entry.set_password(&api_key)?;
+            credentials.set_password(&blocking_provider_id, &api_key)?;
             Ok(previous)
         })
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
 
-        // Lock scope ends here so the parking_lot write guard (non-Send) is never held across
-        // the rollback `await` below. Persist-success commits the index inside the lock; on
-        // failure the index is left unchanged and the error is carried out for rollback.
+        // Serialize index writes across async tasks without holding `credential_index`
+        // across blocking disk flushes or the rollback `await` below. Persist-success
+        // commits the index under a brief write lock; on failure the index is left
+        // unchanged and the error is carried out for rollback.
         let rollback: Option<AppError> = {
-            let mut index = self.credential_index.write();
-            let mut candidate = index.providers.clone();
-            candidate.insert(provider_id.to_owned());
-            match self.persist_credential_index(&candidate) {
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let mut candidate = self.credential_index.read().providers.clone();
+            candidate.insert(provider_id.clone());
+            match self.persist_credential_index_async(candidate.clone()).await {
                 Ok(()) => {
+                    let mut index = self.credential_index.write();
                     index.providers = candidate;
                     index.record_mutation(&provider_id);
                     None
@@ -440,20 +717,21 @@ impl ProviderStore {
             self.api_key_cache.write().remove(&provider_id);
             let pid = provider_id.clone();
             let prev = previous.clone();
+            let credentials = Arc::clone(&self.credentials);
             // wps_10 D1: a failed rollback means the on-disk index (no key) and
             // the OS credential store (new key retained) disagree. Log loudly —
             // only the provider id and keyring error string are emitted, never
             // any secret material.
             let rollback_outcome = tokio::task::spawn_blocking(move || -> AppResult<()> {
-                let entry = keyring::Entry::new(KEYRING_SERVICE, &pid)?;
                 match prev {
-                    Some(value) => entry.set_password(&value),
-                    None => entry.delete_credential(),
+                    Some(value) => credentials.set_password(&pid, &value),
+                    None => credentials.delete_credential(&pid),
                 }
                 .map_err(Into::into)
             })
             .await
             .map_err(|_| AppError::internal("credential store task panicked"))?;
+            self.api_key_cache.write().remove(&provider_id);
             if let Err(rollback_error) = rollback_outcome {
                 log::error!(
                     "set_api_key index persist failed for provider {provider_id} and credential \
@@ -466,25 +744,30 @@ impl ProviderStore {
         }
         self.api_key_cache
             .write()
-            .insert(provider_id, cached_api_key);
+            .insert(provider_id.clone(), cached_api_key);
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider_id);
         Ok(())
     }
 
     pub async fn remove_api_key(&self, provider_id: &str) -> AppResult<()> {
         let provider_id = validate_provider_id(provider_id)?;
         let provider_id = provider_id.to_owned();
+        // Serialize keyring FFI, credential index persistence, rollback, and cache updates
+        // per provider. Always acquire the per-provider lock before `credential_index_write_lock`.
+        let provider_lock = self.provider_lock(&provider_id);
+        let _provider_guard = provider_lock.lock().await;
         // Blocking keyring FFI on the blocking pool: read the previous secret (for rollback),
         // then delete it. Clone `provider_id` for the closure so the original stays usable for
         // the credential index update below.
         let blocking_provider_id = provider_id.clone();
+        let credentials = Arc::clone(&self.credentials);
         let previous = tokio::task::spawn_blocking(move || -> AppResult<Option<String>> {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &blocking_provider_id)?;
-            let previous = match entry.get_password() {
+            let previous = match credentials.get_password(&blocking_provider_id) {
                 Ok(value) => Some(value),
                 Err(keyring::Error::NoEntry) => None,
                 Err(error) => return Err(error.into()),
             };
-            match entry.delete_credential() {
+            match credentials.delete_credential(&blocking_provider_id) {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(previous),
                 Err(error) => Err(error.into()),
             }
@@ -492,15 +775,17 @@ impl ProviderStore {
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
 
-        // Lock scope ends here so the non-Send write guard is never held across the rollback
-        // `await` below. Persist-success commits the index inside the lock; on failure the index
-        // is left unchanged and the error is carried out.
+        // Serialize index writes across async tasks without holding `credential_index`
+        // across blocking disk flushes or the rollback `await` below. Persist-success
+        // commits the index under a brief write lock; on failure the index is left
+        // unchanged and the error is carried out.
         let rollback: Option<AppError> = {
-            let mut index = self.credential_index.write();
-            let mut candidate = index.providers.clone();
+            let _write_guard = self.credential_index_write_lock.lock().await;
+            let mut candidate = self.credential_index.read().providers.clone();
             candidate.remove(&provider_id);
-            match self.persist_credential_index(&candidate) {
+            match self.persist_credential_index_async(candidate.clone()).await {
                 Ok(()) => {
+                    let mut index = self.credential_index.write();
                     index.providers = candidate;
                     index.record_mutation(&provider_id);
                     None
@@ -517,12 +802,13 @@ impl ProviderStore {
             // Roll the credential back if it existed before the delete.
             if let Some(value) = previous {
                 let pid = provider_id.clone();
+                let credentials = Arc::clone(&self.credentials);
                 let rollback_outcome = tokio::task::spawn_blocking(move || -> AppResult<()> {
-                    let entry = keyring::Entry::new(KEYRING_SERVICE, &pid)?;
-                    entry.set_password(&value).map_err(Into::into)
+                    credentials.set_password(&pid, &value).map_err(Into::into)
                 })
                 .await
                 .map_err(|_| AppError::internal("credential store task panicked"))?;
+                self.api_key_cache.write().remove(&provider_id);
                 // wps_10 D1: a failed restore leaves the index claiming a key
                 // that the OS store no longer holds; make that visible. Only
                 // provider id and keyring error text are logged.
@@ -545,28 +831,39 @@ impl ProviderStore {
             return Err(error);
         }
         self.api_key_cache.write().remove(&provider_id);
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider_id);
         Ok(())
     }
 
     pub async fn api_key(&self, provider_id: &str) -> AppResult<String> {
         let provider_id = validate_provider_id(provider_id)?.to_owned();
-        if let Some(cached) = self.api_key_cache.read().get(&provider_id).cloned() {
+        if let Some(cached) = self.api_key_cache.read().get_with_revision(&provider_id).0 {
+            return Ok(cached);
+        }
+        // Coalesce concurrent cold-cache callers per provider so only one blocking keyring
+        // lookup runs while sibling callers await the shared cache fill.
+        let read_lock = self.provider_read_lock(&provider_id);
+        let _read_guard = read_lock.lock().await;
+        let (cached, observed_revision) = self.api_key_cache.read().get_with_revision(&provider_id);
+        if let Some(cached) = cached {
             return Ok(cached);
         }
         // keyring get is a blocking system call; run it on the blocking thread pool so it
         // never stalls a tokio worker inside the async completion path.
         let blocking_provider_id = provider_id.clone();
+        let credentials = Arc::clone(&self.credentials);
         let secret = tokio::task::spawn_blocking(move || -> AppResult<String> {
-            keyring::Entry::new(KEYRING_SERVICE, &blocking_provider_id)?
-                .get_password()
+            credentials
+                .get_password(&blocking_provider_id)
                 .map_err(Into::into)
         })
         .await
         .map_err(|_| AppError::internal("credential store task panicked"))??;
-        self.api_key_cache
-            .write()
-            .insert(provider_id, secret.clone());
-        Ok(secret)
+        let resolved =
+            self.api_key_cache
+                .write()
+                .reconcile_loaded(provider_id, observed_revision, secret);
+        Ok(resolved)
     }
 
     fn persist_custom(&self, providers: &[CustomProviderConfig]) -> AppResult<()> {
@@ -579,14 +876,19 @@ impl ProviderStore {
         )
     }
 
-    fn persist_credential_index(&self, providers: &HashSet<String>) -> AppResult<()> {
-        atomic_write_json(
-            &self.credential_index_path,
-            &CredentialIndexFile {
-                version: DATA_SCHEMA_VERSION,
-                providers: providers.clone(),
-            },
-        )
+    async fn persist_credential_index_async(&self, providers: HashSet<String>) -> AppResult<()> {
+        let path = self.credential_index_path.clone();
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json(
+                &path,
+                &CredentialIndexFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers,
+                },
+            )
+        })
+        .await
+        .map_err(|_| AppError::internal("credential index persist task panicked"))?
     }
 }
 
@@ -628,15 +930,8 @@ pub enum AuthType {
     Oauth,
 }
 
-pub fn validate_base_url(value: &str) -> AppResult<String> {
-    let mut url = Url::parse(value.trim())?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_BASE_URL,
-            "Provider URLs cannot contain credentials",
-        ));
-    }
-    let is_loopback = matches!(
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    matches!(
         url.host(),
         Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
     ) || matches!(
@@ -645,12 +940,85 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     ) || matches!(
         url.host(),
         Some(url::Host::Ipv6(ip)) if ip.is_loopback()
-    );
+    )
+}
+
+pub(crate) fn is_loopback_base_url(value: &str) -> bool {
+    Url::parse(value.trim())
+        .map(|url| is_loopback_url(&url))
+        .unwrap_or(false)
+}
+
+/// Rejects only cloud instance metadata, link-local, unspecified, broadcast,
+/// and multicast IPv4 literals. Deliberately allows RFC1918 LAN endpoints
+/// (`10/8`, `172.16/12`, `192.168/16`), Tailscale/CGNAT (`100.64/10` other
+/// than Alibaba Cloud ECS metadata `100.100.100.200`), and Clash/Mihomo/Surge
+/// TUN fake-IP ranges (`198.18.0.0/15`) used on desktop machines.
+fn is_blocked_metadata_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, _, _, _] = ip.octets();
+    ip.is_link_local()
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
+    }
+    let segments = ip.segments();
+    ip.is_unspecified()
+        || ip.is_multicast()
+        // Link-local IPv6 (fe80::/10).
+        || (segments[0] & 0xffc0) == 0xfe80
+}
+
+pub(crate) fn is_blocked_literal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
+    }
+}
+
+pub fn validate_base_url(value: &str) -> AppResult<String> {
+    let mut url = Url::parse(value.trim())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BASE_URL,
+            "Provider URLs cannot contain credentials",
+        ));
+    }
+    let is_loopback = is_loopback_url(&url);
     if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         return Err(AppError::new(
             crate::error::codes::INVALID_BASE_URL,
             "Provider URLs must use HTTPS; HTTP is allowed only for loopback hosts",
         ));
+    }
+    if !is_loopback {
+        match url.host() {
+            Some(url::Host::Ipv4(ip)) if is_blocked_literal_ip(IpAddr::V4(ip)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target link-local, metadata, or unspecified IP addresses",
+                ));
+            }
+            Some(url::Host::Ipv6(ip)) if is_blocked_literal_ip(IpAddr::V6(ip)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target link-local, metadata, or unspecified IP addresses",
+                ));
+            }
+            None => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URL must include a valid host",
+                ));
+            }
+            _ => {}
+        }
     }
     url.set_query(None);
     url.set_fragment(None);
@@ -805,5 +1173,904 @@ mod tests {
         assert_eq!(response["baseUrl"], "https://api.example.com/v1");
         assert!(response.get("baseURL").is_none());
         assert!(response["createdAt"].is_number());
+    }
+
+    type GetHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+    pub(super) struct MemoryCredentialBackend {
+        secrets: RwLock<HashMap<String, String>>,
+        get_hook: RwLock<Option<GetHook>>,
+        set_hook: RwLock<Option<GetHook>>,
+        delete_hook: RwLock<Option<GetHook>>,
+    }
+
+    impl MemoryCredentialBackend {
+        pub(super) fn new() -> Self {
+            Self {
+                secrets: RwLock::new(HashMap::new()),
+                get_hook: RwLock::new(None),
+                set_hook: RwLock::new(None),
+                delete_hook: RwLock::new(None),
+            }
+        }
+
+        fn set_get_hook<F>(&self, hook: F)
+        where
+            F: Fn(&str) + Send + Sync + 'static,
+        {
+            *self.get_hook.write() = Some(Arc::new(hook));
+        }
+
+        fn clear_get_hook(&self) {
+            *self.get_hook.write() = None;
+        }
+
+        fn set_write_hook<F>(&self, hook: F)
+        where
+            F: Fn(&str) + Send + Sync + 'static,
+        {
+            *self.set_hook.write() = Some(Arc::new(hook));
+        }
+
+        fn clear_write_hook(&self) {
+            *self.set_hook.write() = None;
+        }
+
+        fn set_delete_hook<F>(&self, hook: F)
+        where
+            F: Fn(&str) + Send + Sync + 'static,
+        {
+            *self.delete_hook.write() = Some(Arc::new(hook));
+        }
+
+        fn clear_delete_hook(&self) {
+            *self.delete_hook.write() = None;
+        }
+    }
+
+    impl CredentialBackend for MemoryCredentialBackend {
+        fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error> {
+            let result = self
+                .secrets
+                .read()
+                .get(provider_id)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry);
+            let hook = self.get_hook.read().clone();
+            if let Some(hook) = hook {
+                hook(provider_id);
+            }
+            result
+        }
+
+        fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error> {
+            self.secrets
+                .write()
+                .insert(provider_id.to_owned(), secret.to_owned());
+            let hook = self.set_hook.read().clone();
+            if let Some(hook) = hook {
+                hook(provider_id);
+            }
+            Ok(())
+        }
+
+        fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error> {
+            let result = self
+                .secrets
+                .write()
+                .remove(provider_id)
+                .map(|_| ())
+                .ok_or(keyring::Error::NoEntry);
+            let hook = self.delete_hook.read().clone();
+            if let Some(hook) = hook {
+                hook(provider_id);
+            }
+            result
+        }
+    }
+
+    struct FailingCredentialBackend;
+
+    impl CredentialBackend for FailingCredentialBackend {
+        fn get_password(&self, _provider_id: &str) -> Result<String, keyring::Error> {
+            Err(keyring::Error::PlatformFailure(
+                "keyring unavailable".into(),
+            ))
+        }
+
+        fn set_password(&self, _provider_id: &str, _secret: &str) -> Result<(), keyring::Error> {
+            Err(keyring::Error::PlatformFailure(
+                "keyring unavailable".into(),
+            ))
+        }
+
+        fn delete_credential(&self, _provider_id: &str) -> Result<(), keyring::Error> {
+            Err(keyring::Error::PlatformFailure(
+                "keyring unavailable".into(),
+            ))
+        }
+    }
+
+    fn sample_custom_provider(id: &str) -> CustomProviderConfig {
+        CustomProviderConfig {
+            id: id.to_owned(),
+            name: "Custom Example".to_owned(),
+            base_url: "https://api.example.com/v1".to_owned(),
+            default_model: "example-chat".to_owned(),
+            models: vec![],
+            protocol: ProviderProtocol::OpenaiCompatible,
+            created_at: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_delete_removes_credentials_and_auth_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = ProviderStore::new_with_credentials(
+            temp.path().to_path_buf(),
+            Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+        )
+        .unwrap();
+
+        let saved = store
+            .custom_save(sample_custom_provider("custom-cleanup"))
+            .unwrap();
+        store
+            .set_base_url(&saved.id, "https://override.example.com/v1")
+            .unwrap();
+        store
+            .set_api_key(&saved.id, "placeholder-v1")
+            .await
+            .unwrap();
+
+        assert_eq!(store.api_key(&saved.id).await.unwrap(), "placeholder-v1");
+        assert!(store.auth_status().await.unwrap().contains_key(&saved.id));
+
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(store.custom_get(&saved.id).is_none());
+        assert!(store.base_url(&saved.id).is_none());
+        assert!(!store.auth_status().await.unwrap().contains_key(&saved.id));
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        assert!(matches!(
+            backend.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert_eq!(
+            store.api_key(&saved.id).await.unwrap_err().code,
+            crate::error::codes::CREDENTIAL_NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_delete_succeeds_for_keyless_provider_without_touching_keyring() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new_with_credentials(
+            temp.path().to_path_buf(),
+            Arc::new(FailingCredentialBackend),
+        )
+        .unwrap();
+
+        let saved = store
+            .custom_save(sample_custom_provider("custom-keyless"))
+            .unwrap();
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(store.custom_get(&saved.id).is_none());
+        assert!(!store.custom_delete(&saved.id).await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_key_does_not_overwrite_cache_after_concurrent_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        store
+            .set_api_key("openai", "placeholder-old")
+            .await
+            .unwrap();
+        store.api_key_cache.write().remove("openai");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        backend.set_get_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_for_read = Arc::clone(&store);
+        let read_task = tokio::spawn(async move { store_for_read.api_key("openai").await });
+
+        entered_rx.await.unwrap();
+        backend.clear_get_hook();
+
+        store
+            .set_api_key("openai", "placeholder-new")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .api_key_cache
+                .read()
+                .get_with_revision("openai")
+                .0
+                .as_deref(),
+            Some("placeholder-new")
+        );
+
+        release_tx.send(()).unwrap();
+        let observed = read_task.await.unwrap().unwrap();
+        assert_eq!(observed, "placeholder-new");
+        assert_eq!(
+            store
+                .api_key_cache
+                .read()
+                .get_with_revision("openai")
+                .0
+                .as_deref(),
+            Some("placeholder-new")
+        );
+        assert_eq!(store.api_key("openai").await.unwrap(), "placeholder-new");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_key_does_not_repopulate_cache_after_concurrent_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        store
+            .set_api_key("openai", "placeholder-old")
+            .await
+            .unwrap();
+        store.api_key_cache.write().remove("openai");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        backend.set_get_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_for_read = Arc::clone(&store);
+        let read_task = tokio::spawn(async move { store_for_read.api_key("openai").await });
+
+        entered_rx.await.unwrap();
+        backend.clear_get_hook();
+
+        store.remove_api_key("openai").await.unwrap();
+        assert!(!store.api_key_cache.read().contains_key("openai"));
+
+        release_tx.send(()).unwrap();
+        let observed = read_task.await.unwrap().unwrap();
+        assert_eq!(observed, "placeholder-old");
+        assert!(!store.api_key_cache.read().contains_key("openai"));
+        assert_eq!(
+            store.api_key("openai").await.unwrap_err().code,
+            crate::error::codes::CREDENTIAL_NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn set_base_url_short_circuits_noop_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new_with_credentials(
+            temp.path().to_path_buf(),
+            Arc::new(FailingCredentialBackend),
+        )
+        .unwrap();
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        let backup_path = temp.path().join("provider-base-urls.json.bak");
+
+        assert_eq!(store.set_base_url("openai", "").unwrap(), "");
+        assert!(!base_url_path.exists());
+
+        let saved = store.custom_save(sample_custom_provider("")).unwrap();
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(!base_url_path.exists());
+
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v1/")
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert!(base_url_path.exists());
+        assert!(!backup_path.exists());
+
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v1")
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert!(!backup_path.exists());
+
+        assert_eq!(
+            store
+                .set_base_url("openai", "https://api.example.com/v2")
+                .unwrap(),
+            "https://api.example.com/v2"
+        );
+        assert!(backup_path.exists());
+        assert_eq!(
+            store.base_url("openai").as_deref(),
+            Some("https://api.example.com/v2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credential_index_readers_stay_unblocked_during_async_persist() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::new(MemoryCredentialBackend::new()),
+            )
+            .unwrap(),
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_reads = Arc::new(AtomicUsize::new(0));
+
+        let reader_store = Arc::clone(&store);
+        let reader_done = Arc::clone(&done);
+        let reader_count = Arc::clone(&reader_reads);
+        let reader_task = tokio::spawn(async move {
+            while !reader_done.load(Ordering::Relaxed) {
+                let _ = reader_store.credential_index.read().providers.len();
+                reader_count.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for i in 0..8 {
+            let provider_id = format!("provider-{i}");
+            let _write_guard = store.credential_index_write_lock.lock().await;
+            let mut candidate = store.credential_index.read().providers.clone();
+            candidate.insert(provider_id.clone());
+            store
+                .persist_credential_index_async(candidate.clone())
+                .await
+                .unwrap();
+            let mut index = store.credential_index.write();
+            index.providers = candidate;
+            index.record_mutation(&provider_id);
+        }
+
+        done.store(true, Ordering::Relaxed);
+        reader_task.await.unwrap();
+
+        assert!(reader_reads.load(Ordering::Relaxed) > 0);
+        let persisted: CredentialIndexFile = read_versioned_json(
+            &temp.path().join("credential-index.json"),
+            "credential index",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted.providers.len(), 8);
+        assert_eq!(store.credential_index.read().providers, persisted.providers);
+    }
+
+    #[test]
+    fn custom_save_and_set_base_url_validate_and_trim_provider_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+        let generated = store.custom_save(sample_custom_provider("")).unwrap();
+        assert!(generated.id.starts_with("custom-"));
+
+        let trimmed = store
+            .custom_save(sample_custom_provider("  custom-trimmed  "))
+            .unwrap();
+        assert_eq!(trimmed.id, "custom-trimmed");
+        assert!(store.custom_get("custom-trimmed").is_some());
+
+        store
+            .set_base_url("  custom-trimmed  ", "https://override.example.com/v1")
+            .unwrap();
+        assert_eq!(
+            store.base_url("custom-trimmed").as_deref(),
+            Some("https://override.example.com/v1")
+        );
+
+        let too_long = format!("custom-{}", "a".repeat(128));
+        for invalid in [
+            "   ",
+            "custom-with space",
+            "custom-with/slash",
+            "custom-bad$char",
+            too_long.as_str(),
+        ] {
+            let err = store
+                .custom_save(sample_custom_provider(invalid))
+                .unwrap_err();
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "open ai",
+            "openai/evil",
+            "openai$bad",
+            too_long.as_str(),
+        ] {
+            let err = store
+                .set_base_url(invalid, "https://override.example.com/v1")
+                .unwrap_err();
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn validate_base_url_blocks_metadata_literals_but_allows_lan_tailscale_and_tun_ips() {
+        for blocked in [
+            "https://169.254.169.254/v1",
+            "https://100.100.100.200/v1",
+            "https://0.0.0.0/v1",
+            "https://224.0.0.1/v1",
+            "https://[fe80::1]/v1",
+            "https://[::]/v1",
+            "https://[ff02::1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::ffff:100.100.100.200]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+        ] {
+            let err = validate_base_url(blocked)
+                .expect_err(&format!("expected {blocked} to be rejected"));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_BASE_URL,
+                "unexpected error code for {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://api.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://localhost:11434/v1",
+            // Self-hosted LAN gateways, Tailscale, ULA, and TUN fake-IP must stay allowed.
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.50:8443/v1",
+            "https://100.64.0.10/v1",
+            "https://198.18.0.1/v1",
+            "https://[fd12:3456::1]/v1",
+        ] {
+            assert!(
+                validate_base_url(allowed).is_ok(),
+                "expected {allowed} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn new_with_recovery_drops_tampered_urls_and_records_notices() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-tampered-http",
+                    "name": "Tampered HTTP",
+                    "baseUrl": "http://evil.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-tampered-metadata",
+                    "name": "Tampered Metadata",
+                    "baseUrl": "https://169.254.169.254/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        });
+        std::fs::write(
+            temp.path().join("custom-providers.json"),
+            serde_json::to_vec(&custom_json).unwrap(),
+        )
+        .unwrap();
+
+        let base_urls_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "https://169.254.169.254/v1",
+                "anthropic": "http://attacker.example/v1",
+                "ollama": "http://127.0.0.1:11434/v1/",
+                "google": "https://gateway.example.com/v1/"
+            }
+        });
+        std::fs::write(
+            temp.path().join("provider-base-urls.json"),
+            serde_json::to_vec(&base_urls_json).unwrap(),
+        )
+        .unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        assert!(store.custom_get("custom-tampered-http").is_none());
+        assert!(store.custom_get("custom-tampered-metadata").is_none());
+        assert_eq!(
+            store
+                .custom_get("custom-valid")
+                .expect("valid custom provider preserved")
+                .base_url,
+            "https://api.example.com/v1"
+        );
+
+        assert!(store.base_url("openai").is_none());
+        assert!(store.base_url("anthropic").is_none());
+        assert_eq!(
+            store.base_url("ollama").as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded
+            .iter()
+            .any(|notice| notice.resource == "custom provider"
+                && notice.action == "skipped-invalid-url"));
+        assert!(recorded
+            .iter()
+            .any(|notice| notice.resource == "provider base URL"
+                && notice.action == "skipped-invalid-url"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interleaved_set_and_remove_api_key_keeps_cache_consistent_with_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_write_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_set = Arc::clone(&store);
+        let set_task =
+            tokio::spawn(async move { store_set.set_api_key("openai", "placeholder-v1").await });
+        entered_rx.await.unwrap();
+        backend.clear_write_hook();
+
+        let store_remove = Arc::clone(&store);
+        let remove_task = tokio::spawn(async move { store_remove.remove_api_key("openai").await });
+        tokio::task::yield_now().await;
+
+        release_tx.send(()).unwrap();
+        set_task.await.unwrap().unwrap();
+        remove_task.await.unwrap().unwrap();
+
+        assert!(matches!(
+            backend.get_password("openai"),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(!store.api_key_cache.read().contains_key("openai"));
+        assert_eq!(
+            store.api_key("openai").await.unwrap_err().code,
+            crate::error::codes::CREDENTIAL_NOT_FOUND
+        );
+
+        store
+            .set_api_key("openai", "placeholder-before-delete")
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_delete_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_remove = Arc::clone(&store);
+        let remove_task = tokio::spawn(async move { store_remove.remove_api_key("openai").await });
+        entered_rx.await.unwrap();
+        backend.clear_delete_hook();
+
+        let store_set = Arc::clone(&store);
+        let set_task =
+            tokio::spawn(async move { store_set.set_api_key("openai", "placeholder-v2").await });
+        tokio::task::yield_now().await;
+
+        release_tx.send(()).unwrap();
+        remove_task.await.unwrap().unwrap();
+        set_task.await.unwrap().unwrap();
+
+        assert_eq!(backend.get_password("openai").unwrap(), "placeholder-v2");
+        assert_eq!(store.api_key("openai").await.unwrap(), "placeholder-v2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn interleaved_set_api_key_keeps_cache_consistent_with_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_write_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_first = Arc::clone(&store);
+        let first_task =
+            tokio::spawn(
+                async move { store_first.set_api_key("openai", "placeholder-first").await },
+            );
+        entered_rx.await.unwrap();
+        backend.clear_write_hook();
+
+        let store_second = Arc::clone(&store);
+        let second_task = tokio::spawn(async move {
+            store_second
+                .set_api_key("openai", "placeholder-second")
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        release_tx.send(()).unwrap();
+        first_task.await.unwrap().unwrap();
+        second_task.await.unwrap().unwrap();
+
+        let backend_secret = backend.get_password("openai").unwrap();
+        assert_eq!(backend_secret, "placeholder-second");
+        assert_eq!(store.api_key("openai").await.unwrap(), backend_secret);
+        assert_eq!(
+            store
+                .api_key_cache
+                .read()
+                .get_with_revision("openai")
+                .0
+                .as_deref(),
+            Some(backend_secret.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_status_syncs_externally_rotated_secret_without_clobbering_in_app_mutations() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        store.set_api_key("openai", "placeholder-v1").await.unwrap();
+        assert_eq!(store.api_key("openai").await.unwrap(), "placeholder-v1");
+
+        backend
+            .set_password("openai", "placeholder-rotated")
+            .unwrap();
+        let status = store.auth_status().await.unwrap();
+        assert!(status.contains_key("openai"));
+        assert_eq!(
+            store.api_key("openai").await.unwrap(),
+            "placeholder-rotated"
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_get_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_status = Arc::clone(&store);
+        let status_task = tokio::spawn(async move { store_status.auth_status().await });
+        entered_rx.await.unwrap();
+        backend.clear_get_hook();
+
+        store
+            .set_api_key("openai", "placeholder-in-app")
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        status_task.await.unwrap().unwrap();
+        assert_eq!(store.api_key("openai").await.unwrap(), "placeholder-in-app");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_get_hook(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let store_status = Arc::clone(&store);
+        let status_task = tokio::spawn(async move { store_status.auth_status().await });
+        entered_rx.await.unwrap();
+        backend.clear_get_hook();
+
+        store.remove_api_key("openai").await.unwrap();
+        release_tx.send(()).unwrap();
+        status_task.await.unwrap().unwrap();
+        assert!(!store.api_key_cache.read().contains_key("openai"));
+        assert_eq!(
+            store.api_key("openai").await.unwrap_err().code,
+            crate::error::codes::CREDENTIAL_NOT_FOUND
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn api_key_cold_cache_singleflight_coalesces_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+        store
+            .set_api_key("openai", "placeholder-cold")
+            .await
+            .unwrap();
+
+        let total_reads = Arc::new(AtomicUsize::new(0));
+        const TRIALS: usize = 5;
+        const CALLERS: usize = 16;
+
+        for _ in 0..TRIALS {
+            store.api_key_cache.write().remove("openai");
+            let trial_reads = Arc::new(AtomicUsize::new(0));
+            let hook_trial_reads = Arc::clone(&trial_reads);
+            let hook_total_reads = Arc::clone(&total_reads);
+            backend.set_get_hook(move |_| {
+                hook_trial_reads.fetch_add(1, Ordering::SeqCst);
+                hook_total_reads.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+            });
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(CALLERS));
+            let mut tasks = Vec::with_capacity(CALLERS);
+            for _ in 0..CALLERS {
+                let store_clone = Arc::clone(&store);
+                let barrier_clone = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    barrier_clone.wait().await;
+                    store_clone.api_key("openai").await
+                }));
+            }
+
+            for task in tasks {
+                assert_eq!(task.await.unwrap().unwrap(), "placeholder-cold");
+            }
+            backend.clear_get_hook();
+            assert_eq!(trial_reads.load(Ordering::SeqCst), 1);
+        }
+
+        assert_eq!(total_reads.load(Ordering::SeqCst), TRIALS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn different_providers_execute_concurrently_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        backend.set_write_hook(move |provider_id| {
+            if provider_id == "provider-a" {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }
+        });
+
+        let store_a = Arc::clone(&store);
+        let task_a =
+            tokio::spawn(async move { store_a.set_api_key("provider-a", "placeholder-a").await });
+        entered_rx.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            store
+                .set_api_key("provider-b", "placeholder-b")
+                .await
+                .unwrap();
+            assert_eq!(store.api_key("provider-b").await.unwrap(), "placeholder-b");
+            store.remove_api_key("provider-b").await.unwrap();
+        })
+        .await
+        .expect("operations on provider-b should not block on provider-a");
+
+        release_tx.send(()).unwrap();
+        backend.clear_write_hook();
+        task_a.await.unwrap().unwrap();
+        assert_eq!(store.api_key("provider-a").await.unwrap(), "placeholder-a");
     }
 }

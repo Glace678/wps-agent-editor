@@ -44,6 +44,48 @@ export function WordCaret({
   const typingTimerRef = useRef<number | null>(null)
   const animKeyRef = useRef(0)
   const rafIdRef = useRef<number | null>(null)
+  const pmRef = useRef<HTMLElement | null>(null)
+  const pmLookupRootRef = useRef<HTMLElement | null>(null)
+  const caretVisibleRef = useRef(false)
+
+  caretVisibleRef.current = caretRect.visible
+
+  const resolveProseMirror = useCallback(
+    (root: HTMLElement, forceRefresh = false): HTMLElement | null => {
+      const cached = pmRef.current
+      if (cached && cached.isConnected && root.contains(cached) && pmLookupRootRef.current === root) {
+        return cached
+      }
+      if (cached && (!cached.isConnected || !root.contains(cached))) {
+        pmRef.current = null
+        pmLookupRootRef.current = null
+      }
+      if (!forceRefresh && pmLookupRootRef.current === root) {
+        return null
+      }
+      const found = root.querySelector('.ProseMirror') as HTMLElement | null
+      pmRef.current = found
+      pmLookupRootRef.current = root
+      return found
+    },
+    [],
+  )
+
+  const isEditorFocused = useCallback((root: HTMLElement, proseMirror: HTMLElement): boolean => {
+    if (document.visibilityState === 'hidden') return false
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
+    const activeEl = document.activeElement
+    return (
+      proseMirror.contains(activeEl) ||
+      proseMirror.classList.contains('ProseMirror-focused') ||
+      activeEl?.closest('.word-editor-panel') === root
+    )
+  }, [])
+
+  useEffect(() => {
+    pmRef.current = null
+    pmLookupRootRef.current = null
+  }, [editor, superdoc, viewMode])
 
   const measureCaretPosition = useCallback((): CaretRect => {
     const root = editorRootRef.current
@@ -51,19 +93,13 @@ export function WordCaret({
       return { left: 0, top: 0, height: 0, visible: false }
     }
 
-    const proseMirror = root.querySelector<HTMLElement>('.ProseMirror')
+    const proseMirror = resolveProseMirror(root)
     if (!proseMirror) {
       return { left: 0, top: 0, height: 0, visible: false }
     }
 
     // 检查焦点是否在编辑器内（包括 ProseMirror 自身及其子节点）
-    const activeEl = document.activeElement
-    const isFocused =
-      proseMirror.contains(activeEl) ||
-      proseMirror.classList.contains('ProseMirror-focused') ||
-      activeEl?.closest('.word-editor-panel') === root
-
-    if (!isFocused) {
+    if (!isEditorFocused(root, proseMirror)) {
       return { left: 0, top: 0, height: 0, visible: false }
     }
 
@@ -144,14 +180,15 @@ export function WordCaret({
     }
 
     return { left: 0, top: 0, height: 0, visible: false }
-  }, [editor, editorRootRef, superdoc, viewMode])
+  }, [editor, editorRootRef, isEditorFocused, resolveProseMirror, superdoc, viewMode])
 
   const scheduleUpdate = useCallback(() => {
     const root = editorRootRef.current
     // In paginated SuperDoc PresentationEditor mode, .ProseMirror lives in a
     // hidden host on document.body while SuperDoc paints its own selection
     // caret. Skip rAF scheduling when no local .ProseMirror exists under root.
-    if (!root || viewMode !== 'page' || !root.querySelector('.ProseMirror')) {
+    if (!root || viewMode !== 'page' || !resolveProseMirror(root)) {
+      caretVisibleRef.current = false
       setCaretRect((prev) => (prev.visible ? { left: 0, top: 0, height: 0, visible: false } : prev))
       return
     }
@@ -159,6 +196,7 @@ export function WordCaret({
     rafIdRef.current = requestAnimationFrame(() => {
       rafIdRef.current = null
       const measured = measureCaretPosition()
+      caretVisibleRef.current = measured.visible
       setCaretRect((prev) => {
         if (
           prev.left === measured.left &&
@@ -171,11 +209,11 @@ export function WordCaret({
         return measured
       })
     })
-  }, [editorRootRef, measureCaretPosition, viewMode])
+  }, [editorRootRef, measureCaretPosition, resolveProseMirror, viewMode])
 
   const triggerTypingState = useCallback(() => {
     const root = editorRootRef.current
-    if (!root || viewMode !== 'page' || !root.querySelector('.ProseMirror')) return
+    if (!root || viewMode !== 'page' || !resolveProseMirror(root)) return
     setIsTyping(true)
     animKeyRef.current += 1
     if (typingTimerRef.current !== null) {
@@ -186,7 +224,7 @@ export function WordCaret({
       typingTimerRef.current = null
     }, 450)
     scheduleUpdate()
-  }, [editorRootRef, scheduleUpdate, viewMode])
+  }, [editorRootRef, resolveProseMirror, scheduleUpdate, viewMode])
 
   // 监听选区、滚动、输入、焦点、点击等事件
   useEffect(() => {
@@ -210,10 +248,32 @@ export function WordCaret({
     }
 
     const onScroll = () => {
+      const pm = resolveProseMirror(root)
+      if (!pm || !isEditorFocused(root, pm)) {
+        if (caretVisibleRef.current) {
+          scheduleUpdate()
+        }
+        return
+      }
       scheduleUpdate()
     }
 
+    const hideCaretImmediately = () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      if (typingTimerRef.current !== null) {
+        window.clearTimeout(typingTimerRef.current)
+        typingTimerRef.current = null
+      }
+      setIsTyping(false)
+      caretVisibleRef.current = false
+      setCaretRect((prev) => (prev.visible ? { left: 0, top: 0, height: 0, visible: false } : prev))
+    }
+
     const onFocus = () => {
+      resolveProseMirror(root, true)
       triggerTypingState()
     }
 
@@ -221,12 +281,31 @@ export function WordCaret({
       scheduleUpdate()
     }
 
+    const onWindowBlur = () => {
+      hideCaretImmediately()
+    }
+
+    const onWindowFocus = () => {
+      scheduleUpdate()
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hideCaretImmediately()
+      } else {
+        scheduleUpdate()
+      }
+    }
+
     document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     root.addEventListener('keydown', onKeyDown, { capture: true, passive: true })
     root.addEventListener('input', onInput, { capture: true, passive: true })
     root.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
     root.addEventListener('focusin', onFocus, { capture: true, passive: true })
     root.addEventListener('focusout', onBlur, { capture: true, passive: true })
+    window.addEventListener('blur', onWindowBlur, { passive: true })
+    window.addEventListener('focus', onWindowFocus, { passive: true })
     window.addEventListener('scroll', onScroll, { capture: true, passive: true })
     window.addEventListener('resize', scheduleUpdate, { passive: true })
 
@@ -234,11 +313,14 @@ export function WordCaret({
 
     return () => {
       document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       root.removeEventListener('keydown', onKeyDown, true)
       root.removeEventListener('input', onInput, true)
       root.removeEventListener('pointerdown', onPointerDown, true)
       root.removeEventListener('focusin', onFocus, true)
       root.removeEventListener('focusout', onBlur, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('focus', onWindowFocus)
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', scheduleUpdate)
       if (rafIdRef.current !== null) {
@@ -250,7 +332,7 @@ export function WordCaret({
         typingTimerRef.current = null
       }
     }
-  }, [editorRootRef, scheduleUpdate, triggerTypingState, viewMode, zoom])
+  }, [editorRootRef, isEditorFocused, resolveProseMirror, scheduleUpdate, triggerTypingState, viewMode, zoom])
 
   // 当自定义光标可见时，在 root 上设置 data-officeagentic-caret-active 属性，以便 CSS 隐藏原生 caret 避免重影
   useEffect(() => {

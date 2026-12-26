@@ -104,14 +104,16 @@ interface IdentityRef {
 /**
  * Merges runtime event fields with the saved Agent config so the UI always
  * has logo/model/color even on events that only carry agent id + name.
+ * Recorded event provider/model take precedence over saved config so editing
+ * an agent does not retroactively overwrite historical attribution.
  */
 export function resolveAgentIdentity(ref: IdentityRef, agents: AgentConfig[]): AgentIdentity {
   const configured = ref.agentId ? agents.find((agent) => agent.id === ref.agentId) : undefined
   return {
     agentId: ref.agentId,
     agentName: configured?.name ?? ref.agentName,
-    providerId: configured?.providerId ?? ref.providerId,
-    model: configured?.model ?? ref.model,
+    providerId: ref.providerId?.trim() || configured?.providerId,
+    model: ref.model?.trim() || configured?.model,
     color: configured?.color,
   }
 }

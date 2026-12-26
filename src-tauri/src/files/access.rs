@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::RwLock,
     time::{Duration, Instant},
@@ -16,9 +17,19 @@ use super::{app_error, models::GrantedPath, path_key, path_string};
 /// backstops genuinely distinct paths and bounds registry growth over a long
 /// window.
 const MAX_CHILD_GRANTS_PER_OWNER: usize = 2048;
+const MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER: usize = 128;
+const MAX_DIALOG_GRANTS_PER_OWNER: usize = 128;
+const MAX_ATTACHMENT_GRANTS_PER_OWNER: usize = 128;
+const MAX_SESSION_GRANTS_PER_OWNER: usize = 128;
+const MAX_RECENT_GRANTS_PER_OWNER: usize = 64;
+const MAX_SAVE_DIALOG_GRANTS_PER_OWNER: usize = 64;
+const MAX_STARTUP_GRANTS_PER_OWNER: usize = 64;
+const MAX_HOME_GRANTS_PER_OWNER: usize = 8;
+/// Minimum `expiring` heap length before dead tombstones trigger compaction.
+const EXPIRING_COMPACT_MIN_LEN: usize = 256;
 
 /// The trusted action which caused the native side to mint an opaque path grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GrantSource {
     Dialog,
     Attachment,
@@ -31,20 +42,186 @@ pub enum GrantSource {
     Session,
 }
 
+impl GrantSource {
+    fn max_per_owner(self) -> usize {
+        match self {
+            Self::Child => MAX_CHILD_GRANTS_PER_OWNER,
+            Self::CurrentDocument => MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER,
+            Self::Dialog => MAX_DIALOG_GRANTS_PER_OWNER,
+            Self::Attachment => MAX_ATTACHMENT_GRANTS_PER_OWNER,
+            Self::Session => MAX_SESSION_GRANTS_PER_OWNER,
+            Self::Recent => MAX_RECENT_GRANTS_PER_OWNER,
+            Self::SaveDialog => MAX_SAVE_DIALOG_GRANTS_PER_OWNER,
+            Self::Startup => MAX_STARTUP_GRANTS_PER_OWNER,
+            Self::Home => MAX_HOME_GRANTS_PER_OWNER,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GrantLookupKey {
+    owner: String,
+    source: GrantSource,
+    writable: bool,
+    is_directory: bool,
+    path_key: String,
+}
+
 #[derive(Debug, Clone)]
 struct Grant {
     owner: String,
     path: PathBuf,
+    path_key: String,
     writable: bool,
     is_directory: bool,
     source: GrantSource,
     expires_at: Option<Instant>,
-    minted_at: Instant,
+}
+
+impl Grant {
+    fn lookup_key(&self) -> GrantLookupKey {
+        GrantLookupKey {
+            owner: self.owner.clone(),
+            source: self.source,
+            writable: self.writable,
+            is_directory: self.is_directory,
+            path_key: self.path_key.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct OwnerSourceBucket {
+    queue: VecDeque<String>,
+    live: usize,
+}
+
+#[derive(Default)]
+struct AccessRegistryState {
+    grants: HashMap<String, Grant>,
+    /// O(1) lookup index for reusing existing grants by
+    /// `(owner, source, writable, is_directory, canonical_path_key)`.
+    by_key: HashMap<GrantLookupKey, String>,
+    /// Per-(owner, source) FIFO eviction queues so high-churn sources cannot
+    /// starve or evict long-lived grants such as `Home` or `Dialog`.
+    owner_buckets: HashMap<(String, GrantSource), OwnerSourceBucket>,
+    /// Min-heap of expiring grant deadlines for O(1) amortized expiry sweeps.
+    expiring: BinaryHeap<Reverse<(Instant, String)>>,
+    /// Number of currently live grants with `expires_at.is_some()`.
+    live_expiring: usize,
+}
+
+impl AccessRegistryState {
+    fn compact_expiring(&mut self) {
+        let grants = &self.grants;
+        self.expiring.retain(|Reverse((deadline, grant_id))| {
+            grants
+                .get(grant_id)
+                .and_then(|grant| grant.expires_at)
+                .is_some_and(|current_deadline| current_deadline == *deadline)
+        });
+        let shrink_threshold = self
+            .expiring
+            .len()
+            .saturating_mul(4)
+            .max(EXPIRING_COMPACT_MIN_LEN.saturating_mul(2));
+        if self.expiring.capacity() > shrink_threshold {
+            let target_capacity = self
+                .expiring
+                .len()
+                .saturating_mul(2)
+                .max(EXPIRING_COMPACT_MIN_LEN);
+            self.expiring.shrink_to(target_capacity);
+        }
+    }
+
+    fn maybe_compact_expiring(&mut self) {
+        let threshold = self
+            .live_expiring
+            .saturating_mul(2)
+            .max(EXPIRING_COMPACT_MIN_LEN);
+        if self.expiring.len() > threshold {
+            self.compact_expiring();
+        }
+    }
+
+    fn remove_by_id(&mut self, grant_id: &str) -> Option<Grant> {
+        let removed = self.grants.remove(grant_id)?;
+        let key = removed.lookup_key();
+        if self
+            .by_key
+            .get(&key)
+            .is_some_and(|existing| existing == grant_id)
+        {
+            self.by_key.remove(&key);
+        }
+        let bucket_key = (removed.owner.clone(), removed.source);
+        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
+            bucket.live = bucket.live.saturating_sub(1);
+            if bucket.live == 0 {
+                self.owner_buckets.remove(&bucket_key);
+            }
+        }
+        if removed.expires_at.is_some() {
+            self.live_expiring = self.live_expiring.saturating_sub(1);
+            self.maybe_compact_expiring();
+        }
+        Some(removed)
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        while let Some(Reverse((deadline, _))) = self.expiring.peek() {
+            if *deadline > now {
+                break;
+            }
+            let Some(Reverse((deadline, grant_id))) = self.expiring.pop() else {
+                break;
+            };
+            let is_still_expired = self
+                .grants
+                .get(&grant_id)
+                .and_then(|grant| grant.expires_at)
+                .is_some_and(|current_deadline| {
+                    current_deadline <= deadline && current_deadline <= now
+                });
+            if is_still_expired {
+                self.remove_by_id(&grant_id);
+            }
+        }
+    }
+
+    fn enforce_budget(&mut self, owner: &str, source: GrantSource) {
+        let cap = source.max_per_owner();
+        let bucket_key = (owner.to_owned(), source);
+        loop {
+            let needs_eviction = self
+                .owner_buckets
+                .get(&bucket_key)
+                .is_some_and(|bucket| bucket.live >= cap);
+            if !needs_eviction {
+                break;
+            }
+            let oldest = self
+                .owner_buckets
+                .get_mut(&bucket_key)
+                .and_then(|bucket| bucket.queue.pop_front());
+            let Some(oldest_id) = oldest else {
+                break;
+            };
+            self.remove_by_id(&oldest_id);
+        }
+        // Compact stale tombstones if many explicit revokes left dead IDs in the queue.
+        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
+            if bucket.queue.len() > cap.saturating_mul(2) {
+                bucket.queue.retain(|id| self.grants.contains_key(id));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct AccessRegistry {
-    grants: RwLock<HashMap<String, Grant>>,
+    state: RwLock<AccessRegistryState>,
 }
 
 impl AccessRegistry {
@@ -109,26 +286,14 @@ impl AccessRegistry {
         }
         let metadata = std::fs::metadata(&canonical)
             .map_err(|error| io_error("grant-child", &canonical, error))?;
-        // Reuse an existing child grant for this owner and canonical path so that repeatedly
-        // listing the same directory returns stable grant ids instead of minting an unbounded
-        // number of new UUID grants. Do the reuse check and the mint under a single write lock:
-        // two concurrent requests can no longer both observe a miss and each insert a
-        // duplicate grant for the same path.
-        let canonical_key = path_key(&canonical);
-        let mut grants = self.grants.write().map_err(lock_error)?;
-        if let Some((existing_id, _)) = grants.iter().find(|(_, grant)| {
-            grant.owner == owner
-                && grant.source == GrantSource::Child
-                && grant.writable == parent.writable
-                && path_key(&grant.path) == canonical_key
-        }) {
-            return Ok(GrantedPath {
-                path: path_string(&canonical)?,
-                grant_id: existing_id.clone(),
-            });
-        }
+        // Reuse an existing child grant for this owner and canonical path in O(1)
+        // under a single write lock so repeated directory listings return stable
+        // grant ids instead of minting unbounded UUIDs.
+        let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
         self.insert_unlocked(
-            &mut grants,
+            &mut state,
+            now,
             owner,
             canonical,
             parent.writable,
@@ -155,13 +320,31 @@ impl AccessRegistry {
                 "The grant does not match the requested path",
             ));
         }
-        self.insert(
+        let derived_source = if grant.source == GrantSource::Attachment {
+            GrantSource::Attachment
+        } else {
+            source
+        };
+        let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
+        let source_deadline = source_expiry(source).and_then(|duration| now.checked_add(duration));
+        let expires_at = match (grant.expires_at, source_deadline) {
+            (Some(parent_deadline), Some(target_deadline)) => {
+                Some(parent_deadline.min(target_deadline))
+            }
+            (Some(parent_deadline), None) => Some(parent_deadline),
+            (None, Some(target_deadline)) => Some(target_deadline),
+            (None, None) => None,
+        };
+        self.insert_unlocked(
+            &mut state,
+            now,
             target_owner,
             grant.path,
             grant.writable,
             grant.is_directory,
-            source,
-            source_expiry(source),
+            derived_source,
+            expires_at,
         )
     }
 
@@ -180,26 +363,36 @@ impl AccessRegistry {
             return Err(app_error(codes::INVALID_PATH, "Invalid save target"));
         }
 
-        let target = if path.exists() {
-            let canonical =
-                std::fs::canonicalize(path).map_err(|error| io_error("grant-save", path, error))?;
-            if !std::fs::metadata(&canonical)
-                .map_err(|error| io_error("grant-save", &canonical, error))?
-                .is_file()
-            {
-                return Err(app_error(
-                    codes::INVALID_PATH,
-                    "The save target is not a file",
-                ));
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                let canonical = if metadata.file_type().is_symlink() {
+                    std::fs::canonicalize(path).map_err(|_| {
+                        app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
+                    })?
+                } else {
+                    std::fs::canonicalize(path)
+                        .map_err(|error| io_error("grant-save", path, error))?
+                };
+                if !std::fs::metadata(&canonical)
+                    .map_err(|error| io_error("grant-save", &canonical, error))?
+                    .is_file()
+                {
+                    return Err(app_error(
+                        codes::INVALID_PATH,
+                        "The save target is not a file",
+                    ));
+                }
+                canonical
             }
-            canonical
-        } else {
-            let parent = path
-                .parent()
-                .ok_or_else(|| app_error(codes::INVALID_PATH, "The save target has no parent"))?;
-            std::fs::canonicalize(parent)
-                .map_err(|error| io_error("grant-save", parent, error))?
-                .join(file_name)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().ok_or_else(|| {
+                    app_error(codes::INVALID_PATH, "The save target has no parent")
+                })?;
+                std::fs::canonicalize(parent)
+                    .map_err(|error| io_error("grant-save", parent, error))?
+                    .join(file_name)
+            }
+            Err(error) => return Err(io_error("grant-save", path, error)),
         };
         self.insert(
             owner,
@@ -225,6 +418,21 @@ impl AccessRegistry {
             .map(|(path, _)| path)
     }
 
+    /// Resolve a grant while permitting externally deleted non-directory files.
+    /// Intended only for commands that explicitly handle missing files (such as
+    /// stat, history lookup, and stale recent-entry removal).
+    pub fn resolve_allow_missing(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<PathBuf> {
+        self.resolve_internal(owner, path, grant_id, write, expect_directory, true)
+            .map(|(path, _, _)| path)
+    }
+
     pub fn resolve_with_permissions(
         &self,
         owner: &str,
@@ -245,6 +453,19 @@ impl AccessRegistry {
         write: bool,
         expect_directory: Option<bool>,
     ) -> AppResult<(PathBuf, bool, GrantSource)> {
+        self.resolve_internal(owner, path, grant_id, write, expect_directory, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_internal(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+        allow_missing: bool,
+    ) -> AppResult<(PathBuf, bool, GrantSource)> {
         let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         if path_key(&grant.path) != path_key(&requested) {
@@ -253,7 +474,7 @@ impl AccessRegistry {
                 "The grant does not match the requested path",
             ));
         }
-        validate_current_grant_path(&grant, &requested, write, expect_directory)?;
+        validate_current_grant_path(&grant, &requested, write, expect_directory, allow_missing)?;
         Ok((requested, grant.writable, grant.source))
     }
 
@@ -266,32 +487,127 @@ impl AccessRegistry {
     ) -> AppResult<PathBuf> {
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         let current = normalize_requested(&grant.path)?;
-        validate_current_grant_path(&grant, &current, write, expect_directory)?;
+        validate_current_grant_path(&grant, &current, write, expect_directory, false)?;
         Ok(current)
     }
 
     pub fn revoke(&self, owner: &str, grant_id: &str) {
-        if let Ok(mut grants) = self.grants.write() {
-            if grants
+        if let Ok(mut state) = self.state.write() {
+            if state
+                .grants
                 .get(grant_id)
                 .is_some_and(|grant| grant.owner == owner)
             {
-                grants.remove(grant_id);
+                state.remove_by_id(grant_id);
             }
         }
     }
 
     pub fn revoke_owner(&self, owner: &str) {
-        if let Ok(mut grants) = self.grants.write() {
-            grants.retain(|_, grant| grant.owner != owner);
+        let _ = self.revoke_owner_and_collect_unshared(owner);
+    }
+
+    pub fn revoke_owner_and_collect_unshared(&self, owner: &str) -> (Vec<PathBuf>, bool) {
+        let Ok(mut state) = self.state.write() else {
+            return (Vec::new(), false);
+        };
+        let mut revoked_paths: HashMap<String, PathBuf> = HashMap::new();
+        let ids: Vec<String> = state
+            .grants
+            .iter()
+            .filter(|(_, grant)| grant.owner == owner)
+            .map(|(id, grant)| {
+                revoked_paths
+                    .entry(grant.path_key.clone())
+                    .or_insert_with(|| grant.path.clone());
+                id.clone()
+            })
+            .collect();
+        for id in ids {
+            state.remove_by_id(&id);
         }
+        state
+            .owner_buckets
+            .retain(|(bucket_owner, _), _| bucket_owner != owner);
+        state.sweep_expired(Instant::now());
+        state.maybe_compact_expiring();
+        let remaining_keys: HashSet<&str> = state
+            .grants
+            .values()
+            .map(|grant| grant.path_key.as_str())
+            .collect();
+        let unshared = revoked_paths
+            .into_iter()
+            .filter(|(key, _)| !remaining_keys.contains(key.as_str()))
+            .map(|(_, path)| path)
+            .collect();
+        let has_remaining_grants = !state.grants.is_empty();
+        (unshared, has_remaining_grants)
+    }
+
+    pub fn has_any_grant_for_path(&self, path: &Path) -> bool {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical_key = path_key(&canonical);
+        let raw_key = path_key(path);
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let now = Instant::now();
+        state.grants.values().any(|grant| {
+            !grant.expires_at.is_some_and(|deadline| deadline <= now)
+                && (grant.path_key == canonical_key || grant.path_key == raw_key)
+        })
     }
 
     pub fn revoke_owner_path(&self, owner: &str, path: &Path) {
         let key = path_key(path);
-        if let Ok(mut grants) = self.grants.write() {
-            grants.retain(|_, grant| grant.owner != owner || path_key(&grant.path) != key);
+        if let Ok(mut state) = self.state.write() {
+            let ids: Vec<String> = state
+                .grants
+                .iter()
+                .filter(|(_, grant)| grant.owner == owner && grant.path_key == key)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                state.remove_by_id(&id);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_grant_count(&self, owner: &str) -> usize {
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .grants
+                    .values()
+                    .filter(|grant| grant.owner == owner)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_source_grant_count(&self, owner: &str, source: GrantSource) -> usize {
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .owner_buckets
+                    .get(&(owner.to_owned(), source))
+                    .map(|bucket| bucket.live)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expiring_len(&self) -> usize {
+        self.state
+            .read()
+            .map(|state| state.expiring.len())
+            .unwrap_or(0)
     }
 
     fn checked_grant(
@@ -309,9 +625,10 @@ impl AccessRegistry {
             ));
         }
         let grant = self
-            .grants
+            .state
             .read()
             .map_err(lock_error)?
+            .grants
             .get(grant_id)
             .cloned()
             .ok_or_else(|| {
@@ -356,74 +673,110 @@ impl AccessRegistry {
         source: GrantSource,
         expires_after: Option<Duration>,
     ) -> AppResult<GrantedPath> {
-        let mut grants = self.grants.write().map_err(lock_error)?;
+        let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
+        let expires_at = expires_after.and_then(|duration| now.checked_add(duration));
         self.insert_unlocked(
-            &mut grants,
+            &mut state,
+            now,
             owner,
             path,
             writable,
             is_directory,
             source,
-            expires_after,
+            expires_at,
         )
     }
 
-    /// Insert a new grant, assuming the caller already holds the write lock. Shared by
-    /// `insert` and `grant_child` (which must reuse-check and mint inside one lock hold).
-    // Private grant-construction helper; each argument maps one-to-one to a `Grant` field.
-    // Aggregating them into a struct would only be used once, so we allow the lint.
+    /// Insert a new grant or reuse an existing live grant for the same
+    /// `(owner, source, writable, is_directory, canonical_path_key)` under a
+    /// single write lock, enforcing per-(owner, source) FIFO caps and sweeping
+    /// expired grants opportunistically.
     #[allow(clippy::too_many_arguments)]
     fn insert_unlocked(
         &self,
-        grants: &mut HashMap<String, Grant>,
+        state: &mut AccessRegistryState,
+        now: Instant,
         owner: &str,
         path: PathBuf,
         writable: bool,
         is_directory: bool,
         source: GrantSource,
-        expires_after: Option<Duration>,
+        expires_at: Option<Instant>,
     ) -> AppResult<GrantedPath> {
         validate_owner(owner)?;
-        let id = Uuid::new_v4().to_string();
-        let expires_at = expires_after.and_then(|duration| Instant::now().checked_add(duration));
-        if source == GrantSource::Child {
-            self.enforce_child_grant_budget(grants, owner);
+        state.sweep_expired(now);
+
+        let canonical_key = path_key(&path);
+        let lookup_key = GrantLookupKey {
+            owner: owner.to_owned(),
+            source,
+            writable,
+            is_directory,
+            path_key: canonical_key.clone(),
+        };
+
+        if let Some(existing_id) = state.by_key.get(&lookup_key).cloned() {
+            if let Some(existing) = state.grants.get_mut(&existing_id) {
+                let expired = existing.expires_at.is_some_and(|deadline| now >= deadline);
+                if !expired {
+                    let mut renewed = false;
+                    if let Some(new_deadline) = expires_at {
+                        if existing
+                            .expires_at
+                            .is_some_and(|current| new_deadline > current)
+                        {
+                            existing.expires_at = Some(new_deadline);
+                            state
+                                .expiring
+                                .push(Reverse((new_deadline, existing_id.clone())));
+                            renewed = true;
+                        }
+                    }
+                    if renewed {
+                        state.maybe_compact_expiring();
+                    }
+                    return Ok(GrantedPath {
+                        path: path_string(&path)?,
+                        grant_id: existing_id,
+                    });
+                }
+            }
+            state.remove_by_id(&existing_id);
         }
-        grants.insert(
+
+        state.enforce_budget(owner, source);
+
+        let id = Uuid::new_v4().to_string();
+        let path_out = path_string(&path)?;
+        state.grants.insert(
             id.clone(),
             Grant {
                 owner: owner.to_owned(),
-                path: path.clone(),
+                path,
+                path_key: canonical_key,
                 writable,
                 is_directory,
                 source,
                 expires_at,
-                minted_at: Instant::now(),
             },
         );
+        state.by_key.insert(lookup_key, id.clone());
+        let bucket = state
+            .owner_buckets
+            .entry((owner.to_owned(), source))
+            .or_default();
+        bucket.queue.push_back(id.clone());
+        bucket.live += 1;
+        if let Some(deadline) = expires_at {
+            state.expiring.push(Reverse((deadline, id.clone())));
+            state.live_expiring += 1;
+            state.maybe_compact_expiring();
+        }
         Ok(GrantedPath {
-            path: path_string(&path)?,
+            path: path_out,
             grant_id: id,
         })
-    }
-
-    /// Evicts least-recently-minted child grants for an owner until the owner is
-    /// back under the per-owner budget, bounding registry growth while a window
-    /// stays alive.
-    fn enforce_child_grant_budget(&self, grants: &mut HashMap<String, Grant>, owner: &str) {
-        let mut child_ids: Vec<(String, Instant)> = grants
-            .iter()
-            .filter(|(_, grant)| grant.owner == owner && grant.source == GrantSource::Child)
-            .map(|(id, grant)| (id.clone(), grant.minted_at))
-            .collect();
-        child_ids.sort_unstable_by_key(|(_, minted_at)| *minted_at);
-        while child_ids.len() >= MAX_CHILD_GRANTS_PER_OWNER {
-            let Some((oldest, _)) = child_ids.first().cloned() else {
-                break;
-            };
-            grants.remove(&oldest);
-            child_ids.remove(0);
-        }
     }
 }
 
@@ -453,8 +806,17 @@ fn is_within(path: &Path, root: &Path) -> bool {
 }
 
 fn normalize_requested(path: &Path) -> AppResult<PathBuf> {
-    if path.exists() {
-        return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return std::fs::canonicalize(path).map_err(|_| {
+                    app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
+                });
+            }
+            return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("resolve", path, error)),
     }
     let name = path
         .file_name()
@@ -476,6 +838,7 @@ fn validate_current_grant_path(
     current: &Path,
     write: bool,
     expect_directory: Option<bool>,
+    allow_missing: bool,
 ) -> AppResult<()> {
     if path_key(&grant.path) != path_key(current) {
         return Err(app_error(
@@ -484,24 +847,30 @@ fn validate_current_grant_path(
         ));
     }
 
-    match std::fs::metadata(current) {
-        Ok(metadata) => {
-            let is_directory = metadata.is_dir();
-            if is_directory != grant.is_directory
-                || expect_directory.is_some_and(|expected| expected != is_directory)
-            {
-                return Err(app_error(
-                    codes::INVALID_PATH,
-                    "The granted path type changed after access was authorized",
-                ));
-            }
+    let metadata = match std::fs::symlink_metadata(current) {
+        Ok(link_metadata) if link_metadata.file_type().is_symlink() => {
+            std::fs::metadata(current)
+                .map_err(|_| app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed"))?
         }
+        Ok(metadata) => metadata,
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                && write
+                && (write || allow_missing)
                 && !grant.is_directory
-                && expect_directory != Some(true) => {}
+                && expect_directory != Some(true) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(io_error("revalidate grant", current, error)),
+    };
+    let is_directory = metadata.is_dir();
+    if is_directory != grant.is_directory
+        || expect_directory.is_some_and(|expected| expected != is_directory)
+    {
+        return Err(app_error(
+            codes::INVALID_PATH,
+            "The granted path type changed after access was authorized",
+        ));
     }
     Ok(())
 }
@@ -737,6 +1106,150 @@ mod tests {
             .is_ok());
     }
 
+    #[test]
+    fn repeated_grants_reuse_existing_uuids_for_recent_current_document_and_child() {
+        let temp = temp_dir();
+        let file = temp.path().join("doc.docx");
+        std::fs::write(&file, b"docx").unwrap();
+        let access = AccessRegistry::default();
+
+        let recent_a = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let recent_b = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        assert_eq!(recent_a.grant_id, recent_b.grant_id);
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Recent),
+            1
+        );
+
+        let current_a = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let current_b = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert_eq!(current_a.grant_id, current_b.grant_id);
+        assert_ne!(current_a.grant_id, recent_a.grant_id);
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            1
+        );
+
+        let dir_grant = access
+            .grant_existing("main", temp.path(), false, GrantSource::Home)
+            .unwrap();
+        let child_a = access
+            .grant_child("main", &dir_grant.grant_id, temp.path(), &file)
+            .unwrap();
+        let child_b = access
+            .grant_child("main", &dir_grant.grant_id, temp.path(), &file)
+            .unwrap();
+        assert_eq!(child_a.grant_id, child_b.grant_id);
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Child),
+            1
+        );
+
+        // Reusing a non-expiring grant with an explicit finite expiry must NOT
+        // downgrade its infinite lifetime into an expiring grant.
+        let still_permanent = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                false,
+                GrantSource::Recent,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        assert_eq!(still_permanent.grant_id, recent_a.grant_id);
+        assert!(access
+            .resolve(
+                "main",
+                &recent_a.path,
+                &recent_a.grant_id,
+                false,
+                Some(false)
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn per_owner_caps_and_opportunistic_expiry_sweeps_bound_registry() {
+        let temp = temp_dir();
+        let access = AccessRegistry::default();
+
+        // Home grant must survive heavy CurrentDocument/Recent churn.
+        let home = access
+            .grant_existing("main", temp.path(), false, GrantSource::Home)
+            .unwrap();
+
+        // Mint 500 distinct files as CurrentDocument and Recent.
+        let mut first_doc_grant = None;
+        for i in 0..500 {
+            let file = temp.path().join(format!("doc-{i}.txt"));
+            std::fs::write(&file, b"content").unwrap();
+            let current = access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap();
+            if first_doc_grant.is_none() {
+                first_doc_grant = Some(current);
+            }
+            let _ = access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap();
+        }
+
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER
+        );
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Recent),
+            MAX_RECENT_GRANTS_PER_OWNER
+        );
+        // Oldest CurrentDocument grant was evicted by FIFO cap.
+        let oldest = first_doc_grant.unwrap();
+        assert_eq!(
+            access
+                .resolve("main", &oldest.path, &oldest.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+        // Home grant is in its own bucket and remains valid.
+        assert!(access
+            .resolve("main", &home.path, &home.grant_id, false, Some(true))
+            .is_ok());
+
+        // Expired grants are opportunistically swept on subsequent inserts.
+        let expiring_file = temp.path().join("expiring.txt");
+        std::fs::write(&expiring_file, b"temp").unwrap();
+        let _expired = access
+            .grant_existing_with_expiry(
+                "main",
+                &expiring_file,
+                false,
+                GrantSource::Startup,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Startup),
+            1
+        );
+        // Trigger an insert for any source to run the opportunistic sweep.
+        let _ = access
+            .grant_existing("main", temp.path(), false, GrantSource::Home)
+            .unwrap();
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Startup),
+            0
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn grant_resolvers_reject_parent_directory_link_swap() {
@@ -763,6 +1276,454 @@ mod tests {
         assert_eq!(error.code, "access-denied");
 
         remove_directory_link(&selected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_rejected_in_save_target_normalize_and_revalidation() {
+        use std::os::unix::fs::symlink;
+
+        let allowed = temp_dir();
+        let outside = temp_dir();
+        let missing_outside = outside.path().join("secret.txt");
+        let dangling_link = allowed.path().join("doc.txt");
+        symlink(&missing_outside, &dangling_link).unwrap();
+
+        let access = AccessRegistry::default();
+
+        // 1. grant_save_target must reject dangling symlinks.
+        let save_err = access
+            .grant_save_target("main", &dangling_link)
+            .unwrap_err();
+        assert_eq!(save_err.code, codes::ACCESS_DENIED);
+
+        // 2. normalize_requested must reject dangling symlinks.
+        let normalize_err = normalize_requested(&dangling_link).unwrap_err();
+        assert_eq!(normalize_err.code, codes::ACCESS_DENIED);
+
+        // 3. Normal new save target still succeeds.
+        let normal_new_file = allowed.path().join("fresh.txt");
+        let grant = access.grant_save_target("main", &normal_new_file).unwrap();
+        let resolved = access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(allowed.path())
+                .unwrap()
+                .join("fresh.txt")
+        );
+
+        // 4. If a dangling symlink is placed at a previously granted save target,
+        //    validate_current_grant_path, resolve, and resolve_grant must reject it.
+        symlink(&missing_outside, &normal_new_file).unwrap();
+        let stored_grant = access
+            .checked_grant("main", &grant.grant_id, true, Some(false))
+            .unwrap();
+        let revalidate_err = validate_current_grant_path(
+            &stored_grant,
+            &stored_grant.path,
+            true,
+            Some(false),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(revalidate_err.code, codes::ACCESS_DENIED);
+
+        let resolve_err = access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap_err();
+        assert_eq!(resolve_err.code, codes::ACCESS_DENIED);
+
+        let resolve_grant_err = access
+            .resolve_grant("main", &grant.grant_id, true, Some(false))
+            .unwrap_err();
+        assert_eq!(resolve_grant_err.code, codes::ACCESS_DENIED);
+
+        // 5. Valid symlinks pointing to an existing file still canonicalize and resolve cleanly.
+        let existing_file = allowed.path().join("real.txt");
+        std::fs::write(&existing_file, b"hello").unwrap();
+        let valid_link = allowed.path().join("valid-link.txt");
+        symlink(&existing_file, &valid_link).unwrap();
+
+        let canonical_existing = std::fs::canonicalize(&existing_file).unwrap();
+        assert_eq!(
+            normalize_requested(&valid_link).unwrap(),
+            canonical_existing
+        );
+
+        let valid_grant = access.grant_save_target("main", &valid_link).unwrap();
+        let valid_resolved = access
+            .resolve(
+                "main",
+                &valid_grant.path,
+                &valid_grant.grant_id,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(valid_resolved, canonical_existing);
+    }
+
+    #[test]
+    fn derived_attachment_grant_preserves_attachment_source() {
+        let temp = temp_dir();
+        let file = temp.path().join("chat-attachment.txt");
+        std::fs::write(&file, b"attachment").unwrap();
+        let access = AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let derived = access
+            .derive_for_owner(
+                "main",
+                "document-1",
+                &attachment.path,
+                &attachment.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap();
+
+        let (_, writable, source) = access
+            .resolve_with_source(
+                "document-1",
+                &derived.path,
+                &derived.grant_id,
+                false,
+                Some(false),
+            )
+            .unwrap();
+        assert!(!writable);
+        assert_eq!(source, GrantSource::Attachment);
+    }
+
+    #[test]
+    fn derived_grant_clamps_ttl_to_parent_deadline() {
+        let temp = temp_dir();
+        let file = temp.path().join("temp-doc.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = AccessRegistry::default();
+
+        let startup = access
+            .grant_existing("main", &file, false, GrantSource::Startup)
+            .unwrap();
+        let startup_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&startup.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("startup grant must have a finite deadline");
+
+        let derived_session = access
+            .derive_for_owner(
+                "main",
+                "document-session",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::Session,
+            )
+            .unwrap();
+        let session_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_session.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived grant must preserve parent TTL when target source has no expiry");
+        assert!(session_deadline <= startup_deadline);
+
+        let derived_current = access
+            .derive_for_owner(
+                "main",
+                "document-current",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let current_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_current.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived CurrentDocument grant must preserve parent TTL");
+        assert!(current_deadline <= startup_deadline);
+
+        let derived_longer = access
+            .derive_for_owner(
+                "main",
+                "document-longer",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::SaveDialog,
+            )
+            .unwrap();
+        let longer_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_longer.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived grant must keep a deadline");
+        assert!(longer_deadline <= startup_deadline);
+
+        let save_target = temp.path().join("saved-doc.txt");
+        std::fs::write(&save_target, b"saved").unwrap();
+        let save_dialog = access.grant_save_target("main", &save_target).unwrap();
+        let save_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&save_dialog.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("save dialog grant must have a finite deadline");
+        let derived_shorter = access
+            .derive_for_owner(
+                "main",
+                "document-shorter",
+                &save_dialog.path,
+                &save_dialog.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap();
+        let shorter_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_shorter.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived startup grant must have a finite deadline");
+        assert!(shorter_deadline < save_deadline);
+    }
+
+    #[test]
+    fn save_grant_and_revoke_churn_compacts_expiring_heap() {
+        let temp = temp_dir();
+        let target = temp.path().join("churn-save.txt");
+        let access = AccessRegistry::default();
+
+        for _ in 0..10_000 {
+            let grant = access.grant_save_target("main", &target).unwrap();
+            access.revoke("main", &grant.grant_id);
+        }
+
+        assert_eq!(access.owner_grant_count("main"), 0);
+        assert!(
+            access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN,
+            "expected expiring heap to stay compacted after 10,000 churn cycles, got {}",
+            access.expiring_len()
+        );
+    }
+
+    #[test]
+    fn deadline_renewal_and_revoke_owner_compact_superseded_expiring_entries() {
+        let temp = temp_dir();
+        let file = temp.path().join("renewed.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = AccessRegistry::default();
+
+        let first = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                true,
+                GrantSource::SaveDialog,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        for i in 1..=1_000_u64 {
+            let renewed = access
+                .grant_existing_with_expiry(
+                    "main",
+                    &file,
+                    true,
+                    GrantSource::SaveDialog,
+                    Some(Duration::from_secs(60 + i)),
+                )
+                .unwrap();
+            assert_eq!(renewed.grant_id, first.grant_id);
+        }
+
+        assert_eq!(access.owner_grant_count("main"), 1);
+        assert!(
+            access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN,
+            "expected superseded renewal entries to be compacted, got {}",
+            access.expiring_len()
+        );
+
+        access.revoke_owner("main");
+        assert_eq!(access.owner_grant_count("main"), 0);
+        assert!(access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN);
+    }
+
+    #[test]
+    fn resolve_allow_missing_permits_deleted_files_only_and_keeps_strict_checks() {
+        let temp = temp_dir();
+        let subdir = temp.path().join("workspace");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let file = subdir.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let expected_canonical = std::fs::canonicalize(&file).unwrap();
+
+        let access = AccessRegistry::default();
+        let read_only = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let writable = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let dir_grant = access
+            .grant_existing("main", &subdir, true, GrantSource::Dialog)
+            .unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &writable.path,
+                    &writable.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &writable.path,
+                    &writable.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "other-window",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+        std::fs::remove_dir(&file).unwrap();
+
+        std::fs::remove_dir(&subdir).unwrap();
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &dir_grant.path,
+                    &dir_grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing("main", &dir_grant.path, &dir_grant.grant_id, false, None)
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
     }
 
     #[cfg(unix)]

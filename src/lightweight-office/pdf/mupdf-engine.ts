@@ -1,16 +1,30 @@
 
-import type { PdfFontDescriptor } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfFontDescriptor } from './mupdf-protocol'
+import { PdfFontLruCache } from './worker/font-cache'
 
 type MuPdfApi = typeof import('mupdf').default
+
+export type CachedMuPdfFont = InstanceType<typeof mupdf.Font>
 
 export interface OpenDocumentState {
   documentId: string
   document: InstanceType<typeof mupdf.PDFDocument>
   encrypted: boolean
   authenticated: boolean
+  /** Retained strictly in worker RAM for scratch-copy font subsetting on save; cleared on dispose. */
+  password?: string
   journalEnabled: boolean
-  fonts: Map<string, InstanceType<typeof mupdf.Font>>
+  /**
+   * Journal position corresponding to the last saved state, or `null` when
+   * edits exist prior to a mid-session checkpoint or diverged undo branch so `dirty` remains `true`.
+   */
+  savedJournalPosition?: number | null
+  maxJournalSteps?: number
+  saveCheckpointJournalSteps?: number
+  fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
+  annotationsByPage?: Map<number, PdfAnnotationRecord[]>
+  annotationPageById?: Map<string, number>
 }
 
 export interface WorkerResult {
@@ -21,6 +35,7 @@ export interface WorkerResult {
 export interface LocatedAnnotation {
   page: InstanceType<typeof mupdf.PDFPage>
   annotation: InstanceType<typeof mupdf.PDFAnnotation>
+  pageIndex: number
 }
 
 export class PdfWorkerError extends Error {
@@ -32,18 +47,57 @@ export class PdfWorkerError extends Error {
   }
 }
 
+const WASM_MODULE_HOOK_KEY = '$libmupdf_wasm_Module'
+
+interface MuPdfWasmModuleRef {
+  HEAPU8?: Uint8Array
+}
+
+let wasmModuleRef: MuPdfWasmModuleRef | null = null
+let shrinkStoreCallCount = 0
+
 export let mupdf: MuPdfApi
 
 export let emptyStore: () => void = () => undefined
+
+export let shrinkStore: (percent: number) => boolean = () => false
+
+export function trimStore(percent = 0): boolean {
+  shrinkStoreCallCount += 1
+  try {
+    return Boolean(shrinkStore(percent))
+  } catch (error) {
+    console.warn('Could not shrink the shared MuPDF store', error)
+    return false
+  }
+}
+
+export function getShrinkStoreCalls(): number {
+  return shrinkStoreCallCount
+}
+
+export function getWasmMemoryBytes(): number | null {
+  const bytes = wasmModuleRef?.HEAPU8?.buffer?.byteLength
+  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : null
+}
 
 let mupdfReady: Promise<void> | null = null
 
 export function initializeMuPdf(): Promise<void> {
   if (!mupdfReady) {
+    const scope = globalThis as Record<string, unknown>
+    const existingHook = scope[WASM_MODULE_HOOK_KEY]
+    if (existingHook && typeof existingHook === 'object') {
+      wasmModuleRef = existingHook as MuPdfWasmModuleRef
+    } else {
+      wasmModuleRef = {}
+      scope[WASM_MODULE_HOOK_KEY] = wasmModuleRef
+    }
     mupdfReady = import('mupdf')
       .then((module) => {
         mupdf = module.default
-        emptyStore = module.emptyStore
+        emptyStore = typeof module.emptyStore === 'function' ? module.emptyStore : () => undefined
+        shrinkStore = typeof module.shrinkStore === 'function' ? module.shrinkStore : () => false
       })
       .catch((error) => {
         // 一次性打包/CDN 失败不应永久污染：复位为未初始化状态，让下一请求重新 import。
@@ -58,7 +112,7 @@ export function initializeMuPdf(): Promise<void> {
   return mupdfReady
 }
 
-export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike>): ArrayBuffer {
+export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike> | Uint8ClampedArray<ArrayBufferLike>): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer

@@ -1,26 +1,301 @@
 import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
-import type { Sheet } from '@fortune-sheet/core'
+import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
-import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
+import {
+  applyFortuneCellStyle,
+  createFortuneStyleConverter,
+  fortuneColorToArgb,
+  parseThemeColors,
+  resolveExcelColor,
+  toFortuneInlineStringRuns,
+  type ExtendedExcelColor,
+} from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
-import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
-import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comments'
-import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
+import {
+  applyFortuneCellValue,
+  defaultDateNumFmt,
+  formatExcelDateSerial,
+  normalizeExcelValue,
+  utcDateToExcelSerial,
+} from './xlsx-values'
+import {
+  applyCommentsToCelldata,
+  applyFortuneCellComment,
+  extractFortuneCellComment,
+  extractXlsxCommentMetadata,
+  patchVisibleCommentsInXlsxBuffer,
+} from './xlsx-comments'
+import {
+  applyFortuneSheetMerges,
+  applyMergesToCelldata,
+  collectFortuneAutoFilter,
+  collectFortuneAutoFilterCriteria,
+  collectFortuneColumnConfig,
+  collectFortuneFrozen,
+  collectFortuneMerges,
+  exportSheetLayout,
+  extractRawWorksheetAutoFilters,
+  patchAutoFilterCriteriaInXlsxBuffer,
+} from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import {
   applyFortuneDataValidations,
   collectFortuneDataVerification,
   extractRawWorksheetDataValidations,
 } from './xlsx-validation'
-import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
+import {
+  applyFortuneConditionalFormats,
+  collectFortuneConditionalFormats,
+  patchDuplicateValueRulesInXlsxBuffer,
+} from './xlsx-conditional-format'
+import { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
 export { sheetsToCsvBuffer } from './xlsx-csv'
+export { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
+
+export const MAX_XLSX_INPUT_BYTES = 100 * 1024 * 1024 // 100 MiB
+export const MAX_XLSX_ZIP_ENTRIES = 4_096
+export const MAX_XLSX_ENTRY_BYTES = 32 * 1024 * 1024 // 32 MiB
+export const MAX_XLSX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024 // 100 MiB
+export const MAX_XLSX_COMPRESSION_RATIO = 100
+const MIN_XLSX_RATIO_CHECK_BYTES = 1024 * 1024 // 1 MiB
+
+const ZIP_EOCD_SIGNATURE = 0x06054b50
+const ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50
+const ZIP64_EOCD_SIGNATURE = 0x06064b50
+const ZIP_CD_HEADER_SIGNATURE = 0x02014b50
+const ZIP64_EXTRA_FIELD_ID = 0x0001
+const ZIP_EOCD_MIN_SIZE = 22
+const ZIP_MAX_COMMENT_LENGTH = 0xffff
+const ZIP_CD_HEADER_MIN_SIZE = 46
+const ZIP64_EOCD_LOCATOR_SIZE = 20
+const ZIP64_EOCD_MIN_SIZE = 56
+const UINT16_MAX = 0xffff
+const UINT32_MAX = 0xffffffff
+
+function readUint64(view: DataView, offset: number): number {
+  const low = view.getUint32(offset, true)
+  const high = view.getUint32(offset + 4, true)
+  const value = high * 0x100000000 + low
+  return Number.isSafeInteger(value) ? value : Number.POSITIVE_INFINITY
+}
+
+export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): void {
+  const view = ArrayBuffer.isView(buffer)
+    ? new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    : new DataView(buffer)
+  const byteLength = view.byteLength
+
+  if (byteLength > MAX_XLSX_INPUT_BYTES) {
+    throw new Error('The spreadsheet file exceeds the maximum allowed size')
+  }
+  if (byteLength < ZIP_EOCD_MIN_SIZE) {
+    throw new Error('Invalid XLSX archive: missing ZIP end of central directory')
+  }
+
+  const minEocdOffset = Math.max(0, byteLength - ZIP_EOCD_MIN_SIZE - ZIP_MAX_COMMENT_LENGTH)
+  let eocdOffset = -1
+  for (let pos = byteLength - ZIP_EOCD_MIN_SIZE; pos >= minEocdOffset; pos--) {
+    if (view.getUint32(pos, true) !== ZIP_EOCD_SIGNATURE) continue
+    const commentLength = view.getUint16(pos + 20, true)
+    if (pos + ZIP_EOCD_MIN_SIZE + commentLength === byteLength) {
+      eocdOffset = pos
+      break
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('Invalid XLSX archive: missing ZIP end of central directory')
+  }
+
+  const entriesOnDisk = view.getUint16(eocdOffset + 8, true)
+  let totalEntries = view.getUint16(eocdOffset + 10, true)
+  let cdSize = view.getUint32(eocdOffset + 12, true)
+  let cdOffset = view.getUint32(eocdOffset + 16, true)
+
+  const needsZip64 = entriesOnDisk === UINT16_MAX
+    || totalEntries === UINT16_MAX
+    || cdSize === UINT32_MAX
+    || cdOffset === UINT32_MAX
+
+  const locatorOffset = eocdOffset - ZIP64_EOCD_LOCATOR_SIZE
+  const hasZip64Locator = locatorOffset >= 0
+    && view.getUint32(locatorOffset, true) === ZIP64_EOCD_LOCATOR_SIGNATURE
+
+  if (needsZip64 || hasZip64Locator) {
+    if (!hasZip64Locator) {
+      throw new Error('Invalid XLSX archive: missing ZIP64 end of central directory locator')
+    }
+    const zip64EocdOffset = readUint64(view, locatorOffset + 8)
+    if (
+      !Number.isSafeInteger(zip64EocdOffset)
+      || zip64EocdOffset < 0
+      || zip64EocdOffset + ZIP64_EOCD_MIN_SIZE > locatorOffset
+      || view.getUint32(zip64EocdOffset, true) !== ZIP64_EOCD_SIGNATURE
+    ) {
+      throw new Error('Invalid XLSX archive: invalid ZIP64 end of central directory')
+    }
+    const zip64TotalEntries = readUint64(view, zip64EocdOffset + 32)
+    const zip64CdSize = readUint64(view, zip64EocdOffset + 40)
+    const zip64CdOffset = readUint64(view, zip64EocdOffset + 48)
+    if (totalEntries === UINT16_MAX || entriesOnDisk === UINT16_MAX) {
+      totalEntries = zip64TotalEntries
+    }
+    if (cdSize === UINT32_MAX) {
+      cdSize = zip64CdSize
+    }
+    if (cdOffset === UINT32_MAX) {
+      cdOffset = zip64CdOffset
+    }
+  }
+
+  if (!Number.isSafeInteger(totalEntries) || totalEntries > MAX_XLSX_ZIP_ENTRIES) {
+    throw new Error(`XLSX archive exceeds maximum ZIP entry count (${MAX_XLSX_ZIP_ENTRIES})`)
+  }
+  if (
+    !Number.isSafeInteger(cdOffset)
+    || !Number.isSafeInteger(cdSize)
+    || cdOffset < 0
+    || cdSize < 0
+    || cdOffset + cdSize > eocdOffset
+  ) {
+    throw new Error('Invalid XLSX archive: central directory out of bounds')
+  }
+
+  let cursor = cdOffset
+  const cdEnd = cdOffset + cdSize
+  let entryCount = 0
+  let totalUncompressedBytes = 0
+
+  while (cursor < cdEnd) {
+    if (cursor + ZIP_CD_HEADER_MIN_SIZE > cdEnd) {
+      throw new Error('Invalid XLSX archive: truncated ZIP central directory header')
+    }
+    if (view.getUint32(cursor, true) !== ZIP_CD_HEADER_SIGNATURE) {
+      throw new Error('Invalid XLSX archive: invalid ZIP central directory header')
+    }
+
+    entryCount += 1
+    if (entryCount > MAX_XLSX_ZIP_ENTRIES) {
+      throw new Error(`XLSX archive exceeds maximum ZIP entry count (${MAX_XLSX_ZIP_ENTRIES})`)
+    }
+
+    let compressedSize = view.getUint32(cursor + 20, true)
+    let uncompressedSize = view.getUint32(cursor + 24, true)
+    const fileNameLength = view.getUint16(cursor + 28, true)
+    const extraFieldLength = view.getUint16(cursor + 30, true)
+    const fileCommentLength = view.getUint16(cursor + 32, true)
+    const nextCursor = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength + extraFieldLength + fileCommentLength
+
+    if (nextCursor > cdEnd) {
+      throw new Error('Invalid XLSX archive: truncated ZIP central directory entry')
+    }
+
+    if (uncompressedSize === UINT32_MAX || compressedSize === UINT32_MAX) {
+      let extraPos = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength
+      const extraEnd = extraPos + extraFieldLength
+      let resolvedUncompressed = uncompressedSize !== UINT32_MAX
+      let resolvedCompressed = compressedSize !== UINT32_MAX
+
+      while (extraPos + 4 <= extraEnd) {
+        const headerId = view.getUint16(extraPos, true)
+        const dataSize = view.getUint16(extraPos + 2, true)
+        extraPos += 4
+        if (extraPos + dataSize > extraEnd) break
+        if (headerId === ZIP64_EXTRA_FIELD_ID) {
+          let fieldPos = extraPos
+          const fieldEnd = extraPos + dataSize
+          if (!resolvedUncompressed) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new Error('Invalid XLSX archive: truncated ZIP64 extra field')
+            }
+            uncompressedSize = readUint64(view, fieldPos)
+            fieldPos += 8
+            resolvedUncompressed = true
+          }
+          if (!resolvedCompressed) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new Error('Invalid XLSX archive: truncated ZIP64 extra field')
+            }
+            compressedSize = readUint64(view, fieldPos)
+            fieldPos += 8
+            resolvedCompressed = true
+          }
+          break
+        }
+        extraPos += dataSize
+      }
+
+      if (!resolvedUncompressed || !resolvedCompressed) {
+        throw new Error('Invalid XLSX archive: missing ZIP64 extended size metadata')
+      }
+    }
+
+    if (!Number.isFinite(uncompressedSize) || uncompressedSize > MAX_XLSX_ENTRY_BYTES) {
+      throw new Error(`XLSX archive entry exceeds maximum uncompressed size (${MAX_XLSX_ENTRY_BYTES} bytes)`)
+    }
+    totalUncompressedBytes += uncompressedSize
+    if (!Number.isFinite(totalUncompressedBytes) || totalUncompressedBytes > MAX_XLSX_UNCOMPRESSED_BYTES) {
+      throw new Error(`XLSX archive exceeds maximum total uncompressed size (${MAX_XLSX_UNCOMPRESSED_BYTES} bytes)`)
+    }
+    if (
+      uncompressedSize > MIN_XLSX_RATIO_CHECK_BYTES
+      && (compressedSize === 0 || uncompressedSize / compressedSize > MAX_XLSX_COMPRESSION_RATIO)
+    ) {
+      throw new Error(`XLSX archive entry exceeds maximum compression ratio (${MAX_XLSX_COMPRESSION_RATIO}:1)`)
+    }
+
+    cursor = nextCursor
+  }
+}
+
+function formatImportedNumericDisplayText(
+  numberFormat: string,
+  normalizedValue: unknown,
+  fallbackText: string,
+): string {
+  if (!numberFormat || numberFormat.toLowerCase() === 'general') {
+    return fallbackText
+  }
+  if (typeof normalizedValue !== 'number' || !Number.isFinite(normalizedValue)) {
+    return fallbackText
+  }
+  try {
+    const formatted = update(numberFormat, normalizedValue)
+    return typeof formatted === 'string' ? formatted : fallbackText
+  } catch {
+    return fallbackText
+  }
+}
+
+export interface XlsxImportResult extends XlsxChartDetectionResult {
+  sheets: Sheet[]
+}
+
+export async function xlsxBufferToSheetsWithMetadata(
+  buffer: ArrayBuffer,
+): Promise<XlsxImportResult> {
+  // Enforce pre-decompression ZIP bounds BEFORE either ExcelJS or chart JSZip scanning runs.
+  validateXlsxZipArchive(buffer)
+  const [sheets, chartDetection] = await Promise.all([
+    loadValidatedXlsxBufferToSheets(buffer),
+    detectUnsupportedXlsxCharts(buffer),
+  ])
+  return {
+    sheets,
+    ...chartDetection,
+  }
+}
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
+  validateXlsxZipArchive(buffer)
+  return loadValidatedXlsxBufferToSheets(buffer)
+}
+
+async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()
   await styledWorkbook.xlsx.load(buffer as never)
   if (!styledWorkbook.worksheets.length) {
@@ -43,19 +318,43 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   const rawValidationOverrides = hasAnyDataValidation
     ? await extractRawWorksheetDataValidations(buffer)
     : undefined
+  const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
+  const rawAutoFilters = hasAnyAutoFilter
+    ? await extractRawWorksheetAutoFilters(buffer)
+    : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
+  const {
+    fallbackCommentsBySheet,
+    visibleCommentsBySheet,
+  } = await extractXlsxCommentMetadata(buffer)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
   const sheetNames = styledWorkbook.worksheets.map((styledSheet, index) =>
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
+  const isHiddenWorksheet = (ws: ExcelJS.Worksheet): boolean =>
+    ws.state === 'hidden' || ws.state === 'veryHidden'
+  const rawActiveTab = styledWorkbook.views?.[0]?.activeTab
+  const firstVisibleSheetIndex = styledWorkbook.worksheets.findIndex((ws) => !isHiddenWorksheet(ws))
+  const activeSheetIndex = (
+    typeof rawActiveTab === 'number'
+    && Number.isInteger(rawActiveTab)
+    && rawActiveTab >= 0
+    && rawActiveTab < styledWorkbook.worksheets.length
+    && !isHiddenWorksheet(styledWorkbook.worksheets[rawActiveTab])
+  )
+    ? rawActiveTab
+    : (firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0)
   return styledWorkbook.worksheets.map((styledSheet, order) => {
+    const sheetId = ensureSheetId(order)
     const celldata: NonNullable<Sheet['celldata']> = []
+    const calcChain: NonNullable<Sheet['calcChain']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
+    const visibleCommentCoords = visibleCommentsBySheet.get(order)
     // F2: single-pass traversal over includeEmpty rows/cells collects values,
     // styles, hyperlinks, comments, and borders together without 3x scans.
     const rowlen: Record<string, number> = {}
@@ -79,7 +378,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         )
         if (borderEntry) borderInfo.push(borderEntry)
 
-        const ps = extractFortuneCellComment(styledCell)
+        const ps = extractFortuneCellComment(
+          styledCell,
+          visibleCommentCoords?.has(`${r}_${c}`) ?? false,
+        )
         const rawValue = styledCell.value
         const isObjectValue = rawValue !== null && typeof rawValue === 'object'
         let formula: string | undefined
@@ -96,9 +398,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             }
           }
         }
-        const cachedValue = formula && isObjectValue
-          ? ('result' in rawValue ? (rawValue as { result?: unknown }).result : undefined)
-          : rawValue
+        let cachedValue: unknown = rawValue
+        if (formula && isObjectValue) {
+          const rawResult = 'result' in rawValue
+            ? (rawValue as { result?: unknown }).result
+            : undefined
+          cachedValue = rawResult !== undefined ? rawResult : styledCell.result
+        }
         const value = (
           typeof cachedValue === 'string'
           || typeof cachedValue === 'number'
@@ -110,10 +416,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         if (value === undefined && formula === undefined) {
           // Blank cell: keep it only when its own formatting is visible or it carries a comment.
           if (visible) {
+            const blankCell = style.ct
+              ? { ...style, ct: { ...style.ct } }
+              : { ...style }
             celldata.push({
               r,
               c,
-              v: ps ? { ...style, ps } : { ...style },
+              v: ps ? { ...blankCell, ps } : blankCell,
             })
           } else if (ps) {
             celldata.push({ r, c, v: { ps } })
@@ -141,36 +450,66 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
                 ? 'b'
                 : 'g'
 
+        const dateSerial = isDate ? utcDateToExcelSerial(normalizedValue) : undefined
+        const effectiveNumberFormat = isDate && numberFormat.toLowerCase() === 'general'
+          ? defaultDateNumFmt(dateSerial!)
+          : numberFormat
         const cellValue = isDate
-          ? normalizedValue.toISOString().slice(0, -1)
+          ? dateSerial
           : normalizedValue
         const displayText = cellValue === undefined
           ? undefined
-          : (isDate || errorValue)
-            ? String(cellValue)
-            : typeof rawValue === 'string'
-              ? rawValue
-              : (typeof rawValue === 'number' || typeof rawValue === 'boolean')
-                ? String(rawValue)
-                : richTextValue !== undefined
-                  ? richTextValue
-                  : (styledCell.text || String(cellValue))
+          : isDate
+            ? formatExcelDateSerial(dateSerial!, effectiveNumberFormat)
+            : formatImportedNumericDisplayText(
+                effectiveNumberFormat,
+                normalizedValue,
+                errorValue
+                  ? String(cellValue)
+                  : typeof rawValue === 'string'
+                    ? rawValue
+                    : (typeof rawValue === 'number' || typeof rawValue === 'boolean')
+                      ? String(rawValue)
+                      : richTextValue !== undefined
+                        ? richTextValue
+                        : (styledCell.text || String(cellValue)),
+              )
         celldata.push({
           r,
           c,
           v: {
+            ...style,
             v: cellValue,
             m: displayText,
             f: formula,
             ct: richTextRuns
-              ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
-              : { fa: numberFormat, t: cellType },
-            ...style,
+              ? { fa: effectiveNumberFormat, t: 'inlineStr', s: richTextRuns }
+              : { fa: effectiveNumberFormat, t: cellType },
             ...(ps ? { ps } : {}),
           },
         })
+        if (formula && formula.trim().length > 0) {
+          calcChain.push({
+            r,
+            c,
+            id: sheetId,
+            func: [true, cellValue, formula],
+          })
+        }
       })
     })
+
+    const sheetRows = Math.max(styledSheet.rowCount + 49, 84)
+    const sheetCols = Math.max(styledSheet.columnCount + 9, 60)
+    const fallbackComments = fallbackCommentsBySheet.get(order)
+    if (fallbackComments && fallbackComments.length > 0) {
+      const boundedFallbackComments = fallbackComments.filter(
+        (comment) => comment.r >= 0 && comment.r < sheetRows && comment.c >= 0 && comment.c < sheetCols,
+      )
+      if (boundedFallbackComments.length > 0) {
+        applyCommentsToCelldata(celldata, boundedFallbackComments)
+      }
+    }
 
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),
@@ -180,17 +519,32 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       config.merge = merge
       applyMergesToCelldata(celldata, merge)
     }
+    const filterSelect = collectFortuneAutoFilter(styledSheet)
+    const filter = collectFortuneAutoFilterCriteria(
+      filterSelect,
+      celldata,
+      rawAutoFilters?.get(order),
+      rowhidden,
+    )
     if (Object.keys(rowlen).length > 0) config.rowlen = rowlen
     if (Object.keys(rowhidden).length > 0) config.rowhidden = rowhidden
     if (borderInfo.length > 0) config.borderInfo = borderInfo
 
+    const tabColor = resolveExcelColor(
+      styledSheet.properties?.tabColor as ExtendedExcelColor | undefined,
+      themeColors,
+    )
+    const hideGridLines = styledSheet.views?.[0]?.showGridLines === false
+
     return {
       name: sheetNames[order],
-      id: ensureSheetId(order),
+      id: sheetId,
       celldata,
+      calcChain: calcChain.length > 0 ? calcChain : undefined,
       config: Object.keys(config).length > 0 ? config : undefined,
       frozen: collectFortuneFrozen(styledSheet),
-      filter_select: collectFortuneAutoFilter(styledSheet),
+      filter_select: filterSelect,
+      ...(filter ? { filter } : {}),
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet, config),
@@ -199,11 +553,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         rawValidationOverrides?.get(order),
       ),
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
+      ...(tabColor ? { color: tabColor } : {}),
+      ...(hideGridLines ? { showGridLines: 0 } : {}),
       order,
-      status: order === 0 ? 1 : 0,
-      hide: styledSheet.state === 'hidden' || styledSheet.state === 'veryHidden' ? 1 : 0,
-      row: Math.max(styledSheet.rowCount + 49, 84),
-      column: Math.max(styledSheet.columnCount + 9, 60),
+      status: order === activeSheetIndex ? 1 : 0,
+      hide: isHiddenWorksheet(styledSheet) ? 1 : 0,
+      row: sheetRows,
+      column: sheetCols,
     } satisfies Sheet
   })
 }
@@ -221,11 +577,53 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
         celldata: [],
       } satisfies Sheet]
 
+  const orderedSheets = sourceSheets
+    .map((sheet, originalIndex) => ({
+      sheet,
+      originalIndex,
+      sortOrder: typeof sheet.order === 'number' && Number.isFinite(sheet.order)
+        ? sheet.order
+        : originalIndex,
+    }))
+    .sort((a, b) => (a.sortOrder - b.sortOrder) || (a.originalIndex - b.originalIndex))
+    .map(({ sheet }) => sheet)
+
+  const activeVisibleIndex = orderedSheets.findIndex((sheet) => sheet.status === 1 && sheet.hide !== 1)
+  const firstVisibleIndex = orderedSheets.findIndex((sheet) => sheet.hide !== 1)
+  const activeTab = activeVisibleIndex >= 0
+    ? activeVisibleIndex
+    : (firstVisibleIndex >= 0 ? firstVisibleIndex : 0)
+  workbook.views = [{
+    x: 0,
+    y: 0,
+    width: 12000,
+    height: 24000,
+    firstSheet: 0,
+    activeTab,
+    visibility: 'visible',
+  }]
+
   const usedNames = new Set<string>()
-  for (const [index, sheet] of sourceSheets.entries()) {
+  const visibleCommentsBySheetId = new Map<number, Set<string>>()
+  for (const [index, sheet] of orderedSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
+    if (typeof sheet.color === 'string') {
+      const tabColorArgb = fortuneColorToArgb(sheet.color)
+      if (tabColorArgb) {
+        worksheet.properties.tabColor = { argb: tabColorArgb }
+      }
+    }
     exportSheetLayout(worksheet, sheet)
+    if (sheet.showGridLines === 0 || sheet.showGridLines === false) {
+      if (Array.isArray(worksheet.views) && worksheet.views.length > 0) {
+        worksheet.views = worksheet.views.map((view, viewIndex) => (
+          viewIndex === 0 ? { ...view, showGridLines: false } : view
+        ))
+      } else {
+        worksheet.views = [{ showGridLines: false }]
+      }
+    }
 
     const cells = authoredCells(sheet)
 
@@ -252,7 +650,14 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
-      applyFortuneCellComment(excelCell, entry.v)
+      if (applyFortuneCellComment(excelCell, entry.v) && entry.v?.ps?.isShow === true) {
+        let visibleCoords = visibleCommentsBySheetId.get(worksheet.id)
+        if (!visibleCoords) {
+          visibleCoords = new Set<string>()
+          visibleCommentsBySheetId.set(worksheet.id, visibleCoords)
+        }
+        visibleCoords.add(coordKey)
+      }
       wroteContent = true
     }
 
@@ -286,5 +691,17 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  return asArrayBuffer(buffer as ArrayBuffer | Uint8Array)
+  const patchedCfBuffer = await patchDuplicateValueRulesInXlsxBuffer(
+    workbook,
+    asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
+  )
+  const patchedCommentBuffer = await patchVisibleCommentsInXlsxBuffer(
+    visibleCommentsBySheetId,
+    patchedCfBuffer,
+  )
+  return patchAutoFilterCriteriaInXlsxBuffer(
+    workbook,
+    orderedSheets,
+    patchedCommentBuffer,
+  )
 }

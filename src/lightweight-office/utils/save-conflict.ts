@@ -6,6 +6,24 @@ export type FileBaselineStat = Pick<FileStatInfo, 'size' | 'modifiedAt'>
 export type SaveConflictDecision = 'proceed' | 'reload' | 'save-as'
 
 /**
+ * Capture a file's conflict-detection baseline (`size` and `modifiedAt`).
+ * Returns `null` when the file does not exist yet or when `stat` fails, so
+ * callers can safely refresh or clear their stored baseline without masking
+ * completed writes.
+ */
+export async function readFileBaselineStat(
+  filePath: string,
+  stat: (path: string) => Promise<FileStatInfo>,
+): Promise<FileBaselineStat | null> {
+  try {
+    const info = await stat(filePath)
+    return info.exists ? { size: info.size, modifiedAt: info.modifiedAt } : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Compare the file on disk against the stat captured when it was opened.
  *
  * When the size or modified time differs, another program (or another window)
@@ -25,9 +43,9 @@ export async function checkSaveConflict(args: {
 }): Promise<SaveConflictDecision> {
   if (!args.baseline) return 'proceed'
   const latest = await args.stat(args.filePath)
+  if (!latest.exists) return 'save-as'
   if (
-    latest.exists
-    && latest.size === args.baseline.size
+    latest.size === args.baseline.size
     && latest.modifiedAt === args.baseline.modifiedAt
   ) {
     return 'proceed'

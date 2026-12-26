@@ -805,16 +805,10 @@ fn unsafe_zip_names_dtds_and_merged_output_limits_are_rejected() {
         "invalid-presentation"
     );
 
-    let package = Package {
-        source: &[],
-        original: BTreeMap::from([
-            ("one.bin".to_owned(), vec![1, 2, 3]),
-            ("two.bin".to_owned(), vec![4, 5, 6]),
-        ]),
-        replacements: BTreeMap::new(),
-        additions: BTreeMap::new(),
-        removals: HashSet::new(),
-    };
+    let package = Package::from_test_parts([
+        ("one.bin".to_owned(), vec![1, 2, 3]),
+        ("two.bin".to_owned(), vec![4, 5, 6]),
+    ]);
     package.validate_active_limits(2, 3, 6).unwrap();
     assert!(package.validate_active_limits(1, 3, 6).is_err());
     assert!(package.validate_active_limits(2, 2, 6).is_err());

@@ -1,0 +1,818 @@
+import assert from 'node:assert/strict'
+import {
+  AGENT_EDIT_META_KEY,
+  collectWordBlocks,
+  deleteWordBlockEnhanced,
+  editWordTableEnhanced,
+  formatWordTextEnhanced,
+  insertWordContentEnhanced,
+} from '../src/lightweight-office/agent/word-document-ops'
+
+interface MockTextNode {
+  isText: true
+  text: string
+  marks: Array<{ type: string }>
+  nodeSize: number
+}
+
+interface MockBlockNode {
+  type: { name: string }
+  attrs?: Record<string, unknown>
+  isTextblock?: boolean
+  children: Array<MockTextNode | MockBlockNode>
+  childCount: number
+  nodeSize: number
+  forEach: (fn: (child: MockTextNode | MockBlockNode, offset: number, idx: number) => void) => void
+}
+
+const makeText = (text: string, marks: Array<{ type: string }> = []): MockTextNode => ({
+  isText: true,
+  text,
+  marks,
+  nodeSize: text.length,
+})
+
+const makeContainer = (
+  name: string,
+  children: Array<MockTextNode | MockBlockNode>,
+  attrs?: Record<string, unknown>,
+  isTextblock = false,
+): MockBlockNode => {
+  const innerSize = children.reduce((acc, c) => acc + (c.nodeSize ?? 1), 0)
+  return {
+    type: { name },
+    attrs,
+    isTextblock,
+    children,
+    childCount: children.length,
+    nodeSize: innerSize + 2,
+    forEach(fn) {
+      let offset = 0
+      for (let i = 0; i < this.children.length; i++) {
+        fn(this.children[i], offset, i)
+        offset += this.children[i].nodeSize ?? 1
+      }
+    },
+  }
+}
+
+const makeDoc = (topBlocks: MockBlockNode[]) => {
+  const contentSize = topBlocks.reduce((acc, b) => acc + b.nodeSize, 0)
+  return {
+    childCount: topBlocks.length,
+    content: { size: contentSize },
+    textContent: '',
+    forEach(fn: (child: MockBlockNode, offset: number, idx: number) => void) {
+      let offset = 0
+      for (let i = 0; i < topBlocks.length; i++) {
+        fn(topBlocks[i], offset, i)
+        offset += topBlocks[i].nodeSize
+      }
+    },
+  }
+}
+
+const paraForFormat = makeContainer('paragraph', [makeText('Hello world')], {}, true)
+const formatTable = makeContainer('table', [
+  makeContainer('tableRow', [
+    makeContainer('tableCell', [makeContainer('paragraph', [makeText('A1')], {}, true)]),
+    makeContainer('tableCell', [makeContainer('paragraph', [makeText('B1')], {}, true)]),
+  ]),
+  makeContainer('tableRow', [
+    makeContainer('tableCell', [makeContainer('paragraph', [makeText('A2')], {}, true)]),
+    makeContainer('tableCell', [makeContainer('paragraph', [makeText('B2')], {}, true)]),
+  ]),
+])
+const formatDoc = makeDoc([paraForFormat, formatTable])
+
+let chainDispatchCount = 0
+const chainMeta: Array<[string, unknown]> = []
+const directCommands: string[] = []
+let shouldThrowOnDeleteRow = false
+let shrinkDocSizeOnDeleteRow: number | null = null
+
+const chainedEditor = {
+  state: {
+    doc: formatDoc,
+    selection: { from: 1, to: 1 },
+  },
+  commands: {
+    setTextSelection(sel: { from: number; to: number } | number) {
+      directCommands.push('setTextSelection')
+      if (typeof sel === 'number') {
+        chainedEditor.state.selection = { from: sel, to: sel }
+      } else {
+        chainedEditor.state.selection = { from: sel.from, to: sel.to }
+      }
+    },
+    setBold() { directCommands.push('setBold') },
+    setItalic() { directCommands.push('setItalic') },
+    setColor() { directCommands.push('setColor') },
+    deleteRow() {
+      directCommands.push('deleteRow')
+      if (shouldThrowOnDeleteRow) {
+        throw new Error('simulated deleteRow failure')
+      }
+      if (shrinkDocSizeOnDeleteRow !== null) {
+        chainedEditor.state.doc = {
+          ...chainedEditor.state.doc,
+          content: { size: shrinkDocSizeOnDeleteRow },
+        }
+      }
+    },
+  },
+  chain() {
+    let pendingSelection = { ...chainedEditor.state.selection }
+    const pendingMeta: Array<[string, unknown]> = []
+    const api = {
+      setMeta(key: string, value: unknown) {
+        pendingMeta.push([key, value])
+        return api
+      },
+      setTextSelection(sel: { from: number; to: number }) {
+        pendingSelection = { from: sel.from, to: sel.to }
+        return api
+      },
+      setBold() { return api },
+      setItalic() { return api },
+      setColor() { return api },
+      run() {
+        chainDispatchCount += 1
+        chainMeta.push(...pendingMeta)
+        chainedEditor.state.selection = pendingSelection
+        return true
+      },
+    }
+    return api
+  },
+}
+
+// 1. Multi-attribute formatWordTextEnhanced chains atomically with AGENT_EDIT_META_KEY and restores selection.
+{
+  const res = formatWordTextEnhanced(chainedEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+    color: '#ff0000',
+  }) as { success: boolean; applied: string[] }
+  assert.equal(res.success, true)
+  assert.deepEqual(res.applied, ['bold', 'italic', 'color:#ff0000'])
+  assert.equal(chainDispatchCount, 1, 'expected single chained dispatch for multi-attribute formatting')
+  assert.equal(directCommands.length, 0, 'expected chained execution without direct unchained command calls')
+  assert.ok(chainMeta.some(([k, v]) => k === AGENT_EDIT_META_KEY && v === true), 'expected AGENT_EDIT_META_KEY on chained transaction')
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 }, 'expected user selection {1,1} to be restored')
+}
+
+// 2. Fallback without editor.chain still restores selection.
+{
+  const fallbackEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        fallbackEditor.state.selection = { from: sel.from, to: sel.to }
+      },
+      setBold() {},
+      setItalic() {},
+    },
+  }
+  const res = formatWordTextEnhanced(fallbackEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+  }) as { success: boolean; applied: string[] }
+  assert.equal(res.success, true)
+  assert.deepEqual(res.applied, ['bold', 'italic'])
+  assert.deepEqual(fallbackEditor.state.selection, { from: 1, to: 1 })
+}
+
+// 3. Unsupported table op must NOT mutate selection.
+{
+  directCommands.length = 0
+  chainedEditor.state.selection = { from: 1, to: 1 }
+  const res = editWordTableEnhanced(chainedEditor, {
+    action: 'editTable',
+    operation: 'unsupported_table_op',
+    tableIndex: 1,
+  }) as { success: boolean; error: string }
+  assert.equal(res.success, false)
+  assert.equal(directCommands.length, 0, 'unsupported table op must not mutate selection')
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 })
+}
+
+// 4. Error thrown by deleteRow still restores prior selection {1,1}.
+{
+  shouldThrowOnDeleteRow = true
+  directCommands.length = 0
+  chainedEditor.state.selection = { from: 1, to: 1 }
+  assert.throws(
+    () =>
+      editWordTableEnhanced(chainedEditor, {
+        action: 'editTable',
+        operation: 'delete_row',
+        tableIndex: 1,
+        row: 2,
+        col: 1,
+      }),
+    /simulated deleteRow failure/,
+  )
+  assert.deepEqual(chainedEditor.state.selection, { from: 1, to: 1 }, 'expected selection restored after deleteRow error')
+}
+
+// 5. Document shrinkage during deleteRow clamps restored selection to [1, doc.content.size].
+{
+  shouldThrowOnDeleteRow = false
+  shrinkDocSizeOnDeleteRow = 10
+  chainedEditor.state.selection = { from: 25, to: 30 }
+  const res = editWordTableEnhanced(chainedEditor, {
+    action: 'editTable',
+    operation: 'delete_row',
+    tableIndex: 1,
+    row: 2,
+    col: 1,
+  }) as { success: boolean }
+  assert.equal(res.success, true)
+  assert.deepEqual(chainedEditor.state.selection, { from: 10, to: 10 }, 'expected restored selection clamped to new doc size')
+}
+
+// 6. Rejected commands returning explicit `false` must return { success: false, changed: false, error }.
+{
+  // 6a. formatWordTextEnhanced chained run() returning false
+  const rejectingChainEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {},
+    chain() {
+      const api = {
+        setMeta() { return api },
+        setTextSelection() { return api },
+        setBold() { return api },
+        run() { return false },
+      }
+      return api
+    },
+  }
+  const fmtChainRes = formatWordTextEnhanced(rejectingChainEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(fmtChainRes.success, false)
+  assert.equal(fmtChainRes.changed, false)
+  assert.ok(fmtChainRes.error)
+
+  // 6b. formatWordTextEnhanced unchained fallback command returning false
+  const rejectingFallbackFmtEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection() { return true },
+      setBold() { return false },
+    },
+  }
+  const fmtFallbackRes = formatWordTextEnhanced(rejectingFallbackFmtEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(fmtFallbackRes.success, false)
+  assert.equal(fmtFallbackRes.changed, false)
+  assert.match(fmtFallbackRes.error ?? '', /setBold/)
+
+  // 6c. insertWordContentEnhanced insertContentAt / insertContent / chain.run() returning false
+  const rejectingInsertEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 2, to: 2 },
+    },
+    commands: {
+      insertContentAt() { return false },
+      insertContent() { return false },
+    },
+  }
+  const insAtRes = insertWordContentEnhanced(rejectingInsertEditor, {
+    action: 'insertText',
+    text: 'Blocked',
+    position: 'end',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(insAtRes.success, false)
+  assert.equal(insAtRes.changed, false)
+  assert.ok(insAtRes.error)
+
+  const insCursorRes = insertWordContentEnhanced(rejectingInsertEditor, {
+    action: 'insertText',
+    text: 'Blocked',
+    position: 'cursor',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(insCursorRes.success, false)
+  assert.equal(insCursorRes.changed, false)
+  assert.ok(insCursorRes.error)
+
+  const rejectingInsertChainEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 2, to: 2 },
+    },
+    commands: {},
+    chain() {
+      const api = {
+        setMeta() { return api },
+        insertContentAt() { return api },
+        insertContent() { return api },
+        setTextSelection() { return api },
+        run() { return false },
+      }
+      return api
+    },
+  }
+  const insChainRes = insertWordContentEnhanced(rejectingInsertChainEditor, {
+    action: 'insertText',
+    text: 'Blocked',
+    position: 'start',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(insChainRes.success, false)
+  assert.equal(insChainRes.changed, false)
+  assert.ok(insChainRes.error)
+
+  // 6d. editWordTableEnhanced insertTable / insertContentAt / insertContent / structural deleteRow returning false
+  const rejectingTableEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      insertTable() { return false },
+      insertContentAt() { return false },
+      insertContent() { return false },
+      setTextSelection() { return true },
+      deleteRow() { return false },
+    },
+  }
+  const tblInsertRes = editWordTableEnhanced(rejectingTableEditor, {
+    action: 'editTable',
+    operation: 'insert',
+    rows: 2,
+    cols: 2,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(tblInsertRes.success, false)
+  assert.equal(tblInsertRes.changed, false)
+
+  const tblInsertAtRes = editWordTableEnhanced(rejectingTableEditor, {
+    action: 'editTable',
+    operation: 'insert',
+    rows: 2,
+    cols: 2,
+    position: 'end',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(tblInsertAtRes.success, false)
+  assert.equal(tblInsertAtRes.changed, false)
+
+  const tblInsertDataRes = editWordTableEnhanced(rejectingTableEditor, {
+    action: 'editTable',
+    operation: 'insert',
+    headers: ['H1', 'H2'],
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(tblInsertDataRes.success, false)
+  assert.equal(tblInsertDataRes.changed, false)
+
+  const tblDelRowRes = editWordTableEnhanced(rejectingTableEditor, {
+    action: 'editTable',
+    operation: 'delete_row',
+    tableIndex: 1,
+    row: 1,
+    col: 1,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(tblDelRowRes.success, false)
+  assert.equal(tblDelRowRes.changed, false)
+  assert.match(tblDelRowRes.error ?? '', /deleteRow/)
+}
+
+// 7. formatWordTextEnhanced inspects marks on target {from, to} instead of stale pre-chain editor.isActive().
+{
+  const styledPara = makeContainer('paragraph', [
+    makeText('Hello', [{ type: { name: 'bold' } } as unknown as { type: string }]),
+    makeText(' '),
+    makeText('world', []),
+  ], {}, true)
+  const styledDoc = makeDoc([styledPara])
+
+  let toggleBoldCalls = 0
+  let staleIsActiveBold = true
+  let isActiveQueryCount = 0
+
+  const toggleOnlyEditor = {
+    state: {
+      doc: styledDoc,
+      selection: { from: 1, to: 6 }, // pre-chain selection is on bold "Hello"
+    },
+    isActive(markName: string) {
+      isActiveQueryCount += 1
+      return markName === 'bold' ? staleIsActiveBold : false
+    },
+    commands: {},
+    chain() {
+      const api = {
+        setMeta() { return api },
+        setTextSelection() { return api },
+        toggleBold() {
+          toggleBoldCalls += 1
+          return api
+        },
+        run() { return true },
+      }
+      return api
+    },
+  }
+
+  // Target is non-bold "world" while pre-chain selection is on bold "Hello": must invoke toggleBold.
+  toggleBoldCalls = 0
+  isActiveQueryCount = 0
+  staleIsActiveBold = true
+  const resMakeBold = formatWordTextEnhanced(toggleOnlyEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+  }) as { success: boolean; applied: string[] }
+  assert.equal(resMakeBold.success, true)
+  assert.equal(toggleBoldCalls, 1, 'expected toggleBold to run for non-bold target range despite stale isActive=true')
+  assert.equal(isActiveQueryCount, 0, 'non-collapsed range with text nodes must not consult stale editor.isActive')
+
+  // Target is bold "Hello" while pre-chain selection is on non-bold "world" (stale isActive=false):
+  // bold: true must NOT toggle (already bold).
+  toggleBoldCalls = 0
+  isActiveQueryCount = 0
+  staleIsActiveBold = false
+  toggleOnlyEditor.state.selection = { from: 7, to: 12 }
+  const resKeepBold = formatWordTextEnhanced(toggleOnlyEditor, {
+    action: 'formatText',
+    search: 'Hello',
+    bold: true,
+  }) as { success: boolean }
+  assert.equal(resKeepBold.success, true)
+  assert.equal(toggleBoldCalls, 0, 'expected bold target range not to be toggled off when bold: true')
+  assert.equal(isActiveQueryCount, 0)
+
+  // bold: false on bold "Hello" while stale isActive=false: must invoke toggleBold to remove bold.
+  toggleBoldCalls = 0
+  const resUnsetBold = formatWordTextEnhanced(toggleOnlyEditor, {
+    action: 'formatText',
+    search: 'Hello',
+    bold: false,
+  }) as { success: boolean }
+  assert.equal(resUnsetBold.success, true)
+  assert.equal(toggleBoldCalls, 1, 'expected toggleBold to remove bold on bold target range')
+
+  // Collapsed selection (from === to) falls back to editor.isActive().
+  toggleBoldCalls = 0
+  isActiveQueryCount = 0
+  staleIsActiveBold = true
+  toggleOnlyEditor.state.selection = { from: 3, to: 3 }
+  const resCollapsed = formatWordTextEnhanced(toggleOnlyEditor, {
+    action: 'formatText',
+    bold: false,
+  }) as { success: boolean }
+  assert.equal(resCollapsed.success, true)
+  assert.equal(isActiveQueryCount, 1, 'collapsed range must fall back to editor.isActive')
+  assert.equal(toggleBoldCalls, 1)
+}
+
+// 8. Chained insertWordContentEnhanced & editWordTableEnhanced tag AGENT_EDIT_META_KEY and restore mapped selection via tr.mapping.
+{
+  class MockTextSelection {
+    from: number
+    to: number
+    constructor(from: number, to: number) {
+      this.from = from
+      this.to = to
+    }
+    static create(_doc: unknown, from: number, to: number) {
+      return new MockTextSelection(from, to)
+    }
+  }
+
+  let dispatches = 0
+  let lastMeta: Map<string, unknown> = new Map()
+  let lastChainSteps: string[] = []
+  let shiftAmount = 0
+  let docSizeAfterOp = 40
+
+  const mappingEditor = {
+    state: {
+      doc: { ...formatDoc, content: { size: 30 } },
+      selection: new MockTextSelection(12, 15),
+    },
+    commands: {
+      setTextSelection() {
+        throw new Error('should not fall back to direct setTextSelection when restored in-chain')
+      },
+    },
+    chain() {
+      const steps: Array<(tr: any) => void> = []
+      const stepNames: string[] = []
+      const api: Record<string, any> = {
+        command(fn: (props: { tr: any }) => boolean) {
+          stepNames.push('command')
+          steps.push((tr) => { fn({ tr }) })
+          return api
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          stepNames.push('setTextSelection')
+          steps.push((tr) => {
+            tr.setSelection(new MockTextSelection(sel.from, sel.to))
+          })
+          return api
+        },
+        insertContentAt(_pos: number, _html: string) {
+          stepNames.push('insertContentAt')
+          steps.push((tr) => {
+            tr.shift += shiftAmount
+            tr.doc = { ...tr.doc, content: { size: docSizeAfterOp } }
+            tr.setSelection(new MockTextSelection(2, 2))
+          })
+          return api
+        },
+        insertContent(_html: string) {
+          stepNames.push('insertContent')
+          steps.push((tr) => {
+            tr.doc = { ...tr.doc, content: { size: docSizeAfterOp } }
+            tr.setSelection(new MockTextSelection(22, 22))
+          })
+          return api
+        },
+        insertTable() {
+          stepNames.push('insertTable')
+          steps.push((tr) => {
+            tr.setSelection(new MockTextSelection(18, 18))
+          })
+          return api
+        },
+        addRowAfter() {
+          stepNames.push('addRowAfter')
+          steps.push((tr) => {
+            tr.shift += shiftAmount
+            tr.doc = { ...tr.doc, content: { size: docSizeAfterOp } }
+          })
+          return api
+        },
+        run() {
+          dispatches += 1
+          const meta = new Map<string, unknown>()
+          const tr = {
+            shift: 0,
+            doc: mappingEditor.state.doc,
+            selection: mappingEditor.state.selection,
+            setMeta(k: string, v: unknown) {
+              meta.set(k, v)
+              return tr
+            },
+            setSelection(sel: MockTextSelection) {
+              tr.selection = sel
+              return tr
+            },
+            mapping: {
+              map(pos: number) {
+                return pos + tr.shift
+              },
+            },
+          }
+          for (const step of steps) step(tr)
+          mappingEditor.state.doc = tr.doc
+          mappingEditor.state.selection = tr.selection
+          lastMeta = meta
+          lastChainSteps = stepNames
+          return true
+        },
+      }
+      return api
+    },
+  }
+
+  // 8a. Positional insertWordContentEnhanced (position: 'start') shifts user selection {12, 15} by +10 -> {22, 25}.
+  dispatches = 0
+  shiftAmount = 10
+  docSizeAfterOp = 40
+  mappingEditor.state.selection = new MockTextSelection(12, 15)
+  const insStartRes = insertWordContentEnhanced(mappingEditor, {
+    action: 'insertText',
+    text: 'Header line',
+    position: 'start',
+  }) as { success: boolean }
+  assert.equal(insStartRes.success, true)
+  assert.equal(dispatches, 1, 'expected single chained dispatch for positional insert')
+  assert.equal(lastMeta.get(AGENT_EDIT_META_KEY), true, 'expected AGENT_EDIT_META_KEY on insert chain')
+  assert.deepEqual(
+    { from: mappingEditor.state.selection.from, to: mappingEditor.state.selection.to },
+    { from: 22, to: 25 },
+    'expected user selection mapped through tr.mapping and restored in-chain',
+  )
+
+  // 8b. Cursor insertWordContentEnhanced (position: 'cursor') tags AGENT_EDIT_META_KEY and leaves caret at inserted pos {22, 22}.
+  dispatches = 0
+  mappingEditor.state.selection = new MockTextSelection(5, 5)
+  const insCursorRes = insertWordContentEnhanced(mappingEditor, {
+    action: 'insertText',
+    text: 'At cursor',
+    position: 'cursor',
+  }) as { success: boolean; offset?: number }
+  assert.equal(insCursorRes.success, true)
+  assert.equal(dispatches, 1)
+  assert.equal(lastMeta.get(AGENT_EDIT_META_KEY), true, 'expected AGENT_EDIT_META_KEY on cursor insert')
+  assert.deepEqual(
+    { from: mappingEditor.state.selection.from, to: mappingEditor.state.selection.to },
+    { from: 22, to: 22 },
+    'cursor insert must leave caret at inserted position instead of jumping back',
+  )
+  assert.equal(insCursorRes.offset, 22)
+
+  // 8c. Chained structural table edit (add_row) runs in a single dispatch with AGENT_EDIT_META_KEY and mapped selection.
+  dispatches = 0
+  shiftAmount = 8
+  docSizeAfterOp = 60
+  mappingEditor.state.doc = formatDoc
+  mappingEditor.state.selection = new MockTextSelection(40, 42)
+  const addRowRes = editWordTableEnhanced(mappingEditor, {
+    action: 'editTable',
+    operation: 'add_row',
+    tableIndex: 1,
+    row: 1,
+    col: 1,
+  }) as { success: boolean }
+  assert.equal(addRowRes.success, true)
+  assert.equal(dispatches, 1, 'expected single atomic chain dispatch for structural table edit')
+  assert.equal(lastMeta.get(AGENT_EDIT_META_KEY), true, 'expected AGENT_EDIT_META_KEY on structural table edit')
+  assert.ok(lastChainSteps.includes('setTextSelection') && lastChainSteps.includes('addRowAfter'))
+  assert.deepEqual(
+    { from: mappingEditor.state.selection.from, to: mappingEditor.state.selection.to },
+    { from: 48, to: 50 },
+    'expected structural table edit to restore selection mapped via tr.mapping',
+  )
+
+  // 8d. Positional table insert tags AGENT_EDIT_META_KEY and restores mapped selection.
+  dispatches = 0
+  shiftAmount = 12
+  docSizeAfterOp = 80
+  mappingEditor.state.doc = formatDoc
+  mappingEditor.state.selection = new MockTextSelection(5, 8)
+  const insertTblPosRes = editWordTableEnhanced(mappingEditor, {
+    action: 'editTable',
+    operation: 'insert',
+    rows: 2,
+    cols: 2,
+    position: 'start',
+  }) as { success: boolean }
+  assert.equal(insertTblPosRes.success, true)
+  assert.equal(dispatches, 1)
+  assert.equal(lastMeta.get(AGENT_EDIT_META_KEY), true)
+  assert.deepEqual(
+    { from: mappingEditor.state.selection.from, to: mappingEditor.state.selection.to },
+    { from: 17, to: 20 },
+  )
+}
+
+// 9. listItem boundaries in collectWordBlocks, deleteWordBlockEnhanced, and insertWordContentEnhanced.
+{
+  const item1Para1 = makeContainer('paragraph', [makeText('First item')], {}, true)
+  const item1Para2 = makeContainer('paragraph', [makeText('Second para in item 1')], {}, true)
+  const nestedItemPara = makeContainer('paragraph', [makeText('Nested item')], {}, true)
+  const nestedListItem = makeContainer('listItem', [nestedItemPara])
+  const nestedList = makeContainer('bulletList', [nestedListItem])
+  const listItem1 = makeContainer('listItem', [item1Para1, item1Para2, nestedList])
+
+  const item2Para = makeContainer('paragraph', [makeText('Second item')], {}, true)
+  const listItem2 = makeContainer('listItem', [item2Para])
+  const outerList = makeContainer('bulletList', [listItem1, listItem2])
+  const trailingPara = makeContainer('paragraph', [makeText('After list')], {}, true)
+  const listDoc = makeDoc([outerList, trailingPara])
+
+  const blocks = collectWordBlocks(listDoc)
+  assert.equal(blocks.length, 5)
+
+  // Outer listItem1 starts at pos 1 (inside outerList at pos 0).
+  const b1 = blocks[0]
+  assert.equal(b1.kind, 'listItem')
+  assert.equal(b1.text, 'First item')
+  assert.equal(b1.nodePos, 1, 'primary listItem block must store enclosing listItem nodePos')
+  assert.equal(b1.nodeSize, listItem1.nodeSize, 'primary listItem block must store enclosing listItem nodeSize')
+  assert.equal(b1.contentFrom, 3, 'contentFrom must stay anchored to inner paragraph')
+  assert.equal(b1.contentTo, 3 + 'First item'.length, 'contentTo must stay anchored to inner paragraph')
+  assert.equal(b1.runs[0].from, 3)
+  assert.equal(b1.runs[0].to, 3 + 'First item'.length)
+
+  // Second paragraph inside listItem1 must NOT duplicate outer listItem1 span.
+  const b2 = blocks[1]
+  assert.equal(b2.kind, 'paragraph')
+  assert.equal(b2.text, 'Second para in item 1')
+  assert.equal(b2.nodePos, 2 + item1Para1.nodeSize)
+  assert.equal(b2.nodeSize, item1Para2.nodeSize)
+
+  // Nested listItem gets its own listItem nodePos/nodeSize (not outer listItem1).
+  const b3 = blocks[2]
+  assert.equal(b3.kind, 'listItem')
+  assert.equal(b3.text, 'Nested item')
+  const expectedNestedListPos = 2 + item1Para1.nodeSize + item1Para2.nodeSize
+  const expectedNestedItemPos = expectedNestedListPos + 1
+  assert.equal(b3.nodePos, expectedNestedItemPos)
+  assert.equal(b3.nodeSize, nestedListItem.nodeSize)
+  assert.equal(b3.contentFrom, expectedNestedItemPos + 2)
+
+  // Second top-level listItem2.
+  const b4 = blocks[3]
+  assert.equal(b4.kind, 'listItem')
+  assert.equal(b4.text, 'Second item')
+  const expectedItem2Pos = 1 + listItem1.nodeSize
+  assert.equal(b4.nodePos, expectedItem2Pos)
+  assert.equal(b4.nodeSize, listItem2.nodeSize)
+
+  // deleteWordBlockEnhanced on P4 (listItem2) deletes the full listItem node span [expectedItem2Pos, expectedItem2Pos + listItem2.nodeSize].
+  const deletedRanges: Array<[number, number]> = []
+  const deleteListEditor = {
+    state: {
+      doc: listDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          deletedRanges.push([from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const delItem2 = deleteWordBlockEnhanced(deleteListEditor, {
+    action: 'deleteBlock',
+    blockIndex: 4,
+  }) as { success: boolean; offset?: number }
+  assert.equal(delItem2.success, true)
+  assert.deepEqual(deletedRanges, [[expectedItem2Pos, expectedItem2Pos + listItem2.nodeSize]])
+
+  // insertWordContentEnhanced beforeBlock / afterBlock on listItem2 uses enclosing listItem boundaries.
+  const insertAtCalls: Array<[number, string]> = []
+  const insertListEditor = {
+    state: { doc: listDoc, selection: { from: 3, to: 3 } },
+    commands: {
+      insertContentAt(pos: number, html: string) {
+        insertAtCalls.push([pos, html])
+      },
+      setTextSelection() {},
+    },
+  }
+  const insBefore = insertWordContentEnhanced(insertListEditor, {
+    action: 'insertText',
+    text: 'Before item 2',
+    beforeBlock: 4,
+  }) as { success: boolean; offset?: number }
+  assert.equal(insBefore.success, true)
+  assert.equal(insBefore.offset, expectedItem2Pos)
+
+  const insAfter = insertWordContentEnhanced(insertListEditor, {
+    action: 'insertText',
+    text: 'After item 2',
+    afterBlock: 4,
+  }) as { success: boolean; offset?: number }
+  assert.equal(insAfter.success, true)
+  assert.equal(insAfter.offset, expectedItem2Pos + listItem2.nodeSize)
+  assert.deepEqual(
+    insertAtCalls.map(([pos]) => pos),
+    [expectedItem2Pos, expectedItem2Pos + listItem2.nodeSize],
+  )
+
+  // Sole remaining listItem block in document: deleteWordBlockEnhanced clears inner text instead of deleting listItem node.
+  const solePara = makeContainer('paragraph', [makeText('Only item')], {}, true)
+  const soleItem = makeContainer('listItem', [solePara])
+  const soleList = makeContainer('bulletList', [soleItem])
+  const soleDoc = makeDoc([soleList])
+  const soleDeletedRanges: Array<[number, number]> = []
+  const soleEditor = {
+    state: {
+      doc: soleDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          soleDeletedRanges.push([from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const soleDelRes = deleteWordBlockEnhanced(soleEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean }
+  assert.equal(soleDelRes.success, true)
+  assert.deepEqual(
+    soleDeletedRanges,
+    [[3, 3 + 'Only item'.length]],
+    'sole remaining listItem block must clear inner paragraph content instead of removing listItem node',
+  )
+}
+
+console.log('word agent ops atomic chain & selection restore: ok')

@@ -4,18 +4,26 @@ import { desktopApi } from '@/platform'
 import { PptxViewer } from '@aiden0z/pptx-renderer'
 import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type WheelEvent as ReactWheelEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
+import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
 import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
+import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
+  consumeWheelZoomSteps,
+  createWheelZoomGestureState,
+  normalizeWheelZoomDelta,
+} from '@/components/layout/modules/document-zoom-wheel'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import { PresentationToolbarTooltip } from './presentation-controls'
 import { usePresentationSlides } from './use-presentation-slides'
@@ -27,8 +35,10 @@ interface PresentationViewerProps {
   filePath: string
   onReady?: () => void
   onDirty?: () => void
-  onSaveSuccess?: () => void
+  onSaveSuccess?: (savedPath?: string) => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 interface PresentationOutlineSlide {
@@ -49,6 +59,8 @@ export function PresentationViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterSaveAs,
+  onRegisterPrint,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
   const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
@@ -64,6 +76,8 @@ export function PresentationViewer({
     armed: true,
     idleTimer: null,
   })
+  const zoomRafRef = useRef<number | null>(null)
+  const pendingZoomDeltaRef = useRef(0)
 
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
@@ -80,6 +94,7 @@ export function PresentationViewer({
   const [isPresenting, setIsPresenting] = useState(false)
   const [controlsVisible, setControlsVisible] = useState(true)
   const [editDialogMode, setEditDialogMode] = useState<PresentationEditDialogMode | null>(null)
+  const [editSlideIndex, setEditSlideIndex] = useState<number | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editBody, setEditBody] = useState('')
   const thumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
@@ -88,6 +103,7 @@ export function PresentationViewer({
   useEffect(() => {
     file.open()
     setEditDialogMode(null)
+    setEditSlideIndex(null)
     return () => file.close()
   }, [file])
 
@@ -101,8 +117,45 @@ export function PresentationViewer({
   const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
   const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
-    file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
+    file,
+    adoptEditedSlide,
+    contentChanged,
+    beforeSaveRef,
+    onDirty,
+    onSaveSuccess,
+    onRegisterSave,
+    onRegisterSaveAs,
   })
+
+  useEffect(() => {
+    if (!viewer) {
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createPresentationPrintController({
+      getViewer: () => viewerRef.current ?? viewer,
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [onRegisterPrint, viewer, viewerRef])
+
+  useEffect(() => {
+    if (loading || loadError || !viewer || editDialogMode !== null) return
+    const root = rootRef.current
+    if (!root) return
+    const active = document.activeElement
+    const canAcquireFocus = !active
+      || active === document.body
+      || active === document.documentElement
+      || (active instanceof Element
+        && !isEditableTarget(active)
+        && Boolean(active.closest('[data-testid="file-manager"], [role="tree"], [data-testid="recent-files"]')))
+    if (!canAcquireFocus) return
+    root.focus({ preventScroll: true })
+  }, [editDialogMode, loadError, loading, viewer])
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
     const rootWidth = rootRef.current?.clientWidth ?? 0
@@ -260,17 +313,21 @@ export function PresentationViewer({
   }, [clearControlsTimer, prepareSlideRuntime])
 
   const setClampedZoom = useCallback((next: number) => {
-    setZoom(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, next)))
+    setZoom(clamp(next, MIN_ZOOM, MAX_ZOOM))
+  }, [])
+
+  const adjustZoom = useCallback((delta: number) => {
+    setZoom((current) => clamp(current + delta, MIN_ZOOM, MAX_ZOOM))
   }, [])
 
   // 菜单缩放桥：演示文稿自管缩放状态。
   useEffect(
     () => registerDocumentZoomOverride({
-      zoomIn: () => setClampedZoom(zoom + ZOOM_STEP),
-      zoomOut: () => setClampedZoom(zoom - ZOOM_STEP),
-      zoomReset: () => setZoom(100),
+      zoomIn: () => { if (!isPresentingRef.current) adjustZoom(ZOOM_STEP) },
+      zoomOut: () => { if (!isPresentingRef.current) adjustZoom(-ZOOM_STEP) },
+      zoomReset: () => { if (!isPresentingRef.current) setZoom(100) },
     }),
-    [zoom, setClampedZoom],
+    [adjustZoom],
   )
 
   const inline = usePresentationInlineField({
@@ -297,9 +354,11 @@ export function PresentationViewer({
   }, [currentSlide, executeEditOperation])
 
   const openSlideTextEditor = useCallback(() => {
+    const targetSlideIndex = currentSlide
     void (async () => {
-      const result = await executeEditOperation({ type: 'inspect', slideIndex: currentSlide })
+      const result = await executeEditOperation({ type: 'inspect', slideIndex: targetSlideIndex })
       if (!result?.slide) return
+      setEditSlideIndex(targetSlideIndex)
       setEditTitle(result.slide.title)
       setEditBody(result.slide.body)
       setEditDialogMode('text')
@@ -307,11 +366,12 @@ export function PresentationViewer({
   }, [currentSlide, executeEditOperation])
 
   const openOutlineImporter = useCallback(() => {
+    setEditSlideIndex(currentSlide)
     setEditTitle('')
     setEditBody('')
     setEditError('')
     setEditDialogMode('outline')
-  }, [])
+  }, [currentSlide, setEditError])
 
   const reuseSlides = useCallback(() => {
     void (async () => {
@@ -324,14 +384,18 @@ export function PresentationViewer({
 
   const submitEditDialog = useCallback(() => {
     void (async () => {
+      const targetSlideIndex = editSlideIndex ?? currentSlide
       if (editDialogMode === 'text') {
         const result = await executeEditOperation({
           type: 'updateText',
-          slideIndex: currentSlide,
+          slideIndex: targetSlideIndex,
           title: editTitle,
           body: editBody,
         })
-        if (result) setEditDialogMode(null)
+        if (result) {
+          setEditDialogMode(null)
+          setEditSlideIndex(null)
+        }
         return
       }
       if (editDialogMode === 'outline') {
@@ -339,62 +403,123 @@ export function PresentationViewer({
         if (slides.length === 0) return
         const result = await executeEditOperation({
           type: 'importOutline',
-          afterSlideIndex: currentSlide,
+          afterSlideIndex: targetSlideIndex,
           slides,
         })
-        if (result) setEditDialogMode(null)
+        if (result) {
+          setEditDialogMode(null)
+          setEditSlideIndex(null)
+        }
       }
     })()
-  }, [currentSlide, editBody, editDialogMode, editTitle, executeEditOperation])
+  }, [currentSlide, editBody, editDialogMode, editSlideIndex, editTitle, executeEditOperation])
 
-  const onStageWheel = useCallback((event: ReactWheelEvent<HTMLElement>) => {
-    if (event.ctrlKey) {
-      if (isPresenting) return
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || editDialogMode !== null || isPresenting) return
+
+    let wheelZoomGesture = createWheelZoomGestureState()
+    let wheelZoomIdleTimer: number | null = null
+
+    const onStageZoomWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return
       event.preventDefault()
-      setClampedZoom(zoom + (event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP))
-      return
+      event.stopPropagation()
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
+
+      wheelZoomGesture = accumulateWheelZoomDelta(wheelZoomGesture, delta)
+      if (wheelZoomIdleTimer !== null) window.clearTimeout(wheelZoomIdleTimer)
+      wheelZoomIdleTimer = window.setTimeout(() => {
+        wheelZoomGesture = createWheelZoomGestureState()
+        wheelZoomIdleTimer = null
+      }, WHEEL_ZOOM_GESTURE_IDLE_MS)
+
+      const { steps, remainder } = consumeWheelZoomSteps(wheelZoomGesture.accumulatedDelta)
+      wheelZoomGesture = {
+        accumulatedDelta: remainder,
+        direction: remainder === 0 ? 0 : wheelZoomGesture.direction,
+      }
+      if (steps === 0) return
+
+      pendingZoomDeltaRef.current += -steps * ZOOM_STEP
+      if (zoomRafRef.current !== null) return
+      zoomRafRef.current = requestAnimationFrame(() => {
+        zoomRafRef.current = null
+        const nextDelta = pendingZoomDeltaRef.current
+        pendingZoomDeltaRef.current = 0
+        if (nextDelta !== 0) adjustZoom(nextDelta)
+      })
     }
-    if (event.altKey || event.metaKey || event.shiftKey) return
-    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || Math.abs(event.deltaY) < 0.01) return
 
-    const stage = event.currentTarget
-    const direction: -1 | 1 = event.deltaY < 0 ? -1 : 1
-    const maxScrollTop = Math.max(0, stage.scrollHeight - stage.clientHeight)
-    const canScrollCurrentSlide = direction < 0
-      ? stage.scrollTop > 1
-      : stage.scrollTop < maxScrollTop - 1
-    if (canScrollCurrentSlide) return
-
-    const activeViewer = viewerRef.current
-    if (!activeViewer || activeViewer.slideCount < 2) return
-    event.preventDefault()
-
-    let delta = event.deltaY
-    if (event.deltaMode === 1) delta *= 16
-    else if (event.deltaMode === 2) delta *= Math.max(stage.clientHeight, 1)
-
-    const gesture = wheelNavigationRef.current
-    if (gesture.idleTimer !== null) window.clearTimeout(gesture.idleTimer)
-    gesture.idleTimer = window.setTimeout(() => {
-      gesture.accumulatedDelta = 0
-      gesture.direction = 0
-      gesture.armed = true
-      gesture.idleTimer = null
-    }, WHEEL_NAVIGATION_IDLE_MS)
-
-    if (gesture.direction !== direction) {
-      gesture.accumulatedDelta = 0
-      gesture.direction = direction
+    // 非 passive：仅拦截 Ctrl/Meta 缩放手势以阻止浏览器整页缩放，其余滚轮立即返回。
+    stage.addEventListener('wheel', onStageZoomWheel, { passive: false })
+    return () => {
+      stage.removeEventListener('wheel', onStageZoomWheel)
+      if (wheelZoomIdleTimer !== null) window.clearTimeout(wheelZoomIdleTimer)
+      if (zoomRafRef.current !== null) {
+        cancelAnimationFrame(zoomRafRef.current)
+        zoomRafRef.current = null
+      }
+      pendingZoomDeltaRef.current = 0
     }
-    if (!gesture.armed) return
+  }, [adjustZoom, editDialogMode, isPresenting])
 
-    gesture.accumulatedDelta += delta
-    if (Math.abs(gesture.accumulatedDelta) < WHEEL_NAVIGATION_THRESHOLD) return
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || editDialogMode !== null) return
 
-    gesture.accumulatedDelta = 0
-    gesture.armed = false
-    void goToSlide(activeViewer.currentSlideIndex + direction)
-  }, [goToSlide, isPresenting, setClampedZoom, zoom])
+    const onStageNavigateWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || Math.abs(event.deltaY) < 0.01) return
+
+      const direction: -1 | 1 = event.deltaY < 0 ? -1 : 1
+      const maxScrollTop = Math.max(0, stage.scrollHeight - stage.clientHeight)
+      const canScrollCurrentSlide = direction < 0
+        ? stage.scrollTop > 1
+        : stage.scrollTop < maxScrollTop - 1
+      if (canScrollCurrentSlide) return
+
+      const activeViewer = viewerRef.current
+      if (!activeViewer || activeViewer.slideCount < 2) return
+
+      let delta = event.deltaY
+      if (event.deltaMode === 1) delta *= 16
+      else if (event.deltaMode === 2) delta *= Math.max(stage.clientHeight, 1)
+
+      const gesture = wheelNavigationRef.current
+      if (gesture.idleTimer !== null) window.clearTimeout(gesture.idleTimer)
+      gesture.idleTimer = window.setTimeout(() => {
+        gesture.accumulatedDelta = 0
+        gesture.direction = 0
+        gesture.armed = true
+        gesture.idleTimer = null
+      }, WHEEL_NAVIGATION_IDLE_MS)
+
+      if (gesture.direction !== direction) {
+        gesture.accumulatedDelta = 0
+        gesture.direction = direction
+      }
+      if (!gesture.armed) return
+
+      gesture.accumulatedDelta += delta
+      if (Math.abs(gesture.accumulatedDelta) < WHEEL_NAVIGATION_THRESHOLD) return
+
+      gesture.accumulatedDelta = 0
+      gesture.armed = false
+      void goToSlide(activeViewer.currentSlideIndex + direction)
+    }
+
+    stage.addEventListener('wheel', onStageNavigateWheel, { passive: true })
+    return () => {
+      stage.removeEventListener('wheel', onStageNavigateWheel)
+      const gesture = wheelNavigationRef.current
+      if (gesture.idleTimer !== null) {
+        window.clearTimeout(gesture.idleTimer)
+        gesture.idleTimer = null
+      }
+    }
+  }, [editDialogMode, goToSlide])
 
   const { startThumbnailResize, onThumbnailResizeKeyDown } = usePresentationThumbnailResize({
     thumbnailPaneRef,
@@ -413,13 +538,26 @@ export function PresentationViewer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (editDialogMode !== null) return
       const root = rootRef.current
       if (!root) return
-      const isInside = root.contains(event.target as Node)
-      if (!isPresenting && !isInside) return
+      const target = event.target
+      const isInside = target instanceof Node && root.contains(target)
+      const isBodyOrDocument = (
+        target === document.body
+        || target === document.documentElement
+        || target === document
+        || target === window
+      )
+      if (!isPresenting && !isInside && !isBodyOrDocument) return
       if (
-        event.target instanceof HTMLElement
-        && event.target.closest('[data-presentation-thumbnail-resizer]')
+        !isInside
+        && isBodyOrDocument
+        && document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) return
+      if (
+        target instanceof HTMLElement
+        && target.closest('[data-presentation-thumbnail-resizer]')
       ) return
 
       if (event.key === 'Escape' && isPresenting) {
@@ -434,20 +572,25 @@ export function PresentationViewer({
       }
       if (isEditableTarget(event.target)) return
 
-      if (event.ctrlKey && (event.key === '+' || event.key === '=')) {
-        event.preventDefault()
-        setClampedZoom(zoom + ZOOM_STEP)
-        return
-      }
-      if (event.ctrlKey && event.key === '-') {
-        event.preventDefault()
-        setClampedZoom(zoom - ZOOM_STEP)
-        return
-      }
-      if (event.ctrlKey && event.key === '0') {
-        event.preventDefault()
-        setZoom(100)
-        return
+      const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
+      if (hasZoomModifier && !isPresenting) {
+        const zoomInPressed = event.key === '+'
+          || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
+        if (zoomInPressed) {
+          event.preventDefault()
+          adjustZoom(ZOOM_STEP)
+          return
+        }
+        if (!event.shiftKey && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')) {
+          event.preventDefault()
+          adjustZoom(-ZOOM_STEP)
+          return
+        }
+        if (!event.shiftKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')) {
+          event.preventDefault()
+          setZoom(100)
+          return
+        }
       }
       if (event.altKey || event.ctrlKey || event.metaKey) return
 
@@ -469,7 +612,7 @@ export function PresentationViewer({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [advancePresentation, currentSlide, goToSlide, isPresenting, setClampedZoom, slideCount, startPresentation, stopPresentation, zoom])
+  }, [adjustZoom, advancePresentation, currentSlide, editDialogMode, goToSlide, isPresenting, slideCount, startPresentation, stopPresentation])
 
   useEffect(() => {
     return () => {
@@ -528,6 +671,7 @@ export function PresentationViewer({
         isPresenting && !controlsVisible && 'presentation-viewer--controls-hidden',
       )}
       tabIndex={-1}
+      data-manages-document-zoom="true"
       data-testid="presentation-viewer"
       data-presentation-state={loading ? 'loading' : loadError ? 'error' : 'ready'}
       onMouseMove={revealPresentationControls}
@@ -659,7 +803,7 @@ export function PresentationViewer({
         </PresentationToolbarTooltip>
         <div className="flex h-7 items-center gap-1 px-0.5 text-[11px] tabular-nums">
           <input
-            className="h-6 w-10 rounded-[4px] border border-black/15 bg-white px-1 text-center text-[11px] text-[#222] outline-none focus:border-[#d24726] dark:border-white/15"
+            className="h-6 w-10 rounded-[4px] border border-black/15 bg-background px-1 text-center text-[11px] text-foreground outline-none focus:border-[#d24726] focus-visible:ring-2 focus-visible:ring-ring dark:border-white/15 dark:bg-secondary dark:text-foreground"
             type="text"
             inputMode="numeric"
             aria-label={t('presentationViewer.slideNumber')}
@@ -738,7 +882,6 @@ export function PresentationViewer({
           className="presentation-stage relative min-h-0 min-w-0 flex-1 overflow-auto bg-[#d8dadd] dark:bg-[#0c0d0e]"
           data-testid="presentation-stage"
           onClick={onStageClick}
-          onWheel={onStageWheel}
         >
           <div
             className="presentation-zoom-surface flex items-center justify-center"
@@ -773,16 +916,29 @@ export function PresentationViewer({
                 <Presentation className="h-11 w-11 text-[#d24726]" />
                 <h2 className="text-[16px] font-semibold">{t('presentationViewer.openFailed')}</h2>
                 <p className="text-sm leading-6 text-muted-foreground">
-                  {loadError === 'legacy'
+                  {loadError === 'dependency-missing'
                     ? t('presentationViewer.legacyUnavailable')
-                    : t('presentationViewer.invalidPresentation')}
+                    : loadError === 'timeout'
+                      ? t('errors.timeout')
+                      : loadError === 'file-too-large'
+                        ? t('errors.file-too-large')
+                        : loadError === 'conversion-failed'
+                          ? t('errors.conversion-failed')
+                          : t('presentationViewer.invalidPresentation')}
                 </p>
                 <button
                   type="button"
                   className="presentation-command-button mt-1"
                   onClick={() => {
-                    file.bytes = null
-                    setRetryToken((value) => value + 1)
+                    void (async () => {
+                      file.bytes = null
+                      try {
+                        await desktopApi.process.probeDependencies()
+                      } catch (error) {
+                        console.warn('[PresentationViewer] Failed to refresh converter dependencies:', error)
+                      }
+                      setRetryToken((value) => value + 1)
+                    })()
                   }}
                 >
                   <RefreshCw className="h-4 w-4" />
@@ -803,7 +959,10 @@ export function PresentationViewer({
           onTitleChange={setEditTitle}
           onBodyChange={setEditBody}
           onClose={() => {
-            if (!editBusy) setEditDialogMode(null)
+            if (!editBusy) {
+              setEditDialogMode(null)
+              setEditSlideIndex(null)
+            }
           }}
           onSubmit={submitEditDialog}
         />
