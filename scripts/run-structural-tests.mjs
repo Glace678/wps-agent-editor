@@ -110,6 +110,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-memory-cleanup.ts',
   'test-word-print-controller.ts',
   'test-word-toolbar-overflow.mjs',
+  'test-xlsx-import-bounds.ts',
 ]
 
 const NEEDS_TSX = new Set([
