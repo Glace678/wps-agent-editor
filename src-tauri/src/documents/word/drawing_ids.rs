@@ -7,43 +7,35 @@ pub(super) struct DrawingIds(NumericIds);
 
 impl DrawingIds {
     pub(super) fn for_package(package: &Package<'_>) -> AppResult<Option<Self>> {
-        let has_vml = package.cached_parts.iter().any(|(name, bytes)| {
-            is_word_content_part(name) && std::str::from_utf8(bytes).is_ok_and(contains_vml_markup)
-        });
-        if !has_vml {
+        if !package.has_vml_markup {
             return Ok(None);
         }
         let mut ids = Self(NumericIds::new(1, u32::MAX));
-        let mut archive = ZipArchive::new(Cursor::new(package.source)).map_err(zip_error)?;
+        let mut archive = package.archive.borrow_mut();
         let mut scratch = Vec::new();
-        // Only legacy files pay this inventory cost. Reuse already-expanded parts and
-        // a single scratch buffer for the other XML parts (e.g. comments and headers).
+        // Only legacy files pay this inventory cost. Reuse a single scratch
+        // buffer across word/*.xml parts instead of retaining full XML caches.
         for index in 0..archive.len() {
             let mut part = archive.by_index(index).map_err(zip_error)?;
             let name = part.name().to_owned();
             if !name.starts_with("word/") || !name.ends_with(".xml") {
                 continue;
             }
-            let bytes = if let Some(cached) = package.cached_parts.get(&name) {
-                cached.as_slice()
-            } else {
-                if part.size() > MAX_XML_BYTES as u64 {
-                    return Ok(None);
-                }
-                scratch.clear();
-                part.by_ref()
-                    .take((MAX_XML_BYTES as u64).saturating_add(1))
-                    .read_to_end(&mut scratch)?;
-                if scratch.len() > MAX_XML_BYTES {
-                    return Ok(None);
-                }
-                scratch.as_slice()
-            };
-            if !is_utf8_xml(bytes) {
+            if part.size() > MAX_XML_BYTES as u64 {
+                return Ok(None);
+            }
+            scratch.clear();
+            part.by_ref()
+                .take((MAX_XML_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut scratch)?;
+            if scratch.len() > MAX_XML_BYTES {
+                return Ok(None);
+            }
+            if !is_utf8_xml(&scratch) {
                 log::debug!("Retaining legacy Word drawings: unsupported XML encoding in {name}");
                 return Ok(None);
             }
-            if let Err(error) = ids.reserve_from_xml(bytes) {
+            if let Err(error) = ids.reserve_from_xml(&scratch) {
                 // This optional rewrite never rejects a file just because a chart or
                 // extension part cannot be inventoried. Leave its original VML intact.
                 log::debug!("Retaining legacy Word drawings: {name}: {error}");
@@ -98,6 +90,7 @@ impl DrawingIds {
     }
 }
 
-fn contains_vml_markup(source: &str) -> bool {
-    source.contains("<v:") || source.contains("<w:pict") || source.contains("<o:")
+pub(super) fn contains_vml_markup_bytes(source: &[u8]) -> bool {
+    source.windows(3).any(|w| w == b"<v:" || w == b"<o:")
+        || source.windows(7).any(|w| w == b"<w:pict")
 }

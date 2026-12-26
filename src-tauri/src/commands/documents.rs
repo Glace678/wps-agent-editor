@@ -64,6 +64,16 @@ pub struct PreparedOfficeMetadata {
     pub normalized_wmf_count: usize,
 }
 
+fn encode_prepared_response(
+    metadata: &PreparedOfficeMetadata,
+    payload: converter::PreparedPayload,
+) -> AppResult<Vec<u8>> {
+    match payload {
+        converter::PreparedPayload::Owned(data) => envelope::encode_owned(metadata, data),
+        converter::PreparedPayload::Shared(data) => envelope::encode(metadata, &data),
+    }
+}
+
 #[tauri::command]
 pub async fn documents_prepare_word(
     path: String,
@@ -86,7 +96,10 @@ pub async fn documents_prepare_word(
         removed_underline_run_count: prepared.removed_underline_run_count,
         normalized_wmf_count: 0,
     };
-    Ok(Response::new(envelope::encode(&metadata, &prepared.data)?))
+    Ok(Response::new(encode_prepared_response(
+        &metadata,
+        prepared.data,
+    )?))
 }
 
 #[tauri::command]
@@ -147,7 +160,10 @@ pub async fn documents_prepare_presentation(
         removed_underline_run_count: 0,
         normalized_wmf_count: prepared.normalized_wmf_count,
     };
-    Ok(Response::new(envelope::encode(&metadata, &prepared.data)?))
+    Ok(Response::new(encode_prepared_response(
+        &metadata,
+        prepared.data,
+    )?))
 }
 
 #[tauri::command]
@@ -647,6 +663,29 @@ mod tests {
         assert_eq!(encoded["normalizedLegacyImageCount"], 2);
         assert_eq!(encoded["normalizedTableCount"], 3);
         assert_eq!(encoded["removedUnderlineRunCount"], 4);
+    }
+
+    #[test]
+    fn prepared_response_framing_matches_for_owned_and_shared_payloads() {
+        let metadata = PreparedOfficeMetadata {
+            converted_from_legacy: false,
+            converter: None,
+            native_conversion_failed: false,
+            normalized_legacy_image_count: 1,
+            normalized_table_count: 2,
+            removed_underline_run_count: 3,
+            normalized_wmf_count: 0,
+        };
+        let bytes = vec![0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4];
+        let owned =
+            encode_prepared_response(&metadata, converter::PreparedPayload::Owned(bytes.clone()))
+                .unwrap();
+        let shared = encode_prepared_response(
+            &metadata,
+            converter::PreparedPayload::Shared(std::sync::Arc::from(bytes.as_slice())),
+        )
+        .unwrap();
+        assert_eq!(owned, shared);
     }
 
     #[test]

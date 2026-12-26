@@ -249,7 +249,7 @@ pub(super) fn normalize_wordprocessing_xml(
         return Ok(XmlNormalization::default());
     }
     Ok(XmlNormalization {
-        data: document.serialize()?,
+        data: Some(document.serialize_validated()?),
         legacy_images,
         tables,
         underline_runs,

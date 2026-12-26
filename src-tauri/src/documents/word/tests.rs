@@ -673,3 +673,51 @@ fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
     assert!(xml.contains("<w:drawing"));
     assert!(!xml.contains("<v:shape"));
 }
+
+#[test]
+fn vml_scan_sink_detects_tags_across_chunk_boundaries() {
+    for tag in [
+        b"<v:shape".as_slice(),
+        b"<w:pict>".as_slice(),
+        b"<o:lock".as_slice(),
+    ] {
+        for split in 1..tag.len() {
+            let mut sink = VmlScanSink::new();
+            sink.write_all(b"prefix").unwrap();
+            sink.write_all(&tag[..split]).unwrap();
+            sink.write_all(&tag[split..]).unwrap();
+            sink.write_all(b"suffix").unwrap();
+            assert!(
+                sink.found_vml,
+                "VmlScanSink must detect {:?} split at {split}",
+                std::str::from_utf8(tag)
+            );
+        }
+    }
+
+    let mut clean = VmlScanSink::new();
+    clean
+        .write_all(br#"<w:document xmlns:v="urn:schemas-microsoft-com:vml"><w:body/></w:document>"#)
+        .unwrap();
+    assert!(!clean.found_vml);
+}
+
+#[test]
+fn package_open_validates_lazily_and_optional_part_reads_accurately() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>Lazy</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let settings = format!(r#"<w:settings xmlns:w="{WORD_NS}"/>"#);
+    let source = minimal_package(&document, &[("word/settings.xml", settings.as_bytes())]);
+    let pkg = Package::open(&source).unwrap();
+    assert!(!pkg.has_vml_markup);
+    assert_eq!(
+        pkg.optional_part("word/settings.xml").unwrap().as_deref(),
+        Some(settings.as_bytes())
+    );
+    assert_eq!(
+        pkg.optional_part("word/document.xml").unwrap().as_deref(),
+        Some(document.as_bytes())
+    );
+    assert_eq!(pkg.optional_part("word/missing.xml").unwrap(), None);
+}
