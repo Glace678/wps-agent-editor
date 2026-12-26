@@ -49,6 +49,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-style-roundtrip.ts',
   'test-excel-toolbar-selected-theme.mjs',
   'test-excel-toolbar-shortcuts.mjs',
+  'test-file-cache-toctou-and-invalidation.ts',
   'test-file-hover-card-border.mjs',
   'test-file-list-row-hover-border.mjs',
   'test-file-tree-hover-windowing.mjs',
