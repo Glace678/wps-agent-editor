@@ -8,6 +8,7 @@ import type {
   DocumentOperationResult,
   DocumentPosition,
   PdfDocumentBridgeAdapter,
+  PdfReplaceTextOptions,
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
 import { errorMessage } from '@/platform/app-error'
@@ -27,7 +28,7 @@ import {
   setExcelCellValue,
 } from './excel-document-ops'
 
-export type { DocumentEditResult, PdfDocumentBridgeAdapter }
+export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
 export interface CodeEditorAdapter {
@@ -914,7 +915,16 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
 
   if (state.kind === 'pdf') {
     if (state.pdfAdapter?.replaceText) {
-      return await state.pdfAdapter.replaceText(search, replace, all)
+      const options: PdfReplaceTextOptions = {
+        ...(command.occurrence !== undefined ? { occurrence: command.occurrence } : {}),
+        ...(command.before !== undefined ? { before: command.before } : {}),
+        ...(command.after !== undefined ? { after: command.after } : {}),
+        ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
+      }
+      const hasOptions = Object.keys(options).length > 0
+      return await (hasOptions
+        ? state.pdfAdapter.replaceText(search, replace, all, options)
+        : state.pdfAdapter.replaceText(search, replace, all))
     }
     return { success: false, changed: false, error: 'PDF text replacement is not available for this document' }
   }

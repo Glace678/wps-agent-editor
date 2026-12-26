@@ -1,5 +1,10 @@
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
-import { documentBridge, type DocumentEditResult, type PdfDocumentBridgeAdapter } from '../agent/document-bridge'
+import {
+  documentBridge,
+  type DocumentEditResult,
+  type PdfDocumentBridgeAdapter,
+  type PdfReplaceTextOptions,
+} from '../agent/document-bridge'
 import type { MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
@@ -12,8 +17,10 @@ import type {
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextParagraph,
+  PdfTextSpan,
 } from '../pdf/mupdf-protocol'
 import { normalizePdfRect } from '../pdf/pdf-coordinates'
+import { computeBodyLetterSpacingPt } from '../pdf/pdf-text-layout'
 import { fontDescriptor } from '../pdf/pdf-viewer-utils'
 import { DEFAULT_OFFICE_FONT_FAMILY, type SystemFontFace } from '../utils/system-fonts'
 
@@ -27,6 +34,7 @@ export interface UsePdfBridgeAdapterOptions {
   pagesRef: MutableRefObject<PdfPageInfo[]>
   currentPageRef: MutableRefObject<number>
   annotationsRef: MutableRefObject<PdfAdapterAnnotation[]>
+  bodyDraftsRef?: { readonly current: ReadonlyMap<string, unknown> }
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
@@ -82,6 +90,51 @@ function buildFuzzyIndex(value: string): {
   return { norm, rawStarts, rawEnds }
 }
 
+interface TextMatchRange {
+  start: number
+  end: number
+}
+
+function findPdfTextMatches(source: string, search: string): TextMatchRange[] {
+  if (!search) return []
+  const exactRanges: TextMatchRange[] = []
+  let exactCursor = 0
+  while (exactCursor <= source.length - search.length) {
+    const found = source.indexOf(search, exactCursor)
+    if (found < 0) break
+    exactRanges.push({ start: found, end: found + search.length })
+    exactCursor = found + search.length
+  }
+  if (exactRanges.length > 0) return exactRanges
+
+  const { norm: normSource, rawStarts, rawEnds } = buildFuzzyIndex(source)
+  const { norm: normSearch } = buildFuzzyIndex(search)
+  if (!normSearch) return []
+  const fuzzyRanges: TextMatchRange[] = []
+  let cursor = 0
+  while (cursor <= normSource.length - normSearch.length) {
+    const found = normSource.indexOf(normSearch, cursor)
+    if (found < 0) break
+    const endIdx = found + normSearch.length - 1
+    fuzzyRanges.push({ start: rawStarts[found], end: rawEnds[endIdx] })
+    cursor = found + normSearch.length
+  }
+  return fuzzyRanges
+}
+
+function applyTextRanges(source: string, ranges: TextMatchRange[], replace: string): string {
+  if (ranges.length === 0) return source
+  let out = ''
+  let prev = 0
+  for (const range of ranges) {
+    out += source.slice(prev, range.start)
+    out += replace
+    prev = range.end
+  }
+  out += source.slice(prev)
+  return out
+}
+
 /**
  * Replace exact or fuzzy-normalized (smart quotes, dashes, NBSP, collapsed
  * spaces) matches while mapping fuzzy match boundaries back to raw indices so
@@ -93,51 +146,247 @@ export function replacePdfBridgeText(
   replace: string,
   all: boolean,
 ): { next: string; count: number } {
-  if (!search) return { next: source, count: 0 }
-  if (source.includes(search)) {
-    if (all) {
-      const parts = source.split(search)
-      return { next: parts.join(replace), count: parts.length - 1 }
-    }
-    const idx = source.indexOf(search)
-    return { next: `${source.slice(0, idx)}${replace}${source.slice(idx + search.length)}`, count: 1 }
-  }
-  const { norm: normSource, rawStarts, rawEnds } = buildFuzzyIndex(source)
-  const { norm: normSearch } = buildFuzzyIndex(search)
-  if (!normSearch) return { next: source, count: 0 }
-  const ranges: Array<{ start: number; end: number }> = []
-  let cursor = 0
-  while (cursor <= normSource.length - normSearch.length) {
-    const found = normSource.indexOf(normSearch, cursor)
-    if (found < 0) break
-    const endIdx = found + normSearch.length - 1
-    ranges.push({ start: rawStarts[found], end: rawEnds[endIdx] })
-    if (!all) break
-    cursor = found + normSearch.length
-  }
+  const ranges = findPdfTextMatches(source, search)
   if (ranges.length === 0) return { next: source, count: 0 }
-  let out = ''
-  let prevRaw = 0
-  for (const range of ranges) {
-    out += source.slice(prevRaw, range.start)
-    out += replace
-    prevRaw = range.end
+  const selected = all ? ranges : [ranges[0]]
+  return { next: applyTextRanges(source, selected, replace), count: selected.length }
+}
+
+function sameSpanStyle(a: PdfTextSpan, b: PdfTextSpan): boolean {
+  return (
+    a.color === b.color
+    && a.bold === b.bold
+    && a.italic === b.italic
+    && a.fontSize === b.fontSize
+    && a.fontFamily === b.fontFamily
+    && a.spaceWidthPt === undefined
+    && b.spaceWidthPt === undefined
+  )
+}
+
+function spanStyleWithoutSpaceWidth(span: PdfTextSpan | undefined): Omit<PdfTextSpan, 'text'> {
+  if (!span) return {}
+  const style: Omit<PdfTextSpan, 'text'> = {}
+  if (span.color !== undefined) style.color = span.color
+  if (span.bold !== undefined) style.bold = span.bold
+  if (span.italic !== undefined) style.italic = span.italic
+  if (span.fontSize !== undefined) style.fontSize = span.fontSize
+  if (span.fontFamily !== undefined) style.fontFamily = span.fontFamily
+  return style
+}
+
+/**
+ * Remap per-line inline spans across one or more non-overlapping replacement
+ * ranges while preserving untouched span styles and assigning the anchor span's
+ * style to replaced text.
+ */
+export function remapPdfLineSpans(
+  source: string,
+  lineSpans: PdfTextSpan[][] | undefined,
+  ranges: TextMatchRange[],
+  replace: string,
+): PdfTextSpan[][] | undefined {
+  if (!lineSpans || lineSpans.length === 0) return undefined
+  const flattenedText = lineSpans.map((row) => row.map((s) => s.text).join('')).join('\n')
+  if (flattenedText !== source) return undefined
+  if (ranges.length === 0) return lineSpans
+
+  type FlatToken =
+    | { kind: 'newline'; start: number; end: number }
+    | { kind: 'span'; start: number; end: number; span: PdfTextSpan }
+
+  const tokens: FlatToken[] = []
+  let offset = 0
+  for (let rowIdx = 0; rowIdx < lineSpans.length; rowIdx += 1) {
+    if (rowIdx > 0) {
+      tokens.push({ kind: 'newline', start: offset, end: offset + 1 })
+      offset += 1
+    }
+    for (const span of lineSpans[rowIdx]) {
+      if (!span.text) continue
+      const end = offset + span.text.length
+      tokens.push({ kind: 'span', start: offset, end, span })
+      offset = end
+    }
   }
-  out += source.slice(prevRaw)
-  return { next: out, count: ranges.length }
+
+  const outRows: PdfTextSpan[][] = [[]]
+  const appendSpan = (span: PdfTextSpan) => {
+    if (!span.text) return
+    const row = outRows[outRows.length - 1]
+    const prev = row[row.length - 1]
+    if (prev && sameSpanStyle(prev, span)) {
+      prev.text += span.text
+    } else {
+      row.push({ ...span })
+    }
+  }
+  const appendReplacement = (text: string, style: Omit<PdfTextSpan, 'text'>) => {
+    const normalized = text.replace(/\r\n?/g, '\n')
+    const parts = normalized.split('\n')
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) outRows.push([])
+      if (parts[i]) appendSpan({ ...style, text: parts[i] })
+    }
+  }
+  const emitSlice = (from: number, to: number) => {
+    if (to <= from) return
+    for (const token of tokens) {
+      if (token.end <= from) continue
+      if (token.start >= to) break
+      if (token.kind === 'newline') {
+        outRows.push([])
+      } else {
+        const sStart = Math.max(from, token.start) - token.start
+        const sEnd = Math.min(to, token.end) - token.start
+        const chunk = token.span.text.slice(sStart, sEnd)
+        if (!chunk) continue
+        if (sStart === 0 && sEnd === token.span.text.length) {
+          appendSpan(token.span)
+        } else {
+          appendSpan({ ...spanStyleWithoutSpaceWidth(token.span), text: chunk })
+        }
+      }
+    }
+  }
+  const findAnchorStyle = (pos: number): Omit<PdfTextSpan, 'text'> => {
+    for (const token of tokens) {
+      if (token.kind === 'span' && pos >= token.start && pos < token.end) {
+        return spanStyleWithoutSpaceWidth(token.span)
+      }
+    }
+    for (const token of tokens) {
+      if (token.kind === 'span' && token.end >= pos) {
+        return spanStyleWithoutSpaceWidth(token.span)
+      }
+    }
+    return {}
+  }
+
+  let cursor = 0
+  for (const range of ranges) {
+    emitSlice(cursor, range.start)
+    if (replace) {
+      appendReplacement(replace, findAnchorStyle(range.start))
+    }
+    cursor = range.end
+  }
+  emitSlice(cursor, source.length)
+  return outRows
+}
+
+const INSERT_MARGIN_X = 0.08
+const INSERT_MAX_RIGHT = 0.96
+const INSERT_MIN_Y = 0.06
+const INSERT_MAX_BOTTOM = 0.94
+const INSERT_GAP = 0.015
+
+function rectsOverlap(a: PdfNormalizedRect, b: PdfNormalizedRect): boolean {
+  return (
+    a.x < b.x + b.width
+    && a.x + a.width > b.x
+    && a.y < b.y + b.height
+    && a.y + a.height > b.y
+  )
+}
+
+export function computeNonOverlappingInsertRect(
+  existingRects: readonly PdfNormalizedRect[],
+  options: { position: 'cursor' | 'start' | 'end'; width: number; height: number },
+): PdfNormalizedRect {
+  const { position, width, height } = options
+  const startY = position === 'end' ? Math.max(INSERT_MIN_Y, 0.92 - height) : 0.08
+  const maxX = Math.max(INSERT_MARGIN_X, INSERT_MAX_RIGHT - width)
+  let x = INSERT_MARGIN_X
+  let y = startY
+
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const candidate = normalizePdfRect({ x, y, width, height })
+    const overlapping = existingRects.filter((rect) => rectsOverlap(candidate, rect))
+    if (overlapping.length === 0) return candidate
+
+    if (position === 'end') {
+      const nextY = Math.min(...overlapping.map((rect) => rect.y)) - height - INSERT_GAP
+      if (nextY >= INSERT_MIN_Y) {
+        y = nextY
+        continue
+      }
+    } else {
+      const nextY = Math.max(...overlapping.map((rect) => rect.y + rect.height)) + INSERT_GAP
+      if (nextY + height <= INSERT_MAX_BOTTOM) {
+        y = nextY
+        continue
+      }
+    }
+
+    if (x >= maxX - 1e-6) return candidate
+    const stepX = x + width + INSERT_GAP <= maxX
+      ? width + INSERT_GAP
+      : Math.max(0.06, Math.min(width + INSERT_GAP, maxX - x))
+    x = Math.min(maxX, x + stepX)
+    y = startY
+  }
+
+  return normalizePdfRect({ x, y, width, height })
 }
 
 interface PdfReplaceCandidate {
   occurrence: number
+  blockIndex: number
   page: number
   source: 'annotation' | 'body'
   snippet: string
+}
+
+type PdfMatchCandidate =
+  | {
+      kind: 'annotation'
+      blockIndex: number
+      pageIndex: number
+      annot: PdfTextAnnotationRecord
+      sourceText: string
+      start: number
+      end: number
+    }
+  | {
+      kind: 'body'
+      blockIndex: number
+      pageIndex: number
+      paragraph: PdfTextParagraph
+      sourceText: string
+      start: number
+      end: number
+    }
+
+function filterPdfCandidatesByAnchors(
+  candidates: PdfMatchCandidate[],
+  before?: string,
+  after?: string,
+): PdfMatchCandidate[] {
+  if (!before && !after) return candidates
+  const normBefore = before ? buildFuzzyIndex(before).norm : ''
+  const normAfter = after ? buildFuzzyIndex(after).norm : ''
+  return candidates.filter((candidate) => {
+    if (before) {
+      const left = candidate.sourceText.slice(Math.max(0, candidate.start - before.length - 48), candidate.start)
+      if (!left.includes(before) && !buildFuzzyIndex(left).norm.includes(normBefore)) return false
+    }
+    if (after) {
+      const right = candidate.sourceText.slice(
+        candidate.end,
+        Math.min(candidate.sourceText.length, candidate.end + after.length + 48),
+      )
+      if (!right.includes(after) && !buildFuzzyIndex(right).norm.includes(normAfter)) return false
+    }
+    return true
+  })
 }
 
 type PlannedPdfMutation =
   | {
       kind: 'annotation'
       annot: PdfTextAnnotationRecord
+      ranges: TextMatchRange[]
       next: string
       count: number
       pageIndex: number
@@ -146,6 +395,7 @@ type PlannedPdfMutation =
       kind: 'body'
       pageIndex: number
       paragraph: PdfTextParagraph
+      ranges: TextMatchRange[]
       next: string
       count: number
     }
@@ -250,7 +500,12 @@ export function createPdfBridgeAdapter(
       return text
     },
 
-    replaceText(search: string, replace: string, all = false): Promise<DocumentEditResult> {
+    replaceText(
+      search: string,
+      replace: string,
+      all = false,
+      options?: PdfReplaceTextOptions,
+    ): Promise<DocumentEditResult> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
       if (!client) return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
@@ -258,28 +513,32 @@ export function createPdfBridgeAdapter(
       if (!search) return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
 
       return enqueueAgentMutation(ctx, client, async () => {
-        // Phase 1: Pre-scan all text annotations and target page paragraphs with zero mutations.
-        const planned: PlannedPdfMutation[] = []
-        const candidates: PdfReplaceCandidate[] = []
-        let totalMatches = 0
+        // Phase 1: Pre-scan all non-draft text annotations and target page paragraphs with zero mutations.
+        const blockFilter = typeof options?.blockIndex === 'number' && Number.isFinite(options.blockIndex)
+          ? Math.floor(options.blockIndex)
+          : undefined
+        const rawCandidates: PdfMatchCandidate[] = []
+        let blockIndex = 0
 
         const textAnnots = ctx.annotationsRef.current.filter(
-          (record): record is PdfTextAnnotationRecord => record.type === 'text',
+          (record): record is PdfTextAnnotationRecord =>
+            record.type === 'text' && !ctx.bodyDraftsRef?.current.has(record.id),
         )
         for (const annot of textAnnots) {
-          const { next, count } = replacePdfBridgeText(annot.text, search, replace, true)
-          if (count <= 0) continue
-          const baseOccurrence = totalMatches
-          totalMatches += count
-          for (let i = 0; i < count && candidates.length < 8; i += 1) {
-            candidates.push({
-              occurrence: baseOccurrence + i + 1,
-              page: annot.pageIndex + 1,
-              source: 'annotation',
-              snippet: annot.text.slice(0, 160),
+          blockIndex += 1
+          if (blockFilter !== undefined && blockIndex !== blockFilter) continue
+          const ranges = findPdfTextMatches(annot.text, search)
+          for (const range of ranges) {
+            rawCandidates.push({
+              kind: 'annotation',
+              blockIndex,
+              pageIndex: annot.pageIndex,
+              annot,
+              sourceText: annot.text,
+              start: range.start,
+              end: range.end,
             })
           }
-          planned.push({ kind: 'annotation', annot, next, count, pageIndex: annot.pageIndex })
         }
 
         const pageCount = ctx.pagesRef.current.length
@@ -293,33 +552,99 @@ export function createPdfBridgeAdapter(
             return { success: false, changed: false, error: 'PDF changed during edit' }
           }
           for (const paragraph of layer.paragraphs) {
-            const { next, count } = replacePdfBridgeText(paragraph.text, search, replace, true)
-            if (count <= 0) continue
-            const baseOccurrence = totalMatches
-            totalMatches += count
-            for (let i = 0; i < count && candidates.length < 8; i += 1) {
-              candidates.push({
-                occurrence: baseOccurrence + i + 1,
-                page: pageIndex + 1,
-                source: 'body',
-                snippet: paragraph.text.slice(0, 160),
+            blockIndex += 1
+            if (blockFilter !== undefined && blockIndex !== blockFilter) continue
+            const ranges = findPdfTextMatches(paragraph.text, search)
+            for (const range of ranges) {
+              rawCandidates.push({
+                kind: 'body',
+                blockIndex,
+                pageIndex,
+                paragraph,
+                sourceText: paragraph.text,
+                start: range.start,
+                end: range.end,
               })
             }
-            planned.push({ kind: 'body', pageIndex, paragraph, next, count })
           }
         }
 
-        if (totalMatches === 0) {
+        const anchored = filterPdfCandidatesByAnchors(rawCandidates, options?.before, options?.after)
+        if (anchored.length === 0) {
           return { success: false, changed: false, replaced: 0, error: 'MATCH_NOT_FOUND' }
         }
-        if (!all && totalMatches > 1) {
+
+        let selected: PdfMatchCandidate[]
+        if (all) {
+          selected = anchored
+        } else if (typeof options?.occurrence === 'number' && Number.isFinite(options.occurrence)) {
+          const occ = Math.floor(options.occurrence)
+          if (occ < 1 || occ > anchored.length) {
+            return {
+              success: false,
+              changed: false,
+              replaced: 0,
+              error: 'OCCURRENCE_OUT_OF_RANGE',
+              matchCount: anchored.length,
+              requestedOccurrence: occ,
+            }
+          }
+          selected = [anchored[occ - 1]]
+        } else if (anchored.length > 1) {
+          const candidates: PdfReplaceCandidate[] = anchored.slice(0, 8).map((candidate, idx) => ({
+            occurrence: idx + 1,
+            blockIndex: candidate.blockIndex,
+            page: candidate.pageIndex + 1,
+            source: candidate.kind,
+            snippet: candidate.sourceText.slice(0, 160),
+          }))
           return {
             success: false,
             changed: false,
             replaced: 0,
             error: 'AMBIGUOUS_MATCH',
-            matchCount: totalMatches,
+            matchCount: anchored.length,
             candidates,
+          }
+        } else {
+          selected = [anchored[0]]
+        }
+
+        const grouped = new Map<number, { sample: PdfMatchCandidate; ranges: TextMatchRange[] }>()
+        for (const candidate of selected) {
+          const entry = grouped.get(candidate.blockIndex)
+          if (entry) {
+            entry.ranges.push({ start: candidate.start, end: candidate.end })
+          } else {
+            grouped.set(candidate.blockIndex, {
+              sample: candidate,
+              ranges: [{ start: candidate.start, end: candidate.end }],
+            })
+          }
+        }
+
+        const planned: PlannedPdfMutation[] = []
+        for (const { sample, ranges } of grouped.values()) {
+          ranges.sort((a, b) => a.start - b.start)
+          const next = applyTextRanges(sample.sourceText, ranges, replace)
+          if (sample.kind === 'annotation') {
+            planned.push({
+              kind: 'annotation',
+              annot: sample.annot,
+              ranges,
+              next,
+              count: ranges.length,
+              pageIndex: sample.pageIndex,
+            })
+          } else {
+            planned.push({
+              kind: 'body',
+              pageIndex: sample.pageIndex,
+              paragraph: sample.paragraph,
+              ranges,
+              next,
+              count: ranges.length,
+            })
           }
         }
 
@@ -367,9 +692,14 @@ export function createPdfBridgeAdapter(
             }
 
             if (step.kind === 'annotation') {
-              const updated: PdfTextAnnotationRecord = { ...step.annot, text: step.next, lineSpans: undefined }
               ctx.editEpochRef.current += 1
-              const result = await ctx.upsertText(client, updated)
+              const result = step.next.trim() === ''
+                ? await client.deleteAnnotation(step.annot.id)
+                : await ctx.upsertText(client, {
+                    ...step.annot,
+                    text: step.next,
+                    lineSpans: remapPdfLineSpans(step.annot.text, step.annot.lineSpans, step.ranges, replace),
+                  })
               appliedSteps += 1
               if (ctx.clientRef.current !== client) {
                 const rolledBack = await rollbackAppliedMutations()
@@ -399,6 +729,7 @@ export function createPdfBridgeAdapter(
                 width: line.width,
                 height: line.height,
               }))
+              const remappedLineSpans = remapPdfLineSpans(paragraph.text, paragraph.lineSpans, step.ranges, replace)
               const record: PdfTextAnnotationRecord = {
                 id: crypto.randomUUID(),
                 type: 'text',
@@ -412,9 +743,15 @@ export function createPdfBridgeAdapter(
                 firstLineIndent: paragraph.firstLineIndent,
                 paragraph: paragraph.lines.length > 1,
                 align: paragraph.align ?? 'left',
+                ...(remappedLineSpans ? { lineSpans: remappedLineSpans } : {}),
                 fontMono: paragraph.fontMono,
                 underline: false,
                 color: paragraph.color ?? '#000000',
+              }
+              const pageInfo = ctx.pagesRef.current[pageIndex]
+              if (pageInfo) {
+                const tracked = computeBodyLetterSpacingPt(record, paragraph.lines, pageInfo.width)
+                if (tracked !== undefined) record.letterSpacingPt = tracked
               }
               ctx.editEpochRef.current += 1
               const result = await ctx.withWorkerTextFonts(client, record, (fontData, auxFonts) => (
@@ -480,12 +817,15 @@ export function createPdfBridgeAdapter(
         const height = pageInfo
           ? Math.min(0.6, Math.max(32, lines.length * fontSize * 1.45 + 14) / Math.max(pageInfo.height, 1))
           : 0.12
-        const y = position === 'end' ? Math.max(0.06, 0.92 - height) : 0.08
+        const existingPageRects = ctx.annotationsRef.current
+          .filter((annotation) => annotation.pageIndex === pageIndex)
+          .map((annotation) => annotation.rect)
+        const rect = computeNonOverlappingInsertRect(existingPageRects, { position, width, height })
         const record: PdfTextAnnotationRecord = {
           id: crypto.randomUUID(),
           type: 'text',
           pageIndex,
-          rect: normalizePdfRect({ x: 0.08, y, width, height }),
+          rect,
           text: trimmed,
           font: fontDescriptor(face),
           fontSize,
