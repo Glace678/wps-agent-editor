@@ -3,12 +3,18 @@ import * as monaco from 'monaco-editor'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
 import { pathKey } from '@/lib/path'
+import {
+  MONACO_MODEL_CACHE_BUDGETS,
+  resolveCacheBudget,
+} from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
 import { documentBridge } from '../agent/document-bridge'
 import { onPreparedFileCacheInvalidate, readFileBytes } from '../utils/file-io'
 import { CODE_FONT_LINE_HEIGHT_RATIO, CODE_FONT_SIZE_DEFAULT, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
+import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
 import type { CodeCommand } from './CodeEditor'
 
@@ -21,12 +27,86 @@ interface CachedCodeModel {
   modifiedAt: number
   bytes: number
   nonUtf8: boolean
+  lastAccessedAt: number
 }
 
-const MAX_CACHED_MODELS = 8
-const MAX_CACHED_MODEL_BYTES = 8 * 1024 * 1024
+export const MAX_CACHED_MODELS = MONACO_MODEL_CACHE_BUDGETS.high.maxEntries
+export const MAX_CACHED_MODEL_BYTES = MONACO_MODEL_CACHE_BUDGETS.high.maxBytes
 const cachedCodeModels = new Map<string, CachedCodeModel>()
 let cachedCodeModelsBytes = 0
+const activeModelRefs = new Map<string, number>()
+
+function currentCodeModelCacheBudget() {
+  return resolveCacheBudget(MONACO_MODEL_CACHE_BUDGETS)
+}
+
+export function retainMonacoModelRef(uriKey: string): number {
+  const next = (activeModelRefs.get(uriKey) ?? 0) + 1
+  activeModelRefs.set(uriKey, next)
+  return next
+}
+
+export function releaseMonacoModelRef(uriKey: string): number {
+  const current = activeModelRefs.get(uriKey) ?? 0
+  if (current <= 1) {
+    activeModelRefs.delete(uriKey)
+    return 0
+  }
+  const next = current - 1
+  activeModelRefs.set(uriKey, next)
+  return next
+}
+
+export function getActiveMonacoModelRefCount(uriKey: string): number {
+  return activeModelRefs.get(uriKey) ?? 0
+}
+
+export function getCachedCodeModelCount(): number {
+  return cachedCodeModels.size
+}
+
+export interface ManagedMonacoModelReleaseOptions {
+  model: monaco.editor.ITextModel
+  cacheKey: string
+  dirty: boolean
+  nonUtf8: boolean
+  stat: { size: number; modifiedAt: number } | null
+  bytes: number
+}
+
+export function releaseManagedMonacoModel({
+  model,
+  cacheKey,
+  dirty,
+  nonUtf8,
+  stat,
+  bytes,
+}: ManagedMonacoModelReleaseOptions): 'retained' | 'cached' | 'disposed' | 'already-disposed' {
+  const uriKey = model.uri.toString()
+  const remaining = releaseMonacoModelRef(uriKey)
+  if (remaining > 0) return 'retained'
+  if (model.isDisposed()) return 'already-disposed'
+  const budget = currentCodeModelCacheBudget()
+  if (
+    !dirty
+    && !nonUtf8
+    && stat
+    && bytes > 0
+    && bytes <= budget.maxBytes
+  ) {
+    storeCachedCodeModel(cacheKey, {
+      model,
+      size: stat.size,
+      modifiedAt: stat.modifiedAt,
+      bytes,
+      nonUtf8: false,
+      lastAccessedAt: Date.now(),
+    })
+    return 'cached'
+  }
+  model.dispose()
+  return 'disposed'
+}
 
 async function tryStatCodeFile(
   filePath: string,
@@ -51,20 +131,25 @@ function removeCachedCodeModelEntry(key: string, disposeModel: boolean): void {
   if (!entry) return
   cachedCodeModels.delete(key)
   cachedCodeModelsBytes = Math.max(0, cachedCodeModelsBytes - entry.bytes)
-  if (disposeModel && !entry.model.isDisposed()) {
+  if (
+    disposeModel
+    && !entry.model.isDisposed()
+    && getActiveMonacoModelRefCount(entry.model.uri.toString()) === 0
+  ) {
     entry.model.dispose()
   }
 }
 
 function storeCachedCodeModel(key: string, entry: CachedCodeModel): void {
-  if (entry.bytes > MAX_CACHED_MODEL_BYTES || entry.model.isDisposed()) return
+  const budget = currentCodeModelCacheBudget()
+  if (entry.bytes > budget.maxBytes || entry.model.isDisposed()) return
   const existing = cachedCodeModels.get(key)
   if (existing) {
     removeCachedCodeModelEntry(key, existing.model !== entry.model)
   }
   while (
-    cachedCodeModels.size >= MAX_CACHED_MODELS
-    || cachedCodeModelsBytes + entry.bytes > MAX_CACHED_MODEL_BYTES
+    cachedCodeModels.size >= budget.maxEntries
+    || cachedCodeModelsBytes + entry.bytes > budget.maxBytes
   ) {
     const oldestKey = cachedCodeModels.keys().next().value
     if (oldestKey === undefined) break
@@ -78,14 +163,41 @@ export function evictCachedCodeModel(filePath: string): void {
   removeCachedCodeModelEntry(pathKey(filePath), true)
 }
 
+export function evictIdleCachedCodeModels(maxAgeMs: number, now: number = Date.now()): number {
+  let evicted = 0
+  for (const [key, entry] of [...cachedCodeModels.entries()]) {
+    if (now - entry.lastAccessedAt >= maxAgeMs) {
+      removeCachedCodeModelEntry(key, true)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
+export function clearCachedCodeModels(): void {
+  for (const key of [...cachedCodeModels.keys()]) {
+    removeCachedCodeModelEntry(key, true)
+  }
+}
+
+export function getCachedCodeModelsStats(): { entries: number; bytes: number } {
+  return { entries: cachedCodeModels.size, bytes: cachedCodeModelsBytes }
+}
+
+registerMonacoIdleTeardownHook(clearCachedCodeModels)
+
+registerCacheEvictionParticipant({
+  id: 'monacoCodeModels',
+  evictIdle: evictIdleCachedCodeModels,
+  clear: clearCachedCodeModels,
+})
+
 onPreparedFileCacheInvalidate((filePath) => {
   if (filePath) {
     evictCachedCodeModel(filePath)
     return
   }
-  for (const key of [...cachedCodeModels.keys()]) {
-    removeCachedCodeModelEntry(key, true)
-  }
+  clearCachedCodeModels()
 })
 
 function rememberViewState(filePath: string, state: monaco.editor.ICodeEditorViewState): void {
@@ -136,10 +248,11 @@ export function useMonacoDocument({
     configureMonaco()
     const host = editorHostRef.current
     if (!host || !language) return
+    notifyCodeEditorMounted()
     let cancelled = false
     let editor: monaco.editor.IStandaloneCodeEditor | null = null
-    // Whether this mount owns the model lifecycle (either newly created or claimed from LRU).
-    let ownsModel = false
+    let retainedModel: monaco.editor.ITextModel | null = null
+    let releasedModel = false
     let dirtyDuringMount = false
     let loadedStat: { size: number; modifiedAt: number } | null = null
     let loadedBytes = 0
@@ -147,6 +260,26 @@ export function useMonacoDocument({
     unmountedRef.current = false
     const disposables: monaco.IDisposable[] = []
     const uri = monaco.Uri.file(filePath)
+    const uriKey = uri.toString()
+    const retainModel = (model: monaco.editor.ITextModel): void => {
+      if (retainedModel) return
+      retainedModel = model
+      retainMonacoModelRef(uriKey)
+    }
+    const releaseModel = (): void => {
+      if (releasedModel || !retainedModel) return
+      releasedModel = true
+      const currentModel = retainedModel
+      retainedModel = null
+      releaseManagedMonacoModel({
+        model: currentModel,
+        cacheKey,
+        dirty: dirtyDuringMount,
+        nonUtf8: nonUtf8Ref.current,
+        stat: loadedStat,
+        bytes: loadedBytes,
+      })
+    }
     const unsubscribePlainText = documentBridge.subscribePlainText((value) => {
       const model = modelRef.current
       if (!model || model.getValue() === value) return
@@ -176,11 +309,11 @@ export function useMonacoDocument({
           ) {
             removeCachedCodeModelEntry(cacheKey, false)
             model = cached.model
+            retainModel(model)
             monaco.editor.setModelLanguage(model, language.language)
             nonUtf8Ref.current = cached.nonUtf8
             loadedStat = stat
             loadedBytes = cached.bytes
-            ownsModel = true
           } else if (cachedCodeModels.get(cacheKey) === cached) {
             removeCachedCodeModelEntry(cacheKey, true)
           }
@@ -192,8 +325,15 @@ export function useMonacoDocument({
           const existing = monaco.editor.getModel(uri)
           if (existing && !existing.isDisposed()) {
             model = existing
+            retainModel(model)
             monaco.editor.setModelLanguage(model, language.language)
             nonUtf8Ref.current = false
+            loadedBytes = model.getValueLength()
+            loadedStat = await tryStatCodeFile(filePath)
+            if (cancelled) {
+              releaseModel()
+              return
+            }
           } else {
             const statPromise = tryStatCodeFile(filePath)
             const bytes = await readFileBytes(filePath)
@@ -209,17 +349,26 @@ export function useMonacoDocument({
             } catch {
               nonUtf8Ref.current = true
             }
-            model = monaco.editor.createModel(decodeSource(bytes), language.language, uri)
+            const raced = monaco.editor.getModel(uri)
+            if (raced && !raced.isDisposed()) {
+              model = raced
+              monaco.editor.setModelLanguage(model, language.language)
+            } else {
+              model = monaco.editor.createModel(decodeSource(bytes), language.language, uri)
+            }
+            retainModel(model)
             loadedBytes = bytes.byteLength
             loadedStat = await statPromise
             if (cancelled) {
-              if (!model.isDisposed()) model.dispose()
+              releaseModel()
               return
             }
-            ownsModel = true
           }
         }
-        if (cancelled) return
+        if (cancelled) {
+          releaseModel()
+          return
+        }
 
         modelRef.current = model
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
@@ -355,30 +504,12 @@ export function useMonacoDocument({
       disposables.forEach((disposable) => disposable.dispose())
       editor?.dispose()
       if (editorRef.current === editor) editorRef.current = null
-      if (modelRef.current?.uri.toString() === uri.toString()) {
-        const currentModel = modelRef.current
-        if (ownsModel && !currentModel.isDisposed()) {
-          if (
-            !dirtyDuringMount
-            && !nonUtf8Ref.current
-            && loadedStat
-            && loadedBytes > 0
-            && loadedBytes <= MAX_CACHED_MODEL_BYTES
-          ) {
-            storeCachedCodeModel(cacheKey, {
-              model: currentModel,
-              size: loadedStat.size,
-              modifiedAt: loadedStat.modifiedAt,
-              bytes: loadedBytes,
-              nonUtf8: false,
-            })
-          } else {
-            currentModel.dispose()
-          }
-        }
+      releaseModel()
+      if (modelRef.current?.uri.toString() === uriKey) {
         modelRef.current = null
       }
       decorationsRef.current = null
+      notifyCodeEditorUnmounted()
     }
   }, [filePath, language])
 }

@@ -118,7 +118,7 @@ pub async fn agents_chat(
         .unwrap_or(&agent.id)
         .trim();
     if let Err(error) = validate_conversation_id(conversation_id) {
-        state.agent_runtime.finish_run(&run_id);
+        state.agent_runtime.finish_run(&run_id).await;
         return Err(error);
     }
     let result = run_agent_chat(
@@ -141,12 +141,20 @@ pub async fn agents_chat(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            let _ = state.agent_runtime.emit_cancelled(&window, &run_id);
-        } else {
-            let _ = state.agent_runtime.emit_error(&window, &run_id, error);
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+                log::warn!(
+                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    emit_error.message
+                );
+            }
+        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+            log::warn!(
+                "Failed to emit error event for run {run_id}: {}",
+                emit_error.message
+            );
         }
     }
-    state.agent_runtime.finish_run(&run_id);
+    state.agent_runtime.finish_run(&run_id).await;
     result
 }
 
@@ -176,12 +184,20 @@ pub async fn agents_run_task(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            let _ = state.agent_runtime.emit_cancelled(&window, &run_id);
-        } else {
-            let _ = state.agent_runtime.emit_error(&window, &run_id, error);
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+                log::warn!(
+                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    emit_error.message
+                );
+            }
+        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+            log::warn!(
+                "Failed to emit error event for run {run_id}: {}",
+                emit_error.message
+            );
         }
     }
-    state.agent_runtime.finish_run(&run_id);
+    state.agent_runtime.finish_run(&run_id).await;
     result
 }
 

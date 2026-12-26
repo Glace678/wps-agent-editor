@@ -11,7 +11,7 @@ import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.stor
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
-import { configureFortuneRendering } from '../utils/fortune-rendering'
+import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
@@ -393,6 +393,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // fontLibraryReady gates the shell render: when fonts settle AFTER the
     // file parse, an effect keyed on sheets alone runs once against a null
     // shell and never re-attaches.
+  }, [sheets, fontLibraryReady])
+
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) return
+    return registerExcelRenderingShell(shell)
   }, [sheets, fontLibraryReady])
 
   useEffect(() => {
