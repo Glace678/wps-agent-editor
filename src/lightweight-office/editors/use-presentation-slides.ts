@@ -12,8 +12,38 @@ import {
   type PresentationTransition,
 } from './presentation-animation'
 
-type LoadError = 'legacy' | 'document' | null
+export type PresentationLoadError =
+  | 'dependency-missing'
+  | 'timeout'
+  | 'file-too-large'
+  | 'conversion-failed'
+  | 'document'
+  | null
 type SlideDirection = 'next' | 'previous'
+
+const LEGACY_PRESENTATION_EXTENSIONS = new Set(['ppt', 'odp'])
+const CONVERTER_LOAD_ERRORS = new Set<Exclude<PresentationLoadError, 'document' | null>>([
+  'dependency-missing',
+  'timeout',
+  'file-too-large',
+  'conversion-failed',
+])
+
+function classifyPresentationLoadError(
+  filePath: string,
+  code: string,
+): Exclude<PresentationLoadError, null> {
+  if (
+    LEGACY_PRESENTATION_EXTENSIONS.has(getExtension(filePath))
+    && CONVERTER_LOAD_ERRORS.has(code as Exclude<PresentationLoadError, 'document' | null>)
+  ) {
+    return code as Exclude<PresentationLoadError, 'document' | null>
+  }
+  if (code === 'file-too-large' || code === 'timeout') {
+    return code
+  }
+  return 'document'
+}
 
 interface SlideDocument {
   file: PresentationFileSession
@@ -39,7 +69,7 @@ export function usePresentationSlides({
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<LoadError>(null)
+  const [loadError, setLoadError] = useState<PresentationLoadError>(null)
   const [slideCount, setSlideCount] = useState(0)
   const [currentSlide, setCurrentSlide] = useState(0)
   const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO)
@@ -269,12 +299,7 @@ export function usePresentationSlides({
         const appError = AppError.from(error)
         console.error('[PresentationViewer] Unable to open presentation:', appError.code, appError.message)
         documentBridge.clear()
-        setLoadError(
-          ['ppt', 'odp'].includes(getExtension(filePath))
-            && appError.code === 'dependency-missing'
-            ? 'legacy'
-            : 'document',
-        )
+        setLoadError(classifyPresentationLoadError(filePath, appError.code))
         setLoading(false)
       }
     })()

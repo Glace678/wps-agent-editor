@@ -16,24 +16,23 @@ pub fn select_folder(app: &AppHandle) -> AppResult<Option<PathBuf>> {
         .transpose()
 }
 
+const PRESENTATION_EXTENSIONS: &[&str] = &["pptx", "ppt", "odp"];
+const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
+    "docx", "doc", "xlsx", "xls", "csv", "pptx", "ppt", "odp", "pdf", "odt", "ods", "txt", "md",
+    "markdown", "json", "log", "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "ico", "tif",
+    "tiff", "c", "cpp", "h", "rs", "go", "java", "kt", "py", "js", "jsx", "ts", "tsx", "html",
+    "css", "xml", "yaml", "yml", "toml", "sh", "ps1", "bat",
+];
+
 pub fn select_file(app: &AppHandle, kind: FileDialogKind) -> AppResult<Option<PathBuf>> {
     let dialog = app.dialog().file().set_title("Open file");
     let dialog = match kind {
         FileDialogKind::Text => {
             dialog.add_filter("Text", &["txt", "md", "markdown", "json", "log"])
         }
-        FileDialogKind::Presentation => dialog.add_filter("Presentations", &["pptx", "ppt"]),
+        FileDialogKind::Presentation => dialog.add_filter("Presentations", PRESENTATION_EXTENSIONS),
         FileDialogKind::All => dialog
-            .add_filter(
-                "Supported files",
-                &[
-                    "docx", "doc", "xlsx", "xls", "csv", "pptx", "ppt", "pdf", "odt", "ods", "txt",
-                    "md", "markdown", "json", "log", "png", "jpg", "jpeg", "gif", "bmp", "webp",
-                    "heic", "ico", "tif", "tiff", "c", "cpp", "h", "rs", "go", "java", "kt", "py",
-                    "js", "jsx", "ts", "tsx", "html", "css", "xml", "yaml", "yml", "toml", "sh",
-                    "ps1", "bat",
-                ],
-            )
+            .add_filter("Supported files", SUPPORTED_FILE_EXTENSIONS)
             .add_filter("All files", &["*"]),
     };
     dialog
@@ -85,4 +84,15 @@ fn file_path_to_path(path: FilePath) -> AppResult<PathBuf> {
             format!("The selected path is not local: {error}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_file_filters_include_odp() {
+        assert!(PRESENTATION_EXTENSIONS.contains(&"odp"));
+        assert!(SUPPORTED_FILE_EXTENSIONS.contains(&"odp"));
+    }
 }

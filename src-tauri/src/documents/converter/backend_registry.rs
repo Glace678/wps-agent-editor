@@ -18,21 +18,42 @@ pub(super) fn invalidate_backend_cache() {
     backend_cache().lock().clear();
 }
 
+pub(super) fn invalidate_backend_cache_for(kind: DocumentKind) {
+    backend_cache().lock().remove(&kind);
+}
+
 pub(super) fn discover_backends(kind: DocumentKind) -> Vec<ConverterBackend> {
+    discover_backends_in_cache(backend_cache(), kind, discover_backends_uncached)
+}
+
+fn discover_backends_in_cache<F>(
+    cache: &parking_lot::Mutex<HashMap<DocumentKind, CachedBackends>>,
+    kind: DocumentKind,
+    discover: F,
+) -> Vec<ConverterBackend>
+where
+    F: FnOnce(DocumentKind) -> Vec<ConverterBackend>,
+{
     let now = std::time::Instant::now();
-    if let Some(cached) = backend_cache().lock().get(&kind) {
-        if now.duration_since(cached.discovered_at) < BACKEND_DISCOVERY_TTL {
+    if let Some(cached) = cache.lock().get(&kind) {
+        if now.duration_since(cached.discovered_at) < BACKEND_DISCOVERY_TTL
+            && !cached.backends.is_empty()
+        {
             return cached.backends.clone();
         }
     }
-    let backends = discover_backends_uncached(kind);
-    backend_cache().lock().insert(
-        kind,
-        CachedBackends {
-            discovered_at: now,
-            backends: backends.clone(),
-        },
-    );
+    let backends = discover(kind);
+    if backends.is_empty() {
+        cache.lock().remove(&kind);
+    } else {
+        cache.lock().insert(
+            kind,
+            CachedBackends {
+                discovered_at: now,
+                backends: backends.clone(),
+            },
+        );
+    }
     backends
 }
 
@@ -327,4 +348,94 @@ pub(super) async fn file_product_version(powershell: &Path, path: &Path) -> Opti
         "(Get-Item -LiteralPath $env:WAE_VERSION_PROBE_PATH).VersionInfo.ProductVersion",
     ]);
     read_command_version(command).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn discover_backends_does_not_cache_empty_results() {
+        let cache = parking_lot::Mutex::new(HashMap::new());
+        let calls = AtomicUsize::new(0);
+
+        let first = discover_backends_in_cache(&cache, DocumentKind::Word, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        });
+        assert!(first.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache.lock().get(&DocumentKind::Word).is_none());
+
+        let expected_path = PathBuf::from("/fake/soffice");
+        let second = discover_backends_in_cache(&cache, DocumentKind::Word, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![ConverterBackend::LibreOffice {
+                executable: expected_path.clone(),
+            }]
+        });
+        assert_eq!(second.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(cache.lock().get(&DocumentKind::Word).is_some());
+
+        // Subsequent lookup within TTL hits the non-empty cache without re-probing.
+        let third = discover_backends_in_cache(&cache, DocumentKind::Word, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        });
+        assert_eq!(third.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_office_converters_reports_unavailable_when_version_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathGuard(Option<OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                if let Some(previous) = self.0.take() {
+                    std::env::set_var("PATH", previous);
+                } else {
+                    std::env::remove_var("PATH");
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let soffice = dir.path().join("soffice");
+        std::fs::write(&soffice, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&soffice, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let previous_path = std::env::var_os("PATH");
+        let _guard = PathGuard(previous_path.clone());
+        let mut new_path = OsString::from(dir.path().as_os_str());
+        if let Some(prev) = previous_path {
+            new_path.push(":");
+            new_path.push(prev);
+        }
+        std::env::set_var("PATH", &new_path);
+
+        let statuses = probe_office_converters().await;
+        let libreoffice = statuses
+            .iter()
+            .find(|status| status.id == "libreoffice")
+            .expect("libreoffice status");
+        assert!(libreoffice.path.is_some());
+        assert!(libreoffice.version.is_none());
+        assert!(!libreoffice.available);
+
+        std::fs::write(&soffice, "#!/bin/sh\necho 'LibreOffice 24.8.0'\n").unwrap();
+        std::fs::set_permissions(&soffice, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let statuses = probe_office_converters().await;
+        let libreoffice = statuses
+            .iter()
+            .find(|status| status.id == "libreoffice")
+            .expect("libreoffice status");
+        assert!(libreoffice.available);
+        assert_eq!(libreoffice.version.as_deref(), Some("LibreOffice 24.8.0"));
+    }
 }

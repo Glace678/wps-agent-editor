@@ -1,5 +1,9 @@
 use super::*;
 
+use std::future::Future;
+
+const MAX_TOTAL_CONVERSION_TIMEOUT: Duration = Duration::from_secs(270);
+
 pub(super) async fn convert(
     source: &Path,
     target: ConversionTarget,
@@ -11,11 +15,36 @@ pub(super) async fn convert(
         return Err(dependency_missing_error(&source_extension, target));
     }
 
-    let deadline = Instant::now() + CONVERSION_TIMEOUT;
+    convert_with_backends(
+        source,
+        &source_extension,
+        target,
+        &backends,
+        CONVERSION_TIMEOUT,
+        MAX_TOTAL_CONVERSION_TIMEOUT,
+        convert_with_backend,
+    )
+    .await
+}
+
+async fn convert_with_backends<'a, F, Fut>(
+    source: &'a Path,
+    source_extension: &str,
+    target: ConversionTarget,
+    backends: &'a [ConverterBackend],
+    per_backend_timeout: Duration,
+    total_timeout: Duration,
+    mut run_backend: F,
+) -> AppResult<ConvertedDocument>
+where
+    F: FnMut(&'a Path, ConversionTarget, &'a ConverterBackend, Duration) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, Value>> + 'a,
+{
+    let total_deadline = Instant::now() + total_timeout;
     let mut attempts = Vec::new();
     for backend in backends {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let total_remaining = total_deadline.saturating_duration_since(Instant::now());
+        if total_remaining.is_zero() {
             attempts.push(json!({
                 "backend": backend.id(),
                 "code": "timeout",
@@ -23,14 +52,20 @@ pub(super) async fn convert(
             }));
             break;
         }
-        match convert_with_backend(source, target, &backend, remaining).await {
+        let backend_timeout = per_backend_timeout.min(total_remaining);
+        match run_backend(source, target, backend, backend_timeout).await {
             Ok(data) => {
                 return Ok(ConvertedDocument {
                     data,
                     converter: backend.wire_id(target.kind),
                 })
             }
-            Err(error) => attempts.push(error),
+            Err(error) => {
+                if error["code"] == "conversion-start-failed" {
+                    invalidate_backend_cache_for(target.kind);
+                }
+                attempts.push(error);
+            }
         }
     }
 
@@ -59,7 +94,8 @@ pub(super) async fn convert(
         "sourceFormat": source_extension,
         "targetFormat": target.extension,
         "attempts": attempts,
-        "timeLimitSeconds": CONVERSION_TIMEOUT.as_secs(),
+        "timeLimitSeconds": per_backend_timeout.as_secs(),
+        "totalTimeLimitSeconds": total_timeout.as_secs(),
         "outputLimitBytes": MAX_DOCUMENT_INPUT_BYTES,
     })))
 }
@@ -323,4 +359,103 @@ pub(super) fn dependency_missing_error(
         "inputLimitBytes": MAX_DOCUMENT_INPUT_BYTES,
         "outputLimitBytes": MAX_DOCUMENT_INPUT_BYTES,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn fallback_backend_is_invoked_after_first_backend_times_out() {
+        let backends = vec![
+            ConverterBackend::LibreOffice {
+                executable: PathBuf::from("/fake/primary"),
+            },
+            ConverterBackend::LibreOffice {
+                executable: PathBuf::from("/fake/fallback"),
+            },
+        ];
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let invocations_ref = Arc::clone(&invocations);
+
+        let converted = convert_with_backends(
+            Path::new("legacy.doc"),
+            "doc",
+            DOCX_TARGET,
+            &backends,
+            Duration::from_millis(80),
+            Duration::from_millis(400),
+            move |_src, _target, backend, timeout| {
+                let invocations = Arc::clone(&invocations_ref);
+                async move {
+                    let index = invocations.fetch_add(1, Ordering::SeqCst);
+                    if index == 0 {
+                        // Simulate the primary backend hanging for its full per-backend budget.
+                        tokio::time::sleep(timeout + Duration::from_millis(10)).await;
+                        Err(attempt_error(
+                            backend.id(),
+                            "timeout",
+                            "Converter exceeded the remaining time limit",
+                            None,
+                            None,
+                        ))
+                    } else {
+                        assert!(
+                            timeout >= Duration::from_millis(40),
+                            "fallback backend should receive its own budget, got {timeout:?}"
+                        );
+                        Ok(b"PK\x03\x04fallback-docx".to_vec())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("fallback backend should succeed after primary times out");
+
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        assert_eq!(converted.data, b"PK\x03\x04fallback-docx");
+    }
+
+    #[tokio::test]
+    async fn total_timeout_ceiling_bounds_multi_backend_conversion() {
+        let backends = vec![
+            ConverterBackend::LibreOffice {
+                executable: PathBuf::from("/fake/primary"),
+            },
+            ConverterBackend::LibreOffice {
+                executable: PathBuf::from("/fake/fallback"),
+            },
+        ];
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let invocations_ref = Arc::clone(&invocations);
+
+        let error = convert_with_backends(
+            Path::new("legacy.doc"),
+            "doc",
+            DOCX_TARGET,
+            &backends,
+            Duration::from_millis(80),
+            Duration::from_millis(60),
+            move |_src, _target, backend, timeout| {
+                let invocations = Arc::clone(&invocations_ref);
+                async move {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(timeout + Duration::from_millis(15)).await;
+                    Err(attempt_error(
+                        backend.id(),
+                        "timeout",
+                        "Converter exceeded the remaining time limit",
+                        None,
+                        None,
+                    ))
+                }
+            },
+        )
+        .await
+        .expect_err("total ceiling should stop further fallback attempts");
+
+        assert_eq!(error.code, codes::TIMEOUT);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
 }
