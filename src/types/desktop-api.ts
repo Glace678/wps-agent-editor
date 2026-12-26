@@ -118,6 +118,7 @@ export interface FileSessionState {
 
 export type FileOperationErrorCode =
   | 'failed'
+  | 'file-open'
   | 'invalid-name'
   | 'name-exists'
   | 'not-found'

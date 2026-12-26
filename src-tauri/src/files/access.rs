@@ -392,6 +392,22 @@ impl AccessRegistry {
         Ok(current)
     }
 
+    /// Returns `true` when another window owner currently holds a live
+    /// `GrantSource::CurrentDocument` grant for the normalized canonical path key.
+    pub fn is_open_in_other_window(&self, owner: &str, path: &Path) -> AppResult<bool> {
+        validate_owner(owner)?;
+        let canonical = normalize_requested(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = path_key(&canonical);
+        let now = Instant::now();
+        let state = self.state.read().map_err(lock_error)?;
+        Ok(state.grants.values().any(|grant| {
+            grant.owner != owner
+                && grant.source == GrantSource::CurrentDocument
+                && grant.path_key == key
+                && !grant.expires_at.is_some_and(|deadline| now >= deadline)
+        }))
+    }
+
     pub fn revoke(&self, owner: &str, grant_id: &str) {
         if let Ok(mut state) = self.state.write() {
             if state
@@ -1107,6 +1123,70 @@ mod tests {
         assert_eq!(error.code, "access-denied");
 
         remove_directory_link(&selected);
+    }
+
+    #[test]
+    fn is_open_in_other_window_checks_only_live_current_document_grants_of_other_owners() {
+        let temp = temp_dir();
+        let subdir = temp.path().join("nested");
+        std::fs::create_dir(&subdir).unwrap();
+        let file = subdir.join("shared.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let unnormalized = subdir.join("..").join("nested").join("shared.txt");
+        let access = AccessRegistry::default();
+
+        // No grants at all -> false.
+        assert!(!access.is_open_in_other_window("window-a", &file).unwrap());
+
+        // Same owner holding CurrentDocument -> false.
+        let own_grant = access
+            .grant_existing("window-a", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert!(!access.is_open_in_other_window("window-a", &file).unwrap());
+
+        // Other owner holding only non-CurrentDocument grants -> false.
+        access
+            .grant_existing("window-b", &file, false, GrantSource::Recent)
+            .unwrap();
+        access
+            .grant_existing("window-b", &file, true, GrantSource::Dialog)
+            .unwrap();
+        access
+            .grant_existing("window-b", &file, false, GrantSource::Attachment)
+            .unwrap();
+        assert!(!access.is_open_in_other_window("window-a", &file).unwrap());
+
+        // Other owner holding an expired CurrentDocument grant -> false.
+        access
+            .grant_existing_with_expiry(
+                "window-c",
+                &file,
+                true,
+                GrantSource::CurrentDocument,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        assert!(!access.is_open_in_other_window("window-a", &file).unwrap());
+
+        // Other owner holding an active CurrentDocument grant -> true (even via non-canonical path).
+        let other_grant = access
+            .grant_existing("window-b", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert!(access.is_open_in_other_window("window-a", &file).unwrap());
+        assert!(access
+            .is_open_in_other_window("window-a", &unnormalized)
+            .unwrap());
+        // Window B still sees Window A's active CurrentDocument grant.
+        assert!(access.is_open_in_other_window("window-b", &file).unwrap());
+
+        // Once Window B revokes its CurrentDocument grant, Window A is no longer blocked.
+        access.revoke("window-b", &other_grant.grant_id);
+        assert!(!access.is_open_in_other_window("window-a", &file).unwrap());
+
+        // Window B is still blocked until Window A also revokes its grant.
+        assert!(access.is_open_in_other_window("window-b", &file).unwrap());
+        access.revoke("window-a", &own_grant.grant_id);
+        assert!(!access.is_open_in_other_window("window-b", &file).unwrap());
     }
 
     #[cfg(unix)]

@@ -12,11 +12,9 @@ import { Check, Clock } from 'lucide-react'
 import { cn, formatDate } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useFileStore } from '@/stores/file.store'
-import { useEditorStore } from '@/stores/editor.store'
-import { useFileSessionStore } from '@/stores/file-session.store'
-import { isSamePath } from '@/lib/path'
 import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
+import { isOpenInEditor, resolveFileMutationErrorKey } from './file-mutation-guard'
 import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
 import {
   ConfirmDialog,
@@ -146,12 +144,6 @@ interface MenuState {
   file: RecentFile
 }
 
-function isOpenInEditor(path: string): boolean {
-  const current = useEditorStore.getState().currentFile
-  return Boolean(current && isSamePath(current, path))
-    || useFileSessionStore.getState().openFiles.some((open) => isSamePath(open, path))
-}
-
 export const RecentFiles = memo(function RecentFiles({
   files: filesProp,
   onOpen,
@@ -217,20 +209,16 @@ export const RecentFiles = memo(function RecentFiles({
     setDialog({ kind: 'message', title: t('recentFiles.noticeTitle'), message })
   }, [t])
 
-  const renameErrorMessage = useCallback((errorCode?: string) => {
-    switch (errorCode) {
-      case 'name-exists': return t('recentFiles.errorNameExists')
-      case 'invalid-name': return t('recentFiles.errorInvalidName')
-      case 'not-found': return t('recentFiles.errorNotFound')
-      default: return t('recentFiles.errorOperationFailed')
-    }
-  }, [t])
+  const renameErrorMessage = useCallback((errorCode?: string) => (
+    t(resolveFileMutationErrorKey(errorCode))
+  ), [t])
 
   // 将桌面 API 的 rejection 映射为可见错误文案。
   const mapActionError = useCallback((error: unknown): string => {
     const code = typeof error === 'object' && error !== null && 'code' in error
       ? String((error as { code: unknown }).code)
       : ''
+    if (code === 'file-open') return t('recentFiles.errorFileOpen')
     if (code === 'not-found') return t('recentFiles.errorNotFound')
     if (code === 'access-denied' || code === 'permission-denied') return t('recentFiles.errorOperationFailed')
     return t('recentFiles.errorOperationFailed')
@@ -342,7 +330,7 @@ export const RecentFiles = memo(function RecentFiles({
       setDialog({
         kind: 'message',
         title: t('recentFiles.deleteTitle'),
-        message: t('recentFiles.errorOperationFailed'),
+        message: t(resolveFileMutationErrorKey(result.errorCode)),
       })
       return
     }
