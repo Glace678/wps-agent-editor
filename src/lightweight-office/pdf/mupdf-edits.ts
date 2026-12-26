@@ -1,11 +1,79 @@
-import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord } from './mupdf-protocol'
 import { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
-import { destroyObject } from './worker/handles'
+import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeRect } from './mupdf-geometry'
+import { denormalizeRect, normalizeRect } from './mupdf-geometry'
 import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
 import { applyTextAppearance } from './mupdf-appearance'
+
+function readPageRotation(page: InstanceType<typeof mupdf.PDFPage>): PdfRotation {
+  return withPdfHandles((own) => {
+    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
+    if (!rotateObj.isNumber()) return 0
+    const normalized = ((Math.trunc(rotateObj.asNumber()) % 360) + 360) % 360
+    return normalized === 90 || normalized === 180 || normalized === 270 ? normalized : 0
+  })
+}
+
+function rotateStampImage(
+  image: InstanceType<typeof mupdf.Image>,
+  cwDegrees: PdfRotation,
+): InstanceType<typeof mupdf.Image> {
+  if (cwDegrees === 0) return image
+  const srcRaw = image.toPixmap()
+  let src: InstanceType<typeof mupdf.Pixmap> = srcRaw
+  let colorSpace: InstanceType<typeof mupdf.ColorSpace> | null = null
+  let dst: InstanceType<typeof mupdf.Pixmap> | null = null
+  try {
+    const hasAlpha = srcRaw.getAlpha() !== 0
+    colorSpace = srcRaw.getColorSpace()
+    if (!colorSpace?.isRGB()) {
+      src = srcRaw.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, hasAlpha)
+    }
+    const width = src.getWidth()
+    const height = src.getHeight()
+    const dstWidth = cwDegrees === 90 || cwDegrees === 270 ? height : width
+    const dstHeight = cwDegrees === 90 || cwDegrees === 270 ? width : height
+    if (dstWidth <= 0 || dstHeight <= 0 || dstWidth * dstHeight > MAX_IMAGE_PIXELS) {
+      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+    }
+    const channels = src.getNumberOfComponents()
+    dst = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, dstWidth, dstHeight], src.getAlpha() !== 0)
+    const srcPixels = src.getPixels()
+    const dstPixels = dst.getPixels()
+    const srcStride = src.getStride()
+    const dstStride = dst.getStride()
+    for (let y = 0; y < height; y += 1) {
+      const srcRow = y * srcStride
+      for (let x = 0; x < width; x += 1) {
+        let dx: number
+        let dy: number
+        if (cwDegrees === 90) {
+          dx = height - 1 - y
+          dy = x
+        } else if (cwDegrees === 180) {
+          dx = width - 1 - x
+          dy = height - 1 - y
+        } else {
+          dx = y
+          dy = width - 1 - x
+        }
+        const si = srcRow + x * channels
+        const di = dy * dstStride + dx * channels
+        for (let c = 0; c < channels; c += 1) {
+          dstPixels[di + c] = srcPixels[si + c]
+        }
+      }
+    }
+    return new mupdf.Image(dst)
+  } finally {
+    destroyObject(dst)
+    destroyObject(colorSpace)
+    if (src !== srcRaw) destroyObject(src)
+    destroyObject(srcRaw)
+  }
+}
 
 export function withOperation(
   state: OpenDocumentState,
@@ -40,23 +108,35 @@ export function createImageAnnotation(
   const page = state.document.loadPage(record.pageIndex)
   try {
     const image = new mupdf.Image(imageData)
+    let stampImage: InstanceType<typeof mupdf.Image> = image
     try {
       if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
         throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
       }
+      const pageRotation = readPageRotation(page)
+      const counterRotate = ((360 - pageRotation) % 360) as PdfRotation
+      if (counterRotate !== 0) {
+        stampImage = rotateStampImage(image, counterRotate)
+      }
       const annotation = page.createAnnotation('Stamp')
       try {
+        const pdfRect = denormalizeRect(page, record.rect)
+        const storedRecord: PdfImageAnnotationRecord = {
+          ...record,
+          rect: normalizeRect(page, pdfRect),
+        }
         annotation.setName(`WAE:${record.id}`)
-        annotation.setRect(denormalizeRect(page, record.rect))
-        annotation.setStampImage(image)
+        annotation.setRect(pdfRect)
+        annotation.setStampImage(stampImage)
         annotation.setFlags(annotation.getFlags() | mupdf.PDFAnnotation.IS_PRINT)
         annotation.setModificationDate(new Date())
         annotation.update()
-        writeMetadata(state, annotation, record)
+        writeMetadata(state, annotation, storedRecord)
       } finally {
         destroyObject(annotation)
       }
     } finally {
+      if (stampImage !== image) destroyObject(stampImage)
       destroyObject(image)
     }
   } finally {
@@ -74,10 +154,15 @@ export function updateAnnotationGeometry(
     if (record.type === 'text') {
       applyTextAppearance(state, located.page, located.annotation, record)
     } else {
-      located.annotation.setRect(denormalizeRect(located.page, record.rect))
+      const pdfRect = denormalizeRect(located.page, record.rect)
+      const storedRecord: PdfImageAnnotationRecord = {
+        ...record,
+        rect: normalizeRect(located.page, pdfRect),
+      }
+      located.annotation.setRect(pdfRect)
       located.annotation.setModificationDate(new Date())
       located.annotation.update()
-      writeMetadata(state, located.annotation, record)
+      writeMetadata(state, located.annotation, storedRecord)
     }
   } finally {
     destroyObject(located.annotation)

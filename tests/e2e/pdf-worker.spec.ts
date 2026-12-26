@@ -1546,3 +1546,448 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
 })
+
+function buildRotatedPdfBase64(rotate: number): string {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Rotate ${rotate} /Resources << >> >>`,
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const bytes = new TextEncoder().encode(pdf)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+test('MuPDF worker preserves upright stamp orientation, transparency, and clamped WAE.Payload across page /Rotate values', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const rotations = [0, 90, 180, 270, -90, 450]
+  const fixtures = Object.fromEntries(rotations.map((rot) => [String(rot), buildRotatedPdfBase64(rot)]))
+
+  const results = await page.evaluate(async ({ clientUrl, mupdfUrl, fixtures, rotations }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build an 80x40 4-quadrant RGBA PNG (TL=RED, TR=GREEN, BL=BLUE, BR=YELLOW) with transparent center.
+    const canvas = document.createElement('canvas')
+    canvas.width = 80
+    canvas.height = 40
+    const ctx = canvas.getContext('2d')!
+    ctx.fillStyle = '#ff0000'
+    ctx.fillRect(0, 0, 40, 20)
+    ctx.fillStyle = '#00ff00'
+    ctx.fillRect(40, 0, 40, 20)
+    ctx.fillStyle = '#0000ff'
+    ctx.fillRect(0, 20, 40, 20)
+    ctx.fillStyle = '#ffff00'
+    ctx.fillRect(40, 20, 40, 20)
+    ctx.clearRect(36, 16, 8, 8)
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('toBlob failed'))), 'image/png')
+    })
+    const pngBuffer = await pngBlob.arrayBuffer()
+
+    const classify = (r: number, g: number, b: number) => {
+      if (r > 200 && g < 50 && b < 50) return 'RED'
+      if (r < 50 && g > 200 && b < 50) return 'GREEN'
+      if (r < 50 && g < 50 && b > 200) return 'BLUE'
+      if (r > 200 && g > 200 && b < 50) return 'YELLOW'
+      return `(${r},${g},${b})`
+    }
+
+    const samplePixmap = (pixmap: InstanceType<typeof mupdf.Pixmap>, rx0: number, ry0: number, rx1: number, ry1: number) => {
+      const pixels = pixmap.getPixels()
+      const stride = pixmap.getStride()
+      const n = pixmap.getNumberOfComponents()
+      const pick = (fx: number, fy: number) => {
+        const x = Math.round(rx0 + (rx1 - rx0) * fx)
+        const y = Math.round(ry0 + (ry1 - ry0) * fy)
+        const offset = y * stride + x * n
+        return classify(pixels[offset], pixels[offset + 1], pixels[offset + 2])
+      }
+      const cx = Math.round((rx0 + rx1) / 2)
+      const cy = Math.round((ry0 + ry1) / 2)
+      const centerAlpha = n === 4 ? pixels[cy * stride + cx * n + 3] : -1
+      return {
+        TL: pick(0.25, 0.25),
+        TR: pick(0.75, 0.25),
+        BL: pick(0.25, 0.75),
+        BR: pick(0.75, 0.75),
+        centerAlpha,
+      }
+    }
+
+    const out: Array<{
+      rotate: number
+      pageQuadrants: { TL: string; TR: string; BL: string; BR: string; centerAlpha: number }
+      annotQuadrants: { TL: string; TR: string; BL: string; BR: string; centerAlpha: number }
+      aspectRatio: number
+      updatedPayloadRect: { x: number; y: number; width: number; height: number }
+      createdClampedPayloadRect: { x: number; y: number; width: number; height: number }
+    }> = []
+
+    for (const rot of rotations) {
+      const source = Uint8Array.from(atob(fixtures[String(rot)]), (c) => c.charCodeAt(0)).buffer
+      const client = new MuPdfWorkerClient(`stamp-rot-${rot}-${crypto.randomUUID()}`)
+      try {
+        const opened = await client.open(source)
+        const pageInfo = opened.pages[0]
+        const rect = {
+          x: 0.15,
+          y: 0.2,
+          width: 160 / pageInfo.width,
+          height: 80 / pageInfo.height,
+        }
+        const record = {
+          id: crypto.randomUUID(),
+          type: 'image' as const,
+          pageIndex: 0,
+          rect,
+          mimeType: 'image/png' as const,
+        }
+        await client.createImage(record, pngBuffer.slice(0))
+        const saved = await client.save()
+
+        // Inspect saved PDF directly via MuPDF (page render + annotation preview + aspect ratio).
+        const savedBytes = new Uint8Array(saved.data)
+        const doc = new mupdf.PDFDocument(savedBytes)
+        const mupdfPage = doc.loadPage(0)
+        const bounds = mupdfPage.getBounds('CropBox')
+        const pageW = bounds[2] - bounds[0]
+        const pageH = bounds[3] - bounds[1]
+        const renderPm = mupdfPage.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true)
+        const annots = mupdfPage.getAnnotations()
+        const annotRect = annots[0].getRect()
+        const annotPm = annots[0].toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, true)
+        const pageQuadrants = samplePixmap(renderPm, annotRect[0], annotRect[1], annotRect[2], annotRect[3])
+        const annotQuadrants = samplePixmap(annotPm, 0, 0, annotPm.getWidth() - 1, annotPm.getHeight() - 1)
+        const aspectRatio = (annotRect[2] - annotRect[0]) / (annotRect[3] - annotRect[1])
+        renderPm.destroy()
+        annotPm.destroy()
+        annots.forEach((a) => a.destroy())
+        mupdfPage.destroy()
+        doc.destroy()
+
+        // Verify out-of-bounds updateGeometry & createImage clamp WAE.Payload.
+        await client.updateGeometry({
+          ...record,
+          rect: { x: 0.95, y: 0.95, width: 0.2, height: 0.2 },
+        })
+        const clampedId = crypto.randomUUID()
+        await client.createImage({
+          id: clampedId,
+          type: 'image',
+          pageIndex: 0,
+          rect: { x: -0.1, y: 0.95, width: 0.2, height: 0.2 },
+          mimeType: 'image/png',
+        }, pngBuffer.slice(0))
+        const savedClamped = await client.save()
+        const docClamped = new mupdf.PDFDocument(new Uint8Array(savedClamped.data))
+        const pageClamped = docClamped.loadPage(0)
+        const clampedAnnots = pageClamped.getAnnotations()
+        const payloads = new Map<string, { x: number; y: number; width: number; height: number }>()
+        for (const a of clampedAnnots) {
+          const wae = a.getObject().get('WAE')
+          const rawPayload = JSON.parse(wae.get('Payload').asString()) as {
+            id: string
+            rect: { x: number; y: number; width: number; height: number }
+          }
+          payloads.set(rawPayload.id, rawPayload.rect)
+          wae.destroy()
+          a.destroy()
+        }
+        pageClamped.destroy()
+        docClamped.destroy()
+
+        // Confirm page dimensions were valid.
+        if (pageW <= 0 || pageH <= 0) throw new Error('Invalid page bounds')
+
+        out.push({
+          rotate: rot,
+          pageQuadrants,
+          annotQuadrants,
+          aspectRatio,
+          updatedPayloadRect: payloads.get(record.id)!,
+          createdClampedPayloadRect: payloads.get(clampedId)!,
+        })
+      } finally {
+        client.dispose()
+      }
+    }
+    return out
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    fixtures,
+    rotations,
+  })
+
+  for (const item of results) {
+    expect(item.pageQuadrants, `page render quadrants for /Rotate ${item.rotate}`).toMatchObject({
+      TL: 'RED',
+      TR: 'GREEN',
+      BL: 'BLUE',
+      BR: 'YELLOW',
+    })
+    expect(item.annotQuadrants, `annotation preview quadrants for /Rotate ${item.rotate}`).toMatchObject({
+      TL: 'RED',
+      TR: 'GREEN',
+      BL: 'BLUE',
+      BR: 'YELLOW',
+      centerAlpha: 0,
+    })
+    expect(item.aspectRatio).toBeCloseTo(2, 2)
+    expect(item.updatedPayloadRect.x).toBeCloseTo(0.8, 4)
+    expect(item.updatedPayloadRect.y).toBeCloseTo(0.8, 4)
+    expect(item.updatedPayloadRect.width).toBeCloseTo(0.2, 4)
+    expect(item.updatedPayloadRect.height).toBeCloseTo(0.2, 4)
+    expect(item.updatedPayloadRect.x + item.updatedPayloadRect.width).toBeLessThanOrEqual(1 + 1e-6)
+    expect(item.updatedPayloadRect.y + item.updatedPayloadRect.height).toBeLessThanOrEqual(1 + 1e-6)
+    expect(item.createdClampedPayloadRect.x).toBeCloseTo(0, 4)
+    expect(item.createdClampedPayloadRect.y).toBeCloseTo(0.8, 4)
+    expect(item.createdClampedPayloadRect.width).toBeCloseTo(0.2, 4)
+    expect(item.createdClampedPayloadRect.height).toBeCloseTo(0.2, 4)
+  }
+  expect(pageErrors).toEqual([])
+})
+
+test('preparePdfImage counter-rotates bitmaps and preserves aspect ratio across view rotations 0, 90, 180, 270', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const results = await page.evaluate(async ({
+    clientUrl,
+    importUrl,
+    headerUrl,
+    coordUrl,
+    mupdfUrl,
+    fixtures,
+  }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { preparePdfImage } = await import(importUrl) as typeof import('../../src/lightweight-office/pdf/pdf-image-import')
+    const { readImageDimensions } = await import(headerUrl) as typeof import('../../src/lightweight-office/pdf/pdf-image-header')
+    const { pdfCanonicalToViewRect, pdfViewSize } = await import(coordUrl) as typeof import('../../src/lightweight-office/pdf/pdf-coordinates')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // 120x60 (2:1) 4-quadrant PNG: TL=RED, TR=GREEN, BL=BLUE, BR=YELLOW
+    const srcCanvas = document.createElement('canvas')
+    srcCanvas.width = 120
+    srcCanvas.height = 60
+    const srcCtx = srcCanvas.getContext('2d')!
+    srcCtx.fillStyle = '#ff0000'
+    srcCtx.fillRect(0, 0, 60, 30)
+    srcCtx.fillStyle = '#00ff00'
+    srcCtx.fillRect(60, 0, 60, 30)
+    srcCtx.fillStyle = '#0000ff'
+    srcCtx.fillRect(0, 30, 60, 30)
+    srcCtx.fillStyle = '#ffff00'
+    srcCtx.fillRect(60, 30, 60, 30)
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      srcCanvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('toBlob failed'))), 'image/png')
+    })
+
+    const classify = (r: number, g: number, b: number) => {
+      if (r > 200 && g < 50 && b < 50) return 'RED'
+      if (r < 50 && g > 200 && b < 50) return 'GREEN'
+      if (r < 50 && g < 50 && b > 200) return 'BLUE'
+      if (r > 200 && g > 200 && b < 50) return 'YELLOW'
+      return `(${r},${g},${b})`
+    }
+
+    const out: Array<{
+      pageRotate: number
+      viewRotation: number
+      preparedWidth: number
+      preparedHeight: number
+      canonicalAspect: number
+      preparedAspect: number
+      viewAspect: number
+      quadrants: { TL: string; TR: string; BL: string; BR: string }
+    }> = []
+
+    for (const [pageRotateKey, fixture] of Object.entries(fixtures)) {
+      const pageRotate = Number(pageRotateKey)
+      for (const viewRotation of [0, 90, 180, 270] as const) {
+        const source = Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0)).buffer
+        const client = new MuPdfWorkerClient(`view-rot-${pageRotate}-${viewRotation}-${crypto.randomUUID()}`)
+        try {
+          const opened = await client.open(source)
+          const pageInfo = opened.pages[0]
+          const viewSize = pdfViewSize(pageInfo, viewRotation)
+          const file = new File([pngBlob], 'quadrant.png', { type: 'image/png' })
+          const prepared = await preparePdfImage(
+            file,
+            'en',
+            { pageIndex: 0, width: viewSize.width, height: viewSize.height, rotation: viewRotation },
+            () => true,
+          )
+          if (!prepared) throw new Error('preparePdfImage returned null')
+          const preparedDims = await readImageDimensions(prepared.data, prepared.record.mimeType)
+          const canonicalW = prepared.record.rect.width * pageInfo.width
+          const canonicalH = prepared.record.rect.height * pageInfo.height
+
+          await client.createImage(prepared.record, prepared.data.slice(0))
+          const saved = await client.save()
+          client.dispose()
+
+          const reopenClient = new MuPdfWorkerClient(`view-reopen-${pageRotate}-${viewRotation}-${crypto.randomUUID()}`)
+          try {
+            const reopened = await reopenClient.open(saved.data.slice(0))
+            const doc = new mupdf.PDFDocument(new Uint8Array(saved.data))
+            const mupdfPage = doc.loadPage(0)
+            const matrix = mupdf.Matrix.concat(mupdf.Matrix.rotate(viewRotation), mupdf.Matrix.scale(2, 2))
+            const renderPm = mupdfPage.toPixmap(matrix, mupdf.ColorSpace.DeviceRGB, false, true)
+            try {
+              const reopenedRect = reopened.annotations[0].rect
+              const viewRect = pdfCanonicalToViewRect(reopenedRect, viewRotation)
+              const pmW = renderPm.getWidth()
+              const pmH = renderPm.getHeight()
+              const x0 = viewRect.x * pmW
+              const y0 = viewRect.y * pmH
+              const w = viewRect.width * pmW
+              const h = viewRect.height * pmH
+              const pixels = renderPm.getPixels()
+              const stride = renderPm.getStride()
+              const n = renderPm.getNumberOfComponents()
+              const pick = (fx: number, fy: number) => {
+                const px = Math.round(x0 + w * fx)
+                const py = Math.round(y0 + h * fy)
+                const offset = py * stride + px * n
+                return classify(pixels[offset], pixels[offset + 1], pixels[offset + 2])
+              }
+              out.push({
+                pageRotate,
+                viewRotation,
+                preparedWidth: preparedDims.width,
+                preparedHeight: preparedDims.height,
+                canonicalAspect: canonicalW / canonicalH,
+                preparedAspect: preparedDims.width / preparedDims.height,
+                viewAspect: w / h,
+                quadrants: {
+                  TL: pick(0.25, 0.25),
+                  TR: pick(0.75, 0.25),
+                  BL: pick(0.25, 0.75),
+                  BR: pick(0.75, 0.75),
+                },
+              })
+            } finally {
+              renderPm.destroy()
+              mupdfPage.destroy()
+              doc.destroy()
+            }
+          } finally {
+            reopenClient.dispose()
+          }
+        } finally {
+          client.dispose()
+        }
+      }
+    }
+    return out
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    importUrl: sourceUrl('src/lightweight-office/pdf/pdf-image-import.ts'),
+    headerUrl: sourceUrl('src/lightweight-office/pdf/pdf-image-header.ts'),
+    coordUrl: sourceUrl('src/lightweight-office/pdf/pdf-coordinates.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    fixtures: {
+      '0': buildRotatedPdfBase64(0),
+      '90': buildRotatedPdfBase64(90),
+    },
+  })
+
+  for (const item of results) {
+    const swapped = item.viewRotation === 90 || item.viewRotation === 270
+    expect(item.preparedWidth).toBe(swapped ? 60 : 120)
+    expect(item.preparedHeight).toBe(swapped ? 120 : 60)
+    expect(item.canonicalAspect).toBeCloseTo(item.preparedAspect, 2)
+    expect(item.viewAspect).toBeCloseTo(2, 1)
+    expect(item.quadrants, `page /Rotate ${item.pageRotate} + view ${item.viewRotation}`).toEqual({
+      TL: 'RED',
+      TR: 'GREEN',
+      BL: 'BLUE',
+      BR: 'YELLOW',
+    })
+  }
+  expect(pageErrors).toEqual([])
+})
