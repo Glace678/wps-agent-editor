@@ -12,13 +12,16 @@ import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const mod = await loadVerifierEntry("export * from './src/lib/collaboration-transcript.ts'", root)
+const sessionCacheMod = await loadVerifierEntry("export * from './src/lib/agent-session-cache.ts'", root)
 const {
   buildCollaborationTranscript,
   normalizeInvocationKey,
   stripToolFences,
   stripToolFencesLive,
   isSystemLineKey,
+  summarizeCollaborationCacheUsage,
 } = mod
+const { computeSessionCacheMetrics } = sessionCacheMod
 
 const AGENTS = [
   { id: 'doubao', name: '豆包', providerId: 'custom-uuid', model: 'custom-uuid/doubao-pro', color: '#1f6bff', enabled: true },
@@ -552,6 +555,102 @@ const unitAssertions = [
   [normalizeInvocationKey('op-1') === 'op-1', 'normalizeInvocationKey preserves unprefixed operationId'],
   [normalizeInvocationKey('') === undefined && normalizeInvocationKey(undefined) === undefined, 'normalizeInvocationKey returns undefined for empty or absent input'],
 ]
+
+// ---- summarizeCollaborationCacheUsage --------------------------------------
+const makeCompleteEvent = (cacheUsage) => ({
+  type: 'agent-complete',
+  runId: 'r-cache',
+  agentId: 'claude',
+  agentName: 'Claude',
+  cacheUsage,
+})
+
+const writeHeavyWithMiss = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 5100,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 4000,
+    cacheMissTokens: 100,
+    completionTokens: 200,
+    reasoningTokens: 0,
+    totalTokens: 5300,
+    hitRate: 1000 / 5100,
+  }),
+])
+const writeHeavyWithMissRef = computeSessionCacheMetrics(1000, 4000, 100, 1)
+
+const writeHeavyZeroMiss = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 5000,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 4000,
+    cacheMissTokens: 0,
+    completionTokens: 200,
+    reasoningTokens: 0,
+    totalTokens: 5200,
+    hitRate: 0.2,
+  }),
+])
+const writeHeavyZeroMissRef = computeSessionCacheMetrics(1000, 4000, 0, 1)
+
+const zeroDenominatorSummary = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 10,
+    reasoningTokens: 0,
+    totalTokens: 10,
+    hitRate: 0,
+  }),
+])
+
+const unmeasuredOnlySummary = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: false,
+    requests: 1,
+    promptTokens: 1000,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 50,
+    reasoningTokens: 0,
+    totalTokens: 1050,
+    hitRate: 0,
+  }),
+])
+
+unitAssertions.push(
+  [
+    writeHeavyWithMiss.measured === true
+      && Math.abs(writeHeavyWithMiss.hitRate - 1000 / 5100) < 1e-12
+      && (writeHeavyWithMiss.hitRate * 100).toFixed(1) === '19.6'
+      && Math.abs(writeHeavyWithMiss.hitRate - writeHeavyWithMissRef.hitRate) < 1e-12,
+    'summarizeCollaborationCacheUsage includes cacheWriteTokens for Anthropic write-heavy turn (read=1000, write=4000, miss=100 -> 19.6%)',
+  ],
+  [
+    writeHeavyZeroMiss.measured === true
+      && Math.abs(writeHeavyZeroMiss.hitRate - 0.2) < 1e-12
+      && (writeHeavyZeroMiss.hitRate * 100).toFixed(1) === '20.0'
+      && Math.abs(writeHeavyZeroMiss.hitRate - writeHeavyZeroMissRef.hitRate) < 1e-12,
+    'summarizeCollaborationCacheUsage includes cacheWriteTokens when miss=0 (read=1000, write=4000, miss=0 -> 20.0%)',
+  ],
+  [
+    zeroDenominatorSummary.measured === true && zeroDenominatorSummary.hitRate === 0,
+    'summarizeCollaborationCacheUsage returns hitRate=0 when denominator is 0',
+  ],
+  [
+    unmeasuredOnlySummary.measured === false && unmeasuredOnlySummary.hitRate === 0 && unmeasuredOnlySummary.requests === 0,
+    'summarizeCollaborationCacheUsage ignores unmeasured agent-complete events',
+  ],
+)
 for (const [cond, description] of unitAssertions) {
   totalAssertions++
   if (!cond) fail(`unit :: ${description}`)

@@ -5,20 +5,17 @@ pub(super) fn openai_usage(value: Option<&Value>) -> AgentCacheUsage {
     let prompt_tokens = uint(value.get("prompt_tokens"))
         .or_else(|| uint(value.get("input_tokens")))
         .unwrap_or(0);
-    let cache_read_node = value
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| value.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| value.get("prompt_cache_hit_tokens"))
-        .or_else(|| value.get("cache_read_input_tokens"));
-    let cache_write_node = value
-        .pointer("/prompt_tokens_details/cache_write_tokens")
-        .or_else(|| value.get("cache_creation_input_tokens"))
-        .or_else(|| value.get("prompt_cache_creation_tokens"));
-    let cache_read_tokens = uint(cache_read_node).unwrap_or(0);
-    let cache_write_tokens = uint(cache_write_node).unwrap_or(0);
+    let cache_read = uint(value.pointer("/prompt_tokens_details/cached_tokens"))
+        .or_else(|| uint(value.pointer("/input_tokens_details/cached_tokens")))
+        .or_else(|| uint(value.get("prompt_cache_hit_tokens")))
+        .or_else(|| uint(value.get("cache_read_input_tokens")));
+    let cache_write = uint(value.pointer("/prompt_tokens_details/cache_write_tokens"))
+        .or_else(|| uint(value.get("cache_creation_input_tokens")))
+        .or_else(|| uint(value.get("prompt_cache_creation_tokens")));
     let explicit_miss = uint(value.get("prompt_cache_miss_tokens"));
-    let measured =
-        cache_read_node.is_some() || cache_write_node.is_some() || explicit_miss.is_some();
+    let measured = cache_read.is_some() || cache_write.is_some() || explicit_miss.is_some();
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
     let completion_tokens = uint(value.get("completion_tokens"))
         .or_else(|| uint(value.get("output_tokens")))
         .unwrap_or(0);
@@ -100,19 +97,22 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
 pub(super) fn anthropic_usage(value: Option<&Value>) -> AgentCacheUsage {
     let value = value.unwrap_or(&Value::Null);
     let input = uint(value.get("input_tokens")).unwrap_or(0);
-    let cache_read = uint(value.get("cache_read_input_tokens")).unwrap_or(0);
-    let cache_write = uint(value.get("cache_creation_input_tokens")).unwrap_or(0);
+    let cache_read = uint(value.get("cache_read_input_tokens"));
+    let cache_write = uint(value.get("cache_creation_input_tokens"));
     let output = uint(value.get("output_tokens")).unwrap_or(0);
-    let measured = value.get("cache_read_input_tokens").is_some()
-        || value.get("cache_creation_input_tokens").is_some();
-    let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+    let measured = cache_read.is_some() || cache_write.is_some();
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
+    let prompt = input
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
     let mut usage = AgentCacheUsage {
         measured,
         requests: 1,
         prompt_tokens: prompt,
-        cache_read_tokens: cache_read,
+        cache_read_tokens,
         cache_miss_tokens: if measured { input } else { 0 },
-        cache_write_tokens: cache_write,
+        cache_write_tokens,
         completion_tokens: output,
         // Anthropic folds thinking tokens into output_tokens with no separate
         // field in this usage shape.
@@ -127,19 +127,20 @@ pub(super) fn anthropic_usage(value: Option<&Value>) -> AgentCacheUsage {
 pub(super) fn google_usage(value: Option<&Value>) -> AgentCacheUsage {
     let value = value.unwrap_or(&Value::Null);
     let prompt = uint(value.get("promptTokenCount")).unwrap_or(0);
-    let cached = uint(value.get("cachedContentTokenCount")).unwrap_or(0);
+    let cached = uint(value.get("cachedContentTokenCount"));
     let completion = uint(value.get("candidatesTokenCount")).unwrap_or(0);
     // wps_06 F2: thinking tokens are billed but NOT included in
     // candidatesTokenCount; surface them as the reasoning sub-count.
     let reasoning = uint(value.get("thoughtsTokenCount")).unwrap_or(0);
-    let measured = value.get("cachedContentTokenCount").is_some();
+    let measured = cached.is_some();
+    let cached_tokens = cached.unwrap_or(0);
     let mut usage = AgentCacheUsage {
         measured,
         requests: 1,
         prompt_tokens: prompt,
-        cache_read_tokens: cached,
+        cache_read_tokens: cached_tokens,
         cache_miss_tokens: if measured {
-            prompt.saturating_sub(cached)
+            prompt.saturating_sub(cached_tokens)
         } else {
             0
         },
