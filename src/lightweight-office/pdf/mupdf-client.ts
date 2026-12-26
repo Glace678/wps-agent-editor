@@ -235,18 +235,37 @@ export class MuPdfWorkerClient {
     return { ...this.workerStats }
   }
 
+  private static releaseUnusedRenderResult(result: unknown): void {
+    if (!result || typeof result !== 'object') return
+    const bitmap = (result as { bitmap?: unknown }).bitmap
+    if (bitmap && typeof (bitmap as ImageBitmap).close === 'function') {
+      try {
+        ;(bitmap as ImageBitmap).close()
+      } catch {
+        // Ignore already-closed ImageBitmap instances.
+      }
+    }
+  }
+
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
     const response = event.data
     if (!isPdfWorkerResponse(response)) {
       this.handleMessageError()
       return
     }
-    if (response.documentId !== this.documentId) return
+    if (response.documentId !== this.documentId) {
+      if (response.ok) MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
+      return
+    }
     const pending = this.pending.get(response.requestId)
     const late = this.lateRequests.get(response.requestId)
-    if (!pending && !late) return
+    if (!pending && !late) {
+      if (response.ok) MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
+      return
+    }
     const type = pending?.type ?? late?.type
     if (response.ok && (!type || !validPdfResult(type, response.result))) {
+      MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
       this.handleMessageError()
       return
     }
@@ -279,6 +298,8 @@ export class MuPdfWorkerClient {
         for (const listener of this.lateMutationListeners) {
           listener({ requestId: response.requestId, type: late.type, result: response.result })
         }
+      } else if (response.ok) {
+        MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
       }
       if (recovered) for (const listener of this.recoveredListeners) listener()
       return

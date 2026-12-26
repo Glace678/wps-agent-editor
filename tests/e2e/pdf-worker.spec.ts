@@ -268,7 +268,10 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
       const savedBytes = new Uint8Array(saved.data)
       const savedHeader = new TextDecoder().decode(savedBytes.slice(0, 5))
       const reopenData = saved.data.slice(0)
-      const pngBytes = new Uint8Array(rendered.png)
+      const renderedBitmapValid = rendered.bitmap instanceof ImageBitmap
+        && rendered.bitmap.width === rendered.width
+        && rendered.bitmap.height === rendered.height
+      rendered.bitmap?.close()
 
       const rotations = [0, 90, 180, 270] as const
       const coordinateErrors = rotations.map((rotation) => {
@@ -295,7 +298,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
         return {
           pageCount: opened.pages.length,
           canAnnotate: opened.canAnnotate,
-          pngSignature: Array.from(pngBytes.slice(0, 8)),
+          renderedBitmapValid,
+          renderedWidth: rendered.width,
+          renderedHeight: rendered.height,
           insertedCount: inserted.annotations.length,
           insertDirty: inserted.dirty,
           insertCanUndo: inserted.canUndo,
@@ -330,7 +335,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
   expect(result).toMatchObject({
     pageCount: 1,
     canAnnotate: true,
-    pngSignature: [137, 80, 78, 71, 13, 10, 26, 10],
+    renderedBitmapValid: true,
+    renderedWidth: 240,
+    renderedHeight: 320,
     insertedCount: 1,
     insertDirty: true,
     insertCanUndo: true,
@@ -360,7 +367,7 @@ test('PDF editor portals its menus and persists edits through Ctrl+S', async ({ 
 
   const toolbar = page.getByTestId('pdf-toolbar')
   await expect(toolbar).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 浏览模式：透明文字层接收指针，点击页面不会新建注释
   const textLayer = page.getByTestId('pdf-text-layer-0')
@@ -811,7 +818,7 @@ test('PDF editor edits original body text in place and saves it', async ({ page 
   await page.setViewportSize({ width: 1_000, height: 800 })
   await page.goto('/?session=pdf')
 
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   const bodyLine = page.locator('[data-pdf-body-paragraph]').first()
   // 浏览模式下没有原文热区
   await expect(bodyLine).toHaveCount(0)
@@ -863,7 +870,7 @@ test('PDF body text selects the line once then allows character editing with the
   await installPdfDesktopMock(page, buildTextPdfBase64('Hello Body Text'))
   await page.setViewportSize({ width: 1_000, height: 800 })
   await page.goto('/?session=pdf')
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   await page.getByTestId('pdf-edit-mode').click()
   await page.locator('[data-pdf-body-paragraph]').first().click()
 
@@ -966,7 +973,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await page.setViewportSize({ width: 1_200, height: 900 })
   await page.goto('/?session=pdf')
   const pdfPage = page.locator('[data-page-num="1"]')
-  await expect(pdfPage.locator('img').first()).toBeVisible({ timeout: 30_000 })
+  await expect(pdfPage.locator('canvas').first()).toBeVisible({ timeout: 30_000 })
   await page.getByTestId('pdf-edit-mode').click()
   const paragraphs = page.locator('[data-pdf-body-paragraph]')
   await expect(paragraphs).toHaveCount(3)
@@ -1129,7 +1136,7 @@ for (const fontSize of [9, 2.5]) {
     await page.setViewportSize({ width: 1200, height: 900 })
     await page.goto('/?session=pdf')
     const pdfPage = page.locator('[data-page-num="1"]')
-    await expect(pdfPage.locator('img').first()).toBeVisible({ timeout: 30_000 })
+    await expect(pdfPage.locator('canvas').first()).toBeVisible({ timeout: 30_000 })
     await page.getByTestId('pdf-edit-mode').click()
     const bodyLine = page.locator('[data-pdf-body-paragraph]').first()
     await expect(bodyLine).toBeAttached()
@@ -1322,7 +1329,7 @@ test('MuPDF worker trims store during extractText, caps warm worker recycling, a
   await page.goto('/?session=pdf')
 
   // Wait for the PDF tab to finish opening and rendering so the worker is active.
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 1. Closing the last PDF tab must clear MuPdfWorkerClient.hasWarmWorker promptly.
   const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[role="tab"] button').first()
@@ -1521,7 +1528,7 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   // 2. Real PdfViewer UI rapid scroll across 50 pages: land on page 50, verify render & text layer,
   // then scroll back to page 20 and verify its text layer loads cleanly.
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   await page.evaluate(async () => {
     const scroller = document.querySelector('[data-page-num="1"]')?.closest('.overflow-auto') as HTMLElement | null
     if (!scroller) throw new Error('PDF scroller not found')
@@ -1533,13 +1540,13 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
     }
   })
 
-  await expect(page.locator('[data-page-num="50"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-page-num="50"] canvas')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-49')).toBeAttached({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-49')).toContainText('Page 50 Heading Marker')
 
   // Scroll back to an intermediate page (page 20) to verify textLayerCache is never poisoned.
   await page.locator('[data-page-num="20"]').scrollIntoViewIfNeeded()
-  await expect(page.locator('[data-page-num="20"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-page-num="20"] canvas')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-19')).toBeAttached({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-19')).toContainText('Page 20 Heading Marker')
 

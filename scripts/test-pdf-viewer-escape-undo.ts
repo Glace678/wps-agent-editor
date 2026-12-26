@@ -8,13 +8,6 @@ import type {
   PdfWorkerRequest,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 
-const VALID_PNG = Uint8Array.from([
-  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
-  0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
-  0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176,
-  0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-])
-
 const COMMITTED_ID = '11111111-1111-4111-8111-111111111111'
 const INITIAL_ANNOTATION: PdfTextAnnotationRecord = {
   id: COMMITTED_ID,
@@ -86,11 +79,12 @@ class MockPdfWorker extends EventTarget {
         }
         case 'render': {
           const w = Math.max(1, Math.round(req.targetWidth))
+          const h = Math.max(1, Math.round(w * 4 / 3))
           result = {
             pageIndex: req.pageIndex,
             width: w,
-            height: Math.max(1, Math.round(w * 4 / 3)),
-            png: VALID_PNG.buffer.slice(0),
+            height: h,
+            rgba: new ArrayBuffer(w * h * 4),
           }
           break
         }

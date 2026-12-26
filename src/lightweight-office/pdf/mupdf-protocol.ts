@@ -218,7 +218,8 @@ export interface PdfRenderResult {
   pageIndex: number
   width: number
   height: number
-  png: ArrayBuffer
+  bitmap?: ImageBitmap
+  rgba?: ArrayBuffer
 }
 
 export interface PdfSaveResult {
@@ -350,12 +351,34 @@ function hasHeader(value: unknown, bytes: readonly number[]): boolean {
   return bytes.every((byte, index) => header[index] === byte)
 }
 
+function validRenderResult(value: unknown): boolean {
+  if (
+    !record(value)
+    || !Number.isInteger(value.pageIndex)
+    || (value.pageIndex as number) < 0
+    || !Number.isInteger(value.width)
+    || (value.width as number) <= 0
+    || !Number.isInteger(value.height)
+    || (value.height as number) <= 0
+  ) {
+    return false
+  }
+  const width = value.width as number
+  const height = value.height as number
+  const hasBitmap = typeof ImageBitmap !== 'undefined'
+    && value.bitmap instanceof ImageBitmap
+    && value.bitmap.width === width
+    && value.bitmap.height === height
+  const hasRgba = value.rgba instanceof ArrayBuffer
+    && value.rgba.byteLength === width * height * 4
+  return hasBitmap || hasRgba
+}
+
 export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): boolean {
   switch (type) {
     case 'open': return openResult(value)
     case 'authenticate': return record(value) && (value.authenticated === false || (value.authenticated === true && openResult(value.document)))
-    case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
-      && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
+    case 'render': return validRenderResult(value)
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)

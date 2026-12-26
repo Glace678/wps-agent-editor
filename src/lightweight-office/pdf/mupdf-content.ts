@@ -7,15 +7,18 @@ import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentSta
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
 import { pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
 
-export function renderPage(
+export async function renderPage(
   state: OpenDocumentState,
   pageIndex: number,
   targetWidth: number,
   rotation: PdfRotation,
-): PdfRenderResult {
+): Promise<PdfRenderResult> {
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
   }
+  let width = 0
+  let height = 0
+  let rgba: ArrayBuffer
   const page = state.document.loadPage(pageIndex)
   try {
     const bounds = pageBounds(page)
@@ -29,8 +32,8 @@ export function renderPage(
     const scale = Math.min(requestedScale, pixelScale, sideScale)
     const matrix = rotationMatrix(rotation, scale)
     const transformedBounds = mupdf.Rect.transform(bounds, matrix)
-    return withPdfHandles((own) => {
-      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, false))
+    const rendered = withPdfHandles((own) => {
+      const pixmap = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, transformedBounds, true))
       const device = own(new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap))
       pixmap.clear(255)
       page.runPageContents(device, matrix)
@@ -45,15 +48,28 @@ export function renderPage(
       page.runPageWidgets(device, matrix)
       device.close()
       return {
-        pageIndex,
         width: pixmap.getWidth(),
         height: pixmap.getHeight(),
-        png: copyArrayBuffer(pixmap.asPNG()),
+        rgba: copyArrayBuffer(pixmap.getPixels()),
       }
     })
+    width = rendered.width
+    height = rendered.height
+    rgba = rendered.rgba
   } finally {
     destroyObject(page)
   }
+
+  if (typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+    try {
+      const imageData = new ImageData(new Uint8ClampedArray(rgba), width, height)
+      const bitmap = await createImageBitmap(imageData)
+      return { pageIndex, width, height, bitmap }
+    } catch {
+      // Fall back to transferring the raw RGBA ArrayBuffer if ImageBitmap creation fails.
+    }
+  }
+  return { pageIndex, width, height, rgba }
 }
 
 const MAX_TEXT_LINES_PER_PAGE = 8_000

@@ -136,12 +136,12 @@ async function invalidWorkerSaveCannotReachPersistence(): Promise<void> {
     envelopeClient.dispose()
   }
 
-  const renderClient = new MuPdfWorkerClient('non-png-render')
+  const renderClient = new MuPdfWorkerClient('invalid-render')
   const renderWorker = workerFor(renderClient)
   try {
     const pending = assert.rejects(renderClient.render(0, 120, 0), matchesCode('message-error'))
-    renderWorker.reply(renderWorker.requestAt(0), { pageIndex: 0, width: 1, height: 1, png: pdfBytes() })
-    await deadline(pending, 'non-PNG render result')
+    renderWorker.reply(renderWorker.requestAt(0), { pageIndex: 0, width: 1, height: 1, rgba: new ArrayBuffer(3) })
+    await deadline(pending, 'truncated RGBA render result')
   } finally {
     renderClient.dispose()
   }
@@ -187,7 +187,7 @@ async function readTimeoutKeepsAllPostedEditResults(): Promise<void> {
     await rejected
     assert.equal(client.isDegraded, true)
     await assert.rejects(client.save(), matchesCode('worker-degraded'))
-    worker.reply(render, { pageIndex: 0, width: 1, height: 1, png: Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer })
+    worker.reply(render, { pageIndex: 0, width: 1, height: 1, rgba: new ArrayBuffer(4) })
     worker.reply(inserted, pendingResult(true, [annotation]))
     assert.deepEqual(eventOrder, ['degraded', inserted.requestId])
     assert.equal(latestDirty, true)
@@ -392,6 +392,59 @@ async function xssSanitizationGeometryAndHeaders(): Promise<void> {
   assert.ok(prepared)
   assert.equal(prepared.record.rect.height, 0.8)
   assert.ok(Math.abs(prepared.record.rect.width - 0.08) < 1e-6, `expected proportional width 0.08, got ${prepared.record.rect.width}`)
+
+  // WebP transcode resets temporary canvas dimensions to 0 and closes bitmap in finally (success & error).
+  const origCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+  const origDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  try {
+    let bitmapClosed = 0
+    const createdCanvases: Array<{ width: number; height: number }> = []
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => ({
+        width: 16,
+        height: 4,
+        close() { bitmapClosed += 1 },
+      }),
+    })
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        createElement(tag: string) {
+          assert.equal(tag, 'canvas')
+          const stub = {
+            width: 0,
+            height: 0,
+            getContext() {
+              return { drawImage() {} }
+            },
+            toBlob(cb: (blob: Blob | null) => void) {
+              cb(new Blob([tallPng], { type: 'image/png' }))
+            },
+          }
+          createdCanvases.push(stub)
+          return stub
+        },
+      },
+    })
+    const transcoded = await preparePdfImage(
+      new File([validVp8l], 'sample.webp', { type: 'image/webp' }),
+      'en',
+      { pageIndex: 0, width: 800, height: 800, rotation: 0 },
+      () => true,
+    )
+    assert.ok(transcoded)
+    assert.equal(transcoded.record.mimeType, 'image/png')
+    assert.equal(bitmapClosed, 1, 'WebP ImageBitmap must be closed in finally')
+    assert.equal(createdCanvases.length, 1)
+    assert.equal(createdCanvases[0]!.width, 0, 'WebP transcode canvas width must be reset to 0 in finally')
+    assert.equal(createdCanvases[0]!.height, 0, 'WebP transcode canvas height must be reset to 0 in finally')
+  } finally {
+    if (origCreateImageBitmap) Object.defineProperty(globalThis, 'createImageBitmap', origCreateImageBitmap)
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap')
+    if (origDocument) Object.defineProperty(globalThis, 'document', origDocument)
+    else Reflect.deleteProperty(globalThis, 'document')
+  }
 }
 
 async function productionWorkerRoundTrip(): Promise<void> {
@@ -455,10 +508,16 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(inserted.dirty, true)
     assert.equal(inserted.canUndo, true)
     assert.match(JSON.stringify(inserted.annotations), /"align":"right"/)
-    const rendered = await deadline(client.render(0, 150, 0), 'render PNG')
+    const rendered = await deadline(client.render(0, 150, 0), 'render RGBA')
     assert.equal(rendered.width, 150)
     assert.equal(rendered.height, 200)
-    assert.deepEqual([...new Uint8Array(rendered.png).slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+    assert.ok(rendered.rgba instanceof ArrayBuffer, 'Node worker fallback must transfer raw RGBA ArrayBuffer')
+    assert.equal(rendered.rgba.byteLength, 150 * 200 * 4)
+    const mupdfContentSource = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/lightweight-office/pdf/mupdf-content.ts'),
+      'utf8',
+    )
+    assert.doesNotMatch(mupdfContentSource, /pixmap\.asPNG\(\)/, 'renderPage must not encode PNG on the live render path')
 
     await assert.rejects(
       deadline(client.open(new ArrayBuffer(0)), 'reject replacing dirty PDF with empty input'),

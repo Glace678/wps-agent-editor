@@ -14,17 +14,22 @@ interface ImageTarget {
 async function transcodeWebpToPng(data: ArrayBuffer): Promise<ArrayBuffer> {
   if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return data
   const bitmap = await createImageBitmap(new Blob([data], { type: 'image/webp' }))
+  let canvas: HTMLCanvasElement | null = null
   try {
-    const canvas = document.createElement('canvas')
+    canvas = document.createElement('canvas')
     canvas.width = bitmap.width
     canvas.height = bitmap.height
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Could not convert the WebP image to PNG')
     ctx.drawImage(bitmap, 0, 0)
-    const pngBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const pngBlob = await new Promise<Blob | null>((resolve) => canvas!.toBlob(resolve, 'image/png'))
     if (!pngBlob) throw new Error('Could not encode the WebP image as PNG')
     return await pngBlob.arrayBuffer()
   } finally {
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
     bitmap.close()
   }
 }
