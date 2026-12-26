@@ -12,7 +12,20 @@ import {
   extractFallbackXlsxComments,
   extractFortuneCellComment,
 } from './xlsx-comments'
-import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
+import {
+  applyFortuneSheetMerges,
+  applyMergesToCelldata,
+  collectExportAutoFilterColumns,
+  collectFortuneAutoFilter,
+  collectFortuneAutoFilterCriteria,
+  collectFortuneColumnConfig,
+  collectFortuneFrozen,
+  collectFortuneMerges,
+  exportSheetLayout,
+  extractRawWorksheetAutoFilters,
+  patchAutoFilterColumnsInXlsxBuffer,
+  type PendingAutoFilterPatch,
+} from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import {
   applyFortuneDataValidations,
@@ -51,6 +64,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   })
   const rawValidationOverrides = hasAnyDataValidation
     ? await extractRawWorksheetDataValidations(buffer)
+    : undefined
+  const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
+  const rawAutoFilters = hasAnyAutoFilter
+    ? await extractRawWorksheetAutoFilters(buffer)
     : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
@@ -206,6 +223,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       config.merge = merge
       applyMergesToCelldata(celldata, merge)
     }
+    const filterSelect = collectFortuneAutoFilter(styledSheet)
+    const filter = collectFortuneAutoFilterCriteria(
+      filterSelect,
+      rawAutoFilters?.get(order),
+      celldata,
+      rowhidden,
+    )
     if (Object.keys(rowlen).length > 0) config.rowlen = rowlen
     if (Object.keys(rowhidden).length > 0) config.rowhidden = rowhidden
     if (borderInfo.length > 0) config.borderInfo = borderInfo
@@ -216,7 +240,8 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       celldata,
       config: Object.keys(config).length > 0 ? config : undefined,
       frozen: collectFortuneFrozen(styledSheet),
-      filter_select: collectFortuneAutoFilter(styledSheet),
+      filter_select: filterSelect,
+      ...(filter ? { filter } : {}),
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet, config),
@@ -248,12 +273,17 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       } satisfies Sheet]
 
   const usedNames = new Set<string>()
+  const pendingAutoFilters = new Map<number, PendingAutoFilterPatch>()
   for (const [index, sheet] of sourceSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
     exportSheetLayout(worksheet, sheet)
 
     const cells = authoredCells(sheet)
+    const autoFilterPatch = collectExportAutoFilterColumns(sheet, cells)
+    if (autoFilterPatch) {
+      pendingAutoFilters.set(index, autoFilterPatch)
+    }
 
     let wroteContent = false
     const exportedHyperlinkCoords = new Set<string>()
@@ -312,8 +342,13 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  return patchDuplicateValueRulesInXlsxBuffer(
+  const cfPatched = await patchDuplicateValueRulesInXlsxBuffer(
     workbook,
     asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
+  )
+  return patchAutoFilterColumnsInXlsxBuffer(
+    workbook,
+    pendingAutoFilters,
+    cfPatched,
   )
 }

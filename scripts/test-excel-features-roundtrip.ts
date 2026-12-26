@@ -1792,6 +1792,136 @@ function assertAgentExcelMergedCellsAndBatchRollback(): void {
   ])
 }
 
+async function assertAutoFilterColumnCriteriaRoundtrip(): Promise<void> {
+  // 1. Department column filtered to "Eng" + special XML chars + blank handling + multi-column filter.
+  const sourceSheets: Sheet[] = [{
+    name: 'Staff',
+    id: 'staff-sheet',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 8,
+    filter_select: { row: [0, 5], column: [0, 2] },
+    filter: {
+      '1': {
+        caljs: {},
+        rowhidden: { '2': 0, '4': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 1,
+        stc: 0,
+        edc: 2,
+      },
+      '2': {
+        caljs: {},
+        rowhidden: { '3': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 2,
+        stc: 0,
+        edc: 2,
+      },
+    },
+    config: {
+      rowhidden: { '2': 0, '3': 0, '4': 0 },
+    },
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Name', m: 'Name' } },
+      { r: 0, c: 1, v: { v: 'Department', m: 'Department' } },
+      { r: 0, c: 2, v: { v: 'Team', m: 'Team' } },
+      { r: 1, c: 0, v: { v: 'Alice', m: 'Alice' } },
+      { r: 1, c: 1, v: { v: 'Eng', m: 'Eng' } },
+      { r: 1, c: 2, v: { v: 'R&D <"Core"> & \'Ops\'', m: 'R&D <"Core"> & \'Ops\'' } },
+      { r: 2, c: 0, v: { v: 'Bob', m: 'Bob' } },
+      { r: 2, c: 1, v: { v: 'Sales', m: 'Sales' } },
+      { r: 2, c: 2, v: { v: 'EMEA', m: 'EMEA' } },
+      { r: 3, c: 0, v: { v: 'Carol', m: 'Carol' } },
+      { r: 3, c: 1, v: { v: 'Eng', m: 'Eng' } },
+      { r: 3, c: 2, v: { v: 'Legacy', m: 'Legacy' } },
+      { r: 4, c: 0, v: { v: 'Dave', m: 'Dave' } },
+      { r: 4, c: 1, v: { v: 'HR', m: 'HR' } },
+      { r: 4, c: 2, v: { v: 'People', m: 'People' } },
+      // Row 5: Eng with blank Team cell (exercises blank="1" preservation).
+      { r: 5, c: 0, v: { v: 'Eve', m: 'Eve' } },
+      { r: 5, c: 1, v: { v: 'Eng', m: 'Eng' } },
+    ],
+  }]
+
+  const exportedBuffer = await sheetsToXlsxBuffer(sourceSheets)
+
+  // Verify raw OOXML contains well-formed <autoFilter> and strictly escaped attribute values.
+  const zip = await JSZip.loadAsync(exportedBuffer)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml)
+  assert.ok(sheetXml.includes('<autoFilter ref="A1:C6">'))
+  assert.ok(sheetXml.includes('<filterColumn colId="1"><filters><filter val="Eng"/></filters></filterColumn>'))
+  assert.ok(sheetXml.includes(
+    '<filterColumn colId="2"><filters blank="1"><filter val="R&amp;D &lt;&quot;Core&quot;&gt; &amp; &apos;Ops&apos;"/></filters></filterColumn>',
+  ))
+  assert.ok(sheetXml.includes('</autoFilter>'))
+
+  // Verify ExcelJS loads the patched workbook cleanly with autoFilter and hidden rows intact.
+  const reloadedWorkbook = new ExcelJS.Workbook()
+  await reloadedWorkbook.xlsx.load(exportedBuffer as never)
+  const reloadedWs = reloadedWorkbook.getWorksheet('Staff')
+  assert.ok(reloadedWs)
+  assert.equal(reloadedWs.autoFilter, 'A1:C6')
+  assert.equal(reloadedWs.getRow(2).hidden, false)
+  assert.equal(reloadedWs.getRow(3).hidden, true)
+  assert.equal(reloadedWs.getRow(4).hidden, true)
+  assert.equal(reloadedWs.getRow(5).hidden, true)
+  assert.equal(reloadedWs.getRow(6).hidden, false)
+
+  // Verify round-trip back into Fortune Sheet restores filter_select, sheet.filter, and rowhidden.
+  const [reopened] = await xlsxBufferToSheets(exportedBuffer)
+  assert.deepEqual(reopened.filter_select, { row: [0, 5], column: [0, 2] })
+  assert.ok(reopened.filter)
+  assert.deepEqual(reopened.filter['1'], {
+    caljs: {},
+    rowhidden: { '2': 0, '4': 0 },
+    optionstate: true,
+    str: 0,
+    edr: 5,
+    cindex: 1,
+    stc: 0,
+    edc: 2,
+  })
+  assert.deepEqual(reopened.filter['2'], {
+    caljs: {},
+    rowhidden: { '2': 0, '3': 0, '4': 0 },
+    optionstate: true,
+    str: 0,
+    edr: 5,
+    cindex: 2,
+    stc: 0,
+    edc: 2,
+  })
+  assert.ok(reopened.config?.rowhidden?.['2'] != null)
+  assert.ok(reopened.config?.rowhidden?.['3'] != null)
+  assert.ok(reopened.config?.rowhidden?.['4'] != null)
+  assert.equal(reopened.config?.rowhidden?.['1'], undefined)
+  assert.equal(reopened.config?.rowhidden?.['5'], undefined)
+
+  // 2. Unsupported custom/dynamic/color filter XML elements must be ignored gracefully without throwing.
+  const mixedXml = sheetXml.replace(
+    '</autoFilter>',
+    '<filterColumn colId="0">'
+      + '<customFilters><customFilter operator="greaterThan" val="A"/></customFilters>'
+      + '<dynamicFilter type="aboveAverage"/>'
+      + '<colorFilter dxfId="0"/>'
+      + '</filterColumn></autoFilter>',
+  )
+  zip.file('xl/worksheets/sheet1.xml', mixedXml)
+  const mixedBuffer = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+  const [reopenedMixed] = await xlsxBufferToSheets(mixedBuffer)
+  assert.deepEqual(reopenedMixed.filter_select, { row: [0, 5], column: [0, 2] })
+  assert.equal(reopenedMixed.filter?.['0'], undefined)
+  assert.equal(reopenedMixed.filter?.['1']?.optionstate, true)
+  assert.deepEqual(reopenedMixed.filter?.['1']?.rowhidden, { '2': 0, '4': 0 })
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -1807,6 +1937,7 @@ async function main() {
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
+  await assertAutoFilterColumnCriteriaRoundtrip()
   assertAgentExcelMergedCellsAndBatchRollback()
   console.log('Excel features round-trip passed')
 }
