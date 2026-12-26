@@ -126,6 +126,15 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
     pendingStreamDeltasRef.current.clear()
     flushPendingCollaborationEvents()
+    const currentRunId = useAgentStore.getState().activeRunId
+    if (currentRunId) {
+      documentBridge.endRun(currentRunId)
+      if (isTauriAvailable()) {
+        void desktopApi.agents.cancel(currentRunId).catch((error) => {
+          console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
+        })
+      }
+    }
   }, [flushPendingCollaborationEvents])
 
   const ensureProvidersLoaded = useCallback((force = false) => {

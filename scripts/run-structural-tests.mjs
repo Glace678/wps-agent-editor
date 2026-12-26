@@ -96,6 +96,7 @@ export const STRUCTURAL_TESTS = [
   'test-provider-settings-perf.ts',
   'test-recent-hover-details.mjs',
   'test-recent-hover-selection.mjs',
+  'test-reload-cancel-lifecycle.ts',
   'test-resizable-layout-drag-race.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-session-cache-rate.ts',

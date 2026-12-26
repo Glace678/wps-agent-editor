@@ -56,6 +56,13 @@ pub fn run() {
         });
 
     builder
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if let Some(state) = webview.app_handle().try_state::<AppState>() {
+                    state.agent_runtime.cancel_window_runs(webview.label());
+                }
+            }
+        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 let Some(state) = window.app_handle().try_state::<AppState>() else {
