@@ -1,9 +1,22 @@
+import { getFallbackTranslation } from '@/lib/i18n/locale-loader'
 import { t } from '@/lib/i18n/translate'
 import type { TranslationKey } from '@/lib/i18n/types'
 import type { AppErrorCode, AppErrorData } from '@/types/desktop-api'
 
+const RENDERER_ERROR_CODES = new Set<string>([
+  'desktop-api-unavailable',
+  'invalid-response',
+  'invoke-failed',
+])
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+function isKnownAppErrorCode(value: unknown): value is AppErrorCode {
+  if (typeof value !== 'string' || !value) return false
+  if (RENDERER_ERROR_CODES.has(value)) return true
+  return Object.prototype.hasOwnProperty.call(getFallbackTranslation().errors, value)
 }
 
 function parseSerializedError(value: string): unknown {
@@ -49,17 +62,27 @@ export class AppError extends Error implements AppErrorData {
     }
 
     if (error instanceof Error && !('code' in error) && !('messageKey' in error)) {
+      const parsed = parseSerializedError(error.message)
+      if (isRecord(parsed) && isKnownAppErrorCode(parsed.code)) {
+        const message = typeof parsed.message === 'string'
+          ? parsed.message
+          : `Desktop command${command ? ` ${command}` : ''} failed`
+        return new AppError({
+          code: parsed.code,
+          messageKey: typeof parsed.messageKey === 'string' ? parsed.messageKey : undefined,
+          message,
+          details: parsed.details,
+          retryable: typeof parsed.retryable === 'boolean' ? parsed.retryable : undefined,
+          command: command ?? (typeof parsed.command === 'string' ? parsed.command : undefined),
+        }, error)
+      }
       return new AppError({ code: 'invoke-failed', message: error.message, command }, error)
     }
 
     const parsed = typeof error === 'string' ? parseSerializedError(error) : error
     if (isRecord(parsed)) {
-      // Backend codes belong to the generated union (codes::ALL); the value
-      // crosses IPC untyped so it is asserted at the boundary. Unknown strings
-      // (e.g. a newer backend shipping a code this build does not know) are
-      // still preserved on the object rather than mislabeled.
-      const code = (typeof parsed.code === 'string' && parsed.code)
-        ? parsed.code as AppErrorCode
+      const code: AppErrorCode = isKnownAppErrorCode(parsed.code)
+        ? parsed.code
         : 'invoke-failed'
       const message = typeof parsed.message === 'string'
         ? parsed.message
@@ -70,7 +93,7 @@ export class AppError extends Error implements AppErrorData {
         message,
         details: parsed.details,
         retryable: typeof parsed.retryable === 'boolean' ? parsed.retryable : undefined,
-        command,
+        command: command ?? (typeof parsed.command === 'string' ? parsed.command : undefined),
       }, error)
     }
 

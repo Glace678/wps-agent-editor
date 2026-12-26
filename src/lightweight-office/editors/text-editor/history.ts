@@ -5,59 +5,298 @@ export interface NotepadHistoryEntry {
   readonly at: number
 }
 
-/** Immutable entries let open tabs share an undo snapshot until the next edit. */
+export interface NotepadHistoryMeta {
+  readonly start: number
+  readonly end: number
+  readonly at: number
+}
+
+export interface NotepadHistoryDelta {
+  readonly offset: number
+  readonly removed: string
+  readonly inserted: string
+  readonly start: number
+  readonly end: number
+  readonly at: number
+}
+
+/** Immutable delta history lets open tabs share snapshots without duplicating full documents. */
 export interface NotepadHistorySnapshot {
-  readonly entries: readonly NotepadHistoryEntry[]
+  readonly currentText: string
+  readonly baseMeta: NotepadHistoryMeta
+  readonly deltas: readonly NotepadHistoryDelta[]
   readonly position: number
   readonly characters: number
 }
 
+export const DEFAULT_NOTEPAD_HISTORY_CHAR_BUDGET = 2_000_000
+export const DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET = 4_000_000
+
+const EMPTY_META: NotepadHistoryMeta = { start: 0, end: 0, at: 0 }
+
+function deltaCharacters(delta: NotepadHistoryDelta): number {
+  return delta.removed.length + delta.inserted.length
+}
+
+function findCommonPrefix(before: string, after: string, limit: number): number {
+  if (limit === 0) return 0
+  if (before.slice(0, limit) === after.slice(0, limit)) return limit
+  let low = 0
+  let high = limit
+  while (high - low > 32) {
+    const mid = (low + high) >>> 1
+    if (before.slice(low, mid) === after.slice(low, mid)) {
+      low = mid
+    } else {
+      high = mid
+    }
+  }
+  while (low < high && before.charCodeAt(low) === after.charCodeAt(low)) {
+    low += 1
+  }
+  return low
+}
+
+function findCommonSuffix(before: string, after: string, limit: number): number {
+  if (limit === 0) return 0
+  const bLen = before.length
+  const aLen = after.length
+  if (before.slice(bLen - limit) === after.slice(aLen - limit)) return limit
+  let low = 0
+  let high = limit
+  while (high - low > 32) {
+    const mid = (low + high) >>> 1
+    if (before.slice(bLen - mid, bLen - low) === after.slice(aLen - mid, aLen - low)) {
+      low = mid
+    } else {
+      high = mid
+    }
+  }
+  while (low < high && before.charCodeAt(bLen - 1 - low) === after.charCodeAt(aLen - 1 - low)) {
+    low += 1
+  }
+  return low
+}
+
+export function computeTextDelta(before: string, after: string): {
+  offset: number
+  removed: string
+  inserted: string
+} {
+  if (before === after) {
+    return { offset: before.length, removed: '', inserted: '' }
+  }
+  const minLen = Math.min(before.length, after.length)
+  const prefix = findCommonPrefix(before, after, minLen)
+  const suffix = findCommonSuffix(before, after, minLen - prefix)
+  return {
+    offset: prefix,
+    removed: before.slice(prefix, before.length - suffix),
+    inserted: after.slice(prefix, after.length - suffix),
+  }
+}
+
+function applyDeltaForward(text: string, delta: NotepadHistoryDelta): string {
+  return text.slice(0, delta.offset) + delta.inserted + text.slice(delta.offset + delta.removed.length)
+}
+
+function applyDeltaBackward(text: string, delta: NotepadHistoryDelta): string {
+  return text.slice(0, delta.offset) + delta.removed + text.slice(delta.offset + delta.inserted.length)
+}
+
 export function initialNotepadHistory(text: string): NotepadHistorySnapshot {
-  return { entries: [{ text, start: 0, end: 0, at: 0 }], position: 0, characters: text.length }
+  return {
+    currentText: text,
+    baseMeta: EMPTY_META,
+    deltas: [],
+    position: 0,
+    characters: 0,
+  }
+}
+
+export function trimNotepadHistorySnapshot(
+  snapshot: NotepadHistorySnapshot,
+  maxCharacters: number,
+): NotepadHistorySnapshot {
+  const cap = Math.max(0, maxCharacters)
+  if (snapshot.characters <= cap || snapshot.deltas.length === 0) return snapshot
+
+  let characters = snapshot.characters
+  let endIndex = snapshot.deltas.length
+  while (characters > cap && endIndex > snapshot.position) {
+    endIndex -= 1
+    characters -= deltaCharacters(snapshot.deltas[endIndex])
+  }
+
+  let startIndex = 0
+  let baseMeta = snapshot.baseMeta
+  while (characters > cap && startIndex < snapshot.position) {
+    const dropped = snapshot.deltas[startIndex]
+    startIndex += 1
+    characters -= deltaCharacters(dropped)
+    baseMeta = { start: dropped.start, end: dropped.end, at: dropped.at }
+  }
+
+  const deltas = startIndex === 0 && endIndex === snapshot.deltas.length
+    ? snapshot.deltas
+    : snapshot.deltas.slice(startIndex, endIndex)
+  return {
+    currentText: snapshot.currentText,
+    baseMeta,
+    deltas,
+    position: snapshot.position - startIndex,
+    characters: Math.max(0, characters),
+  }
+}
+
+export function enforceAggregateHistoryBudget<T extends { id: string; history: NotepadHistorySnapshot }>(
+  tabs: readonly T[],
+  activeTabId: string,
+  maxTotalCharacters = DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+  activeHistoryCharacters?: number,
+): T[] {
+  const cap = Math.max(0, maxTotalCharacters)
+  let total = 0
+  for (const tab of tabs) {
+    total += tab.id === activeTabId && activeHistoryCharacters !== undefined
+      ? activeHistoryCharacters
+      : tab.history.characters
+  }
+  if (total <= cap) return tabs as T[]
+
+  let excess = total - cap
+  let changed = false
+  const next = tabs.map((tab) => {
+    if (excess <= 0 || tab.id === activeTabId || tab.history.characters === 0) return tab
+    const target = Math.max(0, tab.history.characters - excess)
+    const trimmed = trimNotepadHistorySnapshot(tab.history, target)
+    const freed = tab.history.characters - trimmed.characters
+    if (freed <= 0) return tab
+    excess -= freed
+    changed = true
+    return { ...tab, history: trimmed }
+  })
+  return changed ? next : (tabs as T[])
 }
 
 export class NotepadHistory {
-  private state: NotepadHistorySnapshot = { entries: [], position: -1, characters: 0 }
+  private state: NotepadHistorySnapshot = {
+    currentText: '',
+    baseMeta: EMPTY_META,
+    deltas: [],
+    position: -1,
+    characters: 0,
+  }
 
-  constructor(private readonly characterBudget = 20_000_000, private readonly coalesceMs = 600) {}
+  constructor(
+    private readonly characterBudget = DEFAULT_NOTEPAD_HISTORY_CHAR_BUDGET,
+    private readonly coalesceMs = 600,
+  ) {}
 
   get snapshot() { return this.state }
-  get current() { return this.state.entries[this.state.position] }
+
+  get current(): NotepadHistoryEntry | undefined {
+    if (this.state.position < 0) return undefined
+    const meta = this.state.position === 0
+      ? this.state.baseMeta
+      : this.state.deltas[this.state.position - 1]
+    if (!meta) return undefined
+    return {
+      text: this.state.currentText,
+      start: meta.start,
+      end: meta.end,
+      at: meta.at,
+    }
+  }
+
   get canUndo() { return this.state.position > 0 }
-  get canRedo() { return this.state.position < this.state.entries.length - 1 }
+  get canRedo() { return this.state.position >= 0 && this.state.position < this.state.deltas.length }
 
   restore(state: NotepadHistorySnapshot) { this.state = state }
   reset(text: string) { this.restore(initialNotepadHistory(text)) }
 
   record(text: string, start: number, end: number, now = Date.now()) {
     const previous = this.state
+    if (previous.position < 0) {
+      this.state = {
+        currentText: text,
+        baseMeta: { start, end, at: now },
+        deltas: [],
+        position: 0,
+        characters: 0,
+      }
+      return
+    }
+
     let characters = previous.characters
-    const next = previous.entries.slice(0, previous.position + 1)
-    for (let i = next.length; i < previous.entries.length; i++) characters -= previous.entries[i].text.length
+    const keptDeltas = previous.deltas.slice(0, previous.position)
+    for (let i = keptDeltas.length; i < previous.deltas.length; i += 1) {
+      characters -= deltaCharacters(previous.deltas[i])
+    }
 
-    const last = next[next.length - 1]
-    if (last && now - last.at <= this.coalesceMs) {
-      characters -= last.text.length
-      // Coalescing keeps the burst's original caret and timestamp, but must not mutate a saved tab snapshot.
-      next[next.length - 1] = { ...last, text }
+    let baseMeta = previous.baseMeta
+    const lastMeta = keptDeltas.length > 0 ? keptDeltas[keptDeltas.length - 1] : baseMeta
+
+    if (now - lastMeta.at <= this.coalesceMs) {
+      if (keptDeltas.length > 0) {
+        const last = keptDeltas[keptDeltas.length - 1]
+        characters -= deltaCharacters(last)
+        const prevText = applyDeltaBackward(previous.currentText, last)
+        const patch = computeTextDelta(prevText, text)
+        // Coalescing keeps the burst's original caret and timestamp, without mutating parked snapshots.
+        const coalesced: NotepadHistoryDelta = {
+          offset: patch.offset,
+          removed: patch.removed,
+          inserted: patch.inserted,
+          start: last.start,
+          end: last.end,
+          at: last.at,
+        }
+        keptDeltas[keptDeltas.length - 1] = coalesced
+        characters += deltaCharacters(coalesced)
+      }
     } else {
-      next.push({ text, start, end, at: now })
+      const patch = computeTextDelta(previous.currentText, text)
+      const nextDelta: NotepadHistoryDelta = {
+        offset: patch.offset,
+        removed: patch.removed,
+        inserted: patch.inserted,
+        start,
+        end,
+        at: now,
+      }
+      keptDeltas.push(nextDelta)
+      characters += deltaCharacters(nextDelta)
     }
 
-    characters += text.length
     let drop = 0
-    while (characters > this.characterBudget && drop + 1 < next.length) {
-      characters -= next[drop++].text.length
+    while (characters > this.characterBudget && drop < keptDeltas.length) {
+      const dropped = keptDeltas[drop]
+      drop += 1
+      characters -= deltaCharacters(dropped)
+      baseMeta = { start: dropped.start, end: dropped.end, at: dropped.at }
     }
-    const entries = drop ? next.slice(drop) : next
-    this.state = { entries, position: entries.length - 1, characters }
+    const deltas = drop ? keptDeltas.slice(drop) : keptDeltas
+    this.state = {
+      currentText: text,
+      baseMeta,
+      deltas,
+      position: deltas.length,
+      characters: Math.max(0, characters),
+    }
   }
 
-  move(offset: -1 | 1) {
+  move(offset: -1 | 1): NotepadHistoryEntry | undefined {
     const position = this.state.position + offset
-    const entry = this.state.entries[position]
-    if (!entry) return undefined
-    this.state = { ...this.state, position }
-    return entry
+    if (position < 0 || position > this.state.deltas.length) return undefined
+    const nextText = offset === -1
+      ? applyDeltaBackward(this.state.currentText, this.state.deltas[this.state.position - 1])
+      : applyDeltaForward(this.state.currentText, this.state.deltas[this.state.position])
+    this.state = {
+      ...this.state,
+      currentText: nextText,
+      position,
+    }
+    return this.current
   }
 }

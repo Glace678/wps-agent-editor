@@ -1,6 +1,6 @@
-import type { PdfOpenResult, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
-import { PdfWorkerError, emptyStore, initializeMuPdf, mupdf, requireAuthenticated, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
+import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
 import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
@@ -9,12 +9,15 @@ let current: OpenDocumentState | null = null
 
 const pendingQueue: PdfWorkerRequest[] = []
 let draining = false
+let latestRenderEpochByDoc: { documentId: string; epoch: number } | null = null
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
     && request.type !== 'loadTextLayer'
     && request.type !== 'extractText'
     && request.type !== 'warmup'
+    && request.type !== 'cancelRenders'
+    && request.type !== 'cancelTextLayers'
 }
 
 function readRequestPriority(request: PdfWorkerRequest): number {
@@ -24,31 +27,30 @@ function readRequestPriority(request: PdfWorkerRequest): number {
   return 5
 }
 
-const isDedicatedBrowserWorker = typeof self !== 'undefined'
-  && typeof window === 'undefined'
-  && typeof process === 'undefined'
-
-let yieldChannel: MessageChannel | null = null
-let pendingYieldCallback: (() => void) | null = null
-
 function scheduleMacrotask(callback: () => void): void {
-  if (isDedicatedBrowserWorker && typeof MessageChannel !== 'undefined') {
-    if (!yieldChannel) {
-      yieldChannel = new MessageChannel()
-      yieldChannel.port1.onmessage = () => {
-        const next = pendingYieldCallback
-        pendingYieldCallback = null
-        next?.()
-      }
-    }
-    pendingYieldCallback = callback
-    yieldChannel.port2.postMessage(null)
-    return
-  }
+  // Use a timer macrotask rather than MessageChannel: in Chromium dedicated
+  // workers, MessageChannel port messages can run ahead of or 1:1 interleaved
+  // with queued self.onmessage events, preventing cancelRenders/cancelTextLayers
+  // bursts from draining before the next synchronous WASM render starts.
   setTimeout(callback, 0)
 }
 
+const RENDER_BURST_PIXEL_THRESHOLD = 12_000_000
+const RENDER_BURST_COUNT_THRESHOLD = 8
+let renderedPixelsSinceTrim = 0
+let renderCountSinceTrim = 0
+
+function collectWorkerTelemetry(): PdfWorkerMemoryTelemetry {
+  const wasmMemoryBytes = getWasmMemoryBytes()
+  return {
+    ...(wasmMemoryBytes !== null ? { wasmMemoryBytes } : {}),
+    shrinkStoreCalls: getShrinkStoreCalls(),
+  }
+}
+
 function disposeCurrent(): void {
+  renderedPixelsSinceTrim = 0
+  renderCountSinceTrim = 0
   if (!current) return
   for (const font of current.fonts.values()) destroyObject(font)
   destroyObject(current.document)
@@ -155,6 +157,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       request.targetWidth,
       request.rotation,
     )
+    renderedPixelsSinceTrim += result.width * result.height
+    renderCountSinceTrim += 1
+    if (
+      renderedPixelsSinceTrim >= RENDER_BURST_PIXEL_THRESHOLD
+      || renderCountSinceTrim >= RENDER_BURST_COUNT_THRESHOLD
+    ) {
+      trimStore(10)
+      renderedPixelsSinceTrim = 0
+      renderCountSinceTrim = 0
+    }
     return { result, transfer: [result.png] }
   }
   if (request.type === 'extractText') {
@@ -208,7 +220,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { previewImageIds: new Set([request.annotation.id]) })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -218,7 +230,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Move or resize PDF annotation', () => {
       updateAnnotationGeometry(state, request.annotation)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(
+      state,
+      request.annotation.type === 'image'
+        ? { previewImageIds: new Set([request.annotation.id]) }
+        : undefined,
+    )
     return {
       result,
       transfer: mutationTransfer(result),
@@ -248,7 +265,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state)
+    const result = mutationResult(state, { previewImageIds: 'all' })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -275,25 +292,105 @@ function postError(request: PdfWorkerRequest, code: string, message: string): vo
   })
 }
 
-function dequeueNextRequest(): PdfWorkerRequest | undefined {
-  if (pendingQueue.length === 0) return undefined
-  // Mutations, open/close, authenticate, and save act as strict FIFO barriers:
-  // read-only requests before the first barrier may be prioritized, while no
-  // request may overtake a barrier.
-  const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
-  if (firstBarrier === 0) return pendingQueue.shift()
-  const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
-  let bestIndex = 0
-  let bestPriority = readRequestPriority(pendingQueue[0])
-  for (let i = 1; i < readWindowEnd; i += 1) {
-    const prio = readRequestPriority(pendingQueue[i])
-    if (prio < bestPriority) {
-      bestPriority = prio
-      bestIndex = i
-      if (bestPriority === 0) break
+function recordLatestRenderEpoch(documentId: string, epoch: number | undefined): void {
+  if (epoch === undefined) return
+  if (!latestRenderEpochByDoc || latestRenderEpochByDoc.documentId !== documentId) {
+    latestRenderEpochByDoc = { documentId, epoch }
+  } else if (epoch > latestRenderEpochByDoc.epoch) {
+    latestRenderEpochByDoc.epoch = epoch
+  }
+}
+
+function cancelQueuedRenders(
+  documentId: string,
+  keepPages?: readonly number[],
+  minEpoch?: number,
+): void {
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'render' || existing.documentId !== documentId) continue
+    const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
+    const staleEpoch = minEpoch !== undefined
+      && existing.epoch !== undefined
+      && existing.epoch < minEpoch
+    if (outsideViewport || staleEpoch) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'render-superseded', 'Superseded by a newer viewport')
     }
   }
-  return pendingQueue.splice(bestIndex, 1)[0]
+}
+
+function cancelQueuedTextLayers(
+  documentId: string,
+  pages?: readonly number[],
+  keepPages?: readonly number[],
+): void {
+  const cancelSet = pages !== undefined ? new Set(pages) : null
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'loadTextLayer' || existing.documentId !== documentId) continue
+    const shouldCancel = (cancelSet !== null && cancelSet.has(existing.pageIndex))
+      || (keepSet !== null && !keepSet.has(existing.pageIndex))
+      || (cancelSet === null && keepSet === null)
+    if (shouldCancel) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'text-layer-cancelled', 'Cancelled by a newer viewport')
+    }
+  }
+}
+
+function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerRequest): boolean {
+  const candidatePriority = readRequestPriority(candidate)
+  const bestPriority = readRequestPriority(best)
+  if (candidatePriority !== bestPriority) return candidatePriority < bestPriority
+  // Within equal priority, prefer a newer render geometry epoch while keeping
+  // FIFO order within the same epoch so center-out renderTargets ordering
+  // ([visible0, visible1, +1, -1, +2, -2]) is preserved.
+  if (candidate.type === 'render' && best.type === 'render') {
+    const candidateEpoch = candidate.epoch ?? -1
+    const bestEpoch = best.epoch ?? -1
+    if (candidateEpoch !== bestEpoch) return candidateEpoch > bestEpoch
+  }
+  return false
+}
+
+function dequeueNextRequest(): PdfWorkerRequest | undefined {
+  while (pendingQueue.length > 0) {
+    // Mutations, open/close, authenticate, and save act as strict FIFO barriers:
+    // read-only requests before the first barrier may be prioritized, while no
+    // request may overtake a barrier.
+    const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
+    if (firstBarrier === 0) return pendingQueue.shift()
+    const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
+    // Evict any stale-epoch renders before renderPage runs.
+    if (latestRenderEpochByDoc) {
+      let evicted = false
+      for (let i = readWindowEnd - 1; i >= 0; i -= 1) {
+        const item = pendingQueue[i]
+        if (
+          item.type === 'render'
+          && item.documentId === latestRenderEpochByDoc.documentId
+          && item.epoch !== undefined
+          && item.epoch < latestRenderEpochByDoc.epoch
+        ) {
+          pendingQueue.splice(i, 1)
+          postError(item, 'render-superseded', 'Superseded by a newer render request')
+          evicted = true
+        }
+      }
+      if (evicted) continue
+    }
+    let bestIndex = 0
+    for (let i = 1; i < readWindowEnd; i += 1) {
+      if (isBetterReadCandidate(pendingQueue[i], pendingQueue[bestIndex])) {
+        bestIndex = i
+      }
+    }
+    return pendingQueue.splice(bestIndex, 1)[0]
+  }
+  return undefined
 }
 
 async function runNextStep(): Promise<void> {
@@ -304,11 +401,13 @@ async function runNextStep(): Promise<void> {
   }
   try {
     const response = await handleRequest(request)
+    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
     postResponse({
       requestId: request.requestId,
       documentId: request.documentId,
       ok: true,
       result: response.result,
+      ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
     }, response.transfer)
   } catch (error) {
     postError(
@@ -328,7 +427,17 @@ async function runNextStep(): Promise<void> {
 
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
+  if (request.type === 'cancelRenders') {
+    recordLatestRenderEpoch(request.documentId, request.minEpoch)
+    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch)
+    return
+  }
+  if (request.type === 'cancelTextLayers') {
+    cancelQueuedTextLayers(request.documentId, request.pages, request.keepPages)
+    return
+  }
   if (request.type === 'render') {
+    recordLatestRenderEpoch(request.documentId, request.epoch)
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
       if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
@@ -340,7 +449,24 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
         postError(existing, 'render-superseded', 'Superseded by a newer render request')
       }
     }
+  } else if (request.type === 'loadTextLayer') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (
+        existing.type === 'loadTextLayer'
+        && existing.documentId === request.documentId
+        && existing.pageIndex === request.pageIndex
+      ) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'text-layer-cancelled', 'Superseded by a newer text layer request')
+      }
+    }
+  } else if (request.type === 'open') {
+    latestRenderEpochByDoc = null
   } else if (request.type === 'close') {
+    if (latestRenderEpochByDoc?.documentId === request.documentId) {
+      latestRenderEpochByDoc = null
+    }
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
       if (existing.documentId === request.documentId && !isBarrierRequest(existing)) {
@@ -352,6 +478,6 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   pendingQueue.push(request)
   if (!draining) {
     draining = true
-    void Promise.resolve().then(() => runNextStep())
+    scheduleMacrotask(() => { void runNextStep() })
   }
 })
