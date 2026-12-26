@@ -62,6 +62,7 @@ export const STRUCTURAL_TESTS = [
   'test-notepad-menubar-narrow.mjs',
   'test-notepad-popup-center-fit.mjs',
   'test-notepad-remove-recent-updates.mjs',
+  'test-notepad-sanitization.ts',
   'test-notepad-settings-no-wheel-zoom.mjs',
   'test-notepad-table-delete-edit.mjs',
   'test-notepad-table-newlines.mjs',
