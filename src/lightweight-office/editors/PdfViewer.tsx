@@ -1607,6 +1607,20 @@ export function PdfViewer({
     selectFontFace, upsertText, withWorkerTextFonts,
   })
 
+  useEffect(() => {
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      if (event.engine !== 'pdf' || event.type !== 'operation-applied') return
+      const page = event.position?.page
+      if (typeof page !== 'number' || !Number.isFinite(page)) return
+      try {
+        goToPage(page)
+      } catch {
+        /* Best-effort PDF page navigation must not disrupt documentBridge.execute. */
+      }
+    })
+    return unsubscribe
+  }, [goToPage])
+
   // 用户在图片选择对话框点取消时，重置工具栏图片按钮选中态
   useEffect(() => {
     const input = fileInputRef.current

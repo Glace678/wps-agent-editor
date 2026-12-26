@@ -1276,6 +1276,261 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyAutoLocateBridgeEvents(): Promise<void> {
+  const events: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+
+  try {
+    // 1. Word: operation-prepared omits position when command has no offset; operation-applied carries offset.
+    const wordActiveEditor = {
+      state: {
+        doc: {
+          content: { size: 42 },
+          textContent: 'Page 12 target paragraph',
+          descendants(visitor: (node: { isText: boolean; text: string }, position: number) => void) {
+            visitor({ isText: true, text: 'Page 12 target paragraph' }, 15)
+          },
+        },
+        selection: { from: 10, to: 10 },
+        tr: {
+          insertText() {
+            return this
+          },
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        insertContent() {},
+        insertContentAt() {},
+      },
+    }
+    documentBridge.setWord({ activeEditor: wordActiveEditor } as never, 'report.docx')
+    events.length = 0
+    await documentBridge.execute({
+      action: 'insertText',
+      text: 'Added note',
+      position: 'end',
+      operationId: 'word-locate-insert',
+    })
+    const wordPrepared = events.find((e) => e.type === 'operation-prepared' && e.operationId === 'word-locate-insert')
+    const wordApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'word-locate-insert')
+    assert.equal(wordPrepared?.engine, 'superdoc')
+    assert.equal(wordPrepared?.position, undefined)
+    assert.equal(wordApplied?.engine, 'superdoc')
+    assert.deepEqual(wordApplied?.position, { offset: 42 })
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'replaceText',
+      search: 'target',
+      replace: 'updated',
+      operationId: 'word-locate-replace',
+    })
+    const wordReplaceApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'word-locate-replace')
+    assert.equal(wordReplaceApplied?.engine, 'superdoc')
+    assert.deepEqual(wordReplaceApplied?.position, { offset: 23 })
+
+    events.length = 0
+    await documentBridge.execute({ action: 'readDocument', operationId: 'word-locate-read' })
+    const wordReadApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'word-locate-read')
+    assert.equal(wordReadApplied?.position, undefined)
+
+    // 2. Excel: setCellValue and setCells emit engine='excel' with sheet/row/col/ref and batch range.
+    const sheet1Data: any[][] = [[{ v: 'A1', m: 'A1' }]]
+    const sheet2Data: any[][] = [[{ v: 'S2', m: 'S2' }]]
+    const sheets = [
+      { id: 's1', name: 'Sheet1', status: 1, data: sheet1Data },
+      { id: 's2', name: 'Sheet2', status: 0, data: sheet2Data },
+    ]
+    const mockWorkbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+        const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+        const cell = target[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+        const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+        while (target.length <= r) target.push([])
+        target[r][c] = { v, m: String(v) }
+      },
+    }
+    documentBridge.setExcel(mockWorkbook as never, 'multi-sheet.xlsx')
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'readDocument',
+      sheet: 'Sheet2',
+      operationId: 'excel-locate-read',
+    })
+    const excelReadPrepared = events.find((e) => e.type === 'operation-prepared' && e.operationId === 'excel-locate-read')
+    const excelReadApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'excel-locate-read')
+    assert.equal(excelReadPrepared?.position, undefined)
+    assert.equal(excelReadApplied?.position, undefined)
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'Sheet2!D240',
+      value: 42,
+      operationId: 'excel-locate-single',
+    })
+    const excelSinglePrepared = events.find((e) => e.type === 'operation-prepared' && e.operationId === 'excel-locate-single')
+    const excelSingleApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'excel-locate-single')
+    assert.equal(excelSinglePrepared?.engine, 'excel')
+    assert.deepEqual(excelSinglePrepared?.position, { sheet: 'Sheet2', row: 239, col: 3, ref: 'D240' })
+    assert.equal(excelSingleApplied?.engine, 'excel')
+    assert.deepEqual(excelSingleApplied?.position, { sheet: 'Sheet2', row: 239, col: 3, ref: 'D240' })
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'setCells',
+      cells: [
+        { ref: 'Sheet2!B2', value: 'First' },
+        { ref: 'Sheet2!D5', value: 'Last' },
+      ],
+      operationId: 'excel-locate-batch',
+    })
+    const excelBatchApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'excel-locate-batch')
+    assert.equal(excelBatchApplied?.engine, 'excel')
+    assert.deepEqual(excelBatchApplied?.position, { sheet: 'Sheet2', row: 1, col: 1, ref: 'B2' })
+    assert.deepEqual(excelBatchApplied?.range, {
+      start: { sheet: 'Sheet2', row: 1, col: 1, ref: 'B2' },
+      end: { sheet: 'Sheet2', row: 4, col: 3, ref: 'D5' },
+    })
+
+    // 3. PDF: engine='pdf' emitted on prepared/applied; page extracted from updatedPages[0] and page.
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return '[PDF: 10 pages]'
+      },
+      async replaceText() {
+        return { success: true, changed: true, replaced: 2, updatedPages: [8, 9] }
+      },
+      async insertText() {
+        return { success: true, changed: true, page: 10 }
+      },
+    }
+    documentBridge.setPdfAdapter(pdfAdapter, 'manual.pdf')
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'readDocument',
+      startPage: 3,
+      endPage: 4,
+      operationId: 'pdf-locate-read',
+    })
+    const pdfReadApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'pdf-locate-read')
+    assert.equal(pdfReadApplied?.engine, 'pdf')
+    assert.equal(pdfReadApplied?.position, undefined)
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'replaceText',
+      search: 'Old',
+      replace: 'New',
+      operationId: 'pdf-locate-replace',
+    })
+    const pdfReplacePrepared = events.find((e) => e.type === 'operation-prepared' && e.operationId === 'pdf-locate-replace')
+    const pdfReplaceApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'pdf-locate-replace')
+    assert.equal(pdfReplacePrepared?.engine, 'pdf')
+    assert.equal(pdfReplaceApplied?.engine, 'pdf')
+    assert.deepEqual(pdfReplaceApplied?.position, { page: 8 })
+
+    events.length = 0
+    await documentBridge.execute({
+      action: 'insertText',
+      text: 'Appendix note',
+      position: 'end',
+      operationId: 'pdf-locate-insert',
+    })
+    const pdfInsertApplied = events.find((e) => e.type === 'operation-applied' && e.operationId === 'pdf-locate-insert')
+    assert.equal(pdfInsertApplied?.engine, 'pdf')
+    assert.deepEqual(pdfInsertApplied?.position, { page: 10 })
+
+    // 4. Throwing listener must not block or reject documentBridge.execute.
+    const unsubThrow = documentBridge.subscribeDocumentEvents(() => {
+      throw new Error('simulated viewport helper failure')
+    })
+    try {
+      const res = await documentBridge.execute({
+        action: 'insertText',
+        text: 'Resilient insert',
+        position: 'end',
+        operationId: 'pdf-locate-throw-guard',
+      }) as { success: boolean }
+      assert.equal(res.success, true)
+    } finally {
+      unsubThrow()
+    }
+
+    // 5. Editor wiring checks for WordEditor, ExcelEditor, and PdfViewer.
+    const wordEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/WordEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      wordEditorSource,
+      /await presentation\.scrollToPositionAsync\(clamped/,
+      'WordEditor locateAgentOffset must await presentation.scrollToPositionAsync before coordsAtPos',
+    )
+    assert.match(
+      wordEditorSource,
+      /event\.type === 'operation-prepared' && !hasOffset/,
+      'WordEditor must skip center-viewport pointer fallback on operation-prepared without position',
+    )
+
+    const excelEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      excelEditorSource,
+      /documentBridge\.subscribeDocumentEvents\(/,
+      'ExcelEditor must subscribe to documentBridge.subscribeDocumentEvents',
+    )
+    assert.match(
+      excelEditorSource,
+      /workbook\.activateSheet\(/,
+      'ExcelEditor must activate the target sheet on Excel operation-applied events',
+    )
+    assert.match(
+      excelEditorSource,
+      /workbook\.setSelection\(/,
+      'ExcelEditor must select the edited cell or range on Excel operation-applied events',
+    )
+
+    const pdfViewerSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/PdfViewer.tsx'),
+      'utf8',
+    )
+    assert.match(
+      pdfViewerSource,
+      /documentBridge\.subscribeDocumentEvents\(/,
+      'PdfViewer must subscribe to documentBridge.subscribeDocumentEvents',
+    )
+    assert.match(
+      pdfViewerSource,
+      /event\.engine !== 'pdf' \|\| event\.type !== 'operation-applied'/,
+      'PdfViewer must filter for pdf operation-applied events',
+    )
+    assert.match(
+      pdfViewerSource,
+      /goToPage\(page\)/,
+      'PdfViewer must jump to event.position.page via goToPage',
+    )
+  } finally {
+    unsubscribe()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1542,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyAutoLocateBridgeEvents()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
