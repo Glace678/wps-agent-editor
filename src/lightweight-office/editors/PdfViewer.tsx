@@ -16,7 +16,7 @@ import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
-import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
+import { PAGE_GAP, isPdfTextInVisibleBand, stepPdfPage } from './pdf-view-layout'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
@@ -1673,8 +1673,8 @@ export function PdfViewer({
         canUndoEdit={canUndoEdit}
         canRedoEdit={canRedoEdit}
         canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
-        onPrevPage={() => goToPage(currentPageRef.current - 1)}
-        onNextPage={() => goToPage(currentPageRef.current + 1)}
+        onPrevPage={() => goToPage(stepPdfPage(currentPageRef.current, -1, layout))}
+        onNextPage={() => goToPage(stepPdfPage(currentPageRef.current, 1, layout))}
         onGoToPage={goToPage}
         onZoomIn={zoomInPdf}
         onZoomOut={zoomOutPdf}

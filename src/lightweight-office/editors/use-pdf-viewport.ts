@@ -93,8 +93,8 @@ export function usePdfViewport({scrollRef, pages, currentPage, currentPageRef, s
     const page = el.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
     if (!page) return
     const top = page.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
-    el.scrollTo({top: Math.max(0, top - PAGE_GAP)})
     currentPageRef.current = pageNumber
+    el.scrollTo({top: Math.max(0, top - PAGE_GAP)})
     setCurrentPage(pageNumber)
   }, [currentPageRef, pages.length, scrollRef, setCurrentPage])
 

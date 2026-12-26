@@ -139,9 +139,12 @@ export function computeVisiblePageRange(
   for (let i = candidateStart; i <= candidateEnd; i += 1) {
     const band = bands[i]
     const distance = Math.abs((band.top + band.bottom) / 2 - viewCenter)
-    if (distance < nearestDistance) {
+    if (
+      distance < nearestDistance
+      || (Math.abs(distance - nearestDistance) < 1e-3 && band.index === fallbackNearest)
+    ) {
       nearest = band.index
-      nearestDistance = distance
+      nearestDistance = Math.min(nearestDistance, distance)
     }
   }
 
