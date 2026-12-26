@@ -61,6 +61,11 @@ const MAX_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 /// Maximum time `finish_run` waits for the event forwarder to drain queued
 /// frames onto the IPC channel before aborting a wedged forwarder.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time terminal run events (`error`, `run-cancelled`, `run-complete`,
+/// `agent-complete`) wait for a slot in the control queue across brief IPC
+/// stalls. Kept well below `FORWARDER_DRAIN_TIMEOUT` so a wedged webview cannot
+/// stall shutdown.
+const TERMINAL_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_MESSAGES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 128 * 1024;
 const MAX_REQUEST_CHARS: usize = 512 * 1024;
@@ -391,20 +396,21 @@ impl AgentRuntime {
         self.emit_event(window, &collaboration)
     }
 
-    pub fn emit_error(
+    pub async fn emit_error(
         &self,
         window: &WebviewWindow,
         run_id: &str,
         error: &AppError,
     ) -> AppResult<()> {
         self.emit_error_for_window(window.label(), run_id, error)
+            .await
     }
 
-    pub fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
-        self.emit_cancelled_for_window(window.label(), run_id)
+    pub async fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
+        self.emit_cancelled_for_window(window.label(), run_id).await
     }
 
-    fn emit_error_for_window(
+    async fn emit_error_for_window(
         &self,
         window_label: &str,
         run_id: &str,
@@ -412,25 +418,84 @@ impl AgentRuntime {
     ) -> AppResult<()> {
         let mut event = AgentCollaborationEvent::new(run_id, "error");
         event.error = Some(error.message.clone());
-        self.emit_event_for_window(window_label, &event)
+        self.emit_terminal_event_for_window(window_label, &event)
+            .await
     }
 
-    fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
-        self.emit_event_for_window(
+    async fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
+        self.emit_terminal_event_for_window(
             window_label,
             &AgentCollaborationEvent::new(run_id, "run-cancelled"),
         )
+        .await
+    }
+
+    async fn emit_terminal_event(
+        &self,
+        window: &WebviewWindow,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_terminal_event_for_window(window.label(), event)
+            .await
+    }
+
+    pub(super) async fn emit_terminal_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_terminal_event_for_window_with_timeout(
+            window_label,
+            event,
+            TERMINAL_EVENT_SEND_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn emit_terminal_event_for_window_with_timeout(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+        timeout: Duration,
+    ) -> AppResult<()> {
+        let (control_tx, _stream_buffer, seq, outbound) =
+            self.prepare_outbound_event(window_label, event)?;
+        match control_tx
+            .send_timeout(
+                ControlFrame {
+                    seq,
+                    event: outbound,
+                },
+                timeout,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            )),
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(AppError::new(
+                codes::EVENT_BACKPRESSURE,
+                "The Agent event channel is full; the window is not consuming events",
+            )),
+        }
     }
 
     fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
         self.emit_event_for_window(window.label(), event)
     }
 
-    pub(super) fn emit_event_for_window(
+    fn prepare_outbound_event(
         &self,
         window_label: &str,
         event: &AgentCollaborationEvent,
-    ) -> AppResult<()> {
+    ) -> AppResult<(
+        mpsc::Sender<ControlFrame>,
+        Arc<StreamBuffer>,
+        u64,
+        AgentCollaborationEvent,
+    )> {
         let (run_window_label, control_tx, stream_buffer) = self
             .active_runs
             .lock()
@@ -456,6 +521,16 @@ impl AgentRuntime {
         let mut outbound = event.clone();
         outbound.window_label = run_window_label;
         let seq = stream_buffer.next_seq();
+        Ok((control_tx, stream_buffer, seq, outbound))
+    }
+
+    pub(super) fn emit_event_for_window(
+        &self,
+        window_label: &str,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        let (control_tx, stream_buffer, seq, outbound) =
+            self.prepare_outbound_event(window_label, event)?;
         if outbound.event_type == "agent-stream" {
             if control_tx.is_closed() {
                 return Err(AppError::new(

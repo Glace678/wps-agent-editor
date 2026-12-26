@@ -121,7 +121,9 @@ pub async fn run_multi_agent_task(
         // dropping them; the missing peers are listed as failures.
         let cancelled_event =
             build_parallel_terminal_event(run_id, "run-cancelled", &completed, &failures)?;
-        runtime.emit_event(window, &cancelled_event)?;
+        runtime
+            .emit_terminal_event(window, &cancelled_event)
+            .await?;
         return Ok(completed);
     }
 
@@ -193,7 +195,7 @@ pub async fn run_multi_agent_task(
         synthesis_result,
         cancellation.is_cancelled(),
     )?;
-    runtime.emit_event(window, &terminal_event)?;
+    runtime.emit_terminal_event(window, &terminal_event).await?;
     Ok(results)
 }
 

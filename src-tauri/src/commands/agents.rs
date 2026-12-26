@@ -141,13 +141,17 @@ pub async fn agents_chat(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
                 log::warn!(
                     "Failed to emit run-cancelled event for run {run_id}: {}",
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+        } else if let Err(emit_error) = state
+            .agent_runtime
+            .emit_error(&window, &run_id, error)
+            .await
+        {
             log::warn!(
                 "Failed to emit error event for run {run_id}: {}",
                 emit_error.message
@@ -184,13 +188,17 @@ pub async fn agents_run_task(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
                 log::warn!(
                     "Failed to emit run-cancelled event for run {run_id}: {}",
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+        } else if let Err(emit_error) = state
+            .agent_runtime
+            .emit_error(&window, &run_id, error)
+            .await
+        {
             log::warn!(
                 "Failed to emit error event for run {run_id}: {}",
                 emit_error.message
