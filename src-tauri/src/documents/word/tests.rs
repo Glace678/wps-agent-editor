@@ -87,7 +87,8 @@ fn normalizes_safe_vml_table_and_invisible_underline() {
     assert!(xml.contains("descr=\"Legacy &amp; image\""));
     assert!(xml.contains("<w:tblBorders><w:top w:val=\"nil\""));
     assert!(xml.matches("<w:tcBorders>").count() >= 2);
-    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+    assert!(!xml.contains("<w:u"));
+    assert!(xml.contains(r#"<w:r><w:t xml:space="preserve">   </w:t></w:r>"#));
 
     assert_eq!(
         read_part(&normalized.data, "custom/item.bin"),
@@ -566,7 +567,58 @@ fn removes_invisible_underlined_runs_with_disabled_formatting() {
     let normalized = normalize_package(source).unwrap();
     assert_eq!(normalized.removed_underline_run_count, 2);
     let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
-    assert!(!xml.contains("xml:space=\"preserve\">   </w:t>"));
+    assert!(!xml.contains("<w:u"));
+    assert_eq!(xml.matches("xml:space=\"preserve\">   </w:t>").count(), 2);
+    assert!(xml.contains("<w:highlight w:val=\"none\"/>"));
+    assert!(xml.contains("<w:shd w:val=\"clear\" w:fill=\"auto\" w:color=\"auto\"/>"));
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.removed_underline_run_count, 0);
+    assert_eq!(second.data, normalized.data);
+}
+
+#[test]
+fn strips_underline_in_place_preserving_spacer_run_formatting() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="48"/><w:szCs w:val="48"/><w:position w:val="6"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 1);
+
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(!xml.contains("<w:u"));
+    assert!(xml.contains(r#"<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>"#));
+    assert!(xml.contains(r#"<w:sz w:val="48"/>"#));
+    assert!(xml.contains(r#"<w:szCs w:val="48"/>"#));
+    assert!(xml.contains(r#"<w:position w:val="6"/>"#));
+    assert!(xml.contains(r#"<w:t xml:space="preserve">   </w:t></w:r>"#));
+
+    let second = normalize_package(normalized.data.clone()).unwrap();
+    assert_eq!(second.removed_underline_run_count, 0);
+    assert_eq!(second.data, normalized.data);
+}
+
+#[test]
+fn preserves_underlined_runs_with_character_style_or_date_and_control_elements() {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:rPr><w:rStyle w:val="HighlightStyle"/><w:sz w:val="48"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:dayShort/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:dayLong/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:monthShort/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:monthLong/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:yearShort/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:yearLong/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:control r:id="rIdCtrl"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:contentPart r:id="rIdPart"/></w:r><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#,
+    );
+    let source = minimal_package(&document, &[]);
+    let normalized = normalize_package(source.clone()).unwrap();
+    assert_eq!(normalized.removed_underline_run_count, 0);
+    assert_eq!(normalized.data, source);
 }
 
 #[test]
