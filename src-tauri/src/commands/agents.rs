@@ -67,16 +67,29 @@ pub async fn agents_conversations_save(
         .map_err(|error| AppError::internal(format!("Conversation save task failed: {error}")))?
 }
 
+async fn delete_conversation_and_evict_cache(
+    conversations: &crate::agents::conversations::ConversationStore,
+    runtime: &crate::agents::runtime::AgentRuntime,
+    id: &str,
+) -> AppResult<bool> {
+    let store = conversations.clone();
+    let id = id.trim().to_owned();
+    let delete_id = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete(&delete_id))
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Conversation delete task failed: {error}"))
+        })??;
+    runtime.evict_attachment_cache_for_conversation(&id);
+    Ok(deleted)
+}
+
 #[tauri::command]
 pub async fn agents_conversations_delete(
     id: String,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
-    let store = state.conversations.clone();
-    let id = id.trim().to_owned();
-    tokio::task::spawn_blocking(move || store.delete(&id))
-        .await
-        .map_err(|error| AppError::internal(format!("Conversation delete task failed: {error}")))?
+    delete_conversation_and_evict_cache(&state.conversations, &state.agent_runtime, &id).await
 }
 
 #[tauri::command]
@@ -246,4 +259,79 @@ pub async fn agents_document_event(
         success: true,
         already_finished: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agents::{
+            conversations::{ConversationMessage, ConversationStore},
+            models::{AgentAttachment, AttachmentSource, ChatMessage, ChatRole},
+            runtime::AgentRuntime,
+        },
+        files::{access::GrantSource, FileServices},
+        state::new_recovery_notices,
+    };
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_attachment_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let conversations = ConversationStore::new_with_recovery(
+            temp.path().join("conversations"),
+            temp.path(),
+            new_recovery_notices(),
+        )
+        .unwrap();
+        let runtime = AgentRuntime::default();
+
+        conversations
+            .save(ConversationSaveRequest {
+                id: "conv-delete-evict".to_owned(),
+                title: Some("Delete Evict Test".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+
+        let file_path = temp.path().join("notes.txt");
+        std::fs::write(&file_path, "cached conversation payload").unwrap();
+        let granted = files
+            .access
+            .grant_existing("main", &file_path, false, GrantSource::Attachment)
+            .unwrap();
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize".to_owned(),
+            attachments: Some(vec![AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: "notes.txt".to_owned(),
+                source: AttachmentSource::Picker,
+            }]),
+        };
+
+        runtime
+            .attachment_context("main", "conv-delete-evict", &message, &files, 4096)
+            .await
+            .unwrap();
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        let deleted =
+            delete_conversation_and_evict_cache(&conversations, &runtime, "conv-delete-evict")
+                .await
+                .unwrap();
+        assert!(deleted);
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "deleting a conversation must evict its cached attachment bytes"
+        );
+    }
 }

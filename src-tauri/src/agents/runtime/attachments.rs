@@ -1368,34 +1368,32 @@ pub(super) fn looks_like_text(bytes: &[u8]) -> bool {
 
 pub(super) fn attachment_signature(
     owner: &str,
-    message: &ChatMessage,
+    attachments: &[super::super::models::AgentAttachment],
+    resolved_paths: &[PathBuf],
+    display_names: &[String],
     maximum_chars: usize,
     file_fingerprints: &[(u64, u128)],
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(owner.as_bytes());
-    digest.update([0]);
-    digest.update(message.role.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(message.content.as_bytes());
     // The render budget affects which attachments are included and how much of
     // each is extracted, so it is part of the cache key: a small-budget render
     // must not be served to a later larger-budget request.
     digest.update([0]);
     digest.update(maximum_chars.to_le_bytes());
-    for (index, attachment) in message
-        .attachments
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .enumerate()
-    {
+    for (index, attachment) in attachments.iter().enumerate() {
         digest.update([0]);
-        digest.update(attachment.path.as_bytes());
+        if let Some(resolved_path) = resolved_paths.get(index) {
+            digest.update(resolved_path.as_os_str().as_encoded_bytes());
+        } else {
+            digest.update(attachment.path.as_bytes());
+        }
         digest.update([0]);
-        digest.update(attachment.grant_id.as_bytes());
-        digest.update([0]);
-        digest.update(attachment.name.as_bytes());
+        if let Some(display_name) = display_names.get(index) {
+            digest.update(display_name.as_bytes());
+        } else {
+            digest.update(attachment.name.as_bytes());
+        }
         digest.update([0]);
         digest.update(attachment.source.as_str().as_bytes());
         if let Some((len, modified_nanos)) = file_fingerprints.get(index) {
@@ -1405,6 +1403,38 @@ pub(super) fn attachment_signature(
         }
     }
     hex::encode(digest.finalize())
+}
+
+struct AttachmentInFlightGuard<'a> {
+    runtime: &'a AgentRuntime,
+    key: AttachmentInFlightKey,
+    tx: AttachmentInFlightSender,
+    completed: bool,
+}
+
+impl AttachmentInFlightGuard<'_> {
+    fn remove_entry(&self) {
+        let mut in_flight = self.runtime.attachment_in_flight.lock();
+        if let Some(existing) = in_flight.get(&self.key) {
+            if Arc::ptr_eq(existing, &self.tx) {
+                in_flight.remove(&self.key);
+            }
+        }
+    }
+
+    fn complete(mut self, result: AppResult<String>) {
+        self.completed = true;
+        self.remove_entry();
+        let _ = self.tx.send(Some(result));
+    }
+}
+
+impl Drop for AttachmentInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.remove_entry();
+        }
+    }
 }
 
 pub(super) fn escape_xml(value: &str) -> String {
@@ -1417,7 +1447,7 @@ pub(super) fn escape_xml(value: &str) -> String {
 }
 
 impl AgentRuntime {
-    pub(super) async fn attachment_context(
+    pub(crate) async fn attachment_context(
         &self,
         owner: &str,
         conversation_id: &str,
@@ -1477,169 +1507,256 @@ impl AgentRuntime {
 
         // The effective render budget and file size/mtime are part of the cache
         // key so a small-budget or pre-edit render cannot be served later.
-        let signature = attachment_signature(owner, message, maximum_chars, &file_fingerprints);
-        {
-            let mut cache = self.attachment_cache.lock();
-            if let Some(session) = cache.get_mut(conversation_id) {
-                session.touched_at = unix_millis();
-                if let Some(entry) = session.messages.get_mut(&signature) {
-                    entry.used_at = unix_millis();
-                    return Ok(entry.text.clone());
-                }
-            }
-        }
+        let signature = attachment_signature(
+            owner,
+            attachments,
+            &resolved_paths,
+            &display_names,
+            maximum_chars,
+            &file_fingerprints,
+        );
+        let in_flight_key = (conversation_id.to_owned(), signature.clone());
 
-        before_read_hook();
-
-        let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
-        let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
-        let mut rendered = Vec::new();
-        let mut used = header_chars;
-        let mut omitted_start: Option<usize> = None;
-
-        for (index, (attachment, path)) in attachments.iter().zip(&resolved_paths).enumerate() {
-            let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
-            let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
-            let trailing_names = &display_names[index + 1..];
-            let omission_reserve = if trailing_names.is_empty() {
-                0
-            } else {
-                let ideal_note = format_omitted_attachments_note(trailing_names, usize::MAX);
-                let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
-                if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
-                    ideal_reserve
-                } else {
-                    let min_compact_note = format!(
-                        "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
-                        trailing_names.len(),
-                        trailing_names.len()
-                    );
-                    let min_reserve = sep_chars.saturating_add(min_compact_note.chars().count());
-                    if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
-                        available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
-                    } else {
-                        ideal_reserve
-                    }
-                }
-            };
-            let render_budget = available.saturating_sub(omission_reserve);
-            if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
-                omitted_start = Some(index);
-                break;
-            }
-            let value = render_attachment_at_path(path, attachment, render_budget).await?;
-            let value_chars = value.chars().count();
-            if value_chars > render_budget {
-                omitted_start = Some(index);
-                break;
-            }
-            used = used
-                .saturating_add(sep_for_this)
-                .saturating_add(value_chars);
-            rendered.push(value);
-        }
-
-        let context = match omitted_start {
-            None => {
-                if rendered.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "{ATTACHMENT_CONTEXT_HEADER}{}",
-                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
-                    )
-                }
-            }
-            Some(start) => {
-                let omitted_names = &display_names[start..];
-                if rendered.is_empty() {
-                    let budget_with_header = maximum_chars.saturating_sub(header_chars);
-                    let note_with_header =
-                        format_omitted_attachments_note(omitted_names, budget_with_header);
-                    if !note_with_header.is_empty() {
-                        format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
-                    } else {
-                        format_omitted_attachments_note(omitted_names, maximum_chars)
-                    }
-                } else {
-                    let remaining_for_note =
-                        maximum_chars.saturating_sub(used.saturating_add(sep_chars));
-                    let note = format_omitted_attachments_note(omitted_names, remaining_for_note);
-                    if !note.is_empty() {
-                        rendered.push(note);
-                    }
-                    format!(
-                        "{ATTACHMENT_CONTEXT_HEADER}{}",
-                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
-                    )
-                }
-            }
-        };
-        debug_assert!(context.chars().count() <= maximum_chars);
-
-        // Re-verify every file's (len, modified_nanos) fingerprint after reading.
-        // If any file changed mid-read, skip cache insertion so the next turn
-        // reads fresh content instead of serving a TOCTOU-mismatched entry.
-        let mut fingerprints_stable = true;
-        for (path, expected_fingerprint) in resolved_paths.iter().zip(&file_fingerprints) {
-            match file_fingerprint(path).await {
-                Ok(post_fingerprint) if post_fingerprint == *expected_fingerprint => {}
-                _ => {
-                    fingerprints_stable = false;
-                    break;
-                }
-            }
-        }
-
-        // Cache only while this single conversation stays within its per-session
-        // entry count and byte budgets, and only when fingerprints stayed stable.
-        let entry_bytes = signature.len() + context.len();
-        if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
-            let mut cache = self.attachment_cache.lock();
-            if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS && !cache.contains_key(conversation_id)
+        loop {
             {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, session)| session.touched_at)
-                    .map(|(id, _)| id.clone())
-                {
-                    cache.remove(&oldest);
+                let mut cache = self.attachment_cache.lock();
+                if let Some(session) = cache.get_mut(conversation_id) {
+                    session.touched_at = unix_millis();
+                    if session.owner.is_empty() {
+                        session.owner = owner.to_owned();
+                    }
+                    if let Some(entry) = session.messages.get_mut(&signature) {
+                        entry.used_at = unix_millis();
+                        return Ok(entry.text.clone());
+                    }
                 }
             }
-            let session = cache.entry(conversation_id.to_owned()).or_default();
-            session.touched_at = unix_millis();
-            if let Some(previous) = session.messages.remove(&signature) {
-                session.session_bytes = session
-                    .session_bytes
-                    .saturating_sub(previous.text.len() + signature.len());
-            }
-            session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
-            session.messages.insert(
-                signature.clone(),
-                CachedAttachment {
-                    text: context.clone(),
-                    used_at: unix_millis(),
-                },
-            );
-            while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
-                || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+
+            // Acquire singleflight slot or join an active leader. Lock ordering
+            // is strictly `attachment_in_flight` -> `attachment_cache`, and no
+            // mutex is ever held across an `.await`.
+            let mut follower_rx = None;
+            let mut leader_guard = None;
             {
-                let Some(oldest_key) = session
-                    .messages
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.used_at)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
+                let mut in_flight = self.attachment_in_flight.lock();
+                if let Some(existing_tx) = in_flight.get(&in_flight_key) {
+                    follower_rx = Some(existing_tx.subscribe());
+                } else {
+                    let mut cache = self.attachment_cache.lock();
+                    if let Some(session) = cache.get_mut(conversation_id) {
+                        session.touched_at = unix_millis();
+                        if session.owner.is_empty() {
+                            session.owner = owner.to_owned();
+                        }
+                        if let Some(entry) = session.messages.get_mut(&signature) {
+                            entry.used_at = unix_millis();
+                            return Ok(entry.text.clone());
+                        }
+                    }
+                    drop(cache);
+
+                    let (tx, _rx) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    in_flight.insert(in_flight_key.clone(), Arc::clone(&tx));
+                    leader_guard = Some(AttachmentInFlightGuard {
+                        runtime: self,
+                        key: in_flight_key.clone(),
+                        tx,
+                        completed: false,
+                    });
+                }
+            }
+
+            if let Some(mut rx) = follower_rx {
+                let waited = match rx.wait_for(|value| value.is_some()).await {
+                    Ok(value) => value.as_ref().cloned(),
+                    Err(_) => None,
                 };
-                if let Some(removed) = session.messages.remove(&oldest_key) {
-                    session.session_bytes = session
-                        .session_bytes
-                        .saturating_sub(removed.text.len() + oldest_key.len());
+                if let Some(result) = waited {
+                    return result;
+                }
+                if let Some(result) = rx.borrow().as_ref().cloned() {
+                    return result;
+                }
+                // Leader was cancelled/dropped before publishing a result; retry.
+                continue;
+            }
+
+            let guard = leader_guard.expect("leader guard set when not a follower");
+            before_read_hook();
+
+            let extraction: AppResult<(String, bool)> = async {
+                let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
+                let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
+                let mut rendered = Vec::new();
+                let mut used = header_chars;
+                let mut omitted_start: Option<usize> = None;
+
+                for (index, (attachment, path)) in
+                    attachments.iter().zip(&resolved_paths).enumerate()
+                {
+                    let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
+                    let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
+                    let trailing_names = &display_names[index + 1..];
+                    let omission_reserve = if trailing_names.is_empty() {
+                        0
+                    } else {
+                        let ideal_note =
+                            format_omitted_attachments_note(trailing_names, usize::MAX);
+                        let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
+                        if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+                            ideal_reserve
+                        } else {
+                            let min_compact_note = format!(
+                                "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
+                                trailing_names.len(),
+                                trailing_names.len()
+                            );
+                            let min_reserve =
+                                sep_chars.saturating_add(min_compact_note.chars().count());
+                            if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS
+                            {
+                                available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
+                            } else {
+                                ideal_reserve
+                            }
+                        }
+                    };
+                    let render_budget = available.saturating_sub(omission_reserve);
+                    if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
+                        omitted_start = Some(index);
+                        break;
+                    }
+                    let value = render_attachment_at_path(path, attachment, render_budget).await?;
+                    let value_chars = value.chars().count();
+                    if value_chars > render_budget {
+                        omitted_start = Some(index);
+                        break;
+                    }
+                    used = used
+                        .saturating_add(sep_for_this)
+                        .saturating_add(value_chars);
+                    rendered.push(value);
+                }
+
+                let context = match omitted_start {
+                    None => {
+                        if rendered.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{ATTACHMENT_CONTEXT_HEADER}{}",
+                                rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                            )
+                        }
+                    }
+                    Some(start) => {
+                        let omitted_names = &display_names[start..];
+                        if rendered.is_empty() {
+                            let budget_with_header = maximum_chars.saturating_sub(header_chars);
+                            let note_with_header =
+                                format_omitted_attachments_note(omitted_names, budget_with_header);
+                            if !note_with_header.is_empty() {
+                                format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
+                            } else {
+                                format_omitted_attachments_note(omitted_names, maximum_chars)
+                            }
+                        } else {
+                            let remaining_for_note =
+                                maximum_chars.saturating_sub(used.saturating_add(sep_chars));
+                            let note =
+                                format_omitted_attachments_note(omitted_names, remaining_for_note);
+                            if !note.is_empty() {
+                                rendered.push(note);
+                            }
+                            format!(
+                                "{ATTACHMENT_CONTEXT_HEADER}{}",
+                                rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                            )
+                        }
+                    }
+                };
+                debug_assert!(context.chars().count() <= maximum_chars);
+
+                // Re-verify every file's (len, modified_nanos) fingerprint after reading.
+                // If any file changed mid-read, skip cache insertion so the next turn
+                // reads fresh content instead of serving a TOCTOU-mismatched entry.
+                let mut fingerprints_stable = true;
+                for (path, expected_fingerprint) in resolved_paths.iter().zip(&file_fingerprints) {
+                    match file_fingerprint(path).await {
+                        Ok(post_fingerprint) if post_fingerprint == *expected_fingerprint => {}
+                        _ => {
+                            fingerprints_stable = false;
+                            break;
+                        }
+                    }
+                }
+
+                Ok((context, fingerprints_stable))
+            }
+            .await;
+
+            match extraction {
+                Ok((context, fingerprints_stable)) => {
+                    // Cache only while this single conversation stays within its per-session
+                    // entry count and byte budgets, and only when fingerprints stayed stable.
+                    let entry_bytes = signature.len() + context.len();
+                    if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+                        let mut cache = self.attachment_cache.lock();
+                        if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
+                            && !cache.contains_key(conversation_id)
+                        {
+                            if let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, session)| session.touched_at)
+                                .map(|(id, _)| id.clone())
+                            {
+                                cache.remove(&oldest);
+                            }
+                        }
+                        let session = cache.entry(conversation_id.to_owned()).or_default();
+                        session.owner = owner.to_owned();
+                        session.touched_at = unix_millis();
+                        if let Some(previous) = session.messages.remove(&signature) {
+                            session.session_bytes = session
+                                .session_bytes
+                                .saturating_sub(previous.text.len() + signature.len());
+                        }
+                        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
+                        session.messages.insert(
+                            signature.clone(),
+                            CachedAttachment {
+                                text: context.clone(),
+                                used_at: unix_millis(),
+                            },
+                        );
+                        while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
+                            || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+                        {
+                            let Some(oldest_key) = session
+                                .messages
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.used_at)
+                                .map(|(key, _)| key.clone())
+                            else {
+                                break;
+                            };
+                            if let Some(removed) = session.messages.remove(&oldest_key) {
+                                session.session_bytes = session
+                                    .session_bytes
+                                    .saturating_sub(removed.text.len() + oldest_key.len());
+                            }
+                        }
+                    }
+                    guard.complete(Ok(context.clone()));
+                    return Ok(context);
+                }
+                Err(error) => {
+                    guard.complete(Err(error.clone()));
+                    return Err(error);
                 }
             }
         }
-        Ok(context)
     }
 }
 
@@ -2052,5 +2169,344 @@ mod tests {
                 "stable read should populate attachment cache"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn attachment_cache_hits_on_prompt_or_grant_refresh_and_misses_on_file_or_budget_change()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (file_path, first_attachment) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "report.txt",
+            "quarterly metrics",
+        );
+        let runtime = AgentRuntime::default();
+        let parse_count = Arc::new(AtomicUsize::new(0));
+
+        let msg_turn_1 = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize this file".to_owned(),
+            attachments: Some(vec![first_attachment.clone()]),
+        };
+        let count_1 = Arc::clone(&parse_count);
+        let first_context = runtime
+            .attachment_context_inner(owner, "conv-reuse", &msg_turn_1, &files, 4096, move || {
+                count_1.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(parse_count.load(Ordering::SeqCst), 1);
+        assert!(first_context.contains("quarterly metrics"));
+
+        // Different prompt text on the next turn must hit the cache.
+        let msg_turn_2 = ChatMessage {
+            role: ChatRole::User,
+            content: "now extract action items".to_owned(),
+            attachments: Some(vec![first_attachment.clone()]),
+        };
+        let count_2 = Arc::clone(&parse_count);
+        let second_context = runtime
+            .attachment_context_inner(owner, "conv-reuse", &msg_turn_2, &files, 4096, move || {
+                count_2.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert_eq!(second_context, first_context);
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "changing message.content must reuse cached attachment"
+        );
+
+        // Revoking the old grant must reject access even though the file is cached.
+        files.access.revoke(owner, &first_attachment.grant_id);
+        let revoked_access = runtime
+            .attachment_context(owner, "conv-reuse", &msg_turn_2, &files, 4096)
+            .await;
+        assert!(
+            revoked_access.is_err(),
+            "revoked grant must be rejected before cache lookup"
+        );
+
+        // Refreshed grant_id for the same unchanged file must also hit the cache.
+        let refreshed_grant = files
+            .access
+            .grant_existing(
+                owner,
+                &file_path,
+                false,
+                crate::files::access::GrantSource::Attachment,
+            )
+            .unwrap();
+        assert_ne!(refreshed_grant.grant_id, first_attachment.grant_id);
+        let refreshed_attachment = crate::agents::models::AgentAttachment {
+            path: refreshed_grant.path,
+            grant_id: refreshed_grant.grant_id,
+            name: first_attachment.name.clone(),
+            source: first_attachment.source,
+        };
+        let msg_refreshed = ChatMessage {
+            role: ChatRole::User,
+            content: "reopened session question".to_owned(),
+            attachments: Some(vec![refreshed_attachment.clone()]),
+        };
+        let count_3 = Arc::clone(&parse_count);
+        let third_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                4096,
+                move || {
+                    count_3.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(third_context, first_context);
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "refreshing attachment.grant_id must reuse cached attachment"
+        );
+
+        // Security boundary: another window cannot read the cached entry with the first window's grant.
+        let cross_window = runtime
+            .attachment_context("other-window", "conv-reuse", &msg_refreshed, &files, 4096)
+            .await;
+        assert!(
+            cross_window.is_err(),
+            "cross-window grant must still be rejected before cache lookup"
+        );
+
+        // Changing maximum_chars must miss and re-parse.
+        let count_4 = Arc::clone(&parse_count);
+        let budget_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                2048,
+                move || {
+                    count_4.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(budget_context.contains("quarterly metrics"));
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            2,
+            "changing maximum_chars must miss cache"
+        );
+
+        // Modifying file size/mtime must miss and return fresh content.
+        std::fs::write(&file_path, "updated quarterly metrics with more detail").unwrap();
+        let count_5 = Arc::clone(&parse_count);
+        let updated_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                4096,
+                move || {
+                    count_5.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated_context.contains("updated quarterly metrics with more detail"));
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            3,
+            "modifying file size/mtime must miss cache"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attachment_calls_coalesce_via_singleflight() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) =
+            test_attachment(&files, owner, temp.path(), "shared.txt", &"X".repeat(2048));
+        let runtime = Arc::new(AgentRuntime::default());
+        let parse_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut handles = Vec::with_capacity(8);
+        for index in 0..8 {
+            let runtime = Arc::clone(&runtime);
+            let files = Arc::clone(&files);
+            let parse_count = Arc::clone(&parse_count);
+            let barrier = Arc::clone(&barrier);
+            let attachment = attachment.clone();
+            handles.push(tokio::spawn(async move {
+                let message = ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("parallel question {index}"),
+                    attachments: Some(vec![attachment]),
+                };
+                barrier.wait().await;
+                runtime
+                    .attachment_context_inner(
+                        owner,
+                        "conv-singleflight",
+                        &message,
+                        &files,
+                        4096,
+                        move || {
+                            parse_count.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(30));
+                        },
+                    )
+                    .await
+            }));
+        }
+
+        let mut results = Vec::with_capacity(8);
+        for handle in handles {
+            results.push(handle.await.unwrap().unwrap());
+        }
+
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "8 concurrent callers for the same attachment key must execute only 1 parse"
+        );
+        for result in &results[1..] {
+            assert_eq!(result, &results[0]);
+        }
+        assert!(
+            runtime.attachment_in_flight.lock().is_empty(),
+            "in-flight singleflight map must be empty after completion"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_singleflight_leader_cleans_up_and_allows_follower_to_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) =
+            test_attachment(&files, owner, temp.path(), "cancel.txt", "recoverable text");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "read".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let leader_started_for_hook = Arc::clone(&leader_started);
+        let release_leader = Arc::new(tokio::sync::Notify::new());
+
+        let runtime_leader = Arc::clone(&runtime);
+        let files_leader = Arc::clone(&files);
+        let message_leader = message.clone();
+        let leader_handle = tokio::spawn(async move {
+            runtime_leader
+                .attachment_context_inner(
+                    owner,
+                    "conv-cancel-sf",
+                    &message_leader,
+                    &files_leader,
+                    4096,
+                    move || {
+                        leader_started_for_hook.notify_one();
+                        std::thread::sleep(Duration::from_millis(20));
+                    },
+                )
+                .await
+        });
+
+        // Wait until leader registers in-flight and starts, then spawn follower and abort leader.
+        leader_started.notified().await;
+        let runtime_follower = Arc::clone(&runtime);
+        let files_follower = Arc::clone(&files);
+        let follower_handle = tokio::spawn(async move {
+            runtime_follower
+                .attachment_context(owner, "conv-cancel-sf", &message, &files_follower, 4096)
+                .await
+        });
+        leader_handle.abort();
+        let _ = leader_handle.await;
+        drop(release_leader);
+
+        let follower_result = follower_handle.await.unwrap().unwrap();
+        assert!(follower_result.contains("recoverable text"));
+        assert!(
+            runtime.attachment_in_flight.lock().is_empty(),
+            "in-flight entry must be cleaned up after leader cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_window_evicts_owned_attachment_cache_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let (_, att_a) =
+            test_attachment(&files, "window-a", temp.path(), "a.txt", &"A".repeat(512));
+        let (_, att_b) =
+            test_attachment(&files, "window-b", temp.path(), "b.txt", &"B".repeat(512));
+
+        let msg_a = ChatMessage {
+            role: ChatRole::User,
+            content: "read a".to_owned(),
+            attachments: Some(vec![att_a]),
+        };
+        let msg_b = ChatMessage {
+            role: ChatRole::User,
+            content: "read b".to_owned(),
+            attachments: Some(vec![att_b]),
+        };
+
+        let runtime = AgentRuntime::default();
+        runtime
+            .attachment_context("window-a", "conv-a1", &msg_a, &files, 4096)
+            .await
+            .unwrap();
+        runtime
+            .attachment_context("window-a", "conv-a2", &msg_a, &files, 4096)
+            .await
+            .unwrap();
+        runtime
+            .attachment_context("window-b", "conv-b1", &msg_b, &files, 4096)
+            .await
+            .unwrap();
+
+        assert!(runtime.attachment_cache_bytes() > 0);
+        runtime.cancel_window("window-a");
+
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert!(!cache.contains_key("conv-a1"));
+            assert!(!cache.contains_key("conv-a2"));
+            assert!(cache.contains_key("conv-b1"));
+        }
+
+        runtime.cancel_window("window-b");
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "all cached attachment bytes must be reclaimed after owning windows close"
+        );
     }
 }
