@@ -1,5 +1,5 @@
 
-import type { PdfFontDescriptor } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfFontDescriptor } from './mupdf-protocol'
 
 type MuPdfApi = typeof import('mupdf').default
 
@@ -11,6 +11,8 @@ export interface OpenDocumentState {
   journalEnabled: boolean
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
   fontDescriptors: Map<string, PdfFontDescriptor>
+  annotationsByPage?: Map<number, PdfAnnotationRecord[]>
+  annotationPageById?: Map<string, number>
 }
 
 export interface WorkerResult {
@@ -21,6 +23,7 @@ export interface WorkerResult {
 export interface LocatedAnnotation {
   page: InstanceType<typeof mupdf.PDFPage>
   annotation: InstanceType<typeof mupdf.PDFAnnotation>
+  pageIndex: number
 }
 
 export class PdfWorkerError extends Error {

@@ -1,0 +1,534 @@
+import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import {
+  getShrinkStoreCalls,
+  initializeMuPdf,
+  mupdf,
+  type OpenDocumentState,
+} from '../src/lightweight-office/pdf/mupdf-engine'
+import {
+  findEditableAnnotation,
+  isAnnotationIndexReady,
+  listAnnotations,
+  mutationResult,
+  mutationTransfer,
+  openResult,
+} from '../src/lightweight-office/pdf/mupdf-annotations'
+import {
+  createImageAnnotation,
+  deleteAnnotation,
+  deletePageImage,
+  replaceBodyText,
+  updateAnnotationGeometry,
+  upsertTextAnnotation,
+  withOperation,
+} from '../src/lightweight-office/pdf/mupdf-edits'
+import type {
+  PdfAnnotationRecord,
+  PdfImageAnnotationRecord,
+  PdfTextAnnotationRecord,
+} from '../src/lightweight-office/pdf/mupdf-protocol'
+import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+
+const PNG_1X1 = Uint8Array.from([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+  0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+  0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176,
+  0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+])
+
+function createMultiPagePdf(pageCount: number): Uint8Array {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    for (let i = 0; i < pageCount; i += 1) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 400, 500],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 12 Tf 36 440 Td (Page ${i + 1} body text) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+    }
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+}
+
+function createDocumentState(pdfBytes: Uint8Array, id: string): OpenDocumentState {
+  return {
+    documentId: id,
+    document: new mupdf.PDFDocument(pdfBytes),
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    fonts: new Map(),
+    fontDescriptors: new Map(),
+    annotationsByPage: new Map(),
+    annotationPageById: new Map(),
+  }
+}
+
+function destroyDocumentState(state: OpenDocumentState): void {
+  for (const font of state.fonts.values()) destroyObject(font)
+  state.fonts.clear()
+  state.fontDescriptors.clear()
+  state.annotationsByPage?.clear()
+  state.annotationPageById?.clear()
+  destroyObject(state.document)
+}
+
+function makeTextRecord(pageIndex: number, text: string, id = crypto.randomUUID()): PdfTextAnnotationRecord {
+  return {
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.12 },
+    text,
+    font: {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal',
+    },
+    fontSize: 14,
+    underline: false,
+    color: '#112233',
+    align: 'left',
+  }
+}
+
+function makeImageRecord(pageIndex: number, id = crypto.randomUUID()): PdfImageAnnotationRecord {
+  return {
+    id,
+    type: 'image',
+    pageIndex,
+    rect: { x: 0.15, y: 0.15, width: 0.2, height: 0.2 },
+    mimeType: 'image/png',
+  }
+}
+
+function stripPreviews(records: readonly PdfAnnotationRecord[]): PdfAnnotationRecord[] {
+  return records.map((record) => {
+    if (record.type === 'image' && record.previewPng !== undefined) {
+      const { previewPng: _omitted, ...rest } = record
+      return rest
+    }
+    return record
+  })
+}
+
+/**
+ * Compute ground-truth annotations by scanning the same live PDFDocument using
+ * an isolated shadow state so `state`'s incremental index is not disturbed.
+ */
+function freshFullScan(state: OpenDocumentState): PdfAnnotationRecord[] {
+  const shadow: OpenDocumentState = {
+    documentId: `${state.documentId}-shadow`,
+    document: state.document,
+    encrypted: state.encrypted,
+    authenticated: state.authenticated,
+    journalEnabled: state.journalEnabled,
+    fonts: state.fonts,
+    fontDescriptors: state.fontDescriptors,
+    annotationsByPage: new Map(),
+    annotationPageById: new Map(),
+  }
+  return listAnnotations(shadow, false)
+}
+
+function assertMatchesFreshScan(
+  label: string,
+  state: OpenDocumentState,
+  actual: readonly PdfAnnotationRecord[],
+): void {
+  const expected = freshFullScan(state)
+  assert.deepEqual(
+    stripPreviews(actual),
+    expected,
+    `${label}: incremental annotation list diverged from fresh full-document scan`,
+  )
+  for (let i = 1; i < actual.length; i += 1) {
+    assert.ok(
+      actual[i]!.pageIndex >= actual[i - 1]!.pageIndex,
+      `${label}: annotations must remain ordered by ascending pageIndex`,
+    )
+  }
+}
+
+function assertLoadedOnlyPage(loadedPages: readonly number[], targetPage: number, label: string): void {
+  assert.ok(
+    loadedPages.length > 0 && loadedPages.every((p) => p === targetPage),
+    `${label}: expected only page ${targetPage} to be loaded, got [${loadedPages.join(',')}]`,
+  )
+}
+
+function testTargetedLookupParityAndStoreTrimming(): void {
+  const pageCount = 200
+  const pdfBytes = createMultiPagePdf(pageCount)
+  const state = createDocumentState(pdfBytes, 'targeted-200p')
+
+  const originalLoadPage = state.document.loadPage.bind(state.document)
+  let loadedPages: number[] = []
+  state.document.loadPage = ((pageIndex: number) => {
+    loadedPages.push(pageIndex)
+    return originalLoadPage(pageIndex)
+  }) as typeof state.document.loadPage
+
+  try {
+    // 1. openResult populates the incremental index and trims the MuPDF store.
+    const trimsBeforeOpen = getShrinkStoreCalls()
+    const opened = openResult(state)
+    assert.equal(opened.pages.length, pageCount)
+    assert.equal(isAnnotationIndexReady(state), true, 'openResult must populate the incremental index')
+    assert.equal(state.annotationsByPage?.size, pageCount)
+    assert.equal(loadedPages.length, pageCount, 'openResult performs a single 1xN pass')
+    assert.ok(getShrinkStoreCalls() > trimsBeforeOpen, 'openResult must invoke trimStore(0)')
+
+    // 2. Create text annotation on page 120 -> loads ONLY page 120.
+    const text120 = makeTextRecord(120, 'Initial note on page 120')
+    loadedPages = []
+    const trimsBeforeCreate = getShrinkStoreCalls()
+    let affected = -1
+    withOperation(state, 'Create text', () => {
+      affected = upsertTextAnnotation(state, text120)
+    })
+    assert.equal(affected, 120)
+    const afterCreateText = mutationResult(state, { dirtyPages: [affected] })
+    assertLoadedOnlyPage(loadedPages, 120, 'create text')
+    assert.equal(getShrinkStoreCalls(), trimsBeforeCreate, 'O(1) create text must not trigger full-scan trimStore')
+    assert.equal(mutationTransfer(afterCreateText).length, 0)
+    assertMatchesFreshScan('create text on page 120', state, afterCreateText.annotations)
+
+    // 3. Edit existing text annotation on page 120 -> loads ONLY page 120.
+    const edited120: PdfTextAnnotationRecord = { ...text120, text: 'Updated note on page 120' }
+    loadedPages = []
+    withOperation(state, 'Update text', () => {
+      affected = upsertTextAnnotation(state, edited120)
+    })
+    assert.equal(affected, 120)
+    const afterEditText = mutationResult(state, { dirtyPages: [affected] })
+    assertLoadedOnlyPage(loadedPages, 120, 'edit text')
+    assertMatchesFreshScan('edit text on page 120', state, afterEditText.annotations)
+
+    // 4. Move text annotation on page 120 via updateAnnotationGeometry -> loads ONLY page 120.
+    const moved120: PdfTextAnnotationRecord = {
+      ...edited120,
+      rect: { x: 0.25, y: 0.35, width: 0.5, height: 0.14 },
+    }
+    loadedPages = []
+    withOperation(state, 'Move text', () => {
+      affected = updateAnnotationGeometry(state, moved120)
+    })
+    assert.equal(affected, 120)
+    const afterMoveText = mutationResult(state, { dirtyPages: [affected] })
+    assertLoadedOnlyPage(loadedPages, 120, 'move text')
+    assertMatchesFreshScan('move text on page 120', state, afterMoveText.annotations)
+
+    // 5. Create image annotation on page 15 -> loads ONLY page 15, transfers previewPng, strips cached preview.
+    const img15 = makeImageRecord(15)
+    loadedPages = []
+    withOperation(state, 'Create image', () => {
+      createImageAnnotation(state, img15, PNG_1X1.buffer.slice(0))
+    })
+    const afterCreateImg = mutationResult(state, {
+      dirtyPages: [img15.pageIndex],
+      previewImageIds: new Set([img15.id]),
+    })
+    assertLoadedOnlyPage(loadedPages, 15, 'create image')
+    assert.equal(mutationTransfer(afterCreateImg).length, 1, 'createImage must transfer 1 previewPng buffer')
+    const imgRecord = afterCreateImg.annotations.find((r) => r.id === img15.id)
+    assert.ok(imgRecord?.type === 'image' && imgRecord.previewPng instanceof ArrayBuffer)
+    const cachedPage15 = state.annotationsByPage?.get(15) ?? []
+    assert.equal(
+      cachedPage15.some((r) => r.type === 'image' && r.previewPng !== undefined),
+      false,
+      'cached annotationsByPage must strip previewPng to avoid retaining detached buffers',
+    )
+    assertMatchesFreshScan('create image on page 15', state, afterCreateImg.annotations)
+
+    // 6. Move image annotation on page 15 -> loads ONLY page 15.
+    const movedImg15: PdfImageAnnotationRecord = {
+      ...img15,
+      rect: { x: 0.3, y: 0.3, width: 0.25, height: 0.25 },
+    }
+    loadedPages = []
+    withOperation(state, 'Move image', () => {
+      affected = updateAnnotationGeometry(state, movedImg15)
+    })
+    assert.equal(affected, 15)
+    const afterMoveImg = mutationResult(state, {
+      dirtyPages: [affected],
+      previewImageIds: new Set([movedImg15.id]),
+    })
+    assertLoadedOnlyPage(loadedPages, 15, 'move image')
+    assert.equal(mutationTransfer(afterMoveImg).length, 1)
+    assertMatchesFreshScan('move image on page 15', state, afterMoveImg.annotations)
+
+    // 7. replaceBodyText on page 80 -> loads ONLY page 80, zero image preview transfers.
+    const replaced80 = makeTextRecord(80, 'Replaced body text on page 80')
+    loadedPages = []
+    withOperation(state, 'Replace body text', () => {
+      replaceBodyText(state, 80, { x: 0.05, y: 0.05, width: 0.4, height: 0.08 }, replaced80)
+    })
+    const afterReplace = mutationResult(state, { dirtyPages: [80] })
+    assertLoadedOnlyPage(loadedPages, 80, 'replaceBodyText')
+    assert.equal(mutationTransfer(afterReplace).length, 0, 'replaceBodyText must not re-rasterize untouched image stamps')
+    assertMatchesFreshScan('replaceBodyText on page 80', state, afterReplace.annotations)
+
+    // 8. deletePageImage on page 15 -> loads ONLY page 15.
+    loadedPages = []
+    withOperation(state, 'Delete page image', () => {
+      deletePageImage(state, 15, { x: 0.6, y: 0.6, width: 0.2, height: 0.2 })
+    })
+    const afterDeletePageImg = mutationResult(state, { dirtyPages: [15] })
+    assertLoadedOnlyPage(loadedPages, 15, 'deletePageImage')
+    assertMatchesFreshScan('deletePageImage on page 15', state, afterDeletePageImg.annotations)
+
+    // 9. deleteAnnotation on page 120 -> resolves page from annotationPageById, loads ONLY page 120.
+    loadedPages = []
+    withOperation(state, 'Delete text annotation', () => {
+      affected = deleteAnnotation(state, text120.id)
+    })
+    assert.equal(affected, 120)
+    const afterDelete = mutationResult(state, { dirtyPages: [affected] })
+    assertLoadedOnlyPage(loadedPages, 120, 'deleteAnnotation')
+    assert.equal(state.annotationPageById?.has(text120.id), false)
+    assertMatchesFreshScan('deleteAnnotation on page 120', state, afterDelete.annotations)
+
+    // 10. Fallback full scan in findEditableAnnotation invokes trimStore(0).
+    state.annotationPageById?.delete(replaced80.id)
+    const trimsBeforeFallback = getShrinkStoreCalls()
+    loadedPages = []
+    const locatedFallback = findEditableAnnotation(state, replaced80.id, 0)
+    assert.ok(locatedFallback, 'fallback full scan must still locate annotation on page 80')
+    assert.equal(locatedFallback.pageIndex, 80)
+    destroyObject(locatedFallback.annotation)
+    destroyObject(locatedFallback.page)
+    assert.ok(loadedPages.includes(0) && loadedPages.includes(80), 'fallback must check hint page 0 then scan to page 80')
+    assert.ok(getShrinkStoreCalls() > trimsBeforeFallback, 'fallback full scan in findEditableAnnotation must call trimStore(0)')
+    // Restore index mapping before undo/redo checks.
+    state.annotationPageById?.set(replaced80.id, 80)
+
+    // 11. Undo & Redo perform full rebuild, invoke trimStore(0), and preserve parity.
+    const trimsBeforeUndo = getShrinkStoreCalls()
+    state.document.undo()
+    const afterUndo = mutationResult(state, { previewImageIds: 'all', fullRebuild: true })
+    assert.ok(getShrinkStoreCalls() > trimsBeforeUndo, 'undo full rebuild must call trimStore(0)')
+    assert.ok(afterUndo.annotations.some((r) => r.id === text120.id), 'undo must restore deleted text annotation')
+    const undoImg = afterUndo.annotations.find((r) => r.id === img15.id)
+    assert.ok(undoImg?.type === 'image' && undoImg.previewPng instanceof ArrayBuffer, 'undo must restore image previewPng')
+    assertMatchesFreshScan('undo after delete', state, afterUndo.annotations)
+
+    const trimsBeforeRedo = getShrinkStoreCalls()
+    state.document.redo()
+    const afterRedo = mutationResult(state, { previewImageIds: 'all', fullRebuild: true })
+    assert.ok(getShrinkStoreCalls() > trimsBeforeRedo, 'redo full rebuild must call trimStore(0)')
+    assert.equal(afterRedo.annotations.some((r) => r.id === text120.id), false, 'redo must re-delete text annotation')
+    assertMatchesFreshScan('redo after undo', state, afterRedo.annotations)
+
+    // 12. Aborted withOperation invalidates the index without corrupting subsequent results.
+    assert.throws(() => {
+      withOperation(state, 'Failing op', () => {
+        upsertTextAnnotation(state, makeTextRecord(50, 'Transient note'))
+        throw new Error('simulated failure inside withOperation')
+      })
+    }, /simulated failure/)
+    assert.equal(isAnnotationIndexReady(state), false, 'aborted withOperation must invalidate the incremental index')
+    const afterRecovery = mutationResult(state, { dirtyPages: [50] })
+    assert.equal(isAnnotationIndexReady(state), true, 'subsequent mutationResult must rebuild the invalidated index')
+    assertMatchesFreshScan('recovery after aborted withOperation', state, afterRecovery.annotations)
+  } finally {
+    destroyDocumentState(state)
+  }
+}
+
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1]! + sorted[mid]!) / 2
+    : sorted[mid]!
+}
+
+interface BenchmarkSummary {
+  pageCount: number
+  baselineMedianMs: number
+  incrementalMedianMs: number
+  baselineRssDeltaMiB: number
+  incrementalRssDeltaMiB: number
+  speedup: number
+}
+
+function untrimmedFullLookup(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  annotationId: string,
+): { page: InstanceType<typeof mupdf.PDFPage>; annotation: InstanceType<typeof mupdf.PDFAnnotation> } | null {
+  for (let pageIndex = 0; pageIndex < doc.countPages(); pageIndex += 1) {
+    const page = doc.loadPage(pageIndex)
+    let match: InstanceType<typeof mupdf.PDFAnnotation> | undefined
+    try {
+      const annotations = page.getAnnotations()
+      try {
+        match = annotations.find((annotation) => annotation.getName() === `WAE:${annotationId}`)
+        if (match) return { page, annotation: match }
+      } finally {
+        for (const annotation of annotations) if (annotation !== match) destroyObject(annotation)
+      }
+    } finally {
+      if (!match) destroyObject(page)
+    }
+  }
+  return null
+}
+
+function untrimmedFullList(doc: InstanceType<typeof mupdf.PDFDocument>): number {
+  let count = 0
+  for (let pageIndex = 0; pageIndex < doc.countPages(); pageIndex += 1) {
+    const page = doc.loadPage(pageIndex)
+    try {
+      const annotations = page.getAnnotations()
+      try {
+        count += annotations.length
+      } finally {
+        annotations.forEach(destroyObject)
+      }
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return count
+}
+
+function runAbBenchmark(pageCount: number, runs = 5): BenchmarkSummary {
+  const pdfBytes = createMultiPagePdf(pageCount)
+  const targetPage = Math.floor(pageCount / 2)
+
+  // Baseline (A): full-document lookup + full-document annotation listing without store trimming.
+  const baselineLatencies: number[] = []
+  const baselineState = createDocumentState(pdfBytes, `bench-baseline-${pageCount}`)
+  let baselineRssDeltaMiB = 0
+  try {
+    openResult(baselineState)
+    const note = makeTextRecord(targetPage, 'Baseline note')
+    withOperation(baselineState, 'Seed baseline', () => {
+      upsertTextAnnotation(baselineState, note)
+    })
+    mutationResult(baselineState, { dirtyPages: [targetPage] })
+
+    const rssStart = process.memoryUsage().rss
+    for (let run = 0; run < runs; run += 1) {
+      const moved: PdfTextAnnotationRecord = {
+        ...note,
+        rect: { x: 0.1 + run * 0.02, y: 0.25, width: 0.5, height: 0.12 },
+      }
+      const t0 = performance.now()
+      withOperation(baselineState, 'Baseline move', () => {
+        const located = untrimmedFullLookup(baselineState.document, moved.id)
+        assert.ok(located)
+        try {
+          updateAnnotationGeometry(baselineState, moved)
+        } finally {
+          destroyObject(located.annotation)
+          destroyObject(located.page)
+        }
+      })
+      assert.ok(untrimmedFullList(baselineState.document) >= 1)
+      baselineLatencies.push(performance.now() - t0)
+    }
+    baselineRssDeltaMiB = (process.memoryUsage().rss - rssStart) / (1024 * 1024)
+  } finally {
+    destroyDocumentState(baselineState)
+  }
+
+  // Incremental (B): targeted page lookup + dirtyPages incremental mutationResult.
+  const incrementalLatencies: number[] = []
+  const incState = createDocumentState(pdfBytes, `bench-incremental-${pageCount}`)
+  let incrementalRssDeltaMiB = 0
+  try {
+    openResult(incState)
+    const note = makeTextRecord(targetPage, 'Incremental note')
+    let seedPage = targetPage
+    withOperation(incState, 'Seed incremental', () => {
+      seedPage = upsertTextAnnotation(incState, note)
+    })
+    mutationResult(incState, { dirtyPages: [seedPage] })
+
+    // Warm up one incremental move so V8/WASM first-touch allocations settle before RSS measurement.
+    withOperation(incState, 'Warmup move', () => {
+      seedPage = updateAnnotationGeometry(incState, {
+        ...note,
+        rect: { x: 0.11, y: 0.25, width: 0.5, height: 0.12 },
+      })
+    })
+    mutationResult(incState, { dirtyPages: [seedPage] })
+
+    const rssStart = process.memoryUsage().rss
+    for (let run = 0; run < runs; run += 1) {
+      const moved: PdfTextAnnotationRecord = {
+        ...note,
+        rect: { x: 0.12 + run * 0.02, y: 0.25, width: 0.5, height: 0.12 },
+      }
+      const t0 = performance.now()
+      let dirtyPage = moved.pageIndex
+      withOperation(incState, 'Incremental move', () => {
+        dirtyPage = updateAnnotationGeometry(incState, moved)
+      })
+      mutationResult(incState, { dirtyPages: [dirtyPage] })
+      incrementalLatencies.push(performance.now() - t0)
+    }
+    incrementalRssDeltaMiB = (process.memoryUsage().rss - rssStart) / (1024 * 1024)
+  } finally {
+    destroyDocumentState(incState)
+  }
+
+  const baselineMedianMs = median(baselineLatencies)
+  const incrementalMedianMs = median(incrementalLatencies)
+  return {
+    pageCount,
+    baselineMedianMs,
+    incrementalMedianMs,
+    baselineRssDeltaMiB,
+    incrementalRssDeltaMiB,
+    speedup: baselineMedianMs / Math.max(incrementalMedianMs, 0.001),
+  }
+}
+
+async function main(): Promise<void> {
+  await initializeMuPdf()
+
+  testTargetedLookupParityAndStoreTrimming()
+
+  const budgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR ?? '1') || 1)
+  for (const pageCount of [200, 500]) {
+    const summary = runAbBenchmark(pageCount, 5)
+    console.log(
+      `[bench ${summary.pageCount}p] baseline=${summary.baselineMedianMs.toFixed(2)}ms `
+      + `incremental=${summary.incrementalMedianMs.toFixed(2)}ms `
+      + `speedup=${summary.speedup.toFixed(1)}x `
+      + `rssDelta(base=${summary.baselineRssDeltaMiB.toFixed(2)}MiB, inc=${summary.incrementalRssDeltaMiB.toFixed(2)}MiB)`,
+    )
+    assert.ok(
+      summary.incrementalMedianMs < summary.baselineMedianMs,
+      `${pageCount}p: expected incremental median (${summary.incrementalMedianMs.toFixed(2)}ms) < baseline (${summary.baselineMedianMs.toFixed(2)}ms)`,
+    )
+    assert.ok(
+      summary.incrementalMedianMs < 1.5 * budgetFactor,
+      `${pageCount}p: expected incremental median < ${(1.5 * budgetFactor).toFixed(2)}ms, got ${summary.incrementalMedianMs.toFixed(2)}ms`,
+    )
+    assert.ok(
+      summary.incrementalRssDeltaMiB <= Math.max(summary.baselineRssDeltaMiB + 2, 8),
+      `${pageCount}p: expected incremental RSS growth (${summary.incrementalRssDeltaMiB.toFixed(2)}MiB) to remain bounded`,
+    )
+  }
+
+  console.log('PASS: PDF incremental annotation index, targeted lookup, store trimming, and A/B benchmarks')
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exit(1)
+})

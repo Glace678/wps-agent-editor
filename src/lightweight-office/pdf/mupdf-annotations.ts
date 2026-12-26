@@ -1,7 +1,7 @@
 import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
-import { copyArrayBuffer, mupdf, requireAuthenticated, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
+import { copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
@@ -121,28 +121,151 @@ export function pageTextAnnotations(
   return records
 }
 
-function listAnnotations(
+function stripImagePreview(record: PdfAnnotationRecord): PdfAnnotationRecord {
+  if (record.type === 'image' && record.previewPng !== undefined) {
+    const { previewPng: _omitted, ...rest } = record
+    return rest
+  }
+  return record
+}
+
+function ensureAnnotationIndex(state: OpenDocumentState): {
+  annotationsByPage: Map<number, PdfAnnotationRecord[]>
+  annotationPageById: Map<string, number>
+} {
+  if (!state.annotationsByPage) state.annotationsByPage = new Map()
+  if (!state.annotationPageById) state.annotationPageById = new Map()
+  return {
+    annotationsByPage: state.annotationsByPage,
+    annotationPageById: state.annotationPageById,
+  }
+}
+
+export function isAnnotationIndexReady(state: OpenDocumentState): boolean {
+  if (!state.annotationsByPage || !state.annotationPageById) return false
+  const count = state.document.countPages()
+  return count > 0 && state.annotationsByPage.size === count
+}
+
+export function invalidateAnnotationIndex(state: OpenDocumentState): void {
+  state.annotationsByPage?.clear()
+  state.annotationPageById?.clear()
+}
+
+function readPageAnnotations(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  includeImagePreview: ImagePreviewSelection,
+): PdfAnnotationRecord[] {
+  const records: PdfAnnotationRecord[] = []
+  const annotations = page.getAnnotations()
+  try {
+    for (const annotation of annotations) {
+      const record = readWaeRecord(page, pageIndex, annotation, includeImagePreview)
+      if (record) records.push(record)
+    }
+  } finally {
+    annotations.forEach(destroyObject)
+  }
+  return records
+}
+
+export function listAnnotations(
   state: OpenDocumentState,
   includeImagePreview: ImagePreviewSelection = false,
 ): PdfAnnotationRecord[] {
+  const { annotationsByPage, annotationPageById } = ensureAnnotationIndex(state)
+  annotationsByPage.clear()
+  annotationPageById.clear()
+
   const records: PdfAnnotationRecord[] = []
-  for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    try {
-      const annotations = page.getAnnotations()
+  try {
+    const count = state.document.countPages()
+    for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
+      const page = state.document.loadPage(pageIndex)
       try {
-        for (const annotation of annotations) {
-          const record = readWaeRecord(page, pageIndex, annotation, includeImagePreview)
-          if (record) records.push(record)
+        const pageRecords = readPageAnnotations(page, pageIndex, includeImagePreview)
+        const cachedRecords: PdfAnnotationRecord[] = []
+        for (const record of pageRecords) {
+          records.push(record)
+          cachedRecords.push(stripImagePreview(record))
+          annotationPageById.set(record.id, pageIndex)
         }
+        annotationsByPage.set(pageIndex, cachedRecords)
       } finally {
-        annotations.forEach(destroyObject)
+        destroyObject(page)
       }
-    } finally {
-      destroyObject(page)
+    }
+    return records
+  } catch (error) {
+    invalidateAnnotationIndex(state)
+    throw error
+  } finally {
+    trimStore(0)
+  }
+}
+
+function refreshDirtyPages(
+  state: OpenDocumentState,
+  dirtyPages: readonly number[],
+  includeImagePreview: ImagePreviewSelection,
+): PdfAnnotationRecord[] {
+  const { annotationsByPage, annotationPageById } = ensureAnnotationIndex(state)
+  const count = state.document.countPages()
+  const uniqueDirty = new Set<number>()
+  for (const pageIndex of dirtyPages) {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= count) {
+      return listAnnotations(state, includeImagePreview)
+    }
+    uniqueDirty.add(pageIndex)
+  }
+  if (includeImagePreview instanceof Set) {
+    for (const id of includeImagePreview) {
+      const indexedPage = annotationPageById.get(id)
+      if (indexedPage !== undefined && indexedPage >= 0 && indexedPage < count) {
+        uniqueDirty.add(indexedPage)
+      }
     }
   }
-  return records
+
+  const freshByPage = new Map<number, PdfAnnotationRecord[]>()
+  try {
+    for (const pageIndex of uniqueDirty) {
+      const previous = annotationsByPage.get(pageIndex)
+      if (previous) {
+        for (const oldRecord of previous) {
+          if (annotationPageById.get(oldRecord.id) === pageIndex) {
+            annotationPageById.delete(oldRecord.id)
+          }
+        }
+      }
+      const page = state.document.loadPage(pageIndex)
+      try {
+        const pageRecords = readPageAnnotations(page, pageIndex, includeImagePreview)
+        const cachedRecords: PdfAnnotationRecord[] = []
+        for (const record of pageRecords) {
+          cachedRecords.push(stripImagePreview(record))
+          annotationPageById.set(record.id, pageIndex)
+        }
+        annotationsByPage.set(pageIndex, cachedRecords)
+        freshByPage.set(pageIndex, pageRecords)
+      } finally {
+        destroyObject(page)
+      }
+    }
+  } catch (error) {
+    invalidateAnnotationIndex(state)
+    throw error
+  }
+
+  const flattened: PdfAnnotationRecord[] = []
+  for (const [pageIndex, cachedRecords] of annotationsByPage) {
+    const pageRecords = freshByPage.get(pageIndex) ?? cachedRecords
+    for (const record of pageRecords) {
+      flattened.push(record)
+    }
+  }
+  return flattened
 }
 
 /**
@@ -154,43 +277,53 @@ function inspectDocumentPages(state: OpenDocumentState): {
   annotations: PdfAnnotationRecord[]
   hasSignatures: boolean
 } {
+  const { annotationsByPage, annotationPageById } = ensureAnnotationIndex(state)
+  annotationsByPage.clear()
+  annotationPageById.clear()
+
   const pages: PdfPageInfo[] = []
   const annotations: PdfAnnotationRecord[] = []
   let hasSignatures = false
-  const count = state.document.countPages()
-  for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    try {
-      const bounds = pageBounds(page)
-      pages.push({
-        index: pageIndex,
-        width: bounds[2] - bounds[0],
-        height: bounds[3] - bounds[1],
-      })
-      if (!hasSignatures) {
-        const widgets = page.getWidgets()
-        try {
-          if (widgets.some((widget) => widget.getFieldType() === 'signature')) {
-            hasSignatures = true
-          }
-        } finally {
-          widgets.forEach(destroyObject)
-        }
-      }
-      const pageAnnots = page.getAnnotations()
+  try {
+    const count = state.document.countPages()
+    for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
+      const page = state.document.loadPage(pageIndex)
       try {
-        for (const annotation of pageAnnots) {
-          const record = readWaeRecord(page, pageIndex, annotation, true)
-          if (record) annotations.push(record)
+        const bounds = pageBounds(page)
+        pages.push({
+          index: pageIndex,
+          width: bounds[2] - bounds[0],
+          height: bounds[3] - bounds[1],
+        })
+        if (!hasSignatures) {
+          const widgets = page.getWidgets()
+          try {
+            if (widgets.some((widget) => widget.getFieldType() === 'signature')) {
+              hasSignatures = true
+            }
+          } finally {
+            widgets.forEach(destroyObject)
+          }
         }
+        const pageRecords = readPageAnnotations(page, pageIndex, true)
+        const cachedRecords: PdfAnnotationRecord[] = []
+        for (const record of pageRecords) {
+          annotations.push(record)
+          cachedRecords.push(stripImagePreview(record))
+          annotationPageById.set(record.id, pageIndex)
+        }
+        annotationsByPage.set(pageIndex, cachedRecords)
       } finally {
-        pageAnnots.forEach(destroyObject)
+        destroyObject(page)
       }
-    } finally {
-      destroyObject(page)
     }
+    return { pages, annotations, hasSignatures }
+  } catch (error) {
+    invalidateAnnotationIndex(state)
+    throw error
+  } finally {
+    trimStore(0)
   }
-  return { pages, annotations, hasSignatures }
 }
 
 function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
@@ -233,6 +366,15 @@ export interface MutationResultOptions {
    * removed Stamp annotations. Defaults to no Stamp re-rasterization.
    */
   previewImageIds?: ReadonlySet<string> | 'all'
+  /**
+   * Page indices modified by the mutation. When provided and the incremental
+   * per-page annotation index is populated, only these pages are reloaded.
+   */
+  dirtyPages?: readonly number[]
+  /**
+   * Force a full-document annotation index rebuild (e.g. after undo/redo).
+   */
+  fullRebuild?: boolean
 }
 
 export function mutationResult(
@@ -244,8 +386,14 @@ export function mutationResult(
     : (options?.previewImageIds && options.previewImageIds.size > 0
         ? options.previewImageIds
         : false)
+  const useIncremental = !options?.fullRebuild
+    && options?.dirtyPages !== undefined
+    && previewSelection !== true
+    && isAnnotationIndexReady(state)
   return {
-    annotations: listAnnotations(state, previewSelection),
+    annotations: useIncremental
+      ? refreshDirtyPages(state, options.dirtyPages!, previewSelection)
+      : listAnnotations(state, previewSelection),
     ...journalState(state),
   }
 }
@@ -257,25 +405,80 @@ export function mutationTransfer(result: PdfMutationResult): Transferable[] {
   ))
 }
 
-export function findEditableAnnotation(state: OpenDocumentState, annotationId: string): LocatedAnnotation | null {
-  for (let pageIndex = 0; pageIndex < state.document.countPages(); pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    let match: LocatedAnnotation['annotation'] | undefined
-    try {
-      const annotations = page.getAnnotations()
-      try {
-        match = annotations.find((annotation) => (
-          readWaeRecord(page, pageIndex, annotation, false)?.id === annotationId
-        ))
-        if (match) return { page, annotation: match }
-      } finally {
-        for (const annotation of annotations) if (annotation !== match) destroyObject(annotation)
-      }
-    } finally {
-      if (!match) destroyObject(page)
+export function findAnnotationOnPage(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotationId: string,
+): InstanceType<typeof mupdf.PDFAnnotation> | null {
+  const annotations = page.getAnnotations()
+  let match: InstanceType<typeof mupdf.PDFAnnotation> | undefined
+  try {
+    match = annotations.find((annotation) => (
+      readWaeRecord(page, pageIndex, annotation, false)?.id === annotationId
+    ))
+    return match ?? null
+  } finally {
+    for (const annotation of annotations) {
+      if (annotation !== match) destroyObject(annotation)
     }
   }
-  return null
+}
+
+function findEditableAnnotationOnPage(
+  state: OpenDocumentState,
+  pageIndex: number,
+  annotationId: string,
+): LocatedAnnotation | null {
+  const page = state.document.loadPage(pageIndex)
+  let match: LocatedAnnotation['annotation'] | null = null
+  try {
+    match = findAnnotationOnPage(page, pageIndex, annotationId)
+    if (match) return { page, annotation: match, pageIndex }
+    return null
+  } finally {
+    if (!match) destroyObject(page)
+  }
+}
+
+export function findEditableAnnotation(
+  state: OpenDocumentState,
+  annotationId: string,
+  pageIndexHint?: number,
+): LocatedAnnotation | null {
+  const count = state.document.countPages()
+  const checkedPages = new Set<number>()
+  const candidatePages: number[] = []
+
+  if (pageIndexHint !== undefined && Number.isInteger(pageIndexHint) && pageIndexHint >= 0 && pageIndexHint < count) {
+    candidatePages.push(pageIndexHint)
+  }
+  const indexedPage = state.annotationPageById?.get(annotationId)
+  if (
+    indexedPage !== undefined
+    && Number.isInteger(indexedPage)
+    && indexedPage >= 0
+    && indexedPage < count
+    && !candidatePages.includes(indexedPage)
+  ) {
+    candidatePages.push(indexedPage)
+  }
+
+  for (const pageIndex of candidatePages) {
+    checkedPages.add(pageIndex)
+    const found = findEditableAnnotationOnPage(state, pageIndex, annotationId)
+    if (found) return found
+  }
+
+  try {
+    for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
+      if (checkedPages.has(pageIndex)) continue
+      const found = findEditableAnnotationOnPage(state, pageIndex, annotationId)
+      if (found) return found
+    }
+    return null
+  } finally {
+    trimStore(0)
+  }
 }
 
 function compactLineSpans(
