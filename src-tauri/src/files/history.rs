@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    atomic::write_atomic,
+    atomic::{write_atomic, write_atomic_from_reader},
     models::{FileVersion, HistoryIndexEntry},
     path_key,
 };
@@ -25,6 +25,7 @@ use super::{
 const MAX_VERSIONS: usize = 10;
 const MAX_SNAPSHOT_SIZE: u64 = 50 * 1024 * 1024;
 const MIN_SNAPSHOT_INTERVAL_MS: u64 = 5 * 60 * 1000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +44,56 @@ impl Default for HistoryIndexFile {
     }
 }
 
+struct PendingSnapshot {
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PendingSnapshot {
+    fn is_done(&self) -> bool {
+        *self.done.borrow()
+    }
+}
+
+struct PendingSnapshotGuard {
+    pending_snapshots: Arc<parking_lot::Mutex<HashMap<String, Vec<PendingSnapshot>>>>,
+    key: String,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for PendingSnapshotGuard {
+    fn drop(&mut self) {
+        let _ = self.done_tx.send(true);
+        let mut pending = self.pending_snapshots.lock();
+        if let Some(entries) = pending.get_mut(&self.key) {
+            entries.retain(|entry| !entry.is_done());
+            if entries.is_empty() {
+                pending.remove(&self.key);
+            }
+        }
+    }
+}
+
+struct PreparedSnapshot {
+    directory: PathBuf,
+    index: Vec<HistoryIndexEntry>,
+    entry: HistoryIndexEntry,
+}
+
+impl PreparedSnapshot {
+    fn discard(self) {
+        let snapshot_path = self.directory.join(&self.entry.id);
+        if let Err(error) = std::fs::remove_file(&snapshot_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "failed to remove uncommitted history snapshot {} in {}: {error}",
+                    self.entry.id,
+                    self.directory.display()
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HistoryStore {
     root: PathBuf,
@@ -51,10 +102,10 @@ pub struct HistoryStore {
     // thread, so blocking-IO contention cannot stall async workers
     // (wps_02 D-8).
     lock: Arc<parking_lot::Mutex<()>>,
-    /// Tracks detached background open-time snapshots per canonical path key so
-    /// subsequent saves, history listings, restores, renames, and deletes drain
-    /// any in-flight snapshot first and preserve strict ordering with zero race.
-    pending_snapshots: Arc<parking_lot::Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>>,
+    /// Tracks detached background open-time snapshots per canonical path key
+    /// via shared completion barriers so all concurrent saves, listings,
+    /// restores, renames, and deletes wait for in-flight snapshots to finish.
+    pending_snapshots: Arc<parking_lot::Mutex<HashMap<String, Vec<PendingSnapshot>>>>,
     notices: RecoveryNotices,
 }
 
@@ -77,33 +128,60 @@ impl HistoryStore {
     /// `move_history`, and `delete_history` observe strict happens-before order.
     pub fn snapshot_background(&self, path: &Path) {
         let key = path_key(path);
-        let mut pending = self.pending_snapshots.lock();
-        pending.retain(|_, handles| {
-            handles.retain(|handle| !handle.is_finished());
-            !handles.is_empty()
-        });
-        if pending
-            .get(&key)
-            .is_some_and(|handles| handles.iter().any(|handle| !handle.is_finished()))
-        {
-            return;
-        }
+        let done_tx = {
+            let mut pending = self.pending_snapshots.lock();
+            pending.retain(|_, entries| {
+                entries.retain(|entry| !entry.is_done());
+                !entries.is_empty()
+            });
+            if pending
+                .get(&key)
+                .is_some_and(|entries| entries.iter().any(|entry| !entry.is_done()))
+            {
+                return;
+            }
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            pending
+                .entry(key.clone())
+                .or_default()
+                .push(PendingSnapshot { done: done_rx });
+            done_tx
+        };
+        let guard = PendingSnapshotGuard {
+            pending_snapshots: Arc::clone(&self.pending_snapshots),
+            key,
+            done_tx,
+        };
         let this = self.clone();
         let path_owned = path.to_owned();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let _guard = guard;
             let _ = this.snapshot(&path_owned, false).await;
         });
-        pending.entry(key).or_default().push(handle);
     }
 
     async fn drain_pending(&self, path: &Path) {
-        let handles = self
-            .pending_snapshots
-            .lock()
-            .remove(&path_key(path))
-            .unwrap_or_default();
-        for handle in handles {
-            let _ = handle.await;
+        let key = path_key(path);
+        loop {
+            let waiters: Vec<tokio::sync::watch::Receiver<bool>> = {
+                let pending = self.pending_snapshots.lock();
+                pending
+                    .get(&key)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| !entry.is_done())
+                            .map(|entry| entry.done.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if waiters.is_empty() {
+                break;
+            }
+            for mut waiter in waiters {
+                let _ = waiter.wait_for(|done| *done).await;
+            }
         }
     }
 
@@ -118,18 +196,59 @@ impl HistoryStore {
         .map_err(|error| AppError::internal(format!("History snapshot task failed: {error}")))?
     }
 
-    pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<()> {
+    pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<Option<String>> {
         self.drain_pending(path).await;
-        let this = self.clone();
-        let path = path.to_owned();
-        let data = data.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let _guard = this.lock.lock();
-            this.snapshot_unlocked(&path, false)?;
-            write_atomic(&path, &data)
+        run_blocking(|| {
+            let _guard = self.lock.lock();
+            let prev_notice = self.notices.lock().last().map(|notice| {
+                (
+                    notice.resource.clone(),
+                    notice.action.clone(),
+                    notice.path.clone(),
+                )
+            });
+            let history_warning = match self.snapshot_unlocked(path, false) {
+                Ok(_) => {
+                    let guard = self.notices.lock();
+                    guard
+                        .last()
+                        .filter(|notice| {
+                            notice.resource == "file history index"
+                                && match prev_notice.as_ref() {
+                                    None => true,
+                                    Some((resource, action, path)) => {
+                                        resource != &notice.resource
+                                            || action != &notice.action
+                                            || path != &notice.path
+                                    }
+                                }
+                        })
+                        .map(|notice| {
+                            log::warn!(
+                                "History index recovered while saving {}: {}",
+                                path.display(),
+                                notice.message
+                            );
+                            format!(
+                                "Local version history index was recovered: {}",
+                                notice.message
+                            )
+                        })
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to capture pre-write history snapshot for {}: {error}",
+                        path.display()
+                    );
+                    Some(format!(
+                        "Local version history could not be saved: {}",
+                        error.message
+                    ))
+                }
+            };
+            write_atomic(path, data)?;
+            Ok(history_warning)
         })
-        .await
-        .map_err(|error| AppError::internal(format!("History write task failed: {error}")))?
     }
 
     pub async fn list(&self, path: &Path) -> AppResult<Vec<FileVersion>> {
@@ -203,27 +322,58 @@ impl HistoryStore {
         }
         let directory = self.directory_for(path);
         let snapshot = directory.join(version_id);
-        let Some((data, _)) = read_snapshot_candidate(&snapshot)? else {
+        let Some((mut snapshot_file, _, _)) = open_snapshot_candidate(&snapshot)? else {
             return Ok(false);
         };
-        self.snapshot_unlocked(path, true)?;
-        write_atomic(path, &data)?;
-        Ok(true)
+        // Stage the pre-restore backup without mutating `index.json` or pruning
+        // old snapshots until `write_atomic_from_reader` has committed and
+        // `snapshot_file` is closed. This prevents losing `version_id` on write
+        // failure and avoids deleting an open file handle on Windows.
+        let prepared_backup = self.prepare_snapshot(path, true)?;
+        let write_result = write_atomic_from_reader(path, &mut snapshot_file, MAX_SNAPSHOT_SIZE);
+        drop(snapshot_file);
+        match write_result {
+            Ok(Some(_)) => {
+                if let Some(prepared) = prepared_backup {
+                    self.commit_snapshot(prepared)?;
+                }
+                Ok(true)
+            }
+            Ok(None) => {
+                if let Some(prepared) = prepared_backup {
+                    prepared.discard();
+                }
+                Ok(false)
+            }
+            Err(error) => {
+                if let Some(prepared) = prepared_backup {
+                    prepared.discard();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn move_history_blocking(&self, old_path: &Path, new_path: &Path) -> AppResult<()> {
         let old_directory = self.directory_for(old_path);
         let new_directory = self.directory_for(new_path);
-        if old_directory == new_directory || !old_directory.exists() {
+        if old_directory == new_directory {
             return Ok(());
         }
         if new_directory.exists() {
+            match std::fs::remove_dir_all(&new_directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !old_directory.exists() {
             return Ok(());
         }
         if let Some(parent) = new_directory.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(old_directory, new_directory)?;
+        std::fs::rename(&old_directory, &new_directory)?;
         Ok(())
     }
 
@@ -237,28 +387,41 @@ impl HistoryStore {
     }
 
     fn snapshot_unlocked(&self, path: &Path, force: bool) -> AppResult<bool> {
-        let Some((data, source_mtime_ms)) = read_snapshot_candidate(path)? else {
+        let Some(prepared) = self.prepare_snapshot(path, force)? else {
             return Ok(false);
         };
-        let actual_len = data.len() as u64;
+        self.commit_snapshot(prepared)?;
+        Ok(true)
+    }
+
+    fn prepare_snapshot(&self, path: &Path, force: bool) -> AppResult<Option<PreparedSnapshot>> {
+        let Some((mut source_file, declared_len, source_mtime_ms)) = open_snapshot_candidate(path)?
+        else {
+            return Ok(None);
+        };
         let directory = self.directory_for(path);
-        let mut index = self.read_index(&directory)?;
+        let index = self.read_index(&directory)?;
         if let Some(latest) = index.first() {
             let latest_path = directory.join(&latest.id);
             if latest_path.is_file() {
                 if !force && now_ms().saturating_sub(latest.saved_at) < MIN_SNAPSHOT_INTERVAL_MS {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 // Size + mtime alone can collide on coarse filesystems or
                 // after an external same-size edit restores the timestamp.
                 // A forced snapshot (including before Restore) must not drop
-                // distinct data. Compare real bytes only for matching metadata.
-                if latest.source_mtime_ms == source_mtime_ms
-                    && latest.size == actual_len
-                    && read_snapshot_candidate(&latest_path)?
-                        .is_some_and(|(previous, _)| previous == data)
-                {
-                    return Ok(false);
+                // distinct data. Stream-compare bytes in fixed 64 KiB chunks
+                // without loading either file into RAM.
+                if latest.source_mtime_ms == source_mtime_ms && latest.size == declared_len {
+                    match files_equal_streaming(&mut source_file, &latest_path, MAX_SNAPSHOT_SIZE)?
+                    {
+                        StreamCompare::Equal | StreamCompare::SourceTooLarge => {
+                            return Ok(None);
+                        }
+                        StreamCompare::Different => {
+                            source_file.seek(SeekFrom::Start(0))?;
+                        }
+                    }
                 }
             }
         }
@@ -281,42 +444,55 @@ impl HistoryStore {
             id = format!("{saved_at}{extension}");
         }
 
-        write_atomic(&directory.join(&id), &data)?;
-        index.insert(
-            0,
-            HistoryIndexEntry {
-                id: id.clone(),
+        let Some(actual_len) =
+            write_atomic_from_reader(&directory.join(&id), &mut source_file, MAX_SNAPSHOT_SIZE)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PreparedSnapshot {
+            directory,
+            index,
+            entry: HistoryIndexEntry {
+                id,
                 saved_at,
                 size: actual_len,
                 source_mtime_ms,
             },
-        );
-        let removed = index.split_off(index.len().min(MAX_VERSIONS));
-        if let Err(error) = self.write_index(&directory, &index) {
+        }))
+    }
+
+    fn commit_snapshot(&self, mut prepared: PreparedSnapshot) -> AppResult<()> {
+        let new_id = prepared.entry.id.clone();
+        prepared.index.insert(0, prepared.entry);
+        let removed = prepared
+            .index
+            .split_off(prepared.index.len().min(MAX_VERSIONS));
+        if let Err(error) = self.write_index(&prepared.directory, &prepared.index) {
             // wps_10 B4: the index on disk still describes the old version set,
             // so the snapshot written above is referenced nowhere and would be
             // an uncollectable orphan. Remove it before propagating.
-            if let Err(remove_error) = std::fs::remove_file(directory.join(&id)) {
+            if let Err(remove_error) = std::fs::remove_file(prepared.directory.join(&new_id)) {
                 log::warn!(
                     "failed to remove orphaned snapshot {} in {} after index write failure: {remove_error}",
-                    id,
-                    directory.display()
+                    new_id,
+                    prepared.directory.display()
                 );
             }
             return Err(error);
         }
         for entry in removed {
+            let entry_path = prepared.directory.join(&entry.id);
             // wps_10 D1: the index no longer references this snapshot; a delete
             // failure leaves an orphaned version file, so record it.
-            if let Err(error) = std::fs::remove_file(directory.join(&entry.id)) {
+            if let Err(error) = std::fs::remove_file(&entry_path) {
                 log::warn!(
                     "failed to delete pruned history snapshot {} in {}: {error}",
                     entry.id,
-                    directory.display()
+                    prepared.directory.display()
                 );
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     fn directory_for(&self, path: &Path) -> PathBuf {
@@ -346,10 +522,16 @@ impl HistoryStore {
     }
 }
 
-fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
+enum StreamCompare {
+    Equal,
+    Different,
+    SourceTooLarge,
+}
+
+fn open_snapshot_candidate(path: &Path) -> AppResult<Option<(std::fs::File, u64, u64)>> {
     // Retain a regular-file and size precheck so obviously ineligible files
     // do not enter an unbounded or unnecessary read. Revalidate the open
-    // handle and enforce the actual byte count in case the file grows.
+    // handle so the actual byte count is enforced in case the file grows.
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -367,12 +549,63 @@ fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
     if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE {
         return Ok(None);
     }
-    let mut data = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_SNAPSHOT_SIZE + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_SNAPSHOT_SIZE {
-        return Ok(None);
+    Ok(Some((
+        file,
+        metadata.len(),
+        system_time_ms(metadata.modified().ok()),
+    )))
+}
+
+fn read_chunk_exact_or_eof(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    Ok(Some((data, system_time_ms(metadata.modified().ok()))))
+    Ok(filled)
+}
+
+fn files_equal_streaming(
+    source: &mut std::fs::File,
+    latest_path: &Path,
+    max_bytes: u64,
+) -> AppResult<StreamCompare> {
+    let Some((mut latest_file, _, _)) = open_snapshot_candidate(latest_path)? else {
+        return Ok(StreamCompare::Different);
+    };
+    let mut source_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut latest_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut total_source: u64 = 0;
+    loop {
+        let source_read = read_chunk_exact_or_eof(source, &mut source_buf)?;
+        total_source = total_source.saturating_add(source_read as u64);
+        if total_source > max_bytes {
+            return Ok(StreamCompare::SourceTooLarge);
+        }
+        let latest_read = read_chunk_exact_or_eof(&mut latest_file, &mut latest_buf)?;
+        if source_read != latest_read || source_buf[..source_read] != latest_buf[..latest_read] {
+            return Ok(StreamCompare::Different);
+        }
+        if source_read == 0 {
+            return Ok(StreamCompare::Equal);
+        }
+    }
+}
+
+fn run_blocking<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 fn history_hash(value: &str) -> String {
@@ -495,5 +728,383 @@ mod tests {
             std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
             b"initial contents"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_snapshot_comparison_dedups_identical_and_captures_mid_file_diffs() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("multi-chunk.bin");
+        let store = HistoryStore::new(temp.path().join("history"));
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        // Multi-chunk file (> 3 * 64 KiB) to exercise chunked streaming comparison.
+        let mut payload = vec![0xAB_u8; STREAM_CHUNK_BYTES * 3 + 123];
+        std::fs::write(&document, &payload).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&document)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+            .unwrap();
+
+        assert!(store.snapshot(&document, true).await.unwrap());
+        // Forced snapshot with identical bytes and same mtime must be deduplicated.
+        assert!(!store.snapshot(&document, true).await.unwrap());
+        assert_eq!(store.list(&document).await.unwrap().len(), 1);
+
+        // Mutate a single byte in the third chunk while keeping identical size and mtime.
+        payload[STREAM_CHUNK_BYTES * 2 + 17] ^= 0xFF;
+        std::fs::write(&document, &payload).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&document)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+            .unwrap();
+
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            payload
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_oldest_snapshot_at_max_versions_prunes_cleanly_after_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("full-history.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+        for idx in 0..MAX_VERSIONS {
+            std::fs::write(&document, format!("version-{idx}")).unwrap();
+            assert!(store.snapshot(&document, true).await.unwrap());
+        }
+        std::fs::write(&document, "current-unsaved").unwrap();
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), MAX_VERSIONS);
+        let oldest = versions.last().unwrap().clone();
+        let oldest_path = store.directory_for(&document).join(&oldest.id);
+        assert!(oldest_path.exists());
+
+        assert!(store.restore(&document, &oldest.id).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "version-0");
+        assert!(
+            !oldest_path.exists(),
+            "pruned oldest snapshot must be deleted after restore handle closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_drain_pending_callers_share_completion_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("concurrent.txt");
+        std::fs::write(&document, b"initial-before-save").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        // Hold `store.lock` on a dedicated blocking thread so the spawned
+        // background snapshot cannot finish yet without holding a sync mutex
+        // across `.await`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_clone = Arc::clone(&store.lock);
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_clone.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        store.snapshot_background(&document);
+
+        // First waiter enters `drain_pending` and must not remove the barrier
+        // before the background snapshot completes.
+        let store_first = store.clone();
+        let doc_first = document.clone();
+        let first_waiter = tokio::spawn(async move {
+            store_first.drain_pending(&doc_first).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Second concurrent caller must ALSO wait for the same in-flight snapshot.
+        let mut second_waiter = Box::pin(store.drain_pending(&document));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut second_waiter)
+                .await
+                .is_err(),
+            "second concurrent drain_pending caller must wait for in-flight snapshot"
+        );
+
+        // Once the lock is released, the background snapshot completes and wakes both waiters.
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        first_waiter.await.unwrap();
+        second_waiter.await;
+
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            b"initial-before-save"
+        );
+        assert!(
+            store.pending_snapshots.lock().is_empty(),
+            "completed background snapshot entries must be cleaned up"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_write_failure_at_max_versions_preserves_oldest_snapshot_and_leaves_no_temps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Skip only if running as root where 0o555 does not block file creation.
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+
+        struct RestoreDirMode {
+            dir: PathBuf,
+        }
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let doc_dir = temp.path().join("docs");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let document = doc_dir.join("full-history.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        for idx in 0..MAX_VERSIONS {
+            std::fs::write(&document, format!("version-{idx}")).unwrap();
+            assert!(store.snapshot(&document, true).await.unwrap());
+        }
+        std::fs::write(&document, "current-unsaved").unwrap();
+
+        let versions_before = store.list(&document).await.unwrap();
+        assert_eq!(versions_before.len(), MAX_VERSIONS);
+        let oldest = versions_before.last().unwrap().clone();
+        let history_dir = store.directory_for(&document);
+        let oldest_path = history_dir.join(&oldest.id);
+        assert!(oldest_path.exists());
+        let history_file_count_before = std::fs::read_dir(&history_dir).unwrap().count();
+
+        // Make the document's parent directory read-only so reading `document`
+        // for the pre-restore backup succeeds while atomic replacement fails.
+        std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mode_guard = RestoreDirMode {
+            dir: doc_dir.clone(),
+        };
+
+        let result = store.restore(&document, &oldest.id).await;
+        drop(mode_guard);
+
+        assert!(
+            result.is_err(),
+            "restore must fail when target parent directory is read-only"
+        );
+        assert!(
+            oldest_path.exists(),
+            "failed restore must not delete the oldest snapshot being restored"
+        );
+        let versions_after = store.list(&document).await.unwrap();
+        assert_eq!(versions_after.len(), MAX_VERSIONS);
+        assert!(
+            versions_after.iter().any(|entry| entry.id == oldest.id),
+            "failed restore must keep the target version in index.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&document).unwrap(),
+            "current-unsaved"
+        );
+
+        // Verify zero leaked `.wae.*.tmp` files and zero orphaned backup files.
+        for dir in [&doc_dir, &history_dir] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !(name.starts_with(".wae.") && name.ends_with(".tmp")),
+                    "unexpected leaked temp file {name} in {}",
+                    dir.display()
+                );
+            }
+        }
+        let history_file_count_after = std::fs::read_dir(&history_dir).unwrap().count();
+        assert_eq!(
+            history_file_count_after, history_file_count_before,
+            "failed restore must not leave orphaned backup files in history dir"
+        );
+
+        // Retrying restore after permissions are restored must now succeed and prune cleanly.
+        assert!(store.restore(&document, &oldest.id).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "version-0");
+        assert!(!oldest_path.exists());
+    }
+
+    #[tokio::test]
+    async fn move_history_replaces_stale_target_directory_and_cleans_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_doc = temp.path().join("old.txt");
+        let new_doc = temp.path().join("new.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        std::fs::write(&old_doc, b"old-doc-v1").unwrap();
+        assert!(store.snapshot(&old_doc, true).await.unwrap());
+
+        std::fs::write(&new_doc, b"stale-new-doc-v1").unwrap();
+        assert!(store.snapshot(&new_doc, true).await.unwrap());
+
+        let old_dir = store.directory_for(&old_doc);
+        let new_dir = store.directory_for(&new_doc);
+        assert!(old_dir.exists());
+        assert!(new_dir.exists());
+
+        store.move_history(&old_doc, &new_doc).await.unwrap();
+
+        assert!(
+            !old_dir.exists(),
+            "old history directory must not be abandoned on disk"
+        );
+        assert!(new_dir.exists());
+        let versions = store.list(&new_doc).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            std::fs::read(new_dir.join(&versions[0].id)).unwrap(),
+            b"old-doc-v1",
+            "new path must receive old path's history instead of stale target history"
+        );
+
+        // Moving a path without history onto a path with stale history must also clear stale data.
+        let no_history_doc = temp.path().join("fresh.txt");
+        store.move_history(&no_history_doc, &new_doc).await.unwrap();
+        assert!(!new_dir.exists());
+        assert!(store.list(&new_doc).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_records_snapshot_without_warning_when_history_is_healthy() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("healthy.txt");
+        std::fs::write(&document, b"before save").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        let warning = store
+            .write_with_snapshot(&document, b"after save")
+            .await
+            .unwrap();
+
+        assert!(warning.is_none(), "healthy save must not return a warning");
+        assert_eq!(std::fs::read(&document).unwrap(), b"after save");
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            b"before save"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_history_dir_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Skip only if running as root where 0o555 does not block writes.
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("readonly-history.txt");
+        std::fs::write(&document, b"initial content").unwrap();
+        let history_root = temp.path().join("history");
+        std::fs::create_dir_all(&history_root).unwrap();
+        std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store = HistoryStore::new(history_root.clone());
+        let result = store
+            .write_with_snapshot(&document, b"updated content")
+            .await;
+
+        std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let warning = result.expect("document save must succeed when history dir is read-only");
+        assert!(
+            warning.is_some(),
+            "read-only history dir must return a snapshot warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"updated content");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_history_root_is_unwritable() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("blocked-history.txt");
+        std::fs::write(&document, b"original").unwrap();
+        let history_root = temp.path().join("history-as-file");
+        std::fs::write(&history_root, b"not a directory").unwrap();
+
+        let store = HistoryStore::new(history_root);
+        let warning = store
+            .write_with_snapshot(&document, b"new contents")
+            .await
+            .expect("document save must succeed when history root cannot be created");
+
+        assert!(
+            warning.is_some(),
+            "unwritable history root must return a snapshot warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"new contents");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_succeeds_with_warning_when_index_json_is_corrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("corrupt-index.txt");
+        std::fs::write(&document, b"v1").unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+        let doc_history_dir = store.directory_for(&document);
+        std::fs::create_dir_all(&doc_history_dir).unwrap();
+
+        std::fs::write(doc_history_dir.join("index.json"), b"{corrupt json").unwrap();
+        let warning = store
+            .write_with_snapshot(&document, b"v2")
+            .await
+            .expect("document save must succeed when index.json is invalid JSON");
+        assert!(
+            warning.is_some(),
+            "corrupt index.json must return a warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"v2");
+
+        std::fs::write(
+            doc_history_dir.join("index.json"),
+            br#"{"version":2,"entries":[]}"#,
+        )
+        .unwrap();
+        let warning = store
+            .write_with_snapshot(&document, b"v3")
+            .await
+            .expect("document save must succeed when index.json has unsupported schema version");
+        assert!(
+            warning.is_some(),
+            "unsupported index.json version must return a warning"
+        );
+        assert_eq!(std::fs::read(&document).unwrap(), b"v3");
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_propagates_error_when_target_is_unwritable() {
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("target-is-directory");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        let error = store
+            .write_with_snapshot(&target_dir, b"cannot overwrite directory")
+            .await
+            .expect_err("write_atomic error must still be propagated");
+        assert!(!error.message.is_empty());
     }
 }

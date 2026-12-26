@@ -4,30 +4,65 @@ export const EXCEL_MAX_ROW = 1_048_575
 
 export const EXCEL_MAX_COLUMN = 16_383
 
-// Fortune allocates a dense matrix for every visited worksheet. Refuse to
-// open an oversized layout instead of expanding millions of empty cells.
-const MAX_RENDER_WORKBOOK_CELLS = 2_000_000
+// FortuneSheet allocates one active dense matrix on open rather than every tab
+// at once. Enforce a per-sheet active matrix cap, a workbook-wide cumulative
+// matrix cap, and an optional populated-cell cap so legitimate sparse or
+// 50k-row sheets open cleanly while dense oversized workbooks still fail fast.
+export const MAX_RENDER_SHEET_CELLS = 4_000_000
 
-export function checkWorkbookRenderBudget(dimensions: Iterable<readonly [number, number]>): void {
-  let remaining = MAX_RENDER_WORKBOOK_CELLS
-  for (const [rows, columns] of dimensions) {
-    remaining -= rows * columns
-    if (remaining < 0) throw new Error('The spreadsheet layout is too large to display')
+export const MAX_RENDER_WORKBOOK_CELLS = 8_000_000
+
+export const MAX_RENDER_POPULATED_CELLS = 1_000_000
+
+export type SheetRenderDimension = readonly [
+  rows: number,
+  columns: number,
+  populatedCells?: number,
+]
+
+const RENDER_BUDGET_EXCEEDED_MESSAGE = 'The spreadsheet layout is too large to display'
+
+export function checkWorkbookRenderBudget(dimensions: Iterable<SheetRenderDimension>): void {
+  let totalWorkbookCells = 0
+  let totalPopulatedCells = 0
+  for (const [rows, columns, populatedCells] of dimensions) {
+    const sheetCells = rows * columns
+    if (!Number.isFinite(sheetCells) || sheetCells > MAX_RENDER_SHEET_CELLS) {
+      throw new Error(RENDER_BUDGET_EXCEEDED_MESSAGE)
+    }
+    totalWorkbookCells += sheetCells
+    if (!Number.isFinite(totalWorkbookCells) || totalWorkbookCells > MAX_RENDER_WORKBOOK_CELLS) {
+      throw new Error(RENDER_BUDGET_EXCEEDED_MESSAGE)
+    }
+    if (populatedCells !== undefined) {
+      totalPopulatedCells += populatedCells
+      if (!Number.isFinite(totalPopulatedCells) || totalPopulatedCells > MAX_RENDER_POPULATED_CELLS) {
+        throw new Error(RENDER_BUDGET_EXCEEDED_MESSAGE)
+      }
+    }
   }
+}
+
+function stripEdgeQuotesAndSpace(value: string): string {
+  return value.replace(/^[\s']+|[\s']+$/g, '')
 }
 
 /** Drop illegal worksheet-name characters and guarantee uniqueness. */
 export function uniqueSheetName(name: string, index: number, used: Set<string>): string {
-  const cleaned = (name || `Sheet${index + 1}`)
-    .replace(/[\\/?*\[\]:]/g, ' ')
-    .trim()
-    .slice(0, 31) || `Sheet${index + 1}`
+  const fallback = `Sheet${index + 1}`
+  const cleaned = stripEdgeQuotesAndSpace(
+    stripEdgeQuotesAndSpace((name || fallback).replace(/[\\/?*\[\]:]/g, ' '))
+      .slice(0, 31),
+  ) || fallback
   let candidate = cleaned
   let suffix = 1
   while (used.has(candidate.toLowerCase())) {
     suffix += 1
     const suffixText = ` ${suffix}`
-    candidate = cleaned.slice(0, Math.max(1, 31 - suffixText.length)) + suffixText
+    const maxPrefixLength = Math.max(1, 31 - suffixText.length)
+    const prefix = stripEdgeQuotesAndSpace(cleaned.slice(0, maxPrefixLength))
+      || fallback.slice(0, maxPrefixLength)
+    candidate = prefix + suffixText
   }
   used.add(candidate.toLowerCase())
   return candidate

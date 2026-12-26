@@ -101,6 +101,73 @@ type InternalItem =
   | (SystemTranscriptItem & { hidden?: boolean })
 
 const TOOL_BLOCK = /```tool[\s\S]*?```/gi
+const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer):/
+const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
+const OPERATION_ROUND_OR_FINALIZE_SUFFIX = /:(?:\d+|stripped|limit)$/
+
+const MAX_SANITIZE_CACHE_ENTRIES = 256
+
+interface StringCache {
+  get(key: string): string | undefined
+  set(key: string, value: string): void
+  clear(): void
+}
+
+function createBoundedStringCache(maxEntries = MAX_SANITIZE_CACHE_ENTRIES): StringCache {
+  const cache = new Map<string, string>()
+  return {
+    get(key) {
+      const hit = cache.get(key)
+      if (hit === undefined) return undefined
+      cache.delete(key)
+      cache.set(key, hit)
+      return hit
+    },
+    set(key, value) {
+      if (cache.has(key)) {
+        cache.delete(key)
+      } else if (cache.size >= maxEntries) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+      cache.set(key, value)
+    },
+    clear() {
+      cache.clear()
+    },
+  }
+}
+
+interface TextSanitizers {
+  stripToolFences: (text: string) => string
+  stripToolFencesLive: (text: string) => string
+}
+
+const DEFAULT_SANITIZERS: TextSanitizers = {
+  stripToolFences,
+  stripToolFencesLive,
+}
+
+/**
+ * Strips known event-phase prefixes (`start:`, `stream:`, `message:`,
+ * `question:`, `answer:`) from an `operationId` so events belonging to the
+ * same agent invocation and round share a single correlation key.
+ */
+export function normalizeInvocationKey(operationId?: string): string | undefined {
+  if (!operationId) return undefined
+  const normalized = operationId.replace(OPERATION_PHASE_PREFIX, '')
+  return normalized || undefined
+}
+
+function isFoldedRoundSuffix(normalizedKey: string): boolean {
+  return OPERATION_FINALIZE_SUFFIX.test(normalizedKey)
+}
+
+function getInvocationBaseKey(normalizedKey: string): string | undefined {
+  if (!OPERATION_ROUND_OR_FINALIZE_SUFFIX.test(normalizedKey)) return undefined
+  const base = normalizedKey.replace(OPERATION_ROUND_OR_FINALIZE_SUFFIX, '')
+  return base || undefined
+}
 
 /**
  * Model outputs contain raw ```tool fences (delegation/document calls). Strip
@@ -200,7 +267,8 @@ export function summarizeCollaborationCacheUsage(
     summary.reasoningTokens += usage.reasoningTokens
     summary.totalTokens += usage.totalTokens
   }
-  const denominator = summary.cacheReadTokens + summary.cacheMissTokens
+  const denominator =
+    summary.cacheReadTokens + summary.cacheWriteTokens + summary.cacheMissTokens
   summary.hitRate = denominator > 0 ? summary.cacheReadTokens / denominator : 0
   return summary
 }
@@ -215,6 +283,7 @@ type HiddenSpeech = SpeechTranscriptItem & { hidden?: boolean }
 interface TranscriptContext {
   readonly mode: CollaborationMode
   readonly items: readonly InternalItem[]
+  readonly sanitizers: TextSanitizers
   nextKey(): string
   commitItem(item: InternalItem): void
   pushSystem(
@@ -222,20 +291,28 @@ interface TranscriptContext {
     tone: SystemTranscriptItem['tone'],
     params?: Record<string, string>,
   ): void
-  settleTyping(agentId?: string): void
+  settleTyping(agentId?: string, operationId?: string): void
+  settleAgentTyping(agentId: string, operationId?: string): void
   settleAllTyping(): void
+  settleAgentSpeech(agentId: string, operationId?: string): void
   /**
-   * Finalizes every still-streaming speech bubble. Called when a run ends with
-   * an error so partial answers do not spin forever. Cancellation
-   * intentionally leaves the partial bubble streaming (an unfinished turn);
-   * the runCancelled warning row itself carries the termination.
+   * Finalizes every still-streaming speech bubble. Called when a run terminates
+   * (`run-complete`, `run-cancelled`, or run-level `error`) so partial answers
+   * do not keep rendering a streaming spinner forever.
    */
   settleAllSpeech(): void
   pushTyping(event: AgentCollaborationEvent): void
   /** Creates a bubble or merges the text into the bubble keyed by operationId. */
-  upsertSpeech(event: AgentCollaborationEvent, text: string, streaming: boolean): void
+  upsertSpeech(
+    event: AgentCollaborationEvent,
+    text: string,
+    streaming: boolean,
+  ): string | undefined
   findSpeechForAgent(agentId: string): HiddenSpeech | undefined
+  findSpeechForEvent(event: AgentCollaborationEvent): HiddenSpeech | undefined
   speechKeyForOperation(operationId: string): string | undefined
+  bindSpeechOperation(operationId: string | undefined, key: string): void
+  getItemByKey(key: string): InternalItem | undefined
   markSpeechSettled(key: string): void
   isSpeechSettled(key: string): boolean
   identityOfRef(ref: {
@@ -249,12 +326,20 @@ interface TranscriptContext {
 function createTranscriptContext(
   agents: AgentConfig[],
   mode: CollaborationMode,
+  sanitizers: TextSanitizers = DEFAULT_SANITIZERS,
 ): TranscriptContext {
   const items: InternalItem[] = []
+  const itemsByKey = new Map<string, InternalItem>()
   let uid = 0
   const nextKey = () => `item-${uid++}`
 
+  const pushItem = (item: InternalItem) => {
+    items.push(item)
+    itemsByKey.set(item.key, item)
+  }
+
   const speechByOperation = new Map<string, string>()
+  const lastSpeechByInvocation = new Map<string, string>()
   const lastSpeechByAgent = new Map<string, string>()
   // Item keys whose text was finalized by an agent-message. A second
   // agent-message without intervening stream frames starts a new bubble
@@ -262,17 +347,72 @@ function createTranscriptContext(
   // delegation rounds).
   const settledSpeech = new Set<string>()
   const typingByAgent = new Map<string, string>()
+  const typingByInvocation = new Map<string, string>()
+
+  const bindSpeechOperation = (operationId: string | undefined, key: string) => {
+    if (!operationId) return
+    speechByOperation.set(operationId, key)
+    const normalizedKey = normalizeInvocationKey(operationId)
+    if (!normalizedKey) return
+    speechByOperation.set(normalizedKey, key)
+    const baseKey = getInvocationBaseKey(normalizedKey)
+    if (baseKey) lastSpeechByInvocation.set(baseKey, key)
+  }
+
+  const resolveSpeechKeyForOperation = (operationId?: string): string | undefined => {
+    if (!operationId) return undefined
+    const normalizedKey = normalizeInvocationKey(operationId)
+    const direct =
+      (normalizedKey ? speechByOperation.get(normalizedKey) : undefined)
+      ?? speechByOperation.get(operationId)
+    if (direct !== undefined) return direct
+    if (normalizedKey && isFoldedRoundSuffix(normalizedKey)) {
+      const baseKey = getInvocationBaseKey(normalizedKey)
+      if (baseKey) return lastSpeechByInvocation.get(baseKey)
+    }
+    return undefined
+  }
 
   const identityOfRef: TranscriptContext['identityOfRef'] = (ref) =>
     resolveAgentIdentity(ref, agents)
 
-  const settleTyping = (agentId?: string) => {
+  const settleTyping = (agentId?: string, operationId?: string) => {
+    const invocationKey = normalizeInvocationKey(operationId)
+    if (invocationKey) {
+      const key = typingByInvocation.get(invocationKey)
+      if (key) {
+        const item = itemsByKey.get(key)
+        if (item) item.hidden = true
+        typingByInvocation.delete(invocationKey)
+        return
+      }
+    }
     if (!agentId) return
     const key = typingByAgent.get(agentId)
     if (!key) return
-    const item = items.find((entry) => entry.key === key)
+    const item = itemsByKey.get(key)
     if (item) item.hidden = true
     typingByAgent.delete(agentId)
+  }
+
+  const settleAgentTyping = (agentId: string, operationId?: string) => {
+    const invocationKey = normalizeInvocationKey(operationId)
+    if (invocationKey) {
+      settleTyping(agentId, operationId)
+      return
+    }
+    settleTyping(agentId)
+    for (const item of items) {
+      if (item.kind === 'typing' && item.agent.agentId === agentId) {
+        item.hidden = true
+      }
+    }
+    for (const [invKey, itemKey] of typingByInvocation.entries()) {
+      const item = itemsByKey.get(itemKey)
+      if (item && item.kind === 'typing' && item.agent.agentId === agentId) {
+        typingByInvocation.delete(invKey)
+      }
+    }
   }
 
   const settleAllTyping = () => {
@@ -280,9 +420,31 @@ function createTranscriptContext(
       if (item.kind === 'typing') item.hidden = true
     }
     typingByAgent.clear()
+    typingByInvocation.clear()
   }
 
-  // wps_06 A4: cancellation/error must end the run for speech bubbles too.
+  const settleAgentSpeech = (agentId: string, operationId?: string) => {
+    const normalizedKey = normalizeInvocationKey(operationId)
+    if (normalizedKey) {
+      const key = resolveSpeechKeyForOperation(operationId)
+      if (key) {
+        const item = itemsByKey.get(key)
+        if (item && item.kind === 'speech' && item.streaming) {
+          item.streaming = false
+          settledSpeech.add(item.key)
+        }
+      }
+      return
+    }
+    for (const item of items) {
+      if (item.kind === 'speech' && item.streaming && item.agent.agentId === agentId) {
+        item.streaming = false
+        settledSpeech.add(item.key)
+      }
+    }
+  }
+
+  // wps_06 A4: completion/cancellation/error must end the run for speech bubbles too.
   const settleAllSpeech = () => {
     for (const item of items) {
       if (item.kind === 'speech' && item.streaming) {
@@ -297,20 +459,25 @@ function createTranscriptContext(
     tone,
     params = {},
   ) => {
-    items.push({ kind: 'system', key: nextKey(), tone, messageKey, params })
+    pushItem({ kind: 'system', key: nextKey(), tone, messageKey, params })
   }
 
   const pushTyping: TranscriptContext['pushTyping'] = (event) => {
     if (!event.agentId) return
-    settleTyping(event.agentId)
+    const invocationKey = normalizeInvocationKey(event.operationId)
+    settleTyping(event.agentId, event.operationId)
     const key = nextKey()
-    items.push({
+    pushItem({
       kind: 'typing',
       key,
       agent: identityOfRef(event),
       clusterHead: true,
     })
-    typingByAgent.set(event.agentId, key)
+    if (invocationKey) {
+      typingByInvocation.set(invocationKey, key)
+    } else {
+      typingByAgent.set(event.agentId, key)
+    }
   }
 
   const upsertSpeech: TranscriptContext['upsertSpeech'] = (
@@ -319,19 +486,21 @@ function createTranscriptContext(
     streaming,
   ) => {
     const agent = identityOfRef(event)
-    if (!agent.agentId) return
-    settleTyping(agent.agentId)
-    const operationKey = event.operationId ? speechByOperation.get(event.operationId) : undefined
+    if (!agent.agentId) return undefined
+    settleTyping(agent.agentId, event.operationId)
+    const operationKey = resolveSpeechKeyForOperation(event.operationId)
     if (operationKey) {
-      const item = items.find((entry) => entry.key === operationKey)
+      const item = itemsByKey.get(operationKey)
       if (item && item.kind === 'speech') {
         item.text = text
         item.streaming = streaming
-        return
+        item.hidden = false
+        bindSpeechOperation(event.operationId, item.key)
+        return item.key
       }
     }
     const key = nextKey()
-    items.push({
+    pushItem({
       kind: 'speech',
       key,
       agent,
@@ -339,32 +508,53 @@ function createTranscriptContext(
       streaming,
       clusterHead: true,
     })
-    if (event.operationId) speechByOperation.set(event.operationId, key)
+    bindSpeechOperation(event.operationId, key)
     lastSpeechByAgent.set(agent.agentId, key)
+    return key
   }
 
   const findSpeechForAgent = (agentId: string): HiddenSpeech | undefined => {
     const key = lastSpeechByAgent.get(agentId)
     if (key === undefined) return undefined
-    const item = items.find((entry) => entry.key === key)
+    const item = itemsByKey.get(key)
     return item?.kind === 'speech' ? item : undefined
+  }
+
+  const speechKeyForOperation = (operationId: string): string | undefined =>
+    resolveSpeechKeyForOperation(operationId)
+
+  const findSpeechForEvent = (
+    event: AgentCollaborationEvent,
+  ): HiddenSpeech | undefined => {
+    const normalizedKey = normalizeInvocationKey(event.operationId)
+    if (normalizedKey) {
+      const key = resolveSpeechKeyForOperation(event.operationId)
+      if (key === undefined) return undefined
+      const item = itemsByKey.get(key)
+      return item?.kind === 'speech' ? item : undefined
+    }
+    return event.agentId ? findSpeechForAgent(event.agentId) : undefined
   }
 
   return {
     mode,
     items,
+    sanitizers,
     nextKey,
-    commitItem: (item) => {
-      items.push(item)
-    },
+    commitItem: pushItem,
     pushSystem,
     settleTyping,
+    settleAgentTyping,
     settleAllTyping,
+    settleAgentSpeech,
     settleAllSpeech,
     pushTyping,
     upsertSpeech,
     findSpeechForAgent,
-    speechKeyForOperation: (operationId) => speechByOperation.get(operationId),
+    findSpeechForEvent,
+    speechKeyForOperation,
+    bindSpeechOperation,
+    getItemByKey: (key) => itemsByKey.get(key),
     markSpeechSettled: (key) => {
       settledSpeech.add(key)
     },
@@ -404,52 +594,58 @@ const onAgentStart: TranscriptEventHandler = (event, ctx) => {
 const onAgentStream: TranscriptEventHandler = (event, ctx) => {
   // Store frames are accumulated per operationId; hide half-emitted
   // tool fences and keep the typing row until real prose arrives.
-  const visible = event.content ? stripToolFencesLive(event.content) : ''
+  const visible = event.content ? ctx.sanitizers.stripToolFencesLive(event.content) : ''
   if (visible) ctx.upsertSpeech(event, visible, true)
 }
 
 const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
   if (!event.content) return
-  const visible = stripToolFences(event.content)
+  const visible = ctx.sanitizers.stripToolFences(event.content)
   const agentId = event.agentId
-  const activeSpeech = agentId ? ctx.findSpeechForAgent(agentId) : undefined
+  const normalizedKey = normalizeInvocationKey(event.operationId)
+  const isFoldedSuffix = normalizedKey !== undefined && isFoldedRoundSuffix(normalizedKey)
+  const activeSpeech = agentId ? ctx.findSpeechForEvent(event) : undefined
   const lastKey = activeSpeech?.key
-  // Finalize the still-streaming bubble of the current turn only. When
-  // no previous speech item exists (e.g. a tool-only message arriving
+  // Finalize the still-streaming bubble of the current turn only, or fold
+  // `:stripped` / `:limit` follow-up messages onto the active round bubble.
+  // When no previous speech item exists (e.g. a tool-only message arriving
   // before any prose) activeSpeech is undefined and this handler only
   // settles the typing row.
   if (agentId && activeSpeech && lastKey !== undefined
-      && (!visible || !ctx.isSpeechSettled(lastKey))) {
+      && (isFoldedSuffix || !visible || !ctx.isSpeechSettled(lastKey))) {
     if (visible) {
       activeSpeech.text = visible
       activeSpeech.streaming = false
+      activeSpeech.hidden = false
+      ctx.bindSpeechOperation(event.operationId, lastKey)
       ctx.markSpeechSettled(lastKey)
     } else {
       // Tool-only turn: the delegation card / system line replaces it.
       // Only hide the prior bubble when we can tie it to THIS turn — via
-      // a shared operation id or a still-streaming bubble. If the last
-      // bubble belongs to an earlier, already-answered turn, leave it
-      // visible and just clear the typing row instead.
+      // a shared normalized invocation key, a folded suffix, or a
+      // still-streaming bubble. If the last bubble belongs to an earlier,
+      // already-answered turn, leave it visible and just clear the typing row.
       const belongsToCurrentTurn =
-        (event.operationId !== undefined
+        isFoldedSuffix
+        || (event.operationId !== undefined
           && ctx.speechKeyForOperation(event.operationId) === lastKey)
         || activeSpeech.streaming === true
       if (belongsToCurrentTurn) {
         activeSpeech.hidden = true
+        ctx.bindSpeechOperation(event.operationId, lastKey)
         ctx.markSpeechSettled(lastKey)
       }
     }
-    ctx.settleTyping(agentId)
+    ctx.settleTyping(agentId, event.operationId)
     return
   }
   // A later finalized turn (or a message without preceding stream
   // frames) becomes its own bubble.
   if (visible && agentId) {
-    ctx.upsertSpeech(event, visible, false)
-    const fresh = ctx.findSpeechForAgent(agentId)
-    if (fresh) ctx.markSpeechSettled(fresh.key)
+    const freshKey = ctx.upsertSpeech(event, visible, false)
+    if (freshKey) ctx.markSpeechSettled(freshKey)
   }
-  ctx.settleTyping(agentId)
+  ctx.settleTyping(agentId, event.operationId)
 }
 
 const onAgentDelegated: TranscriptEventHandler = (event, ctx) => {
@@ -513,20 +709,24 @@ const onEventsTruncated: TranscriptEventHandler = (event, ctx) => {
 
 const onRunComplete: TranscriptEventHandler = (_event, ctx) => {
   ctx.settleAllTyping()
+  ctx.settleAllSpeech()
   ctx.pushSystem('runComplete', 'success')
 }
 
 const onRunCancelled: TranscriptEventHandler = (_event, ctx) => {
   ctx.settleAllTyping()
-  // Cancel: end the typing spinner, but keep whatever partial answer arrived
-  // as a still-streaming (unfinished-turn) bubble — the runCancelled warning
-  // row itself carries the termination signal.
+  ctx.settleAllSpeech()
   ctx.pushSystem('runCancelled', 'warning')
 }
 
 const onError: TranscriptEventHandler = (event, ctx) => {
-  ctx.settleAllTyping()
-  ctx.settleAllSpeech()
+  if (event.agentId) {
+    ctx.settleAgentTyping(event.agentId, event.operationId)
+    ctx.settleAgentSpeech(event.agentId, event.operationId)
+  } else {
+    ctx.settleAllTyping()
+    ctx.settleAllSpeech()
+  }
   ctx.pushSystem('error', 'error', { error: event.error || '' })
 }
 
@@ -553,6 +753,28 @@ const TRANSCRIPT_HANDLERS: Partial<
   error: onError,
 }
 
+function materializeVisibleTranscript(
+  items: readonly InternalItem[],
+  cloneItems: boolean,
+): TranscriptItem[] {
+  const visible: TranscriptItem[] = []
+  // Cluster consecutive bubbles/typing rows of the same agent (WeChat style).
+  let previousSpeaker: string | undefined
+  for (const item of items) {
+    if (item.hidden) continue
+    if (item.kind === 'speech' || item.kind === 'typing') {
+      const speaker = item.agent.agentId
+      const clusterHead = speaker !== previousSpeaker
+      item.clusterHead = clusterHead
+      previousSpeaker = speaker
+    } else {
+      previousSpeaker = undefined
+    }
+    visible.push(cloneItems ? ({ ...item } as TranscriptItem) : (item as TranscriptItem))
+  }
+  return visible
+}
+
 /**
  * Converts the raw collaboration event stream into a WeChat-style transcript.
  * Pure and synchronous: the store already dedupes/merges `agent-stream` frames
@@ -567,19 +789,198 @@ export function buildCollaborationTranscript(
   for (const event of events) {
     TRANSCRIPT_HANDLERS[event.type]?.(event, ctx)
   }
+  return materializeVisibleTranscript(ctx.items, false)
+}
 
-  const visible = ctx.items.filter((item) => !item.hidden)
+export interface CollaborationTranscriptBuilder {
+  update(
+    events: AgentCollaborationEvent[],
+    agents: AgentConfig[],
+    mode: CollaborationMode,
+  ): TranscriptItem[]
+  reset(): void
+}
 
-  // Cluster consecutive bubbles/typing rows of the same agent (WeChat style).
-  let previousSpeaker: string | undefined
-  for (const item of visible) {
-    if (item.kind === 'speech' || item.kind === 'typing') {
-      const speaker = item.agent.agentId
-      item.clusterHead = speaker !== previousSpeaker
-      previousSpeaker = speaker
-    } else {
-      previousSpeaker = undefined
-    }
+function canUpdateStreamInPlace(
+  prevEvent: AgentCollaborationEvent,
+  nextEvent: AgentCollaborationEvent,
+  ctx: TranscriptContext,
+  sanitizers: TextSanitizers,
+): { item: HiddenSpeech; visible: string } | null {
+  if (
+    prevEvent.type !== 'agent-stream'
+    || nextEvent.type !== 'agent-stream'
+    || !nextEvent.operationId
+    || nextEvent.operationId !== prevEvent.operationId
+    || nextEvent.agentId !== prevEvent.agentId
+    || nextEvent.agentName !== prevEvent.agentName
+    || nextEvent.providerId !== prevEvent.providerId
+    || nextEvent.model !== prevEvent.model
+  ) {
+    return null
   }
-  return visible as TranscriptItem[]
+  const key = ctx.speechKeyForOperation(nextEvent.operationId)
+  if (key === undefined || ctx.isSpeechSettled(key)) return null
+  const item = ctx.getItemByKey(key)
+  if (!item || item.kind !== 'speech' || item.hidden || !item.streaming) return null
+  const visible = nextEvent.content ? sanitizers.stripToolFencesLive(nextEvent.content) : ''
+  if (!visible) return null
+  return { item, visible }
+}
+
+/**
+ * Stateful incremental transcript builder for the view layer.
+ *
+ * Reuses reducer state and bounded LRU sanitization caches across streaming
+ * frames when the event prefix, `agents`, and `mode` are unchanged, falling
+ * back to a full rebuild on truncation (`events-truncated`) or prefix reset.
+ */
+export function createCollaborationTranscriptBuilder(
+  maxSanitizeCacheEntries = MAX_SANITIZE_CACHE_ENTRIES,
+): CollaborationTranscriptBuilder {
+  const fenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
+  const liveFenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
+
+  const sanitizers: TextSanitizers = {
+    stripToolFences(text) {
+      const cached = fenceCache.get(text)
+      if (cached !== undefined) return cached
+      const result = stripToolFences(text)
+      fenceCache.set(text, result)
+      return result
+    },
+    stripToolFencesLive(text) {
+      const cached = liveFenceCache.get(text)
+      if (cached !== undefined) return cached
+      const result = stripToolFencesLive(text)
+      liveFenceCache.set(text, result)
+      return result
+    },
+  }
+
+  let ctx: TranscriptContext | null = null
+  let prevEventsRef: AgentCollaborationEvent[] | null = null
+  let prevEventsSnapshot: AgentCollaborationEvent[] = []
+  let prevAgents: AgentConfig[] | null = null
+  let prevMode: CollaborationMode | null = null
+  let prevVisible: TranscriptItem[] = []
+  let visibleIndexByKey = new Map<string, number>()
+
+  const rebuildVisibleIndex = (visible: TranscriptItem[]) => {
+    const nextMap = new Map<string, number>()
+    for (let i = 0; i < visible.length; i++) {
+      nextMap.set(visible[i].key, i)
+    }
+    visibleIndexByKey = nextMap
+  }
+
+  const fullRebuild = (
+    events: AgentCollaborationEvent[],
+    agents: AgentConfig[],
+    mode: CollaborationMode,
+  ): TranscriptItem[] => {
+    const nextCtx = createTranscriptContext(agents, mode, sanitizers)
+    for (const event of events) {
+      TRANSCRIPT_HANDLERS[event.type]?.(event, nextCtx)
+    }
+    ctx = nextCtx
+    prevEventsRef = events
+    prevEventsSnapshot = events.slice()
+    prevAgents = agents
+    prevMode = mode
+    prevVisible = materializeVisibleTranscript(nextCtx.items, true)
+    rebuildVisibleIndex(prevVisible)
+    return prevVisible
+  }
+
+  return {
+    update(events, agents, mode) {
+      if (
+        ctx !== null
+        && events === prevEventsRef
+        && events.length === prevEventsSnapshot.length
+        && agents === prevAgents
+        && mode === prevMode
+      ) {
+        return prevVisible
+      }
+
+      if (
+        ctx === null
+        || agents !== prevAgents
+        || mode !== prevMode
+        || events.length < prevEventsSnapshot.length
+      ) {
+        return fullRebuild(events, agents, mode)
+      }
+
+      const prevLen = prevEventsSnapshot.length
+      let firstDiff = prevLen
+      for (let i = 0; i < prevLen; i++) {
+        if (events[i] !== prevEventsSnapshot[i]) {
+          firstDiff = i
+          break
+        }
+      }
+
+      const streamUpdates: Array<{ item: HiddenSpeech; visible: string }> = []
+      if (firstDiff < prevLen) {
+        for (let i = firstDiff; i < prevLen; i++) {
+          const nextEvent = events[i]
+          const prevEvent = prevEventsSnapshot[i]
+          if (nextEvent === prevEvent) continue
+          const update = canUpdateStreamInPlace(prevEvent, nextEvent, ctx, sanitizers)
+          if (!update) {
+            return fullRebuild(events, agents, mode)
+          }
+          streamUpdates.push(update)
+        }
+      }
+
+      const hasAppends = events.length > prevLen
+      if (!hasAppends) {
+        if (streamUpdates.length === 0) {
+          prevEventsRef = events
+          return prevVisible
+        }
+        const nextVisible = prevVisible.slice()
+        for (const { item, visible } of streamUpdates) {
+          item.text = visible
+          const visIdx = visibleIndexByKey.get(item.key)
+          if (visIdx === undefined) {
+            return fullRebuild(events, agents, mode)
+          }
+          nextVisible[visIdx] = { ...item } as TranscriptItem
+        }
+        prevEventsRef = events
+        prevEventsSnapshot = events.slice()
+        prevVisible = nextVisible
+        return prevVisible
+      }
+
+      for (const { item, visible } of streamUpdates) {
+        item.text = visible
+      }
+      for (let i = prevLen; i < events.length; i++) {
+        const event = events[i]
+        TRANSCRIPT_HANDLERS[event.type]?.(event, ctx)
+      }
+      prevEventsRef = events
+      prevEventsSnapshot = events.slice()
+      prevVisible = materializeVisibleTranscript(ctx.items, true)
+      rebuildVisibleIndex(prevVisible)
+      return prevVisible
+    },
+    reset() {
+      ctx = null
+      prevEventsRef = null
+      prevEventsSnapshot = []
+      prevAgents = null
+      prevMode = null
+      prevVisible = []
+      visibleIndexByKey = new Map()
+      fenceCache.clear()
+      liveFenceCache.clear()
+    },
+  }
 }

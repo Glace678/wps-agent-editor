@@ -37,11 +37,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export function isZoomInKey(event: KeyboardEvent): boolean {
-  return event.key === '+' || event.key === '=' || event.code === 'NumpadAdd'
+  return event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
 }
 
 export function isZoomOutKey(event: KeyboardEvent): boolean {
-  return event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract'
+  return event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
 }
 
 export function isZoomResetKey(event: KeyboardEvent): boolean {
@@ -54,7 +54,18 @@ export function isDigitKey(event: KeyboardEvent, digit: 1 | 2): boolean {
     || event.code === `Numpad${digit}`
 }
 
-export function standaloneBuffer(bytes: Uint8Array): ArrayBuffer {
+export function standaloneBuffer(
+  bytes: Uint8Array,
+  options?: { allowTransfer?: boolean },
+): ArrayBuffer {
+  if (
+    options?.allowTransfer
+    && bytes.buffer instanceof ArrayBuffer
+    && bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer
+  }
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer
@@ -104,6 +115,21 @@ export function canonicalLayerStyle(
 export function editedPdfName(path: string): string {
   const name = path.split(/[/\\]/).pop() || 'document.pdf'
   return /\.pdf$/i.test(name) ? name.replace(/\.pdf$/i, '-edited.pdf') : `${name}-edited.pdf`
+}
+
+export function exportedPdfName(path: string): string {
+  const name = path.split(/[/\\]/).pop() || 'document.pdf'
+  const stem = name.replace(/\.pdf$/i, '') || 'document'
+  return `${stem}-pages.pdf`
+}
+
+export function exportedImageName(path: string, pageIndices: readonly number[]): string {
+  const name = path.split(/[/\\]/).pop() || 'document.pdf'
+  const stem = name.replace(/\.pdf$/i, '') || 'document'
+  if (pageIndices.length === 1) {
+    return `${stem}-page-${pageIndices[0]! + 1}.png`
+  }
+  return `${stem}-pages-png.zip`
 }
 
 export function errorMessage(error: unknown): string {

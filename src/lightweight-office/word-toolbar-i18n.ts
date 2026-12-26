@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../lib/i18n'
+import { observeDocumentMutationRecords } from './dom-observer'
 
 const WORD_TOOLBAR_TEXT_KEYS = [
   'undo',
@@ -56,6 +57,7 @@ const WORD_TOOLBAR_TEXT_KEYS = [
   'documentEditingModeDescription',
   'documentSuggestingModeDescription',
   'documentViewingModeDescription',
+  'addComment',
 ] as const
 
 export type WordToolbarTextKey = (typeof WORD_TOOLBAR_TEXT_KEYS)[number]
@@ -134,6 +136,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: '直接编辑文档',
     documentSuggestingModeDescription: '将编辑内容记录为修订',
     documentViewingModeDescription: '仅查看文档的最终版本',
+    addComment: '新建批注',
   },
   en: {
     undo: 'Undo',
@@ -191,6 +194,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Edit document directly',
     documentSuggestingModeDescription: 'Edits become suggestions',
     documentViewingModeDescription: 'View clean version of document only',
+    addComment: 'Add comment',
   },
   ja: {
     undo: '元に戻す',
@@ -248,6 +252,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: '文書を直接編集します',
     documentSuggestingModeDescription: '編集内容を提案として記録します',
     documentViewingModeDescription: '文書の最終版のみを表示します',
+    addComment: 'コメントを追加',
   },
   es: {
     undo: 'Deshacer',
@@ -305,6 +310,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Editar el documento directamente',
     documentSuggestingModeDescription: 'Las ediciones se convierten en sugerencias',
     documentViewingModeDescription: 'Ver solo la versión final del documento',
+    addComment: 'Agregar comentario',
   },
   pt: {
     undo: 'Desfazer',
@@ -362,6 +368,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Editar o documento diretamente',
     documentSuggestingModeDescription: 'As edições se tornam sugestões',
     documentViewingModeDescription: 'Ver apenas a versão final do documento',
+    addComment: 'Adicionar comentário',
   },
   de: {
     undo: 'Rückgängig',
@@ -419,6 +426,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Dokument direkt bearbeiten',
     documentSuggestingModeDescription: 'Änderungen werden als Vorschläge erfasst',
     documentViewingModeDescription: 'Nur die endgültige Dokumentversion anzeigen',
+    addComment: 'Kommentar hinzufügen',
   },
   fr: {
     undo: 'Annuler',
@@ -476,6 +484,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Modifier directement le document',
     documentSuggestingModeDescription: 'Les modifications deviennent des suggestions',
     documentViewingModeDescription: 'Afficher uniquement la version finale du document',
+    addComment: 'Ajouter un commentaire',
   },
   ru: {
     undo: 'Отменить',
@@ -533,6 +542,7 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'Редактировать документ напрямую',
     documentSuggestingModeDescription: 'Сохранять правки как предложения',
     documentViewingModeDescription: 'Показывать только окончательную версию документа',
+    addComment: 'Добавить примечание',
   },
   ar: {
     undo: 'تراجع',
@@ -590,11 +600,31 @@ export const WORD_TOOLBAR_TEXTS = {
     documentEditingModeDescription: 'تحرير المستند مباشرةً',
     documentSuggestingModeDescription: 'تحويل التعديلات إلى اقتراحات',
     documentViewingModeDescription: 'عرض النسخة النهائية من المستند فقط',
+    addComment: 'إضافة تعليق',
   },
 } satisfies Record<LanguageCode, WordToolbarTexts>
 
 export function getWordToolbarTexts(language: LanguageCode): WordToolbarTexts {
   return WORD_TOOLBAR_TEXTS[language]
+}
+
+export type WordDocumentMode = 'editing' | 'suggesting' | 'viewing'
+
+const LOCALIZED_DOCUMENT_MODE_LABELS = new Map<string, WordDocumentMode>([
+  ['editing', 'editing'],
+  ['suggesting', 'suggesting'],
+  ['viewing', 'viewing'],
+])
+
+for (const texts of Object.values(WORD_TOOLBAR_TEXTS)) {
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentEditingMode.trim().toLowerCase(), 'editing')
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentSuggestingMode.trim().toLowerCase(), 'suggesting')
+  LOCALIZED_DOCUMENT_MODE_LABELS.set(texts.documentViewingMode.trim().toLowerCase(), 'viewing')
+}
+
+export function resolveWordDocumentModeFromLabel(value: unknown): WordDocumentMode | null {
+  if (typeof value !== 'string') return null
+  return LOCALIZED_DOCUMENT_MODE_LABELS.get(value.trim().toLowerCase()) ?? null
 }
 
 const disabledTooltipMarkers = new Set(
@@ -1253,17 +1283,20 @@ const TOOLBAR_ITEM_NAME_TO_TEXT_KEY: Record<string, WordToolbarTextKey> = {
   zoom: 'zoom',
   acceptTrackedChangeBySelection: 'trackChangesAccept',
   rejectTrackedChangeOnSelection: 'trackChangesReject',
+  addComment: 'addComment',
 }
 
 interface LiveToolbarItemLike {
   name?: { value?: string }
   tooltip?: { value?: string }
+  attributes?: { value?: Record<string, unknown> }
 }
 
 interface LiveSuperToolbarLike {
   config?: { texts?: Record<string, string> }
   toolbarItems?: LiveToolbarItemLike[]
   overflowItems?: LiveToolbarItemLike[]
+  updateToolbarState?: () => void
 }
 
 /**
@@ -1285,10 +1318,25 @@ export function syncWordToolbarLanguage(
   const allItems = [...(toolbar.toolbarItems ?? []), ...(toolbar.overflowItems ?? [])]
   for (const item of allItems) {
     const name = item?.name?.value
-    if (!name || !item.tooltip || typeof item.tooltip !== 'object') continue
+    if (!name) continue
     const textKey = TOOLBAR_ITEM_NAME_TO_TEXT_KEY[name]
-    if (textKey) item.tooltip.value = texts[textKey]
+    if (!textKey) continue
+    const localizedLabel = texts[textKey]
+    if (item.tooltip && typeof item.tooltip === 'object') {
+      item.tooltip.value = localizedLabel
+    }
+    if (name === 'link' && item.attributes && typeof item.attributes === 'object') {
+      const currentAttrs =
+        item.attributes.value && typeof item.attributes.value === 'object'
+          ? item.attributes.value
+          : {}
+      item.attributes.value = {
+        ...currentAttrs,
+        ariaLabel: localizedLabel,
+      }
+    }
   }
+  toolbar.updateToolbarState?.()
 }
 
 /**
@@ -1296,44 +1344,85 @@ export function syncWordToolbarLanguage(
  * configured tooltip. Its tooltip and context menu are teleported to document.body,
  * so localize those unsupported fragments as they are mounted.
  */
-let activeI18nObserver: MutationObserver | null = null
+const I18N_SCOPE_SELECTOR =
+  '.sd-tooltip-content, .link-input-ctn, .context-menu, .toolbar-table-actions, .option-grid-ctn, .context-menu-item, .toolbar-table-actions__item, .none-option, .option-grid-ctn__subtitle'
+
+function isInsideProseMirrorSurface(node: Node | null): boolean {
+  let cur: Element | null =
+    node instanceof Element ? node : node?.parentElement ?? null
+  if (!cur) return false
+  if ((cur as HTMLElement).isContentEditable === true) return true
+  while (cur) {
+    if (
+      cur.classList?.contains('ProseMirror')
+      || cur.getAttribute?.('contenteditable') === 'true'
+    ) {
+      return true
+    }
+    cur = cur.parentElement
+  }
+  return false
+}
+
+let activeI18nCleanup: (() => void) | null = null
 
 export function installWordToolbarTooltipLocalization(language: LanguageCode): () => void {
   if (typeof document === 'undefined' || !document.body) return () => undefined
 
   localizeSuperdocElements(document.body, language)
-  // Singleton observer: disconnect any previous install's observer so repeated
-  // installs do not stack overlapping observers re-localizing the same nodes.
-  activeI18nObserver?.disconnect()
-  const observer = new MutationObserver((records) => {
-    for (const record of records) {
-      if (record.type === 'characterData') {
-        const parent = record.target.parentElement
-        if (parent) {
-          const scope =
-            parent.closest(
-              '.sd-tooltip-content, .link-input-ctn, .context-menu, .toolbar-table-actions, .option-grid-ctn, .context-menu-item, .toolbar-table-actions__item, .none-option, .option-grid-ctn__subtitle',
-            ) ?? parent
-          localizeSuperdocElements(scope, language)
+  // Singleton observer: disconnect any previous install's subscription so repeated
+  // installs do not stack overlapping callbacks re-localizing the same nodes.
+  activeI18nCleanup?.()
+
+  const pendingElements = new Set<Element>()
+  let disposed = false
+
+  const disposeObserver = observeDocumentMutationRecords(
+    (records) => {
+      if (disposed) return false
+      let queued = false
+      for (let i = 0; i < records.length; i += 1) {
+        const record = records[i]
+        if (record.type === 'characterData') {
+          const parent = record.target.parentElement
+          if (!parent || isInsideProseMirrorSurface(parent)) continue
+          pendingElements.add(parent)
+          queued = true
+          continue
         }
-        continue
-      }
-      for (const node of record.addedNodes) {
-        if (node instanceof Element) {
-          const scope = node.closest('.sd-tooltip-content, .link-input-ctn') ?? node
-          localizeSuperdocElements(scope, language)
+        if (isInsideProseMirrorSurface(record.target)) continue
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && !isInsideProseMirrorSurface(node)) {
+            pendingElements.add(node)
+            queued = true
+          }
         }
       }
-    }
-  })
-  activeI18nObserver = observer
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  })
-  return () => {
-    observer.disconnect()
-    if (activeI18nObserver === observer) activeI18nObserver = null
+      return queued
+    },
+    () => {
+      if (disposed || pendingElements.size === 0) return
+      const batch = [...pendingElements]
+      pendingElements.clear()
+      const scopes = new Set<Element>()
+      for (const el of batch) {
+        if (!el.isConnected) continue
+        scopes.add(el.closest(I18N_SCOPE_SELECTOR) ?? el)
+      }
+      for (const scope of scopes) {
+        localizeSuperdocElements(scope, language)
+      }
+    },
+    { characterData: true },
+  )
+
+  const cleanup = () => {
+    if (disposed) return
+    disposed = true
+    pendingElements.clear()
+    disposeObserver()
+    if (activeI18nCleanup === cleanup) activeI18nCleanup = null
   }
+  activeI18nCleanup = cleanup
+  return cleanup
 }

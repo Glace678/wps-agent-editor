@@ -8,6 +8,7 @@ import {
   hexToRgb,
   rgbToHex,
 } from './components/ExcelCircularColorPicker'
+import { observeDocumentMutations } from './dom-observer'
 import type { SuperToolbarLike } from './word-toolbar-overflow'
 
 /** The 8x8 palette used by Fortune Sheet/Excel. Keep the order stable. */
@@ -267,7 +268,8 @@ export function installWordFontColorPicker({
   const toolbarRoot = ownerRoot ?? toolbar.toolbarContainer ?? null
   const mounted = new Map<HTMLElement, MountedPicker>()
   let pendingTrigger: HTMLElement | null = null
-  let decorationTimer: number | null = null
+  let triggerFrame: number | null = null
+  let triggerUsesRaf = false
 
   const getActiveEditor = () => resolveEditor?.() ?? toolbar.activeEditor ?? null
 
@@ -530,12 +532,30 @@ export function installWordFontColorPicker({
     pendingTrigger = null
   }
 
-  const schedule = () => {
-    if (decorationTimer !== null) return
-    decorationTimer = window.setTimeout(() => {
-      decorationTimer = null
+  const hasRaf = typeof window !== 'undefined'
+    && typeof window.requestAnimationFrame === 'function'
+    && typeof window.cancelAnimationFrame === 'function'
+
+  const cancelTriggerFrame = () => {
+    if (triggerFrame === null) return
+    if (triggerUsesRaf) window.cancelAnimationFrame(triggerFrame)
+    else window.clearTimeout(triggerFrame)
+    triggerFrame = null
+  }
+
+  const scheduleTriggerDecorate = () => {
+    if (triggerFrame !== null) return
+    const flushTrigger = () => {
+      triggerFrame = null
       decorate()
-    }, 0)
+    }
+    if (hasRaf) {
+      triggerUsesRaf = true
+      triggerFrame = window.requestAnimationFrame(flushTrigger)
+    } else {
+      triggerUsesRaf = false
+      triggerFrame = window.setTimeout(flushTrigger, 0)
+    }
   }
 
   const handleTriggerClick = (event: Event) => {
@@ -544,7 +564,7 @@ export function installWordFontColorPicker({
     const trigger = target.closest<HTMLElement>("[data-item='btn-color']")
     if (!trigger || !ownsTrigger(trigger)) return
     pendingTrigger = trigger
-    schedule()
+    scheduleTriggerDecorate()
   }
 
   const handleTriggerKeyDown = (event: KeyboardEvent) => {
@@ -552,17 +572,15 @@ export function installWordFontColorPicker({
     handleTriggerClick(event)
   }
 
-  const observer = new MutationObserver(schedule)
-  observer.observe(document.body, { childList: true, subtree: true })
+  const disposeObserver = observeDocumentMutations(decorate)
   document.addEventListener('click', handleTriggerClick, true)
   document.addEventListener('keydown', handleTriggerKeyDown, true)
-  schedule()
 
   return () => {
-    observer.disconnect()
+    disposeObserver()
     document.removeEventListener('click', handleTriggerClick, true)
     document.removeEventListener('keydown', handleTriggerKeyDown, true)
-    if (decorationTimer !== null) window.clearTimeout(decorationTimer)
+    cancelTriggerFrame()
     for (const state of [...mounted.values()]) disposeMenu(state)
     mounted.clear()
   }

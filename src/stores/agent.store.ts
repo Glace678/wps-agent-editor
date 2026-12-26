@@ -2,17 +2,243 @@ import { create } from 'zustand'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage } from '@/types/agent'
 import type {
   CodexImportResult,
+  ConversationMessage,
   ConversationRecord,
   ConversationSummary,
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
+import type { TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
+import { pathKey } from '@/lib/path'
+
+export const MAX_MESSAGES_PER_AGENT = 200
+
+const MAX_CLOSED_RUN_IDS = 64
+const closedRunIds = new Set<string>()
+
+function isInFlightStreamingMessage(message: ChatMessage): boolean {
+  return message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined
+}
+
+function capAgentMessagesWithStats(
+  messages: ChatMessage[],
+  limit: number = MAX_MESSAGES_PER_AGENT,
+): { messages: ChatMessage[]; droppedPersistedCount: number } {
+  if (limit <= 0) {
+    let droppedPersistedCount = 0
+    for (const message of messages) {
+      if (!isInFlightStreamingMessage(message)) droppedPersistedCount++
+    }
+    return { messages: [], droppedPersistedCount }
+  }
+  if (messages.length <= limit) {
+    return { messages, droppedPersistedCount: 0 }
+  }
+
+  const dropCount = messages.length - limit
+  let hasStreamingInDroppedPrefix = false
+  for (let i = 0; i < dropCount; i++) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      hasStreamingInDroppedPrefix = true
+      break
+    }
+  }
+  if (!hasStreamingInDroppedPrefix) {
+    return {
+      messages: messages.slice(dropCount),
+      droppedPersistedCount: dropCount,
+    }
+  }
+
+  // Keep in-flight streaming bubbles when trimming older history so
+  // completeAssistantStream can still match streamingRunId or
+  // streamingOwnerRunId. Drop the oldest non-streaming entries first.
+  const keep = new Uint8Array(messages.length)
+  let kept = 0
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      keep[i] = 1
+      kept++
+    }
+  }
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (!keep[i]) {
+      keep[i] = 1
+      kept++
+    }
+  }
+
+  const result: ChatMessage[] = []
+  let droppedPersistedCount = 0
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!
+    if (keep[i]) {
+      result.push(message)
+    } else if (!isInFlightStreamingMessage(message)) {
+      droppedPersistedCount++
+    }
+  }
+  return { messages: result, droppedPersistedCount }
+}
+
+export function capAgentMessages(
+  messages: ChatMessage[],
+  limit: number = MAX_MESSAGES_PER_AGENT,
+): ChatMessage[] {
+  return capAgentMessagesWithStats(messages, limit).messages
+}
+
+function sameConversationMessage(
+  left: ConversationMessage,
+  right: ConversationMessage,
+  strictTimestamp: boolean,
+): boolean {
+  if (left.role !== right.role || left.content !== right.content) return false
+  if (strictTimestamp && left.timestamp !== right.timestamp) return false
+  const leftAttachments = left.attachments ?? []
+  const rightAttachments = right.attachments ?? []
+  if (leftAttachments.length !== rightAttachments.length) return false
+  for (let i = 0; i < leftAttachments.length; i++) {
+    if (
+      leftAttachments[i]!.name !== rightAttachments[i]!.name
+      || leftAttachments[i]!.path !== rightAttachments[i]!.path
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Merges a memory-capped tail (`incoming`) onto the full on-disk history
+ * (`onDisk`) by aligning the longest matching suffix of `onDisk` with a prefix
+ * of `incoming`, so older turns beyond `MAX_MESSAGES_PER_AGENT` are preserved
+ * on disk without duplication or silent truncation.
+ */
+export function mergePreservedConversationMessages(
+  onDisk: readonly ConversationMessage[],
+  incoming: readonly ConversationMessage[],
+): ConversationMessage[] {
+  if (onDisk.length === 0) return [...incoming]
+  if (incoming.length === 0) return [...onDisk]
+
+  const maxOverlap = Math.min(onDisk.length, incoming.length)
+  const findOverlap = (strictTimestamp: boolean): number => {
+    for (let overlap = maxOverlap; overlap > 0; overlap--) {
+      const diskStart = onDisk.length - overlap
+      let matched = true
+      for (let i = 0; i < overlap; i++) {
+        if (!sameConversationMessage(onDisk[diskStart + i]!, incoming[i]!, strictTimestamp)) {
+          matched = false
+          break
+        }
+      }
+      if (matched) return overlap
+    }
+    return 0
+  }
+
+  const overlap = findOverlap(true) || findOverlap(false)
+  if (overlap > 0) {
+    return [...onDisk.slice(0, onDisk.length - overlap), ...incoming]
+  }
+  return [...onDisk, ...incoming]
+}
+
+export async function resolveMessagesForConversationSave(
+  conversationId: string,
+  incoming: ConversationMessage[],
+  deps: {
+    isTruncated: (conversationId: string) => boolean
+    getConversation: (conversationId: string) => Promise<ConversationRecord>
+  },
+): Promise<ConversationMessage[]> {
+  if (!deps.isTruncated(conversationId)) {
+    return incoming
+  }
+  try {
+    const existing = await deps.getConversation(conversationId)
+    return mergePreservedConversationMessages(existing.messages, incoming)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : ''
+    if (code === 'not-found' || /not found|enoent|no such file/i.test(message)) {
+      return incoming
+    }
+    throw error
+  }
+}
+
+function pruneRecordByKeys<T>(
+  record: Record<string, T>,
+  validKeys: ReadonlySet<string>,
+): Record<string, T> {
+  let hasOrphan = false
+  for (const key of Object.keys(record)) {
+    if (!validKeys.has(key)) {
+      hasOrphan = true
+      break
+    }
+  }
+  if (!hasOrphan) return record
+  const next: Record<string, T> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (validKeys.has(key)) {
+      next[key] = value
+    }
+  }
+  return next
+}
+
+function omitRecordKey<T>(
+  record: Record<string, T>,
+  key: string,
+): Record<string, T> {
+  if (!(key in record)) return record
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+function isConversationReferencedByOtherAgent(
+  conversationIds: Record<string, string>,
+  excludedAgentId: string,
+  conversationId: string,
+): boolean {
+  for (const [agentId, id] of Object.entries(conversationIds)) {
+    if (agentId !== excludedAgentId && id === conversationId) return true
+  }
+  return false
+}
+
+function markRunClosed(runId: string | null | undefined): void {
+  if (!runId) return
+  if (closedRunIds.has(runId)) {
+    closedRunIds.delete(runId)
+  }
+  closedRunIds.add(runId)
+  while (closedRunIds.size > MAX_CLOSED_RUN_IDS) {
+    const oldest = closedRunIds.values().next().value
+    if (oldest === undefined) break
+    closedRunIds.delete(oldest)
+  }
+}
+
+function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
+  return (activeRunId !== null && runId !== activeRunId) || closedRunIds.has(runId)
+}
 
 interface AgentState {
   agents: AgentConfig[]
   activeAgentId: string | null
   messages: Record<string, ChatMessage[]>
   conversationIds: Record<string, string>
+  /** Number of persisted older messages trimmed from memory per agent. */
+  archivedMessageCounts: Record<string, number>
+  /** Conversations whose in-memory history was trimmed below full disk length. */
+  truncatedConversationIds: Record<string, true>
   conversationSummaries: ConversationSummary[]
   codexImportResult: CodexImportResult | null
   isImportingCodex: boolean
@@ -20,6 +246,8 @@ interface AgentState {
   activeRunId: string | null
   isStopping: boolean
   taskStatus: string
+  taskStatusTone: TaskStatusTone
+  taskStatusRetryable: boolean
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
@@ -34,12 +262,13 @@ interface AgentState {
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
   /**
    * Finalizes every streaming bubble belonging to `runId` (or all runs when
-   * null), preserving partial text. Empty cancelled bubbles are dropped.
+   * null), preserving partial text. Empty streaming bubbles are dropped.
    * wps_06 A4: stop/error used to leave placeholders spinning forever.
    */
   settleStreamingMessages: (runId: string | null, outcome: 'cancelled' | 'error') => void
   clearMessages: (agentId: string) => void
   ensureConversationId: (agentId: string) => string
+  isConversationTruncated: (conversationId: string) => boolean
   loadConversation: (agentId: string, conversation: ConversationRecord) => void
   setConversationSummaries: (summaries: ConversationSummary[]) => void
   upsertConversationSummary: (summary: ConversationSummary) => void
@@ -48,14 +277,132 @@ interface AgentState {
   setIsRunning: (v: boolean) => void
   setActiveRunId: (runId: string | null) => void
   setIsStopping: (v: boolean) => void
-  setTaskStatus: (status: string) => void
+  setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
   setDraft: (agentId: string, value: string) => void
   appendDraft: (agentId: string, value: string) => void
   addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
   removeDraftAttachment: (agentId: string, path: string) => void
   clearDraftAttachments: (agentId: string) => void
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
+  addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
   clearCollaborationEvents: () => void
+}
+
+function recordTruncationForAgent(
+  state: Pick<AgentState, 'archivedMessageCounts' | 'truncatedConversationIds' | 'conversationIds'>,
+  agentId: string,
+  droppedPersistedCount: number,
+): Partial<Pick<AgentState, 'archivedMessageCounts' | 'truncatedConversationIds'>> {
+  if (droppedPersistedCount <= 0) return {}
+  const nextArchivedMessageCounts = {
+    ...state.archivedMessageCounts,
+    [agentId]: (state.archivedMessageCounts[agentId] ?? 0) + droppedPersistedCount,
+  }
+  const conversationId = state.conversationIds[agentId]
+  if (conversationId && !state.truncatedConversationIds[conversationId]) {
+    return {
+      archivedMessageCounts: nextArchivedMessageCounts,
+      truncatedConversationIds: {
+        ...state.truncatedConversationIds,
+        [conversationId]: true,
+      },
+    }
+  }
+  return { archivedMessageCounts: nextArchivedMessageCounts }
+}
+
+const collaborationEventIndexByArray = new WeakMap<
+  readonly AgentCollaborationEvent[],
+  Map<string, number>
+>()
+
+function collaborationEventDedupKey(event: AgentCollaborationEvent): string | undefined {
+  if (!event.operationId) return undefined
+  return `${event.runId}\0${event.type}\0${event.operationId}`
+}
+
+function buildCollaborationEventIndex(
+  events: readonly AgentCollaborationEvent[],
+): Map<string, number> {
+  const index = new Map<string, number>()
+  for (let i = 0; i < events.length; i++) {
+    const key = collaborationEventDedupKey(events[i])
+    if (key !== undefined) index.set(key, i)
+  }
+  return index
+}
+
+function applyCollaborationEvents(
+  current: AgentCollaborationEvent[],
+  incoming: ReadonlyArray<AgentCollaborationEvent>,
+): AgentCollaborationEvent[] {
+  const next = [...current]
+  let index = collaborationEventIndexByArray.get(current)
+  if (index) {
+    // Transfer ownership of the O(1) index from `current` to `next` so each
+    // frame avoids rebuilding or cloning the map. If `current` is ever reused
+    // by a caller, it cleanly rebuilds on demand.
+    collaborationEventIndexByArray.delete(current)
+  } else {
+    index = buildCollaborationEventIndex(current)
+  }
+
+  let appended = false
+  let owned: Set<number> | null = null
+  for (const event of incoming) {
+    const dedupKey = collaborationEventDedupKey(event)
+    const duplicateIndex = dedupKey !== undefined ? (index.get(dedupKey) ?? -1) : -1
+    if (duplicateIndex >= 0) {
+      const existing = next[duplicateIndex]
+      if (event.type === 'agent-stream') {
+        const delta = event.content ?? ''
+        // The Tauri Channel delivers each indexed frame in order. Equal text
+        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
+        if (owned?.has(duplicateIndex)) {
+          const mergedContent = `${existing.content ?? ''}${delta}`
+          const mergedTimestamp = Math.min(existing.timestamp, event.timestamp)
+          Object.assign(existing, event)
+          existing.content = mergedContent
+          existing.timestamp = mergedTimestamp
+        } else {
+          next[duplicateIndex] = {
+            ...existing,
+            ...event,
+            content: `${existing.content ?? ''}${delta}`,
+            timestamp: Math.min(existing.timestamp, event.timestamp),
+          }
+          if (!owned) owned = new Set()
+          owned.add(duplicateIndex)
+        }
+      } else {
+        next[duplicateIndex] = {
+          ...existing,
+          ...event,
+          content: event.content,
+          timestamp: Math.min(existing.timestamp, event.timestamp),
+        }
+        if (!owned) owned = new Set()
+        owned.add(duplicateIndex)
+      }
+    } else {
+      const nextIndex = next.length
+      next.push(event)
+      if (dedupKey !== undefined) index.set(dedupKey, nextIndex)
+      appended = true
+    }
+  }
+  // wps_06 D2: bounded retention with protected run boundaries and an
+  // inserted truncation marker instead of a silent blind slice.
+  if (!appended) {
+    collaborationEventIndexByArray.set(next, index)
+    return next
+  }
+  const capped = capCollaborationEvents(next)
+  collaborationEventIndexByArray.set(
+    capped,
+    capped === next ? index : buildCollaborationEventIndex(capped),
+  )
+  return capped
 }
 
 export const useAgentStore = create<AgentState>((set, get) => ({
@@ -63,6 +410,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   activeAgentId: null,
   messages: {},
   conversationIds: {},
+  archivedMessageCounts: {},
+  truncatedConversationIds: {},
   conversationSummaries: [],
   codexImportResult: null,
   isImportingCodex: false,
@@ -70,21 +419,56 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   activeRunId: null,
   isStopping: false,
   taskStatus: '',
+  taskStatusTone: 'idle',
+  taskStatusRetryable: false,
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
 
-  setAgents: (agents) => set({ agents }),
+  setAgents: (agents) => set((state) => {
+    const validIds = new Set(agents.map((agent) => agent.id))
+    for (const [agentId, agentMessages] of Object.entries(state.messages)) {
+      if (validIds.has(agentId)) continue
+      for (const message of agentMessages) {
+        const runId = message.streamingOwnerRunId ?? message.streamingRunId
+        if (runId) {
+          markRunClosed(runId)
+        }
+      }
+    }
+    const nextActiveAgentId = state.activeAgentId && !validIds.has(state.activeAgentId)
+      ? null
+      : state.activeAgentId
+    const nextConversationIds = pruneRecordByKeys(state.conversationIds, validIds)
+    const validConversationIds = new Set(Object.values(nextConversationIds))
+    return {
+      agents,
+      activeAgentId: nextActiveAgentId,
+      messages: pruneRecordByKeys(state.messages, validIds),
+      conversationIds: nextConversationIds,
+      archivedMessageCounts: pruneRecordByKeys(state.archivedMessageCounts, validIds),
+      truncatedConversationIds: pruneRecordByKeys(state.truncatedConversationIds, validConversationIds),
+      drafts: pruneRecordByKeys(state.drafts, validIds),
+      attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
+    }
+  }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
   addMessage: (agentId, message) =>
-    set((state) => ({
-      messages: {
-        ...state.messages,
-        [agentId]: [...(state.messages[agentId] || []), { ...message, timestamp: Date.now() }],
-      },
-    })),
+    set((state) => {
+      const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats([
+        ...(state.messages[agentId] || []),
+        { ...message, timestamp: message.timestamp ?? Date.now() },
+      ])
+      return {
+        messages: {
+          ...state.messages,
+          [agentId]: capped,
+        },
+        ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+      }
+    }),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content) return {}
+    if (!content || isStaleStreamRun(state.activeRunId, runId)) return state
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -100,14 +484,19 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     } else {
       next[index] = { ...next[index], content: `${next[index].content}${content}` }
     }
-    return { messages: { ...state.messages, [agentId]: next } }
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(next)
+    return {
+      messages: { ...state.messages, [agentId]: capped },
+      ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+    }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
-    if (entries.length === 0) return {}
+    if (entries.length === 0) return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
+    const touchedAgentIds = new Set<string>()
     const now = Date.now()
     for (const entry of entries) {
-      if (!entry.content) continue
+      if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
       const sourceMessages = nextMessages ?? state.messages
       const current = sourceMessages[entry.agentId] || []
       const index = current.findIndex((message) => message.streamingRunId === entry.streamKey)
@@ -126,14 +515,41 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
+      touchedAgentIds.add(entry.agentId)
     }
-    return nextMessages ? { messages: nextMessages } : {}
+    if (!nextMessages) return state
+    let nextArchived = state.archivedMessageCounts
+    let nextTruncated = state.truncatedConversationIds
+    for (const agentId of touchedAgentIds) {
+      const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextMessages[agentId]!)
+      nextMessages[agentId] = capped
+      if (droppedPersistedCount > 0) {
+        if (nextArchived === state.archivedMessageCounts) {
+          nextArchived = { ...state.archivedMessageCounts }
+        }
+        nextArchived[agentId] = (nextArchived[agentId] ?? 0) + droppedPersistedCount
+        const conversationId = state.conversationIds[agentId]
+        if (conversationId && !nextTruncated[conversationId]) {
+          if (nextTruncated === state.truncatedConversationIds) {
+            nextTruncated = { ...state.truncatedConversationIds }
+          }
+          nextTruncated[conversationId] = true
+        }
+      }
+    }
+    return {
+      messages: nextMessages,
+      ...(nextArchived !== state.archivedMessageCounts ? { archivedMessageCounts: nextArchived } : {}),
+      ...(nextTruncated !== state.truncatedConversationIds ? { truncatedConversationIds: nextTruncated } : {}),
+    }
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
-    let index = current.findIndex((entry) => entry.streamingRunId === runIdOrKey)
+    const exactIndex = current.findIndex((entry) => entry.streamingRunId === runIdOrKey)
+    let index = exactIndex
+    const matchedByRunId = exactIndex < 0
     // Single-agent completion may be addressed by run, not invocation.
-    if (index < 0) {
+    if (matchedByRunId) {
       for (let candidate = current.length - 1; candidate >= 0; candidate--) {
         if (current[candidate].streamingOwnerRunId !== runIdOrKey) continue
         index = candidate
@@ -145,18 +561,32 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const completed = {
       ...message,
       id: index >= 0 ? current[index].id : crypto.randomUUID(),
-      timestamp: Date.now(),
+      timestamp: message.timestamp ?? Date.now(),
       streamingRunId: undefined,
       streamingOwnerRunId: undefined,
     }
+    let nextList: ChatMessage[]
     if (index < 0) {
-      return { messages: { ...state.messages, [agentId]: [...current, completed] } }
+      nextList = [...current, completed]
+    } else if (!matchedByRunId) {
+      nextList = [...current]
+      nextList[index] = completed
+    } else {
+      nextList = current.flatMap((entry, candidate) => {
+        if (candidate === index) return [completed]
+        if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
+        if (!entry.content.trim()) return []
+        return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+      })
     }
-    const next = [...current]
-    next[index] = completed
-    return { messages: { ...state.messages, [agentId]: next } }
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextList)
+    return {
+      messages: { ...state.messages, [agentId]: capped },
+      ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+    }
   }),
-  settleStreamingMessages: (runId, outcome) => set((state) => {
+  settleStreamingMessages: (runId, _outcome) => set((state) => {
+    if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
     for (const [agentId, current] of Object.entries(state.messages)) {
@@ -166,47 +596,109 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       changed = true
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
-        if (outcome === 'cancelled' && !message.content.trim()) return []
+        if (!message.content.trim()) return []
         return [{ ...message, streamingRunId: undefined, streamingOwnerRunId: undefined }]
       })
     }
     return changed ? { messages } : state
   }),
   clearMessages: (agentId) =>
-    set((state) => ({
-      messages: { ...state.messages, [agentId]: [] },
-      conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
-    })),
+    set((state) => {
+      for (const message of state.messages[agentId] || []) {
+        if (message.streamingOwnerRunId) {
+          markRunClosed(message.streamingOwnerRunId)
+        }
+      }
+      const prevConversationId = state.conversationIds[agentId]
+      const nextTruncated = prevConversationId
+        && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
+        ? omitRecordKey(state.truncatedConversationIds, prevConversationId)
+        : state.truncatedConversationIds
+      return {
+        messages: { ...state.messages, [agentId]: [] },
+        conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
+        archivedMessageCounts: omitRecordKey(state.archivedMessageCounts, agentId),
+        truncatedConversationIds: nextTruncated,
+      }
+    }),
   // wps_09 A-2: the fast path stays outside set(), but the mint is a
   // check-and-set inside the set() callback so two interleaved calls cannot
   // both mint and have the later write win. The authoritative value is read
   // back after set (zustand applies set synchronously).
   ensureConversationId: (agentId) => {
-    const existing = get().conversationIds[agentId]
-    if (existing) return existing
-    set((state) => (
-      state.conversationIds[agentId]
-        ? {}
-        : { conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() } }
-    ))
+    const current = get()
+    const existing = current.conversationIds[agentId]
+    if (
+      existing
+      && !((current.archivedMessageCounts[agentId] ?? 0) > 0 && !current.truncatedConversationIds[existing])
+    ) {
+      return existing
+    }
+    set((state) => {
+      const id = state.conversationIds[agentId] ?? crypto.randomUUID()
+      const hasArchived = (state.archivedMessageCounts[agentId] ?? 0) > 0
+      const needsConversationId = !state.conversationIds[agentId]
+      const needsTruncatedFlag = hasArchived && !state.truncatedConversationIds[id]
+      if (!needsConversationId && !needsTruncatedFlag) return state
+      return {
+        ...(needsConversationId ? { conversationIds: { ...state.conversationIds, [agentId]: id } } : {}),
+        ...(needsTruncatedFlag ? { truncatedConversationIds: { ...state.truncatedConversationIds, [id]: true } } : {}),
+      }
+    })
     return get().conversationIds[agentId]
   },
-  loadConversation: (agentId, conversation) => set((state) => ({
-    messages: {
-      ...state.messages,
-      // ConversationMessage has no renderer id; mint one for the session so
-      // loaded bubbles have stable keys for as long as they stay in the store.
-      [agentId]: conversation.messages.map(({ attachments, ...message }) => ({
+  isConversationTruncated: (conversationId) => {
+    const state = get()
+    if (state.truncatedConversationIds[conversationId]) return true
+    for (const [agentId, activeId] of Object.entries(state.conversationIds)) {
+      if (activeId === conversationId && (state.archivedMessageCounts[agentId] ?? 0) > 0) {
+        return true
+      }
+    }
+    return false
+  },
+  loadConversation: (agentId, conversation) => set((state) => {
+    // ConversationMessage has no renderer id; mint one for the session so
+    // loaded bubbles have stable keys for as long as they stay in the store.
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(
+      conversation.messages.map(({ attachments, ...message }) => ({
         ...message,
         attachmentPreviews: attachments,
         id: crypto.randomUUID(),
       })),
-    },
-    conversationIds: {
-      ...state.conversationIds,
-      [agentId]: conversation.summary.id,
-    },
-  })),
+    )
+    const convId = conversation.summary.id
+    const prevConversationId = state.conversationIds[agentId]
+    let nextTruncated = state.truncatedConversationIds
+    if (
+      prevConversationId
+      && prevConversationId !== convId
+      && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
+    ) {
+      nextTruncated = omitRecordKey(nextTruncated, prevConversationId)
+    }
+    if (droppedPersistedCount > 0) {
+      nextTruncated = nextTruncated[convId]
+        ? nextTruncated
+        : { ...nextTruncated, [convId]: true }
+    } else {
+      nextTruncated = omitRecordKey(nextTruncated, convId)
+    }
+    return {
+      messages: {
+        ...state.messages,
+        [agentId]: capped,
+      },
+      conversationIds: {
+        ...state.conversationIds,
+        [agentId]: convId,
+      },
+      archivedMessageCounts: droppedPersistedCount > 0
+        ? { ...state.archivedMessageCounts, [agentId]: droppedPersistedCount }
+        : omitRecordKey(state.archivedMessageCounts, agentId),
+      truncatedConversationIds: nextTruncated,
+    }
+  }),
   setConversationSummaries: (conversationSummaries) => set({ conversationSummaries }),
   upsertConversationSummary: (summary) => set((state) => ({
     conversationSummaries: [
@@ -217,9 +709,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   setCodexImportResult: (codexImportResult) => set({ codexImportResult }),
   setIsImportingCodex: (isImportingCodex) => set({ isImportingCodex }),
   setIsRunning: (v) => set({ isRunning: v }),
-  setActiveRunId: (runId) => set({ activeRunId: runId }),
+  setActiveRunId: (runId) => set((state) => {
+    if (state.activeRunId && state.activeRunId !== runId) {
+      markRunClosed(state.activeRunId)
+    }
+    if (runId) {
+      closedRunIds.delete(runId)
+    }
+    return { activeRunId: runId }
+  }),
   setIsStopping: (v) => set({ isStopping: v }),
-  setTaskStatus: (status) => set({ taskStatus: status }),
+  setTaskStatus: (status, tone, options) => set({
+    taskStatus: status,
+    taskStatusTone: status ? (tone ?? 'idle') : 'idle',
+    taskStatusRetryable: status && tone === 'error' ? Boolean(options?.retryable) : false,
+  }),
   setDraft: (agentId, value) => set((state) => ({
     drafts: { ...state.drafts, [agentId]: value },
   })),
@@ -238,54 +742,31 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       [agentId]: dedupeAgentAttachments(state.attachmentDrafts[agentId] || [], attachments),
     },
   })),
-  removeDraftAttachment: (agentId, path) => set((state) => ({
-    attachmentDrafts: {
-      ...state.attachmentDrafts,
-      [agentId]: (state.attachmentDrafts[agentId] || []).filter(
-        (attachment) => attachment.path !== path,
-      ),
-    },
-  })),
-  clearDraftAttachments: (agentId) => set((state) => ({
-    attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
-  })),
-  addCollaborationEvent: (event) => set((state) => {
-    const duplicateIndex = event.operationId
-      ? state.collaborationEvents.findIndex((existing) => (
-        existing.runId === event.runId
-        && existing.operationId === event.operationId
-        && existing.type === event.type
-        && (event.type === 'agent-stream' || Math.abs(existing.timestamp - event.timestamp) < 2_000)
-      ))
-      : -1
-    if (duplicateIndex >= 0) {
-      const collaborationEvents = [...state.collaborationEvents]
-      const existing = collaborationEvents[duplicateIndex]
-      if (event.type === 'agent-stream') {
-        const delta = event.content ?? ''
-        // The Tauri Channel delivers each indexed frame in order. Equal text
-        // in consecutive frames is not a retransmission (e.g. "ha" + "ha").
-        collaborationEvents[duplicateIndex] = {
-          ...existing,
-          ...event,
-          content: `${existing.content ?? ''}${delta}`,
-          timestamp: Math.min(existing.timestamp, event.timestamp),
-        }
-        return { collaborationEvents }
-      }
-      collaborationEvents[duplicateIndex] = {
-        ...existing,
-        ...event,
-        content: event.content,
-        timestamp: Math.min(existing.timestamp, event.timestamp),
-      }
-      return { collaborationEvents }
-    }
+  removeDraftAttachment: (agentId, path) => set((state) => {
+    const targetKey = pathKey(path)
     return {
-      // wps_06 D2: bounded retention with protected run boundaries and an
-      // inserted truncation marker instead of a silent blind slice.
-      collaborationEvents: capCollaborationEvents([...state.collaborationEvents, event]),
+      attachmentDrafts: {
+        ...state.attachmentDrafts,
+        [agentId]: (state.attachmentDrafts[agentId] || []).filter(
+          (attachment) => pathKey(attachment.path) !== targetKey,
+        ),
+      },
     }
   }),
+  clearDraftAttachments: (agentId) => set((state) => {
+    const existing = state.attachmentDrafts[agentId]
+    if (!existing || existing.length === 0) return state
+    return {
+      attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
+    }
+  }),
+  addCollaborationEvent: (event) => set((state) => ({
+    collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
+  })),
+  addCollaborationEventBatch: (events) => set((state) => (
+    events.length === 0
+      ? state
+      : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
+  )),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
 }))

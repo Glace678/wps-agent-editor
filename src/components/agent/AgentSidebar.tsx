@@ -6,25 +6,40 @@ import { useShallow } from 'zustand/react/shallow'
 import { Key, PanelRightClose, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { useAgentStore } from '@/stores/agent.store'
+import { resolveMessagesForConversationSave, useAgentStore } from '@/stores/agent.store'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
+  getCachedProvider,
   getCachedProviderCatalog,
   invalidateProviderCatalog,
+  loadProviderById,
   loadProviderCatalog,
 } from '@/lib/provider-catalog-cache'
+import {
+  DEFAULT_AGENT_REASONING,
+  normalizeReasoningForProfile,
+  resolveAgentReasoningProfile,
+} from '@/lib/agent-reasoning'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
 } from '@/lib/app-menu-events'
+import { openAgentAssistant } from '@/lib/code-editor-events'
 import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
+import {
+  createStopIntentLatch,
+  formatInvocationStreamKey,
+  parseStreamOperationKey,
+  persistedMessages,
+  resolveAgentError,
+  settleSingleAgentTurn,
+} from '@/lib/agent-turn-settlement'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
-import type { ConversationMessage } from '@/types/generated'
 
 // Settings and multi-agent collaboration UI are not part of the first workspace paint.
 const AgentConfigDialog = lazy(() => import('./AgentConfigDialog').then((m) => ({ default: m.AgentConfigDialog })))
@@ -34,20 +49,6 @@ const CollaborationChat = lazy(() => import('./CollaborationChat').then((m) => (
 
 const emptyEvents: AgentCollaborationEvent[] = []
 let codexAutoImportStarted = false
-
-function persistedMessages(messages: ChatMessage[]): ConversationMessage[] {
-  return messages.flatMap((message) => {
-    if (message.streamingRunId) return []
-    const previews = message.attachments ?? message.attachmentPreviews
-    if (!message.content.trim() && !previews?.length) return []
-    return [{
-      role: message.role,
-      content: message.content,
-      timestamp: message.timestamp,
-      attachments: previews?.map(({ name, path }) => ({ name, path })),
-    }]
-  })
-}
 
 interface AgentSidebarProps {
   /** 折叠右侧 Agent 助手侧栏 */
@@ -65,16 +66,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    addCollaborationEvent, clearCollaborationEvents,
+    addCollaborationEvent, addCollaborationEventBatch, clearCollaborationEvents,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
-    codexImportResult, isImportingCodex, isRunning, taskStatus, activeRunId, isStopping,
+    codexImportResult, isImportingCodex, isRunning, taskStatus, taskStatusTone, taskStatusRetryable,
+    activeRunId, isStopping,
   } = useAgentStore(useShallow((state) => ({
     agents: state.agents, activeAgentId: state.activeAgentId,
     activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
     conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
     isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
+    taskStatusTone: state.taskStatusTone, taskStatusRetryable: state.taskStatusRetryable,
     activeRunId: state.activeRunId, isStopping: state.isStopping,
   })))
   const collaborationEvents = useAgentStore((state) => collaborationMode ? state.collaborationEvents : emptyEvents)
@@ -91,7 +94,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
+  const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
+  const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
+  const loadRequestSeqRef = useRef(0)
+  const isDeletingConversationRef = useRef(false)
+  const pendingCancelRef = useRef<{ runId: string; promise: Promise<void> } | null>(null)
+  const stopLatchRef = useRef(createStopIntentLatch())
 
   const flushPendingStreamDeltas = useCallback(() => {
     if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -104,13 +113,34 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     appendAssistantStreamBatch(batch)
   }, [appendAssistantStreamBatch])
 
+  const flushPendingCollaborationEvents = useCallback(() => {
+    if (collaborationFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(collaborationFlushRafRef.current)
+    }
+    collaborationFlushRafRef.current = null
+    if (pendingCollaborationEventsRef.current.length === 0) return
+    const batch = pendingCollaborationEventsRef.current
+    pendingCollaborationEventsRef.current = []
+    addCollaborationEventBatch(batch)
+  }, [addCollaborationEventBatch])
+
   useEffect(() => () => {
     if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamFlushRafRef.current)
       streamFlushRafRef.current = null
     }
     pendingStreamDeltasRef.current.clear()
-  }, [])
+    flushPendingCollaborationEvents()
+    const currentRunId = useAgentStore.getState().activeRunId
+    if (currentRunId) {
+      documentBridge.endRun(currentRunId)
+      if (isTauriAvailable()) {
+        void desktopApi.agents.cancel(currentRunId).catch((error) => {
+          console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
+        })
+      }
+    }
+  }, [flushPendingCollaborationEvents])
 
   const ensureProvidersLoaded = useCallback((force = false) => {
     if (!isTauriAvailable()) return
@@ -162,9 +192,17 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     conversationId: string,
     history: ChatMessage[],
   ) => {
+    const messagesToSave = await resolveMessagesForConversationSave(
+      conversationId,
+      persistedMessages(history),
+      {
+        isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
+        getConversation: (id) => desktopApi.agents.conversations.get(id),
+      },
+    )
     const record = await desktopApi.agents.conversations.save({
       id: conversationId,
-      messages: persistedMessages(history),
+      messages: messagesToSave,
     })
     upsertConversationSummary(record.summary)
     return record
@@ -253,16 +291,21 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     // Skip storing collaboration timeline frames during single-agent chats.
     if (collaborationModeRef.current !== null) {
-      addCollaborationEvent(event)
+      pendingCollaborationEventsRef.current.push(event)
+      if (typeof requestAnimationFrame === 'function') {
+        if (collaborationFlushRafRef.current === null) {
+          collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
+        }
+      } else {
+        flushPendingCollaborationEvents()
+      }
     }
     if (event.type === 'agent-stream' && event.agentId && event.content) {
       // wps_06 E1: key per invocation so concurrent delegations to the same
       // peer do not interleave into one bubble. operationId form:
-      // `stream:{agent}:{token}:{round}`.
-      const parts = event.operationId?.split(':')
-      const streamKey = parts && parts.length >= 3 && parts[2]
-        ? `inv:${parts[1]}:${parts[2]}`
-        : event.runId
+      // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
+      // inside `agentId` remain intact).
+      const streamKey = parseStreamOperationKey(event.operationId, event.runId)
       const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
       const existing = pendingStreamDeltasRef.current.get(bucketKey)
       if (existing) {
@@ -283,7 +326,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         flushPendingStreamDeltas()
       }
     }
-  }, [addCollaborationEvent, flushPendingStreamDeltas])
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
@@ -308,56 +351,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setIsRunning(true)
     setActiveRunId(runId)
     setIsStopping(false)
-    setTaskStatus(t('agentUi.processing'))
+    setTaskStatus(t('agentUi.processing'), 'running')
 
     const conversationId = ensureConversationId(activeAgentId)
-
-    interface ResolvedTurn {
-      message: ChatMessage
-      toolCalls: number
-      failed: boolean
-    }
-
-    // Resolves the final assistant turn, or null when the user stopped the run
-    // (stopping takes precedence over error/success text).
-    const resolveTurn = async (): Promise<ResolvedTurn | null> => {
-      try {
-        const { result } = await desktopApi.agents.chat({
-          agentId: activeAgentId,
-          messages: history,
-          conversationId,
-          runId,
-          onEvent: handleAgentEvent,
-        })
-        if ('error' in result) {
-          return useAgentStore.getState().isStopping
-            ? null
-            : {
-                failed: true,
-                toolCalls: 0,
-                message: { role: 'assistant', content: t('agentUi.error', { error: result.error }), timestamp: Date.now() },
-              }
-        }
-        return {
-          failed: false,
-          toolCalls: result.toolCalls.length,
-          message: {
-            role: 'assistant',
-            content: result.response,
-            cacheUsage: result.cacheUsage,
-            timestamp: Date.now(),
-          },
-        }
-      } catch (err) {
-        console.error('[AgentSidebar] chat request failed:', err)
-        if (useAgentStore.getState().isStopping) return null
-        return {
-          failed: true,
-          toolCalls: 0,
-          message: { role: 'assistant', content: t('agentUi.requestFailedGeneric'), timestamp: Date.now() },
-        }
-      }
-    }
 
     try {
       // Overlap initial user-turn disk write with the model request to cut TTFT,
@@ -365,39 +361,68 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const initialPersist = persistConversation(conversationId, history).catch((persistError) => {
         console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
       })
-      const turn = await resolveTurn()
-      flushPendingStreamDeltas()
-      if (useAgentStore.getState().isStopping) {
-        await initialPersist
-        setTaskStatus(t('codeEditor.stopDebug'))
-      } else if (turn) {
-        completeAssistantStream(activeAgentId, runId, turn.message)
-        await initialPersist
-        await persistConversation(conversationId, [...history, turn.message])
-        if (turn.failed) {
-          setTaskStatus(t('agentUi.failed'))
-        } else if (turn.toolCalls > 0) {
-          setTaskStatus(t('agentUi.documentOperationsCompleted', { count: turn.toolCalls }))
-        } else {
-          setTaskStatus(t('agentUi.completed'))
-        }
-      } else {
-        await initialPersist
-      }
+      await settleSingleAgentTurn({
+        agentId: activeAgentId,
+        conversationId,
+        runId,
+        history,
+        initialPersist,
+        executeChat: async () => {
+          const { result } = await desktopApi.agents.chat({
+            agentId: activeAgentId,
+            messages: history,
+            conversationId,
+            runId,
+            onEvent: handleAgentEvent,
+          })
+          return result
+        },
+        isStopLatched: () => stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping,
+        isCancelAlreadyFinished: () => stopLatchRef.current.isAlreadyFinished(runId),
+        awaitPendingCancel: async () => {
+          if (pendingCancelRef.current?.runId === runId) {
+            await pendingCancelRef.current.promise
+          }
+        },
+        flushPendingStreamDeltas,
+        completeAssistantStream,
+        settleStreamingMessages,
+        getAgentMessages: (agentId) => useAgentStore.getState().messages[agentId] || [],
+        persistConversation,
+        setTaskStatus,
+        labels: {
+          stopped: t('codeEditor.stopDebug'),
+          completed: t('agentUi.completed'),
+          documentOperationsCompleted: (count) => t('agentUi.documentOperationsCompleted', { count }),
+          requestFailed: (error) => t('agentUi.requestFailed', { error }),
+          requestFailedGeneric: t('agentUi.requestFailedGeneric'),
+        },
+        onChatError: (err) => {
+          console.error('[AgentSidebar] chat request failed:', err)
+        },
+        onPersistError: (context, persistError) => {
+          console.warn(`[AgentSidebar] Failed to persist ${context} conversation turn:`, persistError)
+        },
+      })
     } catch (err) {
       console.error('[AgentSidebar] chat send failed:', err)
-      if (useAgentStore.getState().isStopping) {
-        setTaskStatus(t('codeEditor.stopDebug'))
+      if (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping) {
+        setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
       } else {
-        setTaskStatus(t('agentUi.failed'))
+        const resolved = resolveAgentError(err, 'agents_chat')
+        const statusText = resolved.message
+          ? t('agentUi.requestFailed', { error: resolved.message })
+          : t('agentUi.requestFailedGeneric')
+        setTaskStatus(statusText, 'error', { retryable: resolved.retryable })
       }
     } finally {
       flushPendingStreamDeltas()
       documentBridge.endRun(runId)
       // wps_06 A4: settle any streaming placeholder the result paths did
       // not — user stop and the outer catch used to leave it spinning.
-      const wasStopping = useAgentStore.getState().isStopping
-      settleStreamingMessages(runId, wasStopping ? 'cancelled' : 'error')
+      const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
+      settleStreamingMessages(runId, wasStopped ? 'cancelled' : 'error')
+      stopLatchRef.current.clear(runId)
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
@@ -405,19 +430,67 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
-    if (!activeAgentId || isRunning) return
+    if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
+    const requestSeq = ++loadRequestSeqRef.current
+    const targetAgentId = activeAgentId
     const conversation = await desktopApi.agents.conversations.get(conversationId)
-    loadConversation(activeAgentId, conversation)
+    const state = useAgentStore.getState()
+    if (
+      loadRequestSeqRef.current !== requestSeq
+      || state.activeAgentId !== targetAgentId
+      || state.isRunning
+    ) {
+      return
+    }
+    loadConversation(targetAgentId, conversation)
     clearCollaborationEvents()
-    setTaskStatus(t('agentUi.conversationLoaded', { title: conversation.summary.title }))
+    setTaskStatus(t('agentUi.conversationLoaded', { title: conversation.summary.title }), 'success')
   }, [activeAgentId, clearCollaborationEvents, isRunning, loadConversation, setTaskStatus, t])
 
   const handleNewConversation = useCallback(() => {
     if (!activeAgentId || isRunning) return
+    loadRequestSeqRef.current += 1
     clearMessages(activeAgentId)
     clearCollaborationEvents()
     setTaskStatus('')
   }, [activeAgentId, clearCollaborationEvents, clearMessages, isRunning, setTaskStatus])
+
+  const handleDeleteConversation = useCallback(async () => {
+    if (
+      !activeAgentId
+      || !activeConversationId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+    ) {
+      return
+    }
+    isDeletingConversationRef.current = true
+    try {
+      const targetAgentId = activeAgentId
+      const targetConversationId = activeConversationId
+      const deleteSeq = ++loadRequestSeqRef.current
+      await desktopApi.agents.conversations.delete(targetConversationId)
+      setConversationSummaries(
+        useAgentStore.getState().conversationSummaries.filter((item) => item.id !== targetConversationId),
+      )
+      try {
+        await refreshConversations()
+      } catch (error) {
+        console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
+      }
+      if (
+        loadRequestSeqRef.current === deleteSeq
+        && useAgentStore.getState().activeAgentId === targetAgentId
+      ) {
+        clearMessages(targetAgentId)
+        clearCollaborationEvents()
+        setTaskStatus('')
+      }
+    } finally {
+      isDeletingConversationRef.current = false
+    }
+  }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
 
   const handleMultiAgent = useCallback(async (
     task: string,
@@ -427,7 +500,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   ) => {
     if (!AGENT_COLLABORATION_ENABLED || useAgentStore.getState().isRunning || !task.trim()) return
     if (agentIds.length < 2) {
-      setTaskStatus(t('agentUi.enableAtLeastTwo'))
+      setTaskStatus(t('agentUi.enableAtLeastTwo'), 'error')
       return
     }
 
@@ -436,10 +509,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     setActiveRunId(runId)
     setIsStopping(false)
+    flushPendingCollaborationEvents()
     clearCollaborationEvents()
     collaborationModeRef.current = mode
     setCollaborationMode(mode)
-    setTaskStatus(t('agentUi.collaborating'))
+    setTaskStatus(t('agentUi.collaborating'), 'running')
 
     try {
       const { result: results } = await desktopApi.agents.runTask({
@@ -450,65 +524,108 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         mode,
         onEvent: handleAgentEvent,
       })
+      flushPendingCollaborationEvents()
       flushPendingStreamDeltas()
-      if (!Array.isArray(results)) {
-        setTaskStatus(useAgentStore.getState().isStopping
-          ? t('codeEditor.stopDebug')
-          : t('agentUi.collaborationFailed', { error: results.error }))
-        return
+      if (stopLatchRef.current.isLatched(runId) && pendingCancelRef.current?.runId === runId) {
+        await pendingCancelRef.current.promise.catch(() => {})
       }
       for (const result of results) {
         completeAssistantStream(
           result.agentId,
-          `inv:${result.agentId}:${result.invocationToken}`,
+          formatInvocationStreamKey(result.agentId, result.invocationToken),
           {
             role: 'assistant',
             content: result.response,
             cacheUsage: result.cacheUsage,
+            providerId: result.providerId,
+            model: result.model,
           },
         )
       }
       // wps_06 B2: a stopped run may return partial results; missing peers
       // are settled as cancelled by the finally block.
-      if (useAgentStore.getState().isStopping) {
-        setTaskStatus(t('codeEditor.stopDebug'))
+      const stoppedBeforeCompletion = (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping)
+        && !stopLatchRef.current.isAlreadyFinished(runId)
+      if (stoppedBeforeCompletion) {
+        setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
       } else {
-        setTaskStatus(t('agentUi.collaborationCompleted', { count: results.length }))
+        setTaskStatus(t('agentUi.collaborationCompleted', { count: results.length }), 'success')
       }
     } catch (err) {
       console.error('[AgentSidebar] collaboration request failed:', err)
-      setTaskStatus(useAgentStore.getState().isStopping
-        ? t('codeEditor.stopDebug')
-        : t('agentUi.collaborationFailed', { error: t('agentUi.requestFailedGeneric') }))
+      flushPendingCollaborationEvents()
+      const wasStopping = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
+      if (wasStopping) {
+        setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+      } else {
+        const resolved = resolveAgentError(err, 'agents_run_task')
+        const detail = resolved.message || t('agentUi.requestFailedGeneric')
+        setTaskStatus(
+          t('agentUi.collaborationFailed', { error: detail }),
+          'error',
+          { retryable: resolved.retryable },
+        )
+        const currentEvents = useAgentStore.getState().collaborationEvents
+        const hasRecordedError = currentEvents.some(
+          (event) => event.runId === runId && event.type === 'error',
+        )
+        if (!hasRecordedError) {
+          const existingRunEvent = currentEvents.find((event) => event.runId === runId)
+          addCollaborationEvent({
+            runId,
+            windowLabel: existingRunEvent?.windowLabel ?? 'main',
+            type: 'error',
+            timestamp: Date.now(),
+            error: detail,
+          })
+        }
+      }
     } finally {
+      flushPendingCollaborationEvents()
       flushPendingStreamDeltas()
       documentBridge.endRun(runId)
       // wps_06 A4: agents missing from the results (cancelled, failed, or
       // never reached) keep their streaming bubble until this safety net.
-      const wasStopping = useAgentStore.getState().isStopping
-      settleStreamingMessages(runId, wasStopping ? 'cancelled' : 'error')
+      const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
+      settleStreamingMessages(runId, wasStopped ? 'cancelled' : 'error')
+      stopLatchRef.current.clear(runId)
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [clearCollaborationEvents, completeAssistantStream, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [addCollaborationEvent, clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleCloseCollaboration = useCallback(() => {
+    flushPendingCollaborationEvents()
     collaborationModeRef.current = null
     setCollaborationMode(null)
     clearCollaborationEvents()
     setTaskStatus('')
-  }, [clearCollaborationEvents, setTaskStatus])
+  }, [clearCollaborationEvents, flushPendingCollaborationEvents, setTaskStatus])
 
   const handleStop = useCallback(() => {
-    if (!activeRunId || isStopping) return
+    if (!activeRunId || isStopping || stopLatchRef.current.isLatched(activeRunId)) return
+    const targetRunId = activeRunId
+    // Latch stop intent for this run so cancel returning alreadyFinished or
+    // rejecting cannot clear stop handling before handleSend settles output.
+    stopLatchRef.current.latch(targetRunId)
+    flushPendingCollaborationEvents()
+    flushPendingStreamDeltas()
     setIsStopping(true)
-    setTaskStatus(t('agentUi.processing'))
-    void desktopApi.agents.cancel(activeRunId).catch((error) => {
+    setTaskStatus(t('agentUi.processing'), 'running')
+    const cancelPromise = desktopApi.agents.cancel(targetRunId).then((result) => {
+      if (result?.alreadyFinished) {
+        stopLatchRef.current.markAlreadyFinished(targetRunId)
+      }
+    }).catch((error) => {
       console.error('[AgentSidebar] cancel request failed:', error)
-      setIsStopping(false)
+    }).finally(() => {
+      if (pendingCancelRef.current?.runId === targetRunId) {
+        pendingCancelRef.current = null
+      }
     })
-  }, [activeRunId, isStopping, setIsStopping, setTaskStatus, t])
+    pendingCancelRef.current = { runId: targetRunId, promise: cancelPromise }
+  }, [activeRunId, flushPendingCollaborationEvents, flushPendingStreamDeltas, isStopping, setIsStopping, setTaskStatus, t])
 
   const handleNewAgent = useCallback(() => {
     const newAgent: AgentConfig = {
@@ -545,11 +662,28 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     const updated = await desktopApi.agents.save(agent)
     setAgents(updated.map((item) => localizeAgentDefaults(item, language)))
     if (!activeAgentId) setActiveAgentId(agent.id)
+    openAgentAssistant()
   }, [activeAgentId, language, setActiveAgentId, setAgents])
+
+  const handleSelectAgent = useCallback((agentId: string) => {
+    if (isRunning || useAgentStore.getState().isRunning) return
+    setActiveAgentId(agentId)
+  }, [isRunning, setActiveAgentId])
 
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {
     if (!activeAgent) return
-    await handleSaveAgent({ ...activeAgent, providerId, model })
+    let provider = getCachedProvider(providerId)
+    if (!provider) {
+      try {
+        provider = await loadProviderById(providerId)
+      } catch {
+        provider = null
+      }
+    }
+    const reasoning = provider
+      ? normalizeReasoningForProfile(resolveAgentReasoningProfile(provider, model), activeAgent.reasoning)
+      : DEFAULT_AGENT_REASONING
+    await handleSaveAgent({ ...activeAgent, providerId, model, reasoning })
   }, [activeAgent, handleSaveAgent])
 
   const handleSelectReasoning = useCallback(async (reasoning: AgentReasoningSelection) => {
@@ -639,7 +773,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         <AgentList
           agents={agents}
           activeId={activeAgentId}
-          onSelect={setActiveAgentId}
+          disabled={isRunning}
+          onSelect={handleSelectAgent}
           onNew={handleNewAgent}
           onEdit={(agent) => { setEditingAgent(agent); setShowConfig(true) }}
           providers={providers}
@@ -657,6 +792,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           isImportingCodex={isImportingCodex}
           codexImportResult={codexImportResult}
           isRunning={isRunning}
+          isStopping={isStopping}
           onStop={handleStop}
           onSend={handleSend}
           onSelectModel={handleSelectModel}
@@ -670,13 +806,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             setEditingAgent(activeAgent)
             setShowConfig(true)
           }}
-          onClearHistory={handleNewConversation}
+          onClearHistory={handleDeleteConversation}
           onNewConversation={handleNewConversation}
           onImportCodex={handleImportCodex}
           onLoadConversation={handleLoadConversation}
           onOpenHistory={handleOpenHistory}
           beforeComposer={(
-            <TaskStatus status={taskStatus} isRunning={isRunning} />
+            <TaskStatus
+              status={taskStatus}
+              isRunning={isRunning}
+              tone={taskStatusTone}
+              retryable={taskStatusRetryable}
+            />
           )}
         />
         </>
@@ -716,6 +857,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             onClose={() => setShowCollaborationConfig(false)}
             onStart={(task, agentIds, rootAgentId, mode) => {
               setShowCollaborationConfig(false)
+              openAgentAssistant()
               void handleMultiAgent(task, agentIds, rootAgentId, mode)
             }}
           />

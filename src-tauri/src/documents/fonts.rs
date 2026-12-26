@@ -1,3 +1,4 @@
+use crate::documents::memory_tier::{current_memory_tier, FontCacheBudget};
 use crate::error::{AppError, AppResult};
 use crate::files::path_key;
 use fontdb::{Language, Source};
@@ -12,8 +13,6 @@ use std::{
 };
 
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_FONT_CACHE_ENTRIES: usize = 8;
-const MAX_FONT_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -54,13 +53,27 @@ struct FontCatalog {
     by_id: HashMap<String, CachedFontFace>,
 }
 
-#[derive(Default)]
 struct FontBytesCache {
     entries: VecDeque<(String, Arc<[u8]>)>,
     total_bytes: usize,
+    budget: FontCacheBudget,
+}
+
+impl Default for FontBytesCache {
+    fn default() -> Self {
+        Self::with_budget(FontCacheBudget::for_tier(current_memory_tier()))
+    }
 }
 
 impl FontBytesCache {
+    fn with_budget(budget: FontCacheBudget) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            budget,
+        }
+    }
+
     fn get(&mut self, font_id: &str) -> Option<Arc<[u8]>> {
         let index = self.entries.iter().position(|(id, _)| id == font_id)?;
         let entry = self.entries.remove(index)?;
@@ -71,7 +84,7 @@ impl FontBytesCache {
 
     fn insert(&mut self, font_id: String, data: Arc<[u8]>) {
         let size = data.len();
-        if size > MAX_FONT_CACHE_TOTAL_BYTES {
+        if size > self.budget.max_total_bytes {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(id, _)| id == &font_id) {
@@ -80,8 +93,8 @@ impl FontBytesCache {
             }
         }
         while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_FONT_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(size) > MAX_FONT_CACHE_TOTAL_BYTES)
+            && (self.entries.len() >= self.budget.max_entries
+                || self.total_bytes.saturating_add(size) > self.budget.max_total_bytes)
         {
             if let Some((_, evicted)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
@@ -90,11 +103,33 @@ impl FontBytesCache {
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.entries.push_back((font_id, data));
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 fn font_bytes_cache() -> &'static parking_lot::Mutex<FontBytesCache> {
     static CACHE: OnceLock<parking_lot::Mutex<FontBytesCache>> = OnceLock::new();
     CACHE.get_or_init(|| parking_lot::Mutex::new(FontBytesCache::default()))
+}
+
+pub fn clear_font_bytes_cache() {
+    font_bytes_cache().lock().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn font_bytes_cache_stats() -> (usize, usize) {
+    let guard = font_bytes_cache().lock();
+    (guard.entries.len(), guard.total_bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_font_bytes_for_test(font_id: &str, data: Vec<u8>) {
+    font_bytes_cache()
+        .lock()
+        .insert(font_id.to_owned(), Arc::from(data));
 }
 
 const ENGLISH_FONT_LANGUAGES: &[Language] = &[Language::English_UnitedStates];
@@ -105,6 +140,14 @@ const CHINESE_FONT_LANGUAGES: &[Language] = &[
     Language::Chinese_HongKongSAR,
     Language::Chinese_MacaoSAR,
 ];
+const TRADITIONAL_CHINESE_FONT_LANGUAGES: &[Language] = &[
+    Language::Chinese_Taiwan,
+    Language::Chinese_HongKongSAR,
+    Language::Chinese_MacaoSAR,
+    Language::Chinese_PeoplesRepublicOfChina,
+    Language::Chinese_Singapore,
+];
+const KOREAN_FONT_LANGUAGES: &[Language] = &[Language::Korean_Korea];
 const JAPANESE_FONT_LANGUAGES: &[Language] = &[Language::Japanese_Japan];
 const SPANISH_FONT_LANGUAGES: &[Language] = &[
     Language::Spanish_ModernSort_Spain,
@@ -118,7 +161,9 @@ const ARABIC_FONT_LANGUAGES: &[Language] = &[Language::Arabic_SaudiArabia];
 
 fn preferred_font_languages(language: Option<&str>) -> &'static [Language] {
     match language.unwrap_or("en").to_ascii_lowercase().as_str() {
-        "zh-cn" | "zh" => CHINESE_FONT_LANGUAGES,
+        "zh-cn" | "zh" | "zh-hans" => CHINESE_FONT_LANGUAGES,
+        "zh-tw" | "zh-hk" | "zh-hant" => TRADITIONAL_CHINESE_FONT_LANGUAGES,
+        "ko" | "ko-kr" => KOREAN_FONT_LANGUAGES,
         "ja" | "ja-jp" => JAPANESE_FONT_LANGUAGES,
         "es" | "es-es" => SPANISH_FONT_LANGUAGES,
         "pt" | "pt-br" => PORTUGUESE_FONT_LANGUAGES,
@@ -130,21 +175,55 @@ fn preferred_font_languages(language: Option<&str>) -> &'static [Language] {
     }
 }
 
+fn canonical_family_name(families: &[(String, Language)]) -> Option<&str> {
+    families
+        .iter()
+        .find(|(name, lang)| *lang == Language::English_UnitedStates && !name.trim().is_empty())
+        .or_else(|| {
+            families
+                .iter()
+                .find(|(name, _)| !name.trim().is_empty() && name.is_ascii())
+        })
+        .or_else(|| families.iter().find(|(name, _)| !name.trim().is_empty()))
+        .map(|(name, _)| name.trim())
+}
+
+fn format_face_name(weight: u16, style: fontdb::Style) -> String {
+    let weight_label = match weight {
+        ..=149 => "Thin",
+        150..=249 => "ExtraLight",
+        250..=349 => "Light",
+        350..=449 => "Regular",
+        450..=549 => "Medium",
+        550..=649 => "SemiBold",
+        650..=749 => "Bold",
+        750..=849 => "ExtraBold",
+        850.. => "Black",
+    };
+
+    match (weight_label, style) {
+        ("Regular", fontdb::Style::Italic) => "Italic".to_owned(),
+        ("Regular", fontdb::Style::Oblique) => "Oblique".to_owned(),
+        (label, fontdb::Style::Italic) => format!("{label} Italic"),
+        (label, fontdb::Style::Oblique) => format!("{label} Oblique"),
+        (label, fontdb::Style::Normal) => label.to_owned(),
+    }
+}
+
 fn localized_family_name<'a>(
     families: &'a [(String, Language)],
     language: Option<&str>,
 ) -> Option<&'a str> {
     for preferred in preferred_font_languages(language) {
-        if let Some((name, _)) = families.iter().find(|(_, lang)| lang == preferred) {
-            return Some(name.as_str());
+        if let Some((name, _)) = families
+            .iter()
+            .find(|(name, lang)| lang == preferred && !name.trim().is_empty())
+        {
+            return Some(name.trim());
         }
     }
 
-    families
-        .iter()
-        .find(|(_, lang)| *lang == Language::English_UnitedStates)
-        .or_else(|| families.first())
-        .map(|(name, _)| name.as_str())
+    canonical_family_name(families)
 }
 
 fn catalog() -> &'static FontCatalog {
@@ -175,23 +254,15 @@ fn build_catalog() -> FontCatalog {
     let mut open_files: HashMap<PathBuf, File> = HashMap::new();
 
     for face in database.faces() {
-        let Some((family_name, _)) = face.families.first() else {
+        let Some(family_name) = canonical_family_name(&face.families) else {
             continue;
         };
-        if family_name.trim().is_empty() {
-            continue;
-        }
         let style = match face.style {
             fontdb::Style::Normal => "normal",
             fontdb::Style::Italic => "italic",
             fontdb::Style::Oblique => "oblique",
         };
-        let face_name = match (face.weight.0 >= 700, face.style) {
-            (true, fontdb::Style::Italic | fontdb::Style::Oblique) => "Bold Italic",
-            (true, _) => "Bold",
-            (false, fontdb::Style::Italic | fontdb::Style::Oblique) => "Italic",
-            _ => "Regular",
-        };
+        let face_name = format_face_name(face.weight.0, face.style);
         let (embedding, subset_allowed, outline_embedding_allowed) = match &face.source {
             Source::File(path) | Source::SharedFile(path, _) => {
                 read_font_permissions_fast(path, face.index, &mut open_files).unwrap_or_else(|| {
@@ -207,8 +278,8 @@ fn build_catalog() -> FontCatalog {
             font_id,
             source: face.source.clone(),
             families: face.families.clone(),
-            family_name: family_name.clone(),
-            face_name: face_name.to_owned(),
+            family_name: family_name.to_owned(),
+            face_name,
             face_index: face.index,
             weight: face.weight.0,
             style,
@@ -310,29 +381,66 @@ fn read_sfnt_os2_permissions<R: Read + Seek>(
     let Some((os2_offset, os2_length)) = os2_record else {
         return Some(("unknown", false, false));
     };
-    if os2_length < 10 {
+    if os2_length < 78 {
+        return Some(("unknown", false, false));
+    }
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    let Some(os2_end) = os2_offset.checked_add(u64::from(os2_length)) else {
+        return Some(("unknown", false, false));
+    };
+    if os2_end > file_len {
         return Some(("unknown", false, false));
     }
     reader.seek(SeekFrom::Start(os2_offset)).ok()?;
     let mut os2_head = [0u8; 10];
     reader.read_exact(&mut os2_head).ok()?;
+    let version = u16::from_be_bytes([os2_head[0], os2_head[1]]);
+    let min_len = match version {
+        0 => 78,
+        1 => 86,
+        2..=4 => 96,
+        5 => 100,
+        _ => return Some(("unknown", false, false)),
+    };
+    if os2_length < min_len {
+        return Some(("unknown", false, false));
+    }
     let fs_type = u16::from_be_bytes([os2_head[8], os2_head[9]]);
-    Some(permissions_from_fs_type(fs_type))
+    Some(permissions_from_fs_type(version, fs_type))
 }
 
-fn permissions_from_fs_type(fs_type: u16) -> (&'static str, bool, bool) {
+fn permissions_from_fs_type(version: u16, fs_type: u16) -> (&'static str, bool, bool) {
     // Matches `ttf_parser::os2::Table::permissions()`, `is_subsetting_allowed()`,
-    // and `is_outline_embedding_allowed()` bit-for-bit.
-    let embedding = match fs_type & 0x000F {
-        0x0000 => "installable",
-        0x0002 => "restricted",
-        0x0004 => "preview-print",
-        0x0008 => "editable",
-        _ => "unknown",
+    // and `is_outline_embedding_allowed()`, while also rejecting reserved bit 0
+    // (`0x0001`) as `"unknown"`.
+    let embedding_bits = fs_type & 0x000F;
+    let embedding = if version <= 2 {
+        if embedding_bits == 0x0000 {
+            "installable"
+        } else if (embedding_bits & 0x0008) != 0 {
+            "editable"
+        } else if (embedding_bits & 0x0004) != 0 {
+            "preview-print"
+        } else if (embedding_bits & 0x0002) != 0 {
+            "restricted"
+        } else {
+            "unknown"
+        }
+    } else {
+        match embedding_bits {
+            0x0000 => "installable",
+            0x0002 => "restricted",
+            0x0004 => "preview-print",
+            0x0008 => "editable",
+            _ => "unknown",
+        }
     };
     let editable = matches!(embedding, "installable" | "editable");
-    let subset_allowed = (fs_type & 0x0100) == 0;
-    let outline_embedding_allowed = (fs_type & 0x0200) == 0;
+    let (subset_allowed, outline_embedding_allowed) = if version >= 2 {
+        ((fs_type & 0x0100) == 0, (fs_type & 0x0200) == 0)
+    } else {
+        (true, true)
+    };
     (
         embedding,
         editable && subset_allowed,
@@ -500,6 +608,149 @@ mod tests {
     }
 
     #[test]
+    fn canonical_family_name_prefers_english_us_then_ascii_then_first_non_empty() {
+        let localized_first = vec![
+            ("宋体".to_owned(), Language::Chinese_PeoplesRepublicOfChina),
+            ("SimSun".to_owned(), Language::English_UnitedStates),
+        ];
+        assert_eq!(canonical_family_name(&localized_first), Some("SimSun"));
+
+        let ascii_without_en_us = vec![
+            ("微軟正黑體".to_owned(), Language::Chinese_Taiwan),
+            (
+                "Microsoft JhengHei".to_owned(),
+                Language::English_UnitedKingdom,
+            ),
+        ];
+        assert_eq!(
+            canonical_family_name(&ascii_without_en_us),
+            Some("Microsoft JhengHei")
+        );
+
+        let non_ascii_only = vec![
+            ("   ".to_owned(), Language::English_UnitedStates),
+            (
+                "方正书宋".to_owned(),
+                Language::Chinese_PeoplesRepublicOfChina,
+            ),
+        ];
+        assert_eq!(canonical_family_name(&non_ascii_only), Some("方正书宋"));
+
+        let empty_only = vec![("   ".to_owned(), Language::English_UnitedStates)];
+        assert_eq!(canonical_family_name(&empty_only), None);
+        assert_eq!(canonical_family_name(&[]), None);
+    }
+
+    #[test]
+    fn preferred_font_languages_supports_zh_hans_traditional_chinese_and_korean() {
+        assert_eq!(
+            preferred_font_languages(Some("zh-Hans")),
+            CHINESE_FONT_LANGUAGES
+        );
+
+        for tag in ["zh-tw", "zh-TW", "zh-hk", "zh-HK", "zh-hant", "zh-Hant"] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                &[
+                    Language::Chinese_Taiwan,
+                    Language::Chinese_HongKongSAR,
+                    Language::Chinese_MacaoSAR,
+                    Language::Chinese_PeoplesRepublicOfChina,
+                    Language::Chinese_Singapore,
+                ],
+                "unexpected preference order for {tag}"
+            );
+        }
+
+        for tag in ["ko", "ko-kr", "ko-KR"] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                &[Language::Korean_Korea],
+                "unexpected preference order for {tag}"
+            );
+        }
+
+        let zh_families = vec![
+            ("SimSun".to_owned(), Language::English_UnitedStates),
+            ("宋体".to_owned(), Language::Chinese_PeoplesRepublicOfChina),
+            ("宋體".to_owned(), Language::Chinese_Taiwan),
+        ];
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hans")),
+            Some("宋体")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-TW")),
+            Some("宋體")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hant")),
+            Some("宋體")
+        );
+
+        let hk_fallback_families = vec![
+            ("MingLiU".to_owned(), Language::English_UnitedStates),
+            ("細明體_HKSCS".to_owned(), Language::Chinese_HongKongSAR),
+            (
+                "细明体".to_owned(),
+                Language::Chinese_PeoplesRepublicOfChina,
+            ),
+        ];
+        assert_eq!(
+            localized_family_name(&hk_fallback_families, Some("zh-HK")),
+            Some("細明體_HKSCS")
+        );
+
+        let ko_families = vec![
+            ("Malgun Gothic".to_owned(), Language::English_UnitedStates),
+            ("맑은 고딕".to_owned(), Language::Korean_Korea),
+        ];
+        assert_eq!(
+            localized_family_name(&ko_families, Some("ko")),
+            Some("맑은 고딕")
+        );
+        assert_eq!(
+            localized_family_name(&ko_families, Some("ko-KR")),
+            Some("맑은 고딕")
+        );
+    }
+
+    #[test]
+    fn format_face_name_preserves_opentype_weights_and_styles() {
+        let cases = [
+            (100, fontdb::Style::Normal, "Thin"),
+            (149, fontdb::Style::Normal, "Thin"),
+            (150, fontdb::Style::Normal, "ExtraLight"),
+            (200, fontdb::Style::Normal, "ExtraLight"),
+            (300, fontdb::Style::Normal, "Light"),
+            (300, fontdb::Style::Italic, "Light Italic"),
+            (300, fontdb::Style::Oblique, "Light Oblique"),
+            (400, fontdb::Style::Normal, "Regular"),
+            (400, fontdb::Style::Italic, "Italic"),
+            (400, fontdb::Style::Oblique, "Oblique"),
+            (500, fontdb::Style::Normal, "Medium"),
+            (500, fontdb::Style::Italic, "Medium Italic"),
+            (600, fontdb::Style::Normal, "SemiBold"),
+            (600, fontdb::Style::Italic, "SemiBold Italic"),
+            (700, fontdb::Style::Normal, "Bold"),
+            (700, fontdb::Style::Italic, "Bold Italic"),
+            (700, fontdb::Style::Oblique, "Bold Oblique"),
+            (800, fontdb::Style::Normal, "ExtraBold"),
+            (800, fontdb::Style::Italic, "ExtraBold Italic"),
+            (900, fontdb::Style::Normal, "Black"),
+            (900, fontdb::Style::Oblique, "Black Oblique"),
+        ];
+
+        for (weight, style, expected) in cases {
+            assert_eq!(
+                format_face_name(weight, style),
+                expected,
+                "weight={weight}, style={style:?}"
+            );
+        }
+    }
+
+    #[test]
     fn opaque_ids_do_not_expose_font_paths() {
         let id = opaque_font_id(
             &Source::File(std::path::PathBuf::from("/private/fonts/example.ttf")),
@@ -547,5 +798,255 @@ mod tests {
             checked > 0,
             "expected at least one system font face to verify"
         );
+    }
+
+    #[test]
+    fn font_bytes_cache_enforces_tier_scaled_budgets() {
+        use crate::documents::memory_tier::MemoryTier;
+
+        let low_budget = FontCacheBudget::for_tier(MemoryTier::Low);
+        let mut low_cache = FontBytesCache::with_budget(low_budget);
+        let chunk = Arc::<[u8]>::from(vec![0u8; 3 * 1024 * 1024]);
+        low_cache.insert("font-a".to_owned(), Arc::clone(&chunk));
+        low_cache.insert("font-b".to_owned(), Arc::clone(&chunk));
+        assert!(low_cache.total_bytes <= low_budget.max_total_bytes);
+        assert!(low_cache.entries.len() <= low_budget.max_entries);
+        assert!(low_cache.get("font-a").is_none());
+        assert!(low_cache.get("font-b").is_some());
+
+        let oversized = Arc::<[u8]>::from(vec![0u8; low_budget.max_total_bytes + 1]);
+        low_cache.insert("font-huge".to_owned(), oversized);
+        assert!(low_cache.get("font-huge").is_none());
+        assert!(low_cache.get("font-b").is_some());
+
+        let high_budget = FontCacheBudget::for_tier(MemoryTier::High);
+        let mut high_cache = FontBytesCache::with_budget(high_budget);
+        high_cache.insert("font-a".to_owned(), Arc::clone(&chunk));
+        high_cache.insert("font-b".to_owned(), Arc::clone(&chunk));
+        assert_eq!(high_cache.entries.len(), 2);
+        assert_eq!(high_cache.total_bytes, 6 * 1024 * 1024);
+    }
+
+    fn build_minimal_sfnt_with_os2(os2_version: u16, fs_type: u16, os2_len: usize) -> Vec<u8> {
+        let mut os2 = vec![0u8; os2_len];
+        if os2.len() >= 2 {
+            os2[0..2].copy_from_slice(&os2_version.to_be_bytes());
+        }
+        if os2.len() >= 10 {
+            os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+
+        let mut hhea = vec![0u8; 36];
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes()); // version 0.5
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes()); // numGlyphs
+
+        // Table directory must be sorted by tag for ttf-parser binary search.
+        let tables: [(&[u8; 4], &[u8]); 4] = [
+            (b"OS/2", &os2),
+            (b"head", &head),
+            (b"hhea", &hhea),
+            (b"maxp", &maxp),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x00\x01\x00\x00");
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+        out.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+        out.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            let pad = (4 - (data.len() % 4)) % 4;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        out
+    }
+
+    fn build_minimal_ttc(faces: &[(u16, u16, usize)]) -> Vec<u8> {
+        let header_len = 12 + faces.len() * 4;
+        let mut face_blobs = Vec::with_capacity(faces.len());
+        let mut face_offsets = Vec::with_capacity(faces.len());
+        let mut cursor = header_len;
+
+        for &(os2_version, fs_type, os2_len) in faces {
+            let mut blob = build_minimal_sfnt_with_os2(os2_version, fs_type, os2_len);
+            // Adjust table record offsets inside this face from face-relative to TTC-file-relative.
+            let num_tables = u16::from_be_bytes([blob[4], blob[5]]) as usize;
+            for i in 0..num_tables {
+                let off_pos = 12 + i * 16 + 8;
+                let rel_offset = u32::from_be_bytes(blob[off_pos..off_pos + 4].try_into().unwrap());
+                let abs_offset = rel_offset + cursor as u32;
+                blob[off_pos..off_pos + 4].copy_from_slice(&abs_offset.to_be_bytes());
+            }
+            face_offsets.push(cursor as u32);
+            cursor += blob.len();
+            face_blobs.push(blob);
+        }
+
+        let mut out = Vec::with_capacity(cursor);
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for offset in face_offsets {
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
+        for blob in face_blobs {
+            out.extend_from_slice(&blob);
+        }
+        out
+    }
+
+    #[test]
+    fn os2_version_fstype_and_length_parity_with_ttf_parser() {
+        type ExpectedPermissions = (&'static str, bool, bool);
+        let cases: &[(u16, u16, usize, ExpectedPermissions)] = &[
+            // Multi-bit fsType (0x000C = preview-print | editable):
+            // v0-v2 take least-restrictive ("editable"), v3+ require mutual exclusion ("unknown").
+            (0, 0x000C, 78, ("editable", true, true)),
+            (1, 0x000C, 86, ("editable", true, true)),
+            (2, 0x000C, 96, ("editable", true, true)),
+            (3, 0x000C, 96, ("unknown", false, false)),
+            (5, 0x000C, 100, ("unknown", false, false)),
+            // Multi-bit 0x0006 (restricted | preview-print):
+            (2, 0x0006, 96, ("preview-print", false, false)),
+            (3, 0x0006, 96, ("unknown", false, false)),
+            // Bits 8 (no subsetting) and 9 (bitmap embedding only) introduced in OS/2 v2:
+            // ignored in v0-v1, enforced in v2+.
+            (0, 0x0100, 78, ("installable", true, true)),
+            (1, 0x0100, 86, ("installable", true, true)),
+            (1, 0x0200, 86, ("installable", true, true)),
+            (1, 0x0300, 86, ("installable", true, true)),
+            (2, 0x0100, 96, ("installable", false, true)),
+            (2, 0x0200, 96, ("installable", true, false)),
+            (2, 0x0300, 96, ("installable", false, false)),
+            (3, 0x0100, 96, ("installable", false, true)),
+            (5, 0x0200, 100, ("installable", true, false)),
+            // Valid single-bit flags on v3 and v5:
+            (3, 0x0000, 96, ("installable", true, true)),
+            (3, 0x0002, 96, ("restricted", false, false)),
+            (3, 0x0004, 96, ("preview-print", false, false)),
+            (3, 0x0008, 96, ("editable", true, true)),
+            (5, 0x0008, 100, ("editable", true, true)),
+            // Truncated 10-byte OS/2 tables and min_len - 1 boundaries:
+            (0, 0x0000, 10, ("unknown", false, false)),
+            (1, 0x0000, 10, ("unknown", false, false)),
+            (2, 0x0000, 10, ("unknown", false, false)),
+            (3, 0x0000, 10, ("unknown", false, false)),
+            (5, 0x0000, 10, ("unknown", false, false)),
+            (0, 0x0000, 77, ("unknown", false, false)),
+            (1, 0x0000, 85, ("unknown", false, false)),
+            (2, 0x0000, 95, ("unknown", false, false)),
+            (3, 0x0000, 95, ("unknown", false, false)),
+            (5, 0x0000, 99, ("unknown", false, false)),
+            // Unsupported OS/2 version:
+            (6, 0x0000, 100, ("unknown", false, false)),
+        ];
+
+        for &(version, fs_type, os2_len, expected) in cases {
+            let bytes = build_minimal_sfnt_with_os2(version, fs_type, os2_len);
+            assert!(
+                ttf_parser::Face::parse(&bytes, 0).is_ok(),
+                "synthetic SFNT failed ttf-parser::Face::parse for v{version} len={os2_len}"
+            );
+            let parsed = font_permissions(&bytes, 0);
+            let fast = read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0);
+            assert_eq!(
+                parsed, expected,
+                "unexpected ttf-parser result for v{version} fsType=0x{fs_type:04X} len={os2_len}"
+            );
+            assert_eq!(
+                fast,
+                Some(parsed),
+                "fast SFNT OS/2 path diverged for v{version} fsType=0x{fs_type:04X} len={os2_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn os2_reserved_bit0_maps_to_unknown() {
+        assert_eq!(
+            permissions_from_fs_type(2, 0x0001),
+            ("unknown", false, false)
+        );
+        assert_eq!(
+            permissions_from_fs_type(3, 0x0001),
+            ("unknown", false, false)
+        );
+        let bytes = build_minimal_sfnt_with_os2(3, 0x0001, 96);
+        assert_eq!(
+            read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0),
+            Some(font_permissions(&bytes, 0))
+        );
+    }
+
+    #[test]
+    fn os2_table_truncated_past_eof_returns_unknown() {
+        let mut bytes = build_minimal_sfnt_with_os2(3, 0x0000, 96);
+        // Truncate the file before the end of the declared 96-byte OS/2 table.
+        // Header (12) + 4 records (64) = 76; OS/2 starts at 76, so length 90 leaves
+        // only 14 bytes of OS/2 in the file despite the directory declaring 96.
+        bytes.truncate(90);
+        assert_eq!(
+            read_sfnt_os2_permissions(&mut std::io::Cursor::new(&bytes), 0),
+            Some(("unknown", false, false))
+        );
+    }
+
+    #[test]
+    fn ttc_collection_reads_version_aware_os2_per_face() {
+        let ttc = build_minimal_ttc(&[
+            (1, 0x0100, 86),  // face 0: v1 ignores bit 8 -> ("installable", true, true)
+            (2, 0x000C, 96),  // face 1: v2 multi-bit -> ("editable", true, true)
+            (3, 0x000C, 96),  // face 2: v3 multi-bit -> ("unknown", false, false)
+            (5, 0x0200, 100), // face 3: v5 bitmap-only -> ("installable", true, false)
+        ]);
+        for face_index in 0..4u32 {
+            let expected = font_permissions(&ttc, face_index);
+            let actual = read_sfnt_os2_permissions(&mut std::io::Cursor::new(&ttc), face_index);
+            assert_eq!(
+                actual,
+                Some(expected),
+                "TTC face {face_index} fast OS/2 permissions diverged from ttf-parser"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_font_bytes_cache_drops_payloads_and_resets_total_bytes() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
+
+        let mut local = FontBytesCache::default();
+        let payload = Arc::<[u8]>::from(vec![7u8; 64 * 1024]);
+        let weak = Arc::downgrade(&payload);
+        local.insert("font-local".to_owned(), payload);
+        assert_eq!(local.entries.len(), 1);
+        assert_eq!(local.total_bytes, 64 * 1024);
+
+        local.clear();
+        assert!(local.entries.is_empty());
+        assert_eq!(local.total_bytes, 0);
+        assert!(weak.upgrade().is_none());
+
+        clear_font_bytes_cache();
+        insert_font_bytes_for_test("font-global", vec![9u8; 32 * 1024]);
+        assert_eq!(font_bytes_cache_stats(), (1, 32 * 1024));
+
+        clear_font_bytes_cache();
+        assert_eq!(font_bytes_cache_stats(), (0, 0));
     }
 }

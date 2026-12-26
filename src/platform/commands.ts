@@ -1,3 +1,5 @@
+import type { RegisteredDesktopCommand } from './generated-command-names'
+
 export const DESKTOP_COMMANDS = {
   files: {
     list: 'files_list',
@@ -86,6 +88,7 @@ export const DESKTOP_COMMANDS = {
     close: 'app_window_close',
     closeConfirm: 'app_close_confirmed',
     quit: 'app_quit',
+    quitAck: 'app_quit_ack',
     quitConfirm: 'app_quit_confirmed',
     quitCancel: 'app_quit_cancelled',
     reloadConfirm: 'app_reload_confirmed',
@@ -95,4 +98,4 @@ export const DESKTOP_COMMANDS = {
     takeStartupFiles: 'app_take_startup_files',
     takeRecoveryNotices: 'app_take_recovery_notices',
   },
-} as const
+} as const satisfies Record<string, Record<string, RegisteredDesktopCommand>>

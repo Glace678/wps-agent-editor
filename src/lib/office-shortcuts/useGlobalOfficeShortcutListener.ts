@@ -1,14 +1,31 @@
 import { useEffect } from 'react'
+import { isImeComposing } from '../ime'
 import { resolveActionFromEvent } from './match'
 import {
   dispatchOfficeShortcut,
   getActiveShortcutContext,
   getChordOverrides,
   initChordOverridesFromStorage,
+  invokeOfficeAction,
 } from './registry'
 import type { OfficeActionId } from './types'
 
 let storageInitialized = false
+let globalBypassDepth = 0
+
+/**
+ * Temporarily bypass the window-level Office shortcut listener while an editor
+ * dispatches an internal synthetic key event to its own engine (e.g. SuperDoc's
+ * Find & Replace container shortcut).
+ */
+export function runWithoutGlobalOfficeShortcuts<T>(fn: () => T): T {
+  globalBypassDepth += 1
+  try {
+    return fn()
+  } finally {
+    globalBypassDepth -= 1
+  }
+}
 
 /**
  * Editing/formatting actions that must belong to the focused native input,
@@ -47,6 +64,14 @@ function isEditableElement(target: EventTarget | null): target is HTMLElement {
   return target.isContentEditable
 }
 
+function isWordEditorContentTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+    return false
+  }
+  return Boolean(target.closest('.ProseMirror'))
+}
+
 /**
  * Window-level listener that routes key events through the shared Office
  * catalog + active handler registry (Word / Excel / text).
@@ -63,6 +88,22 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
     if (!enabled) return
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (globalBypassDepth > 0) {
+        return
+      }
+
+      // Never touch keys while an IME composition is active (or inside the
+      // Safari/WKWebView post-compositionend grace window): otherwise chord
+      // matching would hijack IME interactions such as Ctrl+Space or Enter.
+      if (isImeComposing(event)) {
+        return
+      }
+
+      // Ignore pure modifier presses
+      if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') {
+        return
+      }
+
       const target = event.target
       if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
         return
@@ -74,29 +115,26 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         return
       }
 
-      // Never touch keys while an IME composition is active (keyCode 229 is the
-      // legacy signal on platforms that predate event.isComposing): otherwise
-      // chord matching would hijack IME interactions such as Ctrl+Space.
-      if (event.isComposing || event.keyCode === 229) {
-        return
-      }
-
-      // Ignore pure modifier presses
-      if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') {
-        return
-      }
+      const isPrimaryEditorSurface =
+        Boolean(target instanceof Element && target.closest('[data-notepad-surface]'))
+        || (getActiveShortcutContext() === 'word' && isWordEditorContentTarget(target))
 
       // Do not hijack native editing/formatting chords from non-editor inputs
       // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
-      if (isEditableElement(target) && !target.closest('[data-notepad-surface]')) {
+      if (isEditableElement(target) && !isPrimaryEditorSurface) {
         const resolved = resolveActionFromEvent(event, {
           context: getActiveShortcutContext(),
           chordOverrides: getChordOverrides(),
           filterByContext: true,
         })
-        if (resolved && NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+        if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
           return
         }
+        if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+        return
       }
 
       const result = dispatchOfficeShortcut(event)

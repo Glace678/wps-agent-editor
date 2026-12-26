@@ -292,6 +292,7 @@ export function readExcelDocument(
 interface ResolvedCellWrite {
   sheetName: string
   sheetId?: string
+  sheetObj?: any
   row: number
   col: number
   ref: string
@@ -321,6 +322,36 @@ function resolveSheetForWrite(
   return { name: found.name, id: found.id, sheetObj: found }
 }
 
+function findCoveringMerge(
+  sheetObj: any,
+  row: number,
+  col: number,
+): { anchorRow: number; anchorCol: number; anchorRef: string; rangeRef: string } | null {
+  const mergeMap = sheetObj?.config?.merge
+  if (!mergeMap || typeof mergeMap !== 'object') return null
+  for (const key of Object.keys(mergeMap)) {
+    const m = mergeMap[key]
+    if (
+      !m
+      || typeof m.r !== 'number'
+      || typeof m.c !== 'number'
+      || typeof m.rs !== 'number'
+      || typeof m.cs !== 'number'
+      || m.rs <= 0
+      || m.cs <= 0
+    ) {
+      continue
+    }
+    if (row >= m.r && row < m.r + m.rs && col >= m.c && col < m.c + m.cs) {
+      if (row === m.r && col === m.c) return null
+      const anchorRef = formatA1Ref(m.r, m.c)
+      const rangeRef = `${anchorRef}:${formatA1Ref(m.r + m.rs - 1, m.c + m.cs - 1)}`
+      return { anchorRow: m.r, anchorCol: m.c, anchorRef, rangeRef }
+    }
+  }
+  return null
+}
+
 function readExistingFormula(workbook: WorkbookInstance, sheetObj: any, sheetId: string | undefined, row: number, col: number): string | null {
   if (typeof workbook.getCellValue === 'function') {
     try {
@@ -339,6 +370,60 @@ function readExistingFormula(workbook: WorkbookInstance, sheetObj: any, sheetId:
   return null
 }
 
+function snapshotCellValue(
+  workbook: WorkbookInstance,
+  sheetObj: any,
+  sheetId: string | undefined,
+  row: number,
+  col: number,
+): unknown {
+  const existingFormula = readExistingFormula(workbook, sheetObj, sheetId, row, col)
+  if (existingFormula) {
+    return existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`
+  }
+  if (typeof workbook.getCellValue === 'function') {
+    try {
+      const v = workbook.getCellValue(row, col, sheetId ? { id: sheetId, type: 'v' } : { type: 'v' })
+      if (v !== undefined && v !== null) return v
+    } catch {
+      // fall back to matrix inspection
+    }
+  }
+  const fromData = sheetObj?.data?.[row]?.[col]
+  if (fromData != null) {
+    const inlineStr = extractInlineStringText(fromData)
+    if (inlineStr !== null) return inlineStr
+    if (fromData.v !== undefined && fromData.v !== null) return fromData.v
+  }
+  if (Array.isArray(sheetObj?.celldata)) {
+    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
+    if (entry?.v != null) {
+      const inlineStr = extractInlineStringText(entry.v)
+      if (inlineStr !== null) return inlineStr
+      if (entry.v.v !== undefined && entry.v.v !== null) return entry.v.v
+    }
+  }
+  return null
+}
+
+function applyCellWrite(
+  workbook: WorkbookInstance,
+  row: number,
+  col: number,
+  value: unknown,
+  sheetId?: string,
+): void {
+  const opts = sheetId ? { id: sheetId } : undefined
+  if (value === null && typeof workbook.clearCell === 'function') {
+    if (opts) workbook.clearCell(row, col, opts)
+    else workbook.clearCell(row, col)
+  } else if (opts) {
+    workbook.setCellValue(row, col, value, opts)
+  } else {
+    workbook.setCellValue(row, col, value)
+  }
+}
+
 function resolveSingleWrite(
   workbook: WorkbookInstance,
   item: {
@@ -351,7 +436,7 @@ function resolveSingleWrite(
     allowOverwriteFormula?: boolean
   },
   defaultSheet?: string,
-): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string } {
+): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string; anchorRef?: string } {
   let row: number
   let col: number
   let sheetNameArg = item.sheet ?? defaultSheet
@@ -384,6 +469,16 @@ function resolveSingleWrite(
 
   const value = item.value !== undefined ? item.value : (item.text ?? '')
   const ref = formatA1Ref(row, col)
+
+  const coveringMerge = findCoveringMerge(sheetRes.sheetObj, row, col)
+  if (coveringMerge) {
+    return {
+      error: `MERGED_CELL_COVERED: ${sheetRes.name}!${ref} is covered by merged range ${coveringMerge.rangeRef}. Write to the top-left anchor cell ${sheetRes.name}!${coveringMerge.anchorRef} instead.`,
+      ref: `${sheetRes.name}!${ref}`,
+      anchorRef: `${sheetRes.name}!${coveringMerge.anchorRef}`,
+    }
+  }
+
   const allowOverwriteFormula = Boolean(item.allowOverwriteFormula)
   const isNewFormula = typeof value === 'string' && value.trimStart().startsWith('=')
 
@@ -401,6 +496,7 @@ function resolveSingleWrite(
   return {
     sheetName: sheetRes.name,
     sheetId: sheetRes.id,
+    sheetObj: sheetRes.sheetObj,
     row,
     col,
     ref,
@@ -409,18 +505,50 @@ function resolveSingleWrite(
   }
 }
 
+function normalizeFormulaString(formula: string): string {
+  const trimmed = formula.trim()
+  return trimmed.startsWith('=') ? trimmed : `=${trimmed}`
+}
+
+function buildCellWriteApiCall(
+  workbook: WorkbookInstance,
+  write: ResolvedCellWrite,
+): { name: string; args: unknown[] } {
+  return write.value === null && typeof workbook.clearCell === 'function'
+    ? { name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }
+    : { name: 'setCellValue', args: write.sheetId ? [write.row, write.col, write.value, { id: write.sheetId }] : [write.row, write.col, write.value] }
+}
+
 function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
-  let display: unknown = write.value
-  let formula: string | undefined
-  if (typeof workbook.getCellValue === 'function') {
+  const fallbackDisplay: unknown = write.value === null ? '' : write.value
+  const trimmedWrite = typeof write.value === 'string' ? write.value.trim() : null
+  const expectedFormula = trimmedWrite && trimmedWrite.startsWith('=') ? trimmedWrite : undefined
+
+  let display: unknown = fallbackDisplay
+  let formula: string | undefined = expectedFormula
+
+  if (write.value !== null && typeof workbook.getCellValue === 'function') {
     try {
       const m = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'm' } : { type: 'm' })
       const v = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'v' } : { type: 'v' })
       const f = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'f' } : { type: 'f' })
-      display = m ?? v ?? write.value
-      if (typeof f === 'string' && f.trim()) formula = f.trim()
+      const postFormula = typeof f === 'string' && f.trim() ? f.trim() : undefined
+
+      if (expectedFormula) {
+        if (postFormula && normalizeFormulaString(postFormula) === expectedFormula) {
+          display = m ?? v ?? fallbackDisplay
+          formula = postFormula
+        }
+      } else if (!postFormula) {
+        const committedLiteral = v === write.value
+          || (m !== undefined && m !== null && String(m) === String(write.value))
+          || (write.value === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
+        if (committedLiteral) {
+          display = m ?? v ?? fallbackDisplay
+        }
+      }
     } catch {
-      // keep fallback display
+      // keep deterministic fallback display/formula
     }
   }
   return {
@@ -432,6 +560,112 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
     display,
     ...(formula ? { formula } : {}),
   }
+}
+
+export interface ExcelCellRollbackEntry {
+  row: number
+  col: number
+  sheetId?: string
+  previousValue: unknown
+}
+
+export function validateExcelBatchCommand(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+): string | null {
+  if (command.action === 'setCellValue') {
+    const resolved = resolveSingleWrite(workbook, command)
+    return 'error' in resolved ? resolved.error : null
+  }
+  if (command.action === 'setCells') {
+    const items = Array.isArray(command.cells) ? command.cells : []
+    if (items.length === 0) {
+      return 'set_cells requires a non-empty cells array'
+    }
+    for (let i = 0; i < items.length; i++) {
+      const resolved = resolveSingleWrite(
+        workbook,
+        {
+          ...items[i],
+          allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
+        },
+        command.sheet,
+      )
+      if ('error' in resolved) {
+        return `Cell #${i + 1}: ${resolved.error}`
+      }
+    }
+    return null
+  }
+  return null
+}
+
+export function captureExcelCommandRollbackEntries(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+): ExcelCellRollbackEntry[] | null {
+  if (typeof workbook.setCellValue !== 'function') return null
+  if (command.action === 'setCellValue') {
+    const resolved = resolveSingleWrite(workbook, command)
+    if ('error' in resolved) return []
+    return [{
+      row: resolved.row,
+      col: resolved.col,
+      sheetId: resolved.sheetId,
+      previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+    }]
+  }
+  if (command.action === 'setCells') {
+    const items = Array.isArray(command.cells) ? command.cells : []
+    if (items.length === 0) return []
+    const entries: ExcelCellRollbackEntry[] = []
+    for (let i = 0; i < items.length; i++) {
+      const resolved = resolveSingleWrite(
+        workbook,
+        {
+          ...items[i],
+          allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
+        },
+        command.sheet,
+      )
+      if ('error' in resolved) return []
+      entries.push({
+        row: resolved.row,
+        col: resolved.col,
+        sheetId: resolved.sheetId,
+        previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+      })
+    }
+    return entries
+  }
+  return []
+}
+
+export function rollbackExcelCellWrites(
+  workbook: WorkbookInstance,
+  entries: ExcelCellRollbackEntry[],
+): boolean {
+  if (entries.length === 0) return true
+  if (typeof workbook.setCellValue !== 'function') return false
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    try {
+      applyCellWrite(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
+    } catch {
+      return false
+    }
+  }
+  if (typeof workbook.calculateFormula === 'function') {
+    const sheetIds = new Set(entries.map((e) => e.sheetId))
+    for (const id of sheetIds) {
+      try {
+        workbook.calculateFormula(id)
+      } catch {
+        /* ignore recalculation errors on mock instances */
+      }
+    }
+  }
+  return true
 }
 
 export function setExcelCellValue(
@@ -446,23 +680,29 @@ export function setExcelCellValue(
       error: resolved.error,
       ...(resolved.existingFormula ? { existingFormula: resolved.existingFormula } : {}),
       ...(resolved.ref ? { ref: resolved.ref } : {}),
+      ...(resolved.anchorRef ? { anchorRef: resolved.anchorRef } : {}),
     }
   }
 
-  const opts = resolved.sheetId ? { id: resolved.sheetId } : undefined
-  if (resolved.value === null && typeof workbook.clearCell === 'function') {
-    if (opts) workbook.clearCell(resolved.row, resolved.col, opts)
-    else workbook.clearCell(resolved.row, resolved.col)
-  } else if (opts) {
-    workbook.setCellValue(resolved.row, resolved.col, resolved.value, opts)
+  if (typeof workbook.batchCallApis === 'function') {
+    const apiCalls: Array<{ name: string; args: unknown[] }> = [
+      buildCellWriteApiCall(workbook, resolved),
+    ]
+    if (typeof workbook.calculateFormula === 'function') {
+      apiCalls.push({
+        name: 'calculateFormula',
+        args: resolved.sheetId ? [resolved.sheetId] : [],
+      })
+    }
+    workbook.batchCallApis(apiCalls)
   } else {
-    workbook.setCellValue(resolved.row, resolved.col, resolved.value)
-  }
-  if (typeof workbook.calculateFormula === 'function') {
-    try {
-      workbook.calculateFormula(resolved.sheetId)
-    } catch {
-      /* ignore recalculation errors on mock instances */
+    applyCellWrite(workbook, resolved.row, resolved.col, resolved.value, resolved.sheetId)
+    if (typeof workbook.calculateFormula === 'function') {
+      try {
+        workbook.calculateFormula(resolved.sheetId)
+      } catch {
+        /* ignore recalculation errors on mock instances */
+      }
     }
   }
 
@@ -502,39 +742,65 @@ export function setExcelCellsBatch(
         error: `Cell #${i + 1}: ${resolved.error}`,
         failedIndex: i,
         ...(resolved.existingFormula ? { existingFormula: resolved.existingFormula } : {}),
+        ...(resolved.ref ? { ref: resolved.ref } : {}),
+        ...(resolved.anchorRef ? { anchorRef: resolved.anchorRef } : {}),
       }
     }
     resolvedWrites.push(resolved)
   }
 
   if (typeof workbook.batchCallApis === 'function') {
-    workbook.batchCallApis(
-      resolvedWrites.map((w) =>
-        w.value === null && typeof workbook.clearCell === 'function'
-          ? { name: 'clearCell', args: w.sheetId ? [w.row, w.col, { id: w.sheetId }] : [w.row, w.col] }
-          : { name: 'setCellValue', args: w.sheetId ? [w.row, w.col, w.value, { id: w.sheetId }] : [w.row, w.col, w.value] },
-      ),
+    const apiCalls: Array<{ name: string; args: unknown[] }> = resolvedWrites.map((w) =>
+      buildCellWriteApiCall(workbook, w),
     )
-  } else {
-    for (const w of resolvedWrites) {
-      if (w.value === null && typeof workbook.clearCell === 'function') {
-        if (w.sheetId) workbook.clearCell(w.row, w.col, { id: w.sheetId })
-        else workbook.clearCell(w.row, w.col)
-      } else if (w.sheetId) {
-        workbook.setCellValue(w.row, w.col, w.value, { id: w.sheetId })
-      } else {
-        workbook.setCellValue(w.row, w.col, w.value)
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
+      for (const id of sheetIds) {
+        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
       }
     }
-  }
-
-  if (typeof workbook.calculateFormula === 'function') {
-    const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
-    for (const id of sheetIds) {
+    workbook.batchCallApis(apiCalls)
+  } else {
+    const applied: Array<{ write: ResolvedCellWrite; previousValue: unknown }> = []
+    for (let i = 0; i < resolvedWrites.length; i++) {
+      const w = resolvedWrites[i]
+      const previousValue = snapshotCellValue(workbook, w.sheetObj, w.sheetId, w.row, w.col)
       try {
-        workbook.calculateFormula(id)
-      } catch {
-        /* ignore recalculation errors on mock instances */
+        applyCellWrite(workbook, w.row, w.col, w.value, w.sheetId)
+        applied.push({ write: w, previousValue })
+      } catch (err) {
+        for (let j = applied.length - 1; j >= 0; j--) {
+          const entry = applied[j]
+          try {
+            applyCellWrite(
+              workbook,
+              entry.write.row,
+              entry.write.col,
+              entry.previousValue,
+              entry.write.sheetId,
+            )
+          } catch {
+            // best-effort rollback for remaining cells
+          }
+        }
+        const reason = err instanceof Error ? err.message : String(err)
+        return {
+          success: false,
+          changed: false,
+          error: `BATCH_WRITE_FAILED: Cell #${i + 1} (${w.sheetName}!${w.ref}): ${reason}`,
+          failedIndex: i,
+        }
+      }
+    }
+
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
+      for (const id of sheetIds) {
+        try {
+          workbook.calculateFormula(id)
+        } catch {
+          /* ignore recalculation errors on mock instances */
+        }
       }
     }
   }

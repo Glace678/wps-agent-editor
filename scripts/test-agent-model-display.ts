@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
-import { humanizeModelId, modelDisplayName, stripCustomPrefix } from '../src/lib/agent-model'
+import {
+  humanizeModelId,
+  modelDisplayName,
+  resolveAgentIdentity,
+  stripCustomPrefix,
+} from '../src/lib/agent-model'
+import type { AgentConfig } from '../src/types/agent'
 
 type P = { id: string; models: Array<{ id: string; name: string }> }
 const providers = [
@@ -31,4 +37,100 @@ for (const [providerId, model, expected] of cases) {
   assert.equal(modelDisplayName(providerId, model, []), model ? humanizeModelId(stripCustomPrefix(model)) : '')
 }
 assert.equal(stripCustomPrefix('custom-example/foo'), 'custom-example/foo')
-console.log(`PASS agent model display (${cases.length} cases)`)
+
+const savedAgents: AgentConfig[] = [
+  {
+    id: 'writer',
+    name: 'Writer Live',
+    role: 'writer',
+    systemPrompt: '',
+    providerId: 'anthropic',
+    model: 'claude-sonnet-4-6',
+    color: '#22c55e',
+    enabled: true,
+  },
+]
+
+// 1. Historical event provider/model override updated saved config, while name/color still resolve from config.
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'writer',
+      agentName: 'Writer Old',
+      providerId: 'openai',
+      model: 'gpt-4o',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'writer',
+    agentName: 'Writer Live',
+    providerId: 'openai',
+    model: 'gpt-4o',
+    color: '#22c55e',
+  },
+)
+
+// 2. Missing, empty, or whitespace-only event provider/model fall back to saved config.
+for (const blank of [undefined, '', '   '] as const) {
+  assert.deepEqual(
+    resolveAgentIdentity(
+      {
+        agentId: 'writer',
+        agentName: 'Writer Event',
+        providerId: blank,
+        model: blank,
+      },
+      savedAgents,
+    ),
+    {
+      agentId: 'writer',
+      agentName: 'Writer Live',
+      providerId: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      color: '#22c55e',
+    },
+  )
+}
+
+// 3. Partial event metadata preserves the recorded field and falls back safely for the missing field.
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'writer',
+      agentName: 'Writer Event',
+      providerId: 'deepseek',
+      model: '',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'writer',
+    agentName: 'Writer Live',
+    providerId: 'deepseek',
+    model: 'claude-sonnet-4-6',
+    color: '#22c55e',
+  },
+)
+
+// 4. Unknown agentId keeps event fields and leaves color undefined.
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'removed-agent',
+      agentName: 'Legacy Bot',
+      providerId: 'openai',
+      model: 'gpt-4o-mini',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'removed-agent',
+    agentName: 'Legacy Bot',
+    providerId: 'openai',
+    model: 'gpt-4o-mini',
+    color: undefined,
+  },
+)
+
+console.log(`PASS agent model display (${cases.length} cases + resolveAgentIdentity)`)

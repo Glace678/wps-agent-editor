@@ -50,7 +50,7 @@ function collectCsvSampleLines(text: string, maxLines: number): string[] {
     const character = text[index]
     if (character === '"') {
       if (quoted && text[index + 1] === '"') {
-        current += character
+        current += '""'
         index++
         continue
       }
@@ -88,7 +88,7 @@ function detectCsvDelimiter(text: string): ',' | ';' | '\t' {
         else quoted = !quoted
         continue
       }
-      if ((CSV_DELIMITERS as readonly string[]).includes(character)) {
+      if (!quoted && (CSV_DELIMITERS as readonly string[]).includes(character)) {
         perLine[character] += 1
       }
     }

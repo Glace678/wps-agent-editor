@@ -4,6 +4,7 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useS
 import { FileText, Keyboard } from 'lucide-react'
 import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
+import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
@@ -20,6 +21,71 @@ import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } fro
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
 
+const MONACO_CLIPBOARD_ACTIONS = {
+  cut: 'editor.action.clipboardCutAction',
+  copy: 'editor.action.clipboardCopyAction',
+  paste: 'editor.action.clipboardPasteAction',
+} as const
+
+export type CodeClipboardAction = keyof typeof MONACO_CLIPBOARD_ACTIONS
+
+export interface MonacoClipboardEditorLike {
+  hasTextFocus: () => boolean
+  hasWidgetFocus: () => boolean
+  focus: () => void
+  getAction: (id: string) => { isSupported: () => boolean; run: () => Promise<void> | void } | null | undefined
+  trigger: (source: string | null | undefined, handlerId: string, payload: unknown) => void
+}
+
+function isExternalEditableActive(): boolean {
+  const active = typeof document !== 'undefined' && document.activeElement instanceof Element
+    ? document.activeElement
+    : null
+  if (!active || !isEditable(active)) return false
+  return !active.closest('[data-code-editor-root], .monaco-editor')
+}
+
+export function delegateCodeEditorClipboardAction(
+  action: CodeClipboardAction,
+  loadEditors?: () => Promise<readonly MonacoClipboardEditorLike[]>,
+): boolean | Promise<void> {
+  if (isExternalEditableActive()) return false
+  if (!loadEditors && typeof document !== 'undefined' && !document.querySelector('[data-code-editor-root] .monaco-editor')) {
+    return false
+  }
+  const actionId = MONACO_CLIPBOARD_ACTIONS[action]
+  const resolveEditors = loadEditors
+    ?? (async () => {
+      const monaco = await import('monaco-editor')
+      return monaco.editor.getEditors()
+    })
+
+  return resolveEditors()
+    .then(async (editors) => {
+      const editor = editors.find((item) => item.hasTextFocus() || item.hasWidgetFocus()) ?? editors[0] ?? null
+      if (!editor) return
+      editor.focus()
+      const editorAction = editor.getAction(actionId)
+      if (editorAction?.isSupported()) {
+        await editorAction.run()
+        return
+      }
+      editor.trigger('menu', actionId, null)
+    })
+    .catch((error: unknown) => {
+      console.error('[CodeEditor] Clipboard action failed:', action, error)
+    })
+}
+
+function clearMuPdfWarmPool(shouldClear?: () => boolean): void {
+  void import('./pdf/mupdf-client')
+    .then(({ MuPdfWorkerClient }) => {
+      if (shouldClear && !shouldClear()) return
+      MuPdfWorkerClient.clearWarmPool()
+    })
+    .catch(() => undefined)
+}
+
 const WordEditor = lazy(async () => {
   const module = await import('./editors/WordEditor')
   return { default: module.WordEditor }
@@ -31,6 +97,7 @@ const ExcelEditor = lazy(async () => {
 })
 
 const PdfViewer = lazy(async () => {
+  await import('./pdf-print.css')
   const module = await import('./editors/PdfViewer')
   return { default: module.PdfViewer }
 })
@@ -178,11 +245,18 @@ export function LightweightDocumentEditor() {
   const setIsDirty = useEditorStore((s) => s.setIsDirty)
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
-  const restoredOpenFiles = useFileSessionStore((state) => state.openFiles)
-  const restoredActiveFile = useFileSessionStore((state) => state.activeFile)
+  const workspaceDirectory = useFileSessionStore((state) => state.currentDirectory ?? state.mainDirectory)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
+  const printRef = useRef<(() => void) | null>(null)
+  const printPathRef = useRef<string | null>(null)
+  const undoRef = useRef<(() => boolean) | null>(null)
+  const undoPathRef = useRef<string | null>(null)
+  const redoRef = useRef<(() => boolean) | null>(null)
+  const redoPathRef = useRef<string | null>(null)
+  const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
+  const wordShortcutsPathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -203,21 +277,26 @@ export function LightweightDocumentEditor() {
   const switchTab = useCallback(
     (tabId: string) => {
       const tab = tabsRef.current.find((t) => t.id === tabId)
-      if (tab) setCurrentFile(tab.path, tab.name)
+      if (!tab) return
+      setCurrentFile(tab.path, tab.name)
+      const nextFile = useEditorStore.getState().currentFile
+      if (nextFile && sameDocumentPath(nextFile, tab.path)) {
+        activateTab(tab.id)
+      }
     },
-    [setCurrentFile],
+    [activateTab, setCurrentFile],
   )
 
   const switchTabByOffset = useCallback(
     (offset: 1 | -1) => {
       const list = tabsRef.current
       if (list.length === 0) return
-      const currentIndex = list.findIndex((tab) => tab.id === activeTabId)
+      const currentIndex = list.findIndex((tab) => tab.id === activeTabIdRef.current)
       const nextIndex = tabIndexByOffset(list.length, currentIndex, offset)
       const next = list[nextIndex]
       if (next) switchTab(next.id)
     },
-    [activeTabId, switchTab],
+    [switchTab],
   )
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
@@ -467,9 +546,9 @@ export function LightweightDocumentEditor() {
   }, [finishGuardPrompt])
 
   const closeActiveTab = useCallback(() => {
-    const id = activeTabId || tabsRef.current[0]?.id
+    const id = activeTabIdRef.current || tabsRef.current[0]?.id
     if (id) closeTab(id)
-  }, [activeTabId, closeTab])
+  }, [closeTab])
 
   const newDocument = useCallback(() => {
     void (async () => {
@@ -505,10 +584,50 @@ export function LightweightDocumentEditor() {
   }, [currentFile, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
-  const handleSaveSuccess = useCallback(() => {
+  const handleSaveSuccess = useCallback((savedPath?: string) => {
     if (currentFile) invalidatePreparedFileCache(currentFile)
+    if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
+      invalidatePreparedFileCache(savedPath)
+      const sourceTab = currentFile
+        ? tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+        : undefined
+      const existingTargetTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, savedPath))
+
+      if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {
+        if (sourceTab) draftRevisions.current.delete(sourceTab.id)
+        const nextTabs = tabsRef.current
+          .filter((tab) => tab.id !== sourceTab?.id)
+          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: false } : tab)
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+        activateTab(existingTargetTab.id)
+      } else if (sourceTab) {
+        const nextName = savedPath.split(/[/\\]/).pop() || savedPath
+        const nextKind = getDocKind(savedPath)
+        const nextTabs = tabsRef.current.map((tab) => (
+          tab.id === sourceTab.id
+            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: false }
+            : tab
+        ))
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+      }
+
+      if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {
+        releaseDocumentGrant(currentFile)
+      }
+
+      const activePath = useEditorStore.getState().currentFile
+      if (
+        activePath
+        && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
+      ) {
+        setIsDirty(false)
+      }
+      return
+    }
     updateDirty(false)
-  }, [currentFile, updateDirty])
+  }, [activateTab, currentFile, setIsDirty, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0
@@ -561,8 +680,9 @@ export function LightweightDocumentEditor() {
     if (!sessionHydrated || sessionRestoreAppliedRef.current) return
     sessionRestoreAppliedRef.current = true
 
+    const { openFiles, activeFile } = useFileSessionStore.getState()
     const currentPath = useEditorStore.getState().currentFile
-    const paths = [...restoredOpenFiles]
+    const paths = [...openFiles]
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
@@ -572,7 +692,7 @@ export function LightweightDocumentEditor() {
 
     const targetPath = currentPath
       ?? restoredTabs.find((tab) => (
-        restoredActiveFile && sameDocumentPath(tab.path, restoredActiveFile)
+        activeFile && sameDocumentPath(tab.path, activeFile)
       ))?.path
       ?? restoredTabs.at(-1)?.path
       ?? null
@@ -587,8 +707,6 @@ export function LightweightDocumentEditor() {
     setSessionReadyToPersist(true)
   }, [
     activateTab,
-    restoredActiveFile,
-    restoredOpenFiles,
     sessionHydrated,
     setCurrentFile,
   ])
@@ -602,11 +720,11 @@ export function LightweightDocumentEditor() {
         tabsRef.current = nextTabs
         setTabs(nextTabs)
         activateTab(newTab.id)
-      } else if (activeTabId !== existing.id) {
+      } else if (activeTabIdRef.current !== existing.id) {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile, activeTabId])
+  }, [activateTab, currentFile])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -634,6 +752,50 @@ export function LightweightDocumentEditor() {
     }
   }, [currentFile])
 
+  const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      printRef.current = fn
+      printPathRef.current = currentFile
+    } else if (!fn && currentFile && printPathRef.current && sameDocumentPath(printPathRef.current, currentFile)) {
+      printRef.current = null
+      printPathRef.current = null
+    }
+  }, [currentFile])
+
+  const handleRegisterUndo = useCallback((fn: (() => boolean) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      undoRef.current = fn
+      undoPathRef.current = currentFile
+    } else if (!fn && currentFile && undoPathRef.current && sameDocumentPath(undoPathRef.current, currentFile)) {
+      undoRef.current = null
+      undoPathRef.current = null
+    }
+  }, [currentFile])
+
+  const handleRegisterRedo = useCallback((fn: (() => boolean) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      redoRef.current = fn
+      redoPathRef.current = currentFile
+    } else if (!fn && currentFile && redoPathRef.current && sameDocumentPath(redoPathRef.current, currentFile)) {
+      redoRef.current = null
+      redoPathRef.current = null
+    }
+  }, [currentFile])
+
+  const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (handlers && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      wordShortcutsRef.current = handlers
+      wordShortcutsPathRef.current = currentFile
+    } else if (!handlers && currentFile && wordShortcutsPathRef.current && sameDocumentPath(wordShortcutsPathRef.current, currentFile)) {
+      wordShortcutsRef.current = null
+      wordShortcutsPathRef.current = null
+    }
+  }, [currentFile])
+
   const handleReady = useCallback(() => {
     const activePath = useEditorStore.getState().currentFile
     if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
@@ -649,6 +811,34 @@ export function LightweightDocumentEditor() {
       savePathRef.current = null
       setEditorReady(false)
     }
+    const samePrintPath = currentFile && printPathRef.current
+      ? sameDocumentPath(printPathRef.current, currentFile)
+      : printPathRef.current === currentFile
+    if (!samePrintPath) {
+      printRef.current = null
+      printPathRef.current = null
+    }
+    const sameUndoPath = currentFile && undoPathRef.current
+      ? sameDocumentPath(undoPathRef.current, currentFile)
+      : undoPathRef.current === currentFile
+    if (!sameUndoPath) {
+      undoRef.current = null
+      undoPathRef.current = null
+    }
+    const sameRedoPath = currentFile && redoPathRef.current
+      ? sameDocumentPath(redoPathRef.current, currentFile)
+      : redoPathRef.current === currentFile
+    if (!sameRedoPath) {
+      redoRef.current = null
+      redoPathRef.current = null
+    }
+    const sameWordShortcutsPath = currentFile && wordShortcutsPathRef.current
+      ? sameDocumentPath(wordShortcutsPathRef.current, currentFile)
+      : wordShortcutsPathRef.current === currentFile
+    if (!sameWordShortcutsPath) {
+      wordShortcutsRef.current = null
+      wordShortcutsPathRef.current = null
+    }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
     if (isTauriAvailable()) {
@@ -662,6 +852,41 @@ export function LightweightDocumentEditor() {
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
 
   const kind = currentFile ? getDocKind(currentFile) : null
+  const hasPdfTabs = useMemo(() => tabs.some((tab) => tab.kind === 'pdf'), [tabs])
+  const hasPdfTabsRef = useRef(hasPdfTabs)
+  hasPdfTabsRef.current = hasPdfTabs
+  const hadPdfTabsRef = useRef(false)
+  const previousWorkspaceRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (hasPdfTabs) {
+      hadPdfTabsRef.current = true
+      return
+    }
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool(() => !hasPdfTabsRef.current)
+    }
+  }, [hasPdfTabs])
+
+  useEffect(() => {
+    const previous = previousWorkspaceRef.current
+    previousWorkspaceRef.current = workspaceDirectory
+    if (previous !== null && workspaceDirectory !== previous && kind !== 'pdf' && hadPdfTabsRef.current) {
+      clearMuPdfWarmPool(() => {
+        const active = useEditorStore.getState().currentFile
+        return !active || getDocKind(active) !== 'pdf'
+      })
+    }
+  }, [kind, workspaceDirectory])
+
+  useEffect(() => () => {
+    if (hadPdfTabsRef.current) {
+      hadPdfTabsRef.current = false
+      clearMuPdfWarmPool()
+    }
+  }, [])
+
   // PDF 也要注册外壳快捷键（Ctrl+Tab/W/O/P），否则 PDF 标签激活时它们全部失效
   const binaryKind = kind === 'word' || kind === 'excel' || kind === 'slide' || kind === 'pdf'
     ? kind
@@ -674,7 +899,7 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav)
+  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef, undoRef, redoRef, wordShortcutsRef)
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
     save: () => {
@@ -688,9 +913,9 @@ export function LightweightDocumentEditor() {
     nextTab: () => switchTabByOffset(1),
     previousTab: () => switchTabByOffset(-1),
     close: closeActiveTab,
-    cut: () => false,
-    copy: () => false,
-    paste: () => false,
+    cut: () => delegateCodeEditorClipboardAction('cut'),
+    copy: () => delegateCodeEditorClipboardAction('copy'),
+    paste: () => delegateCodeEditorClipboardAction('paste'),
     selectAll: () => false,
     undo: () => false,
     redo: () => false,
@@ -764,6 +989,8 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
+              onRegisterShortcuts={handleRegisterWordShortcuts}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />
@@ -783,6 +1010,7 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
             />
           </Suspense>
           <ShortcutFloatButton onClick={() => setShortcutSettingsOpen(true)} />
@@ -804,6 +1032,9 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
+              onRegisterUndo={handleRegisterUndo}
+              onRegisterRedo={handleRegisterRedo}
             />
           </Suspense>
         </div>
@@ -821,6 +1052,7 @@ export function LightweightDocumentEditor() {
             onDirty={handleDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
+            onRegisterPrint={handleRegisterPrint}
           />
         </Suspense>
       )

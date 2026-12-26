@@ -7,6 +7,12 @@ const EXCEL_TOOLBAR_POPUP_SELECTOR = [
   '.fortune-tooltip',
 ].join(',')
 
+const EXCEL_TOOLBAR_MUTATION_SELECTOR = [
+  EXCEL_TOOLBAR_POPUP_SELECTOR,
+  '.fortune-toolbar',
+  '.fortune-toobar-combo-container',
+].join(',')
+
 const EXCEL_TOOLBAR_NESTED_POPUP_SELECTOR = [
   '.toolbar-item-sub-menu',
   '.condition-format-sub-menu',
@@ -227,6 +233,7 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
   let pointerY = Number.NaN
   let previousPointerX = Number.NaN
   let activeBorderOption: HTMLElement | null = null
+  let pointerMoveAttached = false
 
   // Fortune reuses popup DOM nodes. We mutate inline styles / datasets to escape
   // clipping; snapshot them on first touch so cleanup can restore the original
@@ -281,21 +288,40 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     frame = requestAnimationFrame(fitOpenPopups)
   }
 
+  const syncBorderPointerTracking = () => {
+    const shouldTrack = activeBorderOption !== null || borderSubmenuCloseTimers.size > 0
+    if (shouldTrack && !pointerMoveAttached) {
+      pointerMoveAttached = true
+      window.addEventListener('pointermove', handlePointerMove, true)
+    } else if (!shouldTrack && pointerMoveAttached) {
+      pointerMoveAttached = false
+      window.removeEventListener('pointermove', handlePointerMove, true)
+      pointerX = Number.NaN
+      pointerY = Number.NaN
+      previousPointerX = Number.NaN
+    }
+  }
+
   const cancelBorderSubmenuClose = (option?: HTMLElement) => {
     if (option) {
       const timer = borderSubmenuCloseTimers.get(option)
       if (timer !== undefined) window.clearTimeout(timer)
       borderSubmenuCloseTimers.delete(option)
+      syncBorderPointerTracking()
       return
     }
     borderSubmenuCloseTimers.forEach((timer) => window.clearTimeout(timer))
     borderSubmenuCloseTimers.clear()
+    syncBorderPointerTracking()
   }
 
   const closeBorderSubmenu = (option: HTMLElement) => {
     const submenu = getDirectBorderSubmenu(option)
     if (submenu && submenu.style.display !== 'none') submenu.style.display = 'none'
-    if (activeBorderOption === option) activeBorderOption = null
+    if (activeBorderOption === option) {
+      activeBorderOption = null
+      syncBorderPointerTracking()
+    }
   }
 
   const closeBorderSubmenus = (except?: HTMLElement) => {
@@ -328,8 +354,10 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     const timer = window.setTimeout(() => {
       borderSubmenuCloseTimers.delete(option)
       if (!isPointerInsideBorderRegion(option)) closeBorderSubmenu(option)
+      syncBorderPointerTracking()
     }, EXCEL_BORDER_SUBMENU_CLOSE_DELAY_MS)
     borderSubmenuCloseTimers.set(option, timer)
+    syncBorderPointerTracking()
   }
 
   const isMovingTowardActiveSubmenu = (event: MouseEvent): boolean => {
@@ -377,8 +405,14 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     }
     if (option && shell.contains(option) && openBorderSubmenu(option)) {
       activeBorderOption = option
+      if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+        previousPointerX = Number.isFinite(pointerX) ? pointerX : event.clientX
+        pointerX = event.clientX
+        pointerY = event.clientY
+      }
       cancelBorderSubmenuClose(option)
       closeBorderSubmenus(option)
+      syncBorderPointerTracking()
       scheduleFit()
       return
     }
@@ -430,6 +464,15 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
   }
 
   const handlePointerMove = (event: PointerEvent) => {
+    if (activeBorderOption) {
+      const activeSubmenu = getDirectBorderSubmenu(activeBorderOption)
+      if (!activeBorderOption.isConnected || !activeSubmenu || !isVisiblePopup(activeSubmenu)) {
+        const staleOption = activeBorderOption
+        activeBorderOption = null
+        cancelBorderSubmenuClose(staleOption)
+        return
+      }
+    }
     if (event.clientX !== pointerX || event.clientY !== pointerY) {
       previousPointerX = pointerX
     }
@@ -444,7 +487,47 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     }
   }
 
-  const popupObserver = new MutationObserver(scheduleFit)
+  const isPopupMutationTarget = (node: Node): boolean => (
+    node instanceof Element
+    && (
+      node.matches(EXCEL_TOOLBAR_MUTATION_SELECTOR)
+      || Boolean(node.closest(EXCEL_TOOLBAR_POPUP_SELECTOR))
+    )
+  )
+
+  const hasRelevantPopupMutation = (records: MutationRecord[]): boolean => {
+    for (const record of records) {
+      if (isPopupMutationTarget(record.target)) return true
+      if (record.type === 'childList') {
+        for (const added of record.addedNodes) {
+          if (
+            added instanceof Element
+            && (
+              added.matches(EXCEL_TOOLBAR_POPUP_SELECTOR)
+              || Boolean(added.querySelector(EXCEL_TOOLBAR_POPUP_SELECTOR))
+            )
+          ) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  const popupObserver = new MutationObserver((records) => {
+    if (activeBorderOption) {
+      const activeSubmenu = getDirectBorderSubmenu(activeBorderOption)
+      if (!activeBorderOption.isConnected || !activeSubmenu || !isVisiblePopup(activeSubmenu)) {
+        const staleOption = activeBorderOption
+        activeBorderOption = null
+        cancelBorderSubmenuClose(staleOption)
+      }
+    }
+    if (hasRelevantPopupMutation(records)) {
+      scheduleFit()
+    }
+  })
   popupObserver.observe(shell, {
     childList: true,
     subtree: true,
@@ -458,7 +541,6 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
   shell.addEventListener('click', handleBorderSubmenuOpen, true)
   window.addEventListener('mouseover', handleBorderSubmenuOpen, true)
   window.addEventListener('mouseout', handleBorderSubmenuMouseOut, true)
-  window.addEventListener('pointermove', handlePointerMove, true)
   shell.addEventListener('pointerover', scheduleFit, true)
   window.addEventListener('resize', scheduleFit)
   scheduleFit()
@@ -470,11 +552,12 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     shell.removeEventListener('click', handleBorderSubmenuOpen, true)
     window.removeEventListener('mouseover', handleBorderSubmenuOpen, true)
     window.removeEventListener('mouseout', handleBorderSubmenuMouseOut, true)
-    window.removeEventListener('pointermove', handlePointerMove, true)
     shell.removeEventListener('pointerover', scheduleFit, true)
     window.removeEventListener('resize', scheduleFit)
     if (frame !== null) cancelAnimationFrame(frame)
+    activeBorderOption = null
     cancelBorderSubmenuClose()
+    syncBorderPointerTracking()
     restoreTouchedPopups()
   }
 }

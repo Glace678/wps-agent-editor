@@ -133,14 +133,14 @@ pub(super) fn modify_content_types(
 ) -> AppResult<Vec<u8>> {
     let remove = remove_parts
         .iter()
-        .map(|part| part.trim_start_matches('/').to_owned())
+        .map(|part| part.trim_start_matches('/').to_ascii_lowercase())
         .collect::<HashSet<_>>();
     parse_content_types(xml)?;
     let additions_by_part = additions
         .iter()
         .map(|(part, content_type)| {
             (
-                part.trim_start_matches('/').to_owned(),
+                part.trim_start_matches('/').to_ascii_lowercase(),
                 content_type.as_str(),
             )
         })
@@ -170,7 +170,7 @@ pub(super) fn modify_content_types(
                 writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 for (part, content_type) in additions {
                     let normalized = part.trim_start_matches('/');
-                    if !emitted.insert(normalized.to_owned()) {
+                    if !emitted.insert(normalized.to_ascii_lowercase()) {
                         continue;
                     }
                     let part_name = encode_content_type_part_name(normalized)?;
@@ -188,7 +188,8 @@ pub(super) fn modify_content_types(
             Event::Empty(event) if local_name(event.name().as_ref()) == b"Override" => {
                 let encoded_part = required_attribute_exact(&event, b"PartName", reader.decoder())?;
                 let part = decode_content_type_part_name(&encoded_part)?;
-                if let Some(content_type) = additions_by_part.get(&part) {
+                let folded_part = part.to_ascii_lowercase();
+                if let Some(content_type) = additions_by_part.get(&folded_part) {
                     writer
                         .write_event(Event::Empty(replace_attribute(
                             &event,
@@ -197,15 +198,16 @@ pub(super) fn modify_content_types(
                             reader.decoder(),
                         )?))
                         .map_err(xml_error)?;
-                    emitted.insert(part);
-                } else if !remove.contains(&part) {
+                    emitted.insert(folded_part);
+                } else if !remove.contains(&folded_part) {
                     writer.write_event(Event::Empty(event)).map_err(xml_error)?;
                 }
             }
             Event::Start(event) if local_name(event.name().as_ref()) == b"Override" => {
                 let encoded_part = required_attribute_exact(&event, b"PartName", reader.decoder())?;
                 let part = decode_content_type_part_name(&encoded_part)?;
-                if let Some(content_type) = additions_by_part.get(&part) {
+                let folded_part = part.to_ascii_lowercase();
+                if let Some(content_type) = additions_by_part.get(&folded_part) {
                     writer
                         .write_event(Event::Start(replace_attribute(
                             &event,
@@ -214,8 +216,8 @@ pub(super) fn modify_content_types(
                             reader.decoder(),
                         )?))
                         .map_err(xml_error)?;
-                    emitted.insert(part);
-                } else if remove.contains(&part) {
+                    emitted.insert(folded_part);
+                } else if remove.contains(&folded_part) {
                     skip_depth = 1;
                 } else {
                     writer.write_event(Event::Start(event)).map_err(xml_error)?;
@@ -224,7 +226,7 @@ pub(super) fn modify_content_types(
             Event::End(event) if local_name(event.name().as_ref()) == b"Types" => {
                 for (part, content_type) in additions {
                     let normalized = part.trim_start_matches('/');
-                    if !emitted.insert(normalized.to_owned()) {
+                    if !emitted.insert(normalized.to_ascii_lowercase()) {
                         continue;
                     }
                     let part_name = encode_content_type_part_name(normalized)?;
@@ -332,4 +334,49 @@ pub(super) fn optional_attribute_exact(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modify_content_types_matches_overrides_case_insensitively() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/PPT/Slides/Slide1.XML" ContentType="application/octet-stream"/>
+  <Override PartName="/PPT/Media/Image2.EMF" ContentType="image/x-emf"></Override>
+</Types>"#;
+
+        let updated = modify_content_types(
+            xml,
+            &["ppt/media/image2.emf".to_owned()],
+            &[
+                (
+                    "ppt/slides/slide1.xml".to_owned(),
+                    SLIDE_CONTENT_TYPE.to_owned(),
+                ),
+                ("ppt/media/image2.png".to_owned(), "image/png".to_owned()),
+            ],
+        )
+        .unwrap();
+
+        let parsed = parse_content_types(&updated).unwrap();
+        assert_eq!(
+            parsed.for_part("/PPT/SLIDES/SLIDE1.XML"),
+            Some(SLIDE_CONTENT_TYPE)
+        );
+        assert_eq!(parsed.for_part("ppt/media/image2.EMF"), None);
+        assert_eq!(parsed.for_part("/PPT/MEDIA/IMAGE2.PNG"), Some("image/png"));
+        // Verify no duplicate override was emitted for slide1.xml.
+        let xml_str = std::str::from_utf8(&updated).unwrap();
+        assert_eq!(
+            xml_str
+                .to_ascii_lowercase()
+                .matches("ppt/slides/slide1.xml")
+                .count(),
+            1
+        );
+    }
 }
