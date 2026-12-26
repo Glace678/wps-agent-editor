@@ -318,6 +318,7 @@ export const fr = {
   },
   taskStatus: {
     processing: 'Traitement en cours...',
+    retryable: 'Réessayable',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama (local)',

@@ -24,6 +24,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-model-picker-search.ts',
   'test-agent-model-picker.ts',
   'test-agent-store-state.ts',
+  'test-agent-turn-settlement.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-code-file-tab-visuals.ts',
