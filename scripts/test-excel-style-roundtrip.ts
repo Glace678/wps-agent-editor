@@ -4,6 +4,7 @@ import type { Cell, Sheet } from '@fortune-sheet/core'
 import {
   applyFortuneCellStyle,
   fortuneColorToArgb,
+  hasVisibleExplicitStyle,
   normalizeRgb,
   resolveExcelColor,
   toFortuneStyle,
@@ -204,6 +205,8 @@ async function main() {
 
   const importedB2 = findCell(importedSheets[0], 1, 1)
   assert.equal(importedB2?.f, '=SUM(1,2)')
+  assert.equal(importedB2?.v, 3)
+  assert.equal(importedB2?.m, '3.00')
   assert.equal(importedB2?.ct?.fa, '0.00')
   assert.equal(importedB2?.bg, '#FFF4F4')
 
@@ -224,6 +227,7 @@ async function main() {
   verifyIndexedColorsAndTint()
   verifyAlphaNormalizeAndFillFallback()
   verifySharedExportStyleIdentity()
+  await verifyNumFmtDisplayAndEmptyCells()
 
   console.log('Excel style round-trip passed')
 }
@@ -452,6 +456,102 @@ function verifySharedExportStyleIdentity(): void {
   assert.notEqual(mockCellA.font, mockCellB.font)
   assert.notEqual(mockCellA.fill, mockCellB.fill)
   assert.notEqual(mockCellA.alignment, mockCellB.alignment)
+}
+
+async function verifyNumFmtDisplayAndEmptyCells(): Promise<void> {
+  // hasVisibleExplicitStyle treats non-General numFmt as explicit, ignoring General/empty.
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '0.00%', t: 'g' } }), true)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '@', t: 'g' } }), true)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: 'General', t: 'g' } }), false)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: 'general', t: 'g' } }), false)
+  assert.equal(hasVisibleExplicitStyle({ ct: { fa: '  ', t: 'g' } }), false)
+
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('NumFmt')
+
+  // Formatted numbers: display text (m) applies numFmt while raw v remains exact.
+  ws.getCell('A1').value = 0.256
+  ws.getCell('A1').numFmt = '0.0%'
+  ws.getCell('A2').value = 12345.67
+  ws.getCell('A2').numFmt = '$#,##0.00'
+  ws.getCell('A3').value = 42
+  ws.getCell('A3').numFmt = '[[[0'
+
+  // Formatted dates: timezone-independent display text while keeping wall-clock ISO v.
+  ws.getCell('B1').value = new Date('2025-03-15T00:00:00.000Z')
+  ws.getCell('B1').numFmt = 'yyyy-mm-dd'
+  ws.getCell('B2').value = new Date('2025-03-15T14:30:00.000Z')
+  ws.getCell('B2').numFmt = 'yyyy/mm/dd hh:mm'
+
+  // Empty pre-formatted template cells with explicit non-General numFmt.
+  ws.getCell('C1').numFmt = '0.00%'
+  ws.getCell('C2').numFmt = '0.00%'
+  ws.getCell('C3').numFmt = '@'
+  // Empty cell with default General numFmt must NOT be materialized.
+  ws.getCell('C4').numFmt = 'General'
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const imported = await xlsxBufferToSheets(
+    Uint8Array.from(new Uint8Array(rawBuf as ArrayBuffer)).buffer,
+  )
+  assert.equal(imported.length, 1)
+  const sheet = imported[0]
+
+  const a1 = findCell(sheet, 0, 0)
+  assert.equal(a1?.v, 0.256)
+  assert.equal(a1?.m, '25.6%')
+  assert.equal(a1?.ct?.fa, '0.0%')
+  assert.equal(a1?.ct?.t, 'n')
+
+  const a2 = findCell(sheet, 1, 0)
+  assert.equal(a2?.v, 12345.67)
+  assert.equal(a2?.m, '$12,345.67')
+  assert.equal(a2?.ct?.fa, '$#,##0.00')
+  assert.equal(a2?.ct?.t, 'n')
+
+  const a3 = findCell(sheet, 2, 0)
+  assert.equal(a3?.v, 42)
+  assert.equal(a3?.m, '42')
+
+  const b1 = findCell(sheet, 0, 1)
+  assert.equal(b1?.v, '2025-03-15T00:00:00.000')
+  assert.equal(b1?.m, '2025-03-15')
+  assert.equal(b1?.ct?.fa, 'yyyy-mm-dd')
+  assert.equal(b1?.ct?.t, 'd')
+
+  const b2 = findCell(sheet, 1, 1)
+  assert.equal(b2?.v, '2025-03-15T14:30:00.000')
+  assert.equal(b2?.m, '2025/03/15 14:30')
+  assert.equal(b2?.ct?.fa, 'yyyy/mm/dd hh:mm')
+  assert.equal(b2?.ct?.t, 'd')
+
+  const c1 = findCell(sheet, 0, 2)
+  const c2 = findCell(sheet, 1, 2)
+  const c3 = findCell(sheet, 2, 2)
+  const c4 = findCell(sheet, 3, 2)
+  assert.equal(c1?.v, undefined)
+  assert.deepEqual(c1?.ct, { fa: '0.00%', t: 'g' })
+  assert.equal(c2?.v, undefined)
+  assert.deepEqual(c2?.ct, { fa: '0.00%', t: 'g' })
+  assert.notEqual(c1?.ct, c2?.ct, 'empty formatted cells must not share a mutable ct object')
+  assert.equal(c3?.v, undefined)
+  assert.deepEqual(c3?.ct, { fa: '@', t: 'g' })
+  assert.equal(c4, undefined, 'empty cell with General numFmt should not be materialized')
+
+  // Round-trip export and reload: empty template cells retain numFmt and remain blank.
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const reloadedWb = new ExcelJS.Workbook()
+  await reloadedWb.xlsx.load(exportedBuf as never)
+  const reloadedWs = reloadedWb.getWorksheet('NumFmt')
+  assert.ok(reloadedWs)
+  assert.equal(reloadedWs.getCell('A1').value, 0.256)
+  assert.equal(reloadedWs.getCell('A1').numFmt, '0.0%')
+  assert.equal(reloadedWs.getCell('A2').value, 12345.67)
+  assert.equal(reloadedWs.getCell('A2').numFmt, '$#,##0.00')
+  assert.equal(reloadedWs.getCell('C1').value, null)
+  assert.equal(reloadedWs.getCell('C1').numFmt, '0.00%')
+  assert.equal(reloadedWs.getCell('C3').value, null)
+  assert.equal(reloadedWs.getCell('C3').numFmt, '@')
 }
 
 main().catch((error) => {
