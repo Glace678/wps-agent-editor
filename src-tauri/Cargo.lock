@@ -2947,6 +2947,7 @@ dependencies = [
  "keyring",
  "libc",
  "log",
+ "lopdf",
  "parking_lot",
  "pdf-extract",
  "percent-encoding",

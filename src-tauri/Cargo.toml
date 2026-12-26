@@ -27,6 +27,7 @@ hex = "0.4"
 hmac = "0.12"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 log = "0.4"
+lopdf = { version = "0.42", default-features = false }
 parking_lot = "0.12"
 pdf-extract = "=0.12.1"
 percent-encoding = "2"
