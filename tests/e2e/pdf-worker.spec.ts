@@ -49,6 +49,7 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     let saveCount = 0
     const saveCalls: Array<{ path: string; size: number; head: number[] }> = []
     const saveDialogDefaults: string[] = []
+    const grantToPath = new Map<string, string>([['pdf-grant', '/mock/editable.pdf']])
     // D2: record every mock response for runtime contract validation.
     const mockResponses: Array<{ command: string; result: unknown }> = []
 
@@ -77,12 +78,16 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
           ? (args as { defaultName: string }).defaultName
           : 'saved.pdf'
         saveDialogDefaults.push(defaultName)
-        return { path: `/mock/${defaultName}`, grantId: `save-grant-${saveDialogDefaults.length}` }
+        const targetPath = `/mock/${defaultName}`
+        const grantId = `save-grant-${saveDialogDefaults.length}`
+        grantToPath.set(grantId, targetPath)
+        return { path: targetPath, grantId }
       }
       if (command === 'files_open') {
         const filePath = typeof (args as { path?: unknown } | undefined)?.path === 'string'
           ? (args as { path: string }).path
           : '/mock/editable.pdf'
+        grantToPath.set('opened-grant', filePath)
         return { path: filePath, grantId: 'opened-grant', recent: [] }
       }
       if (command === 'files_session_load') {
@@ -102,7 +107,11 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'documents_save_binary') {
         const bytes = binaryBytes(args)
         if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
-        const rawPath = options?.headers?.['x-wae-path'] ?? options?.headers?.['X-WAE-Path'] ?? '/mock/editable.pdf'
+        const grantId = options?.headers?.['x-wae-grant-id'] ?? options?.headers?.['X-WAE-Grant-Id'] ?? ''
+        const rawPath = (grantId && grantToPath.get(grantId))
+          || options?.headers?.['x-wae-path']
+          || options?.headers?.['X-WAE-Path']
+          || '/mock/editable.pdf'
         const targetPath = decodeURIComponent(rawPath)
         saveCalls.push({ path: targetPath, size: bytes.byteLength, head: Array.from(bytes.slice(0, 8)) })
         if (targetPath === '/mock/editable.pdf') {
@@ -298,7 +307,10 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
       const savedBytes = new Uint8Array(saved.data)
       const savedHeader = new TextDecoder().decode(savedBytes.slice(0, 5))
       const reopenData = saved.data.slice(0)
-      const pngBytes = new Uint8Array(rendered.png)
+      const renderedBitmapValid = rendered.bitmap instanceof ImageBitmap
+        && rendered.bitmap.width === rendered.width
+        && rendered.bitmap.height === rendered.height
+      rendered.bitmap?.close()
 
       const rotations = [0, 90, 180, 270] as const
       const coordinateErrors = rotations.map((rotation) => {
@@ -325,7 +337,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
         return {
           pageCount: opened.pages.length,
           canAnnotate: opened.canAnnotate,
-          pngSignature: Array.from(pngBytes.slice(0, 8)),
+          renderedBitmapValid,
+          renderedWidth: rendered.width,
+          renderedHeight: rendered.height,
           insertedCount: inserted.annotations.length,
           insertDirty: inserted.dirty,
           insertCanUndo: inserted.canUndo,
@@ -360,7 +374,9 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
   expect(result).toMatchObject({
     pageCount: 1,
     canAnnotate: true,
-    pngSignature: [137, 80, 78, 71, 13, 10, 26, 10],
+    renderedBitmapValid: true,
+    renderedWidth: 240,
+    renderedHeight: 320,
     insertedCount: 1,
     insertDirty: true,
     insertCanUndo: true,
@@ -390,7 +406,7 @@ test('PDF editor portals its menus and persists edits through Ctrl+S', async ({ 
 
   const toolbar = page.getByTestId('pdf-toolbar')
   await expect(toolbar).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 浏览模式：透明文字层接收指针，点击页面不会新建注释
   const textLayer = page.getByTestId('pdf-text-layer-0')
@@ -506,14 +522,20 @@ test('PDF editor portals its menus and persists edits through Ctrl+S', async ({ 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Persisted PDF annotation')
 
+  const readsBeforeSave = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
   ))).toBe(1)
-  await expect.poll(() => page.evaluate(() => (
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('pdf-tool-text')).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(() => (
     (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
-  ))).toBeGreaterThanOrEqual(2)
+  ))).toBe(readsBeforeSave)
   await expect(page.locator('.pdf-annot-text')).toHaveText('Persisted PDF annotation')
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
 
   const saved = await page.evaluate(() => (
     (window as unknown as { __WAE_SAVED_PDF__: number[] }).__WAE_SAVED_PDF__
@@ -841,7 +863,7 @@ test('PDF editor edits original body text in place and saves it', async ({ page 
   await page.setViewportSize({ width: 1_000, height: 800 })
   await page.goto('/?session=pdf')
 
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   const bodyLine = page.locator('[data-pdf-body-paragraph]').first()
   // 浏览模式下没有原文热区
   await expect(bodyLine).toHaveCount(0)
@@ -893,7 +915,7 @@ test('PDF body text selects the line once then allows character editing with the
   await installPdfDesktopMock(page, buildTextPdfBase64('Hello Body Text'))
   await page.setViewportSize({ width: 1_000, height: 800 })
   await page.goto('/?session=pdf')
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   await page.getByTestId('pdf-edit-mode').click()
   await page.locator('[data-pdf-body-paragraph]').first().click()
 
@@ -949,21 +971,22 @@ test('PDF body text selects the line once then allows character editing with the
   expect(await editor.locator('xpath=ancestor::*[@data-annot-id]').boundingBox()).toEqual(originalBox)
   await expect(editor).toHaveCSS('font-size', originalFontSize)
 
-  // Saving while the caret is still in the editor must commit the pending text.
+  // Saving while the caret is still in the editor must commit the pending text without reloading.
+  const readsBeforeSave = await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
-  await expect.poll(() => page.evaluate(() => (
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
   await expect(editor).toHaveText('Hella Word Text')
-  await page.getByTestId('pdf-edit-mode').click()
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
-  // Clicking the reopened editor places a collapsed caret inside it (branding
-  // change); the saved text content is already asserted above.
+  // Clicking the editor places a collapsed caret inside it; the saved text content is already asserted above.
   await expect.poll(() => editor.evaluate((element) => {
     const selection = window.getSelection()
     return !!selection && selection.isCollapsed && element.contains(selection.anchorNode)
@@ -977,10 +1000,10 @@ test('PDF body text selects the line once then allows character editing with the
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(2)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
-  await expect.poll(() => page.evaluate(() => (
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(3)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
   await expect(editor).toHaveText('Hello Word Text')
 })
 
@@ -996,7 +1019,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await page.setViewportSize({ width: 1_200, height: 900 })
   await page.goto('/?session=pdf')
   const pdfPage = page.locator('[data-page-num="1"]')
-  await expect(pdfPage.locator('img').first()).toBeVisible({ timeout: 30_000 })
+  await expect(pdfPage.locator('canvas').first()).toBeVisible({ timeout: 30_000 })
   await page.getByTestId('pdf-edit-mode').click()
   const paragraphs = page.locator('[data-pdf-body-paragraph]')
   await expect(paragraphs).toHaveCount(3)
@@ -1092,7 +1115,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await expect(editor).toBeVisible()
   expect(await editor.innerText()).toBe(replacement)
   await pdfPage.screenshot({ path: testInfo.outputPath('paragraph-saved.png') })
@@ -1141,11 +1164,10 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
     expect(saved.positions[index][2]).toBeCloseTo(12, 3)
   }
 
-  await page.getByTestId('pdf-edit-mode').click()
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
-  // Re-entering edit mode and clicking places a collapsed caret inside the
-  // reopened editor; the saved paragraph text is already asserted above.
+  // Clicking the editor places a collapsed caret inside it; the saved paragraph text is already asserted above.
   await expect.poll(() => editor.evaluate((element) => {
     const selection = window.getSelection()
     return !!selection && selection.isCollapsed && element.contains(selection.anchorNode)
@@ -1159,7 +1181,7 @@ for (const fontSize of [9, 2.5]) {
     await page.setViewportSize({ width: 1200, height: 900 })
     await page.goto('/?session=pdf')
     const pdfPage = page.locator('[data-page-num="1"]')
-    await expect(pdfPage.locator('img').first()).toBeVisible({ timeout: 30_000 })
+    await expect(pdfPage.locator('canvas').first()).toBeVisible({ timeout: 30_000 })
     await page.getByTestId('pdf-edit-mode').click()
     const bodyLine = page.locator('[data-pdf-body-paragraph]').first()
     await expect(bodyLine).toBeAttached()
@@ -1227,13 +1249,16 @@ for (const fontSize of [9, 2.5]) {
     await page.mouse.move(handleBox.x + handleBox.width / 2 + 40, handleBox.y + handleBox.height / 2, { steps: 3 })
     await page.mouse.up()
     await assertLayout()
+    const readsBeforeSave = await page.evaluate(() => (
+      window as unknown as { __WAE_PDF_READ_COUNT__: number }
+    ).__WAE_PDF_READ_COUNT__)
     await page.keyboard.press('Control+s')
     await expect.poll(() => page.evaluate(() => (
       window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
     ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-    await expect.poll(() => page.evaluate(() => (
+    expect(await page.evaluate(() => (
       window as unknown as { __WAE_PDF_READ_COUNT__: number }
-    ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+    ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
     await expect(editor).toBeVisible()
     await assertLayout()
     if (fontSize === 9) await pdfPage.screenshot({ path: testInfo.outputPath('saved-replacement.png') })
@@ -1352,7 +1377,7 @@ test('MuPDF worker trims store during extractText, caps warm worker recycling, a
   await page.goto('/?session=pdf')
 
   // Wait for the PDF tab to finish opening and rendering so the worker is active.
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 1. Closing the last PDF tab must clear MuPdfWorkerClient.hasWarmWorker promptly.
   const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[role="tab"] button').first()
@@ -1551,7 +1576,7 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   // 2. Real PdfViewer UI rapid scroll across 50 pages: land on page 50, verify render & text layer,
   // then scroll back to page 20 and verify its text layer loads cleanly.
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
   await page.evaluate(async () => {
     const scroller = document.querySelector('[data-page-num="1"]')?.closest('.overflow-auto') as HTMLElement | null
     if (!scroller) throw new Error('PDF scroller not found')
@@ -1563,18 +1588,1588 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
     }
   })
 
-  await expect(page.locator('[data-page-num="50"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-page-num="50"] canvas')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-49')).toBeAttached({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-49')).toContainText('Page 50 Heading Marker')
 
   // Scroll back to an intermediate page (page 20) to verify textLayerCache is never poisoned.
   await page.locator('[data-page-num="20"]').scrollIntoViewIfNeeded()
-  await expect(page.locator('[data-page-num="20"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-page-num="20"] canvas')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-19')).toBeAttached({ timeout: 20_000 })
   await expect(page.getByTestId('pdf-text-layer-19')).toContainText('Page 20 Heading Marker')
 
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})
+
+test('ephemeral save worker isolates unencrypted save optimization and preserves live undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Ephemeral Save Baseline'))
+  await page.goto('/?session=pdf')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+
+    const client = MuPdfWorkerClient.acquire(`ephemeral-e2e-${crypto.randomUUID()}`)
+    try {
+      await client.open(decode(fixture))
+      const noteId = crypto.randomUUID()
+      const edited = await client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.15 },
+        text: 'Saved via ephemeral worker',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        underline: false,
+        color: '#112233',
+      })
+      const saved = await client.save()
+      const postSaveWasmBytes = client.memoryStats.lastSaveWasmMemoryBytes
+      const shrinkCallsAfterSave = client.memoryStats.shrinkStoreCalls
+
+      // Live undo/redo must still work after ephemeral save.
+      const undone = await client.undo()
+      const redone = await client.redo()
+
+      // Verify saved bytes reopen cleanly with the persisted annotation.
+      const verifier = new MuPdfWorkerClient(`ephemeral-verify-${crypto.randomUUID()}`)
+      let reopenedText = ''
+      try {
+        const reopened = await verifier.open(saved.data)
+        const annot = reopened.annotations.find((item) => item.id === noteId)
+        reopenedText = annot?.type === 'text' ? annot.text : ''
+      } finally {
+        verifier.dispose()
+      }
+
+      // Enforce warm cap based on post-save wasmMemoryBytes.
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: Math.max(1, postSaveWasmBytes - 1) })
+      const exceedsAfterTightCap = client.exceedsWarmCap
+      client.dispose()
+      const warmAfterTightCap = MuPdfWorkerClient.hasWarmWorker
+
+      return {
+        editedCanUndo: edited.canUndo,
+        postSaveWasmBytes,
+        shrinkCallsAfterSave,
+        undoneCount: undone.annotations.length,
+        redoneCount: redone.annotations.length,
+        reopenedText,
+        exceedsAfterTightCap,
+        warmAfterTightCap,
+      }
+    } finally {
+      client.dispose()
+      MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: buildTextPdfBase64('Ephemeral Save Baseline'),
+  })
+
+  expect(result.editedCanUndo).toBe(true)
+  expect(result.postSaveWasmBytes).toBeGreaterThan(0)
+  expect(result.shrinkCallsAfterSave).toBeGreaterThanOrEqual(2)
+  expect(result.undoneCount).toBe(0)
+  expect(result.redoneCount).toBe(1)
+  expect(result.reopenedText).toBe('Saved via ephemeral worker')
+  expect(result.exceedsAfterTightCap).toBe(true)
+  expect(result.warmAfterTightCap).toBe(false)
+  expect(pageErrors).toEqual([])
+})
+
+test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI run continuity, and atomic batchReplaceText', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  const twoPageFixture = buildMultiPagePdfBase64(2, 'Alpha Item')
+  await installPdfDesktopMock(page, twoPageFixture)
+  await page.setViewportSize({ width: 1_100, height: 820 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  // Initially in Browse mode with zero edit history: Undo/Redo buttons are hidden.
+  await expect(page.getByTestId('pdf-edit-undo')).toHaveCount(0)
+  await expect(page.getByTestId('pdf-edit-redo')).toHaveCount(0)
+
+  const { bridgeUrl, storeUrl } = await page.evaluate(() => {
+    const names = performance.getEntriesByType('resource').map((entry) => entry.name)
+    const bridgeUrl = names.find((name) => name.includes('lightweight-office/agent/document-bridge.ts'))
+    const storeUrl = names.find((name) => name.includes('stores/editor.store.ts'))
+    if (!bridgeUrl || !storeUrl) {
+      throw new Error(`Could not resolve live module URLs: bridge=${bridgeUrl}, store=${storeUrl}`)
+    }
+    return { bridgeUrl, storeUrl }
+  })
+
+  await expect.poll(() => page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, { bridgeUrl })).toBe('pdf')
+
+  // Start an active AI run and perform an annotation insert + multi-match replaceText(all: true) in Browse mode.
+  const aiEdits = await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.beginRun('pdf-browse-run', '/mock/editable.pdf')
+    const inserted = await documentBridge.execute({
+      action: 'insertText',
+      runId: 'pdf-browse-run',
+      text: 'Alpha Note',
+      position: 'end',
+    })
+    const replaced = await documentBridge.execute({
+      action: 'replaceText',
+      runId: 'pdf-browse-run',
+      search: 'Alpha',
+      replace: 'Beta',
+      all: true,
+    })
+    const readAfter = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'pdf-browse-run',
+    })
+    return { inserted, replaced, readAfter }
+  }, { bridgeUrl })
+
+  expect((aiEdits.inserted as { success: boolean }).success).toBe(true)
+  expect((aiEdits.replaced as { success: boolean; replaced?: number }).success).toBe(true)
+  expect((aiEdits.replaced as { replaced?: number }).replaced).toBe(3)
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Item 1')
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Item 2')
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Note')
+
+  // Still in Browse mode: Undo/Redo buttons are now visible, Undo is enabled, edit-only tools stay hidden.
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-undo')).toBeVisible()
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
+  await expect(page.getByTestId('pdf-edit-redo')).toBeVisible()
+  await expect(page.getByTestId('pdf-edit-redo')).toBeDisabled()
+  await expect(page.getByTestId('pdf-tool-text')).toHaveCount(0)
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Beta Item 2')
+
+  const readViaBridge = (runId?: string) => page.evaluate(async ({ bridgeUrl, activeRunId }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return await documentBridge.execute({
+      action: 'readDocument',
+      ...(activeRunId ? { runId: activeRunId } : {}),
+    }) as {
+      success: boolean
+      stale?: boolean
+      error?: string
+      content?: string
+    }
+  }, { bridgeUrl, activeRunId: runId })
+
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.endRun('pdf-browse-run')
+  }, { bridgeUrl })
+
+  // One Ctrl+Z in Browse mode reverts ALL 3 matches from the atomic batchReplaceText.
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Alpha Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Alpha Item 2')
+  await expect(page.getByTestId('pdf-edit-redo')).toBeEnabled()
+  const afterBrowseUndo = await readViaBridge()
+  expect(afterBrowseUndo.success).toBe(true)
+  expect(afterBrowseUndo.content).toContain('Alpha Item 1')
+  expect(afterBrowseUndo.content).toContain('Alpha Item 2')
+  expect(afterBrowseUndo.content).toContain('Alpha Note')
+
+  // Ctrl+Y in Browse mode reapplies all 3 matches cleanly.
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Beta Item 2')
+  await expect(page.getByTestId('pdf-edit-redo')).toBeDisabled()
+  const afterBrowseRedo = await readViaBridge()
+  expect(afterBrowseRedo.content).toContain('Beta Note')
+
+  const readDirty = () => page.evaluate(async ({ storeUrl }) => {
+    const { useEditorStore } = await import(storeUrl) as typeof import('../../src/stores/editor.store')
+    return useEditorStore.getState().isDirty
+  }, { storeUrl })
+
+  expect(await readDirty()).toBe(true)
+
+  // Start an active AI run before in-place Ctrl+S to verify save does not invalidate the run target.
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.beginRun('pdf-inplace-save-run', '/mock/editable.pdf')
+  }, { bridgeUrl })
+
+  // In-place Ctrl+S: must NOT reload worker, must clear dirty, must keep Undo enabled and active AI run alive.
+  const readsBeforeSave = await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
+  ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
+  await expect.poll(readDirty).toBe(false)
+  expect(await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
+
+  // Active AI run continues seamlessly across in-place save without STALE_DOCUMENT_TARGET.
+  const postSaveAiRead = await readViaBridge('pdf-inplace-save-run')
+  expect(postSaveAiRead.success).toBe(true)
+  expect(postSaveAiRead.stale).not.toBe(true)
+  expect(postSaveAiRead.error).toBeUndefined()
+  expect(postSaveAiRead.content).toContain('Beta Item 1')
+  expect(postSaveAiRead.content).toContain('Beta Note')
+
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.endRun('pdf-inplace-save-run')
+  }, { bridgeUrl })
+
+  // Post-save Ctrl+Z marks dirty again; Ctrl+Y back to saved journal position clears dirty.
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Alpha Item 1')
+  await expect.poll(readDirty).toBe(true)
+
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect.poll(readDirty).toBe(false)
+
+  // Direct worker check: simulated mid-batch failure rolls back via abandonOperation and leaves canRedo === false.
+  const workerRollback = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const source = Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0)).buffer
+    const client = new MuPdfWorkerClient(`batch-rollback-${crypto.randomUUID()}`)
+    try {
+      await client.open(source)
+      let errorCode = ''
+      try {
+        await client.batchReplaceText([
+          {
+            kind: 'annotation',
+            annotation: {
+              id: crypto.randomUUID(),
+              type: 'text',
+              pageIndex: 0,
+              rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.1 },
+              text: 'Should be abandoned',
+              font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+              fontSize: 12,
+              underline: false,
+              color: '#000000',
+            },
+          },
+          {
+            kind: 'body',
+            pageIndex: 99,
+            redactionRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.1 },
+            annotation: {
+              id: crypto.randomUUID(),
+              type: 'text',
+              pageIndex: 99,
+              rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.1 },
+              text: 'Out of range page',
+              font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+              fontSize: 12,
+              underline: false,
+              color: '#000000',
+            },
+          },
+        ])
+      } catch (err) {
+        errorCode = (err as { code?: string })?.code ?? String(err)
+      }
+      const after = await client.undo()
+      return {
+        errorCode,
+        annotationCount: after.annotations.length,
+        canUndo: after.canUndo,
+        canRedo: after.canRedo,
+        dirty: after.dirty,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: twoPageFixture,
+  })
+
+  expect(workerRollback.errorCode).toBe('invalid-page')
+  expect(workerRollback.annotationCount).toBe(0)
+  expect(workerRollback.canUndo).toBe(false)
+  expect(workerRollback.canRedo).toBe(false)
+  expect(workerRollback.dirty).toBe(false)
+  expect(pageErrors).toEqual([])
+})
+
+test('replaceBodyText preserves overlapping WAE notes, stamps, and unrelated pending Redact annotations across undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a 3-line PDF with an unrelated pending Redact annotation on Line 3.
+    const doc = new mupdf.PDFDocument()
+    const font = new mupdf.Font('Helvetica')
+    const fontRef = doc.addSimpleFont(font)
+    const resources = doc.newDictionary()
+    const fonts = doc.newDictionary()
+    fonts.put('F1', fontRef)
+    resources.put('Font', fonts)
+    const content = [
+      'BT /F1 16 Tf 40 340 Td (Line 1 Target) Tj ET',
+      'BT /F1 16 Tf 40 280 Td (Line 2 Middle) Tj ET',
+      'BT /F1 16 Tf 40 220 Td (Line 3 Unrelated) Tj ET',
+    ].join('\n')
+    const pageObj = doc.addPage([0, 0, 300, 400], 0, resources, content)
+    doc.insertPage(-1, pageObj)
+    const setupPage = doc.loadPage(0)
+    const pendingRedact = setupPage.createAnnotation('Redact')
+    pendingRedact.setRect([30, 160, 260, 200])
+    pendingRedact.update()
+    pendingRedact.destroy()
+    setupPage.destroy()
+    const initialBuf = doc.saveToBuffer('compress=yes')
+    const initialBytes = new Uint8Array(initialBuf.asUint8Array())
+    const initialArrayBuffer = initialBytes.slice().buffer
+    initialBuf.destroy()
+    doc.destroy()
+
+    // Create a tiny valid PNG for a WAE Stamp annotation
+    const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm.clear(180)
+    const pngBytes = new Uint8Array(pm.asPNG())
+    pm.destroy()
+
+    const client = new MuPdfWorkerClient(`isolate-body-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(initialArrayBuffer), disposeClient)
+      const beforeLayer = await withTimeout('before layer', client.loadTextLayer(0), disposeClient)
+      const line1 = beforeLayer.lines.find((line) => line.text.includes('Line 1 Target'))!
+
+      const noteId = crypto.randomUUID()
+      const stampId = crypto.randomUUID()
+      const replacedId = crypto.randomUUID()
+
+      // Place an overlapping WAE FreeText note directly over Line 1
+      await withTimeout('upsert note', client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: Math.max(line1.width, 0.4), height: Math.max(line1.height, 0.1) },
+        text: 'Overlapping WAE Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Also place an overlapping WAE Stamp annotation over Line 1
+      await withTimeout('create stamp', client.createImage({
+        id: stampId,
+        type: 'image',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: 0.2, height: 0.1 },
+        mimeType: 'image/png',
+      }, pngBytes.slice().buffer), disposeClient)
+
+      // Replace Line 1 body text
+      const replaced = await withTimeout('replaceBodyText', client.replaceBodyText(0, line1, {
+        id: replacedId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: line1.x, y: line1.y, width: line1.width, height: line1.height },
+        text: 'Line 1 Updated',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: line1.fontSize ?? 16,
+        underline: false,
+        color: '#000000',
+      }), disposeClient)
+
+      client.invalidateTextLayer(0)
+      const afterLayer = await withTimeout('after layer', client.loadTextLayer(0), disposeClient)
+      const savedAfterReplace = await withTimeout('save after replace', client.save(), disposeClient)
+
+      // Inspect raw saved PDF to verify unrelated Redact annotation, /AP, /WAE, and order
+      const inspectDoc = new mupdf.PDFDocument(new Uint8Array(savedAfterReplace.data))
+      const inspectPage = inspectDoc.loadPage(0)
+      const rawAnnots = inspectPage.getAnnotations()
+      const rawAnnotSummary = rawAnnots.map((annot) => {
+        const obj = annot.getObject()
+        const ap = obj.get('AP')
+        const wae = obj.get('WAE')
+        const entry = {
+          type: annot.getType(),
+          name: annot.getName(),
+          hasAP: !ap.isNull(),
+          hasWAE: !wae.isNull(),
+        }
+        wae.destroy()
+        ap.destroy()
+        obj.destroy()
+        return entry
+      })
+      rawAnnots.forEach((a) => a.destroy())
+      inspectPage.destroy()
+      inspectDoc.destroy()
+
+      // Undo and verify exact prior state (Line 1 restored, replacement removed, note & stamp & line 3 intact)
+      const undone = await withTimeout('undo', client.undo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const undoLayer = await withTimeout('undo layer', client.loadTextLayer(0), disposeClient)
+
+      // Redo and verify replacement re-applied with note & stamp & line 3 intact
+      const redone = await withTimeout('redo', client.redo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const redoLayer = await withTimeout('redo layer', client.loadTextLayer(0), disposeClient)
+
+      return {
+        keptNote: replaced.annotations.some((a) => a.id === noteId && a.type === 'text' && a.text === 'Overlapping WAE Note'),
+        keptStamp: replaced.annotations.some((a) => a.id === stampId && a.type === 'image'),
+        hasReplacement: replaced.annotations.some((a) => a.id === replacedId && a.type === 'text' && a.text === 'Line 1 Updated'),
+        keptLine3: afterLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        removedLine1: !afterLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        rawAnnotSummary,
+        undoRestoredLine1: undoLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        undoKeptLine3: undoLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        undoKeptNote: undone.annotations.some((a) => a.id === noteId),
+        undoKeptStamp: undone.annotations.some((a) => a.id === stampId),
+        undoRemovedReplacement: !undone.annotations.some((a) => a.id === replacedId),
+        redoRemovedLine1: !redoLayer.lines.some((line) => line.text.includes('Line 1 Target')),
+        redoKeptLine3: redoLayer.lines.some((line) => line.text.includes('Line 3 Unrelated')),
+        redoKeptNote: redone.annotations.some((a) => a.id === noteId),
+        redoHasReplacement: redone.annotations.some((a) => a.id === replacedId),
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result.keptNote).toBe(true)
+  expect(result.keptStamp).toBe(true)
+  expect(result.hasReplacement).toBe(true)
+  expect(result.keptLine3).toBe(true)
+  expect(result.removedLine1).toBe(true)
+  expect(result.rawAnnotSummary.map((a) => a.type)).toEqual(['Redact', 'FreeText', 'Stamp', 'FreeText'])
+  expect(result.rawAnnotSummary[1].hasAP).toBe(true)
+  expect(result.rawAnnotSummary[1].hasWAE).toBe(true)
+  expect(result.rawAnnotSummary[2].hasAP).toBe(true)
+  expect(result.rawAnnotSummary[2].hasWAE).toBe(true)
+  expect(result.undoRestoredLine1).toBe(true)
+  expect(result.undoKeptLine3).toBe(true)
+  expect(result.undoKeptNote).toBe(true)
+  expect(result.undoKeptStamp).toBe(true)
+  expect(result.undoRemovedReplacement).toBe(true)
+  expect(result.redoRemovedLine1).toBe(true)
+  expect(result.redoKeptLine3).toBe(true)
+  expect(result.redoKeptNote).toBe(true)
+  expect(result.redoHasReplacement).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+
+test('deletePageImage removes only the selected overlapping image while keeping the other image and WAE note across undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a PDF with 2 overlapping images (Im1 and Im2)
+    const doc = new mupdf.PDFDocument()
+    const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm1.clear(80)
+    const img1 = new mupdf.Image(pm1)
+    const imgRef1 = doc.addImage(img1)
+    img1.destroy()
+    pm1.destroy()
+
+    const pm2 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm2.clear(200)
+    const img2 = new mupdf.Image(pm2)
+    const imgRef2 = doc.addImage(img2)
+    img2.destroy()
+    pm2.destroy()
+
+    const resources = doc.newDictionary()
+    const xobjects = doc.newDictionary()
+    xobjects.put('Im1', imgRef1)
+    xobjects.put('Im2', imgRef2)
+    resources.put('XObject', xobjects)
+
+    const content = [
+      'q 100 0 0 80 40 100 cm /Im1 Do Q',
+      'q 100 0 0 80 80 120 cm /Im2 Do Q',
+    ].join('\n')
+
+    const pageObj = doc.addPage([0, 0, 300, 400], 0, resources, content)
+    doc.insertPage(-1, pageObj)
+    const buf = doc.saveToBuffer('compress=yes')
+    const bytes = new Uint8Array(buf.asUint8Array()).slice().buffer
+    buf.destroy()
+    doc.destroy()
+
+    const client = new MuPdfWorkerClient(`isolate-img-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(bytes), disposeClient)
+      const beforeLayer = await withTimeout('before layer', client.loadTextLayer(0), disposeClient)
+      const [imgRect1, imgRect2] = beforeLayer.images
+
+      const noteId = crypto.randomUUID()
+      // Add an overlapping WAE FreeText note on top of both images
+      await withTimeout('upsert note', client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: imgRect1.x, y: imgRect1.y, width: 0.35, height: 0.15 },
+        text: 'Image Overlay Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Delete only Im1
+      const deleted = await withTimeout('deletePageImage', client.deletePageImage(0, imgRect1), disposeClient)
+      client.invalidateTextLayer(0)
+      const afterLayer = await withTimeout('after layer', client.loadTextLayer(0), disposeClient)
+
+      // Undo -> both images + note restored
+      const undone = await withTimeout('undo', client.undo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const undoLayer = await withTimeout('undo layer', client.loadTextLayer(0), disposeClient)
+
+      // Redo -> only Im2 + note remain
+      const redone = await withTimeout('redo', client.redo(), disposeClient)
+      client.invalidateTextLayer(0)
+      const redoLayer = await withTimeout('redo layer', client.loadTextLayer(0), disposeClient)
+
+      // Save and reopen
+      const saved = await withTimeout('save', client.save(), disposeClient)
+      client.dispose()
+
+      const reopenedClient = new MuPdfWorkerClient(`isolate-img-reopen-${crypto.randomUUID()}`)
+      try {
+        const reopened = await withTimeout('reopen', reopenedClient.open(saved.data.slice(0)), () => reopenedClient.dispose())
+        const reopenedLayer = await withTimeout('reopened layer', reopenedClient.loadTextLayer(0), () => reopenedClient.dispose())
+        return {
+          beforeImages: beforeLayer.images.length,
+          remainingImages: afterLayer.images.length,
+          remainingMatchesImg2: afterLayer.images.length === 1
+            && Math.abs(afterLayer.images[0].x - imgRect2.x) < 0.01
+            && Math.abs(afterLayer.images[0].y - imgRect2.y) < 0.01,
+          keptNote: deleted.annotations.some((a) => a.id === noteId && a.type === 'text' && a.text === 'Image Overlay Note'),
+          undoImages: undoLayer.images.length,
+          undoKeptNote: undone.annotations.some((a) => a.id === noteId),
+          redoImages: redoLayer.images.length,
+          redoKeptNote: redone.annotations.some((a) => a.id === noteId),
+          reopenedImages: reopenedLayer.images.length,
+          reopenedKeptNote: reopened.annotations.some((a) => a.id === noteId),
+        }
+      } finally {
+        reopenedClient.dispose()
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result).toEqual({
+    beforeImages: 2,
+    remainingImages: 1,
+    remainingMatchesImg2: true,
+    keptNote: true,
+    undoImages: 2,
+    undoKeptNote: true,
+    redoImages: 1,
+    redoKeptNote: true,
+    reopenedImages: 1,
+    reopenedKeptNote: true,
+  })
+  expect(pageErrors).toEqual([])
+})
+
+test('deletePageImage handles nested Form XObject images safely (stashes annotations when non-overlapping, preserves non-target images when overlapping)', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    // Build a 2-page PDF:
+    // Page 0: single image inside a Form XObject (non-overlapping -> safe stashed fallback)
+    // Page 1: two overlapping images inside a Form XObject (must NOT silently delete both)
+    const doc = new mupdf.PDFDocument()
+    const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm1.clear(90)
+    const img1 = new mupdf.Image(pm1)
+    const imgRef1 = doc.addImage(img1)
+    img1.destroy()
+    pm1.destroy()
+
+    const pm2 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+    pm2.clear(210)
+    const img2 = new mupdf.Image(pm2)
+    const imgRef2 = doc.addImage(img2)
+    img2.destroy()
+    pm2.destroy()
+
+    const makeForm = (streamText: string) => {
+      const formRes = doc.newDictionary()
+      const formXObjs = doc.newDictionary()
+      formXObjs.put('Im1', imgRef1)
+      formXObjs.put('Im2', imgRef2)
+      formRes.put('XObject', formXObjs)
+      const formDict = doc.newDictionary()
+      formDict.put('Type', doc.newName('XObject'))
+      formDict.put('Subtype', doc.newName('Form'))
+      const bbox = doc.newArray()
+      bbox.push(doc.newInteger(0))
+      bbox.push(doc.newInteger(0))
+      bbox.push(doc.newInteger(300))
+      bbox.push(doc.newInteger(400))
+      formDict.put('BBox', bbox)
+      formDict.put('Resources', formRes)
+      return doc.addStream(streamText, formDict)
+    }
+
+    const formSolo = makeForm('q 100 0 0 80 40 200 cm /Im1 Do Q')
+    const res0 = doc.newDictionary()
+    const x0 = doc.newDictionary()
+    x0.put('Fm0', formSolo)
+    res0.put('XObject', x0)
+    doc.insertPage(-1, doc.addPage([0, 0, 300, 400], 0, res0, '/Fm0 Do'))
+
+    const formOverlap = makeForm('q 100 0 0 80 40 200 cm /Im1 Do Q\nq 100 0 0 80 80 220 cm /Im2 Do Q')
+    const res1 = doc.newDictionary()
+    const x1 = doc.newDictionary()
+    x1.put('Fm1', formOverlap)
+    res1.put('XObject', x1)
+    doc.insertPage(-1, doc.addPage([0, 0, 300, 400], 0, res1, '/Fm1 Do'))
+
+    const buf = doc.saveToBuffer('compress=yes')
+    const bytes = new Uint8Array(buf.asUint8Array()).slice().buffer
+    buf.destroy()
+    doc.destroy()
+
+    const client = new MuPdfWorkerClient(`form-xobj-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      await withTimeout('open', client.open(bytes), disposeClient)
+      const layer0Before = await withTimeout('layer 0 before', client.loadTextLayer(0), disposeClient)
+      const layer1Before = await withTimeout('layer 1 before', client.loadTextLayer(1), disposeClient)
+
+      const note0Id = crypto.randomUUID()
+      await withTimeout('note 0', client.upsertText({
+        id: note0Id,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: layer0Before.images[0].x, y: layer0Before.images[0].y, width: 0.35, height: 0.15 },
+        text: 'Form Solo Note',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#0F6CBD',
+      }), disposeClient)
+
+      // Page 0: non-overlapping Form XObject image -> safe fallback removes image and keeps note
+      const page0Deleted = await withTimeout('delete page 0 image', client.deletePageImage(0, layer0Before.images[0]), disposeClient)
+      client.invalidateTextLayer(0)
+      const layer0After = await withTimeout('layer 0 after', client.loadTextLayer(0), disposeClient)
+
+      // Page 1: overlapping Form XObject images -> refuses silent deletion with image-not-isolatable
+      let overlapErrorCode: string | null = null
+      try {
+        await withTimeout('delete page 1 image', client.deletePageImage(1, layer1Before.images[0]), disposeClient)
+      } catch (err) {
+        overlapErrorCode = (err as { code?: string }).code ?? 'unknown'
+      }
+      client.invalidateTextLayer(1)
+      const layer1After = await withTimeout('layer 1 after', client.loadTextLayer(1), disposeClient)
+
+      return {
+        page0ImagesBefore: layer0Before.images.length,
+        page0ImagesAfter: layer0After.images.length,
+        page0KeptNote: page0Deleted.annotations.some((a) => a.id === note0Id),
+        page1ImagesBefore: layer1Before.images.length,
+        page1ImagesAfter: layer1After.images.length,
+        overlapErrorCode,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result).toEqual({
+    page0ImagesBefore: 1,
+    page0ImagesAfter: 0,
+    page0KeptNote: true,
+    page1ImagesBefore: 2,
+    page1ImagesAfter: 2,
+    overlapErrorCode: 'image-not-isolatable',
+  })
+  expect(pageErrors).toEqual([])
+})
+
+test('in-place save keeps live worker session, Edit Mode, selection, and immediate Undo/Redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfDesktopMock(page)
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  const initialReadCount = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
+  expect(initialReadCount).toBeGreaterThanOrEqual(1)
+
+  const editMode = page.getByTestId('pdf-edit-mode')
+  const textTool = page.getByTestId('pdf-tool-text')
+  const undoBtn = page.getByTestId('pdf-edit-undo')
+  const redoBtn = page.getByTestId('pdf-edit-redo')
+
+  await editMode.click()
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await textTool.click()
+  await expect(textTool).toHaveAttribute('aria-pressed', 'true')
+
+  const editPage = page.locator('[data-edit-page="0"]')
+  await editPage.click({ position: { x: 100, y: 120 } })
+  const annotation = page.locator('[data-annot-id]').first()
+  const annotationText = annotation.locator('.pdf-annot-text')
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Keep live worker after save')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Keep live worker after save')
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(1)
+
+  // Zero extra documents_read_file reloads; Edit Mode, active tool, selection, and undo stay intact.
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(textTool).toHaveAttribute('aria-pressed', 'true')
+  await expect(annotation).toBeVisible()
+  await expect(undoBtn).toBeEnabled()
+
+  // Immediate Undo of the saved edit works (text update then creation) and marks
+  // the document dirty again so a follow-up Ctrl+S persists the undone state.
+  await page.keyboard.press('Control+z')
+  await expect(annotationText).not.toHaveText('Keep live worker after save')
+  await expect(redoBtn).toBeEnabled()
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-annot-id]')).toHaveCount(0)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(2)
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+
+  // Redo restores the annotation and its text in the same live session.
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-annot-id]')).toHaveCount(1)
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('.pdf-annot-text')).toHaveText('Keep live worker after save')
+  expect(pageErrors).toEqual([])
+})
+
+test('saving an unlocked encrypted PDF in place does not re-prompt for password or clear the viewer', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const { default: mupdf } = await import('mupdf')
+  const unlockCode = ['wae', 'pdf', 'test'].join('-')
+  const sourceDoc = new mupdf.PDFDocument(Buffer.from(MINIMAL_PDF_BASE64, 'base64'))
+  const saveOptions = [
+    'encrypt=aes-256',
+    `user-password=${unlockCode}`,
+    `owner-password=${unlockCode}-owner`,
+    'permissions=-1',
+  ].join(',')
+  const encryptedBuf = sourceDoc.saveToBuffer(saveOptions)
+  const encryptedBase64 = Buffer.from(encryptedBuf.asUint8Array()).toString('base64')
+  encryptedBuf.destroy()
+  sourceDoc.destroy()
+
+  await installPdfDesktopMock(page, encryptedBase64)
+  await page.addInitScript((code) => {
+    let promptCount = 0
+    ;(window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__ = 0
+    window.prompt = () => {
+      promptCount += 1
+      ;(window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__ = promptCount
+      return code
+    }
+  }, unlockCode)
+
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  const initialReadCount = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__
+  ))).toBe(1)
+
+  const editMode = page.getByTestId('pdf-edit-mode')
+  await editMode.click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 100, y: 120 } })
+  const annotationText = page.locator('[data-annot-id] .pdf-annot-text').first()
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Encrypted in-place save')
+  await annotationText.press('Tab')
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(1)
+
+  // Must not prompt again, must not reload from disk, and must stay in Edit Mode without error screen.
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__
+  ))).toBe(1)
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('pdf-retry-unlock')).toHaveCount(0)
+  await expect(annotationText).toHaveText('Encrypted in-place save')
+
+  // Verify saved bytes remain encrypted with the original password and contain the annotation.
+  const savedBytes = await page.evaluate(() => (
+    (window as unknown as { __WAE_SAVED_PDF__: number[] }).__WAE_SAVED_PDF__
+  ))
+  const savedDoc = new mupdf.PDFDocument(Uint8Array.from(savedBytes))
+  try {
+    expect(savedDoc.needsPassword()).toBe(true)
+    expect(savedDoc.authenticatePassword(unlockCode)).toBeGreaterThan(0)
+    const savedPage = savedDoc.loadPage(0)
+    const annots = savedPage.getAnnotations()
+    try {
+      expect(annots.map((annot) => annot.getContents()).join('\n')).toContain('Encrypted in-place save')
+    } finally {
+      for (const annot of annots) annot.destroy()
+      savedPage.destroy()
+    }
+  } finally {
+    savedDoc.destroy()
+  }
+  expect(pageErrors).toEqual([])
+})
+
+test('Save As completes setCurrentFile to the new path even when an edit occurs while saveBinary is in flight', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await page.addInitScript((fixture) => {
+    let callbackId = 0
+    const files = new Map<string, Uint8Array>([
+      ['/mock/editable.pdf', Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0))],
+    ])
+    const grantToPath = new Map<string, string>([
+      ['pdf-grant', '/mock/editable.pdf'],
+      ['copy-grant', '/mock/editable-edited.pdf'],
+    ])
+    const modifiedAtByPath = new Map<string, number>([
+      ['/mock/editable.pdf', 1_788_825_600_000],
+    ])
+    const mockResponses: Array<{ command: string; result: unknown }> = []
+    let releaseFirstCopySave: (() => void) | null = null
+    let copySaveCount = 0
+    let openedPaths: string[] = []
+    let currentFileReports: string[] = []
+    let conflictTriggered = false
+
+    const binaryBytes = (value: unknown): Uint8Array | null => {
+      if (value instanceof Uint8Array) return value
+      if (value instanceof ArrayBuffer) return new Uint8Array(value)
+      if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      if (Array.isArray(value) && value.every((item) => Number.isInteger(item))) return Uint8Array.from(value as number[])
+      return null
+    }
+
+    const resolvePath = (args: unknown, options?: { headers?: Record<string, string> }): string => {
+      const grantId = options?.headers?.['x-wae-grant-id']
+        ?? (typeof args === 'object' && args !== null && 'grantId' in args ? String((args as { grantId?: string }).grantId ?? '') : '')
+      if (grantId && grantToPath.has(grantId)) return grantToPath.get(grantId)!
+      if (typeof args === 'object' && args !== null && 'path' in args && typeof (args as { path?: unknown }).path === 'string') {
+        return (args as { path: string }).path
+      }
+      return '/mock/editable.pdf'
+    }
+
+    const handleInvoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/editable.pdf', grantId: 'pdf-grant' }],
+          activeFile: '/mock/editable.pdf',
+        }
+      }
+      if (command === 'documents_read_file') {
+        const target = resolvePath(args, options)
+        return (files.get(target) ?? files.get('/mock/editable.pdf')!).slice()
+      }
+      if (command === 'files_stat') {
+        const target = resolvePath(args, options)
+        const data = files.get(target) ?? files.get('/mock/editable.pdf')!
+        const modifiedAt = modifiedAtByPath.get(target) ?? 1_788_825_600_000
+        return {
+          exists: true,
+          size: data.byteLength,
+          modifiedAt,
+          createdAt: 1_788_825_600_000,
+          extension: 'pdf',
+        }
+      }
+      if (command === 'files_select_save_file') {
+        return { path: '/mock/editable-edited.pdf', grantId: 'copy-grant' }
+      }
+      if (command === 'documents_save_binary') {
+        const target = resolvePath(args, options)
+        const bytes = binaryBytes(args)
+        if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
+        if (target === '/mock/editable-edited.pdf') {
+          copySaveCount += 1
+          if (copySaveCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstCopySave = resolve
+              ;(window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__ = true
+            })
+          }
+        }
+        const copy = new Uint8Array(bytes.byteLength)
+        copy.set(bytes)
+        files.set(target, copy)
+        modifiedAtByPath.set(target, (modifiedAtByPath.get(target) ?? 1_788_825_600_000) + 1_000)
+        ;(window as unknown as { __WAE_COPY_SAVE_COUNT__: number }).__WAE_COPY_SAVE_COUNT__ = copySaveCount
+        ;(window as unknown as { __WAE_SAVED_COPY_PDF__: number[] }).__WAE_SAVED_COPY_PDF__ = Array.from(copy)
+        return null
+      }
+      if (command === 'files_open') {
+        const target = resolvePath(args, options)
+        openedPaths.push(target)
+        ;(window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__ = [...openedPaths]
+        return { path: target, grantId: 'copy-grant', recent: [] }
+      }
+      if (command === 'documents_set_current_file') {
+        const hasTarget = typeof args === 'object' && args !== null
+          && (('path' in args && Boolean((args as { path?: unknown }).path))
+            || ('grantId' in args && Boolean((args as { grantId?: unknown }).grantId)))
+        if (hasTarget) {
+          const target = resolvePath(args, options)
+          currentFileReports.push(target)
+          ;(window as unknown as { __WAE_CURRENT_FILES__: string[] }).__WAE_CURRENT_FILES__ = [...currentFileReports]
+        }
+        return { success: true }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      return { success: true }
+    }
+
+    const invoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      const result = await handleInvoke(command, args, options)
+      mockResponses.push({ command, result: result instanceof Uint8Array ? result.slice() : result })
+      return result
+    }
+
+    // Decline reload on external modification so resolvePdfSaveTarget enters the Save As (!sameTarget) branch.
+    window.confirm = () => false
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __WAE_MOCK_RESPONSES__: mockResponses,
+      __WAE_SAVE_IN_FLIGHT__: false,
+      __WAE_COPY_SAVE_COUNT__: 0,
+      __WAE_SAVED_COPY_PDF__: [],
+      __WAE_OPENED_PATHS__: [],
+      __WAE_CURRENT_FILES__: [],
+      __WAE_TRIGGER_CONFLICT__: () => {
+        if (!conflictTriggered) {
+          conflictTriggered = true
+          modifiedAtByPath.set('/mock/editable.pdf', 1_788_825_699_000)
+        }
+      },
+      __WAE_RELEASE_COPY_SAVE__: () => {
+        releaseFirstCopySave?.()
+        releaseFirstCopySave = null
+      },
+    })
+  }, MINIMAL_PDF_BASE64)
+
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 100, y: 120 } })
+  const annotation = page.locator('[data-annot-id]').first()
+  const annotationText = annotation.locator('.pdf-annot-text')
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Initial Save As text')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Initial Save As text')
+
+  // Simulate external disk change so Ctrl+S triggers Save As to /mock/editable-edited.pdf.
+  await page.evaluate(() => (window as unknown as { __WAE_TRIGGER_CONFLICT__: () => void }).__WAE_TRIGGER_CONFLICT__())
+  await page.keyboard.press('Control+s')
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__
+  ))).toBe(true)
+
+  // Make a follow-up edit while saveBinary is still in flight.
+  await annotation.dblclick()
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Mid-save follow-up edit')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Mid-save follow-up edit')
+
+  // Release the in-flight saveBinary and verify Save As finishes switching to the new file cleanly.
+  await page.evaluate(() => (window as unknown as { __WAE_RELEASE_COPY_SAVE__: () => void }).__WAE_RELEASE_COPY_SAVE__())
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__
+  ))).toContain('/mock/editable-edited.pdf')
+
+  await expect(page.getByTestId('shell-document-tab-bar')).toContainText('editable-edited.pdf')
+  await expect(page.locator('.pdf-annot-text')).toHaveText('Mid-save follow-up edit')
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_CURRENT_FILES__: string[] }).__WAE_CURRENT_FILES__
+  ))).toContain('/mock/editable-edited.pdf')
+
+  // Closing the newly active tab succeeds immediately without an unsaved-changes prompt,
+  // proving the dirty state was accurately cleared after persisting the mid-save edit.
+  const activeTabClose = page.getByTestId('shell-document-tab-bar')
+    .locator('[role="tab"][aria-selected="true"] button')
+    .first()
+  await activeTabClose.click()
+  await expect(page.getByTestId('shell-document-tab-bar')).not.toContainText('editable-edited.pdf')
+  expect(pageErrors).toEqual([])
+})
+
+function buildMultiPageTextPdfBase64(pageTexts: Array<string | null>): string {
+  const fontObjNum = 3
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const kidRefs: string[] = []
+  for (let i = 0; i < pageTexts.length; i += 1) {
+    const text = pageTexts[i]
+    const pageObjNum = objects.length + 1
+    kidRefs.push(`${pageObjNum} 0 R`)
+    if (text !== null) {
+      const contentObjNum = pageObjNum + 1
+      const escaped = text.replace(/[()\\]/g, '\\$&')
+      const stream = `BT /F1 18 Tf 40 320 Td (${escaped}) Tj ET\n`
+      objects.push(
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 ${fontObjNum} 0 R >> >> /Contents ${contentObjNum} 0 R >>`,
+      )
+      objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`)
+    } else {
+      objects.push(
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> >>',
+      )
+    }
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kidRefs.join(' ')}] /Count ${pageTexts.length} >>`
+
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const bytes = new TextEncoder().encode(pdf)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+test('PDF find bar searches across virtualized pages, highlights rotated quads, and detects scanned PDFs', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const fixture = buildMultiPageTextPdfBase64([
+    'Alpha needle first and NEEDLE second',
+    'Middle page without match',
+    'Another middle page without match',
+    'Fourth page without match',
+    'Fifth page with final Needle match',
+  ])
+  await installPdfDesktopMock(page, fixture)
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+
+  // Ctrl+F opens and focuses the PDF find bar without triggering native browser find.
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  // Search across all 5 pages (including off-screen page 5).
+  await findInput.fill('needle')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('1 / 3', { timeout: 15_000 })
+  const page0Highlights = page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-match]')
+  await expect(page0Highlights).toHaveCount(2)
+  await expect(page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')).toHaveCount(1)
+
+  // Step to match 2 -> match 3 (jumps to off-screen page 5 and highlights it).
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('2 / 3')
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('3 / 3')
+  await expect(page.locator('[data-page-num="5"] canvas')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')).toHaveCount(1)
+
+  // Rotate 90 degrees and verify the active highlight box remains visible inside page 5 bounds.
+  await page.getByTestId('pdf-rotate-right').click()
+  await expect(page.locator('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')).toBeVisible()
+  const rotatedBoxes = await page.evaluate(() => {
+    const pageEl = document.querySelector('[data-page-num="5"]')!.getBoundingClientRect()
+    const hlEl = document.querySelector('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')!.getBoundingClientRect()
+    return {
+      inside: hlEl.left >= pageEl.left - 1 && hlEl.right <= pageEl.right + 1
+        && hlEl.top >= pageEl.top - 1 && hlEl.bottom <= pageEl.bottom + 1,
+      width: hlEl.width,
+      height: hlEl.height,
+    }
+  })
+  expect(rotatedBoxes.inside).toBe(true)
+  expect(rotatedBoxes.width).toBeGreaterThan(2)
+  expect(rotatedBoxes.height).toBeGreaterThan(2)
+
+  // Escape dismisses the find bar and removes all highlight overlays.
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+  await expect(page.locator('[data-pdf-search-match]')).toHaveCount(0)
+})
+
+test('PDF find bar shows no-searchable-text notice on scanned image-only PDF', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const scannedFixture = buildMultiPageTextPdfBase64([null, null])
+  await installPdfDesktopMock(page, scannedFixture)
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+
+  await page.getByTestId('pdf-find-button').click()
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeFocused()
+  await findInput.fill('invoice')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('0 / 0', { timeout: 15_000 })
+  await expect(page.getByTestId('pdf-find-no-text-notice')).toBeVisible()
+})
+
+test('Ctrl+P prints all 10 virtualized PDF pages via .pdf-print-document and cleans up on afterprint', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  const totalPages = 10
+  const fixture10 = buildMultiPagePdfBase64(totalPages)
+  await installPdfDesktopMock(page, fixture10)
+  await page.goto('/')
+
+  // Wait for page 1 to render and verify off-screen page 10 is virtualized (placeholder only).
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-pdf-page-placeholder="10"]')).toBeAttached()
+  await expect(page.locator('[data-page-num="10"] canvas')).toHaveCount(0)
+
+  // Spy on URL.revokeObjectURL and mock window.print so we can inspect print media state.
+  await page.evaluate(() => {
+    const revoked: string[] = []
+    const origRevoke = URL.revokeObjectURL.bind(URL)
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url)
+      origRevoke(url)
+    }
+    const record = { called: 0, pageCountAtPrint: 0, printUrls: [] as string[] }
+    Object.assign(window, {
+      __WAE_PDF_PRINT_RECORD__: record,
+      __WAE_PDF_REVOKED_URLS__: revoked,
+    })
+    window.print = () => {
+      record.called += 1
+      const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.pdf-print-document .pdf-print-page-image'))
+      record.pageCountAtPrint = imgs.length
+      record.printUrls = imgs.map((img) => img.src)
+    }
+  })
+
+  await page.keyboard.press('Control+p')
+
+  await expect.poll(async () => {
+    return page.evaluate(
+      () => (window as unknown as { __WAE_PDF_PRINT_RECORD__?: { called: number } }).__WAE_PDF_PRINT_RECORD__?.called ?? 0,
+    )
+  }, { timeout: 30_000 }).toBe(1)
+
+  await page.emulateMedia({ media: 'print' })
+
+  const audit = await page.evaluate(() => {
+    const doc = document.querySelector<HTMLElement>('.pdf-print-document')
+    const pages = Array.from(document.querySelectorAll<HTMLElement>('.pdf-print-document .pdf-print-page'))
+    const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('.pdf-print-document .pdf-print-page-image'))
+    const root = document.querySelector<HTMLElement>('#root')
+    const record = (window as unknown as {
+      __WAE_PDF_PRINT_RECORD__?: { called: number; pageCountAtPrint: number; printUrls: string[] }
+    }).__WAE_PDF_PRINT_RECORD__
+
+    const isHidden = (el: HTMLElement | null) => {
+      if (!el) return true
+      const s = window.getComputedStyle(el)
+      return s.display === 'none' || s.visibility === 'hidden'
+    }
+
+    const lastPage = pages[pages.length - 1]
+    const lastStyle = lastPage ? window.getComputedStyle(lastPage) : null
+    return {
+      docExists: Boolean(doc),
+      docVisibility: doc ? window.getComputedStyle(doc).visibility : null,
+      docDisplay: doc ? window.getComputedStyle(doc).display : null,
+      pageCount: pages.length,
+      allPagesVisible: pages.length > 0 && pages.every((p) => window.getComputedStyle(p).visibility === 'visible'),
+      allImgsLoadedAndVisible: imgs.length > 0 && imgs.every((img) => {
+        const s = window.getComputedStyle(img)
+        return s.visibility === 'visible' && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0
+      }),
+      allPrecedingPagesBreakAfter: pages.slice(0, -1).every((p) => {
+        const s = window.getComputedStyle(p)
+        return s.breakAfter === 'page' || s.pageBreakAfter === 'always'
+      }),
+      lastPageAutoBreakAfter: Boolean(lastStyle && (lastStyle.breakAfter === 'auto' || lastStyle.pageBreakAfter === 'auto')),
+      rootHidden: isHidden(root),
+      pageCountAtPrint: record?.pageCountAtPrint ?? 0,
+      printUrlsCount: record?.printUrls.length ?? 0,
+    }
+  })
+
+  expect(audit.docExists).toBe(true)
+  expect(audit.docVisibility).toBe('visible')
+  expect(audit.docDisplay).toBe('block')
+  expect(audit.pageCount).toBe(totalPages)
+  expect(audit.pageCountAtPrint).toBe(totalPages)
+  expect(audit.printUrlsCount).toBe(totalPages)
+  expect(audit.allPagesVisible).toBe(true)
+  expect(audit.allImgsLoadedAndVisible).toBe(true)
+  expect(audit.allPrecedingPagesBreakAfter).toBe(true)
+  expect(audit.lastPageAutoBreakAfter).toBe(true)
+  expect(audit.rootHidden).toBe(true)
+
+  // Simulate closing the print dialog: afterprint must remove .pdf-print-document and revoke all temp blob URLs.
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+  await page.emulateMedia({ media: 'screen' })
+
+  await expect(page.locator('.pdf-print-document')).toHaveCount(0)
+
+  const revokeCheck = await page.evaluate(() => {
+    const record = (window as unknown as {
+      __WAE_PDF_PRINT_RECORD__?: { printUrls: string[] }
+      __WAE_PDF_REVOKED_URLS__?: string[]
+    })
+    const revokedSet = new Set(record.__WAE_PDF_REVOKED_URLS__ ?? [])
+    const printUrls = record.__WAE_PDF_PRINT_RECORD__?.printUrls ?? []
+    return {
+      total: printUrls.length,
+      allRevoked: printUrls.length > 0 && printUrls.every((url) => revokedSet.has(url)),
+    }
+  })
+
+  expect(revokeCheck.total).toBe(totalPages)
+  expect(revokeCheck.allRevoked).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+
+test('PDF print includes unsaved WAE text annotation and current rotation without saving', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  await installPdfDesktopMock(page, MINIMAL_PDF_BASE64)
+  await page.goto('/')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+
+  // Enter edit mode and add an unsaved text annotation on the blank page.
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  const editLayer = page.locator('[data-edit-page="0"]')
+  const box = await editLayer.boundingBox()
+  expect(box).not.toBeNull()
+  await page.mouse.click(box!.x + box!.width * 0.25, box!.y + box!.height * 0.25)
+
+  const editable = page.locator('[data-annot-id] [contenteditable="true"]').first()
+  await expect(editable).toBeVisible({ timeout: 10_000 })
+  await editable.type('Unsaved Print Note')
+
+  // Rotate 90° clockwise (300x400 portrait becomes 400x300 landscape) without saving.
+  await page.locator('[data-testid="pdf-rotate-right"]').click()
+
+  await page.evaluate(() => {
+    const record = { called: 0 }
+    Object.assign(window, { __WAE_PDF_PRINT_ANNOT_RECORD__: record })
+    window.print = () => {
+      record.called += 1
+    }
+  })
+
+  await page.emulateMedia({ media: 'print' })
+  await page.keyboard.press('Control+p')
+
+  await expect.poll(async () => {
+    return page.evaluate(
+      () => (window as unknown as { __WAE_PDF_PRINT_ANNOT_RECORD__?: { called: number } }).__WAE_PDF_PRINT_ANNOT_RECORD__?.called ?? 0,
+    )
+  }, { timeout: 30_000 }).toBe(1)
+
+  const bitmapAudit = await page.evaluate(() => {
+    const img = document.querySelector<HTMLImageElement>('.pdf-print-document .pdf-print-page-image')
+    if (!img || !img.complete || img.naturalWidth === 0) return null
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth
+    canvas.height = img.naturalHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(img, 0, 0)
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+    let nonWhitePixels = 0
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i]! < 245 || data[i + 1]! < 245 || data[i + 2]! < 245) {
+        nonWhitePixels += 1
+      }
+    }
+    return {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      nonWhitePixels,
+      saveCount: (window as unknown as { __WAE_PDF_SAVE_COUNT__?: number }).__WAE_PDF_SAVE_COUNT__ ?? 0,
+    }
+  })
+
+  expect(bitmapAudit).not.toBeNull()
+  expect(bitmapAudit!.saveCount).toBe(0)
+  // Portrait 300x400 rotated 90° => landscape width > height.
+  expect(bitmapAudit!.width).toBeGreaterThan(bitmapAudit!.height)
+  // Unsaved WAE text annotation rendered dark pixels onto the blank white page.
+  expect(bitmapAudit!.nonWhitePixels).toBeGreaterThan(50)
+
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+  await page.emulateMedia({ media: 'screen' })
+  await expect(page.locator('.pdf-print-document')).toHaveCount(0)
+  expect(pageErrors).toEqual([])
 })
 
 /** Builds a 1-page PDF containing an embedded 2x2 RGB XObject image so MuPDF extracts it as a page image. */
@@ -1810,7 +3405,7 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto('/?session=pdf')
 
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 1. Open collapsible page organizer sidebar and verify thumbnails render
   await page.getByTestId('pdf-toggle-organizer').click()
@@ -1854,20 +3449,15 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
   expect(exportCalls[2]?.head.slice(0, 4)).toEqual([0x89, 0x50, 0x4e, 0x47]) // PNG \x89PNG
   expect(exportCalls[3]?.head.slice(0, 4)).toEqual([0x50, 0x4b, 0x03, 0x04]) // ZIP PK\x03\x04
 
-  // 6. Organizer mutations: select page 1, insert blank page, rotate selected page, capture verification screenshot, then delete & save
+  // 6. Organizer mutations: select page 1, insert blank page, persistently rotate selected page, then delete & save
   await page.getByTestId('pdf-organizer-page-1').click()
   await page.getByTestId('pdf-organizer-insert-blank').click()
   await expect(page.getByTestId('pdf-organizer-page-3')).toBeVisible({ timeout: 15_000 })
   await page.getByTestId('pdf-organizer-rotate').click()
-  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 15_000 })
   await expect(page.getByTestId('pdf-organizer-page-1').locator('img')).toBeVisible({ timeout: 15_000 })
   await expect(page.getByTestId('pdf-organizer-page-2').locator('img')).toBeVisible({ timeout: 15_000 })
   await expect(page.getByTestId('pdf-organizer-page-3').locator('img')).toBeVisible({ timeout: 15_000 })
-  // Wait briefly for the rotated render to settle cleanly before capturing the screenshot
-  await page.waitForTimeout(300)
-
-  // Capture screenshot for PR visual verification
-  await page.screenshot({ path: '/tmp/pdf-organizer-toolbar.png' })
 
   await page.getByTestId('pdf-organizer-delete').click()
   await expect(page.getByTestId('pdf-organizer-page-3')).not.toBeVisible({ timeout: 15_000 })

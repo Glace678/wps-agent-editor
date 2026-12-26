@@ -1,15 +1,224 @@
 use crate::providers::store::{ProviderDefinition, ProviderProtocol};
-use std::{collections::HashMap, sync::OnceLock};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+
+/// Default monotonic TTL for the in-memory merged remote provider catalog.
+pub const REMOTE_CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
 
 struct BuiltinCatalog {
     sorted: Vec<ProviderDefinition>,
     by_id: HashMap<String, usize>,
 }
 
+struct CachedCatalogSnapshot {
+    sorted: Vec<ProviderDefinition>,
+    by_id: HashMap<String, usize>,
+    expires_at: Instant,
+}
+
+impl CachedCatalogSnapshot {
+    fn new(sorted: Vec<ProviderDefinition>, expires_at: Instant) -> Self {
+        let by_id = sorted
+            .iter()
+            .enumerate()
+            .map(|(index, provider)| (provider.id.clone(), index))
+            .collect();
+        Self {
+            sorted,
+            by_id,
+            expires_at,
+        }
+    }
+
+    fn is_fresh(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
+}
+
+struct SingleflightGuard<'a> {
+    refresh_state: &'a Mutex<Option<Arc<Notify>>>,
+    notify: Arc<Notify>,
+    completed: bool,
+}
+
+impl SingleflightGuard<'_> {
+    fn clear_and_notify(&mut self) {
+        let mut in_flight = self.refresh_state.lock();
+        if in_flight
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
+        {
+            *in_flight = None;
+        }
+        drop(in_flight);
+        self.notify.notify_waiters();
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+        self.clear_and_notify();
+    }
+}
+
+impl Drop for SingleflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.clear_and_notify();
+        }
+    }
+}
+
+/// Shared in-memory catalog cache with a monotonic TTL and singleflight refresh
+/// coordination. Keeps the last valid merged remote catalog snapshot across
+/// reloads and failed refreshes, falling back to `BUILTIN_CATALOG` only when
+/// no valid remote snapshot has been cached yet.
+pub struct CatalogCache {
+    ttl: Duration,
+    snapshot: RwLock<Option<CachedCatalogSnapshot>>,
+    refresh_state: Mutex<Option<Arc<Notify>>>,
+}
+
+impl CatalogCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            snapshot: RwLock::new(None),
+            refresh_state: Mutex::new(None),
+        }
+    }
+
+    /// Returns the cached merged catalog only when it is still within its TTL.
+    pub fn fresh_providers(&self) -> Option<Vec<ProviderDefinition>> {
+        let now = Instant::now();
+        let guard = self.snapshot.read();
+        guard
+            .as_ref()
+            .filter(|snapshot| snapshot.is_fresh(now))
+            .map(|snapshot| snapshot.sorted.clone())
+    }
+
+    /// Returns the last valid cached merged catalog regardless of TTL expiry.
+    pub fn cached_providers(&self) -> Option<Vec<ProviderDefinition>> {
+        self.snapshot
+            .read()
+            .as_ref()
+            .map(|snapshot| snapshot.sorted.clone())
+    }
+
+    /// Returns the last valid cached merged catalog, or `BUILTIN_CATALOG` if
+    /// no valid remote snapshot exists yet.
+    pub fn providers_or_builtin(&self) -> Vec<ProviderDefinition> {
+        self.cached_providers().unwrap_or_else(builtin_providers)
+    }
+
+    /// O(1) lookup of a provider in the cached merged catalog.
+    pub fn cached_provider(&self, id: &str) -> Option<ProviderDefinition> {
+        let guard = self.snapshot.read();
+        let snapshot = guard.as_ref()?;
+        snapshot
+            .by_id
+            .get(id)
+            .and_then(|index| snapshot.sorted.get(*index))
+            .cloned()
+    }
+
+    /// Resolves a provider from the cached merged catalog first, falling back
+    /// to `BUILTIN_CATALOG`.
+    pub fn provider(&self, id: &str) -> Option<ProviderDefinition> {
+        self.cached_provider(id)
+            .or_else(|| builtin_provider(id).cloned())
+    }
+
+    /// Stores a non-empty merged catalog snapshot with a fresh monotonic TTL.
+    pub fn store(&self, providers: Vec<ProviderDefinition>) {
+        if providers.is_empty() {
+            return;
+        }
+        let expires_at = Instant::now() + self.ttl;
+        *self.snapshot.write() = Some(CachedCatalogSnapshot::new(providers, expires_at));
+    }
+
+    /// Refreshes the catalog using `fetch_and_merge` when the cache is cold or
+    /// expired, coalescing concurrent callers into a single in-flight request.
+    /// When the refresh fails or returns empty, any prior valid snapshot is
+    /// preserved; `BUILTIN_CATALOG` is used only when no snapshot exists yet.
+    pub async fn refresh_with<F, Fut>(&self, fetch_and_merge: F) -> Vec<ProviderDefinition>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Vec<ProviderDefinition>>>,
+    {
+        if let Some(fresh) = self.fresh_providers() {
+            return fresh;
+        }
+
+        enum RefreshRole<'a> {
+            Fresh(Vec<ProviderDefinition>),
+            Follower(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+            Leader(SingleflightGuard<'a>),
+        }
+
+        let role = {
+            let mut in_flight = self.refresh_state.lock();
+            if let Some(fresh) = self.fresh_providers() {
+                RefreshRole::Fresh(fresh)
+            } else if let Some(notify) = in_flight.as_ref() {
+                let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+                // Register with `Notify` while still holding `refresh_state`
+                // so the leader cannot finish and broadcast before we listen.
+                notified.as_mut().enable();
+                RefreshRole::Follower(notified)
+            } else {
+                let notify = Arc::new(Notify::new());
+                *in_flight = Some(Arc::clone(&notify));
+                RefreshRole::Leader(SingleflightGuard {
+                    refresh_state: &self.refresh_state,
+                    notify,
+                    completed: false,
+                })
+            }
+        };
+
+        match role {
+            RefreshRole::Fresh(fresh) => fresh,
+            RefreshRole::Follower(notified) => {
+                notified.await;
+                self.providers_or_builtin()
+            }
+            RefreshRole::Leader(guard) => {
+                if let Some(merged) = fetch_and_merge().await {
+                    if !merged.is_empty() {
+                        self.store(merged);
+                    }
+                }
+                guard.complete();
+                self.providers_or_builtin()
+            }
+        }
+    }
+}
+
 static BUILTIN_CATALOG: OnceLock<BuiltinCatalog> = OnceLock::new();
+static REMOTE_CATALOG_CACHE: OnceLock<CatalogCache> = OnceLock::new();
 
 fn catalog() -> &'static BuiltinCatalog {
     BUILTIN_CATALOG.get_or_init(build_builtin_catalog)
+}
+
+/// Process-wide shared in-memory catalog cache with default 15-minute TTL.
+pub fn remote_catalog_cache() -> &'static CatalogCache {
+    REMOTE_CATALOG_CACHE.get_or_init(|| CatalogCache::new(REMOTE_CATALOG_TTL))
+}
+
+/// O(1) lookup of a provider in the cached merged catalog, falling back to
+/// `BUILTIN_CATALOG`.
+pub fn catalog_provider(id: &str) -> Option<ProviderDefinition> {
+    remote_catalog_cache().provider(id)
 }
 
 /// Returns a cloned snapshot of all built-in catalog providers, parsed once
@@ -273,5 +482,124 @@ mod tests {
             "https://${DATABRICKS_HOST}/ai-gateway/mlflow/v1"
         ));
         assert!(!has_unresolved_url_template("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn cache_lookup_prefers_cached_snapshot_and_falls_back_to_builtins() {
+        let cache = CatalogCache::new(REMOTE_CATALOG_TTL);
+        assert!(cache.cached_provider("remote-acme-ai").is_none());
+        assert_eq!(
+            cache.provider("openai").map(|p| p.id),
+            Some("openai".to_owned())
+        );
+
+        let mut merged = builtin_providers();
+        merged.push(builtin(
+            "remote-acme-ai",
+            "Acme AI",
+            "https://api.acme-ai.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        ));
+        cache.store(merged);
+
+        let remote = cache
+            .provider("remote-acme-ai")
+            .expect("cached remote-only provider must resolve");
+        assert_eq!(remote.api, "https://api.acme-ai.example/v1");
+        assert!(cache.fresh_providers().is_some());
+    }
+
+    #[tokio::test]
+    async fn cache_preserves_last_valid_snapshot_when_refresh_fails_and_after_ttl() {
+        let cache = CatalogCache::new(Duration::ZERO);
+        let mut merged = builtin_providers();
+        merged.push(builtin(
+            "remote-acme-ai",
+            "Acme AI",
+            "https://api.acme-ai.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        ));
+        cache.store(merged);
+
+        assert!(cache.fresh_providers().is_none());
+        assert!(cache.provider("remote-acme-ai").is_some());
+
+        let after_failure = cache.refresh_with(|| async { None }).await;
+        assert!(after_failure.iter().any(|p| p.id == "remote-acme-ai"));
+        assert!(cache.provider("remote-acme-ai").is_some());
+    }
+
+    #[tokio::test]
+    async fn cache_singleflight_coalesces_concurrent_refreshes_and_recovers_on_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(CatalogCache::new(REMOTE_CATALOG_TTL));
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(8);
+
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let fetch_count = Arc::clone(&fetch_count);
+            handles.push(tokio::spawn(async move {
+                cache
+                    .refresh_with(|| async move {
+                        fetch_count.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let mut merged = builtin_providers();
+                        merged.push(builtin(
+                            "remote-acme-ai",
+                            "Acme AI",
+                            "https://api.acme-ai.example/v1",
+                            ProviderProtocol::OpenaiCompatible,
+                            false,
+                        ));
+                        Some(merged)
+                    })
+                    .await
+            }));
+        }
+
+        for handle in handles {
+            let list = handle.await.expect("task completed");
+            assert!(list.iter().any(|p| p.id == "remote-acme-ai"));
+        }
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+        // Verify cancelling an in-flight leader unconditionally clears `refresh_state`.
+        let cancel_cache = Arc::new(CatalogCache::new(REMOTE_CATALOG_TTL));
+        let started = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&started);
+        let leader_cache = Arc::clone(&cancel_cache);
+        let leader = tokio::spawn(async move {
+            leader_cache
+                .refresh_with(|| async move {
+                    started_clone.notify_one();
+                    std::future::pending::<Option<Vec<ProviderDefinition>>>().await
+                })
+                .await
+        });
+        started.notified().await;
+        leader.abort();
+        let _ = leader.await;
+
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(1),
+            cancel_cache.refresh_with(|| async {
+                let mut merged = builtin_providers();
+                merged.push(builtin(
+                    "remote-recovered",
+                    "Recovered",
+                    "https://api.recovered.example/v1",
+                    ProviderProtocol::OpenaiCompatible,
+                    false,
+                ));
+                Some(merged)
+            }),
+        )
+        .await
+        .expect("subsequent refresh must not hang after leader cancellation");
+        assert!(recovered.iter().any(|p| p.id == "remote-recovered"));
     }
 }

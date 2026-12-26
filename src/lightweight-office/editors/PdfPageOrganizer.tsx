@@ -37,6 +37,7 @@ interface PdfPageOrganizerProps {
 }
 
 const THUMBNAIL_WIDTH = 160
+const EAGER_THUMBNAIL_CAP = 24
 
 export function PdfPageOrganizer({
   pages,
@@ -59,6 +60,9 @@ export function PdfPageOrganizer({
   const { t } = useTranslation()
   const [thumbnails, setThumbnails] = useState<Map<number, string>>(() => new Map())
   const thumbnailsRef = useRef<Map<number, string>>(new Map())
+  const listRef = useRef<HTMLDivElement>(null)
+  const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
+  const [visibleIndices, setVisibleIndices] = useState<number[]>([])
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
 
@@ -70,26 +74,90 @@ export function PdfPageOrganizer({
     setThumbnails(new Map())
   }, [])
 
+  // Clear thumbnails whenever the document page structure, rotation, or version changes.
+  useEffect(() => {
+    clearThumbnails()
+  }, [clearThumbnails, pages, rotation, thumbnailVersion])
+
+  // Observe organizer cards so large 500-page PDFs only rasterize thumbnails near the sidebar viewport.
+  useEffect(() => {
+    if (pages.length === 0) {
+      setVisibleIndices([])
+      return
+    }
+    if (pages.length <= EAGER_THUMBNAIL_CAP || typeof IntersectionObserver === 'undefined') {
+      setVisibleIndices(pages.map((_, idx) => idx))
+      return
+    }
+    const root = listRef.current
+    const visibleSet = new Set<number>()
+    const initialCount = Math.min(pages.length, 12)
+    for (let i = 0; i < initialCount; i += 1) visibleSet.add(i)
+    setVisibleIndices([...visibleSet].sort((a, b) => a - b))
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let changed = false
+        for (const entry of entries) {
+          const raw = (entry.target as HTMLElement).dataset.organizerPageIndex
+          const idx = raw !== undefined ? Number.parseInt(raw, 10) : Number.NaN
+          if (!Number.isInteger(idx)) continue
+          if (entry.isIntersecting) {
+            if (!visibleSet.has(idx)) {
+              visibleSet.add(idx)
+              changed = true
+            }
+          } else if (visibleSet.has(idx)) {
+            visibleSet.delete(idx)
+            changed = true
+          }
+        }
+        if (changed) {
+          setVisibleIndices([...visibleSet].sort((a, b) => a - b))
+        }
+      },
+      { root, rootMargin: '200px 0px', threshold: 0.01 },
+    )
+    for (const el of cardRefs.current.values()) {
+      observer.observe(el)
+    }
+    return () => observer.disconnect()
+  }, [pages])
+
+  // Sequentially rasterize visible thumbnails not yet in cache using PNG format + baked WAE annotations.
   useEffect(() => {
     const client = clientRef.current
-    clearThumbnails()
-    if (!client || pages.length === 0) return
+    if (!client || pages.length === 0 || visibleIndices.length === 0) return
     let cancelled = false
 
-    const renderAll = async () => {
-      for (const page of pages) {
+    const renderVisible = async () => {
+      for (const pageIndex of visibleIndices) {
+        if (cancelled || clientRef.current !== client) return
+        if (pageIndex < 0 || pageIndex >= pages.length) continue
+        if (thumbnailsRef.current.has(pageIndex)) continue
         let attempts = 0
         while (attempts < 4) {
           if (cancelled || clientRef.current !== client) return
           attempts += 1
           try {
-            const result = await client.render(page.index, THUMBNAIL_WIDTH, rotation, { priority: 'low' })
-            if (cancelled || clientRef.current !== client) return
+            const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
+              priority: 'low',
+              includeWaeAnnotations: true,
+              format: 'png',
+            })
+            if (cancelled || clientRef.current !== client) {
+              result.bitmap?.close()
+              return
+            }
+            if (!result.png) {
+              result.bitmap?.close()
+              break
+            }
             const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-            const prev = thumbnailsRef.current.get(page.index)
+            const prev = thumbnailsRef.current.get(pageIndex)
             if (prev) scheduleBlobUrlRevoke(prev)
             const next = new Map(thumbnailsRef.current)
-            next.set(page.index, url)
+            next.set(pageIndex, url)
             thumbnailsRef.current = next
             setThumbnails(next)
             break
@@ -107,11 +175,11 @@ export function PdfPageOrganizer({
       }
     }
 
-    void renderAll()
+    void renderVisible()
     return () => {
       cancelled = true
     }
-  }, [clearThumbnails, clientRef, pages, rotation, thumbnailVersion])
+  }, [clientRef, pages, rotation, thumbnailVersion, visibleIndices])
 
   useEffect(() => () => {
     for (const url of thumbnailsRef.current.values()) {
@@ -165,6 +233,7 @@ export function PdfPageOrganizer({
   return (
     <aside
       data-testid="pdf-page-organizer"
+      data-pdf-print-hide="true"
       aria-label={t('pdfViewer.toolbarOrganizer')}
       className="flex w-56 shrink-0 flex-col border-r border-black/10 bg-background dark:border-white/10"
     >
@@ -232,7 +301,7 @@ export function PdfPageOrganizer({
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
+      <div ref={listRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
         {pages.map((page, index) => {
           const isCurrent = currentPage === index + 1
           const isSelected = selectedSet.has(index)
@@ -242,6 +311,11 @@ export function PdfPageOrganizer({
           return (
             <div
               key={`thumb-${index}-${pages.length}`}
+              ref={(el) => {
+                if (el) cardRefs.current.set(index, el)
+                else cardRefs.current.delete(index)
+              }}
+              data-organizer-page-index={index}
               data-testid={`pdf-organizer-page-${index + 1}`}
               data-selected={isSelected ? 'true' : 'false'}
               draggable={canEdit && !busy}

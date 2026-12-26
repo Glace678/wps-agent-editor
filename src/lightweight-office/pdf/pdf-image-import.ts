@@ -14,17 +14,22 @@ interface ImageTarget {
 async function transcodeWebpToPng(data: ArrayBuffer): Promise<ArrayBuffer> {
   if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return data
   const bitmap = await createImageBitmap(new Blob([data], { type: 'image/webp' }))
+  let canvas: HTMLCanvasElement | null = null
   try {
-    const canvas = document.createElement('canvas')
+    canvas = document.createElement('canvas')
     canvas.width = bitmap.width
     canvas.height = bitmap.height
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Could not convert the WebP image to PNG')
     ctx.drawImage(bitmap, 0, 0)
-    const pngBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const pngBlob = await new Promise<Blob | null>((resolve) => canvas!.toBlob(resolve, 'image/png'))
     if (!pngBlob) throw new Error('Could not encode the WebP image as PNG')
     return await pngBlob.arrayBuffer()
   } finally {
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
     bitmap.close()
   }
 }
@@ -74,16 +79,21 @@ export async function preparePdfImageBytes(
 export async function preparePdfImage(file: File, language: LanguageCode, target: ImageTarget, isCurrent: () => boolean) {
   const prepared = await preparePdfImageBytes(file, language, isCurrent)
   if (!prepared) return null
+  const swapped = target.rotation === 90 || target.rotation === 270
+  const canonicalWidth = Math.max(swapped ? target.height : target.width, 1)
+  const canonicalHeight = Math.max(swapped ? target.width : target.height, 1)
   const aspect = prepared.height / prepared.width
-  let width = Math.min(0.6, Math.max(0.08, prepared.width / target.width))
-  let height = width * target.width * aspect / target.height
-  if (height > 0.8) {
-    height = 0.8
-    width = Math.min(0.6, Math.max(0.04, height * target.height / (aspect * target.width)))
-  } else if (height < 0.04) {
-    height = 0.04
+  let boxW = Math.min(0.6, Math.max(0.08, prepared.width / canonicalWidth))
+  let boxH = boxW * canonicalWidth * aspect / canonicalHeight
+  if (boxH > 0.8) {
+    boxH = 0.8
+    boxW = Math.min(0.6, Math.max(0.04, boxH * canonicalHeight / (aspect * canonicalWidth)))
+  } else if (boxH < 0.04) {
+    boxH = 0.04
   }
-  const viewRect = normalizePdfRect({ x: (1 - width) / 2, y: 0.06, width, height })
+  const viewWidth = swapped ? boxH : boxW
+  const viewHeight = swapped ? boxW : boxH
+  const viewRect = normalizePdfRect({ x: (1 - viewWidth) / 2, y: 0.06, width: viewWidth, height: viewHeight })
   const record: PdfImageAnnotationRecord = {
     id: crypto.randomUUID(), type: 'image', pageIndex: target.pageIndex, mimeType: prepared.mimeType,
     rect: pdfViewToCanonicalRect(viewRect, target.rotation),

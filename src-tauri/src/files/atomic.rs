@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -65,16 +65,57 @@ pub(crate) fn write_atomic_from_reader<R: Read>(
     })
 }
 
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_destination_not_symlink(path: &Path) -> AppResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_symlink_or_reparse(&metadata) => Err(app_error(
+            codes::ACCESS_DENIED,
+            format!(
+                "Refusing to write through symbolic link destination {}",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Err(app_error(
+            codes::ACCESS_DENIED,
+            format!("Cannot inspect destination {}: {error}", path.display()),
+        )),
+        Err(error) => Err(app_error(
+            codes::IO_ERROR,
+            format!("Failed to inspect destination {}: {error}", path.display()),
+        )),
+    }
+}
+
 fn write_atomic_with<T, F>(path: &Path, write_fn: F) -> AppResult<Option<T>>
 where
     F: FnOnce(&mut fs::File) -> AppResult<Option<T>>,
 {
+    ensure_destination_not_symlink(path)?;
     let parent = path.parent().ok_or_else(|| {
         app_error(
             codes::INVALID_PATH,
             "The destination has no parent directory",
         )
     })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| app_error(codes::INVALID_PATH, "The destination has no file name"))?;
     fs::create_dir_all(parent).map_err(|error| {
         app_error(
             codes::IO_ERROR,
@@ -87,12 +128,27 @@ where
             format!("Failed to resolve {}: {error}", parent.display()),
         )
     })?;
+    let destination = parent_before.join(file_name);
+    ensure_destination_not_symlink(&destination)?;
 
     // Keep the temporary basename independent of the destination's length so a
     // perfectly valid near-NAME_MAX document can still be saved.
     let temporary_path = parent_before.join(format!(".wae.{}.tmp", Uuid::new_v4()));
     #[cfg(any(unix, windows))]
-    let preserved = PreservedSecurity::capture(path);
+    let preserved = PreservedSecurity::capture(&destination);
+    #[cfg(unix)]
+    if preserved
+        .as_ref()
+        .is_some_and(|security| security.0.readonly())
+    {
+        return Err(app_error(
+            codes::ACCESS_DENIED,
+            format!(
+                "The destination file {} is read-only",
+                destination.display()
+            ),
+        ));
+    }
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -174,13 +230,14 @@ where
                 "The destination directory changed while the file was being written",
             ));
         }
-        match replace_file(&temporary.path, path) {
+        ensure_destination_not_symlink(&destination)?;
+        match replace_file(&temporary.path, &destination) {
             Ok(()) => break,
             Err(error) => {
                 let Some(delay) = retry_delay(attempt, &error) else {
                     return Err(app_error(
                         codes::IO_ERROR,
-                        format!("Failed to replace {}: {error}", path.display()),
+                        format!("Failed to replace {}: {error}", destination.display()),
                     ));
                 };
                 std::thread::sleep(delay);
@@ -192,7 +249,7 @@ where
     #[cfg(windows)]
     if let Some(preserved) = preserved {
         if !applied_before_replace {
-            preserved.restore(path);
+            preserved.restore(&destination);
         }
     }
     #[cfg(not(windows))]
@@ -490,6 +547,122 @@ mod tests {
         write_atomic(&target, b"first").unwrap();
         write_atomic(&target, b"second").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
+    }
+
+    #[cfg(unix)]
+    fn assert_no_temp_files(dir: &std::path::Path) {
+        let leaked: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".wae.") && name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "expected zero leaked .wae.*.tmp files in {}, found {leaked:?}",
+            dir.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_destination_without_following_or_leaking_temp_files() {
+        use crate::error::codes;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_dir = temp.path().join("real");
+        let link_dir = temp.path().join("links");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::create_dir(&link_dir).unwrap();
+
+        let target = real_dir.join("document.txt");
+        std::fs::write(&target, b"original").unwrap();
+
+        let link = link_dir.join("alias.txt");
+        symlink(&target, &link).unwrap();
+
+        let error = write_atomic(&link, b"should not escape via symlink").unwrap_err();
+        assert_eq!(error.code, codes::ACCESS_DENIED);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink entry must remain untouched"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_no_temp_files(&real_dir);
+        assert_no_temp_files(&link_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_without_leaking_temp_files() {
+        use crate::error::codes;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing_target = temp.path().join("missing.txt");
+        let dangling_link = temp.path().join("dangling.txt");
+        symlink(&missing_target, &dangling_link).unwrap();
+
+        let error = write_atomic(&dangling_link, b"should fail").unwrap_err();
+        assert_eq!(error.code, codes::ACCESS_DENIED);
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink must remain untouched"
+        );
+        assert!(
+            !missing_target.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert_no_temp_files(temp.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_readonly_target_without_leaking_temp_files() {
+        use crate::error::codes;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("readonly.txt");
+        std::fs::write(&target, b"protected").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let error = write_atomic(&target, b"overwritten").unwrap_err();
+        assert_eq!(error.code, codes::ACCESS_DENIED);
+        assert_eq!(std::fs::read(&target).unwrap(), b"protected");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_no_temp_files(temp.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_symlinked_parent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_dir = temp.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let link_dir = temp.path().join("link-dir");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let destination_via_link = link_dir.join("note.txt");
+        write_atomic(&destination_via_link, b"via canonical parent").unwrap();
+
+        assert_eq!(
+            std::fs::read(real_dir.join("note.txt")).unwrap(),
+            b"via canonical parent"
+        );
+        assert_no_temp_files(&real_dir);
     }
 
     #[cfg(windows)]

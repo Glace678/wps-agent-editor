@@ -15,14 +15,29 @@ export interface SessionCacheMetrics {
   tone: SessionCacheTone
 }
 
-export function summarizeSessionCacheKey(messages: readonly ChatMessage[] | undefined): string {
+export interface SessionCacheScope {
+  providerId?: string
+  model?: string
+}
+
+export function summarizeSessionCacheKey(
+  messages: readonly ChatMessage[] | undefined,
+  scope?: SessionCacheScope,
+): string {
   if (!messages || messages.length === 0) return ''
+  const scopeProviderId = scope?.providerId
+  const scopeModel = scope?.model
+  const hasScope = Boolean(scopeProviderId || scopeModel)
   let read = 0
   let write = 0
   let miss = 0
   let requests = 0
   for (const msg of messages) {
     if (msg.role !== 'assistant' || !msg.cacheUsage?.measured) continue
+    if (hasScope) {
+      if (scopeProviderId && msg.providerId !== scopeProviderId) continue
+      if (scopeModel && msg.model !== scopeModel) continue
+    }
     read += msg.cacheUsage.cacheReadTokens
     write += msg.cacheUsage.cacheWriteTokens
     miss += msg.cacheUsage.cacheMissTokens
