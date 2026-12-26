@@ -249,8 +249,10 @@ impl AccessRegistry {
         // under a single write lock so repeated directory listings return stable
         // grant ids instead of minting unbounded UUIDs.
         let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
         self.insert_unlocked(
             &mut state,
+            now,
             owner,
             canonical,
             parent.writable,
@@ -277,13 +279,31 @@ impl AccessRegistry {
                 "The grant does not match the requested path",
             ));
         }
-        self.insert(
+        let derived_source = if grant.source == GrantSource::Attachment {
+            GrantSource::Attachment
+        } else {
+            source
+        };
+        let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
+        let source_deadline = source_expiry(source).and_then(|duration| now.checked_add(duration));
+        let expires_at = match (grant.expires_at, source_deadline) {
+            (Some(parent_deadline), Some(target_deadline)) => {
+                Some(parent_deadline.min(target_deadline))
+            }
+            (Some(parent_deadline), None) => Some(parent_deadline),
+            (None, Some(target_deadline)) => Some(target_deadline),
+            (None, None) => None,
+        };
+        self.insert_unlocked(
+            &mut state,
+            now,
             target_owner,
             grant.path,
             grant.writable,
             grant.is_directory,
-            source,
-            source_expiry(source),
+            derived_source,
+            expires_at,
         )
     }
 
@@ -528,14 +548,17 @@ impl AccessRegistry {
         expires_after: Option<Duration>,
     ) -> AppResult<GrantedPath> {
         let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
+        let expires_at = expires_after.and_then(|duration| now.checked_add(duration));
         self.insert_unlocked(
             &mut state,
+            now,
             owner,
             path,
             writable,
             is_directory,
             source,
-            expires_after,
+            expires_at,
         )
     }
 
@@ -547,15 +570,15 @@ impl AccessRegistry {
     fn insert_unlocked(
         &self,
         state: &mut AccessRegistryState,
+        now: Instant,
         owner: &str,
         path: PathBuf,
         writable: bool,
         is_directory: bool,
         source: GrantSource,
-        expires_after: Option<Duration>,
+        expires_at: Option<Instant>,
     ) -> AppResult<GrantedPath> {
         validate_owner(owner)?;
-        let now = Instant::now();
         state.sweep_expired(now);
 
         let canonical_key = path_key(&path);
@@ -571,9 +594,7 @@ impl AccessRegistry {
             if let Some(existing) = state.grants.get_mut(&existing_id) {
                 let expired = existing.expires_at.is_some_and(|deadline| now >= deadline);
                 if !expired {
-                    if let Some(new_deadline) =
-                        expires_after.and_then(|duration| now.checked_add(duration))
-                    {
+                    if let Some(new_deadline) = expires_at {
                         if existing
                             .expires_at
                             .is_some_and(|current| new_deadline > current)
@@ -596,7 +617,6 @@ impl AccessRegistry {
         state.enforce_budget(owner, source);
 
         let id = Uuid::new_v4().to_string();
-        let expires_at = expires_after.and_then(|duration| now.checked_add(duration));
         let path_out = path_string(&path)?;
         state.grants.insert(
             id.clone(),
@@ -935,6 +955,154 @@ mod tests {
                 Some(false)
             )
             .is_ok());
+    }
+
+    #[test]
+    fn derived_attachment_grant_preserves_attachment_source() {
+        let temp = temp_dir();
+        let file = temp.path().join("chat-attachment.txt");
+        std::fs::write(&file, b"attachment").unwrap();
+        let access = AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let derived = access
+            .derive_for_owner(
+                "main",
+                "document-1",
+                &attachment.path,
+                &attachment.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap();
+
+        let (_, writable, source) = access
+            .resolve_with_source(
+                "document-1",
+                &derived.path,
+                &derived.grant_id,
+                false,
+                Some(false),
+            )
+            .unwrap();
+        assert!(!writable);
+        assert_eq!(source, GrantSource::Attachment);
+    }
+
+    #[test]
+    fn derived_grant_clamps_ttl_to_parent_deadline() {
+        let temp = temp_dir();
+        let file = temp.path().join("temp-doc.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = AccessRegistry::default();
+
+        let startup = access
+            .grant_existing("main", &file, false, GrantSource::Startup)
+            .unwrap();
+        let startup_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&startup.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("startup grant must have a finite deadline");
+
+        let derived_session = access
+            .derive_for_owner(
+                "main",
+                "document-session",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::Session,
+            )
+            .unwrap();
+        let session_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_session.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived grant must preserve parent TTL when target source has no expiry");
+        assert!(session_deadline <= startup_deadline);
+
+        let derived_current = access
+            .derive_for_owner(
+                "main",
+                "document-current",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let current_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_current.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived CurrentDocument grant must preserve parent TTL");
+        assert!(current_deadline <= startup_deadline);
+
+        // Deriving a shorter-lived grant into a longer-lived source must not extend its TTL.
+        let derived_longer = access
+            .derive_for_owner(
+                "main",
+                "document-longer",
+                &startup.path,
+                &startup.grant_id,
+                GrantSource::SaveDialog,
+            )
+            .unwrap();
+        let longer_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_longer.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived grant must keep a deadline");
+        assert!(longer_deadline <= startup_deadline);
+
+        // Deriving a longer-lived SaveDialog grant into a shorter Startup source clamps to Startup.
+        let save_target = temp.path().join("saved-doc.txt");
+        std::fs::write(&save_target, b"saved").unwrap();
+        let save_dialog = access.grant_save_target("main", &save_target).unwrap();
+        let save_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&save_dialog.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("save dialog grant must have a finite deadline");
+        let derived_shorter = access
+            .derive_for_owner(
+                "main",
+                "document-shorter",
+                &save_dialog.path,
+                &save_dialog.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap();
+        let shorter_deadline = access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&derived_shorter.grant_id)
+            .unwrap()
+            .expires_at
+            .expect("derived startup grant must have a finite deadline");
+        assert!(shorter_deadline < save_deadline);
     }
 
     #[test]

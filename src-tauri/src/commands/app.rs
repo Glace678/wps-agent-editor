@@ -256,6 +256,32 @@ pub fn app_close_confirmed(
     Ok(success())
 }
 
+fn derive_window_startup_grant(
+    access: &crate::files::access::AccessRegistry,
+    source_owner: &str,
+    target_owner: &str,
+    path: &str,
+    grant_id: Option<&str>,
+) -> AppResult<GrantedPath> {
+    ensure_file_can_be_opened(std::path::Path::new(path))?;
+    let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+    let (_, _, source) =
+        access.resolve_with_source(source_owner, path, grant_id, false, Some(false))?;
+    if source == GrantSource::Attachment {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Read-only attachment grants cannot be opened in a new document window",
+        ));
+    }
+    access.derive_for_owner(
+        source_owner,
+        target_owner,
+        path,
+        grant_id,
+        GrantSource::Startup,
+    )
+}
+
 #[tauri::command]
 pub fn app_window_new(
     app: tauri::AppHandle,
@@ -266,14 +292,12 @@ pub fn app_window_new(
 ) -> AppResult<SuccessResult> {
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
-        ensure_file_can_be_opened(std::path::Path::new(&path))?;
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let child_grant = state.files.access.derive_for_owner(
+        let child_grant = derive_window_startup_grant(
+            &state.files.access,
             window.label(),
             &label,
             &path,
-            &grant_id,
-            GrantSource::Startup,
+            grant_id.as_deref(),
         )?;
         state.enqueue_startup_file(&label, child_grant);
     }
@@ -940,5 +964,71 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn window_new_rejects_readonly_attachment_grant_and_allows_editable_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = crate::files::access::AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let error = derive_window_startup_grant(
+            &access,
+            "main",
+            "document-attachment",
+            &attachment.path,
+            Some(&attachment.grant_id),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ACCESS_DENIED);
+
+        let home = access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        let child = access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        let allowed_grants = [
+            access
+                .grant_existing("main", &file, true, GrantSource::Dialog)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap(),
+            child,
+            access
+                .grant_existing("main", &file, true, GrantSource::Session)
+                .unwrap(),
+        ];
+        for (idx, grant) in allowed_grants.iter().enumerate() {
+            let target_owner = format!("document-allowed-{idx}");
+            let derived = derive_window_startup_grant(
+                &access,
+                "main",
+                &target_owner,
+                &grant.path,
+                Some(&grant.grant_id),
+            )
+            .expect("legitimate document grant should be allowed in app_window_new");
+            let (_, _, derived_source) = access
+                .resolve_with_source(
+                    &target_owner,
+                    &derived.path,
+                    &derived.grant_id,
+                    false,
+                    Some(false),
+                )
+                .unwrap();
+            assert_eq!(derived_source, GrantSource::Startup);
+        }
     }
 }
