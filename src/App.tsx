@@ -37,8 +37,8 @@ function runEditMenuAction(
   fallbackCommand: string,
   pasteHint?: string,
 ): void {
-  if (!invokeOfficeAction(action)) {
-    // Binary editors intentionally defer these commands to the WebView. A menu
+  if (!invokeOfficeAction(action, { source: 'menu', pasteHint })) {
+    // Binary editors intentionally defer keyboard chords to the WebView. A menu
     // selection needs an explicit command because no keyboard default follows.
     if (action === 'paste') {
       // execCommand('paste') is rejected by Chromium: read the clipboard and

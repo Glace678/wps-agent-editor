@@ -98,7 +98,7 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
           return
         }
-        if (invokeOfficeAction(resolved.actionId)) {
+        if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
           event.preventDefault()
           event.stopPropagation()
         }
