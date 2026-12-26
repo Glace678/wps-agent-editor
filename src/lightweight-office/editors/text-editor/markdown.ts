@@ -1,7 +1,51 @@
-import DOMPurify from 'dompurify'
+import DOMPurify, { type Config as DOMPurifyConfig } from 'dompurify'
 import { marked } from 'marked'
 import TurndownService from 'turndown'
 import { findTableRegions, preserveBodyNewlinesInHtml } from '../notepad-tables'
+
+export const NOTEPAD_PREVIEW_PURIFY_CONFIG: DOMPurifyConfig = {
+  USE_PROFILES: { html: true },
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: [
+    'style',
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'option',
+    'fieldset',
+    'legend',
+    'iframe',
+    'object',
+    'embed',
+    'base',
+    'link',
+    'meta',
+  ],
+  FORBID_ATTR: [
+    'style',
+    'srcdoc',
+    'formaction',
+    'onerror',
+    'onload',
+    'onclick',
+    'onmouseover',
+    'onmouseenter',
+    'onmouseleave',
+    'onfocus',
+    'onblur',
+    'onsubmit',
+    'oninput',
+    'onchange',
+    'onkeydown',
+    'onkeyup',
+  ],
+}
+
+export function sanitizeNotepadPreviewHtml(html: string): string {
+  return DOMPurify.sanitize(html, NOTEPAD_PREVIEW_PURIFY_CONFIG)
+}
 
 // GFM tables + soft line breaks so body text stays line-oriented like 记事本.
 marked.setOptions({ gfm: true, breaks: true })
@@ -27,8 +71,18 @@ markdownBodySerializer.addRule('underline', {
 
 function renderMarkdownBodyRegion(source: string, index: number): string {
   const raw = marked.parse(source, { async: false }) as string
-  const body = preserveBodyNewlinesInHtml(raw).trim() || '<p><br></p>'
+  const body = sanitizeNotepadPreviewHtml(preserveBodyNewlinesInHtml(raw)).trim() || '<p><br></p>'
   return `<div data-notepad-markdown-region="${index}">${body}</div>`
+}
+
+function renderMarkdownTableRegion(tableSource: string): string {
+  const rawTable = /^\s*<table\b/i.test(tableSource)
+    ? tableSource
+    : marked.parse(tableSource, { async: false }) as string
+  return sanitizeNotepadPreviewHtml(rawTable).replace(
+    /<table(?![^>]*\bclass=)/gi,
+    '<table class="notepad-md-table"',
+  )
 }
 
 export function renderNotepadMarkdown(source: string): string {
@@ -39,19 +93,12 @@ export function renderNotepadMarkdown(source: string): string {
   for (let index = 0; index < tables.length; index += 1) {
     const table = tables[index]
     parts.push(renderMarkdownBodyRegion(source.slice(cursor, table.start), index))
-    const tableSource = source.slice(table.start, table.end)
-    parts.push(/^\s*<table\b/i.test(tableSource)
-      ? tableSource
-      : marked.parse(tableSource, { async: false }) as string)
+    parts.push(renderMarkdownTableRegion(source.slice(table.start, table.end)))
     cursor = table.end
   }
   parts.push(renderMarkdownBodyRegion(source.slice(cursor), tables.length))
 
-  const withTableClass = parts.join('').replace(
-    /<table(?![^>]*\bclass=)/gi,
-    '<table class="notepad-md-table"',
-  )
-  return DOMPurify.sanitize(withTableClass)
+  return parts.join('')
 }
 
 export function serializeMarkdownBodyRegion(region: HTMLElement): string {
