@@ -11,6 +11,7 @@ pub mod commands;
 pub mod documents;
 pub mod error;
 pub mod files;
+mod graphics_safe_mode;
 pub mod process;
 pub mod providers;
 mod runtime_smoke;
@@ -44,6 +45,7 @@ pub fn run() {
         }
     }
 
+    let safe_mode = graphics_safe_mode::bootstrap_before_tauri();
     let builder = tauri::Builder::default().plugin(security::navigation_guard());
 
     // Windows and Linux render the localized application menu inside the WebView.
@@ -85,6 +87,39 @@ pub fn run() {
                     }
                 }
             }
+            tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let _ = window.emit_to(
+                    window.label(),
+                    commands::app::WINDOW_SCALE_FACTOR_CHANGED_EVENT,
+                    commands::app::WindowScaleFactorChangedPayload {
+                        scale_factor: *scale_factor,
+                    },
+                );
+            }
+            // Tauri 2.11's `WindowEvent` does not expose a dedicated `Occluded`
+            // variant on desktop; derive occlusion non-blockingly from zero-size
+            // resize (minimized/hidden) and focus transitions, deduplicated per
+            // window label via `WindowGuard`.
+            tauri::WindowEvent::Resized(size) => {
+                let occluded = size.width == 0 || size.height == 0;
+                emit_window_occluded_if_changed(window, occluded);
+            }
+            tauri::WindowEvent::Focused(focused) => {
+                if *focused {
+                    emit_window_occluded_if_changed(window, false);
+                } else {
+                    // Querying `is_visible`/`is_minimized` dispatches onto the
+                    // event loop, so probe asynchronously off the callback to
+                    // keep `on_window_event` strictly non-blocking.
+                    let window_handle = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let visible = window_handle.is_visible().unwrap_or(true);
+                        let minimized = window_handle.is_minimized().unwrap_or(false);
+                        let occluded = !visible || minimized;
+                        emit_window_occluded_if_changed(&window_handle, occluded);
+                    });
+                }
+            }
             _ => {}
         })
         .plugin(tauri_plugin_dialog::init())
@@ -99,7 +134,10 @@ pub fn run() {
                 handle_second_instance(app, arguments, working_directory);
             },
         ))
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(ref activation) = safe_mode {
+                graphics_safe_mode::log_activation(activation);
+            }
             // Reap PTY process groups orphaned by a crashed previous instance
             // off the startup critical path so Unix process inspection never
             // delays initial window paint.
@@ -223,6 +261,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Office Agentic");
+}
+
+fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
+    let should_emit = match window.app_handle().try_state::<AppState>() {
+        Some(state) => state
+            .window_guard
+            .lock()
+            .set_window_occluded(window.label(), occluded),
+        None => true,
+    };
+    if should_emit {
+        let _ = window.emit_to(
+            window.label(),
+            commands::app::WINDOW_OCCLUDED_EVENT,
+            commands::app::WindowOccludedPayload { occluded },
+        );
+    }
 }
 
 fn register_initial_file(state: &AppState, window_label: &str) {

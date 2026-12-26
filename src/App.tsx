@@ -12,6 +12,7 @@ import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
+import { installNativeWindowEvents } from '@/lib/window-events'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
@@ -83,7 +84,10 @@ export default function App() {
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
   useEffect(() => prewarmSystemFonts(language), [language])
 
-  // Wire document.visibilitychange and idle TTL cache eviction for all registered caches.
+  // Forward native Tauri ScaleFactorChanged and Occluded events into renderer hooks.
+  useEffect(() => installNativeWindowEvents(), [])
+
+  // Wire document.visibilitychange, native occlusion, and idle TTL cache eviction.
   useEffect(() => installCacheVisibilityLifecycle(), [])
 
   useEffect(() => {

@@ -12,6 +12,9 @@ pub(crate) struct WindowGuard {
     /// Window labels explicitly allowed to close after the renderer resolved
     /// every dirty tab in that window.
     close_confirmed: HashSet<String>,
+    /// Window labels currently considered occluded/hidden so repeated resize or
+    /// focus events only emit `app:window-occluded` on real state transitions.
+    occluded_windows: HashSet<String>,
     quit: QuitGuard,
 }
 
@@ -94,11 +97,22 @@ impl WindowGuard {
         self.quit.total = 0;
     }
 
+    /// Update the tracked occluded state for `label`. Returns `true` only when
+    /// the state changed so callers avoid flooding the WebView during drags.
+    pub(crate) fn set_window_occluded(&mut self, label: &str, occluded: bool) -> bool {
+        if occluded {
+            self.occluded_windows.insert(label.to_owned())
+        } else {
+            self.occluded_windows.remove(label)
+        }
+    }
+
     /// A window was destroyed while a quit flow was active: its ack will never
     /// arrive, so release its label slot if still pending. Returns true when it
     /// was the last pending window and the app must exit.
     pub(crate) fn note_window_destroyed(&mut self, label: &str) -> bool {
         self.close_confirmed.remove(label);
+        self.occluded_windows.remove(label);
         if !self.quit.armed {
             return false;
         }
@@ -194,5 +208,19 @@ mod tests {
         assert!(guard.quit_completely_unanswered(generation));
         assert!(!guard.confirm_quit("main"));
         assert!(!guard.quit_completely_unanswered(generation));
+    }
+
+    #[test]
+    fn window_occluded_state_deduplicates_transitions_and_clears_on_destroy() {
+        let mut guard = WindowGuard::default();
+        assert!(!guard.set_window_occluded("main", false));
+        assert!(guard.set_window_occluded("main", true));
+        assert!(!guard.set_window_occluded("main", true));
+        assert!(guard.set_window_occluded("main", false));
+        assert!(!guard.set_window_occluded("main", false));
+
+        assert!(guard.set_window_occluded("doc-1", true));
+        assert!(!guard.note_window_destroyed("doc-1"));
+        assert!(!guard.set_window_occluded("doc-1", false));
     }
 }

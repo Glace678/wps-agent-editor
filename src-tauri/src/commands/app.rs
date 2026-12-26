@@ -14,7 +14,10 @@ use std::sync::{
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Wry;
-use tauri::{Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    window::Color, Emitter, Manager, Runtime, State, Theme, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
@@ -184,6 +187,87 @@ pub(crate) const CLOSE_REQUESTED_EVENT: &str = "app:close-requested";
 pub(crate) const QUIT_REQUESTED_EVENT: &str = "app:quit-requested";
 pub(crate) const QUIT_CANCEL_EVENT: &str = "app:quit-cancel";
 pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
+pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
+pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowScaleFactorChangedPayload {
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowOccludedPayload {
+    pub occluded: bool,
+}
+
+/// Shared secondary-window defaults aligned with `src-tauri/tauri.conf.json`
+/// (`app.windows[0]`) plus active theme parity from `AppState::theme`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SecondaryWindowConfig {
+    pub title: &'static str,
+    pub inner_width: f64,
+    pub inner_height: f64,
+    pub min_inner_width: f64,
+    pub min_inner_height: f64,
+    pub resizable: bool,
+    pub fullscreen: bool,
+    pub zoom_hotkeys_enabled: bool,
+    pub background_color: Color,
+    pub theme: Option<Theme>,
+}
+
+const LIGHT_WINDOW_BACKGROUND: Color = Color(0xff, 0xff, 0xff, 0xff);
+/// Matches `.dark { --background: 220 13% 12%; }` in `src/index.css` so dark
+/// secondary windows avoid a white flash before first paint.
+const DARK_WINDOW_BACKGROUND: Color = Color(0x1b, 0x1e, 0x23, 0xff);
+
+fn parse_theme_preference(preference: &str) -> AppResult<Option<Theme>> {
+    match preference {
+        "system" => Ok(None),
+        "light" => Ok(Some(Theme::Light)),
+        "dark" => Ok(Some(Theme::Dark)),
+        _ => Err(AppError::invalid("Theme must be system, light, or dark")),
+    }
+}
+
+impl SecondaryWindowConfig {
+    pub(crate) fn from_theme_preference(preference: &str) -> Self {
+        let theme = parse_theme_preference(preference).unwrap_or(None);
+        let background_color = match theme {
+            Some(Theme::Dark) => DARK_WINDOW_BACKGROUND,
+            _ => LIGHT_WINDOW_BACKGROUND,
+        };
+        Self {
+            title: "Office Agentic",
+            inner_width: 1400.0,
+            inner_height: 900.0,
+            min_inner_width: 1000.0,
+            min_inner_height: 600.0,
+            resizable: true,
+            fullscreen: false,
+            zoom_hotkeys_enabled: false,
+            background_color,
+            theme,
+        }
+    }
+}
+
+pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    config: &SecondaryWindowConfig,
+) -> WebviewWindowBuilder<'a, R, M> {
+    builder
+        .title(config.title)
+        .inner_size(config.inner_width, config.inner_height)
+        .min_inner_size(config.min_inner_width, config.min_inner_height)
+        .resizable(config.resizable)
+        .fullscreen(config.fullscreen)
+        .zoom_hotkeys_enabled(config.zoom_hotkeys_enabled)
+        .background_color(config.background_color)
+        .theme(config.theme)
+}
 
 /// If a WebView does not answer a quit request at all within this timeout every
 /// renderer is unresponsive (dead/hung), so no save prompt can ever be shown.
@@ -277,11 +361,12 @@ pub fn app_window_new(
         )?;
         state.enqueue_startup_file(&label, child_grant);
     }
-    let result = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("Office Agentic")
-        .inner_size(1400.0, 900.0)
-        .min_inner_size(1000.0, 600.0)
-        .build();
+    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+    let result = apply_window_defaults(
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into())),
+        &window_config,
+    )
+    .build();
     if let Err(error) = result {
         state.revoke_window(&label);
         return Err(AppError::internal(error.to_string()));
@@ -439,12 +524,7 @@ pub fn app_theme_set(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    let theme = match preference.as_str() {
-        "system" => None,
-        "light" => Some(Theme::Light),
-        "dark" => Some(Theme::Dark),
-        _ => return Err(AppError::invalid("Theme must be system, light, or dark")),
-    };
+    let theme = parse_theme_preference(&preference)?;
     window
         .set_theme(theme)
         .map_err(|error| AppError::internal(error.to_string()))?;
@@ -940,5 +1020,87 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn secondary_window_defaults_match_tauri_conf_and_theme_preference() {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&conf_path).expect("read tauri.conf.json"),
+        )
+        .expect("parse tauri.conf.json");
+        let main_window = &conf["app"]["windows"][0];
+
+        let light = SecondaryWindowConfig::from_theme_preference("light");
+        assert_eq!(light.title, main_window["title"].as_str().expect("title"));
+        assert_eq!(
+            light.inner_width,
+            main_window["width"].as_f64().expect("width")
+        );
+        assert_eq!(
+            light.inner_height,
+            main_window["height"].as_f64().expect("height")
+        );
+        assert_eq!(
+            light.min_inner_width,
+            main_window["minWidth"].as_f64().expect("minWidth")
+        );
+        assert_eq!(
+            light.min_inner_height,
+            main_window["minHeight"].as_f64().expect("minHeight")
+        );
+        assert_eq!(
+            light.resizable,
+            main_window["resizable"].as_bool().expect("resizable")
+        );
+        assert_eq!(
+            light.fullscreen,
+            main_window["fullscreen"].as_bool().expect("fullscreen")
+        );
+        assert_eq!(
+            light.zoom_hotkeys_enabled,
+            main_window["zoomHotkeysEnabled"]
+                .as_bool()
+                .expect("zoomHotkeysEnabled")
+        );
+        assert_eq!(
+            main_window["backgroundColor"]
+                .as_str()
+                .expect("backgroundColor"),
+            "#ffffff"
+        );
+        assert_eq!(light.background_color, LIGHT_WINDOW_BACKGROUND);
+        assert_eq!(light.theme, Some(Theme::Light));
+
+        let system = SecondaryWindowConfig::from_theme_preference("system");
+        assert_eq!(system.theme, None);
+        assert_eq!(system.background_color, LIGHT_WINDOW_BACKGROUND);
+        assert!(!system.zoom_hotkeys_enabled);
+
+        let dark = SecondaryWindowConfig::from_theme_preference("dark");
+        assert_eq!(dark.theme, Some(Theme::Dark));
+        assert_eq!(dark.background_color, DARK_WINDOW_BACKGROUND);
+        assert!(!dark.zoom_hotkeys_enabled);
+
+        // Unknown preferences gracefully fall back to system/light defaults.
+        let unknown = SecondaryWindowConfig::from_theme_preference("unexpected");
+        assert_eq!(unknown.theme, None);
+        assert_eq!(unknown.background_color, LIGHT_WINDOW_BACKGROUND);
+    }
+
+    #[test]
+    fn window_event_payloads_serialize_with_camel_case_fields() {
+        let scale_json =
+            serde_json::to_value(WindowScaleFactorChangedPayload { scale_factor: 1.5 })
+                .expect("serialize scale factor payload");
+        assert_eq!(scale_json, serde_json::json!({ "scaleFactor": 1.5 }));
+
+        let occluded_true = serde_json::to_value(WindowOccludedPayload { occluded: true })
+            .expect("serialize occluded payload");
+        assert_eq!(occluded_true, serde_json::json!({ "occluded": true }));
+
+        let occluded_false = serde_json::to_value(WindowOccludedPayload { occluded: false })
+            .expect("serialize visible payload");
+        assert_eq!(occluded_false, serde_json::json!({ "occluded": false }));
     }
 }

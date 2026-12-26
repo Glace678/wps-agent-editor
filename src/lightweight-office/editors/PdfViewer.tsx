@@ -19,6 +19,7 @@ import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, 
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
+import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
@@ -690,7 +691,13 @@ export function PdfViewer({
     const media = window.matchMedia(`(resolution: ${devicePixelRatio}dppx)`)
     const handleChange = () => setDevicePixelRatio(window.devicePixelRatio || 1)
     media.addEventListener('change', handleChange)
-    return () => media.removeEventListener('change', handleChange)
+    const unsubscribeScale = subscribeWindowScaleFactor((scaleFactor) => {
+      setDevicePixelRatio(scaleFactor || window.devicePixelRatio || 1)
+    })
+    return () => {
+      media.removeEventListener('change', handleChange)
+      unsubscribeScale()
+    }
   }, [devicePixelRatio])
 
   usePdfVisibleRenders({
