@@ -18,7 +18,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { documentBridge } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
-import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
+import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { desktopApi } from '@/platform'
 import {
@@ -348,6 +348,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [superdocInstance, setSuperdocInstance] = useState<SuperDocInstance | null>(null)
   const [totalPages, setTotalPages] = useState<number | null>(null)
   const savePathRef = useRef(filePath)
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve())
+  const editEpochRef = useRef(0)
   const isComposingRef = useRef(false)
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
@@ -730,6 +732,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
+    editEpochRef.current = 0
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
     if (modulesLanguageRef.current !== languageRef.current) {
@@ -786,6 +789,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
+      editEpochRef.current = 0
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
@@ -1071,74 +1075,80 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   }, [editorInstance, superdocInstance])
 
   useEffect(() => {
-    onRegisterSave(async () => {
+    onRegisterSave(() => {
       const instance = instanceRef.current
-      if (!instance) return
-      const blob = await instance.export({ triggerDownload: false })
-      if (instanceRef.current !== instance) return
-
-      // F5: external-modification check runs before any overwrite or save
-      // prompt. Reload discards local edits; save-as routes through the file
-      // picker below.
-      const decision = await checkSaveConflict({
-        filePath,
-        baseline: baselineStatRef.current,
-        stat: (path) => desktopApi.files.stat(path),
-        confirm: (message) => window.confirm(message),
-        conflictMessage: t('appShell.externalSaveConflict'),
-      })
-      if (instanceRef.current !== instance) return
-      if (decision === 'reload') {
-        onSaveSuccess()
-        setReloadToken((value) => value + 1)
-        return
-      }
-
-      let target = savePathRef.current
-      let directWrite = false
-      if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
-        const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
-        const selected = await desktopApi.files.selectSaveFile(defaultName)
-        if (instanceRef.current !== instance || !selected) return
-        target = selected.path
-      } else {
-        directWrite = true
-      }
-      // Converting .doc/.odt -> .docx on a direct write: never silently overwrite
-      // an existing DOCX at the derived target. Pick a unique name instead.
-      // (The user-prompt path above is the explicit conflict-confirmation route.)
-      if (directWrite && ['doc', 'odt'].includes(getExtension(filePath))) {
-        const unique = await resolveUniqueWordSavePath(target, async (p) =>
-          (await desktopApi.files.stat(p)).exists,
-        )
+      if (!instance) return Promise.resolve()
+      const save = saveChainRef.current.then(async () => {
         if (instanceRef.current !== instance) return
-        if (unique !== target) {
-          target = unique
+        const editEpochAtSaveStart = editEpochRef.current
+        const blob = await instance.export({ triggerDownload: false })
+        if (instanceRef.current !== instance) return
+
+        // F5: external-modification check runs before any overwrite or save
+        // prompt. Reload discards local edits; save-as routes through the file
+        // picker below.
+        const decision = await checkSaveConflict({
+          filePath,
+          baseline: baselineStatRef.current,
+          stat: (path) => desktopApi.files.stat(path),
+          confirm: (message) => window.confirm(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+        if (instanceRef.current !== instance) return
+        if (decision === 'reload') {
+          onSaveSuccess()
+          setReloadToken((value) => value + 1)
+          return
         }
-      }
-      const bytes = await blob.arrayBuffer()
-      if (instanceRef.current !== instance) return
-      await saveFileBuffer(target, bytes)
-      if (instanceRef.current !== instance) return
-      savePathRef.current = target
-      // 从 .doc 打开后保存为 .docx，并切换当前路径
-      if (target !== filePath) {
-        setCurrentFile(target)
-      } else {
-        // Our write becomes the new conflict baseline. Never fail an already
-        // completed save if the follow-up stat call fails.
-        try {
-          const nextStat = await desktopApi.files.stat(target)
-          if (instanceRef.current === instance) baselineStatRef.current = nextStat
-        } catch (err) {
-          console.warn('[WordEditor] post-save stat failed:', err)
-          if (instanceRef.current === instance) baselineStatRef.current = null
+
+        let target = savePathRef.current
+        const isLegacySource = ['doc', 'odt'].includes(getExtension(filePath))
+        // Legacy .doc/.odt sources route through Save As instead of probing
+        // ungranted candidate paths with stat or silently overwriting an existing DOCX.
+        if (
+          decision === 'save-as'
+          || !desktopApi.files.getGrantId(target)
+          || (isLegacySource && target === resolveSavePathForWord(filePath))
+        ) {
+          const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
+          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          if (instanceRef.current !== instance) return
+          if (!selected) throw new Error(t('errors.cancelled'))
+          target = selected.path
         }
-      }
-      if (instanceRef.current === instance) onSaveSuccess()
+        const bytes = await blob.arrayBuffer()
+        if (instanceRef.current !== instance) return
+        await saveFileBuffer(target, bytes)
+        if (instanceRef.current !== instance) return
+        savePathRef.current = target
+        if (target === filePath) {
+          // Our write becomes the new conflict baseline. Never fail an already
+          // completed save if the follow-up stat call fails.
+          try {
+            const nextStat = await desktopApi.files.stat(target)
+            if (instanceRef.current === instance) baselineStatRef.current = nextStat
+          } catch (err) {
+            console.warn('[WordEditor] post-save stat failed:', err)
+            if (instanceRef.current === instance) baselineStatRef.current = null
+          }
+        }
+        if (instanceRef.current !== instance) return
+        if (editEpochRef.current !== editEpochAtSaveStart) {
+          onDirty()
+          return
+        }
+        // 从 .doc 打开后保存为 .docx，并切换当前路径
+        if (target !== filePath) {
+          setCurrentFile(target)
+        }
+        onSaveSuccess()
+      })
+      // Failure belongs to the individual caller and must not block the next save.
+      saveChainRef.current = save.catch(() => undefined)
+      return save
     })
     return () => onRegisterSave(null)
-  }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
+  }, [filePath, onDirty, onRegisterSave, onSaveSuccess, setCurrentFile, t])
 
   // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
   useEffect(() => {
@@ -1322,6 +1332,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                 documentBridge.markUserEdit()
               }
               if (!lastTx || lastTx.docChanged) {
+                editEpochRef.current += 1
                 onDirty()
               }
             }
