@@ -6,7 +6,7 @@ use std::collections::HashSet;
 /// any individual conversation file.
 pub(super) fn directory_ids_match_index(
     root: &Path,
-    indexed: &[ConversationSummary],
+    indexed: &[Arc<ConversationSummary>],
 ) -> AppResult<bool> {
     let mut disk_ids = HashSet::with_capacity(indexed.len());
     for entry in fs::read_dir(root)? {
@@ -39,12 +39,23 @@ pub(super) fn directory_ids_match_index(
     Ok(indexed.iter().all(|summary| disk_ids.contains(&summary.id)))
 }
 
-fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(data) => Ok(Some(data)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+enum CappedReadIfPresent {
+    Present(Vec<u8>),
+    Missing,
+    TooLarge { read_bytes: usize },
+}
+
+fn read_if_present(path: &Path) -> std::io::Result<CappedReadIfPresent> {
+    match read_capped_file(path, MAX_CONVERSATION_RECORD_BYTES) {
+        Ok(data) => Ok(CappedReadIfPresent::Present(data)),
+        Err(CappedReadError::TooLarge { read_bytes }) => {
+            Ok(CappedReadIfPresent::TooLarge { read_bytes })
+        }
+        Err(CappedReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(CappedReadIfPresent::Missing)
+        }
         #[cfg(windows)]
-        Err(mut last_error)
+        Err(CappedReadError::Io(mut last_error))
             if last_error.kind() == std::io::ErrorKind::PermissionDenied
                 || last_error.raw_os_error() == Some(32) =>
         {
@@ -55,35 +66,42 @@ fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
             // ACL permission errors are still propagated.
             for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                match fs::read(path) {
-                    Ok(data) => return Ok(Some(data)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(error)
+                match read_capped_file(path, MAX_CONVERSATION_RECORD_BYTES) {
+                    Ok(data) => return Ok(CappedReadIfPresent::Present(data)),
+                    Err(CappedReadError::TooLarge { read_bytes }) => {
+                        return Ok(CappedReadIfPresent::TooLarge { read_bytes });
+                    }
+                    Err(CappedReadError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(CappedReadIfPresent::Missing);
+                    }
+                    Err(CappedReadError::Io(error))
                         if error.kind() == std::io::ErrorKind::PermissionDenied
                             || error.raw_os_error() == Some(32) =>
                     {
                         last_error = error;
                     }
-                    Err(error) => return Err(error),
+                    Err(CappedReadError::Io(error)) => return Err(error),
                 }
             }
             if matches!(
                 fs::symlink_metadata(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             ) {
-                Ok(None)
+                Ok(CappedReadIfPresent::Missing)
             } else {
                 Err(last_error)
             }
         }
-        Err(error) => Err(error),
+        Err(CappedReadError::Io(error)) => Err(error),
     }
 }
 
 pub(super) fn scan_conversation_records(
     root: &Path,
     notices: &RecoveryNotices,
-) -> AppResult<Vec<ConversationSummary>> {
+) -> AppResult<Vec<Arc<ConversationSummary>>> {
     let mut summaries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -107,12 +125,25 @@ pub(super) fn scan_conversation_records(
         if validate_conversation_id(id).is_err() {
             continue;
         }
-        let Some(data) = read_if_present(&path)? else {
-            continue;
+        let data = match read_if_present(&path)? {
+            CappedReadIfPresent::Present(data) => data,
+            CappedReadIfPresent::Missing => continue,
+            CappedReadIfPresent::TooLarge { read_bytes } => {
+                push_recovery_notice(
+                    notices,
+                    "conversation record",
+                    "record-corrupt",
+                    &path,
+                    format!(
+                        "Skipped oversized conversation record ({read_bytes} bytes read, limit {MAX_CONVERSATION_RECORD_BYTES})"
+                    ),
+                );
+                continue;
+            }
         };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
             Ok(file) if file.conversation.summary.id == id => {
-                summaries.push(file.conversation.summary)
+                summaries.push(Arc::new(file.conversation.summary))
             }
             Ok(_) => push_recovery_notice(
                 notices,
@@ -135,7 +166,10 @@ pub(super) fn scan_conversation_records(
     Ok(summaries)
 }
 
-pub(super) fn summaries_match(left: &[ConversationSummary], right: &[ConversationSummary]) -> bool {
+pub(super) fn summaries_match(
+    left: &[Arc<ConversationSummary>],
+    right: &[Arc<ConversationSummary>],
+) -> bool {
     if left.len() != right.len() {
         return false;
     }

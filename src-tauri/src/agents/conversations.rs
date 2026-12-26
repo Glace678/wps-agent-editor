@@ -12,12 +12,13 @@ use crate::{
     },
 };
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -29,6 +30,11 @@ use uuid::Uuid;
 
 const MAX_TITLE_CHARS: usize = 96;
 const MAX_IMPORT_FAILURES: usize = 20;
+pub(crate) const MAX_CONVERSATION_RECORD_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_MESSAGES_PER_CONVERSATION: usize = 10_000;
+pub(crate) const MAX_MESSAGE_CONTENT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
+pub(crate) const MAX_STORED_CONVERSATIONS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -163,9 +169,22 @@ struct ConversationIndex {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ConversationIndexRef<'a> {
+struct ConversationIndexRef<'a, T: Borrow<ConversationSummary>> {
     version: u32,
-    conversations: &'a [ConversationSummary],
+    #[serde(serialize_with = "serialize_summary_slice")]
+    conversations: &'a [T],
+}
+
+fn serialize_summary_slice<S, T>(items: &[T], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+    T: Borrow<ConversationSummary>,
+{
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in items {
+        seq.serialize_element(item.borrow())?;
+    }
+    seq.end()
 }
 
 impl Default for ConversationIndex {
@@ -191,12 +210,15 @@ struct ConversationFileRef<'a> {
     conversation: &'a ConversationRecord,
 }
 
+type SharedSummaries = Arc<Vec<Arc<ConversationSummary>>>;
+
 #[derive(Clone)]
 pub struct ConversationStore {
     root: Arc<PathBuf>,
     index_path: Arc<PathBuf>,
     codex_home: Arc<PathBuf>,
-    summaries: Arc<RwLock<Vec<ConversationSummary>>>,
+    summaries: Arc<RwLock<SharedSummaries>>,
+    max_conversations: usize,
     import_gate: Arc<Mutex<()>>,
     /// Serializes the record + summary + index composite write so a concurrent
     /// save and delete cannot interleave and resurrect or desynchronize records.
@@ -239,21 +261,24 @@ impl ConversationStore {
             notice.resource == "conversation index" && notice.action == "quarantined"
         });
 
+        let index_summaries: Vec<Arc<ConversationSummary>> =
+            index.conversations.into_iter().map(Arc::new).collect();
+
         // Startup fast-path: when `index.json` is valid and the set of record
         // filenames on disk matches its entries, avoid synchronously reading
         // and parsing every conversation JSON file during app boot. Verify and
         // reconcile record contents on a background thread instead.
         let can_fast_path = index_existed
             && !index_was_quarantined
-            && directory_ids_match_index(&root, &index.conversations)?;
+            && directory_ids_match_index(&root, &index_summaries)?;
 
-        let summaries = if can_fast_path {
-            index.conversations
+        let mut summaries = if can_fast_path {
+            index_summaries
         } else {
             let scanned = scan_conversation_records(&root, &notices)?;
-            let index_matches_records = summaries_match(&index.conversations, &scanned);
+            let index_matches_records = summaries_match(&index_summaries, &scanned);
             let resolved = if index_matches_records {
-                index.conversations
+                index_summaries
             } else {
                 scanned
             };
@@ -278,12 +303,14 @@ impl ConversationStore {
             }
             resolved
         };
+        sort_summaries(&mut summaries);
 
         let store = Self {
             root: Arc::new(root),
             index_path: Arc::new(index_path),
             codex_home: Arc::new(codex_home),
-            summaries: Arc::new(RwLock::new(summaries)),
+            summaries: Arc::new(RwLock::new(Arc::new(summaries))),
+            max_conversations: MAX_STORED_CONVERSATIONS,
             import_gate: Arc::new(Mutex::new(())),
             write_gate: Arc::new(Mutex::new(())),
             write_epoch: Arc::new(AtomicU64::new(0)),
@@ -329,23 +356,47 @@ impl ConversationStore {
                     )
                     .is_ok()
                     {
-                        let _old = std::mem::replace(&mut *store.summaries.write(), scanned);
+                        let _old =
+                            std::mem::replace(&mut *store.summaries.write(), Arc::new(scanned));
                     }
                     return;
                 }
             });
     }
 
-    pub fn list(&self) -> Vec<ConversationSummary> {
-        let mut summaries = self.summaries.read().clone();
-        sort_summaries(&mut summaries);
-        summaries
+    #[cfg(test)]
+    pub(crate) fn with_max_conversations(mut self, max_conversations: usize) -> Self {
+        self.max_conversations = max_conversations;
+        self
+    }
+
+    pub fn list(&self) -> SharedSummaries {
+        Arc::clone(&*self.summaries.read())
     }
 
     pub fn get(&self, id: &str) -> AppResult<ConversationRecord> {
+        self.get_with_limit(id, MAX_CONVERSATION_RECORD_BYTES)
+    }
+
+    fn get_with_limit(&self, id: &str, max_bytes: usize) -> AppResult<ConversationRecord> {
         validate_conversation_id(id)?;
         let path = self.record_path(id);
-        let data = fs::read(&path)?;
+        let data = match read_capped_file(&path, max_bytes) {
+            Ok(data) => data,
+            Err(CappedReadError::TooLarge { read_bytes }) => {
+                return Err(AppError::new(
+                    crate::error::codes::FILE_TOO_LARGE,
+                    format!("Conversation record exceeds maximum size of {max_bytes} bytes"),
+                )
+                .with_details(serde_json::json!({
+                    "id": id,
+                    "path": path.to_string_lossy(),
+                    "limitBytes": max_bytes,
+                    "readBytes": read_bytes,
+                })));
+            }
+            Err(CappedReadError::Io(error)) => return Err(error.into()),
+        };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
             Ok(file) => Ok(file.conversation),
             Err(error) if error.code == "unsupported-data-version" => Err(error),
@@ -376,6 +427,17 @@ impl ConversationStore {
         // get/delete (which trim on the command side) resolve the same record.
         request.id = request.id.trim().to_owned();
         validate_conversation_id(&request.id)?;
+        if request.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+            return Err(AppError::new(
+                crate::error::codes::REQUEST_TOO_LARGE,
+                format!("Conversation exceeds maximum of {MAX_MESSAGES_PER_CONVERSATION} messages"),
+            )
+            .with_details(serde_json::json!({
+                "kind": "conversation-messages",
+                "actualCount": request.messages.len(),
+                "limitCount": MAX_MESSAGES_PER_CONVERSATION,
+            })));
+        }
         // Hold the composite write lock across the record + summary + index update
         // so a concurrent delete cannot interleave and resurrect the record.
         let _gate = self.write_gate.lock();
@@ -386,13 +448,27 @@ impl ConversationStore {
                     .as_ref()
                     .is_some_and(|items| !items.is_empty())
         });
+        validate_messages_within_caps(&request.messages)?;
         let now = unix_millis();
-        let existing = self
-            .summaries
-            .read()
+        let current = Arc::clone(&*self.summaries.read());
+        let existing = current
             .iter()
             .find(|summary| summary.id == request.id)
             .cloned();
+        if existing.is_none() && current.len() >= self.max_conversations {
+            return Err(AppError::new(
+                crate::error::codes::REQUEST_TOO_LARGE,
+                format!(
+                    "Conversation store has reached the maximum of {} conversations",
+                    self.max_conversations
+                ),
+            )
+            .with_details(serde_json::json!({
+                "kind": "conversation-count",
+                "actualCount": current.len(),
+                "limitCount": self.max_conversations,
+            })));
+        }
         let title = request
             .title
             .as_deref()
@@ -449,8 +525,8 @@ impl ConversationStore {
         // Build the candidate index outside `summaries.write()` so concurrent
         // `list()` readers never block on `fsync`, and write `index.json` before
         // mutating in-memory summaries so an I/O error leaves memory unchanged.
-        let mut candidate = self.summaries.read().clone();
-        upsert_summary_into(&mut candidate, summary);
+        let mut candidate: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
+        upsert_summary_into(&mut candidate, Arc::new(summary));
         atomic_write_json(
             &self.index_path,
             &ConversationIndexRef {
@@ -458,7 +534,7 @@ impl ConversationStore {
                 conversations: &candidate,
             },
         )?;
-        let _old = std::mem::replace(&mut *self.summaries.write(), candidate);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
         Ok(record)
     }
 
@@ -468,7 +544,8 @@ impl ConversationStore {
         // concurrent saves so a deleted record cannot be revived by an in-flight
         // save reading a stale summary snapshot.
         let _gate = self.write_gate.lock();
-        let present = self.summaries.read().iter().any(|summary| summary.id == id);
+        let current = Arc::clone(&*self.summaries.read());
+        let present = current.iter().any(|summary| summary.id == id);
         if !present {
             return Ok(false);
         }
@@ -484,8 +561,11 @@ impl ConversationStore {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut candidate = self.summaries.read().clone();
-        candidate.retain(|summary| summary.id != id);
+        let candidate: Vec<Arc<ConversationSummary>> = current
+            .iter()
+            .filter(|summary| summary.id != id)
+            .cloned()
+            .collect();
         atomic_write_json(
             &self.index_path,
             &ConversationIndexRef {
@@ -493,7 +573,7 @@ impl ConversationStore {
                 conversations: &candidate,
             },
         )?;
-        let _old = std::mem::replace(&mut *self.summaries.write(), candidate);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
@@ -514,11 +594,9 @@ impl ConversationStore {
             discovered: sources.len(),
             ..CodexImportResult::default()
         };
-        let known = self
-            .summaries
-            .read()
+        let known = Arc::clone(&*self.summaries.read())
             .iter()
-            .map(|summary| (summary.id.clone(), summary.clone()))
+            .map(|summary| (summary.id.clone(), Arc::clone(summary)))
             .collect::<HashMap<_, _>>();
         let mut any_changed = false;
 
@@ -561,15 +639,25 @@ impl ConversationStore {
                     // concurrent `save()` calls are not blocked by directory
                     // crawls or JSONL rollout parsing.
                     let _gate = self.write_gate.lock();
-                    let existing_summary = self
-                        .summaries
-                        .read()
+                    let current_summaries = Arc::clone(&*self.summaries.read());
+                    let existing_summary = current_summaries
                         .iter()
                         .find(|summary| summary.id == record.summary.id)
                         .cloned();
                     let existed = existing_summary.is_some();
                     if was_known && !existed {
                         result.skipped += 1;
+                        continue;
+                    }
+                    if !existed && current_summaries.len() >= self.max_conversations {
+                        record_import_failure(
+                            &mut result,
+                            &source.path,
+                            &format!(
+                                "Conversation store has reached the maximum of {} conversations",
+                                self.max_conversations
+                            ),
+                        );
                         continue;
                     }
                     if existed {
@@ -579,6 +667,9 @@ impl ConversationStore {
                                 .into_iter()
                                 .skip(existing_record.summary.imported_message_count);
                             for message in continuation {
+                                if record.messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
+                                    break;
+                                }
                                 if !record.messages.last().is_some_and(|last| {
                                     last.role == message.role && last.content == message.content
                                 }) {
@@ -632,11 +723,13 @@ impl ConversationStore {
 
     fn upsert_summary(&self, summary: ConversationSummary) {
         let mut summaries = self.summaries.write();
-        upsert_summary_into(&mut summaries, summary);
+        let mut next: Vec<Arc<ConversationSummary>> = summaries.iter().cloned().collect();
+        upsert_summary_into(&mut next, Arc::new(summary));
+        *summaries = Arc::new(next);
     }
 
     fn write_index(&self) -> AppResult<()> {
-        let snapshot = self.summaries.read().clone();
+        let snapshot = Arc::clone(&*self.summaries.read());
         atomic_write_json(
             &self.index_path,
             &ConversationIndexRef {
@@ -645,6 +738,98 @@ impl ConversationStore {
             },
         )
     }
+}
+
+pub(super) enum CappedReadError {
+    TooLarge { read_bytes: usize },
+    Io(std::io::Error),
+}
+
+pub(super) fn read_capped_reader<R: Read>(
+    mut reader: R,
+    limit: usize,
+) -> Result<Vec<u8>, CappedReadError> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    while buffer.len() < limit {
+        let to_read = (limit - buffer.len()).min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Ok(buffer),
+            Ok(n) => {
+                if buffer.capacity() < buffer.len() + n {
+                    let target = (buffer.capacity().saturating_mul(2))
+                        .max(buffer.len() + n)
+                        .min(limit);
+                    buffer.reserve_exact(target - buffer.len());
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CappedReadError::Io(error)),
+        }
+    }
+    let mut probe = [0u8; 1];
+    loop {
+        match reader.read(&mut probe) {
+            Ok(0) => return Ok(buffer),
+            Ok(n) => {
+                return Err(CappedReadError::TooLarge {
+                    read_bytes: limit.saturating_add(n),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CappedReadError::Io(error)),
+        }
+    }
+}
+
+pub(super) fn read_capped_file(path: &Path, limit: usize) -> Result<Vec<u8>, CappedReadError> {
+    let file = File::open(path).map_err(CappedReadError::Io)?;
+    read_capped_reader(file, limit)
+}
+
+fn validate_messages_within_caps(messages: &[ConversationMessage]) -> AppResult<()> {
+    if messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+        return Err(AppError::new(
+            crate::error::codes::REQUEST_TOO_LARGE,
+            format!("Conversation exceeds maximum of {MAX_MESSAGES_PER_CONVERSATION} messages"),
+        )
+        .with_details(serde_json::json!({
+            "kind": "conversation-messages",
+            "actualCount": messages.len(),
+            "limitCount": MAX_MESSAGES_PER_CONVERSATION,
+        })));
+    }
+    for (index, message) in messages.iter().enumerate() {
+        if message.content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(AppError::new(
+                crate::error::codes::REQUEST_TOO_LARGE,
+                format!(
+                    "Message content exceeds maximum size of {MAX_MESSAGE_CONTENT_BYTES} bytes"
+                ),
+            )
+            .with_details(serde_json::json!({
+                "kind": "message-content",
+                "messageIndex": index,
+                "actualBytes": message.content.len(),
+                "limitBytes": MAX_MESSAGE_CONTENT_BYTES,
+            })));
+        }
+        if let Some(attachments) = &message.attachments {
+            if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+                return Err(AppError::new(
+                    crate::error::codes::TOO_MANY_ATTACHMENTS,
+                    format!("Message exceeds maximum of {MAX_ATTACHMENTS_PER_MESSAGE} attachments"),
+                )
+                .with_details(serde_json::json!({
+                    "messageIndex": index,
+                    "actualCount": attachments.len(),
+                    "limitCount": MAX_ATTACHMENTS_PER_MESSAGE,
+                })));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -719,7 +904,10 @@ fn record_import_failure(result: &mut CodexImportResult, path: &Path, error: &st
     }
 }
 
-fn upsert_summary_into(summaries: &mut Vec<ConversationSummary>, summary: ConversationSummary) {
+fn upsert_summary_into(
+    summaries: &mut Vec<Arc<ConversationSummary>>,
+    summary: Arc<ConversationSummary>,
+) {
     if let Some(existing) = summaries.iter_mut().find(|item| item.id == summary.id) {
         *existing = summary;
     } else {
@@ -728,7 +916,7 @@ fn upsert_summary_into(summaries: &mut Vec<ConversationSummary>, summary: Conver
     sort_summaries(summaries);
 }
 
-fn sort_summaries(summaries: &mut [ConversationSummary]) {
+fn sort_summaries(summaries: &mut [Arc<ConversationSummary>]) {
     summaries.sort_by(|left, right| {
         right
             .updated_at

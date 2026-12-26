@@ -38,7 +38,12 @@ pub async fn agents_delete(id: String, state: State<'_, AppState>) -> AppResult<
 pub async fn agents_conversations_list(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ConversationSummary>> {
-    Ok(state.conversations.list())
+    Ok(state
+        .conversations
+        .list()
+        .iter()
+        .map(|summary| summary.as_ref().clone())
+        .collect())
 }
 
 #[tauri::command]

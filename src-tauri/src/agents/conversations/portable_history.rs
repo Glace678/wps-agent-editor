@@ -1,9 +1,140 @@
 use super::*;
 
+pub(super) const MAX_CODEX_ROLLOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_CODEX_ROLLOUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_CODEX_TITLE_INDEX_LINE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CODEX_TITLE_INDEX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_CODEX_TITLE_INDEX_ENTRIES: usize = 10_000;
+pub(super) const MAX_CODEX_CANDIDATES: usize = 20_000;
+pub(super) const MAX_CODEX_MESSAGES: usize = MAX_MESSAGES_PER_CONVERSATION;
+pub(super) const MAX_CODEX_SCAN_DEPTH: usize = 8;
+pub(super) const MAX_CODEX_JSONL_FILES: usize = MAX_STORED_CONVERSATIONS;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RolloutLimits {
+    pub(super) max_line_bytes: usize,
+    pub(super) max_file_bytes: u64,
+    pub(super) max_candidates: usize,
+    pub(super) max_messages: usize,
+    pub(super) max_message_content_bytes: usize,
+}
+
+impl Default for RolloutLimits {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: MAX_CODEX_ROLLOUT_LINE_BYTES,
+            max_file_bytes: MAX_CODEX_ROLLOUT_FILE_BYTES,
+            max_candidates: MAX_CODEX_CANDIDATES,
+            max_messages: MAX_CODEX_MESSAGES,
+            max_message_content_bytes: MAX_MESSAGE_CONTENT_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLineOutcome {
+    Eof,
+    Line,
+    SkippedOversized,
+    FileLimitExceeded,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+    total_bytes_read: &mut u64,
+    max_file_bytes: u64,
+) -> std::io::Result<BoundedLineOutcome> {
+    out.clear();
+    let mut exceeded_line_cap = false;
+    let mut read_any = false;
+
+    loop {
+        if *total_bytes_read >= max_file_bytes {
+            out.clear();
+            return Ok(BoundedLineOutcome::FileLimitExceeded);
+        }
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(if exceeded_line_cap {
+                    BoundedLineOutcome::SkippedOversized
+                } else if read_any {
+                    BoundedLineOutcome::Line
+                } else {
+                    BoundedLineOutcome::Eof
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if buf.is_empty() {
+            return Ok(if exceeded_line_cap {
+                BoundedLineOutcome::SkippedOversized
+            } else if read_any {
+                BoundedLineOutcome::Line
+            } else {
+                BoundedLineOutcome::Eof
+            });
+        }
+
+        let newline_pos = buf.iter().position(|&byte| byte == b'\n');
+        let chunk_len = newline_pos.map(|pos| pos + 1).unwrap_or(buf.len());
+        let remaining_file_bytes = (max_file_bytes - *total_bytes_read) as usize;
+        let to_consume = chunk_len.min(remaining_file_bytes);
+        let hit_file_limit_before_newline = to_consume < chunk_len;
+
+        if !exceeded_line_cap {
+            if out.len().saturating_add(to_consume) <= max_line_bytes {
+                out.extend_from_slice(&buf[..to_consume]);
+            } else {
+                exceeded_line_cap = true;
+                out.clear();
+            }
+        }
+        reader.consume(to_consume);
+        *total_bytes_read = total_bytes_read.saturating_add(to_consume as u64);
+        read_any = true;
+
+        if hit_file_limit_before_newline {
+            out.clear();
+            return Ok(BoundedLineOutcome::FileLimitExceeded);
+        }
+        if newline_pos.is_some() {
+            return Ok(if exceeded_line_cap {
+                BoundedLineOutcome::SkippedOversized
+            } else {
+                BoundedLineOutcome::Line
+            });
+        }
+    }
+}
+
+fn truncate_utf8_bytes(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+}
+
 pub(super) fn parse_codex_rollout(
     path: &Path,
     archived: bool,
     title_index: &HashMap<String, String>,
+) -> AppResult<ConversationRecord> {
+    parse_codex_rollout_with_limits(path, archived, title_index, RolloutLimits::default())
+}
+
+pub(super) fn parse_codex_rollout_with_limits(
+    path: &Path,
+    archived: bool,
+    title_index: &HashMap<String, String>,
+    limits: RolloutLimits,
 ) -> AppResult<ConversationRecord> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
@@ -23,20 +154,31 @@ pub(super) fn parse_codex_rollout(
     let mut original_provider = None;
     let mut original_model = None;
     let mut candidates = Vec::new();
-    let mut line = String::new();
+    let mut line_buf = Vec::new();
+    let mut total_bytes_read = 0u64;
     let mut ordinal = 0usize;
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error.into()),
+        match read_bounded_line(
+            &mut reader,
+            &mut line_buf,
+            limits.max_line_bytes,
+            &mut total_bytes_read,
+            limits.max_file_bytes,
+        )? {
+            BoundedLineOutcome::Eof | BoundedLineOutcome::FileLimitExceeded => break,
+            BoundedLineOutcome::SkippedOversized => {
+                ordinal += 1;
+                continue;
+            }
+            BoundedLineOutcome::Line => {}
         }
         let current_ordinal = ordinal;
         ordinal += 1;
-        let value = match serde_json::from_str::<Value>(&line) {
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        let value = match serde_json::from_str::<Value>(line) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -63,8 +205,9 @@ pub(super) fn parse_codex_rollout(
                 original_provider =
                     non_empty_string(payload.get("model_provider")).or(original_provider);
             }
-            "response_item" => {
-                if let Some(message) = response_item_message(payload) {
+            "response_item" if candidates.len() < limits.max_candidates => {
+                if let Some(mut message) = response_item_message(payload) {
+                    truncate_utf8_bytes(&mut message.content, limits.max_message_content_bytes);
                     candidates.push(MessageCandidate {
                         ordinal: current_ordinal,
                         priority: 0,
@@ -72,8 +215,9 @@ pub(super) fn parse_codex_rollout(
                     });
                 }
             }
-            "event_msg" => {
-                if let Some(message) = event_message(payload) {
+            "event_msg" if candidates.len() < limits.max_candidates => {
+                if let Some(mut message) = event_message(payload) {
+                    truncate_utf8_bytes(&mut message.content, limits.max_message_content_bytes);
                     candidates.push(MessageCandidate {
                         ordinal: current_ordinal,
                         priority: 1,
@@ -103,9 +247,13 @@ pub(super) fn parse_codex_rollout(
             )
         })
         .collect();
-    let mut kept_indices: Vec<usize> = Vec::with_capacity(candidates.len());
+    let mut kept_indices: Vec<usize> =
+        Vec::with_capacity(candidates.len().min(limits.max_messages));
     let mut last_kept: Option<(ChatRole, &str)> = None;
     for (index, candidate) in candidates.iter().enumerate() {
+        if kept_indices.len() >= limits.max_messages {
+            break;
+        }
         let content = candidate.message.content.trim();
         if content.is_empty()
             || (candidate.message.role == ChatRole::User && is_internal_user_context(content))
@@ -268,12 +416,48 @@ fn is_internal_user_context(value: &str) -> bool {
 }
 
 pub(super) fn read_codex_title_index(path: &Path) -> HashMap<String, String> {
+    read_codex_title_index_with_limits(
+        path,
+        MAX_CODEX_TITLE_INDEX_LINE_BYTES,
+        MAX_CODEX_TITLE_INDEX_FILE_BYTES,
+        MAX_CODEX_TITLE_INDEX_ENTRIES,
+    )
+}
+
+pub(super) fn read_codex_title_index_with_limits(
+    path: &Path,
+    max_line_bytes: usize,
+    max_file_bytes: u64,
+    max_entries: usize,
+) -> HashMap<String, String> {
     let Ok(file) = File::open(path) else {
         return HashMap::new();
     };
+    let mut reader = BufReader::new(file);
     let mut titles = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+    let mut line_buf = Vec::new();
+    let mut total_bytes_read = 0u64;
+
+    loop {
+        if titles.len() >= max_entries {
+            break;
+        }
+        match read_bounded_line(
+            &mut reader,
+            &mut line_buf,
+            max_line_bytes,
+            &mut total_bytes_read,
+            max_file_bytes,
+        ) {
+            Ok(BoundedLineOutcome::Eof | BoundedLineOutcome::FileLimitExceeded) => break,
+            Ok(BoundedLineOutcome::SkippedOversized) => continue,
+            Ok(BoundedLineOutcome::Line) => {}
+            Err(_) => break,
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let Some(id) = value.get("id").and_then(Value::as_str) else {
@@ -282,8 +466,12 @@ pub(super) fn read_codex_title_index(path: &Path) -> HashMap<String, String> {
         let Some(title) = value.get("thread_name").and_then(Value::as_str) else {
             continue;
         };
-        if Uuid::parse_str(id).is_ok() && !title.trim().is_empty() {
-            titles.insert(id.to_owned(), title.trim().to_owned());
+        let trimmed = title.trim();
+        if Uuid::parse_str(id).is_ok()
+            && !trimmed.is_empty()
+            && (titles.contains_key(id) || titles.len() < max_entries)
+        {
+            titles.insert(id.to_owned(), trimmed.to_owned());
         }
     }
     titles
@@ -294,16 +482,52 @@ pub(super) fn collect_jsonl_files(
     archived: bool,
     output: &mut Vec<CodexSource>,
 ) -> AppResult<()> {
+    collect_jsonl_files_with_limits(
+        path,
+        archived,
+        output,
+        0,
+        MAX_CODEX_SCAN_DEPTH,
+        MAX_CODEX_JSONL_FILES,
+    )
+}
+
+pub(super) fn collect_jsonl_files_with_limits(
+    path: &Path,
+    archived: bool,
+    output: &mut Vec<CodexSource>,
+    depth: usize,
+    max_depth: usize,
+    max_files: usize,
+) -> AppResult<()> {
+    if output.len() >= max_files {
+        return Ok(());
+    }
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
+        if output.len() >= max_files {
+            break;
+        }
         let entry = entry?;
         let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         if file_type.is_dir() {
-            collect_jsonl_files(&entry.path(), archived, output)?;
+            if depth < max_depth {
+                collect_jsonl_files_with_limits(
+                    &entry.path(),
+                    archived,
+                    output,
+                    depth + 1,
+                    max_depth,
+                    max_files,
+                )?;
+            }
         } else if file_type.is_file()
             && entry
                 .path()
@@ -670,5 +894,116 @@ mod tests {
         let expected = baseline_parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
         assert_eq!(actual.messages.len(), 6_000);
         assert_record_parity(&actual, &expected);
+    }
+
+    #[test]
+    fn parse_codex_rollout_skips_oversized_lines_and_caps_messages_and_file_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let lines = vec![
+            event_msg_line("user_message", "first-valid"),
+            event_msg_line("agent_message", &"x".repeat(1_024)),
+            event_msg_line("agent_message", "second-valid"),
+            event_msg_line("user_message", "third-valid"),
+            event_msg_line("agent_message", "fourth-valid"),
+        ];
+        let path = write_rollout(temp.path(), &lines);
+
+        // Per-line byte cap skips the 1 KiB line without failing, and message cap limits output.
+        let record = parse_codex_rollout_with_limits(
+            &path,
+            false,
+            &HashMap::new(),
+            RolloutLimits {
+                max_line_bytes: 256,
+                max_file_bytes: 64 * 1024,
+                max_candidates: 10,
+                max_messages: 2,
+                max_message_content_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(record.messages.len(), 2);
+        assert_eq!(record.messages[0].content, "first-valid");
+        assert_eq!(record.messages[1].content, "second-valid");
+
+        // Total file byte cap stops reading early without failing.
+        let small_file_record = parse_codex_rollout_with_limits(
+            &path,
+            false,
+            &HashMap::new(),
+            RolloutLimits {
+                max_line_bytes: 256,
+                max_file_bytes: (lines[0].len() + 2) as u64,
+                max_candidates: 10,
+                max_messages: 10,
+                max_message_content_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(small_file_record.messages.len(), 1);
+        assert_eq!(small_file_record.messages[0].content, "first-valid");
+    }
+
+    #[test]
+    fn read_codex_title_index_enforces_line_file_and_entry_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let id1 = "019dd33c-0a04-7843-9b8e-26a7040aeb01";
+        let id2 = "019dd33c-0a04-7843-9b8e-26a7040aeb02";
+        let id3 = "019dd33c-0a04-7843-9b8e-26a7040aeb03";
+        let id4 = "019dd33c-0a04-7843-9b8e-26a7040aeb04";
+        let oversized_title = "z".repeat(512);
+        let body = format!(
+            "{{\"id\":\"{id1}\",\"thread_name\":\"First\"}}\n\
+             {{\"id\":\"{id2}\",\"thread_name\":\"{oversized_title}\"}}\n\
+             {{\"id\":\"{id3}\",\"thread_name\":\"Third\"}}\n\
+             {{\"id\":\"{id4}\",\"thread_name\":\"Fourth\"}}\n"
+        );
+        fs::write(&path, body).unwrap();
+
+        let titles = read_codex_title_index_with_limits(&path, 128, 16 * 1024, 2);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles.get(id1).map(String::as_str), Some("First"));
+        assert!(!titles.contains_key(id2));
+        assert_eq!(titles.get(id3).map(String::as_str), Some("Third"));
+        assert!(!titles.contains_key(id4));
+    }
+
+    #[test]
+    fn collect_jsonl_files_enforces_depth_file_count_and_skips_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let level1 = root.join("l1");
+        let level2 = level1.join("l2");
+        let level3 = level2.join("l3");
+        fs::create_dir_all(&level3).unwrap();
+
+        fs::write(root.join("a.jsonl"), "").unwrap();
+        fs::write(level1.join("b.jsonl"), "").unwrap();
+        fs::write(level2.join("c.jsonl"), "").unwrap();
+        fs::write(level3.join("d.jsonl"), "").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, level1.join("cycle_link")).unwrap();
+        }
+
+        // Depth limit 2 includes root (0), l1 (1), l2 (2), and excludes l3 (3).
+        let mut depth_bounded = Vec::new();
+        collect_jsonl_files_with_limits(&root, false, &mut depth_bounded, 0, 2, 100).unwrap();
+        let names: Vec<String> = depth_bounded
+            .iter()
+            .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"a.jsonl".to_owned()));
+        assert!(names.contains(&"b.jsonl".to_owned()));
+        assert!(names.contains(&"c.jsonl".to_owned()));
+        assert!(!names.contains(&"d.jsonl".to_owned()));
+
+        // File count limit stops once max_files is reached.
+        let mut count_bounded = Vec::new();
+        collect_jsonl_files_with_limits(&root, false, &mut count_bounded, 0, 10, 2).unwrap();
+        assert_eq!(count_bounded.len(), 2);
     }
 }
