@@ -1,4 +1,4 @@
-export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel'
+export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
 export interface AgentEditCommand {
   action:
@@ -91,6 +91,11 @@ export interface DocumentPosition {
   line?: number
   column?: number
   offset?: number
+  sheet?: string
+  row?: number
+  col?: number
+  ref?: string
+  page?: number
 }
 
 export interface DocumentRange {

@@ -508,7 +508,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return null
   }
 
-  const locateAgentOffset = (offset: number | undefined): { left: number; top: number } | null => {
+  const locateAgentOffsetSync = (offset: number | undefined): { left: number; top: number } | null => {
     if (typeof offset !== 'number' || !Number.isFinite(offset)) return null
     const root = editorRootRef.current
     const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
@@ -545,25 +545,90 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return null
   }
 
+  const locateAgentOffset = async (
+    offset: number | undefined,
+    isStale?: () => boolean,
+  ): Promise<{ left: number; top: number } | null> => {
+    if (typeof offset !== 'number' || !Number.isFinite(offset)) return null
+    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+    const view = (activeEditor as {
+      view?: {
+        state?: { doc?: { content?: { size?: number } } }
+      }
+    } | null)?.view
+    const maxPos = view?.state?.doc?.content?.size ?? offset
+    const clamped = Math.max(0, Math.min(Math.floor(offset), maxPos))
+    const presentation =
+      (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
+      ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
+    const scrollOptions = { block: 'center' as const, behavior: 'auto' as const }
+    if (typeof presentation?.scrollToPositionAsync === 'function') {
+      try {
+        await presentation.scrollToPositionAsync(clamped, scrollOptions)
+      } catch {
+        /* Fall back to direct coords lookup when async presentation scroll fails. */
+      }
+      if (isStale?.()) return null
+    } else if (typeof presentation?.scrollToPosition === 'function') {
+      try {
+        presentation.scrollToPosition(clamped, scrollOptions)
+      } catch {
+        /* Fall back to direct coords lookup when presentation scroll fails. */
+      }
+    }
+    return locateAgentOffsetSync(clamped)
+  }
+
   useEffect(() => {
     let timer: number | null = null
-    const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
-      if (event.engine !== 'superdoc' || !event.operationId) return
-      if (event.type !== 'operation-prepared' && event.type !== 'operation-applied') return
-      const located = locateAgentOffset(event.position?.offset) ?? locateAgentText(event.text)
-      const root = editorRootRef.current
-      setAgentPointer({
-        label: event.agentName || 'Agent',
-        left: located?.left ?? (root ? root.clientWidth / 2 : 0),
-        top: located?.top ?? (root ? root.clientHeight / 2 : 0),
-      })
+    let disposed = false
+    let locateToken = 0
+
+    const showPointer = (label: string, left: number, top: number) => {
+      setAgentPointer({ label, left, top })
       if (timer != null) clearTimeout(timer)
       timer = window.setTimeout(() => {
         timer = null
         setAgentPointer(null)
       }, 1800)
+    }
+
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
+      if (event.engine !== 'superdoc' || !event.operationId) return
+      if (event.type !== 'operation-prepared' && event.type !== 'operation-applied') return
+
+      const hasOffset = typeof event.position?.offset === 'number' && Number.isFinite(event.position.offset)
+      if (event.type === 'operation-prepared' && !hasOffset) return
+      if (event.type === 'operation-applied' && !hasOffset && !event.text) return
+
+      const token = ++locateToken
+      const isStale = () => disposed || locateToken !== token
+
+      void (async () => {
+        let located: { left: number; top: number } | null = null
+        try {
+          located = await locateAgentOffset(event.position?.offset, isStale)
+        } catch {
+          /* Best-effort Word offset navigation must not reject. */
+        }
+        if (isStale()) return
+        if (!located) {
+          located = locateAgentText(event.text)
+        }
+        if (!located) {
+          if (event.type === 'operation-prepared') return
+          const root = editorRootRef.current
+          if (!root) return
+          showPointer(event.agentName || 'Agent', root.clientWidth / 2, root.clientHeight / 2)
+          return
+        }
+        showPointer(event.agentName || 'Agent', located.left, located.top)
+      })()
     })
+
     return () => {
+      disposed = true
+      locateToken += 1
       unsubscribe()
       if (timer != null) clearTimeout(timer)
     }
@@ -1380,13 +1445,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                   void presentation.scrollToPositionAsync(targetPos, scrollOptions).then((scrolled) => {
                     if (outlineNavTokenRef.current !== navToken) return
                     applySelection()
-                    if (!scrolled && !locateAgentOffset(targetPos)) {
+                    if (!scrolled && !locateAgentOffsetSync(targetPos)) {
                       fallbackScrollByText()
                     }
                   }).catch(() => {
                     if (outlineNavTokenRef.current !== navToken) return
                     applySelection()
-                    if (!locateAgentOffset(targetPos)) {
+                    if (!locateAgentOffsetSync(targetPos)) {
                       fallbackScrollByText()
                     }
                   })
@@ -1397,7 +1462,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                   return
                 }
                 applySelection()
-                if (!locateAgentOffset(targetPos)) {
+                if (!locateAgentOffsetSync(targetPos)) {
                   fallbackScrollByText()
                 }
               })

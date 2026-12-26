@@ -7,6 +7,7 @@ import type {
   DocumentEvent,
   DocumentOperationResult,
   DocumentPosition,
+  DocumentRange,
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { LiveOperationQueue } from './live-operation-queue'
@@ -22,6 +23,8 @@ import {
   replaceWordTextEnhanced,
 } from './word-document-ops'
 import {
+  formatA1Ref,
+  parseA1Ref,
   readExcelDocument,
   setExcelCellsBatch,
   setExcelCellValue,
@@ -150,13 +153,134 @@ function engineForKind(kind: DocKind): DocumentEngine | undefined {
   if (kind === 'text' && state.codeEditor) return 'monaco'
   if (kind === 'word') return 'superdoc'
   if (kind === 'excel') return 'excel'
+  if (kind === 'pdf') return 'pdf'
   if (kind === 'text') return 'text'
   return undefined
 }
 
+function excelPositionFromTarget(
+  target: { sheet?: unknown; row?: unknown; col?: unknown; ref?: unknown },
+  fallbackSheet?: string,
+): DocumentPosition | undefined {
+  const parsed = typeof target.ref === 'string' ? parseA1Ref(target.ref) : null
+  const sheet = parsed?.sheet
+    ?? (typeof target.sheet === 'string' && target.sheet.trim().length > 0 ? target.sheet.trim() : undefined)
+    ?? (typeof fallbackSheet === 'string' && fallbackSheet.trim().length > 0 ? fallbackSheet.trim() : undefined)
+  const row = parsed?.row
+    ?? (typeof target.row === 'number' && Number.isInteger(target.row) && target.row >= 0 ? target.row : undefined)
+  const col = parsed?.col
+    ?? (typeof target.col === 'number' && Number.isInteger(target.col) && target.col >= 0 ? target.col : undefined)
+  const ref = parsed?.ref
+    ?? (row !== undefined && col !== undefined ? formatA1Ref(row, col) : undefined)
+  if (sheet === undefined && row === undefined && col === undefined && ref === undefined) {
+    return undefined
+  }
+  return {
+    ...(sheet !== undefined ? { sheet } : {}),
+    ...(row !== undefined ? { row } : {}),
+    ...(col !== undefined ? { col } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+  }
+}
+
 function positionForCommand(command: AgentEditCommand): DocumentPosition | undefined {
-  if (typeof command.line !== 'number' || typeof command.column !== 'number') return undefined
-  return { line: command.line, column: command.column }
+  if (command.action === 'readDocument') return undefined
+  if (typeof command.line === 'number' && typeof command.column === 'number') {
+    return { line: command.line, column: command.column }
+  }
+  if (command.action === 'setCellValue') {
+    return excelPositionFromTarget(command)
+  }
+  if (command.action === 'setCells' && Array.isArray(command.cells) && command.cells.length > 0) {
+    return excelPositionFromTarget(command.cells[0], command.sheet)
+  }
+  return undefined
+}
+
+function positionFromResult(result: Record<string, unknown>): DocumentPosition | undefined {
+  if (typeof result.offset === 'number' && Number.isFinite(result.offset)) {
+    return { offset: result.offset }
+  }
+  const directExcel = excelPositionFromTarget(result)
+  if (directExcel) return directExcel
+  if (Array.isArray(result.updated) && result.updated.length > 0) {
+    const first = result.updated[0]
+    if (first && typeof first === 'object') {
+      const updatedExcel = excelPositionFromTarget(first as Record<string, unknown>)
+      if (updatedExcel) return updatedExcel
+    }
+  }
+  if (typeof result.page === 'number' && Number.isFinite(result.page)) {
+    return { page: result.page }
+  }
+  if (
+    Array.isArray(result.updatedPages)
+    && typeof result.updatedPages[0] === 'number'
+    && Number.isFinite(result.updatedPages[0])
+  ) {
+    return { page: result.updatedPages[0] }
+  }
+  if (Array.isArray(result.results)) {
+    for (let i = result.results.length - 1; i >= 0; i--) {
+      const entry = result.results[i]
+      if (entry && typeof entry === 'object') {
+        const subPos = positionFromResult(entry as Record<string, unknown>)
+        if (subPos) return subPos
+      }
+    }
+  }
+  return undefined
+}
+
+function rangeFromResult(result: Record<string, unknown>): DocumentRange | undefined {
+  if (Array.isArray(result.updated) && result.updated.length > 1) {
+    const first = result.updated[0]
+    if (!first || typeof first !== 'object') return undefined
+    const anchor = excelPositionFromTarget(first as Record<string, unknown>)
+    if (!anchor || anchor.row === undefined || anchor.col === undefined) return undefined
+    const targetSheet = anchor.sheet
+    let minRow = anchor.row
+    let maxRow = anchor.row
+    let minCol = anchor.col
+    let maxCol = anchor.col
+    for (let i = 1; i < result.updated.length; i++) {
+      const item = result.updated[i]
+      if (!item || typeof item !== 'object') continue
+      const pos = excelPositionFromTarget(item as Record<string, unknown>)
+      if (!pos || pos.row === undefined || pos.col === undefined) continue
+      if (targetSheet !== undefined && pos.sheet !== undefined && pos.sheet !== targetSheet) continue
+      if (pos.row < minRow) minRow = pos.row
+      if (pos.row > maxRow) maxRow = pos.row
+      if (pos.col < minCol) minCol = pos.col
+      if (pos.col > maxCol) maxCol = pos.col
+    }
+    if (maxRow > minRow || maxCol > minCol) {
+      return {
+        start: {
+          ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
+          row: minRow,
+          col: minCol,
+          ref: formatA1Ref(minRow, minCol),
+        },
+        end: {
+          ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
+          row: maxRow,
+          col: maxCol,
+          ref: formatA1Ref(maxRow, maxCol),
+        },
+      }
+    }
+  }
+  if (Array.isArray(result.results)) {
+    for (let i = result.results.length - 1; i >= 0; i--) {
+      const entry = result.results[i]
+      if (entry && typeof entry === 'object') {
+        const subRange = rangeFromResult(entry as Record<string, unknown>)
+        if (subRange) return subRange
+      }
+    }
+  }
+  return undefined
 }
 
 export const documentBridge = {
@@ -382,11 +506,14 @@ export const documentBridge = {
           }
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
           if (appliedMutation) state.revision += 1
-          const appliedPosition = positionForCommand(operation)
-            ?? (typeof normalized.offset === 'number' ? { offset: normalized.offset } : undefined)
+          const appliedPosition = appliedMutation
+            ? (positionFromResult(normalized) ?? positionForCommand(operation))
+            : undefined
+          const appliedRange = appliedMutation ? rangeFromResult(normalized) : undefined
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
             position: appliedPosition,
+            ...(appliedRange ? { range: appliedRange } : {}),
           })
           if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
           if (operation.runId && !operationQueue.isCancelled(operation.runId)) {

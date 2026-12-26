@@ -8,7 +8,9 @@ import type { Op, Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
+import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
+import { parseA1Ref } from '../agent/excel-document-ops'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
@@ -557,6 +559,82 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     const stop = startDprWatcher()
     return () => stop?.()
   }, [startDprWatcher])
+
+  useEffect(() => {
+    let pendingScrollFrame: number | null = null
+
+    const cancelPendingScroll = () => {
+      if (pendingScrollFrame === null) return
+      window.cancelAnimationFrame(pendingScrollFrame)
+      pendingScrollFrame = null
+    }
+
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
+      if (event.engine !== 'excel' || event.type !== 'operation-applied') return
+      const workbook = workbookRef.current
+      if (!workbook) return
+
+      const position = event.position
+      const range = event.range
+      const parsedRef = typeof position?.ref === 'string' ? parseA1Ref(position.ref) : null
+      const targetSheetName = position?.sheet ?? range?.start.sheet ?? parsedRef?.sheet
+      const startRow = range?.start.row ?? position?.row ?? parsedRef?.row
+      const startCol = range?.start.col ?? position?.col ?? parsedRef?.col
+      const endRow = range?.end?.row ?? startRow
+      const endCol = range?.end?.col ?? startCol
+      if (targetSheetName === undefined && (startRow === undefined || startCol === undefined)) return
+
+      try {
+        const allSheets = workbook.getAllSheets?.() ?? []
+        const targetSheet = targetSheetName
+          ? (allSheets.find((s) => s.name === targetSheetName)
+            ?? allSheets.find((s) => s.name?.toLowerCase() === targetSheetName.toLowerCase()))
+          : (allSheets.find((s) => Number(s.status) === 1) ?? allSheets[0])
+
+        let switchedSheet = false
+        if (targetSheet?.id && Number(targetSheet.status) !== 1 && typeof workbook.activateSheet === 'function') {
+          workbook.activateSheet({ id: targetSheet.id })
+          switchedSheet = true
+        }
+
+        if (typeof startRow === 'number' && typeof startCol === 'number') {
+          const r0 = Math.max(0, Math.min(startRow, endRow ?? startRow))
+          const r1 = Math.max(r0, endRow ?? startRow)
+          const c0 = Math.max(0, Math.min(startCol, endCol ?? startCol))
+          const c1 = Math.max(c0, endCol ?? startCol)
+          const sheetOpts = targetSheet?.id ? { id: targetSheet.id } : undefined
+          if (typeof workbook.setSelection === 'function') {
+            workbook.setSelection([{ row: [r0, r1], column: [c0, c1] }], sheetOpts)
+          }
+          if (typeof workbook.scroll === 'function') {
+            const scrollOptions = {
+              targetRow: Math.max(0, r0 - 2),
+              targetColumn: Math.max(0, c0 - 1),
+            }
+            cancelPendingScroll()
+            workbook.scroll(scrollOptions)
+            if (switchedSheet) {
+              pendingScrollFrame = window.requestAnimationFrame(() => {
+                pendingScrollFrame = null
+                try {
+                  workbookRef.current?.scroll?.(scrollOptions)
+                } catch {
+                  /* Best-effort post-sheet-switch scroll must not throw. */
+                }
+              })
+            }
+          }
+        }
+      } catch {
+        /* Best-effort Excel auto-locate must not disrupt documentBridge.execute. */
+      }
+    })
+
+    return () => {
+      cancelPendingScroll()
+      unsubscribe()
+    }
+  }, [])
 
   // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
   // initSheetData populates `data` from `celldata`, so live sheets must be
