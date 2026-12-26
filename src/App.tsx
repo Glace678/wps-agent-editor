@@ -18,7 +18,7 @@ import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
-import { performClipboardPaste } from '@/lib/clipboard-paste'
+import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
@@ -32,18 +32,52 @@ type EditMenuAction = Extract<
 >
 type ZoomMenuAction = Extract<OfficeActionId, 'zoomIn' | 'zoomOut' | 'zoomReset'>
 
-function runEditMenuAction(
+let lastFocusedEditable: HTMLElement | null = null
+
+function isMenuFocusTarget(target: EventTarget | null): boolean {
+  return target instanceof Element
+    && Boolean(target.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+}
+
+export function rememberFocusedEditable(target: EventTarget | null): void {
+  if (isMenuFocusTarget(target)) return
+  if (target instanceof HTMLElement && isEditable(target)) {
+    lastFocusedEditable = target
+  } else {
+    lastFocusedEditable = null
+  }
+}
+
+export function restoreFocusedEditable(): HTMLElement | null {
+  const active = document.activeElement
+  if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
+    lastFocusedEditable = active
+    return active
+  }
+  if (lastFocusedEditable && lastFocusedEditable.isConnected && isEditable(lastFocusedEditable)) {
+    try {
+      lastFocusedEditable.focus({ preventScroll: true })
+    } catch {
+      lastFocusedEditable.focus()
+    }
+    return lastFocusedEditable
+  }
+  return null
+}
+
+export function runEditMenuAction(
   action: EditMenuAction,
   fallbackCommand: string,
   pasteHint?: string,
 ): void {
+  const restoredTarget = restoreFocusedEditable()
   if (!invokeOfficeAction(action)) {
     // Binary editors intentionally defer these commands to the WebView. A menu
     // selection needs an explicit command because no keyboard default follows.
     if (action === 'paste') {
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
-      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste')
+      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
       return
     }
     document.execCommand(fallbackCommand)
@@ -85,6 +119,15 @@ export default function App() {
 
   // Wire document.visibilitychange and idle TTL cache eviction for all registered caches.
   useEffect(() => installCacheVisibilityLifecycle(), [])
+
+  // Preserve the last focused editable element before top menu clicks steal focus.
+  useEffect(() => {
+    const handleFocusIn = (event: FocusEvent) => {
+      rememberFocusedEditable(event.target)
+    }
+    document.addEventListener('focusin', handleFocusIn, true)
+    return () => document.removeEventListener('focusin', handleFocusIn, true)
+  }, [])
 
   useEffect(() => {
     if (!isTauriAvailable()) return

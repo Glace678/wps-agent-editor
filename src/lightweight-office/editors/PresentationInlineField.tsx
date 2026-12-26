@@ -259,6 +259,11 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   return { text, metrics, saving, change, close, commit, hasDraft, onSlideHostMouseDown, suppressStageClickFocusRef }
 }
 
+export function isMenuFocusTransition(relatedTarget: EventTarget | null): boolean {
+  return relatedTarget instanceof Element
+    && Boolean(relatedTarget.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+}
+
 export function PresentationInlineField({ field }: { field: ReturnType<typeof usePresentationInlineField> }) {
   const { t } = useTranslation()
   if (!field.metrics) return null
@@ -268,7 +273,10 @@ export function PresentationInlineField({ field }: { field: ReturnType<typeof us
         readOnly={field.saving}
         aria-busy={field.saving || undefined}
         onChange={event => { if (!field.saving) field.change(event.target.value) }}
-        onBlur={() => void field.commit()}
+        onBlur={event => {
+          if (isMenuFocusTransition(event.relatedTarget)) return
+          void field.commit()
+        }}
         onKeyDown={event => {
           if (event.key === 'Escape') { event.preventDefault(); if (!field.saving) field.close(); return }
           if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void field.commit(); return }

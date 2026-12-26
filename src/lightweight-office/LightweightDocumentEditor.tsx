@@ -4,6 +4,7 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useS
 import { FileText, Keyboard } from 'lucide-react'
 import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
+import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
@@ -19,6 +20,62 @@ import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } fro
 
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
+
+const MONACO_CLIPBOARD_ACTIONS = {
+  cut: 'editor.action.clipboardCutAction',
+  copy: 'editor.action.clipboardCopyAction',
+  paste: 'editor.action.clipboardPasteAction',
+} as const
+
+export type CodeClipboardAction = keyof typeof MONACO_CLIPBOARD_ACTIONS
+
+export interface MonacoClipboardEditorLike {
+  hasTextFocus: () => boolean
+  hasWidgetFocus: () => boolean
+  focus: () => void
+  getAction: (id: string) => { isSupported: () => boolean; run: () => Promise<void> | void } | null | undefined
+  trigger: (source: string | null | undefined, handlerId: string, payload: unknown) => void
+}
+
+function isExternalEditableActive(): boolean {
+  const active = typeof document !== 'undefined' && document.activeElement instanceof Element
+    ? document.activeElement
+    : null
+  if (!active || !isEditable(active)) return false
+  return !active.closest('[data-code-editor-root], .monaco-editor')
+}
+
+export function delegateCodeEditorClipboardAction(
+  action: CodeClipboardAction,
+  loadEditors?: () => Promise<readonly MonacoClipboardEditorLike[]>,
+): boolean | Promise<void> {
+  if (isExternalEditableActive()) return false
+  if (!loadEditors && typeof document !== 'undefined' && !document.querySelector('[data-code-editor-root] .monaco-editor')) {
+    return false
+  }
+  const actionId = MONACO_CLIPBOARD_ACTIONS[action]
+  const resolveEditors = loadEditors
+    ?? (async () => {
+      const monaco = await import('monaco-editor')
+      return monaco.editor.getEditors()
+    })
+
+  return resolveEditors()
+    .then(async (editors) => {
+      const editor = editors.find((item) => item.hasTextFocus() || item.hasWidgetFocus()) ?? editors[0] ?? null
+      if (!editor) return
+      editor.focus()
+      const editorAction = editor.getAction(actionId)
+      if (editorAction?.isSupported()) {
+        await editorAction.run()
+        return
+      }
+      editor.trigger('menu', actionId, null)
+    })
+    .catch((error: unknown) => {
+      console.error('[CodeEditor] Clipboard action failed:', action, error)
+    })
+}
 
 function clearMuPdfWarmPool(shouldClear?: () => boolean): void {
   void import('./pdf/mupdf-client')
@@ -755,9 +812,9 @@ export function LightweightDocumentEditor() {
     nextTab: () => switchTabByOffset(1),
     previousTab: () => switchTabByOffset(-1),
     close: closeActiveTab,
-    cut: () => false,
-    copy: () => false,
-    paste: () => false,
+    cut: () => delegateCodeEditorClipboardAction('cut'),
+    copy: () => delegateCodeEditorClipboardAction('copy'),
+    paste: () => delegateCodeEditorClipboardAction('paste'),
     selectAll: () => false,
     undo: () => false,
     redo: () => false,
