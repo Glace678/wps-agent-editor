@@ -564,6 +564,7 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
         &target,
         &counters,
         Err(AppError::new(codes::PROVIDER_ERROR, "upstream 502")),
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -594,10 +595,234 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
         &target,
         &counters,
         Err(provider::cancelled_error()),
+        false,
     );
-    assert_eq!(cancelled.unwrap_err().code, "cancelled");
+    assert_eq!(cancelled.unwrap_err().code, codes::CANCELLED);
+    assert_eq!(counters.lock().failures.len(), 1);
+
+    // Non-cancelled errors racing with cancellation also propagate as cancelled
+    // without recording a false failure or emitting a spurious error event.
+    let raced_err = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &target,
+        &counters,
+        Err(AppError::new(codes::PROVIDER_ERROR, "socket closed")),
+        true,
+    );
+    assert_eq!(raced_err.unwrap_err().code, codes::CANCELLED);
+    assert_eq!(counters.lock().failures.len(), 1);
+
+    // A peer result finishing right as cancellation fires is still preserved in
+    // counters.results while propagating cancelled to skip extra agent-tool events.
+    let completed_peer = test_agent("peer-ok", "Peer OK");
+    let completed_result = AgentTaskResult::from_agent(
+        &completed_peer,
+        "inv-peer-ok".to_owned(),
+        "Completed right before cancel".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let raced_ok = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &completed_peer,
+        &counters,
+        Ok(completed_result),
+        true,
+    );
+    assert_eq!(raced_ok.unwrap_err().code, codes::CANCELLED);
+    assert_eq!(
+        counters
+            .lock()
+            .results
+            .get("peer-ok")
+            .map(Vec::len)
+            .unwrap_or(0),
+        1
+    );
     assert_eq!(counters.lock().failures.len(), 1);
 
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn directed_cancellation_preserves_completed_peers_and_records_root_failure() {
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let peer_unused = test_agent("peer-unused", "Peer Unused");
+    let selected = vec![director.clone(), peer_ok.clone(), peer_unused.clone()];
+
+    let ok_result = AgentTaskResult::from_agent(
+        &peer_ok,
+        "inv-peer-ok".to_owned(),
+        "Peer OK output".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let counters = Mutex::new(DelegationCounters::default());
+    counters
+        .lock()
+        .results
+        .entry(peer_ok.id.clone())
+        .or_default()
+        .push(ok_result);
+
+    let cancel_error = provider::cancelled_error();
+    let cancel_message = cancel_error.message.clone();
+    let (results, event) = finalize_directed_run(
+        "run-dir-cancel",
+        &selected,
+        &director.id,
+        Err(cancel_error),
+        &counters,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(event.event_type, "run-cancelled");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].agent_id, "peer-ok");
+
+    let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+    let payload_results = payload["results"].as_array().unwrap();
+    assert_eq!(payload_results.len(), 1);
+    assert_eq!(payload_results[0]["agentId"], "peer-ok");
+    assert_eq!(payload_results[0]["response"], "Peer OK output");
+
+    let payload_failures = payload["failures"].as_array().unwrap();
+    assert_eq!(payload_failures.len(), 1);
+    assert_eq!(payload_failures[0]["agentId"], "director");
+    assert_eq!(payload_failures[0]["error"], cancel_message);
+
+    let payload_skipped: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped, vec!["peer-unused"]);
+}
+
+#[test]
+fn directed_cancellation_with_zero_completed_peers_returns_empty_results() {
+    let director = test_agent("director", "Director");
+    let peer_a = test_agent("peer-a", "Peer A");
+    let selected = vec![director.clone(), peer_a.clone()];
+    let counters = Mutex::new(DelegationCounters::default());
+
+    let (results, event) = finalize_directed_run(
+        "run-dir-cancel-empty",
+        &selected,
+        &director.id,
+        Err(AppError::new(codes::PROVIDER_ERROR, "stream aborted")),
+        &counters,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(event.event_type, "run-cancelled");
+    assert!(results.is_empty());
+
+    let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+    assert!(payload["results"].as_array().unwrap().is_empty());
+    let payload_failures = payload["failures"].as_array().unwrap();
+    assert_eq!(payload_failures.len(), 1);
+    assert_eq!(payload_failures[0]["agentId"], "director");
+    assert_eq!(payload_failures[0]["error"], "stream aborted");
+    let payload_skipped: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped, vec!["peer-a"]);
+}
+
+#[test]
+fn directed_cancellation_after_root_completion_preserves_root_and_peers() {
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let peer_unused = test_agent("peer-unused", "Peer Unused");
+    let selected = vec![director.clone(), peer_ok.clone(), peer_unused.clone()];
+
+    let root_result = AgentTaskResult::from_agent(
+        &director,
+        "inv-director".to_owned(),
+        "Director final output".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let ok_result = AgentTaskResult::from_agent(
+        &peer_ok,
+        "inv-peer-ok".to_owned(),
+        "Peer OK output".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let counters = Mutex::new(DelegationCounters::default());
+    counters
+        .lock()
+        .results
+        .entry(peer_ok.id.clone())
+        .or_default()
+        .push(ok_result);
+
+    let (results, event) = finalize_directed_run(
+        "run-dir-cancel-after-root",
+        &selected,
+        &director.id,
+        Ok(root_result),
+        &counters,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(event.event_type, "run-cancelled");
+    let result_ids: Vec<&str> = results
+        .iter()
+        .map(|result| result.agent_id.as_str())
+        .collect();
+    assert_eq!(result_ids, vec!["director", "peer-ok"]);
+
+    let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+    let payload_result_ids: Vec<&str> = payload["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_result_ids, vec!["director", "peer-ok"]);
+    assert!(payload["failures"].as_array().unwrap().is_empty());
+    let payload_skipped: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped, vec!["peer-unused"]);
+}
+
+#[test]
+fn directed_non_cancelled_error_still_propagates() {
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let selected = vec![director.clone(), peer_ok.clone()];
+    let counters = Mutex::new(DelegationCounters::default());
+
+    let err = finalize_directed_run(
+        "run-dir-err",
+        &selected,
+        &director.id,
+        Err(AppError::new(codes::PROVIDER_ERROR, "upstream 500")),
+        &counters,
+        false,
+    )
+    .unwrap_err();
+
+    assert_eq!(err.code, codes::PROVIDER_ERROR);
+    assert_eq!(err.message, "upstream 500");
 }
