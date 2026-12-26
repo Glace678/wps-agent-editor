@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
+import { isImeComposing } from '@/lib/ime'
 import {
   BookOpen,
   ChevronDown,
@@ -204,6 +205,7 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
                 }}
                 onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
                 onKeyDown={onOutlineSelect ? (event) => {
+                  if (isImeComposing(event)) return
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault()
                     onOutlineSelect(item)
@@ -289,6 +291,7 @@ export function WordViewStatusBar({
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         setMenuOpen(false)
@@ -488,6 +491,7 @@ export function WordViewStatusBar({
                       onChange={(event) => setCustomPercent(event.target.value)}
                       onBlur={commitCustomPercent}
                       onKeyDown={(event) => {
+                        if (isImeComposing(event)) return
                         if (event.key === 'Enter') {
                           commitCustomPercent()
                           setMenuOpen(false)

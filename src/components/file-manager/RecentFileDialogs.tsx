@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { Check, Copy, FileText, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatDate, formatFileSize, formatShortDate } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useEditorStore } from '@/stores/editor.store'
 import { FileIcon } from './FileIcon'
@@ -24,6 +25,7 @@ function ModalShell({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.stopPropagation()
         onClose()
@@ -146,6 +148,7 @@ export function RenameDialog({
           setError(null)
         }}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return
           if (event.key === 'Enter') void submit()
         }}
       />

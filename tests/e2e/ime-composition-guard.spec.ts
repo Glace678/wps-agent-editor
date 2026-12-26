@@ -1,0 +1,228 @@
+import { expect, test, type Page } from './support/browser-acceptance'
+import { e2eTestTimeout } from './support/timeouts'
+
+async function installDesktopMock(
+  page: Page,
+  options: {
+    filePath: string
+    extension: string
+    content: string
+    recentFiles?: Array<{ path: string; name: string; lastOpened: number }>
+  },
+): Promise<void> {
+  await page.addInitScript(
+    ({ filePath, extension, content, recentFiles }) => {
+      const encoded = Array.from(new TextEncoder().encode(content))
+      const renameCalls: Array<{ path: string; newName: string }> = []
+      Object.assign(window, { __IME_E2E_RENAME_CALLS__: renameCalls })
+
+      const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+        if (command === 'plugin:event|listen') return 1
+        if (command === 'plugin:event|unlisten') return null
+        if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+        if (command === 'files_session_load') {
+          return {
+            mainDirectory: null,
+            currentDirectory: null,
+            recentDirectories: [],
+            openFiles: [{ path: filePath, grantId: 'doc-grant' }],
+            activeFile: filePath,
+          }
+        }
+        if (command === 'files_stat') {
+          return {
+            exists: true,
+            size: encoded.length,
+            modifiedAt: 1_788_825_600_000,
+            createdAt: 1_788_825_600_000,
+            extension,
+          }
+        }
+        if (command === 'documents_read_file') return Uint8Array.from(encoded)
+        if (command === 'files_read_text') return content
+        if (command === 'files_get_recent') return recentFiles ?? []
+        if (command === 'files_rename') {
+          renameCalls.push({
+            path: String(args?.path ?? ''),
+            newName: String(args?.newName ?? ''),
+          })
+          return { success: true, recent: recentFiles ?? [] }
+        }
+        if (command === 'providers_auth_status') return {}
+        if (command === 'agents_conversations_import_codex') {
+          return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+        }
+        if (
+          [
+            'files_list',
+            'files_search',
+            'agents_list',
+            'agents_conversations_list',
+            'providers_list',
+            'documents_list_fonts',
+            'app_take_startup_files',
+            'app_take_recovery_notices',
+          ].includes(command)
+        ) {
+          return []
+        }
+        return { success: true }
+      }
+
+      Object.assign(window, {
+        __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+        __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      })
+    },
+    options,
+  )
+}
+
+test('guards TextEditor FindBar Enter and Escape during IME composition and Safari post-compositionend grace window', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-find.txt',
+    extension: 'txt',
+    content: '测试一\n测试二\n测试三\n',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  // Wait for TextEditor textarea to mount and open FindBar via Ctrl+F.
+  const editorTextarea = page.locator('textarea').first()
+  await editorTextarea.waitFor({ state: 'visible', timeout: 30_000 })
+  await editorTextarea.click()
+  await page.keyboard.press('Control+f')
+
+  const findInput = page.getByTestId('text-find-input')
+  await findInput.waitFor({ state: 'visible', timeout: 10_000 })
+  await findInput.fill('测试')
+
+  // Verify initial match counter shows 1/3 and selection has not jumped yet.
+  const matchCounter = findInput.locator('xpath=following-sibling::span[1]')
+  await expect(matchCounter).toHaveText('1/3')
+  const selectionBeforeIme = await editorTextarea.evaluate((el) => ({
+    start: (el as HTMLTextAreaElement).selectionStart,
+    end: (el as HTMLTextAreaElement).selectionEnd,
+  }))
+  expect(selectionBeforeIme.end - selectionBeforeIme.start).toBe(0)
+
+  // Dispatch compositionstart + composing Enter/Escape (isComposing: true and keyCode: 229)
+  // + compositionend + immediate Safari trailing Enter/Escape within the grace window.
+  await findInput.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'ceshi' }))
+    dispatchKey('Enter', { isComposing: true, keyCode: 13 })
+    dispatchKey('Enter', { isComposing: false, keyCode: 229 })
+    dispatchKey('Escape', { isComposing: true, keyCode: 27 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 229 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '测试' }))
+
+    // Safari / macOS WKWebView trailing keydown right after compositionend
+    dispatchKey('Enter', { isComposing: false, keyCode: 13 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+
+  // FindBar must still be visible and selection must NOT have jumped to a match.
+  await expect(findInput).toBeVisible()
+  await expect(matchCounter).toHaveText('1/3')
+  const selectionAfterIme = await editorTextarea.evaluate((el) => ({
+    start: (el as HTMLTextAreaElement).selectionStart,
+    end: (el as HTMLTextAreaElement).selectionEnd,
+  }))
+  expect(selectionAfterIme).toEqual(selectionBeforeIme)
+
+  if (process.env.WAE_IME_E2E_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_IME_E2E_SCREENSHOT })
+  }
+
+  // Wait past the 50ms post-compositionend grace window; normal Enter navigates matches
+  // and normal Escape closes FindBar.
+  await page.waitForTimeout(80)
+  await findInput.press('Enter')
+  const selectionAfterFirstEnter = await editorTextarea.evaluate((el) => ({
+    start: (el as HTMLTextAreaElement).selectionStart,
+    end: (el as HTMLTextAreaElement).selectionEnd,
+  }))
+  expect(selectionAfterFirstEnter.end - selectionAfterFirstEnter.start).toBe(2)
+
+  await findInput.click()
+  await findInput.press('Enter')
+  await expect(matchCounter).toHaveText('2/3')
+
+  await findInput.press('Escape')
+  await expect(findInput).toBeHidden()
+})
+
+test('guards CodeEditor inline chat textarea Enter and Escape during IME composition and Safari grace window', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-demo.ts',
+    extension: 'ts',
+    content: 'export const greeting = "hello"\n',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  // Wait for Monaco editor to mount inside CodeEditor.
+  const monacoArea = page.locator('.monaco-editor').first()
+  await monacoArea.waitFor({ state: 'visible', timeout: 30_000 })
+  await monacoArea.click()
+
+  // Open inline chat via Ctrl+I.
+  await page.keyboard.press('Control+i')
+  const inlineChat = page.getByTestId('code-inline-chat')
+  await inlineChat.waitFor({ state: 'visible', timeout: 10_000 })
+
+  const inlineTextarea = inlineChat.locator('textarea')
+  await inlineTextarea.fill('帮我重构这个函数')
+  await expect(inlineTextarea).toHaveValue('帮我重构这个函数')
+
+  // Composing Enter (isComposing & keyCode 229), composing Escape, and Safari trailing Enter/Escape
+  // must neither submit nor close the inline chat overlay.
+  await inlineTextarea.evaluate((textarea) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      textarea.dispatchEvent(ev)
+    }
+
+    textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'chonggou' }))
+    dispatchKey('Enter', { isComposing: true, keyCode: 13 })
+    dispatchKey('Enter', { isComposing: false, keyCode: 229 })
+    dispatchKey('Escape', { isComposing: true, keyCode: 27 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 229 })
+    textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '重构' }))
+
+    // Safari / WKWebView trailing keydown inside grace window
+    dispatchKey('Enter', { isComposing: false, keyCode: 13 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+
+  await expect(inlineChat).toBeVisible()
+  await expect(inlineTextarea).toHaveValue('帮我重构这个函数')
+
+  // After the grace window expires, normal Escape closes inline chat.
+  await page.waitForTimeout(80)
+  await inlineTextarea.press('Escape')
+  await expect(inlineChat).toBeHidden()
+})

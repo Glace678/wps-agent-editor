@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import type { LegacyRef } from 'react'
+import { isImeComposing } from '@/lib/ime'
 import { dialogButtonClass, inputClass } from './dialog-styles'
 
 export interface FindBarOptions {
@@ -88,6 +89,7 @@ export function FindBar({
               value={query}
               onChange={(event) => onQueryChange(event.target.value)}
               onKeyDown={(event) => {
+                if (isImeComposing(event)) return
                 if (event.key === 'Enter') {
                   event.preventDefault()
                   event.stopPropagation()

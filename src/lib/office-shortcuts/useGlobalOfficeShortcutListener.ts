@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { isImeComposing } from '../ime'
 import { resolveActionFromEvent } from './match'
 import {
   dispatchOfficeShortcut,
@@ -64,10 +65,10 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
     if (!enabled) return
 
     const onKeyDown = (event: KeyboardEvent) => {
-      // Never touch keys while an IME composition is active (keyCode 229 is the
-      // legacy signal on platforms that predate event.isComposing): otherwise
-      // chord matching would hijack IME interactions such as Ctrl+Space.
-      if (event.isComposing || event.keyCode === 229) {
+      // Never touch keys while an IME composition is active (or inside the
+      // Safari/WKWebView post-compositionend grace window): otherwise chord
+      // matching would hijack IME interactions such as Ctrl+Space or Enter.
+      if (isImeComposing(event)) {
         return
       }
 

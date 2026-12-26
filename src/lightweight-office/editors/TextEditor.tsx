@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
+import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
@@ -1440,6 +1441,7 @@ export function TextEditor({
   useOfficeShortcuts('text', officeHandlers, true)
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     // Office chords are handled by the shared global dispatcher.
     // Keep only notepad-local UI keys here.
     if (event.key === 'Escape') {

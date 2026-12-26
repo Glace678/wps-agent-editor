@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
+import { isImeComposing } from '@/lib/ime'
 
 export interface PopoverPosition {
   left: number
@@ -177,6 +178,7 @@ export function usePopover({
       if (!isInside(event.target)) close()
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         close(true)
@@ -206,6 +208,7 @@ export function usePopover({
   }, [cancelPendingReposition, close, open, scheduleReposition])
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     const options = [
       ...(optionsRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []),
     ]

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react'
+import { isImeComposing } from './ime'
 
 // Reusable modal-dialog behavior (wps_05 #10): initial focus, Escape to close
 // and simple Tab focus cycling, plus focus restoration on unmount. Pair with
@@ -72,6 +73,7 @@ export function useModalDialog<T extends HTMLElement>(
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         // Let the shortcut recorder's own Escape handler cancel recording.
         if (event.target instanceof Element && event.target.closest('[data-shortcut-recorder]')) {

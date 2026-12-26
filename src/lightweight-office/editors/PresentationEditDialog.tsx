@@ -1,6 +1,7 @@
 import { FileText, Pencil, X } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 
 export type PresentationEditDialogMode = 'text' | 'outline'
 
@@ -38,6 +39,7 @@ export function PresentationEditDialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape' && !busy) onClose()
     }
     window.addEventListener('keydown', onKeyDown, true)
