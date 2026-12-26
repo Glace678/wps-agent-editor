@@ -6,7 +6,7 @@ interface SaveTarget {
   signed: boolean
   baseline: Pick<FileStatInfo, 'size' | 'modifiedAt'> | null
   current: () => boolean
-  stat: (path: string) => Promise<Pick<FileStatInfo, 'size' | 'modifiedAt'>>
+  stat: (path: string) => Promise<Pick<FileStatInfo, 'size' | 'modifiedAt'> & { exists?: boolean }>
   warnSigned: () => void
   confirmReload: () => boolean
   chooseCopy: () => Promise<string | null>
@@ -21,7 +21,9 @@ export async function resolvePdfSaveTarget(options: SaveTarget): Promise<Target>
   else if (baseline) {
     const latest = await stat(path)
     if (!current()) return { action: 'stale' }
-    if (latest.size !== baseline.size || latest.modifiedAt !== baseline.modifiedAt) {
+    if (latest.exists === false) {
+      copy = true
+    } else if (latest.size !== baseline.size || latest.modifiedAt !== baseline.modifiedAt) {
       if (confirmReload()) return { action: 'reload' }
       copy = true
     }

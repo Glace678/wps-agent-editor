@@ -16,6 +16,7 @@ interface PdfSaveInputs {
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   dirtyRef: MutableRefObject<boolean>
   baselineRef: MutableRefObject<FileStatInfo | null>
+  pendingConflictReloadRef?: MutableRefObject<string | null>
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
@@ -34,7 +35,7 @@ function staleDocument(): MuPdfClientError {
 }
 
 export function usePdfSave({
-  filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
+  filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef, editEpochRef, queuedEditsRef,
   mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
   preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
 }: PdfSaveInputs) {
@@ -67,8 +68,7 @@ export function usePdfSave({
       if (!current() || target.action === 'stale') throw staleDocument()
       if (target.action === 'cancelled') throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
       if (target.action === 'reload') {
-        dirtyRef.current = false
-        onSaveSuccess()
+        if (pendingConflictReloadRef) pendingConflictReloadRef.current = filePath
         requestReload()
         return
       }
@@ -82,9 +82,10 @@ export function usePdfSave({
         try {
           const stat = await desktopApi.files.stat(filePath)
           if (!current()) return
-          baselineRef.current = stat
+          baselineRef.current = stat.exists ? stat : null
         } catch (cause) {
           console.warn('[PdfViewer] Post-save stat failed:', cause)
+          if (current()) baselineRef.current = null
         }
       }
       if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
@@ -121,7 +122,7 @@ export function usePdfSave({
       }
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts, hasSignatures,
-    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
+    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, pendingConflictReloadRef, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)

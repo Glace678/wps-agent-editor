@@ -80,6 +80,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // File stat captured at open/save; compared before overwriting to detect
   // an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
+  const pendingConflictReloadRef = useRef<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
   const mountedWorkbookRef = useRef(false)
@@ -98,6 +99,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const sheetsRef = useRef<Sheet[]>([])
   const onDirtyRef = useRef(onDirty)
   const onReadyRef = useRef(onReady)
+  const onSaveSuccessRef = useRef(onSaveSuccess)
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
   const [watchInitialEdits, setWatchInitialEdits] = useState(true)
@@ -114,6 +116,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   onDirtyRef.current = onDirty
   onReadyRef.current = onReady
+  onSaveSuccessRef.current = onSaveSuccess
   translationRef.current = t
 
   const cancelPendingDirtyCheck = useCallback(() => {
@@ -202,7 +205,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     suppressDirtyRef.current = true
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
-    dirtyReportedRef.current = false
+    if (pendingConflictReloadRef.current !== filePath) {
+      pendingConflictReloadRef.current = null
+      dirtyReportedRef.current = false
+    }
     cancelPendingDirtyCheck()
     cancelBaselineSettle()
     baselineStatRef.current = null
@@ -274,7 +280,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         setSheets(loaded)
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
-        if (!cancelled) setError(true)
+        if (!cancelled) {
+          if (pendingConflictReloadRef.current === filePath) {
+            pendingConflictReloadRef.current = null
+          }
+          setError(true)
+        }
       }
     }
 
@@ -308,8 +319,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         })
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         if (decision === 'reload') {
+          pendingConflictReloadRef.current = filePath
           cancelPendingDirtyCheck()
-          onSaveSuccess()
           setReloadToken((value) => value + 1)
           return
         }
@@ -481,6 +492,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
     if (readyRef.current) return
     readyRef.current = true
+    if (pendingConflictReloadRef.current === filePath) {
+      pendingConflictReloadRef.current = null
+      dirtyReportedRef.current = false
+      onSaveSuccessRef.current()
+    }
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
     // (Single rAF was too short �?click/selection still looked "dirty".)
     cancelBaselineSettle()
