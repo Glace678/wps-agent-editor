@@ -31,6 +31,7 @@ export function usePresentationSlides({
   const slideHostRef = useRef<HTMLDivElement>(null)
   const viewerRef = useRef<PptxViewer | null>(null)
   const animationFrameRef = useRef<number | null>(null)
+  const hasAnimatedSlideRef = useRef(false)
   const presentationSlideXmlRef = useRef<string[]>([])
   const openedBufferRef = useRef<ArrayBuffer | null>(null)
   const extractingSlidesRef = useRef<Set<number>>(new Set())
@@ -114,15 +115,22 @@ export function usePresentationSlides({
   ) => {
     const host = slideHostRef.current
     if (!host) return
+    const shouldRestart = hasAnimatedSlideRef.current
+    hasAnimatedSlideRef.current = true
     host.dataset.slideDirection = direction
     host.dataset.slideTransition = transition.kind
     host.style.setProperty('--presentation-slide-transition-ms', `${transition.durationMs}ms`)
-    host.classList.remove('presentation-slide-host--changing')
-    void host.offsetWidth
     host.classList.add('presentation-slide-host--changing')
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
     animationFrameRef.current = requestAnimationFrame(() => {
       animationFrameRef.current = null
+      if (!shouldRestart) return
+      const slideElement = host.firstElementChild
+      if (!slideElement || typeof slideElement.getAnimations !== 'function') return
+      for (const animation of slideElement.getAnimations()) {
+        animation.cancel()
+        animation.play()
+      }
     })
   }, [])
 
@@ -162,6 +170,8 @@ export function usePresentationSlides({
     let animationIdleUsesRic = false
     const abortController = new AbortController()
     navigationTokenRef.current += 1
+    hasAnimatedSlideRef.current = false
+    host.classList.remove('presentation-slide-host--changing')
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     documentBridge.clear()

@@ -64,6 +64,8 @@ export function PresentationViewer({
     armed: true,
     idleTimer: null,
   })
+  const zoomRafRef = useRef<number | null>(null)
+  const pendingZoomDeltaRef = useRef(0)
 
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
@@ -365,19 +367,40 @@ export function PresentationViewer({
 
   useEffect(() => {
     const stage = stageRef.current
-    if (!stage) return
+    if (!stage || editDialogMode !== null || isPresenting) return
 
-    const onStageWheel = (event: WheelEvent) => {
-      if (editDialogMode !== null) return
-      if (event.ctrlKey || event.metaKey) {
-        if (isPresenting) return
-        event.preventDefault()
-        if (event.deltaY !== 0) {
-          adjustZoom(event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP)
-        }
-        return
+    const onStageZoomWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return
+      event.preventDefault()
+      if (event.deltaY === 0) return
+      pendingZoomDeltaRef.current += event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP
+      if (zoomRafRef.current !== null) return
+      zoomRafRef.current = requestAnimationFrame(() => {
+        zoomRafRef.current = null
+        const delta = pendingZoomDeltaRef.current
+        pendingZoomDeltaRef.current = 0
+        if (delta !== 0) adjustZoom(delta)
+      })
+    }
+
+    // 非 passive：仅拦截 Ctrl/Meta 缩放手势以阻止浏览器整页缩放，其余滚轮立即返回。
+    stage.addEventListener('wheel', onStageZoomWheel, { passive: false })
+    return () => {
+      stage.removeEventListener('wheel', onStageZoomWheel)
+      if (zoomRafRef.current !== null) {
+        cancelAnimationFrame(zoomRafRef.current)
+        zoomRafRef.current = null
       }
-      if (event.altKey || event.shiftKey) return
+      pendingZoomDeltaRef.current = 0
+    }
+  }, [adjustZoom, editDialogMode, isPresenting])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || editDialogMode !== null) return
+
+    const onStageNavigateWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || Math.abs(event.deltaY) < 0.01) return
 
       const direction: -1 | 1 = event.deltaY < 0 ? -1 : 1
@@ -389,7 +412,6 @@ export function PresentationViewer({
 
       const activeViewer = viewerRef.current
       if (!activeViewer || activeViewer.slideCount < 2) return
-      event.preventDefault()
 
       let delta = event.deltaY
       if (event.deltaMode === 1) delta *= 16
@@ -418,9 +440,16 @@ export function PresentationViewer({
       void goToSlide(activeViewer.currentSlideIndex + direction)
     }
 
-    stage.addEventListener('wheel', onStageWheel, { passive: false })
-    return () => stage.removeEventListener('wheel', onStageWheel)
-  }, [adjustZoom, editDialogMode, goToSlide, isPresenting])
+    stage.addEventListener('wheel', onStageNavigateWheel, { passive: true })
+    return () => {
+      stage.removeEventListener('wheel', onStageNavigateWheel)
+      const gesture = wheelNavigationRef.current
+      if (gesture.idleTimer !== null) {
+        window.clearTimeout(gesture.idleTimer)
+        gesture.idleTimer = null
+      }
+    }
+  }, [editDialogMode, goToSlide])
 
   const { startThumbnailResize, onThumbnailResizeKeyDown } = usePresentationThumbnailResize({
     thumbnailPaneRef,
