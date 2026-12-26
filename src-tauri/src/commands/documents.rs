@@ -10,7 +10,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, io::Cursor, path::PathBuf, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, Weak},
+};
 use tauri::{
     ipc::{InvokeBody, Request, Response},
     State, WebviewWindow,
@@ -244,6 +250,39 @@ pub async fn documents_read_font(font_id: String) -> AppResult<Response> {
     Ok(Response::new(data))
 }
 
+/// Serializes overlapping binary saves to the same path across disk write and
+/// Word cache seeding so an earlier save cannot overwrite the cache with stale
+/// bytes after a later save commits to disk.
+static BINARY_SAVE_LOCKS: OnceLock<
+    parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+fn binary_save_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = crate::files::path_key(path);
+    let mut locks = BINARY_SAVE_LOCKS
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock();
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn save_binary_and_seed_cache(
+    history: &crate::files::history::HistoryStore,
+    path: &Path,
+    data: &[u8],
+) -> AppResult<()> {
+    let path_lock = binary_save_lock(path);
+    let _save_guard = path_lock.lock().await;
+    history.write_with_snapshot(path, data).await?;
+    converter::seed_word_cache(path, data).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn documents_save_binary(
     request: Request<'_>,
@@ -252,8 +291,7 @@ pub async fn documents_save_binary(
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
     let path = raw_request_path(&request, &state, window.label(), true)?;
-    state.files.history.write_with_snapshot(&path, data).await?;
-    converter::seed_word_cache(&path, data).await;
+    save_binary_and_seed_cache(&state.files.history, &path, data).await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -282,7 +320,7 @@ pub async fn documents_save_text(
         .files
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let data = encode_text(&text, &encoding)?;
+    let data = encode_text_bounded(&text, &encoding, MAX_BINARY_IPC_BYTES)?;
     state
         .files
         .history
@@ -562,6 +600,27 @@ fn raw_request_path(
         .resolve_grant(owner, grant_id, write, Some(false))
 }
 
+fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
+    if size > limit {
+        return Err(AppError::new(
+            crate::error::codes::FILE_TOO_LARGE,
+            "Text save payload exceeds the 100 MiB limit",
+        )
+        .with_details(serde_json::json!({
+            "actualBytes": size,
+            "limitBytes": limit,
+        })));
+    }
+    Ok(())
+}
+
+fn encode_text_bounded(text: &str, encoding: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
+    validate_text_save_size(text.len() as u64, max_bytes)?;
+    let data = encode_text(text, encoding)?;
+    validate_text_save_size(data.len() as u64, max_bytes)?;
+    Ok(data)
+}
+
 fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
     match encoding.to_ascii_lowercase().as_str() {
         "utf-8" | "utf8" => Ok(text.as_bytes().to_vec()),
@@ -774,5 +833,107 @@ mod tests {
             let utf8 = encode_text(text, "utf-8").expect("UTF-8 should encode all Unicode text");
             assert_eq!(utf8, text.as_bytes());
         }
+    }
+
+    #[test]
+    fn encode_text_unicode_encodings_accept_characters_unmappable_in_gbk() {
+        let text = "你好 🚀 😀";
+        for encoding in ["utf-8", "utf-8-bom", "utf-16le", "utf-16be"] {
+            let encoded = encode_text(text, encoding)
+                .unwrap_or_else(|err| panic!("{encoding} must not reject Unicode text: {err}"));
+            assert!(!encoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn text_save_size_cap_matches_binary_ipc_limit() {
+        assert!(validate_text_save_size(MAX_BINARY_IPC_BYTES, MAX_BINARY_IPC_BYTES).is_ok());
+        let error =
+            validate_text_save_size(MAX_BINARY_IPC_BYTES + 1, MAX_BINARY_IPC_BYTES).unwrap_err();
+        assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
+        let details = error
+            .details
+            .expect("size cap error should include details");
+        assert_eq!(details["actualBytes"], MAX_BINARY_IPC_BYTES + 1);
+        assert_eq!(details["limitBytes"], MAX_BINARY_IPC_BYTES);
+    }
+
+    #[test]
+    fn encode_text_bounded_enforces_pre_and_post_encode_limits() {
+        // Pre-encode rejection: raw UTF-8 text length exceeds limit (even if GBK would shrink it).
+        let error = encode_text_bounded("你好世界", "gbk", 8).unwrap_err();
+        assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
+
+        // Post-encode rejection: UTF-16LE expands 5 ASCII bytes to 12 bytes (2-byte BOM + 10).
+        let error = encode_text_bounded("abcde", "utf-16le", 10).unwrap_err();
+        assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
+
+        // Post-encode rejection: UTF-8 BOM adds 3 bytes past the limit.
+        let error = encode_text_bounded("12345678", "utf-8-bom", 10).unwrap_err();
+        assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 11);
+
+        // Boundary pass: exact encoded length is accepted.
+        let ok = encode_text_bounded("1234567", "utf-8-bom", 10).unwrap();
+        assert_eq!(ok.len(), 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_binary_saves_never_seed_stale_word_cache() {
+        use std::io::Write as _;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        fn build_docx(text: &str) -> Vec<u8> {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            writer.write_all(xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("concurrent.docx");
+        let history = crate::files::history::HistoryStore::new(temp.path().join("history"));
+
+        // Run overlapping saves with both varying and identical lengths.
+        let payloads: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let pad = if i % 2 == 0 {
+                    "a".repeat(64)
+                } else {
+                    "b".repeat(128 + i * 17)
+                };
+                build_docx(&format!("rev-{i:02}-{pad}"))
+            })
+            .collect();
+
+        let mut handles = Vec::new();
+        for payload in payloads {
+            let history = history.clone();
+            let path = path.clone();
+            handles.push(tokio::spawn(async move {
+                save_binary_and_seed_cache(&history, &path, &payload)
+                    .await
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let on_disk = tokio::fs::read(&path).await.unwrap();
+        let prepared = converter::prepare_word_with_metadata(&path).await.unwrap();
+        assert_eq!(
+            prepared.data.as_ref(),
+            on_disk.as_slice(),
+            "Word prepare cache must match the final committed bytes on disk"
+        );
     }
 }

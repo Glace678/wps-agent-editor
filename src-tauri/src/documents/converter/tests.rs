@@ -580,3 +580,42 @@ fn prepare_cache_enforces_tier_scaled_budgets() {
     assert_eq!(high_cache.entries.len(), 3);
     assert_eq!(high_cache.total_bytes, 18 * 1024 * 1024);
 }
+
+#[tokio::test]
+async fn seed_word_cache_rejects_mismatched_disk_length_and_evicts_stale_entry() {
+    let build_docx = |text: &str| {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stale-seed.docx");
+
+    // Save 1 writes and seeds the cache.
+    let save1_bytes = build_docx("save-1-short");
+    tokio::fs::write(&path, &save1_bytes).await.unwrap();
+    seed_word_cache(&path, &save1_bytes).await;
+
+    // Save 2 commits a different-length document to disk.
+    let save2_bytes = build_docx("save-2-much-longer-document-body-content");
+    assert_ne!(save1_bytes.len(), save2_bytes.len());
+    tokio::fs::write(&path, &save2_bytes).await.unwrap();
+
+    // A late seed from Save 1 must not poison the cache under Save 2's metadata.
+    seed_word_cache(&path, &save1_bytes).await;
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(
+        prepared.data.as_ref(),
+        save2_bytes.as_slice(),
+        "stale seed_word_cache call must not poison subsequent reads"
+    );
+}

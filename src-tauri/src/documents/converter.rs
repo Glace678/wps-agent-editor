@@ -365,10 +365,14 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
         return;
     }
     let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.evict_path(DocumentKind::Word, path);
+        }
         return;
     };
     let budget = PrepareCacheBudget::for_tier(current_memory_tier());
-    if data.len() > budget.max_entry_bytes
+    if key.len != data.len() as u64
+        || data.len() > budget.max_entry_bytes
         || data.len() > budget.max_total_bytes
         || !looks_like_ooxml(data)
     {
