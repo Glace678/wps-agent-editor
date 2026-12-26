@@ -18,6 +18,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'app_menu_perform',
   'app_open_url',
   'app_quit',
+  'app_quit_ack',
   'app_quit_cancelled',
   'app_quit_confirmed',
   'app_reload_confirmed',
