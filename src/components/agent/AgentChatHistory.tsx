@@ -27,6 +27,7 @@ interface AgentChatHistoryProps {
   currentMessageCount: number
   isImportingCodex: boolean
   importResult: CodexImportResult | null
+  isRunning?: boolean
   onClose: () => void
   onClear: () => Promise<void> | void
   onNew: () => void
@@ -40,6 +41,7 @@ export function AgentChatHistory({
   currentMessageCount,
   isImportingCodex,
   importResult,
+  isRunning = false,
   onClose,
   onClear,
   onNew,
@@ -48,15 +50,26 @@ export function AgentChatHistory({
 }: AgentChatHistoryProps) {
   const { t } = useTranslation()
   const [confirmClear, setConfirmClear] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
   const [query, setQuery] = useState('')
   const [loadingId, setLoadingId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   // #7: confirm-clear timer must be tracked and cleaned on unmount.
   const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isDeletingRef = useRef(false)
 
   useEffect(() => () => {
     if (confirmClearTimerRef.current) clearTimeout(confirmClearTimerRef.current)
   }, [])
+
+  useEffect(() => {
+    if (!isRunning) return
+    if (confirmClearTimerRef.current) {
+      clearTimeout(confirmClearTimerRef.current)
+      confirmClearTimerRef.current = null
+    }
+    setConfirmClear(false)
+  }, [isRunning])
 
   // #10: modal semantics — initial focus, Esc to close, Tab cycling.
   const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
@@ -72,7 +85,10 @@ export function AgentChatHistory({
     ].some((value) => value?.toLocaleLowerCase().includes(normalized)))
   }, [conversations, query])
 
+  const isMutatingDisabled = isRunning || isDeleting
+
   const handleClear = async () => {
+    if (isRunning || isDeletingRef.current) return
     if (!confirmClear) {
       setConfirmClear(true)
       if (confirmClearTimerRef.current) clearTimeout(confirmClearTimerRef.current)
@@ -86,6 +102,8 @@ export function AgentChatHistory({
       clearTimeout(confirmClearTimerRef.current)
       confirmClearTimerRef.current = null
     }
+    isDeletingRef.current = true
+    setIsDeleting(true)
     setError(null)
     try {
       await onClear()
@@ -93,11 +111,14 @@ export function AgentChatHistory({
     } catch (cause) {
       console.error('[AgentChatHistory] Failed to delete conversation:', cause)
       setError(t('agentUi.conversationDeleteFailed'))
+    } finally {
+      isDeletingRef.current = false
+      setIsDeleting(false)
     }
   }
 
   const handleSelect = async (conversationId: string) => {
-    if (loadingId || conversationId === activeConversationId) return
+    if (isRunning || isDeletingRef.current || loadingId || conversationId === activeConversationId) return
     setLoadingId(conversationId)
     setError(null)
     try {
@@ -169,7 +190,12 @@ export function AgentChatHistory({
                 variant="ghost"
                 size="icon"
                 className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
-                onClick={() => { onNew(); onClose() }}
+                onClick={() => {
+                  if (isRunning || isDeletingRef.current) return
+                  onNew()
+                  onClose()
+                }}
+                disabled={isMutatingDisabled}
                 aria-label={t('agentUi.newConversation')}
                 data-testid="agent-history-new"
               >
@@ -192,10 +218,13 @@ export function AgentChatHistory({
                     confirmClear && 'bg-destructive/10 text-destructive hover:bg-destructive/20 hover:text-destructive',
                   )}
                   onClick={() => void handleClear()}
+                  disabled={isMutatingDisabled}
                   aria-label={t('agentUi.clearHistory')}
                   data-testid="agent-history-clear"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  {isDeleting
+                    ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    : <Trash2 className="h-3.5 w-3.5" />}
                 </Button>
               </TooltipTrigger>
               <TooltipContent side="bottom" className="whitespace-nowrap rounded-xl border bg-popover px-3 py-1 text-center text-[11px] font-medium text-popover-foreground shadow-md">
@@ -270,11 +299,11 @@ export function AgentChatHistory({
                   type="button"
                   key={conversation.id}
                   className={cn(
-                    'group flex w-full items-start gap-2 rounded-lg border border-transparent px-2 py-2 text-left transition-colors hover:border-border/60 hover:bg-muted/50',
+                    'group flex w-full items-start gap-2 rounded-lg border border-transparent px-2 py-2 text-left transition-colors hover:border-border/60 hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50',
                     active && 'border-primary/20 bg-primary/5',
                   )}
                   onClick={() => void handleSelect(conversation.id)}
-                  disabled={Boolean(loadingId)}
+                  disabled={Boolean(loadingId) || isMutatingDisabled}
                   data-testid="agent-history-conversation"
                 >
                   <span className={cn(

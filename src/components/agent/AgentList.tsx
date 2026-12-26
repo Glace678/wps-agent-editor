@@ -11,6 +11,7 @@ import type { ProviderDefinition } from '@/types/provider'
 interface AgentListProps {
   agents: AgentConfig[]
   activeId: string | null
+  disabled?: boolean
   onSelect: (id: string) => void
   onNew: () => void
   onEdit: (agent: AgentConfig) => void
@@ -20,6 +21,7 @@ interface AgentListProps {
 export function AgentList({
   agents,
   activeId,
+  disabled = false,
   onSelect,
   onNew,
   onEdit,
@@ -28,6 +30,10 @@ export function AgentList({
   const { t } = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (disabled) setIsOpen(false)
+  }, [disabled])
 
   const modelLabel = (agent: AgentConfig) =>
     modelDisplayName(agent.providerId, agent.model, providers) || 'Default'
@@ -68,14 +74,18 @@ export function AgentList({
           <button
             type="button"
             className={cn(
-              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none',
-              isOpen
+              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none disabled:cursor-not-allowed disabled:opacity-60',
+              isOpen && !disabled
                 ? 'border-primary/40 bg-accent/60 shadow-xs'
                 : 'border-border/60 bg-card/80 hover:border-border hover:bg-accent/40',
             )}
-            onClick={() => setIsOpen((prev) => !prev)}
+            onClick={() => {
+              if (disabled) return
+              setIsOpen((prev) => !prev)
+            }}
+            disabled={disabled}
             aria-haspopup="listbox"
-            aria-expanded={isOpen}
+            aria-expanded={!disabled && isOpen}
             aria-label={t('agentUi.agents')}
             data-testid="agent-selector-trigger"
           >
@@ -148,7 +158,7 @@ export function AgentList({
         </div>
 
         {/* Dropdown Agent List Panel */}
-        {isOpen && (
+        {isOpen && !disabled && (
           <div
             className="absolute left-1.5 right-1.5 top-full z-50 mt-0.5 flex max-h-[min(20rem,60vh)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-2xl"
             role="listbox"
@@ -167,6 +177,7 @@ export function AgentList({
                     type="button"
                     role="option"
                     aria-selected={isActive}
+                    disabled={disabled}
                     className={cn(
                       'group flex w-full items-start gap-2 rounded-lg p-2 text-left transition-all outline-none',
                       isActive
@@ -175,6 +186,7 @@ export function AgentList({
                       !agent.enabled && 'opacity-50',
                     )}
                     onClick={() => {
+                      if (disabled) return
                       onSelect(agent.id)
                       setIsOpen(false)
                     }}
