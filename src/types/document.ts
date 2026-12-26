@@ -175,4 +175,10 @@ export interface PdfDocumentBridgeAdapter {
     text: string,
     position?: 'cursor' | 'start' | 'end',
   ) => Promise<DocumentEditResult> | DocumentEditResult
+  isReady?: () => boolean
+  canEdit?: () => boolean
+  undoSteps?: (
+    count: number,
+    mutatedBodyPages?: number[],
+  ) => Promise<boolean> | boolean
 }

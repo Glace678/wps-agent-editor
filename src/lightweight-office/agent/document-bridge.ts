@@ -14,17 +14,26 @@ import { errorMessage } from '@/platform/app-error'
 import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
 import {
+  beginWordBatchTracking,
   deleteWordBlockEnhanced,
   editWordTableEnhanced,
+  endWordBatchTracking,
   formatWordTextEnhanced,
   insertWordContentEnhanced,
   readWordDocument,
   replaceWordTextEnhanced,
+  rollbackWordBatch,
+  validateWordBatchCommand,
+  type WordBatchRollbackTracker,
 } from './word-document-ops'
 import {
+  captureExcelCommandRollbackEntries,
   readExcelDocument,
+  rollbackExcelCellWrites,
   setExcelCellsBatch,
   setExcelCellValue,
+  validateExcelBatchCommand,
+  type ExcelCellRollbackEntry,
 } from './excel-document-ops'
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter }
@@ -92,12 +101,16 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   documentGeneration += 1
   runRevisions.clear()
   suppressUserRevision = false
+  suppressPlainTextNotifications = false
+  plainTextNotificationPending = false
   state.revision = 0
   pendingAgentEcho = false
   if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
   pendingEchoTimer = null
 }
 let suppressUserRevision = false
+let suppressPlainTextNotifications = false
+let plainTextNotificationPending = false
 // One-shot absorption of the async editor update that the agent's own mutation
 // provokes. A fixed wall-clock grace window would also swallow genuine user
 // edits typed shortly after an agent edit, so instead we absorb exactly one echo
@@ -107,6 +120,10 @@ let pendingEchoTimer: ReturnType<typeof setTimeout> | null = null
 const AGENT_ECHO_TIMEOUT_MS = 150
 
 function notifyPlainTextListeners(): void {
+  if (suppressPlainTextNotifications) {
+    plainTextNotificationPending = true
+    return
+  }
   for (const listener of plainTextListeners) {
     try {
       listener(state.plainText)
@@ -541,6 +558,47 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
   ) {
     return 'Use set_cell_value or set_cells to edit spreadsheets'
   }
+  if ((sub.action === 'setCellValue' || sub.action === 'setCells') && state.workbook) {
+    return validateExcelBatchCommand(state.workbook, sub)
+  }
+  if (
+    state.kind === 'word'
+    && (
+      sub.action === 'insertText'
+      || sub.action === 'appendParagraph'
+      || sub.action === 'replaceText'
+      || sub.action === 'formatText'
+      || sub.action === 'editTable'
+      || sub.action === 'deleteBlock'
+    )
+  ) {
+    return validateWordBatchCommand(state.superdoc?.activeEditor, sub)
+  }
+  if (
+    state.kind === 'pdf'
+    && (sub.action === 'insertText' || sub.action === 'appendParagraph' || sub.action === 'replaceText')
+  ) {
+    if (!state.pdfAdapter) {
+      return 'PDF editor not ready'
+    }
+    if (typeof state.pdfAdapter.isReady === 'function' && !state.pdfAdapter.isReady()) {
+      return 'PDF editor not ready'
+    }
+    if (typeof state.pdfAdapter.canEdit === 'function' && !state.pdfAdapter.canEdit()) {
+      return 'This PDF is read-only and does not permit edits.'
+    }
+    if (sub.action === 'insertText' || sub.action === 'appendParagraph') {
+      if (!state.pdfAdapter.insertText) {
+        return 'PDF text insertion is not available for this document'
+      }
+      if (!(sub.text ?? '').trim()) {
+        return 'Empty text'
+      }
+    }
+    if (sub.action === 'replaceText' && !state.pdfAdapter.replaceText) {
+      return 'PDF text replacement is not available for this document'
+    }
+  }
   return null
 }
 
@@ -589,40 +647,94 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
     subCommands.push(sub)
   }
 
-  const canRollback = state.kind === 'text'
-  const codeEditorSnapshot = canRollback ? state.codeEditor : null
-  const plainTextSnapshot = canRollback ? state.plainText : null
+  const batchKind = state.kind
+  const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
+  const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
   const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
   const codePositionSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getPosition() : null
+  const bufferPlainTextNotifications = batchKind === 'text'
 
-  const restoreSnapshot = (): boolean => {
-    if (!canRollback) return false
-    if (codeEditorSnapshot && codeValueSnapshot !== null) {
-      if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
-        const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
-        const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
-        codeEditorSnapshot.executeEdits('agent-rollback', [{
-          range: {
-            startLineNumber: 1,
-            startColumn: 1,
-            endLineNumber: lastLine,
-            endColumn: lastCol,
-          },
-          text: codeValueSnapshot,
-        }])
+  const excelWorkbookSnapshot = batchKind === 'excel' ? state.workbook : null
+  const excelRollbackEntries: ExcelCellRollbackEntry[] = []
+  let excelRollbackSupported = Boolean(
+    excelWorkbookSnapshot && typeof excelWorkbookSnapshot.setCellValue === 'function',
+  )
+
+  const wordEditorSnapshot = batchKind === 'word' ? (state.superdoc?.activeEditor ?? null) : null
+  const wordTracker: WordBatchRollbackTracker | null = wordEditorSnapshot
+    ? beginWordBatchTracking(wordEditorSnapshot)
+    : null
+
+  const pdfAdapterSnapshot = batchKind === 'pdf' ? state.pdfAdapter : null
+  let pdfAppliedSteps = 0
+  const pdfMutatedBodyPages = new Set<number>()
+  let pdfRollbackDegraded = false
+
+  if (bufferPlainTextNotifications) {
+    suppressPlainTextNotifications = true
+    plainTextNotificationPending = false
+  }
+
+  const restoreSnapshot = async (): Promise<boolean> => {
+    if (batchKind === 'text') {
+      if (codeEditorSnapshot && codeValueSnapshot !== null) {
+        if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
+          const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
+          const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
+          codeEditorSnapshot.executeEdits('agent-rollback', [{
+            range: {
+              startLineNumber: 1,
+              startColumn: 1,
+              endLineNumber: lastLine,
+              endColumn: lastCol,
+            },
+            text: codeValueSnapshot,
+          }])
+        }
+        if (codePositionSnapshot) {
+          codeEditorSnapshot.setPosition(codePositionSnapshot)
+        }
+        state.plainText = codeEditorSnapshot.getValue()
+        return true
       }
-      if (codePositionSnapshot) {
-        codeEditorSnapshot.setPosition(codePositionSnapshot)
+      if (plainTextSnapshot !== null) {
+        state.plainText = plainTextSnapshot
+        return true
       }
-      state.plainText = codeEditorSnapshot.getValue()
-      notifyPlainTextListeners()
-      return true
+      return false
     }
-    if (plainTextSnapshot !== null) {
-      state.plainText = plainTextSnapshot
-      notifyPlainTextListeners()
-      return true
+
+    if (batchKind === 'excel') {
+      if (!excelWorkbookSnapshot || !excelRollbackSupported || state.workbook !== excelWorkbookSnapshot) {
+        return false
+      }
+      return rollbackExcelCellWrites(excelWorkbookSnapshot, excelRollbackEntries)
     }
+
+    if (batchKind === 'word') {
+      if (!wordEditorSnapshot || !wordTracker || state.superdoc?.activeEditor !== wordEditorSnapshot) {
+        return false
+      }
+      return rollbackWordBatch(wordEditorSnapshot, wordTracker)
+    }
+
+    if (batchKind === 'pdf') {
+      if (
+        !pdfAdapterSnapshot
+        || typeof pdfAdapterSnapshot.undoSteps !== 'function'
+        || state.pdfAdapter !== pdfAdapterSnapshot
+        || pdfAppliedSteps <= 0
+      ) {
+        return false
+      }
+      try {
+        const undone = await pdfAdapterSnapshot.undoSteps(pdfAppliedSteps, [...pdfMutatedBodyPages])
+        return Boolean(undone) && !pdfRollbackDegraded
+      } catch {
+        return false
+      }
+    }
+
     return false
   }
 
@@ -631,54 +743,118 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   let appliedCount = 0
   let lastOffset: number | undefined
 
-  for (let i = 0; i < subCommands.length; i++) {
-    const sub = subCommands[i]
-    let res: unknown
-    try {
-      res = await executeVisibleCommand(sub)
-    } catch (error) {
-      const rolledBack = anyChanged ? restoreSnapshot() : false
-      return {
-        success: false,
-        changed: rolledBack ? false : anyChanged,
-        rolledBack,
-        appliedCount: rolledBack ? 0 : appliedCount,
-        failedIndex: i,
-        error: errorMessage(error),
-        results,
+  try {
+    for (let i = 0; i < subCommands.length; i++) {
+      const sub = subCommands[i]
+      let stepExcelEntries: ExcelCellRollbackEntry[] | null = null
+      if (
+        batchKind === 'excel'
+        && excelWorkbookSnapshot
+        && excelRollbackSupported
+        && (sub.action === 'setCellValue' || sub.action === 'setCells')
+      ) {
+        stepExcelEntries = captureExcelCommandRollbackEntries(excelWorkbookSnapshot, sub)
+        if (stepExcelEntries === null) {
+          excelRollbackSupported = false
+        }
       }
-    }
-    const normalized = (res && typeof res === 'object')
-      ? res as DocumentOperationResult
-      : { success: true, result: res } as DocumentOperationResult
-    results.push({ index: i, action: sub.action, ...normalized })
-    if (!normalized.success) {
-      const rolledBack = anyChanged ? restoreSnapshot() : false
-      return {
-        success: false,
-        changed: rolledBack ? false : anyChanged,
-        rolledBack,
-        appliedCount: rolledBack ? 0 : appliedCount,
-        failedIndex: i,
-        error: normalized.error ?? `Edit #${i + 1} failed`,
-        results,
-      }
-    }
-    if (normalized.changed !== false && sub.action !== 'readDocument') {
-      anyChanged = true
-      appliedCount += 1
-    }
-    if (typeof normalized.offset === 'number') {
-      lastOffset = normalized.offset
-    }
-  }
 
-  return {
-    success: true,
-    changed: anyChanged,
-    appliedCount,
-    offset: lastOffset,
-    results,
+      let res: unknown
+      try {
+        res = await executeVisibleCommand(sub)
+      } catch (error) {
+        if (stepExcelEntries && stepExcelEntries.length > 0) {
+          excelRollbackEntries.push(...stepExcelEntries)
+        }
+        const hasMutated = anyChanged
+          || (wordTracker !== null && wordTracker.appliedSteps > 0)
+        const rolledBack = hasMutated ? await restoreSnapshot() : false
+        return {
+          success: false,
+          changed: rolledBack ? false : hasMutated,
+          rolledBack,
+          appliedCount: rolledBack ? 0 : appliedCount,
+          failedIndex: i,
+          error: errorMessage(error),
+          results,
+        }
+      }
+      const normalized = (res && typeof res === 'object')
+        ? res as DocumentOperationResult
+        : { success: true, result: res } as DocumentOperationResult
+      results.push({ index: i, action: sub.action, ...normalized })
+      if (!normalized.success) {
+        if (normalized.changed === true) {
+          anyChanged = true
+          if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
+            excelRollbackEntries.push(...stepExcelEntries)
+          }
+          if (batchKind === 'pdf') {
+            pdfRollbackDegraded = true
+          }
+        }
+        const rolledBack = anyChanged ? await restoreSnapshot() : false
+        return {
+          success: false,
+          changed: rolledBack ? false : anyChanged,
+          rolledBack,
+          appliedCount: rolledBack ? 0 : appliedCount,
+          failedIndex: i,
+          error: normalized.error ?? `Edit #${i + 1} failed`,
+          results,
+        }
+      }
+      if (normalized.changed !== false && sub.action !== 'readDocument') {
+        anyChanged = true
+        appliedCount += 1
+        if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
+          excelRollbackEntries.push(...stepExcelEntries)
+        }
+        if (batchKind === 'pdf') {
+          const stepCount = typeof normalized.appliedSteps === 'number'
+            && Number.isInteger(normalized.appliedSteps)
+            && normalized.appliedSteps > 0
+            ? normalized.appliedSteps
+            : 1
+          pdfAppliedSteps += stepCount
+          if (Array.isArray(normalized.mutatedBodyPages)) {
+            for (const pageIndex of normalized.mutatedBodyPages) {
+              if (typeof pageIndex === 'number' && Number.isInteger(pageIndex)) {
+                pdfMutatedBodyPages.add(pageIndex)
+              }
+            }
+          }
+        }
+      }
+      if (typeof normalized.offset === 'number') {
+        lastOffset = normalized.offset
+      }
+    }
+
+    if (bufferPlainTextNotifications) {
+      suppressPlainTextNotifications = false
+      const shouldNotify = plainTextNotificationPending && state.plainText !== plainTextSnapshot
+      plainTextNotificationPending = false
+      if (shouldNotify) {
+        notifyPlainTextListeners()
+      }
+    }
+
+    return {
+      success: true,
+      changed: anyChanged,
+      appliedCount,
+      offset: lastOffset,
+      results,
+    }
+  } finally {
+    if (wordTracker) {
+      endWordBatchTracking(wordTracker)
+    }
+    if (bufferPlainTextNotifications) {
+      suppressPlainTextNotifications = false
+      plainTextNotificationPending = false
+    }
   }
 }
 
