@@ -1,0 +1,296 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..0fe11ca 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -56093,34 +56093,125 @@ function getFormulaRunList(updateValueArray, formulaCellInfoMap) {
+   formulaRunList.reverse();
+   return formulaRunList;
+ }
++var ARRAY_MATCH_CELL_KEY_RE = /^r(-?\d+)c(-?\d+)i(.*)$/;
++var arrayMatchIndexCache = typeof WeakMap === "function" ? new WeakMap() : null;
++function parseArrayMatchCell(key, val) {
++  if (val && typeof val === "object" && typeof val.r === "number" && typeof val.c === "number") {
++    var sid = val.id !== undefined ? val.id : val.sheetId;
++    if (sid !== undefined) {
++      return {
++        key: key,
++        r: val.r,
++        c: val.c,
++        sheetId: String(sid)
++      };
++    }
++  }
++  var m = ARRAY_MATCH_CELL_KEY_RE.exec(key);
++  if (!m) return null;
++  return {
++    key: key,
++    r: Number(m[1]),
++    c: Number(m[2]),
++    sheetId: m[3]
++  };
++}
++function getArrayMatchBoundingBoxIndex(arrayMatchCache, formulaCellInfoMap, updateValueObjects) {
++  if (arrayMatchIndexCache && arrayMatchCache && typeof arrayMatchCache === "object") {
++    var cached = arrayMatchIndexCache.get(arrayMatchCache);
++    if (cached && cached.formulaMap === formulaCellInfoMap && cached.updateMap === updateValueObjects) {
++      return cached.bySheet;
++    }
++  }
++  var bySheet = new Map();
++  var seen = new Set();
++  var addEntries = function addEntries(mapObj) {
++    if (!mapObj) return;
++    var keys = Object.keys(mapObj);
++    for (var i = 0; i < keys.length; i += 1) {
++      var k = keys[i];
++      if (seen.has(k)) continue;
++      seen.add(k);
++      var parsed = parseArrayMatchCell(k, mapObj[k]);
++      if (!parsed) continue;
++      var list = bySheet.get(parsed.sheetId);
++      if (!list) {
++        list = [];
++        bySheet.set(parsed.sheetId, list);
++      }
++      list.push(parsed);
++    }
++  };
++  addEntries(formulaCellInfoMap);
++  addEntries(updateValueObjects);
++  if (arrayMatchIndexCache && arrayMatchCache && typeof arrayMatchCache === "object") {
++    arrayMatchIndexCache.set(arrayMatchCache, {
++      formulaMap: formulaCellInfoMap,
++      updateMap: updateValueObjects,
++      bySheet: bySheet
++    });
++  }
++  return bySheet;
++}
+ var arrayMatch = function arrayMatch(arrayMatchCache, formulaDependency, _formulaCellInfoMap, _updateValueObjects, func) {
++  if (!Array.isArray(formulaDependency) || formulaDependency.length === 0) return;
++  var hasCandidateMaps = Boolean(_formulaCellInfoMap || _updateValueObjects);
++  var bySheet = hasCandidateMaps ? getArrayMatchBoundingBoxIndex(arrayMatchCache, _formulaCellInfoMap, _updateValueObjects) : null;
+   for (var a = 0; a < formulaDependency.length; a += 1) {
+     var range = formulaDependency[a];
+-    var cacheKey = "r".concat(range.row[0]).concat(range.row[1], "c").concat(range.column[0]).concat(range.column[1], "id").concat(range.sheetId);
+-    if (cacheKey in arrayMatchCache) {
++    if (!range || !range.row || !range.column || range.row.length < 2 || range.column.length < 2) continue;
++    var minR = Math.min(range.row[0], range.row[1]);
++    var maxR = Math.max(range.row[0], range.row[1]);
++    var minC = Math.min(range.column[0], range.column[1]);
++    var maxC = Math.max(range.column[0], range.column[1]);
++    var sheetKey = String(range.sheetId);
++    var cacheKey = "r".concat(minR, ":").concat(maxR, "c").concat(minC, ":").concat(maxC, "id").concat(sheetKey);
++    if (arrayMatchCache && cacheKey in arrayMatchCache) {
+       var amc = arrayMatchCache[cacheKey];
+-      amc.forEach(function (item) {
+-        func(item.key, item.r, item.c, item.sheetId);
+-      });
+-    } else {
++      for (var m = 0; m < amc.length; m += 1) {
++        var cachedItem = amc[m];
++        func(cachedItem.key, cachedItem.r, cachedItem.c, cachedItem.sheetId);
++      }
++    } else if (hasCandidateMaps) {
+       var functionArr = [];
+-      for (var r = range.row[0]; r <= range.row[1]; r += 1) {
+-        for (var c = range.column[0]; c <= range.column[1]; c += 1) {
+-          var key = "r".concat(r, "c").concat(c, "i").concat(range.sheetId);
+-          func(key, r, c, range.sheetId);
+-          if (_formulaCellInfoMap && key in _formulaCellInfoMap || _updateValueObjects && key in _updateValueObjects) {
+-            functionArr.push({
+-              key: key,
+-              r: r,
+-              c: c,
+-              sheetId: range.sheetId
+-            });
++      if (minR === maxR && minC === maxC) {
++        var singleKey = "r".concat(minR, "c").concat(minC, "i").concat(sheetKey);
++        if (_formulaCellInfoMap && singleKey in _formulaCellInfoMap || _updateValueObjects && singleKey in _updateValueObjects) {
++          func(singleKey, minR, minC, range.sheetId);
++          functionArr.push({
++            key: singleKey,
++            r: minR,
++            c: minC,
++            sheetId: range.sheetId
++          });
++        }
++      } else {
++        var candidates = bySheet.get(sheetKey);
++        if (candidates) {
++          for (var j = 0; j < candidates.length; j += 1) {
++            var item = candidates[j];
++            if (minR <= item.r && item.r <= maxR && minC <= item.c && item.c <= maxC) {
++              func(item.key, item.r, item.c, range.sheetId);
++              functionArr.push({
++                key: item.key,
++                r: item.r,
++                c: item.c,
++                sheetId: range.sheetId
++              });
++            }
+           }
+         }
+       }
+-      if (_formulaCellInfoMap || _updateValueObjects) {
++      if (arrayMatchCache) {
+         arrayMatchCache[cacheKey] = functionArr;
+       }
++    } else {
++      for (var r = minR; r <= maxR; r += 1) {
++        for (var c = minC; c <= maxC; c += 1) {
++          var key = "r".concat(r, "c").concat(c, "i").concat(sheetKey);
++          func(key, r, c, range.sheetId);
++        }
++      }
+     }
+   }
+ };
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..51bf3df 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -56103,34 +56103,125 @@ function getFormulaRunList(updateValueArray, formulaCellInfoMap) {
+   formulaRunList.reverse();
+   return formulaRunList;
+ }
++var ARRAY_MATCH_CELL_KEY_RE = /^r(-?\d+)c(-?\d+)i(.*)$/;
++var arrayMatchIndexCache = typeof WeakMap === "function" ? new WeakMap() : null;
++function parseArrayMatchCell(key, val) {
++  if (val && typeof val === "object" && typeof val.r === "number" && typeof val.c === "number") {
++    var sid = val.id !== undefined ? val.id : val.sheetId;
++    if (sid !== undefined) {
++      return {
++        key: key,
++        r: val.r,
++        c: val.c,
++        sheetId: String(sid)
++      };
++    }
++  }
++  var m = ARRAY_MATCH_CELL_KEY_RE.exec(key);
++  if (!m) return null;
++  return {
++    key: key,
++    r: Number(m[1]),
++    c: Number(m[2]),
++    sheetId: m[3]
++  };
++}
++function getArrayMatchBoundingBoxIndex(arrayMatchCache, formulaCellInfoMap, updateValueObjects) {
++  if (arrayMatchIndexCache && arrayMatchCache && typeof arrayMatchCache === "object") {
++    var cached = arrayMatchIndexCache.get(arrayMatchCache);
++    if (cached && cached.formulaMap === formulaCellInfoMap && cached.updateMap === updateValueObjects) {
++      return cached.bySheet;
++    }
++  }
++  var bySheet = new Map();
++  var seen = new Set();
++  var addEntries = function addEntries(mapObj) {
++    if (!mapObj) return;
++    var keys = Object.keys(mapObj);
++    for (var i = 0; i < keys.length; i += 1) {
++      var k = keys[i];
++      if (seen.has(k)) continue;
++      seen.add(k);
++      var parsed = parseArrayMatchCell(k, mapObj[k]);
++      if (!parsed) continue;
++      var list = bySheet.get(parsed.sheetId);
++      if (!list) {
++        list = [];
++        bySheet.set(parsed.sheetId, list);
++      }
++      list.push(parsed);
++    }
++  };
++  addEntries(formulaCellInfoMap);
++  addEntries(updateValueObjects);
++  if (arrayMatchIndexCache && arrayMatchCache && typeof arrayMatchCache === "object") {
++    arrayMatchIndexCache.set(arrayMatchCache, {
++      formulaMap: formulaCellInfoMap,
++      updateMap: updateValueObjects,
++      bySheet: bySheet
++    });
++  }
++  return bySheet;
++}
+ var arrayMatch = function arrayMatch(arrayMatchCache, formulaDependency, _formulaCellInfoMap, _updateValueObjects, func) {
++  if (!Array.isArray(formulaDependency) || formulaDependency.length === 0) return;
++  var hasCandidateMaps = Boolean(_formulaCellInfoMap || _updateValueObjects);
++  var bySheet = hasCandidateMaps ? getArrayMatchBoundingBoxIndex(arrayMatchCache, _formulaCellInfoMap, _updateValueObjects) : null;
+   for (var a = 0; a < formulaDependency.length; a += 1) {
+     var range = formulaDependency[a];
+-    var cacheKey = "r".concat(range.row[0]).concat(range.row[1], "c").concat(range.column[0]).concat(range.column[1], "id").concat(range.sheetId);
+-    if (cacheKey in arrayMatchCache) {
++    if (!range || !range.row || !range.column || range.row.length < 2 || range.column.length < 2) continue;
++    var minR = Math.min(range.row[0], range.row[1]);
++    var maxR = Math.max(range.row[0], range.row[1]);
++    var minC = Math.min(range.column[0], range.column[1]);
++    var maxC = Math.max(range.column[0], range.column[1]);
++    var sheetKey = String(range.sheetId);
++    var cacheKey = "r".concat(minR, ":").concat(maxR, "c").concat(minC, ":").concat(maxC, "id").concat(sheetKey);
++    if (arrayMatchCache && cacheKey in arrayMatchCache) {
+       var amc = arrayMatchCache[cacheKey];
+-      amc.forEach(function (item) {
+-        func(item.key, item.r, item.c, item.sheetId);
+-      });
+-    } else {
++      for (var m = 0; m < amc.length; m += 1) {
++        var cachedItem = amc[m];
++        func(cachedItem.key, cachedItem.r, cachedItem.c, cachedItem.sheetId);
++      }
++    } else if (hasCandidateMaps) {
+       var functionArr = [];
+-      for (var r = range.row[0]; r <= range.row[1]; r += 1) {
+-        for (var c = range.column[0]; c <= range.column[1]; c += 1) {
+-          var key = "r".concat(r, "c").concat(c, "i").concat(range.sheetId);
+-          func(key, r, c, range.sheetId);
+-          if (_formulaCellInfoMap && key in _formulaCellInfoMap || _updateValueObjects && key in _updateValueObjects) {
+-            functionArr.push({
+-              key: key,
+-              r: r,
+-              c: c,
+-              sheetId: range.sheetId
+-            });
++      if (minR === maxR && minC === maxC) {
++        var singleKey = "r".concat(minR, "c").concat(minC, "i").concat(sheetKey);
++        if (_formulaCellInfoMap && singleKey in _formulaCellInfoMap || _updateValueObjects && singleKey in _updateValueObjects) {
++          func(singleKey, minR, minC, range.sheetId);
++          functionArr.push({
++            key: singleKey,
++            r: minR,
++            c: minC,
++            sheetId: range.sheetId
++          });
++        }
++      } else {
++        var candidates = bySheet.get(sheetKey);
++        if (candidates) {
++          for (var j = 0; j < candidates.length; j += 1) {
++            var item = candidates[j];
++            if (minR <= item.r && item.r <= maxR && minC <= item.c && item.c <= maxC) {
++              func(item.key, item.r, item.c, range.sheetId);
++              functionArr.push({
++                key: item.key,
++                r: item.r,
++                c: item.c,
++                sheetId: range.sheetId
++              });
++            }
+           }
+         }
+       }
+-      if (_formulaCellInfoMap || _updateValueObjects) {
++      if (arrayMatchCache) {
+         arrayMatchCache[cacheKey] = functionArr;
+       }
++    } else {
++      for (var r = minR; r <= maxR; r += 1) {
++        for (var c = minC; c <= maxC; c += 1) {
++          var key = "r".concat(r, "c").concat(c, "i").concat(sheetKey);
++          func(key, r, c, range.sheetId);
++        }
++      }
+     }
+   }
+ };
