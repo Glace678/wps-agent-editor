@@ -1,4 +1,4 @@
-import { desktopApi } from '@/platform'
+import { AppError, desktopApi } from '@/platform'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
@@ -77,6 +77,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     syncViewportSize?: (forceRedraw?: boolean) => void
   }) | null>(null)
   const savePathRef = useRef(filePath)
+  const hasSavedTargetRef = useRef(false)
   // File stat captured at open/save; compared before overwriting to detect
   // an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
@@ -101,7 +102,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
   const [watchInitialEdits, setWatchInitialEdits] = useState(true)
-  const [error, setError] = useState(false)
+  const [loadError, setLoadError] = useState<AppError | null>(null)
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
   // when async system font discovery finishes — zero remount, zero flicker.
@@ -195,7 +196,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     let cancelled = false
     setSheets(null)
     setWatchInitialEdits(true)
-    setError(false)
+    setLoadError(null)
+    hasSavedTargetRef.current = false
     workbookRef.current = null
     readyRef.current = false
     mountedWorkbookRef.current = false
@@ -274,7 +276,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         setSheets(loaded)
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
-        if (!cancelled) setError(true)
+        if (!cancelled) setLoadError(AppError.from(err))
       }
     }
 
@@ -299,27 +301,34 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         if (!isCurrent() || !readyRef.current || !workbookRef.current) {
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
-        const decision = await checkSaveConflict({
-          filePath: savePathRef.current,
-          baseline: baselineStatRef.current,
-          stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
-          conflictMessage: t('appShell.externalSaveConflict'),
-        })
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        if (decision === 'reload') {
-          cancelPendingDirtyCheck()
-          onSaveSuccess()
-          setReloadToken((value) => value + 1)
-          return
-        }
-
         let target = savePathRef.current
-        if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
+        const hasTargetGrant = Boolean(desktopApi.files.getGrantId(target))
+        if (!hasTargetGrant || (!hasSavedTargetRef.current && target !== filePath)) {
           const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
           const selected = await desktopApi.files.selectSaveFile(defaultName)
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
           target = selected.path
+        } else {
+          const decision = await checkSaveConflict({
+            filePath: target,
+            baseline: baselineStatRef.current,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => window.confirm(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          if (!isCurrent()) throw new Error(t('errors.cancelled'))
+          if (decision === 'reload') {
+            cancelPendingDirtyCheck()
+            onSaveSuccess()
+            setReloadToken((value) => value + 1)
+            return
+          }
+          if (decision === 'save-as') {
+            const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
+            const selected = await desktopApi.files.selectSaveFile(defaultName)
+            if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
+            target = selected.path
+          }
         }
         // Snapshot after confirmation. Edits to the same tab while serializing
         // or writing must remain dirty instead of being mistaken for saved.
@@ -342,6 +351,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         savePathRef.current = target
+        hasSavedTargetRef.current = true
         try {
           const stat = await desktopApi.files.stat(target)
           if (!isCurrent()) throw new Error(t('errors.cancelled'))
@@ -580,10 +590,36 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheets, workbookLanguage])
 
-  if (error) {
+  if (loadError) {
+    const loadErrorMessage = loadError.code === 'dependency-missing'
+      ? t('excelEditor.converterMissing')
+      : loadError.code === 'timeout'
+        ? t('excelEditor.conversionTimeout')
+        : loadError.code === 'file-too-large'
+          ? t('excelEditor.fileTooLarge')
+          : loadError.code === 'conversion-failed'
+            ? t('excelEditor.conversionFailed')
+            : t('excelEditor.cannotLoadGeneric')
     return (
-      <div className="flex flex-1 items-center justify-center p-6 text-sm text-destructive">
-        {t('excelEditor.cannotLoadGeneric')}
+      <div
+        className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm"
+        data-testid="excel-load-error"
+        data-error-code={loadError.code}
+      >
+        <p className="max-w-md text-destructive">
+          {loadErrorMessage}
+        </p>
+        <button
+          type="button"
+          className="inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+          data-testid="excel-load-retry"
+          onClick={() => {
+            setLoadError(null)
+            setReloadToken((value) => value + 1)
+          }}
+        >
+          {t('excelEditor.retry')}
+        </button>
       </div>
     )
   }
