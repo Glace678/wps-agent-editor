@@ -13,6 +13,7 @@ import type {
   PdfWorkerRequest,
 } from './mupdf-protocol'
 import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
+import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
 
 interface PendingRequest {
   type: PdfWorkerRequest['type']
@@ -46,6 +47,7 @@ export interface WarmWorkerLimits {
 
 export interface WorkerMemoryStats {
   wasmMemoryBytes: number
+  lastSaveWasmMemoryBytes: number
   cumulativeDocumentBytes: number
   cumulativePageCount: number
   recycleCount: number
@@ -60,6 +62,7 @@ const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
 }
 
 let warmWorkerLimits: WarmWorkerLimits = { ...DEFAULT_WARM_WORKER_LIMITS }
+let ephemeralSaveThresholdBytes = DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES
 
 const workerStatsMap = new WeakMap<Worker, WorkerMemoryStats>()
 
@@ -68,6 +71,7 @@ function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
   if (!stats) {
     stats = {
       wasmMemoryBytes: 0,
+      lastSaveWasmMemoryBytes: 0,
       cumulativeDocumentBytes: 0,
       cumulativePageCount: 0,
       recycleCount: 0,
@@ -80,6 +84,7 @@ function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
 
 function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
   return (stats.wasmMemoryBytes > 0 && stats.wasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
+    || (stats.lastSaveWasmMemoryBytes > 0 && stats.lastSaveWasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
     || stats.cumulativeDocumentBytes > warmWorkerLimits.maxCumulativeDocumentBytes
     || stats.cumulativePageCount > warmWorkerLimits.maxCumulativePages
     || stats.recycleCount >= warmWorkerLimits.maxRecycles
@@ -180,6 +185,7 @@ export class MuPdfWorkerClient {
   private static readonly MAX_TEXT_LAYER_PAGES = 24
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<(fatal: boolean) => void>()
+  private readonly activeEphemeralSaves = new Set<() => void>()
 
   constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
     this.pooled = options?.pooled === true
@@ -231,8 +237,26 @@ export class MuPdfWorkerClient {
       : { ...DEFAULT_WARM_WORKER_LIMITS }
   }
 
+  static get ephemeralSaveThresholdBytes(): number {
+    return ephemeralSaveThresholdBytes
+  }
+
+  static configureEphemeralSaveThreshold(bytes: number | null): void {
+    if (bytes === null) {
+      ephemeralSaveThresholdBytes = DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES
+      return
+    }
+    ephemeralSaveThresholdBytes = Number.isFinite(bytes)
+      ? Math.max(0, bytes)
+      : Number.POSITIVE_INFINITY
+  }
+
   get memoryStats(): Readonly<WorkerMemoryStats> {
     return { ...this.workerStats }
+  }
+
+  get exceedsWarmCap(): boolean {
+    return exceedsWarmWorkerCap(this.workerStats)
   }
 
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
@@ -250,10 +274,13 @@ export class MuPdfWorkerClient {
       this.handleMessageError()
       return
     }
-    if (response.ok && response.telemetry) {
+    if (response.telemetry) {
       const { wasmMemoryBytes, shrinkStoreCalls } = response.telemetry
       if (typeof wasmMemoryBytes === 'number' && Number.isFinite(wasmMemoryBytes) && wasmMemoryBytes > 0) {
         this.workerStats.wasmMemoryBytes = Math.max(this.workerStats.wasmMemoryBytes, wasmMemoryBytes)
+        if (type === 'save') {
+          this.workerStats.lastSaveWasmMemoryBytes = wasmMemoryBytes
+        }
       }
       if (typeof shrinkStoreCalls === 'number' && Number.isFinite(shrinkStoreCalls) && shrinkStoreCalls >= 0) {
         this.workerStats.shrinkStoreCalls = Math.max(this.workerStats.shrinkStoreCalls, shrinkStoreCalls)
@@ -666,8 +693,143 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'redo' }, [], true)
   }
 
-  save(): Promise<PdfSaveResult> {
-    return this.request({ type: 'save' })
+  private runEphemeralSaveOptimization(rawData: ArrayBuffer): Promise<PdfSaveResult> {
+    if (this.disposed) {
+      return Promise.reject(new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'))
+    }
+    const ephemeralWorker = createMuPdfWorker(`wae-pdf-save-${this.documentId}`)
+    const requestId = crypto.randomUUID()
+    return new Promise<PdfSaveResult>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        ephemeralWorker.removeEventListener('message', onMessage)
+        ephemeralWorker.removeEventListener('error', onError)
+        ephemeralWorker.removeEventListener('messageerror', onMessageError)
+        this.activeEphemeralSaves.delete(abort)
+        try {
+          ephemeralWorker.terminate()
+        } catch {
+          // Ignore termination errors on already-closed workers.
+        }
+      }
+      const finish = (outcome: { ok: true; value: PdfSaveResult } | { ok: false; error: unknown }) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (outcome.ok) resolve(outcome.value)
+        else reject(outcome.error)
+      }
+      const abort = () => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'),
+        })
+      }
+      const onMessage = (event: MessageEvent<unknown>) => {
+        const response = event.data
+        if (!isPdfWorkerResponse(response)) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+          })
+          return
+        }
+        if (response.documentId !== this.documentId || response.requestId !== requestId) return
+        if (!response.ok) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError(response.error.code, response.error.message),
+          })
+          return
+        }
+        if (!validPdfResult('optimizeSavedPdf', response.result)) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+          })
+          return
+        }
+        const { data } = response.result as PdfSaveResult
+        finish({ ok: true, value: { data } })
+      }
+      const onError = (event: ErrorEvent) => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError(
+            'pdf-worker-crashed',
+            event.message || 'The ephemeral PDF save worker stopped unexpectedly',
+          ),
+        })
+      }
+      const onMessageError = () => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+        })
+      }
+
+      this.activeEphemeralSaves.add(abort)
+      ephemeralWorker.addEventListener('message', onMessage)
+      ephemeralWorker.addEventListener('error', onError)
+      ephemeralWorker.addEventListener('messageerror', onMessageError)
+      timer = setTimeout(() => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError(
+            'request-timeout',
+            `The ephemeral PDF save timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s.`,
+          ),
+        })
+      }, DEFAULT_REQUEST_TIMEOUT_MS)
+
+      try {
+        ephemeralWorker.postMessage(
+          {
+            type: 'optimizeSavedPdf',
+            requestId,
+            documentId: this.documentId,
+            data: rawData,
+          } satisfies PdfWorkerRequest,
+          [rawData],
+        )
+      } catch (error) {
+        finish({ ok: false, error })
+      }
+    })
+  }
+
+  async save(): Promise<PdfSaveResult> {
+    const threshold = ephemeralSaveThresholdBytes
+    const first = await this.request<PdfSaveResult>(
+      Number.isFinite(threshold)
+        ? { type: 'save', ephemeralThresholdBytes: threshold }
+        : { type: 'save' },
+    )
+    if (!first.needsOptimization) {
+      return { data: first.data }
+    }
+    try {
+      const optimized = await this.runEphemeralSaveOptimization(first.data)
+      return { data: optimized.data }
+    } catch (error) {
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (
+        error instanceof MuPdfClientError
+        && (error.code === 'font-subset-failed' || error.code === 'pdf-too-large' || error.code === 'save-failed')
+      ) {
+        throw error
+      }
+      // Fall back to staged in-worker save when spawning or running the ephemeral worker fails.
+      const fallback = await this.request<PdfSaveResult>({ type: 'save' })
+      return { data: fallback.data }
+    }
   }
 
   dispose(): void {
@@ -686,6 +848,8 @@ export class MuPdfWorkerClient {
     this.worker.removeEventListener('messageerror', this.handleMessageError)
     const error = new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
     this.rejectAllPending(error)
+    for (const abortEphemeral of [...this.activeEphemeralSaves]) abortEphemeral()
+    this.activeEphemeralSaves.clear()
     this.textLayerCache.clear()
     this.degradedListeners.clear()
     this.recoveredListeners.clear()

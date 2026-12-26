@@ -1546,3 +1546,90 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
 })
+
+test('ephemeral save worker isolates unencrypted save optimization and preserves live undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Ephemeral Save Baseline'))
+  await page.goto('/?session=pdf')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+
+    const client = MuPdfWorkerClient.acquire(`ephemeral-e2e-${crypto.randomUUID()}`)
+    try {
+      await client.open(decode(fixture))
+      const noteId = crypto.randomUUID()
+      const edited = await client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.15 },
+        text: 'Saved via ephemeral worker',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        underline: false,
+        color: '#112233',
+      })
+      const saved = await client.save()
+      const postSaveWasmBytes = client.memoryStats.lastSaveWasmMemoryBytes
+      const shrinkCallsAfterSave = client.memoryStats.shrinkStoreCalls
+
+      // Live undo/redo must still work after ephemeral save.
+      const undone = await client.undo()
+      const redone = await client.redo()
+
+      // Verify saved bytes reopen cleanly with the persisted annotation.
+      const verifier = new MuPdfWorkerClient(`ephemeral-verify-${crypto.randomUUID()}`)
+      let reopenedText = ''
+      try {
+        const reopened = await verifier.open(saved.data)
+        const annot = reopened.annotations.find((item) => item.id === noteId)
+        reopenedText = annot?.type === 'text' ? annot.text : ''
+      } finally {
+        verifier.dispose()
+      }
+
+      // Enforce warm cap based on post-save wasmMemoryBytes.
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: Math.max(1, postSaveWasmBytes - 1) })
+      const exceedsAfterTightCap = client.exceedsWarmCap
+      client.dispose()
+      const warmAfterTightCap = MuPdfWorkerClient.hasWarmWorker
+
+      return {
+        editedCanUndo: edited.canUndo,
+        postSaveWasmBytes,
+        shrinkCallsAfterSave,
+        undoneCount: undone.annotations.length,
+        redoneCount: redone.annotations.length,
+        reopenedText,
+        exceedsAfterTightCap,
+        warmAfterTightCap,
+      }
+    } finally {
+      client.dispose()
+      MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: buildTextPdfBase64('Ephemeral Save Baseline'),
+  })
+
+  expect(result.editedCanUndo).toBe(true)
+  expect(result.postSaveWasmBytes).toBeGreaterThan(0)
+  expect(result.shrinkCallsAfterSave).toBeGreaterThanOrEqual(2)
+  expect(result.undoneCount).toBe(0)
+  expect(result.redoneCount).toBe(1)
+  expect(result.reopenedText).toBe('Saved via ephemeral worker')
+  expect(result.exceedsAfterTightCap).toBe(true)
+  expect(result.warmAfterTightCap).toBe(false)
+  expect(pageErrors).toEqual([])
+})
