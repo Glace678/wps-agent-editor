@@ -159,10 +159,50 @@ async fn sleep_or_cancel(delay: Duration, cancellation: &CancellationToken) -> A
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseEventOutcome {
+    Event,
+    Empty,
+    Done,
+}
+
+fn explicit_error_event_message(value: &Value, raw_data: &str) -> String {
+    for candidate in [
+        value.get("message"),
+        value.get("detail"),
+        value.get("status"),
+        Some(value),
+    ] {
+        if let Some(message) = candidate
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            return truncate_chars(message, 2048);
+        }
+    }
+    let trimmed = raw_data.trim();
+    if !trimmed.is_empty() && trimmed != "{}" {
+        truncate_chars(trimmed, 2048)
+    } else {
+        "Provider reported an error event".to_owned()
+    }
+}
+
 pub(super) async fn send_provider_payload(
     request: RequestBuilder,
     cancellation: &CancellationToken,
     observer: Option<&EventObserver<'_>>,
+) -> AppResult<ProviderPayload> {
+    send_provider_payload_with_sse_idle_timeout(request, cancellation, observer, SSE_IDLE_TIMEOUT)
+        .await
+}
+
+pub(super) async fn send_provider_payload_with_sse_idle_timeout(
+    request: RequestBuilder,
+    cancellation: &CancellationToken,
+    observer: Option<&EventObserver<'_>>,
+    sse_idle_timeout: Duration,
 ) -> AppResult<ProviderPayload> {
     let mut attempt = 0usize;
     let response = loop {
@@ -295,9 +335,9 @@ pub(super) async fn send_provider_payload(
     let mut frames = SseFrames::default();
     let mut events = Vec::new();
     let mut total_bytes = 0usize;
-    let mut accept = |event: SseEvent| -> AppResult<bool> {
+    let mut accept = |event: SseEvent| -> AppResult<SseEventOutcome> {
         if event.data.trim() == "[DONE]" {
-            return Ok(false);
+            return Ok(SseEventOutcome::Done);
         }
         total_bytes = total_bytes.saturating_add(event.data.len());
         if total_bytes > MAX_PROVIDER_BODY_BYTES || events.len() >= MAX_SSE_EVENTS {
@@ -306,20 +346,43 @@ pub(super) async fn send_provider_payload(
                 "Provider SSE response exceeded its bounded event limit",
             ));
         }
+        let is_error_event = event.event.trim().eq_ignore_ascii_case("error");
         if event.data.trim().is_empty() {
-            return Ok(true);
+            if is_error_event {
+                return Err(AppError::new(
+                    codes::PROVIDER_ERROR,
+                    "Provider reported an error event",
+                ));
+            }
+            return Ok(SseEventOutcome::Empty);
         }
-        let value = serde_json::from_str::<Value>(&event.data).map_err(|error| {
-            AppError::new(
-                codes::INVALID_PROVIDER_RESPONSE,
-                format!("Provider returned invalid SSE JSON: {error}"),
-            )
-        })?;
+        let value = match serde_json::from_str::<Value>(&event.data) {
+            Ok(value) => value,
+            Err(_) if is_error_event => {
+                return Err(AppError::new(
+                    codes::PROVIDER_ERROR,
+                    truncate_chars(event.data.trim(), 2048),
+                ));
+            }
+            Err(error) => {
+                return Err(AppError::new(
+                    codes::INVALID_PROVIDER_RESPONSE,
+                    format!("Provider returned invalid SSE JSON: {error}"),
+                ));
+            }
+        };
+        check_provider_error(&value)?;
+        if is_error_event {
+            return Err(AppError::new(
+                codes::PROVIDER_ERROR,
+                explicit_error_event_message(&value, &event.data),
+            ));
+        }
         if let Some(observer) = observer {
             observer(&event.event, &value)?;
         }
         events.push((event.event, value));
-        Ok(true)
+        Ok(SseEventOutcome::Event)
     };
     let frame_error = |error| {
         AppError::new(
@@ -327,30 +390,46 @@ pub(super) async fn send_provider_payload(
             format!("Provider returned an invalid SSE stream: {error}"),
         )
     };
+    let mut saw_ignored_since_progress = false;
+    let idle_sleep = tokio::time::sleep(sse_idle_timeout);
+    tokio::pin!(idle_sleep);
     'stream: loop {
         let next = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled_error()),
             next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
-                return Err(AppError::new(
-                    codes::PROVIDER_TIMEOUT,
-                    "The provider connection timed out while waiting for the next SSE chunk",
-                ));
+            _ = &mut idle_sleep => {
+                let message = if saw_ignored_since_progress {
+                    "The provider SSE stream timed out after receiving only keepalive or empty chunks without producing events"
+                } else {
+                    "The provider connection timed out while waiting for the next SSE chunk"
+                };
+                return Err(AppError::new(codes::PROVIDER_TIMEOUT, message));
             }
         };
         let Some(chunk) = next else {
             if let Some(event) = frames.finish().map_err(frame_error)? {
-                accept(event)?;
+                let _ = accept(event)?;
             }
             break;
         };
         let chunk = chunk.map_err(AppError::from)?;
         let mut bytes = chunk.as_ref();
+        let mut made_progress = false;
         while let Some(event) = frames.next(&mut bytes).map_err(frame_error)? {
-            if !accept(event)? {
-                break 'stream;
+            match accept(event)? {
+                SseEventOutcome::Event => made_progress = true,
+                SseEventOutcome::Empty => {}
+                SseEventOutcome::Done => break 'stream,
             }
+        }
+        if made_progress {
+            idle_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + sse_idle_timeout);
+            saw_ignored_since_progress = false;
+        } else {
+            saw_ignored_since_progress = true;
         }
     }
     Ok(ProviderPayload::Events(events))

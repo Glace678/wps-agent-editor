@@ -1297,3 +1297,260 @@ fn reasoning_dialects_emit_protocol_valid_payloads() {
     assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
     assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
 }
+
+#[tokio::test]
+async fn sse_in_stream_error_fails_fast_without_waiting_for_eof() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let initial = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n",
+        );
+        stream.write_all(initial.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        for _ in 0..200 {
+            if server_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let observed = std::sync::Mutex::new(Vec::new());
+    let observer = |event: &str, value: &Value| -> AppResult<()> {
+        observed
+            .lock()
+            .unwrap()
+            .push((event.to_owned(), value.clone()));
+        Ok(())
+    };
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let started = std::time::Instant::now();
+    let error = send_provider_payload(request, &CancellationToken::new(), Some(&observer))
+        .await
+        .err()
+        .expect("in-stream provider error should fail fast");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert_eq!(error.code, codes::PROVIDER_ERROR);
+    assert_eq!(error.message, "upstream overloaded");
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "observer must not be called for error frames"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected fail-fast abort, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn sse_explicit_error_event_without_nested_error_field_fails_fast() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    for (frame, expected_message) in [
+        (
+            "event: error\ndata: {\"message\":\"rate limit exceeded\"}\n\n",
+            "rate limit exceeded",
+        ),
+        (
+            "event: error\ndata: {}\n\n",
+            "Provider reported an error event",
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let initial = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{frame}"
+            );
+            stream.write_all(initial.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            for _ in 0..200 {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if stream.write_all(b": keep-alive\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let started = std::time::Instant::now();
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("explicit event: error frame should fail fast");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::PROVIDER_ERROR);
+        assert_eq!(error.message, expected_message);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "expected fail-fast abort, took {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_keepalive_and_empty_frames_time_out_after_idle_window() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let headers =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        for index in 0..200 {
+            if server_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk: &[u8] = if index % 2 == 0 {
+                b": keep-alive\n\n"
+            } else {
+                b"data:\n\n"
+            };
+            if stream.write_all(chunk).is_err() || stream.flush().is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let idle_window = std::time::Duration::from_millis(120);
+    let started = std::time::Instant::now();
+    let error = send_provider_payload_with_sse_idle_timeout(
+        request,
+        &CancellationToken::new(),
+        None,
+        idle_window,
+    )
+    .await
+    .err()
+    .expect("keepalive-only SSE stream should time out");
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert_eq!(error.code, codes::PROVIDER_TIMEOUT);
+    assert!(error.retryable);
+    assert!(
+        error.message.contains("without producing events"),
+        "expected stalled-without-events detail, got: {}",
+        error.message
+    );
+    assert!(
+        elapsed >= idle_window && elapsed < std::time::Duration::from_secs(2),
+        "expected timeout near {idle_window:?}, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn sse_interleaved_keepalives_complete_and_reset_idle_deadline_on_substantive_events() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let headers =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let steps: &[(&[u8], u64)] = &[
+            (b": keep-alive\n\n", 80),
+            (
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                40,
+            ),
+            (b": keep-alive\n\ndata:\n\n", 40),
+            (
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                40,
+            ),
+            (b": keep-alive\n\n", 40),
+            (
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n",
+                20,
+            ),
+            (b"data: [DONE]\n\n", 0),
+        ];
+        for (payload, pause_ms) in steps {
+            stream.write_all(payload).unwrap();
+            stream.flush().unwrap();
+            if *pause_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(*pause_ms));
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let request = client.post(format!("http://{address}/v1/chat/completions"));
+    let idle_window = std::time::Duration::from_millis(180);
+    let started = std::time::Instant::now();
+    let payload = send_provider_payload_with_sse_idle_timeout(
+        request,
+        &CancellationToken::new(),
+        None,
+        idle_window,
+    )
+    .await
+    .expect("interleaved keepalives with periodic substantive events should succeed");
+    let elapsed = started.elapsed();
+    handle.join().unwrap();
+
+    assert!(
+        elapsed > idle_window,
+        "test stream should span longer than one idle window ({idle_window:?}), took {elapsed:?}"
+    );
+    let ProviderPayload::Events(events) = payload else {
+        panic!("expected SSE events payload");
+    };
+    let (text, _, _) = parse_openai_events(events).unwrap();
+    assert_eq!(text, "Hello!");
+}
