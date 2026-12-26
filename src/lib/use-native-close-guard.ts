@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { runCloseGuard } from './close-guard'
+import { flushFileSession } from './file-session-persistence'
 
 // Native shell event names; must match the constants in
 // src-tauri/src/commands/app.rs (wps_10 A1).
@@ -9,7 +10,52 @@ const QUIT_REQUESTED_EVENT = 'app:quit-requested'
 const QUIT_CANCEL_EVENT = 'app:quit-cancel'
 const RELOAD_REQUEST_EVENT = 'app:reload-request'
 
+export const FILE_SESSION_FLUSH_TIMEOUT_MS = 1000
+
 type ReloadPayload = { force?: boolean } | null
+
+async function awaitFileSessionFlush(timeoutMs = FILE_SESSION_FLUSH_TIMEOUT_MS): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    await Promise.race([
+      flushFileSession(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } catch (error) {
+    console.error('[close-guard] Failed to flush file session before proceeding', error)
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
+  }
+}
+
+export async function runNativeCloseFlow(options: {
+  signal: AbortSignal
+  isDisposed?: () => boolean
+  onProceed: () => void
+  onCancel?: () => void
+  flushTimeoutMs?: number
+}): Promise<void> {
+  const { signal, isDisposed, onProceed, onCancel, flushTimeoutMs } = options
+  let allowed: boolean
+  try {
+    allowed = await runCloseGuard(signal)
+  } catch (error) {
+    console.error('[close-guard] Dirty-document check failed', error)
+    allowed = false
+  }
+  if (isDisposed?.() || signal.aborted) return
+  if (allowed) {
+    await awaitFileSessionFlush(flushTimeoutMs)
+    if (isDisposed?.() || signal.aborted) return
+    onProceed()
+  } else {
+    onCancel?.()
+  }
+}
 
 /**
  * Subscribes to native close / quit / reload requests and runs the registered
@@ -31,21 +77,12 @@ export function useNativeCloseGuard(): void {
       flowRef.current?.abort()
       const controller = new AbortController()
       flowRef.current = controller
-      void (async () => {
-        let allowed: boolean
-        try {
-          allowed = await runCloseGuard(controller.signal)
-        } catch (error) {
-          console.error('[close-guard] Dirty-document check failed', error)
-          allowed = false
-        }
-        if (disposed || controller.signal.aborted) return
-        if (allowed) {
-          onProceed()
-        } else {
-          onCancel?.()
-        }
-      })()
+      void runNativeCloseFlow({
+        signal: controller.signal,
+        isDisposed: () => disposed,
+        onProceed,
+        onCancel,
+      })
     }
 
     const subscriptions: Array<[string, (payload?: unknown) => void]> = [

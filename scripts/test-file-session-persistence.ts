@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict'
+import { registerCloseGuardHandler } from '../src/lib/close-guard'
+import {
+  flushFileSession,
+  installFileSessionPersistence,
+} from '../src/lib/file-session-persistence'
+import { runNativeCloseFlow } from '../src/lib/use-native-close-guard'
 import {
   hasUnreportedDraft,
   registerDocumentDirtyProbe,
@@ -9,6 +15,7 @@ import {
   selectFileSession,
   useFileSessionStore,
 } from '../src/stores/file-session.store'
+import type { FileSessionState } from '../src/types/desktop-api'
 
 useFileSessionStore.getState().hydrate({
   mainDirectory: 'C:\\workspace',
@@ -139,4 +146,217 @@ assert.deepEqual(session.openFiles, [
 ])
 assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
 
-console.log('PASS  file session hydration, directory history, tab order, and active file, deferred navigation, and draft-probe identity')
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function runCloseFlushTests(): Promise<void> {
+// 1. Tab change immediately followed by close/quit must await pending saveSession before confirming close.
+{
+  const saved: FileSessionState[] = []
+  const pendingSaves: Array<Deferred<void>> = []
+  const dispose = installFileSessionPersistence((snapshot) => {
+    saved.push(snapshot)
+    const deferred = createDeferred<void>()
+    pendingSaves.push(deferred)
+    return deferred.promise
+  })
+
+  try {
+    useFileSessionStore.getState().setDocuments(
+      ['/workspace/alpha.txt', '/workspace/beta.txt'],
+      '/workspace/beta.txt',
+    )
+
+    let proceeded = false
+    const controller = new AbortController()
+    const closePromise = runNativeCloseFlow({
+      signal: controller.signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      flushTimeoutMs: 500,
+    })
+
+    // Allow runCloseGuard to resolve and flushFileSession to kick off saveSession.
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(pendingSaves.length, 1, 'Close flow must trigger the pending saveSession IPC')
+    assert.equal(proceeded, false, 'Close must not confirm before saveSession completes')
+    assert.equal(saved[0]?.activeFile, '/workspace/beta.txt')
+
+    pendingSaves[0].resolve()
+    await closePromise
+    assert.equal(proceeded, true, 'Close must confirm once saveSession resolves')
+  } finally {
+    dispose()
+  }
+}
+
+// 2. An in-flight saveSession followed by another tab change and immediate close must await both saves.
+{
+  const saved: FileSessionState[] = []
+  const pendingSaves: Array<Deferred<void>> = []
+  const dispose = installFileSessionPersistence((snapshot) => {
+    saved.push(snapshot)
+    const deferred = createDeferred<void>()
+    pendingSaves.push(deferred)
+    return deferred.promise
+  })
+
+  try {
+    useFileSessionStore.getState().setDocuments(['/workspace/one.txt'], '/workspace/one.txt')
+    // Let the queued microtask start the first saveSession IPC.
+    await Promise.resolve()
+    assert.equal(pendingSaves.length, 1)
+    assert.equal(saved[0]?.activeFile, '/workspace/one.txt')
+
+    // Second tab change arrives while first saveSession is still in-flight.
+    useFileSessionStore.getState().setDocuments(
+      ['/workspace/one.txt', '/workspace/two.txt'],
+      '/workspace/two.txt',
+    )
+
+    let proceeded = false
+    const closePromise = runNativeCloseFlow({
+      signal: new AbortController().signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      flushTimeoutMs: 500,
+    })
+
+    // Finish first save -> should immediately start second save, NOT confirm close yet.
+    pendingSaves[0].resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(pendingSaves.length, 2, 'Queued snapshot must start saving after in-flight save finishes')
+    assert.equal(saved[1]?.activeFile, '/workspace/two.txt')
+    assert.equal(proceeded, false, 'Close must wait for the latest snapshot to finish saving')
+
+    pendingSaves[1].resolve()
+    await closePromise
+    assert.equal(proceeded, true, 'Close must confirm after all queued snapshots finish saving')
+  } finally {
+    dispose()
+  }
+}
+
+// 3. Rejecting saveSession must not trap the user on close/quit.
+{
+  const originalError = console.error
+  console.error = () => {}
+  const dispose = installFileSessionPersistence(async () => {
+    throw new Error('simulated IPC failure')
+  })
+
+  try {
+    useFileSessionStore.getState().visitDirectory('/workspace/failing-save')
+    let proceeded = false
+    await runNativeCloseFlow({
+      signal: new AbortController().signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      flushTimeoutMs: 500,
+    })
+    assert.equal(proceeded, true, 'Close must still proceed when saveSession rejects')
+  } finally {
+    dispose()
+    console.error = originalError
+  }
+}
+
+// 4. Hanging saveSession must time out and still allow close/quit to proceed.
+{
+  const dispose = installFileSessionPersistence(() => new Promise<void>(() => {}))
+  try {
+    useFileSessionStore.getState().visitDirectory('/workspace/hanging-save')
+    let proceeded = false
+    const startedAt = Date.now()
+    await runNativeCloseFlow({
+      signal: new AbortController().signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      flushTimeoutMs: 30,
+    })
+    assert.equal(proceeded, true, 'Close must proceed after flush timeout when saveSession hangs')
+    assert.ok(Date.now() - startedAt < 500, 'Flush timeout should bound close latency')
+  } finally {
+    dispose()
+  }
+}
+
+// 5. Cancelling the dirty-document guard must still invoke onCancel without calling onProceed.
+{
+  const unregisterGuard = registerCloseGuardHandler(async () => false)
+  try {
+    let proceeded = false
+    let cancelled = false
+    await runNativeCloseFlow({
+      signal: new AbortController().signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      onCancel: () => {
+        cancelled = true
+      },
+      flushTimeoutMs: 50,
+    })
+    assert.equal(proceeded, false)
+    assert.equal(cancelled, true)
+  } finally {
+    unregisterGuard()
+  }
+}
+
+// 6. Aborting the close flow while flushFileSession is pending must not invoke onProceed.
+{
+  const deferred = createDeferred<void>()
+  const dispose = installFileSessionPersistence(() => deferred.promise)
+  try {
+    useFileSessionStore.getState().visitDirectory('/workspace/aborted-close')
+    let proceeded = false
+    const controller = new AbortController()
+    const closePromise = runNativeCloseFlow({
+      signal: controller.signal,
+      onProceed: () => {
+        proceeded = true
+      },
+      flushTimeoutMs: 500,
+    })
+
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.abort()
+    deferred.resolve()
+    await closePromise
+    assert.equal(proceeded, false, 'Aborted close flow must not confirm close after flush settles')
+  } finally {
+    dispose()
+  }
+}
+
+// 7. flushFileSession resolves cleanly when no persistence subscriber is installed.
+await flushFileSession()
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, deferred navigation, and draft-probe identity')
+}
+
+runCloseFlushTests().catch((error: unknown) => {
+  console.error(error)
+  process.exitCode = 1
+})
