@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tauri::{ipc::Channel, Emitter, WebviewWindow};
 use tokio::{
     io::{AsyncReadExt, BufReader},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -153,8 +153,12 @@ struct CachedAttachment {
     used_at: u64,
 }
 
+type AttachmentInFlightKey = (String, String);
+type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
+
 #[derive(Default)]
 struct AttachmentSession {
+    owner: String,
     touched_at: u64,
     messages: HashMap<String, CachedAttachment>,
     session_bytes: usize,
@@ -165,6 +169,9 @@ pub struct AgentRuntime {
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
     attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
+    /// Key-scoped singleflight map (`(conversation_id, signature)`) coalescing
+    /// concurrent attachment extractions so only one caller parses the file.
+    attachment_in_flight: Mutex<HashMap<AttachmentInFlightKey, AttachmentInFlightSender>>,
     /// Per-document serialization for tool execution (wps_06 C3). Document
     /// tools operate on the window's active document, so the window label is
     /// the document key.
@@ -355,7 +362,35 @@ impl AgentRuntime {
         // reused. Drop the per-document serialization lock entry; in-flight
         // holders cloned the Arc and keep their mutex alive.
         self.document_locks.lock().remove(window_label);
+        self.evict_attachment_cache_for_window(window_label);
         removed_runs.len()
+    }
+
+    /// Evicts every cached attachment session owned by `window_label`,
+    /// reclaiming cached attachment text immediately on window teardown.
+    pub fn evict_attachment_cache_for_window(&self, window_label: &str) -> usize {
+        let mut cache = self.attachment_cache.lock();
+        let before = cache.len();
+        cache.retain(|_, session| session.owner != window_label);
+        before.saturating_sub(cache.len())
+    }
+
+    /// Evicts the cached attachment session for `conversation_id`, reclaiming
+    /// cached attachment text immediately when a conversation is deleted.
+    pub fn evict_attachment_cache_for_conversation(&self, conversation_id: &str) -> bool {
+        self.attachment_cache
+            .lock()
+            .remove(conversation_id)
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attachment_cache_bytes(&self) -> usize {
+        self.attachment_cache
+            .lock()
+            .values()
+            .map(|session| session.session_bytes)
+            .sum()
     }
 
     pub fn forward_document_event(
