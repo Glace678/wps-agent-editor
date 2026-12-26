@@ -565,6 +565,77 @@ try {
     assert.equal(metrics.deleteCalls.length, 0)
   }
 
+  // -------------------------------------------------------------------------
+  // 6. External Object.defineProperty redefinition of fillRect/fillText after
+  //    initial draw re-attaches wrappers on the next draw pass (dark mode intact)
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = true
+    const { ctx, metrics } = createMockContext({
+      initialMatrix: { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 },
+    })
+    const canvas = makeCanvasInstance(ctx)
+
+    drawMainHook = () => {
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, 800, 600)
+      ctx.fillStyle = '#333333'
+      ctx.fillText('hello', 10.13, 20.17)
+    }
+
+    // Initial draw installs wrappers once.
+    canvas.drawMain()
+    assert.equal(metrics.fillRects[0].fillStyle, '#000000')
+
+    // Simulate external instrumentation (such as e2e scroll probe) redefining
+    // fillRect/fillText with accessors that default to the unpatched prototype.
+    const protoFillRect = Object.getPrototypeOf(ctx).fillRect as CanvasRenderingContext2D['fillRect']
+    const protoFillText = Object.getPrototypeOf(ctx).fillText as CanvasRenderingContext2D['fillText']
+    let currentFillRect: CanvasRenderingContext2D['fillRect'] | undefined
+    let currentFillText: CanvasRenderingContext2D['fillText'] | undefined
+    let fillRectCalls = 0
+    let fillRectAssignments = 0
+    let fillTextAssignments = 0
+
+    Object.defineProperty(ctx, 'fillRect', {
+      configurable: true,
+      get() {
+        const fn = currentFillRect ?? protoFillRect
+        return function (this: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+          fillRectCalls += 1
+          return fn.call(this, x, y, w, h)
+        }
+      },
+      set(val: CanvasRenderingContext2D['fillRect']) {
+        fillRectAssignments += 1
+        currentFillRect = val
+      },
+    })
+    Object.defineProperty(ctx, 'fillText', {
+      configurable: true,
+      get() {
+        return currentFillText ?? protoFillText
+      },
+      set(val: CanvasRenderingContext2D['fillText']) {
+        fillTextAssignments += 1
+        currentFillText = val
+      },
+    })
+
+    metrics.fillRects.length = 0
+    metrics.fillTexts.length = 0
+    canvas.drawMain()
+
+    assert.equal(metrics.fillRects.length, 1)
+    assert.equal(metrics.fillRects[0].fillStyle, '#000000', 'dark surface must stay black after external fillRect redefinition')
+    assert.equal(metrics.fillTexts[0].x, 10, 'fillText pixel snapping must stay active after external fillText redefinition')
+    assert.equal(metrics.fillTexts[0].y, 20)
+    assert.equal(fillRectCalls, 1)
+    assert.ok(fillRectAssignments >= 1 && fillRectAssignments <= 2, 'fillRect wrapper re-attached at frame level')
+    assert.equal(fillTextAssignments, 1, 'fillText wrapper re-attached once')
+    assert.equal(metrics.deleteCalls.length, 0)
+  }
+
   console.log('PASS  Excel canvas transform cache and zero-delete context wrappers verified')
 } finally {
   proto.drawMain = savedDrawMain

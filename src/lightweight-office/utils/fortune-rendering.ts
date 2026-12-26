@@ -81,6 +81,10 @@ interface WorksheetContextState {
   originalFillRect: CanvasRenderingContext2D['fillRect']
   originalFillText: CanvasRenderingContext2D['fillText']
   originalStroke: CanvasRenderingContext2D['stroke']
+  wrappedClearRect: CanvasRenderingContext2D['clearRect']
+  wrappedFillRect: CanvasRenderingContext2D['fillRect']
+  wrappedFillText: CanvasRenderingContext2D['fillText']
+  wrappedStroke: CanvasRenderingContext2D['stroke']
 }
 type SpreadsheetFontMenuItem = {
   familyName: string
@@ -378,7 +382,15 @@ const worksheetContextStates = new WeakMap<CanvasRenderingContext2D, WorksheetCo
 
 function ensureWorksheetContextState(context: CanvasRenderingContext2D): WorksheetContextState {
   const existing = worksheetContextStates.get(context)
-  if (existing) return existing
+  if (existing) {
+    // Re-attach delegating wrappers only if external code (for example test
+    // instrumentation or a third-party hook) overwrote or redefined the method.
+    if (context.clearRect !== existing.wrappedClearRect) context.clearRect = existing.wrappedClearRect
+    if (context.fillRect !== existing.wrappedFillRect) context.fillRect = existing.wrappedFillRect
+    if (context.fillText !== existing.wrappedFillText) context.fillText = existing.wrappedFillText
+    if (context.stroke !== existing.wrappedStroke) context.stroke = existing.wrappedStroke
+    return existing
+  }
 
   const state: WorksheetContextState = {
     opaqueActive: false,
@@ -399,12 +411,16 @@ function ensureWorksheetContextState(context: CanvasRenderingContext2D): Workshe
     originalFillRect: context.fillRect,
     originalFillText: context.fillText,
     originalStroke: context.stroke,
+    wrappedClearRect: context.clearRect,
+    wrappedFillRect: context.fillRect,
+    wrappedFillText: context.fillText,
+    wrappedStroke: context.stroke,
   }
   worksheetContextStates.set(context, state)
 
   // Install delegating wrappers once per CanvasRenderingContext2D instance so
   // draw passes never add/delete own properties or trigger V8 hidden-class churn.
-  context.clearRect = function opaqueWorksheetClearRect(
+  state.wrappedClearRect = function opaqueWorksheetClearRect(
     this: CanvasRenderingContext2D,
     x: number,
     y: number,
@@ -425,8 +441,9 @@ function ensureWorksheetContextState(context: CanvasRenderingContext2D): Workshe
       this.fillStyle = previousFillStyle
     }
   }
+  context.clearRect = state.wrappedClearRect
 
-  context.fillRect = function worksheetFillRect(
+  state.wrappedFillRect = function worksheetFillRect(
     this: CanvasRenderingContext2D,
     x: number,
     y: number,
@@ -486,11 +503,12 @@ function ensureWorksheetContextState(context: CanvasRenderingContext2D): Workshe
 
     state.originalFillRect.call(this, x, y, width, height)
   }
+  context.fillRect = state.wrappedFillRect
 
   // Unified fillText wrapper: applies dark header / dark cell text color
   // preservation and snaps unrotated text baselines to exact physical device
   // pixels using cached transform scalars (invalidated on transform mutations).
-  context.fillText = function snappedWorksheetFillText(
+  state.wrappedFillText = function snappedWorksheetFillText(
     this: CanvasRenderingContext2D,
     text: string,
     x: number,
@@ -550,8 +568,9 @@ function ensureWorksheetContextState(context: CanvasRenderingContext2D): Workshe
       if (replaceDefault) this.fillStyle = previousFillStyle
     }
   }
+  context.fillText = state.wrappedFillText
 
-  context.stroke = function worksheetStroke(
+  state.wrappedStroke = function worksheetStroke(
     this: CanvasRenderingContext2D,
     path?: Path2D,
   ) {
@@ -570,6 +589,7 @@ function ensureWorksheetContextState(context: CanvasRenderingContext2D): Workshe
       if (liftBlackBorder) this.strokeStyle = previousStrokeStyle
     }
   } as CanvasRenderingContext2D['stroke']
+  context.stroke = state.wrappedStroke
 
   for (const methodName of TRANSFORM_MUTATION_METHODS) {
     const original = context[methodName] as ((...args: unknown[]) => unknown) | undefined
