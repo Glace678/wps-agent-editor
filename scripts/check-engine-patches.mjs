@@ -87,7 +87,9 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('suppressPendingSectionForBlankParityPage')
+      && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -120,8 +122,11 @@ check(
 for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
-    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
-    `superdoc IME composition guard missing from ${chunk}`,
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
+      && source.includes('type: nextSection.type')
+      && source.includes('typeIsExplicit: nextSection.typeIsExplicit')
+      && !source.includes('type: currentSection.type'),
+    `superdoc IME composition or section-break boundary markers missing from ${chunk}`,
   )
 }
 
