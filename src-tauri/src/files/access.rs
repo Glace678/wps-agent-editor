@@ -302,26 +302,36 @@ impl AccessRegistry {
             return Err(app_error(codes::INVALID_PATH, "Invalid save target"));
         }
 
-        let target = if path.exists() {
-            let canonical =
-                std::fs::canonicalize(path).map_err(|error| io_error("grant-save", path, error))?;
-            if !std::fs::metadata(&canonical)
-                .map_err(|error| io_error("grant-save", &canonical, error))?
-                .is_file()
-            {
-                return Err(app_error(
-                    codes::INVALID_PATH,
-                    "The save target is not a file",
-                ));
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                let canonical = if metadata.file_type().is_symlink() {
+                    std::fs::canonicalize(path).map_err(|_| {
+                        app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
+                    })?
+                } else {
+                    std::fs::canonicalize(path)
+                        .map_err(|error| io_error("grant-save", path, error))?
+                };
+                if !std::fs::metadata(&canonical)
+                    .map_err(|error| io_error("grant-save", &canonical, error))?
+                    .is_file()
+                {
+                    return Err(app_error(
+                        codes::INVALID_PATH,
+                        "The save target is not a file",
+                    ));
+                }
+                canonical
             }
-            canonical
-        } else {
-            let parent = path
-                .parent()
-                .ok_or_else(|| app_error(codes::INVALID_PATH, "The save target has no parent"))?;
-            std::fs::canonicalize(parent)
-                .map_err(|error| io_error("grant-save", parent, error))?
-                .join(file_name)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().ok_or_else(|| {
+                    app_error(codes::INVALID_PATH, "The save target has no parent")
+                })?;
+                std::fs::canonicalize(parent)
+                    .map_err(|error| io_error("grant-save", parent, error))?
+                    .join(file_name)
+            }
+            Err(error) => return Err(io_error("grant-save", path, error)),
         };
         self.insert(
             owner,
@@ -653,8 +663,17 @@ fn is_within(path: &Path, root: &Path) -> bool {
 }
 
 fn normalize_requested(path: &Path) -> AppResult<PathBuf> {
-    if path.exists() {
-        return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return std::fs::canonicalize(path).map_err(|_| {
+                    app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
+                });
+            }
+            return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("resolve", path, error)),
     }
     let name = path
         .file_name()
@@ -684,24 +703,30 @@ fn validate_current_grant_path(
         ));
     }
 
-    match std::fs::metadata(current) {
-        Ok(metadata) => {
-            let is_directory = metadata.is_dir();
-            if is_directory != grant.is_directory
-                || expect_directory.is_some_and(|expected| expected != is_directory)
-            {
-                return Err(app_error(
-                    codes::INVALID_PATH,
-                    "The granted path type changed after access was authorized",
-                ));
-            }
+    let metadata = match std::fs::symlink_metadata(current) {
+        Ok(link_metadata) if link_metadata.file_type().is_symlink() => {
+            std::fs::metadata(current)
+                .map_err(|_| app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed"))?
         }
+        Ok(metadata) => metadata,
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
                 && write
                 && !grant.is_directory
-                && expect_directory != Some(true) => {}
+                && expect_directory != Some(true) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(io_error("revalidate grant", current, error)),
+    };
+    let is_directory = metadata.is_dir();
+    if is_directory != grant.is_directory
+        || expect_directory.is_some_and(|expected| expected != is_directory)
+    {
+        return Err(app_error(
+            codes::INVALID_PATH,
+            "The granted path type changed after access was authorized",
+        ));
     }
     Ok(())
 }
@@ -1107,6 +1132,88 @@ mod tests {
         assert_eq!(error.code, "access-denied");
 
         remove_directory_link(&selected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_rejected_in_save_target_normalize_and_revalidation() {
+        use std::os::unix::fs::symlink;
+
+        let allowed = temp_dir();
+        let outside = temp_dir();
+        let missing_outside = outside.path().join("secret.txt");
+        let dangling_link = allowed.path().join("doc.txt");
+        symlink(&missing_outside, &dangling_link).unwrap();
+
+        let access = AccessRegistry::default();
+
+        // 1. grant_save_target must reject dangling symlinks.
+        let save_err = access
+            .grant_save_target("main", &dangling_link)
+            .unwrap_err();
+        assert_eq!(save_err.code, codes::ACCESS_DENIED);
+
+        // 2. normalize_requested must reject dangling symlinks.
+        let normalize_err = normalize_requested(&dangling_link).unwrap_err();
+        assert_eq!(normalize_err.code, codes::ACCESS_DENIED);
+
+        // 3. Normal new save target still succeeds.
+        let normal_new_file = allowed.path().join("fresh.txt");
+        let grant = access.grant_save_target("main", &normal_new_file).unwrap();
+        let resolved = access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(allowed.path())
+                .unwrap()
+                .join("fresh.txt")
+        );
+
+        // 4. If a dangling symlink is placed at a previously granted save target,
+        //    validate_current_grant_path, resolve, and resolve_grant must reject it.
+        symlink(&missing_outside, &normal_new_file).unwrap();
+        let stored_grant = access
+            .checked_grant("main", &grant.grant_id, true, Some(false))
+            .unwrap();
+        let revalidate_err =
+            validate_current_grant_path(&stored_grant, &stored_grant.path, true, Some(false))
+                .unwrap_err();
+        assert_eq!(revalidate_err.code, codes::ACCESS_DENIED);
+
+        let resolve_err = access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap_err();
+        assert_eq!(resolve_err.code, codes::ACCESS_DENIED);
+
+        let resolve_grant_err = access
+            .resolve_grant("main", &grant.grant_id, true, Some(false))
+            .unwrap_err();
+        assert_eq!(resolve_grant_err.code, codes::ACCESS_DENIED);
+
+        // 5. Valid symlinks pointing to an existing file still canonicalize and resolve cleanly.
+        let existing_file = allowed.path().join("real.txt");
+        std::fs::write(&existing_file, b"hello").unwrap();
+        let valid_link = allowed.path().join("valid-link.txt");
+        symlink(&existing_file, &valid_link).unwrap();
+
+        let canonical_existing = std::fs::canonicalize(&existing_file).unwrap();
+        assert_eq!(
+            normalize_requested(&valid_link).unwrap(),
+            canonical_existing
+        );
+
+        let valid_grant = access.grant_save_target("main", &valid_link).unwrap();
+        let valid_resolved = access
+            .resolve(
+                "main",
+                &valid_grant.path,
+                &valid_grant.grant_id,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(valid_resolved, canonical_existing);
     }
 
     #[cfg(unix)]
