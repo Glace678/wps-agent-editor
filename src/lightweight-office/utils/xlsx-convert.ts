@@ -3,7 +3,15 @@ import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
-import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
+import {
+  applyFortuneCellStyle,
+  createFortuneStyleConverter,
+  fortuneColorToArgb,
+  parseThemeColors,
+  resolveExcelColor,
+  toFortuneInlineStringRuns,
+  type ExtendedExcelColor,
+} from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
 import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
 import {
@@ -62,6 +70,19 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   const usedSheetNames = new Set<string>()
   const sheetNames = styledWorkbook.worksheets.map((styledSheet, index) =>
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
+  const isHiddenWorksheet = (ws: ExcelJS.Worksheet): boolean =>
+    ws.state === 'hidden' || ws.state === 'veryHidden'
+  const rawActiveTab = styledWorkbook.views?.[0]?.activeTab
+  const firstVisibleSheetIndex = styledWorkbook.worksheets.findIndex((ws) => !isHiddenWorksheet(ws))
+  const activeSheetIndex = (
+    typeof rawActiveTab === 'number'
+    && Number.isInteger(rawActiveTab)
+    && rawActiveTab >= 0
+    && rawActiveTab < styledWorkbook.worksheets.length
+    && !isHiddenWorksheet(styledWorkbook.worksheets[rawActiveTab])
+  )
+    ? rawActiveTab
+    : (firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0)
   return styledWorkbook.worksheets.map((styledSheet, order) => {
     const celldata: NonNullable<Sheet['celldata']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
@@ -210,6 +231,12 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     if (Object.keys(rowhidden).length > 0) config.rowhidden = rowhidden
     if (borderInfo.length > 0) config.borderInfo = borderInfo
 
+    const tabColor = resolveExcelColor(
+      styledSheet.properties?.tabColor as ExtendedExcelColor | undefined,
+      themeColors,
+    )
+    const hideGridLines = styledSheet.views?.[0]?.showGridLines === false
+
     return {
       name: sheetNames[order],
       id: ensureSheetId(order),
@@ -225,9 +252,11 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         rawValidationOverrides?.get(order),
       ),
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
+      ...(tabColor ? { color: tabColor } : {}),
+      ...(hideGridLines ? { showGridLines: 0 } : {}),
       order,
-      status: order === 0 ? 1 : 0,
-      hide: styledSheet.state === 'hidden' || styledSheet.state === 'veryHidden' ? 1 : 0,
+      status: order === activeSheetIndex ? 1 : 0,
+      hide: isHiddenWorksheet(styledSheet) ? 1 : 0,
       row: sheetRows,
       column: sheetCols,
     } satisfies Sheet
@@ -247,11 +276,52 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
         celldata: [],
       } satisfies Sheet]
 
+  const orderedSheets = sourceSheets
+    .map((sheet, originalIndex) => ({
+      sheet,
+      originalIndex,
+      sortOrder: typeof sheet.order === 'number' && Number.isFinite(sheet.order)
+        ? sheet.order
+        : originalIndex,
+    }))
+    .sort((a, b) => (a.sortOrder - b.sortOrder) || (a.originalIndex - b.originalIndex))
+    .map(({ sheet }) => sheet)
+
+  const activeVisibleIndex = orderedSheets.findIndex((sheet) => sheet.status === 1 && sheet.hide !== 1)
+  const firstVisibleIndex = orderedSheets.findIndex((sheet) => sheet.hide !== 1)
+  const activeTab = activeVisibleIndex >= 0
+    ? activeVisibleIndex
+    : (firstVisibleIndex >= 0 ? firstVisibleIndex : 0)
+  workbook.views = [{
+    x: 0,
+    y: 0,
+    width: 12000,
+    height: 24000,
+    firstSheet: 0,
+    activeTab,
+    visibility: 'visible',
+  }]
+
   const usedNames = new Set<string>()
-  for (const [index, sheet] of sourceSheets.entries()) {
+  for (const [index, sheet] of orderedSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
+    if (typeof sheet.color === 'string') {
+      const tabColorArgb = fortuneColorToArgb(sheet.color)
+      if (tabColorArgb) {
+        worksheet.properties.tabColor = { argb: tabColorArgb }
+      }
+    }
     exportSheetLayout(worksheet, sheet)
+    if (sheet.showGridLines === 0 || sheet.showGridLines === false) {
+      if (Array.isArray(worksheet.views) && worksheet.views.length > 0) {
+        worksheet.views = worksheet.views.map((view, viewIndex) => (
+          viewIndex === 0 ? { ...view, showGridLines: false } : view
+        ))
+      } else {
+        worksheet.views = [{ showGridLines: false }]
+      }
+    }
 
     const cells = authoredCells(sheet)
 

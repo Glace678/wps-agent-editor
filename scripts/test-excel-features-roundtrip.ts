@@ -9,6 +9,10 @@ import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import {
+  excelSheetsShareContentReferences,
+  fingerprintExcelSheets,
+} from '../src/lightweight-office/utils/excel-dirty'
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
@@ -1792,6 +1796,125 @@ function assertAgentExcelMergedCellsAndBatchRollback(): void {
   ])
 }
 
+async function assertWorksheetMetadataRoundtrip(): Promise<void> {
+  // 1. Tab reorder via sheet.order (with stable fallback for missing/duplicate order),
+  //    tabColor (valid + invalid ignored), activeTab (non-first visible sheet),
+  //    and showGridLines (both standalone and combined with frozen panes).
+  const sourceSheets: Sheet[] = [
+    {
+      name: 'ThirdByOrder',
+      id: 's_third',
+      order: 2,
+      status: 0,
+      color: '#FF3366',
+      showGridLines: 0,
+      frozen: { type: 'both', range: { row_focus: 1, column_focus: 0 } },
+      celldata: [{ r: 0, c: 0, v: { v: 'third', m: 'third' } }],
+    },
+    {
+      name: 'FirstByOrder',
+      id: 's_first',
+      order: 0,
+      status: 0,
+      color: 'not-a-color',
+      celldata: [{ r: 0, c: 0, v: { v: 'first', m: 'first' } }],
+    },
+    {
+      name: 'SecondActive',
+      id: 's_second',
+      order: 1,
+      status: 1,
+      color: 'rgb(16, 128, 255)',
+      showGridLines: false,
+      celldata: [{ r: 0, c: 0, v: { v: 'second', m: 'second' } }],
+    },
+  ]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sourceSheets)
+  // Caller array must not be mutated by export sorting.
+  assert.deepEqual(sourceSheets.map((s) => s.name), ['ThirdByOrder', 'FirstByOrder', 'SecondActive'])
+
+  const inspectedWb = new ExcelJS.Workbook()
+  await inspectedWb.xlsx.load(exportedBuf as never)
+  assert.deepEqual(inspectedWb.worksheets.map((ws) => ws.name), ['FirstByOrder', 'SecondActive', 'ThirdByOrder'])
+  assert.equal(inspectedWb.views?.[0]?.activeTab, 1)
+  assert.equal(inspectedWb.getWorksheet('FirstByOrder')?.properties?.tabColor, undefined)
+  assert.equal(inspectedWb.getWorksheet('SecondActive')?.properties?.tabColor?.argb, 'FF1080FF')
+  assert.equal(inspectedWb.getWorksheet('ThirdByOrder')?.properties?.tabColor?.argb, 'FFFF3366')
+  assert.notEqual(inspectedWb.getWorksheet('FirstByOrder')?.views?.[0]?.showGridLines, false)
+  assert.equal(inspectedWb.getWorksheet('SecondActive')?.views?.[0]?.showGridLines, false)
+  const thirdView = inspectedWb.getWorksheet('ThirdByOrder')?.views?.[0]
+  assert.equal(thirdView?.showGridLines, false)
+  assert.equal(thirdView?.state, 'frozen')
+  assert.equal((thirdView as ExcelJS.WorksheetViewFrozen).xSplit, 1)
+  assert.equal((thirdView as ExcelJS.WorksheetViewFrozen).ySplit, 2)
+
+  const reopened = await xlsxBufferToSheets(exportedBuf)
+  assert.deepEqual(reopened.map((s) => s.name), ['FirstByOrder', 'SecondActive', 'ThirdByOrder'])
+  assert.deepEqual(reopened.map((s) => s.order), [0, 1, 2])
+  assert.deepEqual(reopened.map((s) => s.status), [0, 1, 0])
+  assert.equal(reopened[0].color, undefined)
+  assert.equal(reopened[1].color, '#1080FF')
+  assert.equal(reopened[2].color, '#FF3366')
+  assert.equal(reopened[0].showGridLines, undefined)
+  assert.equal(reopened[1].showGridLines, 0)
+  assert.equal(reopened[2].showGridLines, 0)
+  assert.deepEqual(reopened[2].frozen, { type: 'both', range: { row_focus: 1, column_focus: 0 } })
+
+  // 2. Hidden first sheet must not be activated when a visible sheet exists.
+  const hiddenFirstWb = new ExcelJS.Workbook()
+  const hiddenWs = hiddenFirstWb.addWorksheet('HiddenFirst')
+  hiddenWs.state = 'hidden'
+  hiddenWs.getCell('A1').value = 'secret'
+  const visibleWs = hiddenFirstWb.addWorksheet('VisibleSecond', {
+    properties: { tabColor: { theme: 4 } },
+    views: [{ showGridLines: false }],
+  })
+  visibleWs.getCell('A1').value = 'shown'
+  hiddenFirstWb.views = [{
+    x: 0,
+    y: 0,
+    width: 12000,
+    height: 24000,
+    firstSheet: 0,
+    activeTab: 0,
+    visibility: 'visible',
+  }]
+  const hiddenFirstBuf = asArrayBuffer(await hiddenFirstWb.xlsx.writeBuffer() as ArrayBuffer | Uint8Array)
+  const hiddenFirstSheets = await xlsxBufferToSheets(hiddenFirstBuf)
+  assert.deepEqual(hiddenFirstSheets.map((s) => s.hide), [1, 0])
+  assert.deepEqual(hiddenFirstSheets.map((s) => s.status), [0, 1])
+  assert.equal(hiddenFirstSheets[1].color, '#4F81BD')
+  assert.equal(hiddenFirstSheets[1].showGridLines, 0)
+
+  // Exporting a workbook where a hidden sheet carries status: 1 must activate the first visible sheet.
+  const exportedHiddenActiveBuf = await sheetsToXlsxBuffer([
+    { name: 'Hidden', id: 'h1', order: 0, hide: 1, status: 1, celldata: [] },
+    { name: 'Visible', id: 'v1', order: 1, hide: 0, status: 0, celldata: [] },
+  ])
+  const reloadedHiddenActive = new ExcelJS.Workbook()
+  await reloadedHiddenActive.xlsx.load(exportedHiddenActiveBuf as never)
+  assert.equal(reloadedHiddenActive.views?.[0]?.activeTab, 1)
+
+  // 3. All-hidden workbook falls back cleanly to index 0 on both export and import.
+  const allHiddenBuf = await sheetsToXlsxBuffer([
+    { name: 'H1', id: 'all_h1', order: 0, hide: 1, status: 0, celldata: [] },
+    { name: 'H2', id: 'all_h2', order: 1, hide: 1, status: 0, celldata: [] },
+  ])
+  const allHiddenSheets = await xlsxBufferToSheets(allHiddenBuf)
+  assert.deepEqual(allHiddenSheets.map((s) => s.hide), [1, 1])
+  assert.deepEqual(allHiddenSheets.map((s) => s.status), [1, 0])
+
+  // 4. Dirty detection for tab color and showGridLines.
+  const base = [{ ...reopened[0] }]
+  const colored = [{ ...reopened[0], color: '#22AA44' }]
+  const gridHidden = [{ ...reopened[0], showGridLines: 0 }]
+  assert.equal(excelSheetsShareContentReferences(base, colored), false)
+  assert.notEqual(fingerprintExcelSheets(base), fingerprintExcelSheets(colored))
+  assert.equal(excelSheetsShareContentReferences(base, gridHidden), false)
+  assert.notEqual(fingerprintExcelSheets(base), fingerprintExcelSheets(gridHidden))
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -1808,6 +1931,7 @@ async function main() {
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
+  await assertWorksheetMetadataRoundtrip()
   console.log('Excel features round-trip passed')
 }
 
