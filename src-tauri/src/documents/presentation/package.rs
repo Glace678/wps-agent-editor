@@ -69,26 +69,44 @@ impl<'a> Package<'a> {
                 },
             );
         }
+        let mut package = Self {
+            source,
+            archive: RefCell::new(Some(archive)),
+            inflated_bytes: Cell::new(0),
+            presentation_part: PRESENTATION_PART.to_owned(),
+            presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
+            original,
+            replacements: BTreeMap::new(),
+            additions: BTreeMap::new(),
+            removals: HashSet::new(),
+        };
+        let (presentation_part, presentation_rels_part) =
+            resolve_root_presentation_parts(&package)?;
+        package.presentation_part = presentation_part;
+        package.presentation_rels_part = presentation_rels_part;
         for required in [
             CONTENT_TYPES_PART,
-            PRESENTATION_PART,
-            PRESENTATION_RELS_PART,
+            package.presentation_part.as_str(),
+            package.presentation_rels_part.as_str(),
         ] {
-            if !original.contains_key(&required.to_ascii_lowercase()) {
+            if !package
+                .original
+                .contains_key(&required.to_ascii_lowercase())
+            {
                 return Err(invalid_presentation(format!(
                     "Required OOXML part is missing: {required}"
                 )));
             }
         }
-        Ok(Self {
-            source,
-            archive: RefCell::new(Some(archive)),
-            inflated_bytes: Cell::new(0),
-            original,
-            replacements: BTreeMap::new(),
-            additions: BTreeMap::new(),
-            removals: HashSet::new(),
-        })
+        Ok(package)
+    }
+
+    pub(super) fn presentation_part(&self) -> &str {
+        &self.presentation_part
+    }
+
+    pub(super) fn presentation_rels_part(&self) -> &str {
+        &self.presentation_rels_part
     }
 
     fn load_original<'s>(&'s self, entry: &'s OriginalEntry) -> AppResult<&'s [u8]> {
@@ -370,6 +388,8 @@ impl<'a> Package<'a> {
             source: &[],
             archive: RefCell::new(None),
             inflated_bytes: Cell::new(inflated),
+            presentation_part: PRESENTATION_PART.to_owned(),
+            presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
             replacements: BTreeMap::new(),
             additions: BTreeMap::new(),
@@ -383,6 +403,39 @@ impl<'a> Package<'a> {
             .get(&name.to_ascii_lowercase())
             .is_some_and(|entry| entry.bytes.get().is_some())
     }
+}
+
+fn resolve_root_presentation_parts(package: &Package<'_>) -> AppResult<(String, String)> {
+    let Some(rels_xml) = package.optional_part(PACKAGE_RELS_PART)? else {
+        return Ok((
+            PRESENTATION_PART.to_owned(),
+            PRESENTATION_RELS_PART.to_owned(),
+        ));
+    };
+    let relationships = parse_relationships(rels_xml)?;
+    let mut office_document = None;
+    for relationship in relationships {
+        if !is_office_document_relationship(&relationship.relationship_type) {
+            continue;
+        }
+        if office_document.is_some() {
+            return Err(invalid_presentation(
+                "Duplicate officeDocument relationship in package relationships",
+            ));
+        }
+        if !is_internal_target_mode(relationship.target_mode.as_deref())? {
+            return Err(invalid_presentation(format!(
+                "Invalid officeDocument relationship: {}",
+                relationship.id
+            )));
+        }
+        office_document = Some(resolve_relationship_target("", &relationship.target)?);
+    }
+    let presentation_part = office_document.ok_or_else(|| {
+        invalid_presentation("Package relationships is missing an officeDocument relationship")
+    })?;
+    let presentation_rels_part = relationships_part_name(&presentation_part);
+    Ok((presentation_part, presentation_rels_part))
 }
 
 #[cfg(test)]
@@ -679,5 +732,174 @@ mod tests {
             package.optional_part("ppt/media/missing.bin").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn resolves_custom_office_document_root_for_transitional_and_strict_packages() {
+        for (
+            office_doc_rel,
+            target,
+            expected_root,
+            expected_rels,
+            slide_rel_target,
+            expected_slide,
+        ) in [
+            (
+                OFFICE_DOCUMENT_RELATIONSHIP_TYPE,
+                "custom/deck.xml",
+                "custom/deck.xml",
+                "custom/_rels/deck.xml.rels",
+                "slides/slide1.xml",
+                "custom/slides/slide1.xml",
+            ),
+            (
+                STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE,
+                "/custom/nested/deck.xml",
+                "custom/nested/deck.xml",
+                "custom/nested/_rels/deck.xml.rels",
+                "../slides/slide1.xml",
+                "custom/slides/slide1.xml",
+            ),
+            (
+                STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE,
+                "deck.xml",
+                "deck.xml",
+                "_rels/deck.xml.rels",
+                "slides/slide1.xml",
+                "slides/slide1.xml",
+            ),
+        ] {
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="{PACKAGE_CONTENT_TYPES_NS}">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/{expected_root}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/{expected_slide}" ContentType="{SLIDE_CONTENT_TYPE}"/>
+</Types>"#
+            );
+            let pkg_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}">
+  <Relationship Id="rId1" Type="{office_doc_rel}" Target="{target}"/>
+</Relationships>"#
+            );
+            let pres_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}">
+  <Relationship Id="rId1" Type="{STRICT_SLIDE_RELATIONSHIP_TYPE}" Target="{slide_rel_target}"/>
+</Relationships>"#
+            );
+            let slide_xml = minimal_slide_xml("Custom Root");
+            let zip_bytes = build_zip(&[
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", pkg_rels.as_bytes()),
+                (expected_root, base_presentation_xml()),
+                (expected_rels, pres_rels.as_bytes()),
+                (expected_slide, &slide_xml),
+            ]);
+
+            let package = Package::open(&zip_bytes).unwrap();
+            assert_eq!(package.presentation_part(), expected_root);
+            assert_eq!(package.presentation_rels_part(), expected_rels);
+            let slides = slide_order(&package).unwrap();
+            assert_eq!(slides, vec![expected_slide.to_owned()]);
+        }
+    }
+
+    #[test]
+    fn rejects_external_traversal_missing_and_duplicate_office_document_targets() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#;
+
+        let cases = [
+            format!(
+                r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="{OFFICE_DOCUMENT_RELATIONSHIP_TYPE}" Target="https://example.com/presentation.xml" TargetMode="External"/></Relationships>"#
+            ),
+            format!(
+                r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}" Target="../outside.xml"/></Relationships>"#
+            ),
+            format!(
+                r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#
+            ),
+            format!(
+                r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="{OFFICE_DOCUMENT_RELATIONSHIP_TYPE}" Target="ppt/presentation.xml"/><Relationship Id="rId2" Type="{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}" Target="ppt/presentation.xml"/></Relationships>"#
+            ),
+        ];
+
+        for pkg_rels in cases {
+            let zip_bytes = build_zip(&[
+                ("[Content_Types].xml", content_types),
+                ("_rels/.rels", pkg_rels.as_bytes()),
+                ("ppt/presentation.xml", base_presentation_xml()),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    base_presentation_rels_xml(),
+                ),
+            ]);
+            let err = Package::open(&zip_bytes)
+                .err()
+                .expect("expected invalid-presentation error");
+            assert_eq!(err.code, "invalid-presentation");
+        }
+    }
+
+    #[test]
+    fn mixed_case_archive_entries_open_extract_wmf_and_preserve_duplicate_detection() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="wmf" ContentType="image/x-wmf"/>
+</Types>"#;
+        let pkg_rels = format!(
+            r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}" Target="PPT/Presentation.xml"/></Relationships>"#
+        );
+        let slide_xml = minimal_slide_xml("Mixed Case");
+        let zip_bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_RELS/.RELS", pkg_rels.as_bytes()),
+            ("PPT/Presentation.xml", base_presentation_xml()),
+            (
+                "PPT/_rels/Presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("PPT/Slides/Slide1.xml", &slide_xml),
+            ("PPT/Media/Diagram.WMF", b"fake-wmf-payload"),
+        ]);
+
+        let package = Package::open(&zip_bytes).unwrap();
+        assert_eq!(package.presentation_part(), "PPT/Presentation.xml");
+        assert_eq!(
+            package.presentation_rels_part(),
+            "PPT/_rels/Presentation.xml.rels"
+        );
+        assert_eq!(
+            slide_order(&package).unwrap(),
+            vec!["PPT/slides/slide1.xml"]
+        );
+
+        let extracted = extract_legacy_presentation_metafiles(&zip_bytes).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].package_path, "PPT/Media/Diagram.WMF");
+
+        let duplicate_zip = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("ppt/presentation.xml", base_presentation_xml()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                base_presentation_rels_xml(),
+            ),
+            ("ppt/slides/slide1.xml", &slide_xml),
+            ("PPT/Slides/Slide1.xml", &slide_xml),
+        ]);
+        let err = Package::open(&duplicate_zip)
+            .err()
+            .expect("expected duplicate entry error");
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(err.message.contains("Duplicate ZIP part"));
     }
 }
