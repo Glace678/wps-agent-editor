@@ -601,3 +601,179 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
 }
+
+fn build_batch_command(edits: Value) -> AppResult<Value> {
+    let agent = test_agent("editor-agent", "Editor Agent");
+    build_document_command(
+        &ParsedToolCall {
+            tool: "batch_edits".to_owned(),
+            args: serde_json::from_value(json!({ "edits": edits })).unwrap(),
+        },
+        "run-batch",
+        &agent,
+        "op-batch",
+    )
+}
+
+#[test]
+fn batch_edits_rejects_disallowed_code_actions_and_nested_batches() {
+    let disallowed_cases = [
+        json!({ "tool": "insert_code_text", "args": { "text": "let x = 1;" } }),
+        json!({ "action": "insertCodeText", "text": "let x = 1;" }),
+        json!({ "tool": "replace_code_range", "args": { "line": 1, "column": 1, "endLine": 1, "endColumn": 5, "text": "x" } }),
+        json!({ "action": "replaceCodeRange", "line": 1, "column": 1, "endLine": 1, "endColumn": 5, "text": "x" }),
+        json!({ "tool": "delete_code_range", "args": { "line": 1, "column": 1, "endLine": 1, "endColumn": 5 } }),
+        json!({ "action": "deleteCodeRange", "line": 1, "column": 1, "endLine": 1, "endColumn": 5 }),
+        json!({ "tool": "batch_edits", "args": { "edits": [{ "tool": "insert_text", "args": { "text": "nested" } }] } }),
+        json!({ "action": "batchEdits", "edits": [{ "action": "insertText", "text": "nested" }] }),
+        json!({ "tool": "run_code", "args": { "code": "1+1" } }),
+        json!({ "action": "replaceText", "tool": "insert_text", "search": "a", "replace": "b" }),
+        json!({ "tool": "insert_text", "args": "not-an-object" }),
+    ];
+
+    for bad_entry in disallowed_cases {
+        let err = build_batch_command(json!([bad_entry]))
+            .expect_err("disallowed or malformed batch_edits sub-command must be rejected");
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+    }
+}
+
+#[test]
+fn batch_edits_enforces_single_and_cumulative_set_cells_caps_and_scalar_validation() {
+    let make_cells = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|idx| json!({ "row": idx / 20, "col": idx % 20, "value": idx }))
+            .collect()
+    };
+
+    // Single nested set_cells exceeding MAX_SET_CELLS (501 entries) is rejected.
+    let err = build_batch_command(json!([
+        { "tool": "set_cells", "args": { "sheet": "Sheet1", "cells": make_cells(501) } }
+    ]))
+    .expect_err("nested set_cells with 501 entries must be rejected");
+    assert_eq!(err.code, codes::INVALID_ARGUMENT);
+
+    // Multiple nested set_cells whose cumulative count exceeds MAX_SET_CELLS (300 + 201 = 501) is rejected.
+    let err = build_batch_command(json!([
+        { "tool": "set_cells", "args": { "sheet": "Sheet1", "cells": make_cells(300) } },
+        { "action": "setCells", "sheet": "Sheet1", "cells": make_cells(201) }
+    ]))
+    .expect_err("cumulative set_cells exceeding 500 entries must be rejected");
+    assert_eq!(err.code, codes::INVALID_ARGUMENT);
+
+    // Nested set_cells (500) + set_cell_value (1) = 501 is rejected.
+    let err = build_batch_command(json!([
+        { "tool": "set_cells", "args": { "sheet": "Sheet1", "cells": make_cells(500) } },
+        { "tool": "set_cell_value", "args": { "sheet": "Sheet1", "ref": "Z1", "value": "overflow" } }
+    ]))
+    .expect_err("cumulative set_cells + set_cell_value exceeding 500 entries must be rejected");
+    assert_eq!(err.code, codes::INVALID_ARGUMENT);
+
+    // Exact boundary (250 + 249 + 1 = 500) succeeds.
+    let ok = build_batch_command(json!([
+        { "tool": "set_cells", "args": { "sheet": "Sheet1", "cells": make_cells(250) } },
+        { "action": "setCells", "sheet": "Sheet1", "cells": make_cells(249) },
+        { "action": "setCellValue", "sheet": "Sheet1", "ref": "A1", "value": "boundary" }
+    ]))
+    .expect("cumulative cell count equal to 500 must be allowed");
+    assert_eq!(ok["edits"].as_array().unwrap().len(), 3);
+
+    // Oversized cell scalar in nested set_cells and set_cell_value is rejected with TOOL_ARGUMENT_TOO_LARGE.
+    let oversized = "x".repeat(MAX_TOOL_ARGUMENT_CHARS + 1);
+    for bad_scalar_batch in [
+        json!([{ "tool": "set_cells", "args": { "cells": [{ "ref": "A1", "value": oversized }] } }]),
+        json!([{ "action": "setCellValue", "ref": "A1", "value": oversized }]),
+    ] {
+        let err = build_batch_command(bad_scalar_batch)
+            .expect_err("oversized nested cell scalar must be rejected");
+        assert_eq!(err.code, codes::TOOL_ARGUMENT_TOO_LARGE);
+    }
+
+    // Non-scalar (nested object or array) cell values are rejected.
+    for non_scalar_batch in [
+        json!([{ "tool": "set_cells", "args": { "cells": [{ "ref": "A1", "value": { "nested": 1 } }] } }]),
+        json!([{ "tool": "set_cells", "args": { "cells": [{ "ref": "A1", "value": [1, 2, 3] }] } }]),
+        json!([{ "action": "setCellValue", "ref": "A1", "value": { "nested": true } }]),
+        json!([{ "action": "setCellValue", "ref": "A1", "value": ["a", "b"] }]),
+    ] {
+        let err = build_batch_command(non_scalar_batch)
+            .expect_err("non-scalar nested cell value must be rejected");
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+    }
+}
+
+#[test]
+fn batch_edits_normalizes_mixed_tool_args_and_flat_action_formats() {
+    let command = build_batch_command(json!([
+        {
+            "tool": "insert_text",
+            "args": {
+                "text": "Header",
+                "position": "start",
+                "unexpectedArg": "drop-me"
+            }
+        },
+        {
+            "action": "replaceText",
+            "search": "old",
+            "replace": "new",
+            "all": true,
+            "extraTopField": 999
+        },
+        {
+            "tool": "set_cell_value",
+            "args": {
+                "sheet": "Summary",
+                "ref": "B2",
+                "value": 42,
+                "allowOverwriteFormula": true,
+                "stray": "remove"
+            }
+        },
+        {
+            "action": "setCells",
+            "sheet": "Summary",
+            "cells": [
+                { "ref": "C2", "value": "Total", "extraCellProp": "strip" }
+            ],
+            "strayTop": true
+        }
+    ]))
+    .expect("valid mixed batch_edits must succeed");
+
+    assert_eq!(command["action"], "batchEdits");
+    assert_eq!(command["operationId"], "op-batch");
+    assert_eq!(command["runId"], "run-batch");
+    assert_eq!(command["agentId"], "editor-agent");
+    assert_eq!(command["agentName"], "Editor Agent");
+
+    let edits = command["edits"].as_array().expect("edits array");
+    assert_eq!(edits.len(), 4);
+
+    assert_eq!(edits[0]["action"], "insertText");
+    assert_eq!(edits[0]["text"], "Header");
+    assert_eq!(edits[0]["position"], "start");
+    assert!(edits[0].get("unexpectedArg").is_none());
+
+    assert_eq!(edits[1]["action"], "replaceText");
+    assert_eq!(edits[1]["search"], "old");
+    assert_eq!(edits[1]["replace"], "new");
+    assert_eq!(edits[1]["all"], true);
+    assert!(edits[1].get("extraTopField").is_none());
+
+    assert_eq!(edits[2]["action"], "setCellValue");
+    assert_eq!(edits[2]["sheet"], "Summary");
+    assert_eq!(edits[2]["ref"], "B2");
+    assert_eq!(edits[2]["value"], 42);
+    assert_eq!(edits[2]["allowOverwriteFormula"], true);
+    assert!(edits[2].get("stray").is_none());
+
+    assert_eq!(edits[3]["action"], "setCells");
+    assert_eq!(edits[3]["sheet"], "Summary");
+    assert!(edits[3].get("strayTop").is_none());
+    let cells = edits[3]["cells"].as_array().expect("cells array");
+    assert_eq!(cells.len(), 1);
+    assert_eq!(cells[0]["ref"], "C2");
+    assert_eq!(cells[0]["value"], "Total");
+    assert!(cells[0].get("extraCellProp").is_none());
+}
