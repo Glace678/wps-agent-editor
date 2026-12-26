@@ -289,7 +289,11 @@ export const documentBridge = {
       filePath,
       generation: mountedSameFile ? documentGeneration : null,
     })
-    runRevisions.delete(runId)
+    if (mountedSameFile) {
+      runRevisions.set(runId, state.revision)
+    } else {
+      runRevisions.delete(runId)
+    }
   },
 
   endRun(runId: string): void {
@@ -340,7 +344,11 @@ export const documentBridge = {
         const expectedRevision = operation.runId
           ? runRevisions.get(operation.runId) ?? operation.baseRevision
           : operation.baseRevision
-        if (expectedRevision !== undefined && expectedRevision !== state.revision) {
+        if (
+          operation.action !== 'readDocument'
+          && expectedRevision !== undefined
+          && expectedRevision !== state.revision
+        ) {
           const message = `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`
           emitDocumentEvent('conflict', operation, {
             baseRevision: expectedRevision,
@@ -401,8 +409,8 @@ export const documentBridge = {
         } finally {
           const expectedGen = boundTarget ? boundTarget.generation : generation
           if (expectedGen === documentGeneration) suppressUserRevision = false
-          if (appliedMutation && stillCurrent()) {
-            // Arm one-shot absorption for the echo update our own mutation fires.
+          if (appliedMutation && stillCurrent() && state.kind === 'excel') {
+            // Arm one-shot absorption for FortuneSheet's async echo update after an Excel mutation.
             pendingAgentEcho = true
             if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
             pendingEchoTimer = setTimeout(() => {
