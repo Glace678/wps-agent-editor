@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -35,6 +35,7 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
+import { notifyFileMutated } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -362,15 +363,25 @@ const files: FilesApi = {
       DESKTOP_COMMANDS.files.rename,
       { ...accessArgs(filePath), newName },
     )
-    if (result.success) forgetFileGrant(filePath)
-    return fileMutationResult(result, 'files.rename')
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
+    const normalized = fileMutationResult(result, 'files.rename')
+    if (normalized.success && normalized.path && normalized.path !== filePath) {
+      notifyFileMutated(normalized.path)
+    }
+    return normalized
   },
   async delete(filePath) {
     const result = await invokeDesktop<FileMutationResult>(
       DESKTOP_COMMANDS.files.delete,
       accessArgs(filePath),
     )
-    if (result.success) forgetFileGrant(filePath)
+    if (result.success) {
+      forgetFileGrant(filePath)
+      notifyFileMutated(filePath)
+    }
     return fileMutationResult(result, 'files.delete')
   },
   async showInFolder(filePath) {
@@ -426,6 +437,9 @@ const files: FilesApi = {
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
+    }
+    if (value.success) {
+      notifyFileMutated(filePath)
     }
     return value as unknown as FileRevealResult
   },

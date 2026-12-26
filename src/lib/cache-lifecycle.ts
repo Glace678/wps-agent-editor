@@ -2,6 +2,33 @@ import { getCacheIdleTtlMs } from './memory-tier'
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
+export type FileMutationListener = (filePath: string) => void
+
+const fileMutationListeners = new Set<FileMutationListener>()
+
+/**
+ * Registers a callback invoked when a file is mutated (renamed, deleted, or
+ * restored from history) via the desktop platform layer, avoiding circular
+ * imports between `src/platform/desktop.ts` and editor cache modules.
+ */
+export function onFileMutation(listener: FileMutationListener): () => void {
+  fileMutationListeners.add(listener)
+  return () => {
+    fileMutationListeners.delete(listener)
+  }
+}
+
+export function notifyFileMutated(filePath: string): void {
+  if (!filePath) return
+  for (const listener of [...fileMutationListeners]) {
+    try {
+      listener(filePath)
+    } catch (error) {
+      console.error('[cache-lifecycle] file mutation listener failed:', error)
+    }
+  }
+}
+
 export interface CacheEvictionParticipant {
   readonly id: string
   /** Evict entries not accessed within `maxAgeMs`. Returns count of evicted entries. */

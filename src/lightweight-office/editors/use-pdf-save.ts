@@ -8,6 +8,7 @@ import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { pdfMessage } from '../pdf/pdf-messages'
 import { editedPdfName, errorMessage, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
+import { saveFileBuffer } from '../utils/file-io'
 
 interface PdfSaveInputs {
   filePath: string
@@ -75,7 +76,7 @@ export function usePdfSave({
       const epoch = editEpochRef.current
       const result = await client.save()
       if (!current()) throw staleDocument()
-      await desktopApi.documents.saveBinary(target.path, new Uint8Array(result.data))
+      await saveFileBuffer(target.path, result.data)
       if (!current()) return
       const sameTarget = samePath(target.path, filePath)
       if (sameTarget) {
