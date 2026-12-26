@@ -25,6 +25,8 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+core+1.0.4.patch',
+  'patches/@fortune-sheet+formula-parser+0.2.13.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -44,6 +46,14 @@ check(
 check(
   installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
   '@fortune-sheet/react version drifted from 1.0.4; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'core')) === '1.0.4',
+  '@fortune-sheet/core version drifted from 1.0.4; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'formula-parser')) === '0.2.13',
+  '@fortune-sheet/formula-parser version drifted from 0.2.13; regenerate its patch with patch-package',
 )
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
@@ -151,6 +161,35 @@ for (const file of ['index.esm.js', 'index.js']) {
     content.includes('syncViewportSize') && content.includes('fortune-toolbar-more-button')
       && content.includes('api.setSelection(draftCtx, initialRange, {})'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneCoreDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && content.includes('var targetLower = name.toLowerCase();')
+      && content.includes('var sheettxtLower = sheettxt.toLowerCase();'),
+    `@fortune-sheet/core Unicode/case-insensitive sheet name patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const fortuneParserRoot = path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser')
+for (const relPath of [
+  path.join('es', 'grammar-parser', 'grammar-parser.js'),
+  path.join('lib', 'grammar-parser', 'grammar-parser.js'),
+  path.join('es', 'helper', 'cell.js'),
+  path.join('lib', 'helper', 'cell.js'),
+]) {
+  const target = path.join(fortuneParserRoot, relPath)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+    `@fortune-sheet/formula-parser Unicode sheet name patch marker missing from ${relPath}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
