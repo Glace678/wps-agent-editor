@@ -19,6 +19,7 @@ import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
 } from '@/lib/app-menu-events'
+import { openAgentAssistant } from '@/lib/code-editor-events'
 import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
@@ -620,6 +621,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     const updated = await desktopApi.agents.save(agent)
     setAgents(updated.map((item) => localizeAgentDefaults(item, language)))
     if (!activeAgentId) setActiveAgentId(agent.id)
+    openAgentAssistant()
   }, [activeAgentId, language, setActiveAgentId, setAgents])
 
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {
@@ -791,6 +793,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             onClose={() => setShowCollaborationConfig(false)}
             onStart={(task, agentIds, rootAgentId, mode) => {
               setShowCollaborationConfig(false)
+              openAgentAssistant()
               void handleMultiAgent(task, agentIds, rootAgentId, mode)
             }}
           />

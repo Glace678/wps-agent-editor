@@ -257,7 +257,7 @@ export function CollaborationConfigDialog({
     document.body,
   )
 
-  return (
+  const modal = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <form
         className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl"
@@ -459,4 +459,8 @@ export function CollaborationConfigDialog({
       </form>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(modal, document.body)
+    : modal
 }
