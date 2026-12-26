@@ -376,6 +376,33 @@ async function main() {
           resizedButtons.length > scrolledButtons.length && resizedButtons.length <= 60,
           `expected resized window to grow smoothly, got ${resizedButtons.length} vs ${scrolledButtons.length}`,
         )
+
+        // Shrinking clientHeight (e.g. sibling FileSearch expanding above FileTree) or transiently
+        // collapsing to 0 (inactive tab) must NOT commit/un-window when the current slice already covers it.
+        const firstButtonBeforeShrink = resizedButtons[0]
+        setElementBox(env.scrollHost, { clientHeight: 360, scrollTop: 7200 })
+        await act(async () => {
+          env.triggerResizeObservers()
+          env.flushAnimationFrames()
+        })
+        const afterShrinkButtons = [...env.rootHost.querySelectorAll('button')]
+        assert.equal(
+          afterShrinkButtons.length,
+          resizedButtons.length,
+          'viewport shrink inside covered window should keep the existing window without re-rendering',
+        )
+        assert.equal(afterShrinkButtons[0], firstButtonBeforeShrink)
+
+        setElementBox(env.scrollHost, { clientHeight: 0, scrollTop: 7200 })
+        await act(async () => {
+          env.triggerResizeObservers()
+          env.flushAnimationFrames()
+        })
+        assert.equal(
+          env.rootHost.querySelectorAll('button').length,
+          resizedButtons.length,
+          'transient 0-height resize must not un-window all 1,000 rows',
+        )
       } finally {
         await act(async () => {
           root.unmount()

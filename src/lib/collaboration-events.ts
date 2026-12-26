@@ -20,34 +20,80 @@ export const COLLABORATION_EVENT_LIMIT = 2000
  * that is the unavoidable part of a fixed cap — but the UI can now show that
  * the trace was trimmed instead of silently presenting a partial history.
  */
+function parseDroppedCount(content: string | undefined): number {
+  const parsed = Number.parseInt(content ?? '0', 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
 export function capCollaborationEvents(
   events: AgentCollaborationEvent[],
 ): AgentCollaborationEvent[] {
   if (events.length <= COLLABORATION_EVENT_LIMIT) return events
 
-  const targetDropCount = events.length - COLLABORATION_EVENT_LIMIT
   const isProtected = (event: AgentCollaborationEvent): boolean =>
     event.type === 'run-start' || event.type === 'events-truncated'
 
-  // Greedily select the oldest drop-eligible events. Only when the trace is
-  // pathologically full of protected events do we fall back to dropping the
-  // oldest entries regardless.
-  const dropIndexes = new Set<number>()
-  for (let pass = 0; pass < 2 && dropIndexes.size < targetDropCount; pass++) {
-    for (let i = 0; i < events.length && dropIndexes.size < targetDropCount; i++) {
-      if (dropIndexes.has(i)) continue
-      if (pass === 0 && isProtected(events[i]!)) continue
-      dropIndexes.add(i)
+  const survivingCountByRun = new Map<string, number>()
+  const survivingMarkerCountByRun = new Map<string, number>()
+  for (const event of events) {
+    survivingCountByRun.set(event.runId, (survivingCountByRun.get(event.runId) ?? 0) + 1)
+    if (event.type === 'events-truncated') {
+      survivingMarkerCountByRun.set(
+        event.runId,
+        (survivingMarkerCountByRun.get(event.runId) ?? 0) + 1,
+      )
     }
   }
 
   const droppedCountByRun = new Map<string, number>()
-  for (const index of dropIndexes) {
-    const runId = events[index]!.runId
-    droppedCountByRun.set(runId, (droppedCountByRun.get(runId) ?? 0) + 1)
+  const needsNewMarker = (runId: string): boolean =>
+    (droppedCountByRun.get(runId) ?? 0) > 0
+    && (survivingCountByRun.get(runId) ?? 0) > 0
+    && (survivingMarkerCountByRun.get(runId) ?? 0) === 0
+
+  // Greedily select the oldest drop-eligible events, reserving capacity for any
+  // brand-new `events-truncated` markers that will be inserted so the returned
+  // array never exceeds COLLABORATION_EVENT_LIMIT. Only when the trace is
+  // pathologically full of protected events do we fall back to dropping the
+  // oldest entries regardless.
+  const dropIndexes = new Set<number>()
+  let newMarkerCount = 0
+  const exceedsLimit = (): boolean =>
+    events.length - dropIndexes.size + newMarkerCount > COLLABORATION_EVENT_LIMIT
+
+  for (let pass = 0; pass < 2 && exceedsLimit(); pass++) {
+    for (let i = 0; i < events.length && exceedsLimit(); i++) {
+      if (dropIndexes.has(i)) continue
+      const event = events[i]!
+      if (pass === 0 && isProtected(event)) continue
+
+      const runId = event.runId
+      const wasNeeding = needsNewMarker(runId)
+      dropIndexes.add(i)
+      survivingCountByRun.set(runId, (survivingCountByRun.get(runId) ?? 0) - 1)
+      if (event.type === 'events-truncated') {
+        survivingMarkerCountByRun.set(
+          runId,
+          (survivingMarkerCountByRun.get(runId) ?? 0) - 1,
+        )
+        const priorCount = parseDroppedCount(event.content)
+        if (priorCount > 0) {
+          droppedCountByRun.set(runId, (droppedCountByRun.get(runId) ?? 0) + priorCount)
+        }
+      } else {
+        droppedCountByRun.set(runId, (droppedCountByRun.get(runId) ?? 0) + 1)
+      }
+      const nowNeeding = needsNewMarker(runId)
+      if (!wasNeeding && nowNeeding) newMarkerCount++
+      else if (wasNeeding && !nowNeeding) newMarkerCount--
+    }
   }
 
-  const runsNeedingMarker = new Set(droppedCountByRun.keys())
+  const runsNeedingNewMarker = new Set<string>()
+  for (const runId of droppedCountByRun.keys()) {
+    if (needsNewMarker(runId)) runsNeedingNewMarker.add(runId)
+  }
+
   const markedRuns = new Set<string>()
   const output: AgentCollaborationEvent[] = []
 
@@ -63,7 +109,7 @@ export function capCollaborationEvents(
   })
 
   const insertMarkerIfNeeded = (runId: string, anchor: AgentCollaborationEvent) => {
-    if (!runsNeedingMarker.has(runId) || markedRuns.has(runId)) return
+    if (!runsNeedingNewMarker.has(runId) || markedRuns.has(runId)) return
     output.push(markerFor(runId, anchor))
     markedRuns.add(runId)
   }
@@ -71,11 +117,28 @@ export function capCollaborationEvents(
   for (let i = 0; i < events.length; i++) {
     if (dropIndexes.has(i)) continue
     const event = events[i]!
+    if (event.type === 'events-truncated') {
+      const added = droppedCountByRun.get(event.runId) ?? 0
+      if (added > 0 && !markedRuns.has(event.runId)) {
+        output.push({
+          ...event,
+          content: String(parseDroppedCount(event.content) + added),
+        })
+        markedRuns.add(event.runId)
+      } else {
+        output.push(event)
+      }
+      continue
+    }
     // Prefer the marker immediately after run-start; otherwise before this
     // run's first surviving event.
-    output.push(event)
-    if (event.type === 'run-start') insertMarkerIfNeeded(event.runId, event)
-    insertMarkerIfNeeded(event.runId, event)
+    if (event.type === 'run-start') {
+      output.push(event)
+      insertMarkerIfNeeded(event.runId, event)
+    } else {
+      insertMarkerIfNeeded(event.runId, event)
+      output.push(event)
+    }
   }
   return output
 }

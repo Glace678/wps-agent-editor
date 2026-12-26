@@ -5,6 +5,7 @@ import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { useFileStore } from '@/stores/file.store'
 import type { FileEntry } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
@@ -14,6 +15,7 @@ export const FILE_TREE_OVERSCAN_ROWS = 8
 /** Fixed row stride: 34px button height (20px text-sm + 12px py-1.5 + 2px border) + 2px space-y-0.5 gap. */
 export const FILE_TREE_ROW_STRIDE_PX = 36
 const INITIAL_ESTIMATED_VIEWPORT_HEIGHT = 600
+const EMPTY_ENTRIES: FileEntry[] = []
 
 export interface FileTreeWindow {
   startIndex: number
@@ -68,7 +70,7 @@ function findScrollHost(container: HTMLElement | null): HTMLElement | null {
 }
 
 interface FileTreeProps {
-  entries: FileEntry[]
+  entries?: FileEntry[]
   onOpenFile: (path: string) => void
   onOpenDir: (path: string) => void
 }
@@ -155,8 +157,14 @@ const FileRow = memo(function FileRow({
   )
 })
 
-export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
+export const FileTree = memo(function FileTree({
+  entries: entriesProp,
+  onOpenFile,
+  onOpenDir,
+}: FileTreeProps) {
   const { t } = useTranslation()
+  const storeEntries = useFileStore((state) => (entriesProp === undefined ? state.entries : EMPTY_ENTRIES))
+  const entries = entriesProp ?? storeEntries
   const containerRef = useRef<HTMLDivElement>(null)
   const orderedEntries = useMemo(() => {
     const nextDirs: FileEntry[] = []
@@ -181,29 +189,58 @@ export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
     if (!scrollHost) return
 
     let rafId: number | null = null
-    const syncViewport = () => {
+    const syncViewport = (source: 'init' | 'scroll' | 'resize') => {
       const nextScrollTop = scrollHost.scrollTop
       const nextViewportHeight = scrollHost.clientHeight
-      setViewport((prev) => (
-        prev.measured
-          && prev.scrollTop === nextScrollTop
-          && prev.viewportHeight === nextViewportHeight
-          ? prev
-          : {
-              scrollTop: nextScrollTop,
-              viewportHeight: nextViewportHeight,
-              measured: true,
-            }
-      ))
+      setViewport((prev) => {
+        if (!prev.measured) {
+          return {
+            scrollTop: nextScrollTop,
+            viewportHeight: nextViewportHeight,
+            measured: true,
+          }
+        }
+        if (prev.scrollTop === nextScrollTop && prev.viewportHeight === nextViewportHeight) {
+          return prev
+        }
+        if (source === 'resize' && nextViewportHeight === 0 && prev.viewportHeight > 0) {
+          return prev
+        }
+        if (prev.viewportHeight > 0 && nextViewportHeight > 0) {
+          const prevWindow = computeFileTreeWindow(
+            orderedEntries.length,
+            prev.scrollTop,
+            prev.viewportHeight,
+          )
+          const nextWindow = computeFileTreeWindow(
+            orderedEntries.length,
+            nextScrollTop,
+            nextViewportHeight,
+          )
+          if (
+            prevWindow.isWindowed
+            && nextWindow.isWindowed
+            && nextWindow.startIndex >= prevWindow.startIndex
+            && nextWindow.endIndex <= prevWindow.endIndex
+          ) {
+            return prev
+          }
+        }
+        return {
+          scrollTop: nextScrollTop,
+          viewportHeight: nextViewportHeight,
+          measured: true,
+        }
+      })
     }
 
-    syncViewport()
+    syncViewport('init')
 
     const onScroll = () => {
       if (rafId !== null) return
       rafId = requestAnimationFrame(() => {
         rafId = null
-        syncViewport()
+        syncViewport('scroll')
       })
     }
 
@@ -212,7 +249,7 @@ export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
     let resizeObserver: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
-        syncViewport()
+        syncViewport('resize')
       })
       resizeObserver.observe(scrollHost)
     }
@@ -264,4 +301,5 @@ export function FileTree({ entries, onOpenFile, onOpenDir }: FileTreeProps) {
       )}
     </div>
   )
-}
+})
+FileTree.displayName = 'FileTree'

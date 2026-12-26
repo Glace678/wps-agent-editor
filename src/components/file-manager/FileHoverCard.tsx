@@ -154,7 +154,14 @@ export function FileHoverCard({
     top = Math.min(Math.max(VIEW_PAD, top), Math.max(VIEW_PAD, vh - c.height - VIEW_PAD))
     left = Math.min(Math.max(VIEW_PAD, left), Math.max(VIEW_PAD, vw - c.width - VIEW_PAD))
 
-    setCoords({ top, left, placement })
+    setCoords((prev) => (
+      prev
+      && prev.top === top
+      && prev.left === left
+      && prev.placement === placement
+        ? prev
+        : { top, left, placement }
+    ))
   }, [])
 
   const show = useCallback(() => {

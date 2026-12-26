@@ -36,6 +36,44 @@ pub fn encode<T: Serialize>(metadata: &T, payload: &[u8]) -> AppResult<Vec<u8>> 
     Ok(output)
 }
 
+/// Encodes a WAE1 envelope in-place inside an owned payload buffer, avoiding a
+/// second full-size allocation for large binary IPC responses.
+pub fn encode_owned<T: Serialize>(metadata: &T, mut payload: Vec<u8>) -> AppResult<Vec<u8>> {
+    let metadata = serde_json::to_vec(metadata)?;
+    if metadata.len() > MAX_METADATA_BYTES {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 metadata exceeds the 1 MiB limit",
+        ));
+    }
+    let metadata_len = u32::try_from(metadata.len()).map_err(|_| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 metadata length is invalid",
+        )
+    })?;
+    let header_len = HEADER_BYTES.checked_add(metadata.len()).ok_or_else(|| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 envelope is too large",
+        )
+    })?;
+    let payload_len = payload.len();
+    let total_len = header_len.checked_add(payload_len).ok_or_else(|| {
+        AppError::new(
+            crate::error::codes::INVALID_BINARY,
+            "WAE1 envelope is too large",
+        )
+    })?;
+    payload.reserve(header_len);
+    payload.resize(total_len, 0);
+    payload.copy_within(0..payload_len, header_len);
+    payload[..MAGIC.len()].copy_from_slice(MAGIC);
+    payload[MAGIC.len()..HEADER_BYTES].copy_from_slice(&metadata_len.to_le_bytes());
+    payload[HEADER_BYTES..header_len].copy_from_slice(&metadata);
+    Ok(payload)
+}
+
 pub fn decode<T: DeserializeOwned>(data: &[u8], max_payload_bytes: usize) -> AppResult<(T, &[u8])> {
     if data.len() < HEADER_BYTES || &data[..MAGIC.len()] != MAGIC {
         return Err(AppError::new(
@@ -93,6 +131,8 @@ mod tests {
             index: 4,
         };
         let bytes = encode(&metadata, &[0, 1, 254, 255]).unwrap();
+        let owned = encode_owned(&metadata, vec![0, 1, 254, 255]).unwrap();
+        assert_eq!(owned, bytes);
         let (decoded, payload) = decode::<Metadata>(&bytes, 4).unwrap();
         assert_eq!(decoded, metadata);
         assert_eq!(payload, [0, 1, 254, 255]);
