@@ -80,22 +80,25 @@ interface AgentState {
   clearCollaborationEvents: () => void
 }
 
-function findDuplicateCollaborationEventIndex(
+const collaborationEventIndexByArray = new WeakMap<
+  readonly AgentCollaborationEvent[],
+  Map<string, number>
+>()
+
+function collaborationEventDedupKey(event: AgentCollaborationEvent): string | undefined {
+  if (!event.operationId) return undefined
+  return `${event.runId}\0${event.type}\0${event.operationId}`
+}
+
+function buildCollaborationEventIndex(
   events: readonly AgentCollaborationEvent[],
-  event: AgentCollaborationEvent,
-): number {
-  if (!event.operationId) return -1
-  for (let i = events.length - 1; i >= 0; i--) {
-    const existing = events[i]
-    if (
-      existing.runId === event.runId
-      && existing.operationId === event.operationId
-      && existing.type === event.type
-    ) {
-      return i
-    }
+): Map<string, number> {
+  const index = new Map<string, number>()
+  for (let i = 0; i < events.length; i++) {
+    const key = collaborationEventDedupKey(events[i])
+    if (key !== undefined) index.set(key, i)
   }
-  return -1
+  return index
 }
 
 function applyCollaborationEvents(
@@ -103,10 +106,21 @@ function applyCollaborationEvents(
   incoming: ReadonlyArray<AgentCollaborationEvent>,
 ): AgentCollaborationEvent[] {
   const next = [...current]
+  let index = collaborationEventIndexByArray.get(current)
+  if (index) {
+    // Transfer ownership of the O(1) index from `current` to `next` so each
+    // frame avoids rebuilding or cloning the map. If `current` is ever reused
+    // by a caller, it cleanly rebuilds on demand.
+    collaborationEventIndexByArray.delete(current)
+  } else {
+    index = buildCollaborationEventIndex(current)
+  }
+
   let appended = false
   let owned: Set<number> | null = null
   for (const event of incoming) {
-    const duplicateIndex = findDuplicateCollaborationEventIndex(next, event)
+    const dedupKey = collaborationEventDedupKey(event)
+    const duplicateIndex = dedupKey !== undefined ? (index.get(dedupKey) ?? -1) : -1
     if (duplicateIndex >= 0) {
       const existing = next[duplicateIndex]
       if (event.type === 'agent-stream') {
@@ -140,13 +154,24 @@ function applyCollaborationEvents(
         owned.add(duplicateIndex)
       }
     } else {
+      const nextIndex = next.length
       next.push(event)
+      if (dedupKey !== undefined) index.set(dedupKey, nextIndex)
       appended = true
     }
   }
   // wps_06 D2: bounded retention with protected run boundaries and an
   // inserted truncation marker instead of a silent blind slice.
-  return appended ? capCollaborationEvents(next) : next
+  if (!appended) {
+    collaborationEventIndexByArray.set(next, index)
+    return next
+  }
+  const capped = capCollaborationEvents(next)
+  collaborationEventIndexByArray.set(
+    capped,
+    capped === next ? index : buildCollaborationEventIndex(capped),
+  )
+  return capped
 }
 
 export const useAgentStore = create<AgentState>((set, get) => ({

@@ -65,7 +65,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    addCollaborationEventBatch, clearCollaborationEvents,
+    addCollaborationEvent, addCollaborationEventBatch, clearCollaborationEvents,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
@@ -536,9 +536,28 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       }
     } catch (err) {
       console.error('[AgentSidebar] collaboration request failed:', err)
-      setTaskStatus(useAgentStore.getState().isStopping
+      flushPendingCollaborationEvents()
+      const wasStopping = useAgentStore.getState().isStopping
+      const genericError = t('agentUi.requestFailedGeneric')
+      setTaskStatus(wasStopping
         ? t('codeEditor.stopDebug')
-        : t('agentUi.collaborationFailed', { error: t('agentUi.requestFailedGeneric') }))
+        : t('agentUi.collaborationFailed', { error: genericError }))
+      if (!wasStopping) {
+        const currentEvents = useAgentStore.getState().collaborationEvents
+        const hasRecordedError = currentEvents.some(
+          (event) => event.runId === runId && event.type === 'error',
+        )
+        if (!hasRecordedError) {
+          const existingRunEvent = currentEvents.find((event) => event.runId === runId)
+          addCollaborationEvent({
+            runId,
+            windowLabel: existingRunEvent?.windowLabel ?? 'main',
+            type: 'error',
+            timestamp: Date.now(),
+            error: genericError,
+          })
+        }
+      }
     } finally {
       flushPendingCollaborationEvents()
       flushPendingStreamDeltas()
@@ -551,7 +570,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [addCollaborationEvent, clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleCloseCollaboration = useCallback(() => {
     flushPendingCollaborationEvents()
