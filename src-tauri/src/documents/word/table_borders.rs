@@ -308,10 +308,16 @@ fn replace_or_insert_border(parent: &mut XmlElement, side: &str, replacement: Xm
         parent.children[index] = XmlNode::Element(replacement);
         return;
     }
+    const TBL_BORDERS_ORDER: [&str; 8] = [
+        "top", "start", "left", "bottom", "end", "right", "insideH", "insideV",
+    ];
+    const TC_BORDERS_ORDER: [&str; 10] = [
+        "top", "start", "left", "bottom", "end", "right", "insideH", "insideV", "tl2br", "tr2bl",
+    ];
     let order = if parent.is("w:tblBorders") {
-        &TABLE_BORDER_SIDES[..]
+        &TBL_BORDERS_ORDER[..]
     } else {
-        &CELL_BORDER_SIDES[..]
+        &TC_BORDERS_ORDER[..]
     };
     let side_index = order
         .iter()
@@ -330,4 +336,137 @@ fn replace_or_insert_border(parent: &mut XmlElement, side: &str, replacement: Xm
     parent
         .children
         .insert(insertion, XmlNode::Element(replacement));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child_tag_names(element: &XmlElement) -> Vec<String> {
+        element
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XmlNode::Element(child) => {
+                    Some(String::from_utf8(child.name().to_vec()).expect("utf8 tag name"))
+                }
+                XmlNode::Raw(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expands_self_closing_tcpr_and_orders_tcborders_before_diagonals() {
+        let source = format!(
+            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p/></w:tc><w:tc><w:tcPr xmlns:ext="urn:example" ext:flag="1"/><w:p/></w:tc><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/><w:tl2br w:val="single" w:sz="6"/><w:tr2bl w:val="single" w:sz="6"/></w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+
+        let mut doc = XmlDocument::parse(source.as_bytes()).expect("valid input xml");
+        let normalized_tables = normalize_tables(&mut doc.nodes);
+        assert_eq!(normalized_tables, 1);
+
+        let serialized_bytes = doc.serialize().expect("valid serialized xml");
+        let serialized = String::from_utf8(serialized_bytes.clone()).expect("utf8 xml");
+
+        assert!(
+            !serialized.contains("<w:tcPr/>"),
+            "self-closing <w:tcPr/> must be expanded when borders are inserted: {serialized}"
+        );
+        assert!(
+            serialized.contains(r#"<w:tcPr><w:tcBorders>"#),
+            "first cell must have expanded <w:tcPr><w:tcBorders>...: {serialized}"
+        );
+        assert!(
+            serialized.contains(r#"<w:tcPr xmlns:ext="urn:example" ext:flag="1"><w:tcBorders>"#),
+            "attributes and namespace declarations on self-closing <w:tcPr .../> must be preserved: {serialized}"
+        );
+        assert!(
+            serialized.contains("</w:tcPr>"),
+            "expanded tcPr must have closing </w:tcPr> tag: {serialized}"
+        );
+        assert!(serialized.contains("<w:p/>"));
+        assert!(serialized.contains("<w:gridCol/>"));
+
+        let reparsed = XmlDocument::parse(&serialized_bytes).expect("serialized xml must reparse");
+        let cells = descendants(reparsed.root(), "w:tc");
+        assert_eq!(cells.len(), 3);
+
+        for (idx, cell) in cells.iter().enumerate() {
+            let tc_pr = cell
+                .direct_element("w:tcPr")
+                .unwrap_or_else(|| panic!("cell {idx} missing w:tcPr"));
+            let tc_borders = tc_pr
+                .direct_element("w:tcBorders")
+                .unwrap_or_else(|| panic!("cell {idx} missing materialized w:tcBorders"));
+            let names = child_tag_names(tc_borders);
+            if idx < 2 {
+                assert_eq!(names, vec!["w:top", "w:left", "w:bottom", "w:right"]);
+            } else {
+                assert_eq!(
+                    names,
+                    vec!["w:top", "w:left", "w:bottom", "w:right", "w:tl2br", "w:tr2bl"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expands_self_closing_tcborders_element() {
+        let source = format!(
+            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+
+        let mut doc = XmlDocument::parse(source.as_bytes()).expect("valid input xml");
+        assert_eq!(normalize_tables(&mut doc.nodes), 1);
+
+        let serialized_bytes = doc.serialize().expect("valid serialized xml");
+        let serialized = String::from_utf8(serialized_bytes.clone()).expect("utf8 xml");
+        assert!(
+            !serialized.contains("<w:tcBorders/>"),
+            "self-closing <w:tcBorders/> must expand when borders are inserted: {serialized}"
+        );
+
+        let reparsed = XmlDocument::parse(&serialized_bytes).expect("serialized xml must reparse");
+        let first_cell = descendants(reparsed.root(), "w:tc")[0];
+        let tc_borders = first_cell
+            .direct_element("w:tcPr")
+            .unwrap()
+            .direct_element("w:tcBorders")
+            .unwrap();
+        assert_eq!(
+            child_tag_names(tc_borders),
+            vec!["w:top", "w:left", "w:bottom", "w:right"]
+        );
+    }
+
+    #[test]
+    fn replace_or_insert_border_respects_ct_tcborders_order_with_start_end_and_inside() {
+        let xml = format!(
+            r#"<w:tcBorders xmlns:w="{WORD_NS}"><w:start w:val="single"/><w:end w:val="single"/><w:insideH w:val="single"/><w:tl2br w:val="single"/></w:tcBorders>"#
+        );
+        let mut doc = XmlDocument::parse(xml.as_bytes()).expect("valid tcBorders");
+        let XmlNode::Element(tc_borders) = &mut doc.nodes[0] else {
+            panic!("expected root element");
+        };
+
+        for side in ["right", "bottom", "left", "top", "insideV", "tr2bl"] {
+            replace_or_insert_border(tc_borders, side, nil_border(&format!("w:{side}")));
+        }
+
+        assert_eq!(
+            child_tag_names(tc_borders),
+            vec![
+                "w:top",
+                "w:start",
+                "w:left",
+                "w:bottom",
+                "w:end",
+                "w:right",
+                "w:insideH",
+                "w:insideV",
+                "w:tl2br",
+                "w:tr2bl",
+            ]
+        );
+    }
 }
