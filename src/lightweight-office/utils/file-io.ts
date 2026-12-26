@@ -9,7 +9,7 @@ import {
   PREPARED_FILE_CACHE_BUDGETS,
   resolveCacheBudget,
 } from '@/lib/memory-tier'
-import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import { onFileMutation, registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 
 export const WORD_FILE_EXTENSIONS = Object.freeze(['docx', 'doc', 'odt'])
 export const SPREADSHEET_FILE_EXTENSIONS = Object.freeze(['xlsx', 'xls', 'csv', 'ods'])
@@ -113,6 +113,18 @@ async function tryStatFile(filePath: string): Promise<FileStatSignature | null> 
   } catch {
     return null
   }
+}
+
+function hasConsistentStat(
+  statBefore: FileStatSignature | null,
+  statAfter: FileStatSignature | null,
+): statAfter is FileStatSignature {
+  return (
+    statBefore !== null
+    && statAfter !== null
+    && statBefore.size === statAfter.size
+    && statBefore.modifiedAt === statAfter.modifiedAt
+  )
 }
 
 function deletePreparedEntry(key: string): void {
@@ -230,6 +242,10 @@ export function invalidatePreparedFileCache(filePath?: string): void {
   }
 }
 
+onFileMutation((filePath) => {
+  invalidatePreparedFileCache(filePath)
+})
+
 export interface ReadFileOptions {
   /**
    * Opt in to a fresh mutable / transferable buffer copy.
@@ -269,7 +285,7 @@ export async function readWordBuffer(
     }
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statBefore = await tryStatFile(filePath)
   const result = await desktopApi.documents.prepareWord(filePath)
   const buffer = toArrayBuffer(result.data)
   const wordBuffer: WordFileBuffer = {
@@ -281,15 +297,15 @@ export async function readWordBuffer(
     normalizedTableCount: result.normalizedTableCount,
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
-  const stat = await statPromise
+  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
     epoch === invalidationEpoch
-    && stat
+    && hasConsistentStat(statBefore, statAfter)
     && buffer.byteLength > 0
     && buffer.byteLength <= budget.maxEntryBytes
   ) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, wordBuffer)
+    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, wordBuffer)
   }
   return clone ? { ...wordBuffer, buffer: buffer.slice(0) } : wordBuffer
 }
@@ -308,7 +324,7 @@ export async function readPresentationBuffer(
     }
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statBefore = await tryStatFile(filePath)
   const result = await desktopApi.documents.preparePresentation(filePath)
   const buffer = toArrayBuffer(result.data)
   const presentationBuffer: PresentationFileBuffer = {
@@ -317,15 +333,15 @@ export async function readPresentationBuffer(
     converter: result.converter,
     normalizedWmfCount: result.normalizedWmfCount,
   }
-  const stat = await statPromise
+  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
     epoch === invalidationEpoch
-    && stat
+    && hasConsistentStat(statBefore, statAfter)
     && buffer.byteLength > 0
     && buffer.byteLength <= budget.maxEntryBytes
   ) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, presentationBuffer)
+    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, presentationBuffer)
   }
   return clone ? { ...presentationBuffer, buffer: buffer.slice(0) } : presentationBuffer
 }
@@ -363,17 +379,17 @@ export async function readSpreadsheetBuffer(
     if (cached) return clone ? cached.slice(0) : cached
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statBefore = await tryStatFile(filePath)
   const buffer = toArrayBuffer(await desktopApi.documents.prepareSpreadsheet(filePath))
-  const stat = await statPromise
+  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
     epoch === invalidationEpoch
-    && stat
+    && hasConsistentStat(statBefore, statAfter)
     && buffer.byteLength > 0
     && buffer.byteLength <= budget.maxEntryBytes
   ) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
+    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, buffer)
   }
   return clone ? buffer.slice(0) : buffer
 }
@@ -391,17 +407,18 @@ export async function readFileBuffer(
     if (cached) return clone ? cached.slice(0) : cached
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statBefore = await tryStatFile(filePath)
   const buffer = toArrayBuffer(await desktopApi.documents.readFile(filePath))
-  const stat = await statPromise
+  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
     epoch === invalidationEpoch
-    && stat
+    && hasConsistentStat(statBefore, statAfter)
+    && buffer.byteLength === statAfter.size
     && buffer.byteLength > 0
     && buffer.byteLength <= budget.maxEntryBytes
   ) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
+    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, buffer)
   }
   return clone ? buffer.slice(0) : buffer
 }
@@ -421,18 +438,19 @@ export async function readFileBytes(
     }
   }
   const epoch = invalidationEpoch
-  const statPromise = tryStatFile(filePath)
+  const statBefore = await tryStatFile(filePath)
   const data = await desktopApi.documents.readFile(filePath)
   const buffer = toArrayBuffer(data)
-  const stat = await statPromise
+  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
     epoch === invalidationEpoch
-    && stat
+    && hasConsistentStat(statBefore, statAfter)
+    && buffer.byteLength === statAfter.size
     && buffer.byteLength > 0
     && buffer.byteLength <= budget.maxEntryBytes
   ) {
-    putPreparedEntry(key, filePath, stat, buffer.byteLength, buffer)
+    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, buffer)
   }
   return clone ? new Uint8Array(buffer.slice(0)) : new Uint8Array(buffer)
 }

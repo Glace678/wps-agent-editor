@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { PptxViewer, RECOMMENDED_ZIP_LIMITS } from '@aiden0z/pptx-renderer'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
+import { isSamePath } from '@/lib/path'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
 import { readFileBaselineStat } from '../utils/save-conflict'
@@ -14,8 +15,38 @@ import {
   type PresentationTransition,
 } from './presentation-animation'
 
-type LoadError = 'legacy' | 'document' | null
+export type PresentationLoadError =
+  | 'dependency-missing'
+  | 'timeout'
+  | 'file-too-large'
+  | 'conversion-failed'
+  | 'document'
+  | null
 type SlideDirection = 'next' | 'previous'
+
+const LEGACY_PRESENTATION_EXTENSIONS = new Set(['ppt', 'odp'])
+const CONVERTER_LOAD_ERRORS = new Set<Exclude<PresentationLoadError, 'document' | null>>([
+  'dependency-missing',
+  'timeout',
+  'file-too-large',
+  'conversion-failed',
+])
+
+function classifyPresentationLoadError(
+  filePath: string,
+  code: string,
+): Exclude<PresentationLoadError, null> {
+  if (
+    LEGACY_PRESENTATION_EXTENSIONS.has(getExtension(filePath))
+    && CONVERTER_LOAD_ERRORS.has(code as Exclude<PresentationLoadError, 'document' | null>)
+  ) {
+    return code as Exclude<PresentationLoadError, 'document' | null>
+  }
+  if (code === 'file-too-large' || code === 'timeout') {
+    return code
+  }
+  return 'document'
+}
 
 interface SlideDocument {
   file: PresentationFileSession
@@ -33,6 +64,7 @@ export function usePresentationSlides({
   const slideHostRef = useRef<HTMLDivElement>(null)
   const viewerRef = useRef<PptxViewer | null>(null)
   const animationFrameRef = useRef<number | null>(null)
+  const hasAnimatedSlideRef = useRef(false)
   const presentationSlideXmlRef = useRef<string[]>([])
   const openedBufferRef = useRef<ArrayBuffer | null>(null)
   const extractingSlidesRef = useRef<Set<number>>(new Set())
@@ -41,7 +73,7 @@ export function usePresentationSlides({
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<LoadError>(null)
+  const [loadError, setLoadError] = useState<PresentationLoadError>(null)
   const [slideCount, setSlideCount] = useState(0)
   const [currentSlide, setCurrentSlide] = useState(0)
   const [aspectRatio, setAspectRatio] = useState(DEFAULT_ASPECT_RATIO)
@@ -116,15 +148,22 @@ export function usePresentationSlides({
   ) => {
     const host = slideHostRef.current
     if (!host) return
+    const shouldRestart = hasAnimatedSlideRef.current
+    hasAnimatedSlideRef.current = true
     host.dataset.slideDirection = direction
     host.dataset.slideTransition = transition.kind
     host.style.setProperty('--presentation-slide-transition-ms', `${transition.durationMs}ms`)
-    host.classList.remove('presentation-slide-host--changing')
-    void host.offsetWidth
     host.classList.add('presentation-slide-host--changing')
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
     animationFrameRef.current = requestAnimationFrame(() => {
       animationFrameRef.current = null
+      if (!shouldRestart) return
+      const slideElement = host.firstElementChild
+      if (!slideElement || typeof slideElement.getAnimations !== 'function') return
+      for (const animation of slideElement.getAnimations()) {
+        animation.cancel()
+        animation.play()
+      }
     })
   }, [])
 
@@ -164,6 +203,8 @@ export function usePresentationSlides({
     let animationIdleUsesRic = false
     const abortController = new AbortController()
     navigationTokenRef.current += 1
+    hasAnimatedSlideRef.current = false
+    host.classList.remove('presentation-slide-host--changing')
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     documentBridge.clear()
@@ -205,10 +246,12 @@ export function usePresentationSlides({
       try {
         let buffer = file.bytes
         if (!buffer) {
-          const statPromise = readFileBaselineStat(
-            file.targetPath,
-            (path) => desktopApi.files.stat(path),
-          )
+          const statPromise = isSamePath(file.targetPath, filePath)
+            ? readFileBaselineStat(
+              file.targetPath,
+              (path) => desktopApi.files.stat(path),
+            )
+            : Promise.resolve(null)
           buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes) => {
             file.bytes = bytes
           })
@@ -282,12 +325,7 @@ export function usePresentationSlides({
         const appError = AppError.from(error)
         console.error('[PresentationViewer] Unable to open presentation:', appError.code, appError.message)
         documentBridge.clear()
-        setLoadError(
-          ['ppt', 'odp'].includes(getExtension(filePath))
-            && appError.code === 'dependency-missing'
-            ? 'legacy'
-            : 'document',
-        )
+        setLoadError(classifyPresentationLoadError(filePath, appError.code))
         setLoading(false)
       }
     })()

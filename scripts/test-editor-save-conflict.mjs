@@ -67,6 +67,8 @@ function makeMockEditor(model) {
       return { dispose: () => { model.listeners.delete(listener) } }
     },
     onDidChangeCursorPosition: () => ({ dispose: () => {} }),
+    onDidBlurEditorWidget: () => ({ dispose: () => {} }),
+    onDidFocusEditorWidget: () => ({ dispose: () => {} }),
     onContextMenu: () => ({ dispose: () => {} }),
     onMouseDown: () => ({ dispose: () => {} }),
     onDidScrollChange: () => ({ dispose: () => {} }),
@@ -75,6 +77,8 @@ function makeMockEditor(model) {
     getScrollTop: () => 0,
     getLayoutInfo: () => ({ height: 100 }),
     setScrollTop: () => {},
+    updateOptions: () => {},
+    addAction: () => ({ dispose: () => {} }),
     addCommand: () => '',
     executeEdits: () => true,
     dispose: () => {},
@@ -261,6 +265,7 @@ async function testTextEditorSaveConflict(tmpDir) {
     let registeredSave = null
     let dirtyCount = 0
     let saveSuccessCount = 0
+    let lastSavedPath = undefined
     let readyCount = 0
     const container = document.getElementById('root')
     const root = createRoot(container)
@@ -272,7 +277,10 @@ async function testTextEditorSaveConflict(tmpDir) {
           showTabBar,
           onReady: () => { readyCount += 1 },
           onDirty: () => { dirtyCount += 1 },
-          onSaveSuccess: () => { saveSuccessCount += 1 },
+          onSaveSuccess: (savedPath) => {
+            saveSuccessCount += 1
+            lastSavedPath = savedPath
+          },
           onRegisterSave: (fn) => { registeredSave = fn },
         }))
         await flushTicks()
@@ -308,7 +316,7 @@ async function testTextEditorSaveConflict(tmpDir) {
     assert.equal(confirmCalls.length, 0, 'Second consecutive save must not false-prompt after baseline refresh')
     assert.equal(fs.readFileSync(fileA, 'utf8'), 'local-edit-2')
 
-    // Case 2: External edit + Save As -> writes to new path, leaves original untouched.
+    // Case 2: External edit + Save As -> writes to new path, leaves original untouched, passes target to onSaveSuccess.
     await editTextarea('unsaved-before-external')
     writeExternalFile(fileA, 'external-agent-change')
     confirmResponse = false
@@ -317,6 +325,7 @@ async function testTextEditorSaveConflict(tmpDir) {
     assert.equal(confirmCalls.length, 1, 'External edit must trigger checkSaveConflict confirm')
     assert.equal(fs.readFileSync(fileA, 'utf8'), 'external-agent-change', 'Original externally modified file must remain untouched')
     assert.equal(fs.readFileSync(fileCopy, 'utf8'), 'unsaved-before-external', 'Save As must write local edits to new path')
+    assert.equal(lastSavedPath, fileCopy, 'TextEditor Save As must pass new path to onSaveSuccess')
 
     // Case 3: Reload failure keeps dirty state intact, then successful Reload loads disk content and clears dirty.
     await renderText(fileA, false)
@@ -451,6 +460,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     let registeredSave = null
     let dirtyCount = 0
     let saveSuccessCount = 0
+    let lastSavedPath = undefined
     let codeReadyCount = 0
     const container = document.getElementById('root')
     const root = createRoot(container)
@@ -461,7 +471,10 @@ async function testCodeEditorSaveConflict(tmpDir) {
           filePath,
           onReady: () => { codeReadyCount += 1 },
           onDirty: () => { dirtyCount += 1 },
-          onSaveSuccess: () => { saveSuccessCount += 1 },
+          onSaveSuccess: (savedPath) => {
+            saveSuccessCount += 1
+            lastSavedPath = savedPath
+          },
           onRegisterSave: (fn) => { registeredSave = fn },
         }))
         await flushTicks()
@@ -485,7 +498,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.equal(confirmCalls.length, 0, 'Consecutive CodeEditor save must not false-prompt')
     assert.equal(fs.readFileSync(codeFile, 'utf8'), 'export const v = 3\n')
 
-    // Case 2: External change + Save As -> writes to new path, leaves original untouched.
+    // Case 2: External change + Save As -> writes to new path, leaves original untouched, passes writePath to onSaveSuccess.
     model.setValue('export const v = 4 // local\n')
     writeExternalFile(codeFile, 'export const v = 99 // external\n')
     confirmResponse = false
@@ -494,6 +507,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.equal(confirmCalls.length, 1, 'CodeEditor must call checkSaveConflict on external change')
     assert.equal(fs.readFileSync(codeFile, 'utf8'), 'export const v = 99 // external\n')
     assert.equal(fs.readFileSync(codeCopy, 'utf8'), 'export const v = 4 // local\n')
+    assert.equal(lastSavedPath, codeCopy, 'CodeEditor Save As must pass writePath to onSaveSuccess')
 
     // Case 3: Reload failure keeps dirty state & model intact; successful reload loads disk & clears dirty without re-triggering onDirty.
     await mountCode(codeFile)

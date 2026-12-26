@@ -17,6 +17,7 @@ export class PresentationFileSession {
   bytes: ArrayBuffer | null = null
   baselineStat: FileBaselineStat | null = null
   private target: string
+  private savedToTarget = false
   private generation = 0
   private active = false
   private edits = 0
@@ -30,6 +31,14 @@ export class PresentationFileSession {
     return this.target
   }
 
+  get hasSavedTarget(): boolean {
+    return this.savedToTarget
+  }
+
+  setBaselineStat(stat: FileBaselineStat | null) {
+    this.baselineStat = stat ? { size: stat.size, modifiedAt: stat.modifiedAt } : null
+  }
+
   open() { this.active = true }
 
   close() {
@@ -37,6 +46,8 @@ export class PresentationFileSession {
     this.generation++
     this.bytes = null
     this.baselineStat = null
+    this.savedToTarget = false
+    this.target = resolvePresentationSavePath(this.path)
     this.edits = 0
     this.tail = Promise.resolve()
   }
@@ -125,6 +136,7 @@ export class PresentationFileSession {
       await write(path, buffer)
       if (!current()) return null
       this.target = path
+      this.savedToTarget = true
       if (options?.stat) {
         const nextBaseline = await readFileBaselineStat(path, options.stat)
         if (!current()) return null

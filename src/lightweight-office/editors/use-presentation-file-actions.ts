@@ -5,6 +5,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
+import { registerDocumentSaveAs } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { readFileBaselineStat } from '../utils/save-conflict'
@@ -15,22 +16,25 @@ interface Actions {
   contentChanged: () => void
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
-  onSaveSuccess?: () => void
+  onSaveSuccess?: (savedPath?: string) => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
 }
 
-async function selectSaveAsTarget(path: string): Promise<string | null> {
+async function promptSaveAsTarget(path: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
   return (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
 }
 
-async function selectSaveTarget(path: string): Promise<string | null> {
-  if (desktopApi.files.getGrantId(path)) return path
-  return selectSaveAsTarget(path)
-}
-
 export function usePresentationFileActions({
-  file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
+  file,
+  adoptEditedSlide,
+  contentChanged,
+  beforeSaveRef,
+  onDirty,
+  onSaveSuccess,
+  onRegisterSave,
+  onRegisterSaveAs,
 }: Actions) {
   const { t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
@@ -42,21 +46,76 @@ export function usePresentationFileActions({
     setEditError('')
   }, [file])
 
-  useEffect(() => {
-    onRegisterSave?.(async () => {
+  const describeSaveError = useCallback((error: unknown) => {
+    const appError = AppError.from(error)
+    switch (appError.code) {
+      case 'permission-denied':
+        return t('errors.permission-denied')
+      case 'not-found':
+        return t('errors.not-found')
+      case 'already-exists':
+        return t('errors.already-exists')
+      case 'io-error':
+        return t('errors.io-error')
+      case 'timeout':
+        return t('errors.timeout')
+      case 'dependency-missing':
+        return t('errors.dependency-missing')
+      case 'unsupported':
+        return t('errors.unsupported')
+      case 'cancelled':
+        return t('errors.cancelled')
+      default: {
+        if (appError.messageKey) {
+          const localized = appError.localizedMessage()
+          if (localized && localized !== appError.messageKey) return localized
+        }
+        return t('errors.io-error')
+      }
+    }
+  }, [t])
+
+  const selectSaveTarget = useCallback(async (suggestedPath: string): Promise<string | null> => {
+    const isConvertedSiblingTarget = !isSamePath(suggestedPath, file.path) && !file.hasSavedTarget
+    if (isConvertedSiblingTarget) {
+      if (!desktopApi.files.getGrantId(suggestedPath)) {
+        return promptSaveAsTarget(suggestedPath)
+      }
+      try {
+        const existing = await desktopApi.files.stat(suggestedPath)
+        if (existing.exists) {
+          return promptSaveAsTarget(suggestedPath)
+        }
+      } catch {
+        return promptSaveAsTarget(suggestedPath)
+      }
+      return suggestedPath
+    }
+    if (desktopApi.files.getGrantId(suggestedPath)) return suggestedPath
+    return promptSaveAsTarget(suggestedPath)
+  }, [file])
+
+  const writeAndInvalidate = useCallback(async (path: string, buffer: ArrayBuffer) => {
+    await saveFileBuffer(path, buffer)
+    invalidatePreparedFileCache(path)
+  }, [])
+
+  const save = useCallback(async () => {
+    setEditError('')
+    try {
       await beforeSaveRef?.current?.()
       const savedPath = await file.save(
         selectSaveTarget,
-        saveFileBuffer,
+        writeAndInvalidate,
         (target) => {
-          onSaveSuccess?.()
+          onSaveSuccess?.(target)
           if (!isSamePath(target, file.path)) setCurrentFile(target)
         },
         {
           stat: (path) => desktopApi.files.stat(path),
           confirm: (message) => window.confirm(message),
           conflictMessage: t('appShell.externalSaveConflict'),
-          selectSaveAsTarget,
+          selectSaveAsTarget: promptSaveAsTarget,
           reload: async (path) => {
             invalidatePreparedFileCache(path)
             const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
@@ -70,10 +129,61 @@ export function usePresentationFileActions({
           },
         },
       )
-      if (!savedPath) throw new Error(t('errors.cancelled'))
-    })
+      if (!savedPath) {
+        throw new AppError({
+          code: 'cancelled',
+          message: t('errors.cancelled'),
+          messageKey: 'errors.cancelled',
+        })
+      }
+    } catch (error) {
+      const appError = AppError.from(error)
+      if (appError.code !== 'cancelled') {
+        console.error('[PresentationViewer] Presentation save failed:', error)
+        setEditError(describeSaveError(error))
+      }
+      throw error
+    }
+  }, [beforeSaveRef, contentChanged, describeSaveError, file, onSaveSuccess, selectSaveTarget, setCurrentFile, t, writeAndInvalidate])
+
+  const saveAs = useCallback(async () => {
+    setEditError('')
+    try {
+      await beforeSaveRef?.current?.()
+      await file.save(
+        promptSaveAsTarget,
+        writeAndInvalidate,
+        (target) => {
+          onSaveSuccess?.(target)
+          if (!isSamePath(target, file.path)) setCurrentFile(target)
+        },
+        {
+          stat: (path) => desktopApi.files.stat(path),
+        },
+      )
+    } catch (error) {
+      const appError = AppError.from(error)
+      if (appError.code !== 'cancelled') {
+        console.error('[PresentationViewer] Presentation Save As failed:', error)
+        setEditError(describeSaveError(error))
+      }
+      throw error
+    }
+  }, [beforeSaveRef, describeSaveError, file, onSaveSuccess, setCurrentFile, writeAndInvalidate])
+
+  useEffect(() => {
+    onRegisterSave?.(save)
     return () => onRegisterSave?.(null)
-  }, [beforeSaveRef, contentChanged, file, onRegisterSave, onSaveSuccess, setCurrentFile, t])
+  }, [onRegisterSave, save])
+
+  useEffect(() => {
+    onRegisterSaveAs?.(saveAs)
+    const unregisterBridge = registerDocumentSaveAs(saveAs)
+    return () => {
+      onRegisterSaveAs?.(null)
+      unregisterBridge()
+    }
+  }, [onRegisterSaveAs, saveAs])
 
   const describeEditError = useCallback((error: unknown) => {
     const { code, message } = AppError.from(error)
@@ -101,5 +211,5 @@ export function usePresentationFileActions({
     }
   }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
 
-  return { editBusy, editError, setEditError, executeEditOperation }
+  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs }
 }
