@@ -7,6 +7,7 @@ import { mock } from 'node:test'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
+  PdfBatchReplaceStep,
   PdfMutationResult,
   PdfOpenResult,
   PdfTextAnnotationRecord,
@@ -1088,10 +1089,11 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
     annotations?: PdfTextAnnotationRecord[]
     failBodyOnCall?: number
     cancelLayerOncePage?: number
-    swapClientAfterUpsert?: boolean
+    swapClientDuringBatch?: boolean
   }) => {
     const upsertCalls: PdfTextAnnotationRecord[] = []
     const bodyCalls: Array<{ pageIndex: number; text: string }> = []
+    const batchCalls: PdfBatchReplaceStep[][] = []
     let undoCalls = 0
     let cancelTriggered = false
     let annotations = [...(config.annotations ?? [])]
@@ -1111,11 +1113,32 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
         return config.layers[pageIndex] ?? makeLayer(pageIndex, [])
       },
       invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]) {
+        batchCalls.push(steps)
+        const nextAnnotations = [...annotations]
+        let seenBodySteps = 0
+        for (const step of steps) {
+          if (step.kind === 'annotation') {
+            const idx = nextAnnotations.findIndex((a) => a.id === step.annotation.id)
+            if (idx >= 0) nextAnnotations[idx] = step.annotation
+            else nextAnnotations.push(step.annotation)
+          } else {
+            seenBodySteps += 1
+            if (config.failBodyOnCall === seenBodySteps) {
+              throw new Error('simulated worker batchReplaceText failure')
+            }
+            nextAnnotations.push(step.annotation)
+          }
+        }
+        annotations = nextAnnotations
+        if (config.swapClientDuringBatch) {
+          clientRef.current = replacementClient
+          editEpochRef.current = 100
+        }
+        return makeRes()
+      },
       async replaceBodyText(pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) {
         bodyCalls.push({ pageIndex, text: record.text })
-        if (config.failBodyOnCall === bodyCalls.length) {
-          throw new Error('simulated worker replaceBodyText failure')
-        }
         annotations.push(record)
         return makeRes()
       },
@@ -1153,19 +1176,17 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
       upsertText: async (_c, record) => {
         upsertCalls.push(record)
         annotations = annotations.map((a) => (a.id === record.id ? record : a))
-        if (config.swapClientAfterUpsert) {
-          clientRef.current = replacementClient
-          editEpochRef.current = 100
-        }
         return makeRes()
       },
       withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
     }
     return {
       adapter: createPdfBridgeAdapter(() => options),
+      batchCalls,
       upsertCalls,
       bodyCalls,
       getUndoCalls: () => undoCalls,
+      getAnnotations: () => [...annotations],
       editEpochRef,
     }
   }
@@ -1179,10 +1200,11 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.equal(ambigRes.success, false)
   assert.equal(ambigRes.error, 'AMBIGUOUS_MATCH')
   assert.equal(ambigRes.matchCount, 2)
+  assert.equal(ambig.batchCalls.length, 0)
   assert.equal(ambig.upsertCalls.length, 0)
   assert.equal(ambig.bodyCalls.length, 0)
 
-  // 3. Mid-batch failure rolls back prior applied steps via client.undo().
+  // 3. Mid-batch failure aborts atomically in the worker without calling client.undo().
   const rollback = createHarness({
     annotations: [makeAnnotation('a1', 0, 'Target one')],
     layers: [
@@ -1194,18 +1216,23 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   const rbRes = await rollback.adapter.replaceText!('Target', 'Updated', true)
   assert.equal(rbRes.success, false)
   assert.equal(rbRes.changed, false)
-  assert.equal(rbRes.rolledBack, true)
-  assert.equal(rollback.getUndoCalls(), 2, 'must undo both previously applied mutations on failure')
+  assert.match(rbRes.error ?? '', /simulated worker batchReplaceText failure/)
+  assert.equal(rollback.batchCalls.length, 1, 'must dispatch a single atomic batchReplaceText call')
+  assert.equal(rollback.batchCalls[0]?.length, 3, 'batch must contain 1 annotation step + 2 body steps')
+  assert.equal(rollback.getUndoCalls(), 0, 'worker abandonOperation handles rollback; adapter must not call client.undo()')
+  assert.equal(rollback.getAnnotations()[0]?.text, 'Target one', 'failed batch must leave annotations unchanged')
 
   // 4. Mid-edit client swap must NOT mutate the replacement document's editEpochRef.
   const swap = createHarness({
     annotations: [makeAnnotation('a1', 0, 'Swap token')],
     layers: [makeLayer(0, [])],
-    swapClientAfterUpsert: true,
+    swapClientDuringBatch: true,
   })
   const swapRes = await swap.adapter.replaceText!('Swap token', 'Next', false)
   assert.equal(swapRes.success, false)
-  assert.equal(swap.editEpochRef.current, 100, 'rollback after client swap must not bump replacement document editEpochRef')
+  assert.equal(swapRes.changed, false)
+  assert.equal(swapRes.error, 'PDF changed during edit')
+  assert.equal(swap.editEpochRef.current, 100, 'client swap during batch must not bump replacement document editEpochRef')
 
   // 5. Concurrent scroll cancel (text-layer-cancelled) during Phase 1 retries cleanly.
   const retry = createHarness({
