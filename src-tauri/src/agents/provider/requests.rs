@@ -177,8 +177,8 @@ fn unsupported_features_cache() -> &'static UnsupportedFeatureCache {
 /// Computes a non-secret, one-way credential fingerprint for scoping downgrade
 /// cache entries across API key or account switches. Local providers without an
 /// API key share the `"local"` scope. Raw API keys are never stored or logged.
-pub(super) fn credential_fingerprint(api_key: Option<&str>) -> String {
-    let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+pub(super) fn credential_fingerprint(credential: Option<&str>) -> String {
+    let Some(key) = credential.map(str::trim).filter(|k| !k.is_empty()) else {
         return LOCAL_CREDENTIAL_FINGERPRINT.to_owned();
     };
     let mut digest = Sha256::new();

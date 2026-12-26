@@ -1403,8 +1403,8 @@ fn downgrade_cache_scopes_by_credential_fingerprint_and_invalidates_by_provider(
         protocol: ProviderProtocol::Anthropic,
         is_local: false,
     };
-    let secret_a = "sk-ant-api03-secret-account-alpha";
-    let secret_b = "sk-ant-api03-secret-account-beta";
+    let secret_a = "test-key-account-alpha";
+    let secret_b = "test-key-account-beta";
     let fp_a = credential_fingerprint(Some(secret_a));
     let fp_b = credential_fingerprint(Some(secret_b));
 
@@ -1783,7 +1783,7 @@ async fn probe_r3_five_trial_twenty_turn_ab_preserves_cache_hits() {
     let mut treatment_wasted_tokens = 0u64;
 
     for trial in 0..TRIALS {
-        let cred_fp = credential_fingerprint(Some(&format!("sk-ant-trial-{trial}")));
+        let cred_fp = credential_fingerprint(Some(&format!("test-key-trial-{trial}")));
         let mut history = vec![ProviderMessage::new("system", large_system.clone())];
 
         for turn in 1..=TURNS {
@@ -1806,7 +1806,7 @@ async fn probe_r3_five_trial_twenty_turn_ab_preserves_cache_hits() {
                 let req = store
                     .client
                     .post(format!("{}/v1/messages", provider.api))
-                    .header("x-api-key", format!("sk-ant-trial-{trial}"))
+                    .header("x-api-key", format!("test-key-trial-{trial}"))
                     .header("anthropic-version", "2023-06-01")
                     .json(&body);
                 match send_provider_payload(req, context.cancellation, None).await {
