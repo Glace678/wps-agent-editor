@@ -104,6 +104,7 @@ pub(super) async fn execute_delegation(
         &target,
         &capability.counters,
         child_result,
+        context.cancellation.is_cancelled(),
     )
 }
 
@@ -117,10 +118,10 @@ pub(super) fn settle_delegation_result(
     target: &AgentConfig,
     counters: &Mutex<DelegationCounters>,
     child_result: AppResult<AgentTaskResult>,
+    is_cancelled: bool,
 ) -> AppResult<Value> {
     match child_result {
         Ok(result) => {
-            let response = truncate_chars(&result.response, MAX_DELEGATION_RESULT_CHARS);
             // wps_06 E2: record every invocation separately instead of
             // merging sums with the last response.
             counters
@@ -129,6 +130,10 @@ pub(super) fn settle_delegation_result(
                 .entry(result.agent_id.clone())
                 .or_default()
                 .push(result.clone());
+            if is_cancelled {
+                return Err(provider::cancelled_error());
+            }
+            let response = truncate_chars(&result.response, MAX_DELEGATION_RESULT_CHARS);
             Ok(json!({
                 "success": true,
                 "agentId": result.agent_id,
@@ -138,7 +143,9 @@ pub(super) fn settle_delegation_result(
                 "response": response,
             }))
         }
-        Err(error) if error.code == "cancelled" => Err(error),
+        Err(error) if error.code == codes::CANCELLED || is_cancelled => {
+            Err(provider::cancelled_error())
+        }
         Err(error) => {
             counters
                 .lock()

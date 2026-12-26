@@ -1,12 +1,19 @@
 import { desktopApi } from '@/platform'
-import { Suspense, lazy, useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
-import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
+import {
+  useOfficeShortcuts,
+  type OfficeActionId,
+  type OfficeActionInvocation,
+  type ShortcutHandlerMap,
+} from '@/lib/office-shortcuts'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { documentBridge, type WordEditMenuAction } from './agent/document-bridge'
 import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
+import { handleBinaryDocSave, type BinaryDocKind } from './utils/binary-doc-save'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 
 const ShortcutSettingsPanel = lazy(() =>
@@ -60,36 +67,117 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
   )
 }
 
+export { formatBinarySaveError, handleBinaryDocSave, isSaveCancelledError, type BinaryDocKind } from './utils/binary-doc-save'
+
+type AsyncDocumentAction = () => Promise<void>
+
+let registeredSaveAsHandler: AsyncDocumentAction | null = null
+
+/**
+ * Register a Save As handler for the active binary document viewer.
+ * Returns an unregister function that clears only this registration.
+ */
+export function registerDocumentSaveAs(handler: AsyncDocumentAction | null): () => void {
+  registeredSaveAsHandler = handler
+  return () => {
+    if (registeredSaveAsHandler === handler) registeredSaveAsHandler = null
+  }
+}
+
+const WORD_DELEGATED_ACTIONS: readonly OfficeActionId[] = [
+  'saveAs',
+  'find',
+  'replace',
+  'findNext',
+  'findPrevious',
+  'hyperlink',
+  'pasteTextOnly',
+  'alignLeft',
+  'alignCenter',
+  'alignRight',
+  'alignJustify',
+  'clearFormat',
+  'bold',
+  'italic',
+  'underline',
+  'strikethrough',
+  'increaseFont',
+  'decreaseFont',
+  'zoomIn',
+  'zoomOut',
+  'zoomReset',
+]
+
 /**
  * Shared Office-style shortcuts for Word / Excel / PDF shells.
  * Text editor registers its own richer handler map.
  * PDF 借用 word 上下文注册（nav/file 类绑定的 contexts 都是 'all'）；
- * 缩放/适配/旋转等由 PdfViewer 自己的按键监听处理，这里不注册对�?handler�?
- * dispatch 会以 no-handler 放行，不拦截事件�?
+ * 缩放/适配/旋转等由 PdfViewer 自己的按键监听处理，这里不注册对应 handler，
+ * dispatch 会以 no-handler 放行，不拦截事件。
  */
 export function useBinaryDocShortcuts(
-  kind: 'word' | 'excel' | 'slide' | 'pdf' | null,
+  kind: BinaryDocKind | null,
   saveRef: MutableRefObject<(() => Promise<void>) | null>,
   tabNav?: {
     nextTab: () => void
     previousTab: () => void
-    /** Ctrl+W �?close the active shell document tab (not just clear currentFile). */
+    /** Ctrl+W — close the active shell document tab (not just clear currentFile). */
     closeActiveTab: () => void
   },
   printRef?: MutableRefObject<(() => void) | null>,
+  undoRef?: MutableRefObject<(() => boolean) | null>,
+  redoRef?: MutableRefObject<(() => boolean) | null>,
+  editorHandlersRef?: MutableRefObject<ShortcutHandlerMap | null>,
+  saveAsRef?: MutableRefObject<(() => Promise<void>) | null>,
+  onSaveError?: (error: unknown) => void,
 ) {
+  const { t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
   const handlers = useMemo<ShortcutHandlerMap>(() => {
     if (!kind) return {}
+    const delegated: ShortcutHandlerMap = {}
+    if (kind === 'word' && editorHandlersRef) {
+      for (const actionId of WORD_DELEGATED_ACTIONS) {
+        delegated[actionId] = (invocation) => {
+          const fn = editorHandlersRef.current?.[actionId]
+          if (!fn) return false
+          return fn(invocation)
+        }
+      }
+    }
+    const runWordEditMenuAction = (
+      action: WordEditMenuAction,
+      invocation?: OfficeActionInvocation,
+    ): boolean => {
+      // Keep native WebView / editor handling for keyboard shortcuts.
+      // Only top-menu invocations route through the SuperDoc command bridge.
+      if (invocation?.source !== 'menu' || kind !== 'word') return false
+      return documentBridge.executeWordEditAction(action, {
+        pasteHint: invocation.pasteHint,
+      })
+    }
     return {
+      ...delegated,
       save: () => {
-        const pending = saveRef.current?.()
+        void handleBinaryDocSave(saveRef.current, { kind, t })
+      },
+      saveAs: (invocation) => {
+        const delegatedSaveAs = kind === 'word' ? editorHandlersRef?.current?.saveAs : undefined
+        if (delegatedSaveAs) return delegatedSaveAs(invocation)
+        const handler = saveAsRef?.current ?? registeredSaveAsHandler
+        if (!handler) return false
+        const pending = handler()
         if (pending) {
           void pending.catch((error) => {
-            console.error('Document save failed', error)
+            if (onSaveError) onSaveError(error)
+            else console.error('Document saveAs failed', error)
           })
         }
+        return true
+      },
+      newWindow: () => {
+        void desktopApi.app.newWindow()
       },
       nextTab: () => tabNav?.nextTab(),
       previousTab: () => tabNav?.previousTab(),
@@ -103,7 +191,7 @@ export function useBinaryDocShortcuts(
             await desktopApi.files.openExternal(target)
             return
           }
-          // 立即切换文件渲染编辑器，最近文件记录后台完�?
+          // 立即切换文件渲染编辑器，最近文件记录后台完成
           preloadEditorForPath(target)
           await desktopApi.files.open(target)
           setCurrentFile(target)
@@ -125,16 +213,24 @@ export function useBinaryDocShortcuts(
       closeWindow: () => {
         void desktopApi.app.close()
       },
-      // Zoom: Word stays with DocumentZoom; Excel delegates to Fortune Sheet.
-      // Clipboard roles stay with the native webview when we return false.
-      cut: () => false,
-      copy: () => false,
-      paste: () => false,
-      selectAll: () => false,
-      undo: () => false,
-      redo: () => false,
+      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel delegates to Fortune Sheet.
+      // Keyboard clipboard/history chords stay with the native webview (return false),
+      // while menu clicks in Word route through the SuperDoc edit-action bridge and
+      // PDF edit-mode undo/redo routes through undoRef/redoRef.
+      cut: (invocation) => runWordEditMenuAction('cut', invocation),
+      copy: (invocation) => runWordEditMenuAction('copy', invocation),
+      paste: (invocation) => runWordEditMenuAction('paste', invocation),
+      selectAll: (invocation) => runWordEditMenuAction('selectAll', invocation),
+      undo: (invocation) => {
+        if (runWordEditMenuAction('undo', invocation)) return true
+        return undoRef?.current?.() ?? false
+      },
+      redo: (invocation) => {
+        if (runWordEditMenuAction('redo', invocation)) return true
+        return redoRef?.current?.() ?? false
+      },
     }
-  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
+  }, [editorHandlersRef, kind, onSaveError, printRef, redoRef, saveAsRef, saveRef, setCurrentFile, t, tabNav, undoRef])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
@@ -147,7 +243,28 @@ const SNAP_DISTANCE = 12
 
 const DRAG_THRESHOLD_PX = 4
 
-interface ShortcutPosition { x: number; y: number }
+export interface ShortcutPosition { x: number; y: number }
+
+export function clampAndSnapShortcutPosition(
+  x: number,
+  y: number,
+  containerWidth: number,
+  containerHeight: number,
+  buttonWidth: number,
+  buttonHeight: number,
+): ShortcutPosition {
+  const maxX = Math.max(0, containerWidth - buttonWidth)
+  const minY = Math.min(TOP_BOTTOM_BAR_GAP, Math.max(0, containerHeight - buttonHeight))
+  const maxY = Math.max(minY, containerHeight - buttonHeight - TOP_BOTTOM_BAR_GAP)
+  let nx = Math.min(Math.max(0, x), maxX)
+  let ny = Math.min(Math.max(minY, y), maxY)
+  // Snap to edges and to top/bottom bars
+  if (nx <= SNAP_DISTANCE) nx = 0
+  if (maxX - nx <= SNAP_DISTANCE) nx = maxX
+  if (ny - minY <= SNAP_DISTANCE) ny = minY
+  if (maxY - ny <= SNAP_DISTANCE) ny = maxY
+  return { x: Math.round(nx), y: Math.round(ny) }
+}
 
 function readStoredPosition(): ShortcutPosition | null {
   try {
@@ -180,19 +297,41 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     const button = buttonRef.current
     const parent = button?.parentElement
     if (!button || !parent) return { x, y }
-    const w = button.offsetWidth
-    const h = button.offsetHeight
-    const maxX = parent.clientWidth - w
-    const maxY = parent.clientHeight - h
-    let nx = Math.min(Math.max(0, x), Math.max(0, maxX))
-    let ny = Math.min(Math.max(TOP_BOTTOM_BAR_GAP, y), Math.max(TOP_BOTTOM_BAR_GAP, maxY - TOP_BOTTOM_BAR_GAP))
-    // Snap to edges and to top/bottom bars
-    if (nx <= SNAP_DISTANCE) nx = 0
-    if (maxX - nx <= SNAP_DISTANCE) nx = maxX
-    if (ny - TOP_BOTTOM_BAR_GAP <= SNAP_DISTANCE) ny = TOP_BOTTOM_BAR_GAP
-    if (maxY - ny <= SNAP_DISTANCE) ny = maxY - TOP_BOTTOM_BAR_GAP
-    return { x: Math.round(nx), y: Math.round(ny) }
+    return clampAndSnapShortcutPosition(
+      x,
+      y,
+      parent.clientWidth,
+      parent.clientHeight,
+      button.offsetWidth,
+      button.offsetHeight,
+    )
   }, [])
+
+  const hasPosition = position !== null
+  useLayoutEffect(() => {
+    if (!hasPosition) return
+    const button = buttonRef.current
+    const parent = button?.parentElement
+    if (!button || !parent) return
+
+    const reclamp = () => {
+      if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
+      setPosition((prev) => {
+        if (!prev) return prev
+        const next = clampAndSnap(prev.x, prev.y)
+        return next.x === prev.x && next.y === prev.y ? prev : next
+      })
+    }
+
+    reclamp()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reclamp) : null
+    observer?.observe(parent)
+    window.addEventListener('resize', reclamp)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', reclamp)
+    }
+  }, [clampAndSnap, hasPosition])
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return

@@ -1,4 +1,7 @@
 mod requests;
+pub(crate) use requests::invalidate_unsupported_features_for_provider;
+#[cfg(test)]
+pub(super) use requests::prompt_cache_key;
 use requests::*;
 mod transport;
 use transport::*;
@@ -10,9 +13,9 @@ use usage::*;
 use crate::{
     error::{codes, AppError, AppResult},
     providers::{
-        catalog::{builtin_provider, has_unresolved_url_template},
+        catalog::{catalog_provider, has_unresolved_url_template},
         sse_limits::{SseEvent, SseFrames, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
-        store::{ProviderProtocol, ProviderStore},
+        store::{validate_base_url, ProviderProtocol, ProviderStore},
     },
 };
 use futures_util::StreamExt;
@@ -63,6 +66,22 @@ pub(super) fn estimate_tokens(text: &str) -> usize {
     ascii_bytes.div_ceil(4).saturating_add(non_ascii_chars)
 }
 
+/// Returns `true` if a content block can legally carry Anthropic's
+/// `cache_control` breakpoint. Anthropic rejects `cache_control` on empty or
+/// whitespace-only text blocks with HTTP 400.
+pub(super) fn is_cache_control_eligible_block(block: &Value) -> bool {
+    let Some(obj) = block.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("text") || obj.contains_key("text") {
+        return obj
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+    }
+    true
+}
+
 /// Marks the trailing `count` Anthropic conversation entries with a cache
 /// breakpoint. A breakpoint caches the whole request prefix up to and including
 /// that block, which is what makes the next request's identical prefix a read.
@@ -72,9 +91,14 @@ fn mark_anthropic_conversation_breakpoints(messages: &mut [Value], count: usize)
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
-        // A breakpoint is honoured on the block the prefix ends at; marking the
-        // last block of the message is enough for the prefix to be cached.
-        if let Some(block) = blocks.last_mut().filter(|block| block.is_object()) {
+        // A breakpoint is honoured on the block the prefix ends at; pick the
+        // last eligible non-empty block so empty/whitespace text blocks never
+        // trigger an Anthropic HTTP 400.
+        if let Some(block) = blocks
+            .iter_mut()
+            .rev()
+            .find(|block| is_cache_control_eligible_block(block))
+        {
             block["cache_control"] = ephemeral_cache_control();
         }
     }
@@ -152,7 +176,7 @@ pub async fn complete_streaming(
     if cancellation.is_cancelled() {
         return Err(cancelled_error());
     }
-    let provider = resolve_provider(store, &agent.provider_id)?;
+    let mut provider = resolve_provider(store, &agent.provider_id)?;
     let model = agent.model.trim();
     if model.is_empty() {
         return Err(AppError::new(
@@ -181,6 +205,7 @@ pub async fn complete_streaming(
             ),
         ));
     }
+    provider.api = validate_base_url(&provider.api)?;
     let context = CompletionContext {
         conversation_id,
         cancellation,
@@ -236,12 +261,12 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             protocol: custom.protocol,
             is_local: false,
         }
-    } else if let Some(builtin) = builtin_provider(provider_id) {
+    } else if let Some(catalog) = catalog_provider(provider_id) {
         ResolvedProvider {
-            id: builtin.id.clone(),
-            api: builtin.api.clone(),
-            protocol: builtin.protocol.clone(),
-            is_local: builtin.is_local,
+            id: catalog.id,
+            api: catalog.api,
+            protocol: catalog.protocol,
+            is_local: catalog.is_local,
         }
     } else {
         return Err(AppError::new(
@@ -332,3 +357,53 @@ pub fn cancelled_error() -> AppError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod egress_validation_tests {
+    use super::*;
+
+    fn agent_for_provider(provider_id: &str) -> AgentConfig {
+        AgentConfig {
+            id: "test-agent".to_owned(),
+            name: "Test Agent".to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: provider_id.to_owned(),
+            model: "test-model".to_owned(),
+            reasoning: None,
+            color: "#000000".to_owned(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_streaming_rejects_blocked_persisted_url_before_dispatch_or_keyring() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+        for blocked_url in [
+            "https://169.254.169.254/v1",
+            "https://100.100.100.200/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "http://attacker.example/v1",
+        ] {
+            store.insert_unvalidated_base_url_for_test("openai", blocked_url);
+            let error = complete_streaming(
+                &store,
+                &agent_for_provider("openai"),
+                &[ProviderMessage::new("user", "hello")],
+                "conv-1",
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect_err(&format!("expected {blocked_url} to be rejected"));
+            assert_eq!(
+                error.code,
+                codes::INVALID_BASE_URL,
+                "expected INVALID_BASE_URL before keyring/HTTP dispatch for {blocked_url}"
+            );
+        }
+    }
+}
