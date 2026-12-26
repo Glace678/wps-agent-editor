@@ -68,22 +68,18 @@ async fn render_attachment_at_path(
         ));
     }
     if extension == "pdf" {
-        let path = path.to_path_buf();
-        let task = tokio::task::spawn_blocking(move || {
-            pdf_extract::extract_text(path).map_err(|error| {
-                AppError::new(
-                    crate::error::codes::INVALID_ATTACHMENT,
-                    format!("Cannot extract PDF attachment text: {error}"),
-                )
-            })
+        let (extracted, truncated) = pdf_worker::extract_pdf_text_via_worker(path).await?;
+        return Ok(if truncated {
+            format_attachment_body(
+                &escaped_name,
+                metadata.len(),
+                &extracted,
+                true,
+                maximum_chars,
+            )
+        } else {
+            format_extracted_attachment(&escaped_name, metadata.len(), &extracted, maximum_chars)
         });
-        let extracted = await_attachment_extraction(task, None).await?;
-        return Ok(format_extracted_attachment(
-            &escaped_name,
-            metadata.len(),
-            &extracted,
-            maximum_chars,
-        ));
     }
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {

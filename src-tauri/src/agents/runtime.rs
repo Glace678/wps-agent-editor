@@ -48,9 +48,11 @@ use super::{
 mod attachments;
 mod chat_context;
 mod events;
+mod pdf_worker;
 
 use chat_context::*;
 use events::*;
+pub(crate) use pdf_worker::run_pdf_worker_from_process;
 
 /// Bound on per-run non-stream control events waiting to cross IPC. Stream
 /// deltas are coalesced in a separate bounded buffer so token bursts never

@@ -1,0 +1,635 @@
+use std::{
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use tokio::{io::AsyncReadExt, process::Command};
+
+use crate::{
+    error::{codes, AppError, AppResult},
+    process::reaper,
+};
+
+use super::{truncate_chars, MAX_ATTACHMENT_CHARS_PER_FILE, MAX_ATTACHMENT_EXTRACTION_TIME};
+
+pub(crate) const PDF_WORKER_FLAG: &str = "--wae-pdf-extract-worker";
+pub(crate) const PDF_WORKER_PATH_FLAG: &str = "--wae-pdf-path";
+
+/// Upper bound on worker stdout bytes read by the host process.
+///
+/// The worker truncates extracted text to `MAX_ATTACHMENT_CHARS_PER_FILE + 1`
+/// Unicode scalar values so `format_attachment_body` preserves exact
+/// `status="truncated"` detection. Each UTF-8 scalar value is at most 4 bytes,
+/// so `(MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4` bytes is the exact worst-case
+/// payload for valid worker output while keeping host memory strictly bounded.
+const MAX_PDF_WORKER_STDOUT_BYTES: usize = (MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4;
+const MAX_PDF_WORKER_STDERR_BYTES: usize = 16 * 1024;
+/// Grace period for draining stdout/stderr after the worker process exits.
+const PDF_WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Entrypoint invoked early in `office_agentic_lib::run()` before Tauri
+/// initialization. Returns `Ok(true)` when the current process ran in PDF
+/// worker mode and should exit immediately, or `Ok(false)` for normal app boot.
+pub(crate) fn run_pdf_worker_from_process() -> AppResult<bool> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    run_pdf_worker_from_args(&args, &mut handle)
+}
+
+fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppResult<bool> {
+    if !args.iter().any(|argument| argument == PDF_WORKER_FLAG) {
+        return Ok(false);
+    }
+    let pdf_path = required_worker_value(args, PDF_WORKER_PATH_FLAG)?;
+    let extracted = pdf_extract::extract_text(Path::new(&pdf_path)).map_err(|error| {
+        AppError::new(
+            codes::INVALID_ATTACHMENT,
+            format!("Cannot extract PDF attachment text: {error}"),
+        )
+    })?;
+    let bounded = truncate_chars(&extracted, MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1));
+    stdout.write_all(bounded.as_bytes())?;
+    stdout.flush()?;
+    Ok(true)
+}
+
+fn required_worker_value(arguments: &[OsString], flag: &str) -> AppResult<OsString> {
+    let positions = arguments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, argument)| (argument == flag).then_some(index))
+        .collect::<Vec<_>>();
+    if positions.len() != 1 {
+        return Err(AppError::invalid(format!(
+            "PDF worker argument {flag} must occur exactly once"
+        )));
+    }
+    arguments
+        .get(positions[0] + 1)
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .ok_or_else(|| AppError::invalid(format!("PDF worker argument {flag} has no value")))
+}
+
+/// Extracts text from a validated local PDF attachment in a short-lived worker
+/// subprocess using the current Tauri executable (`std::env::current_exe()`).
+///
+/// Returns `(extracted_text, stdout_was_truncated)`.
+pub(super) async fn extract_pdf_text_via_worker(path: &Path) -> AppResult<(String, bool)> {
+    let executable = current_worker_executable()?;
+    let mut command = Command::new(executable);
+    command
+        .arg(PDF_WORKER_FLAG)
+        .arg(PDF_WORKER_PATH_FLAG)
+        .arg(path);
+    run_pdf_worker_command(
+        command,
+        MAX_ATTACHMENT_EXTRACTION_TIME,
+        MAX_PDF_WORKER_STDOUT_BYTES,
+    )
+    .await
+}
+
+fn current_worker_executable() -> AppResult<PathBuf> {
+    std::env::current_exe().map_err(|error| {
+        AppError::internal(format!(
+            "Cannot locate current executable for PDF extraction worker: {error}"
+        ))
+    })
+}
+
+type CappedStreamTask = tokio::task::JoinHandle<(Vec<u8>, bool)>;
+
+/// RAII guard that ensures an active worker process tree and pipe reader tasks
+/// are terminated if the parent future is cancelled/dropped mid-flight.
+struct WorkerChildGuard {
+    child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    stdout_task: Option<CappedStreamTask>,
+    stderr_task: Option<CappedStreamTask>,
+}
+
+impl WorkerChildGuard {
+    fn new(
+        child: tokio::process::Child,
+        pid: Option<u32>,
+        stdout_task: Option<CappedStreamTask>,
+        stderr_task: Option<CappedStreamTask>,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            pid,
+            stdout_task,
+            stderr_task,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child
+            .as_mut()
+            .expect("worker child still owned while armed")
+    }
+
+    async fn terminate_and_reap(&mut self) {
+        let pid = self.pid.take();
+        reaper::terminate_process_tree(pid).await;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+
+    fn disarm_after_exit(mut self) -> (Option<CappedStreamTask>, Option<CappedStreamTask>) {
+        self.pid = None;
+        self.child = None;
+        (self.stdout_task.take(), self.stderr_task.take())
+    }
+}
+
+impl Drop for WorkerChildGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            reaper::terminate_process_tree_sync(Some(pid));
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn run_pdf_worker_command(
+    mut command: Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> AppResult<(String, bool)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    reaper::configure_process_group(&mut command);
+
+    let mut child = command.spawn().map_err(|error| {
+        AppError::internal(format!("Cannot spawn PDF extraction worker: {error}"))
+    })?;
+    let pid = child.id();
+    reaper::bind_tokio_child(&child);
+
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|stream| tokio::spawn(read_capped(stream, max_stdout_bytes)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stream| tokio::spawn(read_capped(stream, MAX_PDF_WORKER_STDERR_BYTES)));
+
+    let mut guard = WorkerChildGuard::new(child, pid, stdout_task, stderr_task);
+
+    let status = match tokio::time::timeout(timeout, guard.child_mut().wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            guard.terminate_and_reap().await;
+            return Err(AppError::internal(format!(
+                "PDF extraction worker wait failed: {error}"
+            )));
+        }
+        Err(_) => {
+            guard.terminate_and_reap().await;
+            return Err(AppError::new(
+                codes::ATTACHMENT_TIMEOUT,
+                "Attachment text extraction exceeded 20 seconds",
+            ));
+        }
+    };
+
+    let (stdout_task, stderr_task) = guard.disarm_after_exit();
+    let (stdout_bytes, stdout_truncated) = join_capped_stream(stdout_task).await;
+    let (stderr_bytes, _) = join_capped_stream(stderr_task).await;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let detail = stderr.trim();
+        let message = if detail.is_empty() {
+            format!("Cannot extract PDF attachment text: worker exited with status {status}")
+        } else if detail.starts_with("Cannot extract PDF attachment text:") {
+            detail.to_owned()
+        } else {
+            format!("Cannot extract PDF attachment text: {detail}")
+        };
+        return Err(AppError::new(codes::INVALID_ATTACHMENT, message));
+    }
+
+    let extracted = decode_capped_utf8(&stdout_bytes, stdout_truncated);
+    Ok((extracted, stdout_truncated))
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let remaining = limit_bytes.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..count.min(remaining)]);
+                truncated |= count > remaining;
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+async fn join_capped_stream(
+    task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+) -> (Vec<u8>, bool) {
+    let Some(mut task) = task else {
+        return (Vec::new(), false);
+    };
+    match tokio::time::timeout(PDF_WORKER_DRAIN_TIMEOUT, &mut task).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            task.abort();
+            (Vec::new(), true)
+        }
+    }
+}
+
+fn decode_capped_utf8(bytes: &[u8], truncated: bool) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if truncated && error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::runtime::attachments::format_extracted_attachment;
+    use std::time::Instant;
+
+    const TEST_WORKER_MODE_ENV: &str = "WAE_TEST_PDF_WORKER_MODE";
+    const TEST_WORKER_PDF_PATH_ENV: &str = "WAE_TEST_PDF_WORKER_PATH";
+    const TEST_WORKER_MARKER_ENV: &str = "WAE_TEST_PDF_WORKER_MARKER";
+    const TEST_WORKER_PID_FILE_ENV: &str = "WAE_TEST_PDF_WORKER_PID_FILE";
+
+    /// Builds a minimal valid PDF 1.4 document with Helvetica text that
+    /// `pdf_extract::extract_text` parses cleanly.
+    fn build_minimal_pdf(text: &str) -> Vec<u8> {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n");
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_owned(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_owned(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                stream
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+        ];
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for object in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[cfg(unix)]
+    fn process_is_alive(pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        unsafe {
+            if libc::kill(pid, 0) == 0 {
+                true
+            } else {
+                std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_worker_test_helper_child() {
+        let Some(mode) = std::env::var_os(TEST_WORKER_MODE_ENV) else {
+            return;
+        };
+        let mode = mode.to_string_lossy();
+        match mode.as_ref() {
+            "extract" => {
+                let path = std::env::var_os(TEST_WORKER_PDF_PATH_ENV).expect("pdf path env");
+                let args = vec![
+                    OsString::from(PDF_WORKER_FLAG),
+                    OsString::from(PDF_WORKER_PATH_FLAG),
+                    path,
+                ];
+                let stdout = std::io::stdout();
+                let mut handle = stdout.lock();
+                if let Err(error) = run_pdf_worker_from_args(&args, &mut handle) {
+                    eprintln!("{error}");
+                    std::process::exit(73);
+                }
+                std::process::exit(0);
+            }
+            "stall" => {
+                if let Some(pid_file) = std::env::var_os(TEST_WORKER_PID_FILE_ENV) {
+                    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+                }
+                std::thread::sleep(Duration::from_secs(10));
+                if let Some(marker) = std::env::var_os(TEST_WORKER_MARKER_ENV) {
+                    let _ = std::fs::write(marker, b"survived");
+                }
+                std::process::exit(0);
+            }
+            "oversized" => {
+                let stdout = std::io::stdout();
+                let mut handle = stdout.lock();
+                let chunk = vec![b'A'; 4096];
+                for _ in 0..64 {
+                    if handle.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = handle.flush();
+                std::process::exit(0);
+            }
+            other => panic!("unexpected test worker mode: {other}"),
+        }
+    }
+
+    fn helper_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "agents::runtime::pdf_worker::tests::pdf_worker_test_helper_child",
+                "--nocapture",
+            ])
+            .env(TEST_WORKER_MODE_ENV, mode);
+        command
+    }
+
+    #[test]
+    fn pdf_worker_cli_extracts_valid_pdf_identically_to_pdf_extract() {
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("sample.pdf");
+        let bytes = build_minimal_pdf("Hello PDF & <world>");
+        std::fs::write(&pdf_path, &bytes).unwrap();
+
+        let direct = pdf_extract::extract_text(&pdf_path).unwrap();
+        let args = vec![
+            OsString::from(PDF_WORKER_FLAG),
+            OsString::from(PDF_WORKER_PATH_FLAG),
+            pdf_path.as_os_str().to_os_string(),
+        ];
+        let mut out = Vec::new();
+        let handled = run_pdf_worker_from_args(&args, &mut out).unwrap();
+        assert!(handled);
+        let worker_text = String::from_utf8(out).unwrap();
+        assert_eq!(worker_text, direct);
+
+        let direct_xml =
+            format_extracted_attachment("sample.pdf", bytes.len() as u64, &direct, 4096);
+        let worker_xml =
+            format_extracted_attachment("sample.pdf", bytes.len() as u64, &worker_text, 4096);
+        assert_eq!(worker_xml, direct_xml);
+        assert!(worker_xml.contains("Hello PDF &amp; &lt;world&gt;"));
+    }
+
+    #[test]
+    fn pdf_worker_cli_ignores_normal_startup_and_rejects_bad_args_or_pdf() {
+        let mut out = Vec::new();
+        assert!(!run_pdf_worker_from_args(&[], &mut out).unwrap());
+        assert!(out.is_empty());
+
+        let missing_path = vec![OsString::from(PDF_WORKER_FLAG)];
+        assert_eq!(
+            run_pdf_worker_from_args(&missing_path, &mut out)
+                .unwrap_err()
+                .code,
+            codes::INVALID_ARGUMENT
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let corrupt = temp.path().join("corrupt.pdf");
+        std::fs::write(&corrupt, b"not a real pdf").unwrap();
+        let args = vec![
+            OsString::from(PDF_WORKER_FLAG),
+            OsString::from(PDF_WORKER_PATH_FLAG),
+            corrupt.as_os_str().to_os_string(),
+        ];
+        assert_eq!(
+            run_pdf_worker_from_args(&args, &mut out).unwrap_err().code,
+            codes::INVALID_ATTACHMENT
+        );
+    }
+
+    #[tokio::test]
+    async fn subprocess_worker_extracts_valid_pdf_identically() {
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("subprocess.pdf");
+        std::fs::write(&pdf_path, build_minimal_pdf("Subprocess PDF text")).unwrap();
+
+        let direct = pdf_extract::extract_text(&pdf_path).unwrap();
+        let mut command = helper_command("extract");
+        command.env(TEST_WORKER_PDF_PATH_ENV, &pdf_path);
+        let (extracted, truncated) =
+            run_pdf_worker_command(command, Duration::from_secs(5), MAX_PDF_WORKER_STDOUT_BYTES)
+                .await
+                .unwrap();
+        assert!(!truncated);
+        assert!(
+            extracted.contains("Subprocess PDF text"),
+            "unexpected extracted text: {extracted:?}"
+        );
+        // Note: libtest's --nocapture may print test runner lines before the
+        // child calls exit(0); verify the extracted text ends with the exact
+        // pdf_extract output.
+        assert!(
+            extracted.ends_with(&direct),
+            "expected suffix {direct:?}, got {extracted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_pdf_worker_is_terminated_and_reaped_on_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("survived");
+        let pid_file = temp.path().join("worker.pid");
+
+        let mut command = helper_command("stall");
+        command
+            .env(TEST_WORKER_MARKER_ENV, &marker)
+            .env(TEST_WORKER_PID_FILE_ENV, &pid_file);
+
+        let started = Instant::now();
+        let error = run_pdf_worker_command(
+            command,
+            Duration::from_millis(200),
+            MAX_PDF_WORKER_STDOUT_BYTES,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(error.code, codes::ATTACHMENT_TIMEOUT);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout teardown took too long: {elapsed:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !marker.exists(),
+            "stalled worker continued running past timeout"
+        );
+        #[cfg(unix)]
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_text.trim().parse::<u32>() {
+                assert!(
+                    !process_is_alive(pid),
+                    "stalled worker pid {pid} survived timeout teardown"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_pdf_worker_future_terminates_process_tree_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("cancelled.pid");
+        let marker = temp.path().join("cancelled-survived");
+
+        let mut command = helper_command("stall");
+        command
+            .env(TEST_WORKER_PID_FILE_ENV, &pid_file)
+            .env(TEST_WORKER_MARKER_ENV, &marker);
+
+        let handle = tokio::spawn(run_pdf_worker_command(
+            command,
+            Duration::from_secs(20),
+            MAX_PDF_WORKER_STDOUT_BYTES,
+        ));
+
+        // Wait until the child has started and written its PID file.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            pid_file.exists(),
+            "worker did not start before cancellation"
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!marker.exists(), "cancelled worker continued running");
+        #[cfg(unix)]
+        assert!(
+            !process_is_alive(pid),
+            "cancelled worker pid {pid} survived future drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_pdf_worker_stdout_is_capped() {
+        let command = helper_command("oversized");
+        let cap = 4096;
+        let (output, truncated) = run_pdf_worker_command(command, Duration::from_secs(5), cap)
+            .await
+            .unwrap();
+        assert!(
+            truncated,
+            "expected oversized stdout to be marked truncated"
+        );
+        assert!(
+            output.len() <= cap,
+            "captured stdout {} exceeded cap {cap}",
+            output.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_pdf_worker_timeouts_keep_tokio_blocking_pool_free() {
+        for _ in 0..4 {
+            let worker = run_pdf_worker_command(
+                helper_command("stall"),
+                Duration::from_millis(120),
+                MAX_PDF_WORKER_STDOUT_BYTES,
+            );
+            let probe = async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let probe_start = Instant::now();
+                let value = tokio::task::spawn_blocking(|| 42usize).await.unwrap();
+                assert_eq!(value, 42);
+                assert!(
+                    probe_start.elapsed() < Duration::from_millis(200),
+                    "Tokio blocking pool was delayed during PDF worker execution"
+                );
+            };
+            let (worker_result, ()) = tokio::join!(worker, probe);
+            assert_eq!(worker_result.unwrap_err().code, codes::ATTACHMENT_TIMEOUT);
+        }
+
+        let after_start = Instant::now();
+        let after_value = tokio::task::spawn_blocking(|| 99usize).await.unwrap();
+        assert_eq!(after_value, 99);
+        assert!(
+            after_start.elapsed() < Duration::from_millis(200),
+            "Tokio blocking pool remained blocked after repeated PDF timeouts"
+        );
+    }
+}
