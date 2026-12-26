@@ -157,18 +157,31 @@ where
             // A prior recovery may have quarantined the primary before an interrupted write.
             let backup = backup_path(path);
             match std::fs::read(&backup) {
-                Ok(bytes) => {
-                    let value = decode_versioned_json(&bytes, resource)?;
-                    crate::files::atomic::write_atomic(path, &bytes)?;
-                    push_recovery_notice(
-                        notices,
-                        resource,
-                        "restored-backup",
-                        &backup,
-                        format!("Restored missing {resource} from a validated backup"),
-                    );
-                    Ok(value)
-                }
+                Ok(bytes) => match decode_versioned_json(&bytes, resource) {
+                    Ok(value) => {
+                        crate::files::atomic::write_atomic(path, &bytes)?;
+                        push_recovery_notice(
+                            notices,
+                            resource,
+                            "restored-backup",
+                            &backup,
+                            format!("Restored missing {resource} from a validated backup"),
+                        );
+                        Ok(value)
+                    }
+                    Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => Err(error),
+                    Err(error) => {
+                        let quarantined = quarantine(&backup)?;
+                        push_recovery_notice(
+                            notices,
+                            resource,
+                            "quarantined",
+                            &quarantined,
+                            format!("Isolated damaged backup: {error}"),
+                        );
+                        Ok(T::default())
+                    }
+                },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
                 Err(error) => Err(error.into()),
             }
@@ -315,6 +328,9 @@ pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
     if let Ok(existing) = std::fs::read(path) {
+        if existing == data {
+            return Ok(());
+        }
         let current = serde_json::from_slice::<VersionHeader>(&existing)
             .ok()
             .and_then(|header| header.version)
@@ -449,5 +465,73 @@ mod tests {
         assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
         assert!(path.exists());
         assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn missing_primary_quarantines_corrupt_backup_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), b"{corrupt").unwrap();
+        let notices = new_recovery_notices();
+        let value: TestFile = read_versioned_json(&path, "test state", &notices).unwrap();
+        assert_eq!(value.version, DATA_SCHEMA_VERSION);
+        assert!(value.value.is_empty());
+        assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        let recorded = notices.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, "quarantined");
+        assert_eq!(recorded[0].resource, "test state");
+        assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
+    }
+
+    #[test]
+    fn missing_primary_with_future_version_backup_is_hard_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), br#"{"version":2,"value":"future"}"#).unwrap();
+        let notices = new_recovery_notices();
+        let error = read_versioned_json::<TestFile>(&path, "test state", &notices).unwrap_err();
+        assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
+        assert!(!path.exists());
+        assert!(backup_path(&path).exists());
+        assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn atomic_write_json_skips_disk_writes_when_bytes_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let initial = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "same".to_owned(),
+        };
+        atomic_write_json(&path, &initial).unwrap();
+        assert!(!backup_path(&path).exists());
+
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        atomic_write_json(&path, &initial).unwrap();
+        let mtime_after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime_after, mtime_before);
+        assert!(!backup_path(&path).exists());
+
+        let updated = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "updated".to_owned(),
+        };
+        atomic_write_json(&path, &updated).unwrap();
+        assert!(backup_path(&path).exists());
+        let backup: TestFile =
+            decode_versioned_json(&std::fs::read(backup_path(&path)).unwrap(), "backup").unwrap();
+        assert_eq!(backup.value, "same");
+        let primary: TestFile =
+            decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
+        assert_eq!(primary.value, "updated");
     }
 }

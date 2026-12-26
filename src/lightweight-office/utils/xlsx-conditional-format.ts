@@ -46,6 +46,13 @@ function toFortuneCfFormat(
   }
 }
 
+function hexToRgbCss(hex: string): string {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex
+  return `rgb(${[0, 2, 4]
+    .map((offset) => parseInt(clean.slice(offset, offset + 2), 16))
+    .join(',')})`
+}
+
 const SEARCH_FORMULA_PATTERNS = [
   /^(?:=\s*)?NOT\s*\(\s*ISERROR\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)\s*\)$/i,
   /^(?:=\s*)?ISNUMBER\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)$/i,
@@ -105,7 +112,7 @@ export function collectFortuneConditionalFormats(
         formulae?: unknown[]
         text?: string
         style?: DxfStyleShape
-        color?: Array<{ argb?: string }>
+        color?: ExtendedExcelColor | Array<ExtendedExcelColor>
         cfvo?: Array<{ type?: string; value?: number }>
       }
       if (r.type === 'cellIs' || r.type === 'containsText' || r.type === 'expression') {
@@ -158,23 +165,21 @@ export function collectFortuneConditionalFormats(
           format: toFortuneCfFormat(r.style, themeColors),
         })
       } else if (r.type === 'colorScale') {
-        const colors = (r.color ?? [])
-          .map((color) => normalizeRgb(color.argb))
+        const rawColors = Array.isArray(r.color) ? r.color : []
+        const colors = rawColors
+          .map((color) => resolveExcelColor(color, themeColors))
           .filter((color): color is string => Boolean(color))
-          .map((color) => `rgb(${[0, 2, 4]
-            .map((offset) => parseInt(color.slice(offset, offset + 2), 16))
-            .join(',')})`)
+          .map(hexToRgbCss)
         if (colors.length >= 2) {
           result.push({ type: 'colorGradation', cellrange, format: colors })
         }
       } else if (r.type === 'dataBar') {
-        const barColor = normalizeRgb(r.color?.[0]?.argb) ?? '638EC6'
+        const rawBarColor = Array.isArray(r.color) ? r.color[0] : r.color
+        const barColor = resolveExcelColor(rawBarColor, themeColors) ?? '#638EC6'
         result.push({
           type: 'dataBar',
           cellrange,
-          format: [`rgb(${[0, 2, 4]
-            .map((offset) => parseInt(barColor.slice(offset, offset + 2), 16))
-            .join(',')})`],
+          format: [hexToRgbCss(barColor)],
         })
       }
       // top10, aboveAverage, iconSet, timePeriod are not mapped on import.
@@ -307,7 +312,8 @@ export function applyFortuneConditionalFormats(
         const escapedText = text.replace(/"/g, '""')
         const topLeftCell = firstCellFromRef(ref)
         // The ContainsText type drops `formulae`; exceljs writes it anyway,
-        // so construct through an object literal and cast.
+        // and omits the `text` attribute on `<cfRule>`, so emit a valid OOXML
+        // `NOT(ISERROR(SEARCH("...",topLeft)))` formula with escaped quotes.
         rule = {
           type: 'containsText',
           operator: 'containsText',
