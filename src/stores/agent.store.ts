@@ -9,8 +9,79 @@ import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
+export const MAX_MESSAGES_PER_AGENT = 200
+
 const MAX_CLOSED_RUN_IDS = 64
 const closedRunIds = new Set<string>()
+
+function isInFlightStreamingMessage(message: ChatMessage): boolean {
+  return message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined
+}
+
+export function capAgentMessages(
+  messages: ChatMessage[],
+  limit: number = MAX_MESSAGES_PER_AGENT,
+): ChatMessage[] {
+  if (limit <= 0) return []
+  if (messages.length <= limit) return messages
+
+  const dropCount = messages.length - limit
+  let hasStreamingInDroppedPrefix = false
+  for (let i = 0; i < dropCount; i++) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      hasStreamingInDroppedPrefix = true
+      break
+    }
+  }
+  if (!hasStreamingInDroppedPrefix) {
+    return messages.slice(dropCount)
+  }
+
+  // Keep in-flight streaming bubbles when trimming older history so
+  // completeAssistantStream can still match streamingRunId or
+  // streamingOwnerRunId. Drop the oldest non-streaming entries first.
+  const keep = new Uint8Array(messages.length)
+  let kept = 0
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      keep[i] = 1
+      kept++
+    }
+  }
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (!keep[i]) {
+      keep[i] = 1
+      kept++
+    }
+  }
+
+  const result: ChatMessage[] = []
+  for (let i = 0; i < messages.length; i++) {
+    if (keep[i]) result.push(messages[i]!)
+  }
+  return result
+}
+
+function pruneRecordByKeys<T>(
+  record: Record<string, T>,
+  validKeys: ReadonlySet<string>,
+): Record<string, T> {
+  let hasOrphan = false
+  for (const key of Object.keys(record)) {
+    if (!validKeys.has(key)) {
+      hasOrphan = true
+      break
+    }
+  }
+  if (!hasOrphan) return record
+  const next: Record<string, T> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (validKeys.has(key)) {
+      next[key] = value
+    }
+  }
+  return next
+}
 
 function markRunClosed(runId: string | null | undefined): void {
   if (!runId) return
@@ -165,13 +236,35 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   attachmentDrafts: {},
   collaborationEvents: [],
 
-  setAgents: (agents) => set({ agents }),
+  setAgents: (agents) => set((state) => {
+    const validIds = new Set(agents.map((agent) => agent.id))
+    for (const [agentId, agentMessages] of Object.entries(state.messages)) {
+      if (validIds.has(agentId)) continue
+      for (const message of agentMessages) {
+        const runId = message.streamingOwnerRunId ?? message.streamingRunId
+        if (runId) {
+          markRunClosed(runId)
+        }
+      }
+    }
+    const nextActiveAgentId = state.activeAgentId && !validIds.has(state.activeAgentId)
+      ? null
+      : state.activeAgentId
+    return {
+      agents,
+      activeAgentId: nextActiveAgentId,
+      messages: pruneRecordByKeys(state.messages, validIds),
+      conversationIds: pruneRecordByKeys(state.conversationIds, validIds),
+      drafts: pruneRecordByKeys(state.drafts, validIds),
+      attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
+    }
+  }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
   addMessage: (agentId, message) =>
     set((state) => ({
       messages: {
         ...state.messages,
-        [agentId]: [...(state.messages[agentId] || []), { ...message, timestamp: Date.now() }],
+        [agentId]: capAgentMessages([...(state.messages[agentId] || []), { ...message, timestamp: Date.now() }]),
       },
     })),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
@@ -191,11 +284,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     } else {
       next[index] = { ...next[index], content: `${next[index].content}${content}` }
     }
-    return { messages: { ...state.messages, [agentId]: next } }
+    return { messages: { ...state.messages, [agentId]: capAgentMessages(next) } }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
     if (entries.length === 0) return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
+    const touchedAgentIds = new Set<string>()
     const now = Date.now()
     for (const entry of entries) {
       if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
@@ -217,8 +311,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
+      touchedAgentIds.add(entry.agentId)
     }
-    return nextMessages ? { messages: nextMessages } : state
+    if (!nextMessages) return state
+    for (const agentId of touchedAgentIds) {
+      nextMessages[agentId] = capAgentMessages(nextMessages[agentId]!)
+    }
+    return { messages: nextMessages }
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
@@ -243,12 +342,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       streamingOwnerRunId: undefined,
     }
     if (index < 0) {
-      return { messages: { ...state.messages, [agentId]: [...current, completed] } }
+      return { messages: { ...state.messages, [agentId]: capAgentMessages([...current, completed]) } }
     }
     if (!matchedByRunId) {
       const next = [...current]
       next[index] = completed
-      return { messages: { ...state.messages, [agentId]: next } }
+      return { messages: { ...state.messages, [agentId]: capAgentMessages(next) } }
     }
     const next = current.flatMap((entry, candidate) => {
       if (candidate === index) return [completed]
@@ -256,7 +355,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       if (!entry.content.trim()) return []
       return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
     })
-    return { messages: { ...state.messages, [agentId]: next } }
+    return { messages: { ...state.messages, [agentId]: capAgentMessages(next) } }
   }),
   settleStreamingMessages: (runId, outcome) => set((state) => {
     if (runId) markRunClosed(runId)
@@ -306,11 +405,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...state.messages,
       // ConversationMessage has no renderer id; mint one for the session so
       // loaded bubbles have stable keys for as long as they stay in the store.
-      [agentId]: conversation.messages.map(({ attachments, ...message }) => ({
-        ...message,
-        attachmentPreviews: attachments,
-        id: crypto.randomUUID(),
-      })),
+      [agentId]: capAgentMessages(
+        conversation.messages.map(({ attachments, ...message }) => ({
+          ...message,
+          attachmentPreviews: attachments,
+          id: crypto.randomUUID(),
+        })),
+      ),
     },
     conversationIds: {
       ...state.conversationIds,

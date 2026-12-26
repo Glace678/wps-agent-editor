@@ -65,6 +65,7 @@
     "test:web-canaries": "node scripts/run-web-canaries.mjs",
     "postinstall": "patch-package",
     "test:agent-model-display": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-model-display.ts",
+    "test:agent-store-memory-bounds": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-store-memory-bounds.ts",
     "test:structural": "node scripts/run-structural-tests.mjs",
     "check:test-scripts": "node scripts/check-test-scripts-wired.mjs"
   },
