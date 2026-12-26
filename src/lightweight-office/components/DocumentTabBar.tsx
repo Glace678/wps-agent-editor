@@ -5,6 +5,7 @@ import {
   useState,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { FileText, Plus, X } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -112,11 +113,11 @@ function KindIcon({ tab }: { tab: DocumentTabBarItem }) {
 }
 
 /**
- * Block / Pill styled document tab bar with fluid displacement animation and auto-scaling.
+ * Block / Pill styled document tab bar with fluid displacement animation and horizontal scrolling.
  * Features:
- * - Single-row responsive layout without scrollbars (自动缩放与单行展示).
+ * - Single-row horizontally scrollable tab strip with pinned new-tab button.
  * - Rich hover tooltip displaying full file name, path, and unsaved state when hovering a tab.
- * - Discrete block/pill cards with right-side hover close button.
+ * - Discrete block/pill cards with right-side close button, keyboard close, and middle-click close.
  * - Dynamic push/pull displacement animation on drag reorder.
  */
 export function DocumentTabBar({
@@ -136,6 +137,7 @@ export function DocumentTabBar({
   const dragIdRef = useRef<string | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const focusFrameRef = useRef<number | null>(null)
+  const pendingCloseFocusRef = useRef<{ closedId: string; fallbackId: string | null } | null>(null)
 
   const scheduleTabFocus = useCallback((tabId: string) => {
     if (focusFrameRef.current !== null) {
@@ -154,6 +156,49 @@ export function DocumentTabBar({
       focusFrameRef.current = null
     }
   }, [])
+
+  useEffect(() => {
+    if (!activeTabId) return
+    tabElementsRef.current.get(activeTabId)?.scrollIntoView?.({
+      block: 'nearest',
+      inline: 'nearest',
+    })
+  }, [activeTabId])
+
+  useEffect(() => {
+    const pending = pendingCloseFocusRef.current
+    if (!pending) return
+    if (tabs.some((tab) => tab.id === pending.closedId)) return
+    pendingCloseFocusRef.current = null
+    if (tabs.length === 0) return
+    const targetId = pending.fallbackId && tabs.some((tab) => tab.id === pending.fallbackId)
+      ? pending.fallbackId
+      : tabs[0].id
+    scheduleTabFocus(targetId)
+  }, [tabs, scheduleTabFocus])
+
+  const requestCloseTab = useCallback(
+    (tabId: string) => {
+      const tabEl = tabElementsRef.current.get(tabId)
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const tabHasFocus = Boolean(
+        tabEl
+        && activeEl
+        && (activeEl === tabEl || (typeof tabEl.contains === 'function' && tabEl.contains(activeEl as Node))),
+      )
+      if (tabHasFocus) {
+        const index = tabs.findIndex((tab) => tab.id === tabId)
+        const fallbackId = index >= 0 && tabs.length > 1
+          ? (tabs[index + 1]?.id ?? tabs[index - 1]?.id ?? null)
+          : null
+        pendingCloseFocusRef.current = { closedId: tabId, fallbackId }
+      } else {
+        pendingCloseFocusRef.current = null
+      }
+      onClose(tabId)
+    },
+    [onClose, tabs],
+  )
 
   const commitReorder = useCallback(
     (fromId: string, toId: string) => {
@@ -219,17 +264,20 @@ export function DocumentTabBar({
 
   const focusTabAt = (index: number) => {
     if (index < 0 || index >= tabs.length) return
+    pendingCloseFocusRef.current = null
     const tab = tabs[index]
     onSelect(tab.id)
     scheduleTabFocus(tab.id)
   }
 
   const onTabKeyDown = (event: ReactKeyboardEvent, tabId: string) => {
+    if (event.target !== event.currentTarget) return
     const index = tabs.findIndex((tab) => tab.id === tabId)
     if (index < 0) return
 
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
+      pendingCloseFocusRef.current = null
       onSelect(tabId)
       return
     }
@@ -277,7 +325,10 @@ export function DocumentTabBar({
         data-testid={testId}
         dir="ltr"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden py-1">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden py-1"
+          data-testid={`${testId}-strip`}
+        >
           {tabs.map((tab, index) => {
             const active = tab.id === activeTabId
             const isDragging = draggingId === tab.id
@@ -314,7 +365,7 @@ export function DocumentTabBar({
                         : 'background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease',
                     }}
                     className={cn(
-                      'group relative flex h-[30px] flex-1 min-w-[34px] max-w-[200px] shrink cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all active:cursor-grabbing select-none',
+                      'group relative flex h-[30px] flex-1 min-w-[112px] max-w-[200px] shrink-0 cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all active:cursor-grabbing select-none',
                       draggingId !== null && 'will-change-transform',
                       active
                         ? 'border-border bg-card text-card-foreground font-medium shadow-xs'
@@ -322,7 +373,20 @@ export function DocumentTabBar({
                       isDragging && 'opacity-30 border-dashed border-primary/50 bg-primary/5 scale-[0.98]',
                       isDropTarget && 'ring-1 ring-inset ring-primary/80',
                     )}
-                    onClick={() => onSelect(tab.id)}
+                    onClick={() => {
+                      pendingCloseFocusRef.current = null
+                      onSelect(tab.id)
+                    }}
+                    onMouseDown={(event: ReactMouseEvent<HTMLDivElement>) => {
+                      if (event.button === 1) {
+                        event.preventDefault()
+                      }
+                    }}
+                    onAuxClick={(event: ReactMouseEvent<HTMLDivElement>) => {
+                      if (event.button !== 1) return
+                      event.preventDefault()
+                      requestCloseTab(tab.id)
+                    }}
                     onKeyDown={(event) => onTabKeyDown(event, tab.id)}
                     onDragStart={(event) => onDragStart(event, tab.id)}
                     onDragEnd={onDragEnd}
@@ -350,16 +414,19 @@ export function DocumentTabBar({
                             ? 'opacity-85 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
                             : active
                               ? 'opacity-70 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
-                              : 'opacity-0 group-hover:opacity-60 hover:!opacity-100 hover:bg-red-500/20 text-muted-foreground hover:text-red-600 dark:hover:text-red-400',
+                              : 'opacity-0 group-hover:opacity-60 focus-visible:opacity-100 hover:!opacity-100 hover:bg-red-500/20 text-muted-foreground hover:text-red-600 dark:hover:text-red-400',
                         )}
                         aria-label={t('notepad.closeFile', { name: tab.name })}
                         title={tab.dirty ? `${t('notepad.unsaved')} - ${t('notepad.closeTabShortcut')}` : t('notepad.closeTabShortcut')}
                         draggable={false}
                         onClick={(event) => {
                           event.stopPropagation()
-                          onClose(tab.id)
+                          requestCloseTab(tab.id)
                         }}
-                        onMouseDown={(event) => event.stopPropagation()}
+                        onMouseDown={(event) => {
+                          if (event.button === 1) event.preventDefault()
+                          event.stopPropagation()
+                        }}
                       >
                         {tab.dirty ? (
                           <>
