@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict'
+import {
+  convertClipboardHtmlToMarkdown,
+  convertClipboardPayloadToMarkdown,
+  spliceMarkdownPaste,
+} from '../src/lightweight-office/editors/text-editor/clipboard-paste'
+import { findTableRegions } from '../src/lightweight-office/editors/notepad-tables'
+
+let passed = 0
+function test(name: string, fn: () => void) {
+  try {
+    fn()
+    console.log(`PASS  ${name}`)
+    passed += 1
+  } catch (err) {
+    console.error(`FAIL  ${name}`)
+    console.error(err)
+    process.exitCode = 1
+  }
+}
+
+test('converts HTML table with thead/tbody into clean notepad-md-table block', () => {
+  const html = `
+    <table style="border: 1px solid red" onclick="alert(1)">
+      <thead><tr><th>Name</th><th>Score</th></tr></thead>
+      <tbody>
+        <tr><td>Alice</td><td>95</td></tr>
+        <tr><td>Bob<br>Smith</td><td>88</td></tr>
+      </tbody>
+    </table>
+  `
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('<table class="notepad-md-table">'), 'should add notepad-md-table class')
+  assert.ok(md.includes('<thead><tr><th>Name</th><th>Score</th></tr></thead>'), 'should preserve thead/th')
+  assert.ok(md.includes('<tbody><tr><td>Alice</td><td>95</td></tr><tr><td>Bob<br>Smith</td><td>88</td></tr></tbody>'), 'should preserve tbody/td and cell line breaks')
+  assert.ok(!md.includes('onclick'), 'should strip event handlers')
+  assert.ok(!md.includes('border: 1px'), 'should emit clean table markup')
+  assert.equal(findTableRegions(md).length, 1, 'should be detected as 1 table region')
+})
+
+test('preserves valid colspan/rowspan and flattens nested tables inside cells', () => {
+  const html = `
+    <table>
+      <tr><th colspan="2">Merged Header</th></tr>
+      <tr><td rowspan="2">Left</td><td>Outer <table><tr><td>Inner</td></tr></table></td></tr>
+      <tr><td>Bottom</td></tr>
+    </table>
+  `
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('<th colspan="2">Merged Header</th>'), 'should preserve colspan > 1')
+  assert.ok(md.includes('<td rowspan="2">Left</td>'), 'should preserve rowspan > 1')
+  assert.ok(md.includes('Outer') && md.includes('Inner'), 'should keep nested table text')
+  assert.equal((md.match(/<table\b/gi) ?? []).length, 1, 'must not emit nested <table> tags')
+})
+
+test('converts rich inline marks: bold, italic, underline, strikethrough', () => {
+  const html = '<p><strong>Bold</strong> and <em>Italic</em> and <u>Under</u> and <del>Strike</del> and <s>Old</s></p>'
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('**Bold**'), `expected bold in: ${md}`)
+  assert.ok(md.includes('*Italic*'), `expected italic in: ${md}`)
+  assert.ok(md.includes('<u>Under</u>'), `expected underline in: ${md}`)
+  assert.ok(md.includes('~~Strike~~'), `expected del strikethrough in: ${md}`)
+  assert.ok(md.includes('~~Old~~'), `expected s strikethrough in: ${md}`)
+})
+
+test('converts inline style spans from Word/browser clipboard HTML', () => {
+  const html = '<p><span style="font-weight: 700">Heavy</span> <span style="font-style: italic">Slant</span> <span style="text-decoration: underline">Line</span> <span style="text-decoration: line-through">Cross</span></p>'
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('**Heavy**'), `expected styled bold in: ${md}`)
+  assert.ok(md.includes('*Slant*'), `expected styled italic in: ${md}`)
+  assert.ok(md.includes('<u>Line</u>'), `expected styled underline in: ${md}`)
+  assert.ok(md.includes('~~Cross~~'), `expected styled strikethrough in: ${md}`)
+})
+
+test('converts headings and ordered/unordered lists', () => {
+  const html = '<h1>Title</h1><h2>Section</h2><ul><li>First</li><li>Second</li></ul><ol><li>One</li><li>Two</li></ol>'
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('# Title'), `expected h1 in: ${md}`)
+  assert.ok(md.includes('## Section'), `expected h2 in: ${md}`)
+  assert.match(md, /^-\s+First/m, `expected bullet list in: ${md}`)
+  assert.match(md, /^1\.\s+One/m, `expected ordered list in: ${md}`)
+})
+
+test('preserves safe links and strips unsafe link schemes while keeping visible text', () => {
+  const html = [
+    '<p>',
+    '<a href="https://example.com/docs">Docs</a> ',
+    '<a href="mailto:test@example.com">Email</a> ',
+    '<a href="#section-1">Anchor</a> ',
+    '<a href="javascript:alert(1)">EvilJS</a> ',
+    '<a href="data:text/html,<script>alert(1)</script>">EvilData</a> ',
+    '<a href="vbscript:msgbox(1)">EvilVBS</a>',
+    '</p>',
+  ].join('')
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.ok(md.includes('[Docs](https://example.com/docs)'), `expected safe https link in: ${md}`)
+  assert.ok(md.includes('[Email](mailto:test@example.com)'), `expected safe mailto link in: ${md}`)
+  assert.ok(md.includes('[Anchor](#section-1)'), `expected safe anchor link in: ${md}`)
+  assert.ok(md.includes('EvilJS') && !md.includes('javascript:'), `must strip javascript: scheme in: ${md}`)
+  assert.ok(md.includes('EvilData') && !md.includes('data:text/html'), `must strip data: scheme in: ${md}`)
+  assert.ok(md.includes('EvilVBS') && !md.includes('vbscript:'), `must strip vbscript: scheme in: ${md}`)
+})
+
+test('strips script tags and embedded data: images', () => {
+  const html = '<script>alert("xss")</script><p>Safe text<img src="data:image/png;base64,AAAA" alt="pic"></p>'
+  const md = convertClipboardHtmlToMarkdown(html)
+  assert.equal(md, 'Safe text')
+  assert.ok(!md.includes('alert'))
+  assert.ok(!md.includes('data:image'))
+})
+
+test('falls back to normalized plain text when HTML is empty or yields no content', () => {
+  assert.equal(
+    convertClipboardPayloadToMarkdown({ html: '', plain: 'Line 1\r\nLine 2\rLine 3' }),
+    'Line 1\nLine 2\nLine 3',
+  )
+  assert.equal(
+    convertClipboardPayloadToMarkdown({ html: '<script>evil()</script>', plain: 'Fallback text' }),
+    'Fallback text',
+  )
+  assert.equal(
+    convertClipboardPayloadToMarkdown({ html: '<script>evil()</script>', plain: '' }),
+    '',
+  )
+})
+
+test('invokes custom sanitizer hook before conversion', () => {
+  let called = false
+  const md = convertClipboardHtmlToMarkdown('<p><b>Hi</b></p>', '', {
+    sanitizeHtml: (raw) => {
+      called = true
+      return raw.replace('Hi', 'Sanitized')
+    },
+  })
+  assert.equal(called, true)
+  assert.equal(md, '**Sanitized**')
+})
+
+test('spliceMarkdownPaste separates table blocks and keeps untouched tables byte-identical', () => {
+  const untouched = '<table class="notepad-md-table" data-keep="1"><tbody><tr><td>Keep</td></tr></tbody></table>'
+  const source = `# Intro\n\n${untouched}\n\nMiddle paragraph\n\nEnd`
+  const insertPos = source.indexOf('Middle paragraph') + 'Middle'.length
+  const pastedTable = convertClipboardHtmlToMarkdown('<table><tr><td>New</td></tr></table>')
+
+  const result = spliceMarkdownPaste(source, { start: insertPos, end: insertPos }, pastedTable)
+  assert.equal(result.containsTable, true)
+  assert.ok(result.source.includes(untouched), 'existing table must remain byte-identical')
+  assert.ok(result.source.includes('<td>New</td>'), 'new table must be inserted')
+  assert.ok(result.source.includes('Middle') && result.source.includes('paragraph'), 'surrounding text preserved')
+  assert.equal(findTableRegions(result.source).length, 2, 'should detect both tables')
+})
+
+test('spliceMarkdownPaste splices inline formatted Markdown directly at range', () => {
+  const source = 'Hello world!'
+  const result = spliceMarkdownPaste(source, { start: 6, end: 11 }, '**Markdown**')
+  assert.equal(result.containsTable, false)
+  assert.equal(result.source, 'Hello **Markdown**!')
+  assert.equal(result.caret, 6 + '**Markdown**'.length)
+})
+
+console.log(`\nPASSED ${passed} clipboard paste unit tests.`)

@@ -124,7 +124,12 @@ function MenuItem({
   onSelect: () => void
 }) {
   return (
-    <DropdownMenu.Item className={cn(itemClass, className)} disabled={disabled} onSelect={onSelect}>
+    <DropdownMenu.Item
+      className={cn(itemClass, className)}
+      disabled={disabled}
+      onMouseDown={(event) => event.preventDefault()}
+      onSelect={onSelect}
+    >
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {shortcut && <Shortcut>{shortcut}</Shortcut>}
     </DropdownMenu.Item>
@@ -199,6 +204,7 @@ function MenuTrigger({
         aria-label={label}
         data-testid={testId}
         data-menubar-top={menubarTop}
+        onMouseDown={(event) => event.preventDefault()}
         onPointerEnter={onPointerEnter}
       >
         {label}
