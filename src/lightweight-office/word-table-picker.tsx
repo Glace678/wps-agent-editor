@@ -10,6 +10,7 @@ export interface WordTablePickerProps {
   onInsertTable: (rows: number, cols: number) => boolean
   onOpenCustomDialog: () => void
   onCloseDropdown: () => void
+  onAfterInsert?: () => void
 }
 
 const GRID_ROWS = 8
@@ -74,6 +75,7 @@ export function WordTablePickerMenu({
   onInsertTable,
   onOpenCustomDialog,
   onCloseDropdown,
+  onAfterInsert,
 }: WordTablePickerProps) {
   const [hovered, setHovered] = useState<{ rows: number; cols: number }>({ rows: 0, cols: 0 })
   const texts = TABLE_PICKER_TEXTS[language] ?? TABLE_PICKER_TEXTS.en
@@ -81,7 +83,10 @@ export function WordTablePickerMenu({
   const handleSelect = (r: number, c: number) => {
     // Only close the dropdown when the insert actually succeeded; on failure keep
     // it open so the user can retry.
-    if (onInsertTable(r, c)) onCloseDropdown()
+    if (onInsertTable(r, c)) {
+      onCloseDropdown()
+      onAfterInsert?.()
+    }
   }
 
   const handleOpenDialog = (e: React.MouseEvent) => {
@@ -175,6 +180,46 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
   if (typeof document === 'undefined' || typeof window === 'undefined') return () => {}
 
   const activeRoots = new Map<HTMLElement, Root>()
+  let disposed = false
+  let pendingFocusRafId: number | null = null
+
+  const restoreEditorFocus = () => {
+    if (disposed) return
+    const editor = options.getEditor()
+    if (!editor) return
+    const editorRecord = editor as unknown as {
+      isDestroyed?: boolean
+      commands?: { focus?: () => unknown }
+      view?: { focus?: () => void; isDestroyed?: boolean; dom?: HTMLElement | null }
+    }
+    if (editorRecord.isDestroyed) return
+    if (editorRecord.view?.isDestroyed) return
+    if (editorRecord.view?.dom && !editorRecord.view.dom.isConnected) return
+    try {
+      if (typeof editorRecord.commands?.focus === 'function') {
+        editorRecord.commands.focus()
+      } else {
+        editorRecord.view?.focus?.()
+      }
+    } catch (err) {
+      console.warn('[WordTablePicker] restore focus failed:', err)
+    }
+  }
+
+  const scheduleEditorFocus = () => {
+    if (disposed) return
+    if (typeof requestAnimationFrame === 'function') {
+      if (pendingFocusRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingFocusRafId)
+      }
+      pendingFocusRafId = requestAnimationFrame(() => {
+        pendingFocusRafId = null
+        restoreEditorFocus()
+      })
+    } else {
+      queueMicrotask(restoreEditorFocus)
+    }
+  }
 
   const decorate = (wrapper: HTMLElement) => {
     if (wrapper.dataset.wordTablePickerReady === 'true') return
@@ -223,6 +268,7 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
         onInsertTable={handleInsert}
         onOpenCustomDialog={options.onOpenCustomDialog}
         onCloseDropdown={closeSuperdocDropdown}
+        onAfterInsert={scheduleEditorFocus}
       />,
     )
   }
@@ -253,6 +299,11 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
 
   const disposeObserver = observeDocumentMutations(scan)
   return () => {
+    disposed = true
+    if (pendingFocusRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingFocusRafId)
+      pendingFocusRafId = null
+    }
     disposeObserver()
     const roots = [...activeRoots.values()]
     activeRoots.clear()
