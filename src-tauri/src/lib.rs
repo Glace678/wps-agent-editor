@@ -76,12 +76,12 @@ pub fn run() {
                     state.revoke_window(window.label());
                     // An active quit flow waits for this window's ack that will
                     // now never arrive; release its label slot after cleanup.
-                    if state
+                    let completed_mode = state
                         .window_guard
                         .lock()
-                        .note_window_destroyed(window.label())
-                    {
-                        window.app_handle().exit(0);
+                        .note_window_destroyed(window.label());
+                    if let Some(mode) = completed_mode {
+                        commands::app::finalize_exit(window.app_handle(), &state, mode);
                     }
                 }
             }
@@ -118,6 +118,7 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+                state.window_guard.lock().approve_exit();
                 app.manage(state);
                 updater_smoke::start(app.handle().clone(), spec);
                 return Ok(());
@@ -126,6 +127,7 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+                state.window_guard.lock().approve_exit();
                 app.manage(state);
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
@@ -221,8 +223,24 @@ pub fn run() {
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Office Agentic");
+        .build(tauri::generate_context!())
+        .expect("failed to build Office Agentic")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                let exit_approved = state.window_guard.lock().is_exit_approved();
+                if exit_approved || app.webview_windows().is_empty() {
+                    return;
+                }
+                api.prevent_exit();
+                if let Err(error) = commands::app::request_quit(app, &state) {
+                    log::warn!("Failed to dispatch guarded quit on ExitRequested: {error}");
+                    commands::app::finalize_exit(app, &state, window_guard::ExitMode::Exit);
+                }
+            }
+        });
 }
 
 fn register_initial_file(state: &AppState, window_label: &str) {
