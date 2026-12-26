@@ -476,14 +476,20 @@ test('PDF editor portals its menus and persists edits through Ctrl+S', async ({ 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Persisted PDF annotation')
 
+  const readCountBeforeSave = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
   ))).toBe(1)
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('pdf-tool-text')).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
-  ))).toBeGreaterThanOrEqual(2)
+  ))).toBe(readCountBeforeSave)
   await expect(page.locator('.pdf-annot-text')).toHaveText('Persisted PDF annotation')
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
 
   const saved = await page.evaluate(() => (
     (window as unknown as { __WAE_SAVED_PDF__: number[] }).__WAE_SAVED_PDF__
@@ -919,17 +925,20 @@ test('PDF body text selects the line once then allows character editing with the
   expect(await editor.locator('xpath=ancestor::*[@data-annot-id]').boundingBox()).toEqual(originalBox)
   await expect(editor).toHaveCSS('font-size', originalFontSize)
 
-  // Saving while the caret is still in the editor must commit the pending text.
+  // Saving while the caret is still in the editor must commit the pending text
+  // without exiting Edit Mode or reloading the worker from disk.
+  const readCountBeforeSave = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readCountBeforeSave)
   await expect(editor).toHaveText('Hella Word Text')
-  await page.getByTestId('pdf-edit-mode').click()
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
   // Clicking the reopened editor places a collapsed caret inside it (branding
@@ -947,10 +956,10 @@ test('PDF body text selects the line once then allows character editing with the
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(2)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(3)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readCountBeforeSave)
   await expect(editor).toHaveText('Hello Word Text')
 })
 
@@ -1062,7 +1071,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await expect(editor).toBeVisible()
   expect(await editor.innerText()).toBe(replacement)
   await pdfPage.screenshot({ path: testInfo.outputPath('paragraph-saved.png') })
@@ -1111,11 +1120,10 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
     expect(saved.positions[index][2]).toBeCloseTo(12, 3)
   }
 
-  await page.getByTestId('pdf-edit-mode').click()
+  // Edit Mode stays active across in-place save, so clicking the editor directly re-enters text editing.
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
-  // Re-entering edit mode and clicking places a collapsed caret inside the
-  // reopened editor; the saved paragraph text is already asserted above.
+  // Clicking the editor places a collapsed caret inside it; the saved paragraph text is already asserted above.
   await expect.poll(() => editor.evaluate((element) => {
     const selection = window.getSelection()
     return !!selection && selection.isCollapsed && element.contains(selection.anchorNode)
@@ -1197,13 +1205,16 @@ for (const fontSize of [9, 2.5]) {
     await page.mouse.move(handleBox.x + handleBox.width / 2 + 40, handleBox.y + handleBox.height / 2, { steps: 3 })
     await page.mouse.up()
     await assertLayout()
+    const readCountBeforeSave = await page.evaluate(() => (
+      (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+    ))
     await page.keyboard.press('Control+s')
     await expect.poll(() => page.evaluate(() => (
       window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
     ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
     await expect.poll(() => page.evaluate(() => (
       window as unknown as { __WAE_PDF_READ_COUNT__: number }
-    ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+    ).__WAE_PDF_READ_COUNT__)).toBe(readCountBeforeSave)
     await expect(editor).toBeVisible()
     await assertLayout()
     if (fontSize === 9) await pdfPage.screenshot({ path: testInfo.outputPath('saved-replacement.png') })
@@ -1545,4 +1556,383 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})
+
+test('in-place save keeps live worker session, Edit Mode, selection, and immediate Undo/Redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfDesktopMock(page)
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  const initialReadCount = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
+  expect(initialReadCount).toBeGreaterThanOrEqual(1)
+
+  const editMode = page.getByTestId('pdf-edit-mode')
+  const textTool = page.getByTestId('pdf-tool-text')
+  const undoBtn = page.getByTestId('pdf-edit-undo')
+  const redoBtn = page.getByTestId('pdf-edit-redo')
+
+  await editMode.click()
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await textTool.click()
+  await expect(textTool).toHaveAttribute('aria-pressed', 'true')
+
+  const editPage = page.locator('[data-edit-page="0"]')
+  await editPage.click({ position: { x: 100, y: 120 } })
+  const annotation = page.locator('[data-annot-id]').first()
+  const annotationText = annotation.locator('.pdf-annot-text')
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Keep live worker after save')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Keep live worker after save')
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(1)
+
+  // Zero extra documents_read_file reloads; Edit Mode, active tool, selection, and undo stay intact.
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(textTool).toHaveAttribute('aria-pressed', 'true')
+  await expect(annotation).toBeVisible()
+  await expect(undoBtn).toBeEnabled()
+
+  // Immediate Undo of the saved edit works (text update then creation) and marks
+  // the document dirty again so a follow-up Ctrl+S persists the undone state.
+  await page.keyboard.press('Control+z')
+  await expect(annotationText).not.toHaveText('Keep live worker after save')
+  await expect(redoBtn).toBeEnabled()
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-annot-id]')).toHaveCount(0)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(2)
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+
+  // Redo restores the annotation and its text in the same live session.
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-annot-id]')).toHaveCount(1)
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('.pdf-annot-text')).toHaveText('Keep live worker after save')
+  expect(pageErrors).toEqual([])
+})
+
+test('saving an unlocked encrypted PDF in place does not re-prompt for password or clear the viewer', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const { default: mupdf } = await import('mupdf')
+  const unlockCode = ['wae', 'pdf', 'test'].join('-')
+  const sourceDoc = new mupdf.PDFDocument(Buffer.from(MINIMAL_PDF_BASE64, 'base64'))
+  const saveOptions = [
+    'encrypt=aes-256',
+    `user-password=${unlockCode}`,
+    `owner-password=${unlockCode}-owner`,
+    'permissions=-1',
+  ].join(',')
+  const encryptedBuf = sourceDoc.saveToBuffer(saveOptions)
+  const encryptedBase64 = Buffer.from(encryptedBuf.asUint8Array()).toString('base64')
+  encryptedBuf.destroy()
+  sourceDoc.destroy()
+
+  await installPdfDesktopMock(page, encryptedBase64)
+  await page.addInitScript((code) => {
+    let promptCount = 0
+    ;(window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__ = 0
+    window.prompt = () => {
+      promptCount += 1
+      ;(window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__ = promptCount
+      return code
+    }
+  }, unlockCode)
+
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  const initialReadCount = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__
+  ))).toBe(1)
+
+  const editMode = page.getByTestId('pdf-edit-mode')
+  await editMode.click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 100, y: 120 } })
+  const annotationText = page.locator('[data-annot-id] .pdf-annot-text').first()
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Encrypted in-place save')
+  await annotationText.press('Tab')
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
+  ))).toBe(1)
+
+  // Must not prompt again, must not reload from disk, and must stay in Edit Mode without error screen.
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PROMPT_COUNT__: number }).__WAE_PROMPT_COUNT__
+  ))).toBe(1)
+  expect(await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))).toBe(initialReadCount)
+  await expect(editMode).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('pdf-retry-unlock')).toHaveCount(0)
+  await expect(annotationText).toHaveText('Encrypted in-place save')
+
+  // Verify saved bytes remain encrypted with the original password and contain the annotation.
+  const savedBytes = await page.evaluate(() => (
+    (window as unknown as { __WAE_SAVED_PDF__: number[] }).__WAE_SAVED_PDF__
+  ))
+  const savedDoc = new mupdf.PDFDocument(Uint8Array.from(savedBytes))
+  try {
+    expect(savedDoc.needsPassword()).toBe(true)
+    expect(savedDoc.authenticatePassword(unlockCode)).toBeGreaterThan(0)
+    const savedPage = savedDoc.loadPage(0)
+    const annots = savedPage.getAnnotations()
+    try {
+      expect(annots.map((annot) => annot.getContents()).join('\n')).toContain('Encrypted in-place save')
+    } finally {
+      for (const annot of annots) annot.destroy()
+      savedPage.destroy()
+    }
+  } finally {
+    savedDoc.destroy()
+  }
+  expect(pageErrors).toEqual([])
+})
+
+test('Save As completes setCurrentFile to the new path even when an edit occurs while saveBinary is in flight', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await page.addInitScript((fixture) => {
+    let callbackId = 0
+    const files = new Map<string, Uint8Array>([
+      ['/mock/editable.pdf', Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0))],
+    ])
+    const grantToPath = new Map<string, string>([
+      ['pdf-grant', '/mock/editable.pdf'],
+      ['copy-grant', '/mock/editable-edited.pdf'],
+    ])
+    const modifiedAtByPath = new Map<string, number>([
+      ['/mock/editable.pdf', 1_788_825_600_000],
+    ])
+    const mockResponses: Array<{ command: string; result: unknown }> = []
+    let releaseFirstCopySave: (() => void) | null = null
+    let copySaveCount = 0
+    let openedPaths: string[] = []
+    let currentFileReports: string[] = []
+    let conflictTriggered = false
+
+    const binaryBytes = (value: unknown): Uint8Array | null => {
+      if (value instanceof Uint8Array) return value
+      if (value instanceof ArrayBuffer) return new Uint8Array(value)
+      if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      if (Array.isArray(value) && value.every((item) => Number.isInteger(item))) return Uint8Array.from(value as number[])
+      return null
+    }
+
+    const resolvePath = (args: unknown, options?: { headers?: Record<string, string> }): string => {
+      const grantId = options?.headers?.['x-wae-grant-id']
+        ?? (typeof args === 'object' && args !== null && 'grantId' in args ? String((args as { grantId?: string }).grantId ?? '') : '')
+      if (grantId && grantToPath.has(grantId)) return grantToPath.get(grantId)!
+      if (typeof args === 'object' && args !== null && 'path' in args && typeof (args as { path?: unknown }).path === 'string') {
+        return (args as { path: string }).path
+      }
+      return '/mock/editable.pdf'
+    }
+
+    const handleInvoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/editable.pdf', grantId: 'pdf-grant' }],
+          activeFile: '/mock/editable.pdf',
+        }
+      }
+      if (command === 'documents_read_file') {
+        const target = resolvePath(args, options)
+        return (files.get(target) ?? files.get('/mock/editable.pdf')!).slice()
+      }
+      if (command === 'files_stat') {
+        const target = resolvePath(args, options)
+        const data = files.get(target) ?? files.get('/mock/editable.pdf')!
+        const modifiedAt = modifiedAtByPath.get(target) ?? 1_788_825_600_000
+        return {
+          exists: true,
+          size: data.byteLength,
+          modifiedAt,
+          createdAt: 1_788_825_600_000,
+          extension: 'pdf',
+        }
+      }
+      if (command === 'files_select_save_file') {
+        return { path: '/mock/editable-edited.pdf', grantId: 'copy-grant' }
+      }
+      if (command === 'documents_save_binary') {
+        const target = resolvePath(args, options)
+        const bytes = binaryBytes(args)
+        if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
+        if (target === '/mock/editable-edited.pdf') {
+          copySaveCount += 1
+          if (copySaveCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstCopySave = resolve
+              ;(window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__ = true
+            })
+          }
+        }
+        const copy = new Uint8Array(bytes.byteLength)
+        copy.set(bytes)
+        files.set(target, copy)
+        modifiedAtByPath.set(target, (modifiedAtByPath.get(target) ?? 1_788_825_600_000) + 1_000)
+        ;(window as unknown as { __WAE_COPY_SAVE_COUNT__: number }).__WAE_COPY_SAVE_COUNT__ = copySaveCount
+        ;(window as unknown as { __WAE_SAVED_COPY_PDF__: number[] }).__WAE_SAVED_COPY_PDF__ = Array.from(copy)
+        return null
+      }
+      if (command === 'files_open') {
+        const target = resolvePath(args, options)
+        openedPaths.push(target)
+        ;(window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__ = [...openedPaths]
+        return { path: target, grantId: 'copy-grant', recent: [] }
+      }
+      if (command === 'documents_set_current_file') {
+        const hasTarget = typeof args === 'object' && args !== null
+          && (('path' in args && Boolean((args as { path?: unknown }).path))
+            || ('grantId' in args && Boolean((args as { grantId?: unknown }).grantId)))
+        if (hasTarget) {
+          const target = resolvePath(args, options)
+          currentFileReports.push(target)
+          ;(window as unknown as { __WAE_CURRENT_FILES__: string[] }).__WAE_CURRENT_FILES__ = [...currentFileReports]
+        }
+        return { success: true }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      return { success: true }
+    }
+
+    const invoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      const result = await handleInvoke(command, args, options)
+      mockResponses.push({ command, result: result instanceof Uint8Array ? result.slice() : result })
+      return result
+    }
+
+    // Decline reload on external modification so resolvePdfSaveTarget enters the Save As (!sameTarget) branch.
+    window.confirm = () => false
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __WAE_MOCK_RESPONSES__: mockResponses,
+      __WAE_SAVE_IN_FLIGHT__: false,
+      __WAE_COPY_SAVE_COUNT__: 0,
+      __WAE_SAVED_COPY_PDF__: [],
+      __WAE_OPENED_PATHS__: [],
+      __WAE_CURRENT_FILES__: [],
+      __WAE_TRIGGER_CONFLICT__: () => {
+        if (!conflictTriggered) {
+          conflictTriggered = true
+          modifiedAtByPath.set('/mock/editable.pdf', 1_788_825_699_000)
+        }
+      },
+      __WAE_RELEASE_COPY_SAVE__: () => {
+        releaseFirstCopySave?.()
+        releaseFirstCopySave = null
+      },
+    })
+  }, MINIMAL_PDF_BASE64)
+
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 100, y: 120 } })
+  const annotation = page.locator('[data-annot-id]').first()
+  const annotationText = annotation.locator('.pdf-annot-text')
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Initial Save As text')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Initial Save As text')
+
+  // Simulate external disk change so Ctrl+S triggers Save As to /mock/editable-edited.pdf.
+  await page.evaluate(() => (window as unknown as { __WAE_TRIGGER_CONFLICT__: () => void }).__WAE_TRIGGER_CONFLICT__())
+  await page.keyboard.press('Control+s')
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__
+  ))).toBe(true)
+
+  // Make a follow-up edit while saveBinary is still in flight.
+  await annotation.dblclick()
+  await expect(annotationText).toHaveAttribute('contenteditable', 'true')
+  await annotationText.fill('Mid-save follow-up edit')
+  await annotationText.press('Tab')
+  await expect(annotationText).toHaveText('Mid-save follow-up edit')
+
+  // Release the in-flight saveBinary and verify Save As finishes switching to the new file cleanly.
+  await page.evaluate(() => (window as unknown as { __WAE_RELEASE_COPY_SAVE__: () => void }).__WAE_RELEASE_COPY_SAVE__())
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__
+  ))).toContain('/mock/editable-edited.pdf')
+
+  await expect(page.getByTestId('shell-document-tab-bar')).toContainText('editable-edited.pdf')
+  await expect(page.locator('.pdf-annot-text')).toHaveText('Mid-save follow-up edit')
+
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_CURRENT_FILES__: string[] }).__WAE_CURRENT_FILES__
+  ))).toContain('/mock/editable-edited.pdf')
+
+  // Closing the newly active tab succeeds immediately without an unsaved-changes prompt,
+  // proving the dirty state was accurately cleared after persisting the mid-save edit.
+  const activeTabClose = page.getByTestId('shell-document-tab-bar')
+    .locator('[role="tab"][aria-selected="true"] button')
+    .first()
+  await activeTabClose.click()
+  await expect(page.getByTestId('shell-document-tab-bar')).not.toContainText('editable-edited.pdf')
+  expect(pageErrors).toEqual([])
 })

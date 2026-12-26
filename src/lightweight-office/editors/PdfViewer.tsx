@@ -261,6 +261,7 @@ export function PdfViewer({
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
   const dirtyRef = useRef(false)
+  const savedInSessionRef = useRef(false)
   const queuedEditsRef = useRef(0)
   const editEpochRef = useRef(0)
 
@@ -449,7 +450,7 @@ export function PdfViewer({
     installAnnotations(result.annotations)
     setCanUndoEdit(result.canUndo)
     setCanRedoEdit(result.canRedo)
-    setDirty(result.dirty)
+    setDirty(result.dirty || savedInSessionRef.current)
   }, [installAnnotations, setDirty])
 
   const showOperationError = useCallback((operation: string, cause: unknown) => {
@@ -558,6 +559,7 @@ export function PdfViewer({
       mutationQueueRef.current = Promise.resolve()
       baselineRef.current = null
       dirtyRef.current = false
+      savedInSessionRef.current = false
       queuedEditsRef.current = 0
       editEpochRef.current++
       previousDisplayWidthRef.current = 0
@@ -1594,10 +1596,11 @@ export function PdfViewer({
     }
   }, [filePath])
   const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
+  const onInPlaceSave = useCallback(() => { savedInSessionRef.current = true }, [])
   const { saving, saveInlineText } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
     mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
-    preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
+    preserveViewForReload, requestReload, onInPlaceSave, onSaveSuccess, onRegisterSave,
   })
 
   usePdfBridgeAdapter({
