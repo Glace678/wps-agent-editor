@@ -52,6 +52,7 @@ function disposeCurrent(): void {
   renderedPixelsSinceTrim = 0
   renderCountSinceTrim = 0
   if (!current) return
+  current.password = undefined
   for (const font of current.fonts.values()) destroyObject(font)
   destroyObject(current.document)
   current = null
@@ -143,8 +144,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       return { result: { authenticated: false } }
     }
     // MuPDF's needsPassword() remains true for an encrypted file after a
-    // successful unlock. Retain that authorization only on this document.
+    // successful unlock. Retain that authorization (and password in worker RAM
+    // only, for scratch-copy font subsetting on save) on this document alone.
     state.authenticated = true
+    const pwd = request.password
+    state.password = pwd
     const document = openResult(state)
     return { result: { authenticated: true, document }, transfer: mutationTransfer(document) }
   }

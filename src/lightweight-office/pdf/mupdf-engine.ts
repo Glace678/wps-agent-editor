@@ -8,6 +8,8 @@ export interface OpenDocumentState {
   document: InstanceType<typeof mupdf.PDFDocument>
   encrypted: boolean
   authenticated: boolean
+  /** Retained strictly in worker RAM for scratch-copy font subsetting on save; cleared on dispose. */
+  password?: string
   journalEnabled: boolean
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
   fontDescriptors: Map<string, PdfFontDescriptor>
