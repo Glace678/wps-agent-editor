@@ -59,19 +59,59 @@ pub(super) async fn run_directed_agent_task(
             }),
         },
     )
-    .await?;
+    .await;
 
-    if context.cancellation.is_cancelled() {
-        return Err(provider::cancelled_error());
-    }
-
-    let (results, complete_content) =
-        finalize_directed_run_summary(&selected, &root.id, root_result, &counters)?;
-
-    let mut complete = AgentCollaborationEvent::new(run_id, "run-complete");
-    complete.content = Some(complete_content);
-    runtime.emit_event(window, &complete)?;
+    let (results, terminal_event) = finalize_directed_run(
+        run_id,
+        &selected,
+        &root.id,
+        root_result,
+        &counters,
+        context.cancellation.is_cancelled(),
+    )?;
+    runtime.emit_event(window, &terminal_event)?;
     Ok(results)
+}
+
+/// Settles the director's outcome against the shared cancellation token:
+/// normal completion emits `run-complete`, cancellation (whether reported by
+/// `root_result` or observed on the token) preserves completed peer results in
+/// `run-cancelled`, and non-cancelled director errors still propagate.
+pub(super) fn finalize_directed_run(
+    run_id: &str,
+    selected: &[AgentConfig],
+    root_id: &str,
+    root_result: AppResult<AgentTaskResult>,
+    counters: &Mutex<DelegationCounters>,
+    is_cancelled: bool,
+) -> AppResult<(Vec<AgentTaskResult>, AgentCollaborationEvent)> {
+    match root_result {
+        Ok(result) => {
+            let (results, content) =
+                finalize_directed_run_summary(selected, root_id, result, counters)?;
+            let event_type = if is_cancelled {
+                "run-cancelled"
+            } else {
+                "run-complete"
+            };
+            let mut event = AgentCollaborationEvent::new(run_id, event_type);
+            event.content = Some(content);
+            Ok((results, event))
+        }
+        Err(error) if error.code == codes::CANCELLED || is_cancelled => {
+            let (results, content) = collect_directed_run_summary(
+                selected,
+                root_id,
+                None,
+                counters,
+                Some(error.message),
+            )?;
+            let mut event = AgentCollaborationEvent::new(run_id, "run-cancelled");
+            event.content = Some(content);
+            Ok((results, event))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Partitions directed collaboration peers into completed `results`, recorded
@@ -83,12 +123,27 @@ pub(super) fn finalize_directed_run_summary(
     root_result: AgentTaskResult,
     counters: &Mutex<DelegationCounters>,
 ) -> AppResult<(Vec<AgentTaskResult>, String)> {
-    let (recorded, failures) = {
+    collect_directed_run_summary(selected, root_id, Some(root_result), counters, None)
+}
+
+fn collect_directed_run_summary(
+    selected: &[AgentConfig],
+    root_id: &str,
+    root_result: Option<AgentTaskResult>,
+    counters: &Mutex<DelegationCounters>,
+    root_failure: Option<String>,
+) -> AppResult<(Vec<AgentTaskResult>, String)> {
+    let (recorded, mut failures) = {
         let counters = counters.lock();
         (counters.results.clone(), counters.failures.clone())
     };
+    if let Some(message) = root_failure {
+        failures.push((root_id.to_owned(), message));
+    }
     let mut results = Vec::with_capacity(selected.len());
-    results.push(root_result);
+    if let Some(root_result) = root_result {
+        results.push(root_result);
+    }
     for agent in selected.iter().filter(|agent| agent.id != root_id) {
         if let Some(invocations) = recorded.get(&agent.id) {
             // One returned record per invocation; duplicate agent ids are
