@@ -1,15 +1,27 @@
 
 import type { PdfAnnotationRecord, PdfFontDescriptor } from './mupdf-protocol'
+import { PdfFontLruCache } from './worker/font-cache'
 
 type MuPdfApi = typeof import('mupdf').default
+
+export type CachedMuPdfFont = InstanceType<typeof mupdf.Font>
 
 export interface OpenDocumentState {
   documentId: string
   document: InstanceType<typeof mupdf.PDFDocument>
   encrypted: boolean
   authenticated: boolean
+  /** Retained strictly in worker RAM for scratch-copy font subsetting on save; cleared on dispose. */
+  password?: string
   journalEnabled: boolean
-  fonts: Map<string, InstanceType<typeof mupdf.Font>>
+  /**
+   * Journal position corresponding to the last saved state, or `null` when
+   * edits exist prior to a mid-session checkpoint or diverged undo branch so `dirty` remains `true`.
+   */
+  savedJournalPosition?: number | null
+  maxJournalSteps?: number
+  saveCheckpointJournalSteps?: number
+  fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
@@ -100,7 +112,7 @@ export function initializeMuPdf(): Promise<void> {
   return mupdfReady
 }
 
-export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike>): ArrayBuffer {
+export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike> | Uint8ClampedArray<ArrayBufferLike>): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer

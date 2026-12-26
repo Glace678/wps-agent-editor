@@ -9,7 +9,7 @@ import { EXCEL_FONT_SIZE_LABEL_RE } from '../utils/excel-picker-labels'
 import { EXCEL_FONT_SIZE_MAX, EXCEL_FONT_SIZE_MIN, getExcelPickerCopyForPicker } from '../utils/excel-picker-copy'
 import { getExcelToolbarPickerKindForPicker } from '../utils/excel-picker-kind'
 import { collectSystemFontDisplayNames, fitExcelToolbarPickerWidth, orderExcelFontPickerOptions } from '../utils/excel-picker-width'
-import { getExcelCellFromSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
+import { getExcelSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
 import { CHINESE_FONT_SIZES, EXCEL_NUMERIC_FONT_SIZES, parseChineseOrNumericFontSize } from '../utils/chinese-font-sizes'
 
 function normalizeExcelPickerSearchText(value: string) {
@@ -55,14 +55,17 @@ export function useExcelFontPickers({
       value: string | number,
       selection: NonNullable<ReturnType<WorkbookInstance['getSelection']>>,
     ) => {
+      const sheetData = getExcelSheet(api)?.data
       const calls: Parameters<WorkbookInstance['batchCallApis']>[0] = [{
         name: 'setCellFormatByRange',
         args: [attribute, value, selection],
       }]
       for (const range of selection) {
         for (let row = range.row[0]; row <= range.row[1]; row += 1) {
+          const rowData = sheetData?.[row]
+          if (!rowData) continue
           for (let column = range.column[0]; column <= range.column[1]; column += 1) {
-            const ct = getExcelCellFromSheet(api, row, column)?.ct
+            const ct = rowData[column]?.ct
             if (ct?.t !== 'inlineStr' || !Array.isArray(ct.s)) continue
             calls.push({
               name: 'setCellFormat',
