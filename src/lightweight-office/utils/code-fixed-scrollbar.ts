@@ -27,10 +27,8 @@ export function installFixedVerticalScrollbar(
 
   const getMetrics = () => {
     const trackHeight = track.clientHeight
-    const scale = editorRoot.offsetHeight > 0
-      ? editorRoot.getBoundingClientRect().height / editorRoot.offsetHeight
-      : Number(host.dataset.codeZoom) || 1
-    const thumbHeight = Math.min(trackHeight, CODE_SCROLLBAR_THUMB_HEIGHT / Math.max(scale, 0.01))
+    const scale = 1
+    const thumbHeight = Math.min(trackHeight, CODE_SCROLLBAR_THUMB_HEIGHT / scale)
     const maxScrollTop = Math.max(0, editor.getScrollHeight() - editor.getLayoutInfo().height)
     return {
       maxScrollTop,
