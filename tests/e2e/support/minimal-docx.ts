@@ -285,3 +285,111 @@ export async function createOutlineNavigationDocx(pageCount = 20): Promise<Uint8
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+/**
+ * Creates a 22-page multi-section A4 DOCX fixture:
+ * - Section 1: 8 portrait A4 pages (pages 1-8, 210mm x 297mm)
+ * - Section 2: 6 landscape A4 pages (pages 9-14, 297mm x 210mm) with full-width
+ *   tables spanning near the right edge to verify zero horizontal clipping
+ * - Section 3: 8 portrait A4 pages (pages 15-22, 210mm x 297mm)
+ */
+export async function createMultiSectionA4Docx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  const portraitSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const landscapeSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const makePortraitPages = (startPage: number, count: number, endWithSectionBreak: boolean) => {
+    return Array.from({ length: count }, (_, idx) => {
+      const pageNum = startPage + idx
+      const isLast = idx === count - 1
+      const pPr = isLast && endWithSectionBreak ? `<w:pPr>${portraitSectPr}</w:pPr>` : ''
+      const pageBreak = !isLast ? '<w:r><w:br w:type="page"/></w:r>' : ''
+      return `
+        <w:p>
+          ${pPr}
+          <w:r><w:t>Portrait A4 page ${pageNum} marker</w:t></w:r>
+          ${pageBreak}
+        </w:p>`
+    }).join('')
+  }
+
+  // Landscape A4 content width = 16838 - 2*1134 = 14570 twips (~971px).
+  // A 3-column table spanning 14000 twips puts the right cell past portrait A4 width (11906 twips).
+  const makeLandscapePages = (startPage: number, count: number) => {
+    return Array.from({ length: count }, (_, idx) => {
+      const pageNum = startPage + idx
+      const isLast = idx === count - 1
+      const pPr = isLast ? `<w:pPr>${landscapeSectPr}</w:pPr>` : ''
+      const pageBreak = !isLast ? '<w:r><w:br w:type="page"/></w:r>' : ''
+      const wideTable = `
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="14000" w:type="dxa"/>
+            <w:tblBorders>
+              <w:top w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:left w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:bottom w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:right w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:insideH w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:insideV w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+            </w:tblBorders>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="4500"/>
+            <w:gridCol w:w="5000"/>
+            <w:gridCol w:w="4500"/>
+          </w:tblGrid>
+          <w:tr>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Landscape A4 page ${pageNum} left</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Landscape center column ${pageNum}</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>RIGHT-EDGE-${pageNum}</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>`
+      return `${wideTable}<w:p>${pPr}${pageBreak}</w:p>`
+    }).join('')
+  }
+
+  const bodyXml = makePortraitPages(1, 8, true)
+    + makeLandscapePages(9, 6)
+    + makePortraitPages(15, 8, false)
+    + portraitSectPr
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyXml}</w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
