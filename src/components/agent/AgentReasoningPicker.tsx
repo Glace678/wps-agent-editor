@@ -67,7 +67,7 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   }, [model, providerId])
 
   useEffect(() => {
-    if (!profile || profile.mode === 'unsupported') return
+    if (!profile) return
     const normalized = normalizeReasoningForProfile(profile, configuredSelection)
     if (reasoningSelectionsEqual(normalized, configuredSelection)) return
     void onSelect(normalized).catch((selectionError) => {

@@ -46,6 +46,10 @@ export interface ChatMessage {
   /** Display-only history, never grants access to an old file. */
   attachmentPreviews?: Array<Pick<AgentAttachment, 'name' | 'path'>>
   cacheUsage?: AgentCacheUsage
+  /** Provider ID that produced this assistant turn (used to scope session cache metrics). */
+  providerId?: string
+  /** Model ID that produced this assistant turn (used to scope session cache metrics). */
+  model?: string
   /** Renderer-only correlation key while an assistant response is streaming. */
   streamingRunId?: string
   /** Owning run of this transient invocation; never persisted. */
