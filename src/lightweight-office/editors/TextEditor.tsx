@@ -1553,7 +1553,7 @@ export function TextEditor({
         onSaveAll={() => void userSave(saveAllDocuments)}
         onPageSetup={() => setPageSetupOpen(true)}
         onPrint={printDocument}
-        onClose={closeDocument}
+        onClose={onShellCloseTab ?? closeDocument}
         onCloseWindow={closeWindow}
         onExit={exitApplication}
         onUndo={undo}
