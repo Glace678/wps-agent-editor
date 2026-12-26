@@ -155,6 +155,292 @@ export function applyMergesToCelldata(
   }
 }
 
+export interface RawAutoFilterColumn {
+  colId: number
+  values: string[]
+  includeBlank: boolean
+}
+
+export interface PendingAutoFilterPatch {
+  ref: string
+  columns: RawAutoFilterColumn[]
+}
+
+interface FortuneFilterEntry {
+  caljs?: Record<string, unknown>
+  rowhidden?: Record<string, number>
+  optionstate?: boolean
+  str?: number
+  edr?: number
+  cindex?: number
+  stc?: number
+  edc?: number
+}
+
+const XML_ENTITY_RE = /&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g
+// Strip XML 1.0 illegal control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F)
+// eslint-disable-next-line no-control-regex
+const XML_INVALID_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g
+
+function decodeXmlEntities(text: string): string {
+  if (!text.includes('&')) return text
+  return text.replace(XML_ENTITY_RE, (full, hex?: string, dec?: string, named?: string) => {
+    if (hex) {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full
+    }
+    if (dec) {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full
+    }
+    switch (named) {
+      case 'amp': return '&'
+      case 'lt': return '<'
+      case 'gt': return '>'
+      case 'quot': return '"'
+      case 'apos': return '\''
+      default: return full
+    }
+  })
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(XML_INVALID_CTRL_RE, '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;')
+    .replace(/\t/g, '&#9;')
+}
+
+function parseXmlAttributes(attrText: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(attrText)) !== null) {
+    attrs[match[1]] = decodeXmlEntities(match[2] ?? match[3] ?? '')
+  }
+  return attrs
+}
+
+function parseXmlBool(value: string | undefined): boolean {
+  return value === '1' || value === 'true'
+}
+
+function normalizeWorkbookRelTarget(target: string): string {
+  const cleaned = target.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '')
+  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
+}
+
+/** Parse `<autoFilter><filterColumn>` value lists from a worksheet XML string. */
+export function parseAutoFilterColumnsFromSheetXml(xml: string): RawAutoFilterColumn[] {
+  const autoFilterRe = /<(?:[A-Za-z_][\w.-]*:)?autoFilter\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?autoFilter>)/i
+  const autoFilterMatch = autoFilterRe.exec(xml)
+  const autoFilterBody = autoFilterMatch?.[2]
+  if (!autoFilterBody) return []
+
+  const columns: RawAutoFilterColumn[] = []
+  const filterColRe = /<(?:[A-Za-z_][\w.-]*:)?filterColumn\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?filterColumn>)/gi
+  let colMatch: RegExpExecArray | null
+  while ((colMatch = filterColRe.exec(autoFilterBody)) !== null) {
+    const colAttrs = parseXmlAttributes(colMatch[1] ?? '')
+    const rawColId = colAttrs.colId
+    if (rawColId === undefined || rawColId === '') continue
+    const colId = Number(rawColId)
+    if (!Number.isInteger(colId) || colId < 0 || colId > EXCEL_MAX_COLUMN) continue
+
+    const colBody = colMatch[2]
+    if (!colBody) continue
+
+    // Only parse value-list `<filters>`; unsupported `<customFilters>`,
+    // `<dynamicFilter>`, `<colorFilter>`, `<top10>`, `<iconFilter>` are skipped gracefully.
+    const filtersMatch = /<(?:[A-Za-z_][\w.-]*:)?filters\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?filters>)/i.exec(colBody)
+    if (!filtersMatch) continue
+
+    const filtersAttrs = parseXmlAttributes(filtersMatch[1] ?? '')
+    const includeBlank = parseXmlBool(filtersAttrs.blank)
+    const filtersBody = filtersMatch[2] ?? ''
+
+    const values: string[] = []
+    const seen = new Set<string>()
+    const filterItemRe = /<(?:[A-Za-z_][\w.-]*:)?filter\b([^>]*?)\/?>/gi
+    let itemMatch: RegExpExecArray | null
+    while ((itemMatch = filterItemRe.exec(filtersBody)) !== null) {
+      const itemAttrs = parseXmlAttributes(itemMatch[1] ?? '')
+      if (itemAttrs.val === undefined) continue
+      if (!seen.has(itemAttrs.val)) {
+        seen.add(itemAttrs.val)
+        values.push(itemAttrs.val)
+      }
+    }
+
+    if (values.length > 0 || includeBlank) {
+      columns.push({ colId, values, includeBlank })
+    }
+  }
+  return columns
+}
+
+/** Extract OOXML `<autoFilter><filterColumn>` value lists per worksheet index from an XLSX buffer. */
+export async function extractRawWorksheetAutoFilters(
+  buffer: ArrayBuffer,
+): Promise<Map<number, RawAutoFilterColumn[]> | undefined> {
+  try {
+    const { default: JSZip } = await import('jszip')
+    const zip = await JSZip.loadAsync(buffer)
+
+    const sheetPaths: string[] = []
+    const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+    if (workbookXml && relsXml) {
+      const relTargets = new Map<string, string>()
+      const relRe = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*?)\/?>/gi
+      let relMatch: RegExpExecArray | null
+      while ((relMatch = relRe.exec(relsXml)) !== null) {
+        const attrs = parseXmlAttributes(relMatch[1] ?? '')
+        if (attrs.Id && attrs.Target) {
+          relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
+        }
+      }
+      const sheetRe = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
+      let sheetMatch: RegExpExecArray | null
+      while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
+        const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
+        const relId = attrs['r:id'] ?? attrs.id
+        const target = relId ? relTargets.get(relId) : undefined
+        sheetPaths.push(target ?? '')
+      }
+    }
+
+    const result = new Map<number, RawAutoFilterColumn[]>()
+    for (let index = 0; index < sheetPaths.length; index += 1) {
+      try {
+        const primaryPath = sheetPaths[index]
+        const file = (primaryPath ? zip.file(primaryPath) : null)
+          ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+        if (!file) continue
+        const xml = await file.async('string')
+        if (!xml.includes('filterColumn')) continue
+        const columns = parseAutoFilterColumnsFromSheetXml(xml)
+        if (columns.length > 0) {
+          result.set(index, columns)
+        }
+      } catch {
+        // Swallow per-sheet parse failures so workbook opening never crashes.
+      }
+    }
+    return result.size > 0 ? result : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function getCellFilterString(cell: NonNullable<Sheet['celldata']>[number]['v'] | undefined): string | null {
+  if (!cell) return null
+  if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)) {
+    const joined = cell.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
+    return joined === '' ? null : joined
+  }
+  if (cell.m !== undefined && cell.m !== null && String(cell.m) !== '') {
+    return String(cell.m)
+  }
+  if (cell.v !== undefined && cell.v !== null && String(cell.v) !== '') {
+    return String(cell.v)
+  }
+  return null
+}
+
+function cellMatchesFilterValues(
+  cell: NonNullable<Sheet['celldata']>[number]['v'] | undefined,
+  allowedValues: Set<string>,
+  includeBlank: boolean,
+): boolean {
+  const display = getCellFilterString(cell)
+  if (display === null) return includeBlank
+  if (allowedValues.has(display)) return true
+  if (cell?.v !== undefined && cell?.v !== null && allowedValues.has(String(cell.v))) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Populate Fortune Sheet's `sheet.filter` structure (and ensure filtered rows are
+ * marked in `rowhidden`) from parsed OOXML `<filterColumn>` value lists.
+ */
+export function collectFortuneAutoFilterCriteria(
+  filterSelect: Sheet['filter_select'],
+  rawColumns: RawAutoFilterColumn[] | undefined,
+  celldata: NonNullable<Sheet['celldata']>,
+  rowhidden: Record<string, number>,
+): Sheet['filter'] {
+  if (!filterSelect || !rawColumns || rawColumns.length === 0) return undefined
+  if (
+    !Array.isArray(filterSelect.row) || filterSelect.row.length < 2
+    || !Array.isArray(filterSelect.column) || filterSelect.column.length < 2
+  ) {
+    return undefined
+  }
+  const str = Math.min(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const edr = Math.max(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const stc = Math.min(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  const edc = Math.max(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  if (!validCellCoord(str, stc) || !validCellCoord(edr, edc)) return undefined
+
+  const targetCols = new Set<number>()
+  for (const col of rawColumns) {
+    const cindex = stc + col.colId
+    if (cindex >= stc && cindex <= edc && validCellCoord(str, cindex)) {
+      targetCols.add(cindex)
+    }
+  }
+  if (targetCols.size === 0) return undefined
+
+  const cellByCoord = new Map<string, NonNullable<Sheet['celldata']>[number]['v']>()
+  for (const entry of celldata) {
+    if (entry.r > str && entry.r <= edr && targetCols.has(entry.c)) {
+      cellByCoord.set(`${entry.r}_${entry.c}`, entry.v)
+    }
+  }
+
+  const filter: Record<string, FortuneFilterEntry> = {}
+  for (const col of rawColumns) {
+    const cindex = stc + col.colId
+    if (cindex < stc || cindex > edc || !validCellCoord(str, cindex)) continue
+    const allowedValues = new Set(col.values)
+    const colRowHidden: Record<string, number> = {}
+    for (let r = str + 1; r <= edr; r += 1) {
+      const cell = cellByCoord.get(`${r}_${cindex}`)
+      if (!cellMatchesFilterValues(cell, allowedValues, col.includeBlank)) {
+        colRowHidden[String(r)] = 0
+        if (rowhidden[String(r)] == null) {
+          rowhidden[String(r)] = 0
+        }
+      }
+    }
+    filter[String(col.colId)] = {
+      caljs: {},
+      rowhidden: colRowHidden,
+      optionstate: true,
+      str,
+      edr,
+      cindex,
+      stc,
+      edc,
+    }
+  }
+
+  return Object.keys(filter).length > 0 ? filter : undefined
+}
+
 /** Import ExcelJS worksheet.autoFilter into Fortune Sheet filter_select. */
 export function collectFortuneAutoFilter(
   worksheet: ExcelJS.Worksheet,
@@ -243,9 +529,22 @@ export function collectFortuneFrozen(worksheet: ExcelJS.Worksheet): Sheet['froze
 }
 
 export function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
+  const filterHiddenRows = new Set<string>()
+  if (sheet.filter && typeof sheet.filter === 'object') {
+    for (const rawEntry of Object.values(sheet.filter)) {
+      const entry = rawEntry as FortuneFilterEntry | null | undefined
+      if (!entry || typeof entry !== 'object' || entry.optionstate === false) continue
+      if (entry.rowhidden && typeof entry.rowhidden === 'object') {
+        for (const [rowKey, flag] of Object.entries(entry.rowhidden)) {
+          if (flag != null) filterHiddenRows.add(rowKey)
+        }
+      }
+    }
+  }
   const rowLimits = new Set([
     ...Object.keys(sheet.config?.rowlen ?? {}),
     ...Object.keys(sheet.config?.rowhidden ?? {}),
+    ...filterHiddenRows,
   ])
   for (const key of rowLimits) {
     const index = Number(key)
@@ -255,7 +554,7 @@ export function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): v
     if (pixels !== undefined && Number.isFinite(pixels) && pixels > 0) {
       row.height = pixels / POINT_TO_PIXEL
     }
-    if (sheet.config?.rowhidden?.[key] != null) {
+    if (sheet.config?.rowhidden?.[key] != null || filterHiddenRows.has(key)) {
       row.hidden = true
       // ExcelJS omits bare empty rows from sheet XML unless at least one cell slot exists.
       if (!row.hasValues && row.height === undefined) row.getCell(1)
@@ -301,4 +600,183 @@ export function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): v
     && validCellCoord(row_focus, 0) && row_focus < EXCEL_MAX_ROW
     ? row_focus + 1 : 0
   if (xSplit || ySplit) worksheet.views = [{ state: 'frozen', xSplit, ySplit }]
+}
+
+/**
+ * Derive OOXML `<filterColumn>` value lists from Fortune Sheet's `sheet.filter`
+ * and `sheet.filter_select` so exported workbooks preserve active column criteria.
+ */
+export function collectExportAutoFilterColumns(
+  sheet: Sheet,
+  cells: NonNullable<Sheet['celldata']>,
+): PendingAutoFilterPatch | undefined {
+  const filterMap = sheet.filter
+  const filterSelect = sheet.filter_select
+  if (!filterMap || typeof filterMap !== 'object' || !filterSelect) return undefined
+  if (
+    !Array.isArray(filterSelect.row) || filterSelect.row.length < 2
+    || !Array.isArray(filterSelect.column) || filterSelect.column.length < 2
+  ) {
+    return undefined
+  }
+  const str = Math.min(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const edr = Math.max(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const stc = Math.min(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  const edc = Math.max(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  if (!validCellCoord(str, stc) || !validCellCoord(edr, edc)) return undefined
+
+  const activeEntries: Array<{
+    colId: number
+    cindex: number
+    hiddenRows: Set<number>
+  }> = []
+  const seenColIds = new Set<number>()
+
+  for (const [key, rawEntry] of Object.entries(filterMap)) {
+    const entry = rawEntry as FortuneFilterEntry | null | undefined
+    if (!entry || typeof entry !== 'object') continue
+    if (entry.optionstate === false) continue
+
+    const hiddenRows = new Set<number>()
+    if (entry.rowhidden && typeof entry.rowhidden === 'object') {
+      for (const [rowKey, flag] of Object.entries(entry.rowhidden)) {
+        if (flag == null) continue
+        const rowNum = Number(rowKey)
+        if (Number.isInteger(rowNum) && rowNum > str && rowNum <= edr) {
+          hiddenRows.add(rowNum)
+        }
+      }
+    }
+    if (entry.optionstate === undefined && hiddenRows.size === 0) continue
+
+    let colId: number | undefined
+    if (typeof entry.cindex === 'number' && Number.isInteger(entry.cindex)) {
+      const derived = entry.cindex - stc
+      if (derived >= 0 && stc + derived <= edc) colId = derived
+    }
+    if (colId === undefined) {
+      const parsedKey = Number(key)
+      if (Number.isInteger(parsedKey) && parsedKey >= 0 && stc + parsedKey <= edc) {
+        colId = parsedKey
+      }
+    }
+    if (colId === undefined || seenColIds.has(colId)) continue
+    seenColIds.add(colId)
+    activeEntries.push({ colId, cindex: stc + colId, hiddenRows })
+  }
+
+  if (activeEntries.length === 0) return undefined
+
+  const targetCols = new Set(activeEntries.map((item) => item.cindex))
+  const cellByCoord = new Map<string, NonNullable<Sheet['celldata']>[number]['v']>()
+  for (const cell of cells) {
+    if (cell.r > str && cell.r <= edr && targetCols.has(cell.c)) {
+      cellByCoord.set(`${cell.r}_${cell.c}`, cell.v)
+    }
+  }
+
+  const columns: RawAutoFilterColumn[] = []
+  for (const active of activeEntries) {
+    const otherHidden = new Set<number>()
+    for (const other of activeEntries) {
+      if (other.colId === active.colId) continue
+      for (const r of other.hiddenRows) otherHidden.add(r)
+    }
+
+    const collectVisible = (respectOtherColumns: boolean): { values: string[]; includeBlank: boolean } => {
+      const values: string[] = []
+      const seenValues = new Set<string>()
+      let includeBlank = false
+      for (let r = str + 1; r <= edr; r += 1) {
+        if (active.hiddenRows.has(r)) continue
+        if (respectOtherColumns && otherHidden.has(r)) continue
+        const strVal = getCellFilterString(cellByCoord.get(`${r}_${active.cindex}`))
+        if (strVal === null) {
+          includeBlank = true
+        } else if (!seenValues.has(strVal)) {
+          seenValues.add(strVal)
+          values.push(strVal)
+        }
+      }
+      return { values, includeBlank }
+    }
+
+    let collected = collectVisible(true)
+    if (collected.values.length === 0 && !collected.includeBlank && otherHidden.size > 0) {
+      collected = collectVisible(false)
+    }
+    columns.push({
+      colId: active.colId,
+      values: collected.values,
+      includeBlank: collected.includeBlank,
+    })
+  }
+
+  columns.sort((a, b) => a.colId - b.colId)
+  const ref = `${indexToColumnLetters(stc)}${str + 1}:${indexToColumnLetters(edc)}${edr + 1}`
+  return { ref, columns }
+}
+
+function serializeFilterColumnsXml(columns: RawAutoFilterColumn[]): string {
+  return columns
+    .map((col) => {
+      const blankAttr = col.includeBlank ? ' blank="1"' : ''
+      if (col.values.length === 0) {
+        return `<filterColumn colId="${col.colId}"><filters${blankAttr}/></filterColumn>`
+      }
+      const items = col.values
+        .map((val) => `<filter val="${escapeXmlAttr(val)}"/>`)
+        .join('')
+      return `<filterColumn colId="${col.colId}"><filters${blankAttr}>${items}</filters></filterColumn>`
+    })
+    .join('')
+}
+
+/**
+ * ExcelJS writes `<autoFilter ref="..."/>` as a leaf node without `<filterColumn>`
+ * children. Patch those elements when active column criteria exist so exported
+ * workbooks preserve value filters in valid OOXML.
+ */
+export async function patchAutoFilterColumnsInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  pendingBySheetIndex: Map<number, PendingAutoFilterPatch>,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  if (pendingBySheetIndex.size === 0) return buffer
+
+  const pendingBySheetPath = new Map<string, PendingAutoFilterPatch>()
+  workbook.worksheets.forEach((worksheet, index) => {
+    const patch = pendingBySheetIndex.get(index)
+    if (patch && patch.columns.length > 0) {
+      pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, patch)
+    }
+  })
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(buffer)
+  let modified = false
+
+  for (const [sheetPath, patch] of pendingBySheetPath) {
+    const file = zip.file(sheetPath)
+    if (!file) continue
+    const xml = await file.async('string')
+    const escapedRef = escapeXmlAttr(patch.ref)
+    const emptyTag = `<autoFilter ref="${escapedRef}"/>`
+    const fullTag = `<autoFilter ref="${escapedRef}">${serializeFilterColumnsXml(patch.columns)}</autoFilter>`
+    let nextXml = xml
+    if (xml.includes(emptyTag)) {
+      nextXml = xml.replace(emptyTag, fullTag)
+    } else {
+      const replaced = xml.replace(/<autoFilter\b[^>]*\/>/, fullTag)
+      if (replaced !== xml) nextXml = replaced
+    }
+    if (nextXml !== xml) {
+      zip.file(sheetPath, nextXml)
+      modified = true
+    }
+  }
+
+  if (!modified) return buffer
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }
