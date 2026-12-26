@@ -1297,3 +1297,129 @@ fn reasoning_dialects_emit_protocol_valid_payloads() {
     assert_eq!(anth_xhigh["thinking"], json!({ "type": "adaptive" }));
     assert_eq!(anth_xhigh["output_config"], json!({ "effort": "max" }));
 }
+
+fn count_anthropic_cache_control_blocks(body: &Value) -> usize {
+    let system_count = body
+        .get("system")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count()
+        })
+        .unwrap_or(0);
+    let message_count = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|block| block.get("cache_control").is_some())
+                .count()
+        })
+        .unwrap_or(0);
+    system_count + message_count
+}
+
+#[test]
+fn anthropic_body_preserves_system_prefix_block_and_breakpoint_when_synthesis_added() {
+    let static_system = "Static document protocol and agent instructions. ".repeat(110);
+    let synthesis_directive =
+        "This is a synthesis pass. Return prose only and do not emit any tool block.";
+
+    let work_messages = vec![
+        ProviderMessage::new("system", static_system.clone()),
+        ProviderMessage::new("user", "draft section 1"),
+        ProviderMessage::new("assistant", "done"),
+        ProviderMessage::new("user", "review"),
+    ];
+    let synthesis_messages = vec![
+        ProviderMessage::new("system", static_system),
+        ProviderMessage::new("system", synthesis_directive),
+        ProviderMessage::new("user", "synthesize contributions"),
+    ];
+
+    let work_body = anthropic_request_body("claude-sonnet-4-6", &None, &work_messages);
+    let synthesis_body = anthropic_request_body("claude-sonnet-4-6", &None, &synthesis_messages);
+
+    let work_system = work_body["system"].as_array().unwrap();
+    let synthesis_system = synthesis_body["system"].as_array().unwrap();
+    assert_eq!(work_system.len(), 1);
+    assert_eq!(synthesis_system.len(), 2);
+    assert_eq!(work_system[0], synthesis_system[0]);
+    assert_eq!(synthesis_system[0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(synthesis_system[1]["text"], synthesis_directive);
+    assert!(synthesis_system[1].get("cache_control").is_none());
+    assert!(count_anthropic_cache_control_blocks(&work_body) <= ANTHROPIC_CACHE_BREAKPOINT_CAP);
+    assert!(
+        count_anthropic_cache_control_blocks(&synthesis_body) <= ANTHROPIC_CACHE_BREAKPOINT_CAP
+    );
+}
+
+#[test]
+fn anthropic_body_places_single_breakpoint_at_cumulative_static_prefix_boundary() {
+    let doc_protocol = "Document protocol rule. ".repeat(90); // ~540 tokens (< 1024)
+    let agent_prompt = "Role-specific analysis guidance. ".repeat(90); // ~742 tokens (cumulative > 1024)
+    let synthesis_directive =
+        "This is a synthesis pass. Return prose only and do not emit any tool block.";
+
+    let work_messages = vec![
+        ProviderMessage::new("system", doc_protocol.clone()),
+        ProviderMessage::new("system", agent_prompt.clone()),
+        ProviderMessage::new("user", "work task"),
+    ];
+    let synthesis_messages = vec![
+        ProviderMessage::new("system", doc_protocol),
+        ProviderMessage::new("system", agent_prompt),
+        ProviderMessage::new("system", synthesis_directive),
+        ProviderMessage::new("user", "synthesis task"),
+    ];
+
+    let work_body = anthropic_request_body("claude-sonnet-4-6", &None, &work_messages);
+    let synthesis_body = anthropic_request_body("claude-sonnet-4-6", &None, &synthesis_messages);
+
+    let work_system = work_body["system"].as_array().unwrap();
+    let synthesis_system = synthesis_body["system"].as_array().unwrap();
+    assert_eq!(work_system.len(), 2);
+    assert_eq!(synthesis_system.len(), 3);
+    assert_eq!(work_system[0], synthesis_system[0]);
+    assert_eq!(work_system[1], synthesis_system[1]);
+    assert!(synthesis_system[0].get("cache_control").is_none());
+    assert_eq!(synthesis_system[1]["cache_control"]["type"], "ephemeral");
+    assert!(synthesis_system[2].get("cache_control").is_none());
+    assert!(
+        count_anthropic_cache_control_blocks(&synthesis_body) <= ANTHROPIC_CACHE_BREAKPOINT_CAP
+    );
+}
+
+#[test]
+fn anthropic_body_omits_system_cache_control_when_unsupported_and_skips_blank_system_messages() {
+    let static_system = "Static system prompt block. ".repeat(180);
+    let messages = vec![
+        ProviderMessage::new("system", "   \n\t  "),
+        ProviderMessage::new("system", static_system),
+        ProviderMessage::new("system", "Trailing synthesis directive."),
+        ProviderMessage::new("user", "hello"),
+    ];
+
+    let downgraded = anthropic_request_body_with_flags(
+        "claude-sonnet-4-6",
+        &None,
+        &messages,
+        FEAT_CACHE_CONTROL,
+    );
+    let system_blocks = downgraded["system"].as_array().unwrap();
+    assert_eq!(system_blocks.len(), 2);
+    assert_eq!(count_anthropic_cache_control_blocks(&downgraded), 0);
+
+    let blank_only = vec![
+        ProviderMessage::new("system", ""),
+        ProviderMessage::new("system", "  \n "),
+        ProviderMessage::new("user", "hello"),
+    ];
+    let blank_body = anthropic_request_body("claude-sonnet-4-6", &None, &blank_only);
+    assert!(blank_body.get("system").is_none());
+}

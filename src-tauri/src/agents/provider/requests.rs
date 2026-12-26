@@ -10,7 +10,7 @@ pub(super) const FEAT_THINKING: u32 = 1 << 2;
 const FEAT_ENABLE_THINKING: u32 = 1 << 3;
 const FEAT_REASONING_OBJECT: u32 = 1 << 4;
 const FEAT_PROMPT_CACHE_KEY: u32 = 1 << 5;
-const FEAT_CACHE_CONTROL: u32 = 1 << 6;
+pub(super) const FEAT_CACHE_CONTROL: u32 = 1 << 6;
 const FEAT_DEVELOPER_ROLE: u32 = 1 << 7;
 const FEAT_OUTPUT_CONFIG: u32 = 1 << 8;
 const FEAT_REASONING_CONTENT: u32 = 1 << 9;
@@ -375,11 +375,14 @@ fn openai_outbound_messages(
 
 /// Builds the Anthropic Messages request body.
 ///
-/// Caching policy: one breakpoint anchors the joined system prefix whenever it
-/// meets Anthropic's minimum cache threshold (~1024 tokens), and a rolling
-/// 2-message window anchors the conversation tail. Consecutive messages with
-/// the same wire role are coalesced so Anthropic never rejects the request
-/// with a role-alternation 400.
+/// Caching policy: each non-empty system message is emitted as its own text
+/// block and one breakpoint anchors the static system prefix at the first
+/// block where cumulative tokens reach Anthropic's minimum cache threshold
+/// (~1024 tokens), leaving trailing synthesis/delegation system blocks
+/// uncached so the leading static prefix stays byte-identical across turns.
+/// A rolling 2-message window anchors the conversation tail. Consecutive
+/// messages with the same wire role are coalesced so Anthropic never rejects
+/// the request with a role-alternation 400.
 #[cfg(test)]
 pub(super) fn anthropic_request_body(
     model: &str,
@@ -395,12 +398,29 @@ pub(super) fn anthropic_request_body_with_flags(
     messages: &[ProviderMessage],
     unsupported: u32,
 ) -> Value {
-    let system = messages
+    let allow_cache_control = unsupported & FEAT_CACHE_CONTROL == 0;
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut cumulative_system_tokens = 0usize;
+    let mut placed_system_breakpoint = false;
+    for message in messages
         .iter()
-        .filter(|message| message.role == "system")
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .filter(|message| message.role == "system" && !message.content.trim().is_empty())
+    {
+        cumulative_system_tokens =
+            cumulative_system_tokens.saturating_add(estimate_tokens(&message.content));
+        let mut block = json!({
+            "type": "text",
+            "text": message.content
+        });
+        if allow_cache_control
+            && !placed_system_breakpoint
+            && cumulative_system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS
+        {
+            block["cache_control"] = ephemeral_cache_control();
+            placed_system_breakpoint = true;
+        }
+        system_blocks.push(block);
+    }
     let mut conversation: Vec<Value> = Vec::new();
     for message in messages.iter().filter(|message| message.role != "system") {
         let role = if message.role == "assistant" {
@@ -423,7 +443,6 @@ pub(super) fn anthropic_request_body_with_flags(
             "content": [block]
         }));
     }
-    let allow_cache_control = unsupported & FEAT_CACHE_CONTROL == 0;
     if allow_cache_control {
         mark_anthropic_conversation_breakpoints(
             &mut conversation,
@@ -436,15 +455,8 @@ pub(super) fn anthropic_request_body_with_flags(
         "messages": conversation,
         "stream": true
     });
-    if !system.trim().is_empty() {
-        let mut system_block = json!({
-            "type": "text",
-            "text": system
-        });
-        if allow_cache_control && estimate_tokens(&system) >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            system_block["cache_control"] = ephemeral_cache_control();
-        }
-        body["system"] = json!([system_block]);
+    if !system_blocks.is_empty() {
+        body["system"] = Value::Array(system_blocks);
     }
     apply_anthropic_reasoning(&mut body, reasoning, unsupported);
     body
@@ -948,7 +960,11 @@ fn google_thinking_config(reasoning: &Option<Value>) -> Option<Value> {
     }
 }
 
-pub(super) fn prompt_cache_key(provider_id: &str, model: &str, conversation_id: &str) -> String {
+pub(in crate::agents) fn prompt_cache_key(
+    provider_id: &str,
+    model: &str,
+    conversation_id: &str,
+) -> String {
     let mut digest = Sha256::new();
     digest.update(b"office-agentic-cache-v4\0");
     digest.update(provider_id.as_bytes());
