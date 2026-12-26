@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -791,8 +791,29 @@ const providerCore: Omit<ProvidersApi, 'auth' | 'custom'> = {
       DESKTOP_COMMANDS.providers.setBaseURL,
       { input: { providerId, baseUrl: baseURL } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
+}
+
+const providerMutationListeners = new Set<() => void>()
+
+export function onProviderCatalogMutated(listener: () => void): () => void {
+  providerMutationListeners.add(listener)
+  return () => {
+    providerMutationListeners.delete(listener)
+  }
+}
+
+function notifyProviderCatalogMutated(): void {
+  for (const listener of providerMutationListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[desktop] provider catalog mutation listener failed:', error)
+    }
+  }
 }
 
 const auth: ProvidersApi['auth'] = {
@@ -805,14 +826,18 @@ const auth: ProvidersApi['auth'] = {
       DESKTOP_COMMANDS.providers.authSet,
       { input: { providerId, apiKey } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
   async remove(providerId) {
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.providers.authRemove,
       { providerId },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
 }
 
@@ -829,6 +854,7 @@ const custom: ProvidersApi['custom'] = {
       DESKTOP_COMMANDS.providers.customSave,
       toCustomProviderSaveArgs(provider),
     )
+    notifyProviderCatalogMutated()
     return custom.list()
   },
   testConnection(baseURL, apiKey, protocol) {
@@ -842,6 +868,7 @@ const custom: ProvidersApi['custom'] = {
   },
   async delete(id) {
     await desktopTransport.invoke<boolean>(DESKTOP_COMMANDS.providers.customDelete, { id })
+    notifyProviderCatalogMutated()
     return custom.list()
   },
 }
