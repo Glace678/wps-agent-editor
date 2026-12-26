@@ -1,0 +1,348 @@
+import JSZip from 'jszip'
+import { expect, test, type Page } from './support/browser-acceptance'
+import { e2eTestTimeout } from './support/timeouts'
+
+async function createShortcutTestDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>Alpha token one and Alpha token two.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>FormattedClearTarget</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t>AlignmentTargetParagraph</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+const docxBytesPromise = createShortcutTestDocx()
+
+async function installWordShortcutsMock(page: Page): Promise<void> {
+  const bytes = Array.from(await docxBytesPromise)
+  await page.addInitScript((rawBytes: number[]) => {
+    const savedWrites: Array<{ grantId: string; bytes: number[] }> = []
+    let selectSaveFileCalls = 0
+    let currentBytes: Uint8Array = Uint8Array.from(rawBytes)
+
+    Object.assign(window, {
+      __WORD_SHORTCUT_MOCK__: {
+        getSavedWrites: () => savedWrites,
+        getSelectSaveFileCalls: () => selectSaveFileCalls,
+      },
+    })
+
+    const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
+      const meta = new TextEncoder().encode(JSON.stringify(metadata))
+      const out = new Uint8Array(8 + meta.length + payload.length)
+      out.set([0x57, 0x41, 0x45, 0x31], 0)
+      new DataView(out.buffer).setUint32(4, meta.length, true)
+      out.set(meta, 8)
+      out.set(payload, 8 + meta.length)
+      return out
+    }
+
+    const invoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/shortcuts.docx', grantId: 'word-grant' }],
+          activeFile: '/mock/shortcuts.docx',
+        }
+      }
+      if (command === 'files_stat') {
+        return {
+          exists: true,
+          size: currentBytes.length,
+          modifiedAt: 1_788_825_600_000,
+          createdAt: 1_788_825_600_000,
+          extension: 'docx',
+        }
+      }
+      if (command === 'files_select_save_file') {
+        selectSaveFileCalls += 1
+        return { path: '/mock/shortcuts.docx', grantId: 'word-grant' }
+      }
+      if (command === 'documents_save_binary') {
+        const data = args instanceof Uint8Array
+          ? args
+          : args instanceof ArrayBuffer
+            ? new Uint8Array(args)
+            : Array.isArray(args)
+              ? Uint8Array.from(args)
+              : new Uint8Array()
+        currentBytes = data
+        savedWrites.push({
+          grantId: options?.headers?.['x-wae-grant-id'] ?? '',
+          bytes: Array.from(data),
+        })
+        return { success: true }
+      }
+      if (command === 'documents_prepare_word') {
+        return encodeWae1(
+          {
+            convertedFromLegacy: false,
+            converter: null,
+            nativeConversionFailed: false,
+            normalizedLegacyImageCount: 0,
+            normalizedTableCount: 0,
+            removedUnderlineRunCount: 0,
+          },
+          currentBytes,
+        )
+      }
+      if (command === 'documents_read_file') return currentBytes
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+
+    // Deterministic plain-text clipboard mock for Ctrl+Shift+V testing.
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        readText: async () => 'PLAIN_CLIPBOARD_TEXT',
+        writeText: async () => {},
+      },
+    })
+  }, bytes)
+}
+
+async function clickLineContaining(page: Page, text: string): Promise<void> {
+  const coords = await page.evaluate((needle: string) => {
+    const lines = Array.from(document.querySelectorAll<HTMLElement>('.superdoc-line'))
+    const hit = lines.find((line) => (line.textContent ?? '').includes(needle))
+    if (!hit) return null
+    const rect = hit.getBoundingClientRect()
+    return { x: rect.left + Math.min(40, rect.width / 2), y: rect.top + rect.height / 2 }
+  }, text)
+  expect(coords, `Expected rendered line containing "${text}"`).not.toBeNull()
+  if (!coords) return
+  await page.mouse.click(coords.x, coords.y)
+  await page.waitForTimeout(120)
+}
+
+test('Word keyboard shortcuts work end-to-end and persist into exported DOCX XML', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installWordShortcutsMock(page)
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+
+  // 1. Ctrl+F from the status bar (outside ProseMirror) opens Find & Replace and focuses its input.
+  const statusBarBtn = page.getByTestId('word-status-bar').locator('button').first()
+  await expect(statusBarBtn).toBeVisible()
+  await statusBarBtn.focus()
+  await page.keyboard.press('Control+f')
+
+  const findSurface = page.locator('.sd-find-replace')
+  await expect(findSurface).toBeVisible({ timeout: 10_000 })
+  const findInput = findSurface.locator('.sd-find-replace__input').first()
+  await expect(findInput).toBeFocused()
+
+  // Search for "Alpha" and test F3 / Shift+F3 navigation.
+  await findInput.fill('Alpha')
+  await page.waitForTimeout(250)
+  const countLabel = findSurface.locator('.sd-find-replace__count')
+  await expect(countLabel).toContainText('1')
+  await page.keyboard.press('F3')
+  await page.waitForTimeout(150)
+  await expect(countLabel).toContainText('2')
+  await page.keyboard.press('Shift+F3')
+  await page.waitForTimeout(150)
+  await expect(countLabel).toContainText('1')
+
+  // 2. Ctrl+H expands the Replace row and replaces text.
+  await page.keyboard.press('Control+h')
+  const replaceInput = findSurface.locator('.sd-find-replace__input').nth(1)
+  await expect(replaceInput).toBeVisible({ timeout: 5_000 })
+  await expect(replaceInput).toBeFocused()
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-shortcuts-find-replace.png`,
+    })
+  }
+
+  await replaceInput.fill('Omega')
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(250)
+  await expect(page.locator('.ProseMirror')).toContainText('Omega token one')
+
+  // Close Find & Replace via Escape.
+  await page.keyboard.press('Escape')
+  await expect(findSurface).toBeHidden({ timeout: 5_000 })
+
+  // 3. Ctrl+K opens SuperDoc's Link popover and focuses its URL input.
+  await clickLineContaining(page, 'Omega')
+  await page.keyboard.press('Control+k')
+  const linkPopover = page.locator('.link-input-ctn')
+  await expect(linkPopover).toBeVisible({ timeout: 5_000 })
+  const urlInput = linkPopover.locator('.url-input-row input').first()
+  await expect(urlInput).toBeFocused()
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-shortcuts-link-popover.png`,
+    })
+  }
+
+  // Close Link popover by clicking back into the document.
+  await clickLineContaining(page, 'Omega')
+  await page.waitForTimeout(150)
+
+  // 4. Ctrl+Shift+V pastes plain text from clipboard.
+  await page.keyboard.press('End')
+  await page.keyboard.press('Control+Shift+V')
+  await page.waitForTimeout(250)
+  await expect(page.locator('.ProseMirror')).toContainText('PLAIN_CLIPBOARD_TEXT')
+
+  // 5. Ctrl+Shift+Space clears formatting on the bold+italic paragraph.
+  await clickLineContaining(page, 'FormattedClearTarget')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+Shift+Space')
+  await page.waitForTimeout(250)
+
+  // 6. Ctrl+Shift+E / Ctrl+Shift+R / Ctrl+Shift+J align paragraph cleanly.
+  await clickLineContaining(page, 'AlignmentTargetParagraph')
+  await page.keyboard.press('Control+Shift+R')
+  await page.waitForTimeout(150)
+  await page.keyboard.press('Control+Shift+E')
+  await page.waitForTimeout(200)
+
+  // 7. Custom rebound shortcut in ShortcutSettingsPanel executes inside Word ProseMirror.
+  await page.getByTestId('open-shortcut-settings').click()
+  await expect(page.getByTestId('shortcut-settings-panel')).toBeVisible({ timeout: 10_000 })
+
+  // Verify unsupported Word entries are not advertised as Word shortcuts.
+  const goToScope = await page.locator('tr[data-shortcut-id="edit.goTo"] td').nth(2).textContent()
+  expect(goToScope).not.toContain('Word')
+  const fontDialogScope = await page.locator('tr[data-shortcut-id="format.fontDialog"] td').nth(2).textContent()
+  expect(fontDialogScope).not.toContain('Word')
+  await expect(page.locator('tr[data-shortcut-id="edit.spellCheck"]')).toHaveCount(0)
+
+  // Rebind Bold (format.bold) to Ctrl+Alt+B via the recorder.
+  const boldRecorder = page.getByTestId('shortcut-recorder-format.bold')
+  await boldRecorder.click()
+  await boldRecorder.press('Control+Alt+b')
+  await expect(boldRecorder).toHaveValue('Ctrl+Alt+B')
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-shortcuts-settings.png`,
+    })
+  }
+
+  // Close ShortcutSettingsModal.
+  await page.locator('[role="dialog"] header button').click()
+  await expect(page.getByTestId('shortcut-settings-panel')).toBeHidden({ timeout: 5_000 })
+
+  // Select "AlignmentTargetParagraph" and apply Bold using the custom rebound Ctrl+Alt+B!
+  await clickLineContaining(page, 'AlignmentTargetParagraph')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+Alt+b')
+  await page.waitForTimeout(250)
+
+  // 8. Ctrl+Shift+S triggers Save As and exports the modified DOCX bytes.
+  await page.keyboard.press('Control+Shift+S')
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const mock = (window as unknown as {
+        __WORD_SHORTCUT_MOCK__?: { getSelectSaveFileCalls: () => number; getSavedWrites: () => Array<{ bytes: number[] }> }
+      }).__WORD_SHORTCUT_MOCK__
+      return {
+        selectCalls: mock?.getSelectSaveFileCalls() ?? 0,
+        writes: mock?.getSavedWrites().length ?? 0,
+      }
+    })
+  }, { timeout: 15_000 }).toEqual({ selectCalls: 1, writes: 1 })
+
+  // 9. Inspect exported DOCX XML to verify text replacement, plain-text paste,
+  //    cleared formatting, center alignment, and custom-rebound bold formatting!
+  const exportedBytes = await page.evaluate(() => {
+    const mock = (window as unknown as {
+      __WORD_SHORTCUT_MOCK__?: { getSavedWrites: () => Array<{ bytes: number[] }> }
+    }).__WORD_SHORTCUT_MOCK__
+    return mock?.getSavedWrites().at(-1)?.bytes ?? []
+  })
+  expect(exportedBytes.length).toBeGreaterThan(500)
+
+  const exportedZip = await JSZip.loadAsync(Uint8Array.from(exportedBytes))
+  const docXml = await exportedZip.file('word/document.xml')?.async('string')
+  expect(docXml).toBeTruthy()
+  if (!docXml) return
+
+  // Replace via Ctrl+H persisted (SuperDoc may split replaced text into adjacent <w:r><w:t> runs)
+  const plainText = docXml.replace(/<[^>]+>/g, '')
+  expect(plainText).toContain('Omega token one')
+  // Paste plain text via Ctrl+Shift+V persisted
+  expect(docXml).toContain('PLAIN_CLIPBOARD_TEXT')
+  // Center alignment via Ctrl+Shift+E persisted
+  expect(docXml).toMatch(/<w:jc\b[^>]*w:val="center"/)
+  // FormattedClearTarget had its bold/italic marks cleared via Ctrl+Shift+Space
+  const clearParaMatch = docXml.match(/<w:p\b[^>]*>(?:(?!<\/w:p>).)*FormattedClearTarget(?:(?!<\/w:p>).)*<\/w:p>/)
+  expect(clearParaMatch).not.toBeNull()
+  expect(clearParaMatch?.[0]).not.toMatch(/<w:b(?:\s|\/|>)/)
+  expect(clearParaMatch?.[0]).not.toMatch(/<w:i(?:\s|\/|>)/)
+  // AlignmentTargetParagraph got bold via custom rebound Ctrl+Alt+B
+  const alignParaMatch = docXml.match(/<w:p\b[^>]*>(?:(?!<\/w:p>).)*AlignmentTargetParagraph(?:(?!<\/w:p>).)*<\/w:p>/)
+  expect(alignParaMatch).not.toBeNull()
+  expect(alignParaMatch?.[0]).toMatch(/<w:b(?:\s|\/|>)/)
+})

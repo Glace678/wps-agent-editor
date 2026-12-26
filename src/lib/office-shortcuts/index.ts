@@ -50,7 +50,10 @@ export {
 } from './registry'
 
 export { useOfficeShortcuts } from './useOfficeShortcuts'
-export { useGlobalOfficeShortcutListener } from './useGlobalOfficeShortcutListener'
+export {
+  runWithoutGlobalOfficeShortcuts,
+  useGlobalOfficeShortcutListener,
+} from './useGlobalOfficeShortcutListener'
 
 export {
   getLocalizedShortcutCommandLabel,

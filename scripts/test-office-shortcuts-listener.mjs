@@ -13,6 +13,8 @@ import {
   __setActiveForTests,
   getActiveShortcutContext,
   invokeOfficeAction,
+  runWithoutGlobalOfficeShortcuts,
+  saveChordOverrides,
   useGlobalOfficeShortcutListener,
   useOfficeShortcuts,
 } from '../src/lib/office-shortcuts/index.ts'
@@ -286,6 +288,69 @@ await test('useOfficeShortcuts does not re-register on fresh handlers object whi
     await act(() => root.render(createElement(Pair, { handlersA: {}, showB: false, handlersB: handlersB1 })))
     assert.equal(invokeOfficeAction('save'), false)
   } finally {
+    if (root) await act(() => root.unmount())
+    __setActiveForTests(null)
+    cleanup()
+  }
+})
+
+await test('dispatches Word formatting shortcuts and custom overrides inside ProseMirror contentEditable', async () => {
+  const { dom, cleanup } = setupDomEnv(`
+    <div id="host"></div>
+    <div class="ProseMirror" contenteditable="true"><p id="pm-text">Hello</p></div>
+    <input id="find-input" />
+  `)
+  let root
+  try {
+    const pmText = document.getElementById('pm-text')
+    // jsdom does not inherit isContentEditable from ancestor automatically
+    Object.defineProperty(pmText, 'isContentEditable', { configurable: true, value: true })
+
+    const calls = []
+    __setActiveForTests('word', {
+      hyperlink: () => { calls.push('hyperlink') },
+      clearFormat: () => { calls.push('clearFormat') },
+      alignCenter: () => { calls.push('alignCenter') },
+      bold: () => { calls.push('bold') },
+      find: () => { calls.push('find') },
+    })
+
+    function ListenerHost() {
+      useGlobalOfficeShortcutListener(true)
+      return null
+    }
+    root = createRoot(document.getElementById('host'))
+    await act(() => root.render(createElement(ListenerHost)))
+
+    // Default Word formatting chords fire inside ProseMirror
+    let res = dispatchKeyDown(dom, pmText, { key: 'k', ctrlKey: true })
+    assert.equal(res.defaultPrevented, true)
+    assert.deepEqual(calls, ['hyperlink'])
+
+    res = dispatchKeyDown(dom, pmText, { key: ' ', ctrlKey: true, shiftKey: true })
+    assert.equal(res.defaultPrevented, true)
+    assert.deepEqual(calls, ['hyperlink', 'clearFormat'])
+
+    // Custom override fires inside ProseMirror
+    saveChordOverrides({ 'format.alignCenter': 'Ctrl+Alt+E' })
+    res = dispatchKeyDown(dom, pmText, { key: 'e', ctrlKey: true, altKey: true })
+    assert.equal(res.defaultPrevented, true)
+    assert.deepEqual(calls, ['hyperlink', 'clearFormat', 'alignCenter'])
+
+    // Native <input> still protects NATIVE_INPUT_ACTIONS (even with custom override)
+    const findInput = document.getElementById('find-input')
+    res = dispatchKeyDown(dom, findInput, { key: 'e', ctrlKey: true, altKey: true })
+    assert.equal(res.defaultPrevented, false)
+    assert.deepEqual(calls, ['hyperlink', 'clearFormat', 'alignCenter'])
+
+    // runWithoutGlobalOfficeShortcuts lets synthetic events bypass the global listener
+    runWithoutGlobalOfficeShortcuts(() => {
+      res = dispatchKeyDown(dom, pmText, { key: 'f', ctrlKey: true })
+    })
+    assert.equal(res.defaultPrevented, false)
+    assert.deepEqual(calls, ['hyperlink', 'clearFormat', 'alignCenter'])
+  } finally {
+    saveChordOverrides({})
     if (root) await act(() => root.unmount())
     __setActiveForTests(null)
     cleanup()

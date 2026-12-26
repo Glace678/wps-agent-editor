@@ -13,6 +13,7 @@ import {
   normalizeWheelZoomDelta,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { documentBridge } from '../agent/document-bridge'
@@ -65,6 +66,7 @@ interface WordEditorProps {
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
+  onRegisterShortcuts?: (handlers: ShortcutHandlerMap | null) => void
 }
 
 type WordDocumentNode = ReturnType<Editor['doc']['getNodeById']>['node']
@@ -340,7 +342,69 @@ function clampWordPercent(value: number): number {
   return Math.min(500, Math.max(10, Math.round(value)))
 }
 
-export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: WordEditorProps) {
+const WORD_FONT_SIZE_STEPS_PT = [8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72] as const
+
+function parseWordFontSizePt(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  if (typeof raw !== 'string') return null
+  const match = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(pt|px)?$/i)
+  if (!match) return null
+  const value = Number.parseFloat(match[1])
+  if (!Number.isFinite(value) || value <= 0) return null
+  const unit = (match[2] ?? 'pt').toLowerCase()
+  return unit === 'px' ? Math.round(((value * 72) / 96) * 2) / 2 : value
+}
+
+function stepWordFontSizePt(currentPt: number, direction: 1 | -1): number {
+  if (direction > 0) {
+    const next = WORD_FONT_SIZE_STEPS_PT.find((size) => size > currentPt + 0.01)
+    return next ?? Math.min(1638, Math.round(currentPt + 2))
+  }
+  for (let i = WORD_FONT_SIZE_STEPS_PT.length - 1; i >= 0; i -= 1) {
+    if (WORD_FONT_SIZE_STEPS_PT[i] < currentPt - 0.01) return WORD_FONT_SIZE_STEPS_PT[i]
+  }
+  return Math.max(1, Math.round(currentPt - 1))
+}
+
+function focusFindReplaceInputs(surface: Element, expandReplace: boolean): void {
+  const inputs = surface.querySelectorAll<HTMLInputElement>('.sd-find-replace__input')
+  if (expandReplace) {
+    const toggleBtn = surface.querySelector<HTMLButtonElement>('.sd-find-replace__options button.sd-find-replace__btn--toggle')
+    if (inputs.length < 2 && toggleBtn && !toggleBtn.classList.contains('sd-find-replace__btn--active')) {
+      toggleBtn.click()
+      requestAnimationFrame(() => {
+        const nextInputs = surface.querySelectorAll<HTMLInputElement>('.sd-find-replace__input')
+        const findInput = nextInputs[0]
+        const replaceInput = nextInputs[1]
+        if (findInput?.value && replaceInput) {
+          replaceInput.focus({ preventScroll: true })
+          replaceInput.select()
+        } else if (findInput) {
+          findInput.focus({ preventScroll: true })
+          findInput.select()
+        }
+      })
+      return
+    }
+    const findInput = inputs[0]
+    const replaceInput = inputs[1]
+    if (findInput?.value && replaceInput) {
+      replaceInput.focus({ preventScroll: true })
+      replaceInput.select()
+    } else if (findInput) {
+      findInput.focus({ preventScroll: true })
+      findInput.select()
+    }
+    return
+  }
+  const findInput = inputs[0]
+  if (findInput) {
+    findInput.focus({ preventScroll: true })
+    findInput.select()
+  }
+}
+
+export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const { zoom, setZoomPercent } = useDocumentZoom()
@@ -1156,6 +1220,311 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       controller.dispose()
     }
   }, [onRegisterPrint, superdocInstance])
+
+  // Register Word-specific Office shortcut handlers (find/replace, link,
+  // paste plain text, save as, alignment, formatting, font size, zoom).
+  useEffect(() => {
+    if (!onRegisterShortcuts) return
+
+    const getActiveEditor = (): Editor | null =>
+      resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
+
+    const canRunEditingCommand = (): boolean =>
+      viewModeRef.current === 'page' && !hasOpenModalDialog()
+
+    const openFindReplace = (expandReplace: boolean): boolean => {
+      if (hasOpenModalDialog()) return false
+      const existing = globalThis.document.querySelector('.sd-find-replace')
+      if (existing) {
+        focusFindReplaceInputs(existing, expandReplace)
+        return true
+      }
+
+      const root = editorRootRef.current
+      const activeEditor = getActiveEditor()
+      const superdocRoot = root?.querySelector<HTMLElement>('.superdoc') ?? null
+      const editorDom = (activeEditor as { view?: { dom?: HTMLElement | null } } | null)?.view?.dom ?? null
+      const focusTarget = editorDom ?? superdocRoot
+      if (!focusTarget) return false
+
+      if (focusTarget === superdocRoot && superdocRoot.tabIndex < 0 && !superdocRoot.hasAttribute('tabindex')) {
+        superdocRoot.tabIndex = -1
+      }
+      focusTarget.focus({ preventScroll: true })
+
+      const dispatchTarget = superdocRoot ?? editorDom ?? root
+      if (!dispatchTarget) return false
+
+      runWithoutGlobalOfficeShortcuts(() => {
+        dispatchTarget.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'f',
+          code: 'KeyF',
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }))
+      })
+
+      let attempts = 0
+      const pollForSurface = () => {
+        const surface = globalThis.document.querySelector('.sd-find-replace')
+        if (surface) {
+          focusFindReplaceInputs(surface, expandReplace)
+          return
+        }
+        attempts += 1
+        if (attempts < 30) {
+          requestAnimationFrame(pollForSurface)
+        }
+      }
+      requestAnimationFrame(pollForSurface)
+      return true
+    }
+
+    const navigateFindMatch = (direction: 'next' | 'prev'): boolean => {
+      if (hasOpenModalDialog()) return false
+      const surface = globalThis.document.querySelector('.sd-find-replace')
+      if (!surface) {
+        return openFindReplace(false)
+      }
+      const navButtons = surface.querySelectorAll<HTMLButtonElement>('.sd-find-replace__nav button')
+      const btn = direction === 'prev' ? navButtons[0] : navButtons[1]
+      if (btn && !btn.disabled) {
+        btn.click()
+      }
+      return true
+    }
+
+    const openLinkPopover = (): boolean => {
+      if (!canRunEditingCommand()) return false
+      const inst = (instanceRef.current ?? superdocInstance) as WordSuperdocWithCleanups | null
+      const toolbar = inst?.toolbar as {
+        getToolbarItemByName?: (name: string) => { expand?: { value: boolean } } | undefined
+      } | null | undefined
+
+      let opened = false
+      const linkItem = toolbar?.getToolbarItemByName?.('link')
+      if (linkItem?.expand) {
+        linkItem.expand.value = true
+        opened = true
+      } else {
+        const linkBtn = editorRootRef.current?.querySelector<HTMLElement>(
+          '[aria-label="Link dropdown"], [data-item="btn-link"]',
+        )
+        if (linkBtn) {
+          linkBtn.click()
+          opened = true
+        }
+      }
+      if (!opened) return false
+
+      let attempts = 0
+      const focusLinkInput = () => {
+        const popover = globalThis.document.querySelector('.link-input-ctn')
+        if (popover) {
+          const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
+            ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
+          if (urlInput) {
+            urlInput.focus({ preventScroll: true })
+            urlInput.select()
+          }
+          return
+        }
+        attempts += 1
+        if (attempts < 20) {
+          requestAnimationFrame(focusLinkInput)
+        }
+      }
+      requestAnimationFrame(focusLinkInput)
+      return true
+    }
+
+    const pastePlainText = async (): Promise<void> => {
+      if (!canRunEditingCommand()) return
+      const activeEditor = getActiveEditor()
+      const view = (activeEditor as {
+        view?: {
+          state?: {
+            selection?: { from: number; to: number }
+            tr?: {
+              insertText: (text: string, from?: number, to?: number) => { scrollIntoView: () => unknown }
+            }
+          }
+          dispatch?: (tr: unknown) => void
+          focus?: () => void
+        }
+      } | null)?.view
+      if (!activeEditor || !view?.state?.tr || !view.dispatch) return
+
+      let rawText = ''
+      try {
+        if (!navigator.clipboard?.readText) return
+        rawText = await navigator.clipboard.readText()
+      } catch {
+        return
+      }
+      if (!rawText) return
+
+      armDirtyTracking()
+      view.focus?.()
+      const lines = rawText.replace(/\r\n?/g, '\n').split('\n')
+      const cmds = (activeEditor as { commands?: Record<string, (...args: unknown[]) => unknown> }).commands
+
+      for (let i = 0; i < lines.length; i += 1) {
+        if (i > 0 && typeof cmds?.splitBlock === 'function') {
+          cmds.splitBlock()
+        }
+        const line = lines[i]
+        const currentView = (getActiveEditor() as typeof activeEditor & { view?: typeof view } | null)?.view ?? view
+        const state = currentView?.state
+        if (!state?.tr || !state.selection || !currentView?.dispatch) break
+        if (line.length > 0 || (i === 0 && state.selection.from !== state.selection.to)) {
+          const tr = state.tr.insertText(line, state.selection.from, state.selection.to).scrollIntoView()
+          currentView.dispatch(tr)
+        }
+      }
+    }
+
+    const saveAs = async (): Promise<void> => {
+      const instance = instanceRef.current
+      if (!instance) return
+      const blob = await instance.export({ triggerDownload: false })
+      if (instanceRef.current !== instance) return
+      const currentTarget = savePathRef.current
+      const defaultName = currentTarget.split(/[/\\]/).pop() || 'document.docx'
+      const selected = await desktopApi.files.selectSaveFile(defaultName)
+      if (instanceRef.current !== instance || !selected) return
+      const target = selected.path
+      const bytes = await blob.arrayBuffer()
+      if (instanceRef.current !== instance) return
+      await saveFileBuffer(target, bytes)
+      if (instanceRef.current !== instance) return
+      savePathRef.current = target
+      if (target !== filePath) {
+        setCurrentFile(target)
+      } else {
+        try {
+          const nextStat = await desktopApi.files.stat(target)
+          if (instanceRef.current === instance) baselineStatRef.current = nextStat
+        } catch (err) {
+          console.warn('[WordEditor] post-save-as stat failed:', err)
+          if (instanceRef.current === instance) baselineStatRef.current = null
+        }
+      }
+      if (instanceRef.current === instance) onSaveSuccess()
+    }
+
+    const runMutatingCommand = (runner: (editor: Editor) => boolean): boolean => {
+      if (!canRunEditingCommand()) return false
+      const activeEditor = getActiveEditor()
+      if (!activeEditor) return false
+      armDirtyTracking()
+      try {
+        return runner(activeEditor)
+      } catch (err) {
+        console.warn('[WordEditor] shortcut command failed:', err)
+        return false
+      }
+    }
+
+    const setAlignment = (alignment: 'left' | 'center' | 'right' | 'justify'): boolean =>
+      runMutatingCommand((activeEditor) => {
+        const cmds = (activeEditor as { commands?: { setTextAlign?: (align: string) => boolean } }).commands
+        if (typeof cmds?.setTextAlign !== 'function') return false
+        return Boolean(cmds.setTextAlign(alignment))
+      })
+
+    const clearFormatting = (): boolean =>
+      runMutatingCommand((activeEditor) => {
+        const cmds = (activeEditor as {
+          commands?: {
+            clearFormat?: () => boolean
+            unsetAllMarks?: () => boolean
+          }
+        }).commands
+        if (typeof cmds?.clearFormat === 'function') {
+          return Boolean(cmds.clearFormat())
+        }
+        const chainFn = (activeEditor as unknown as {
+          chain?: () => {
+            clearNodes?: () => { unsetAllMarks?: () => { run?: () => boolean } }
+          }
+        }).chain
+        if (typeof chainFn === 'function') {
+          return Boolean(chainFn().clearNodes?.().unsetAllMarks?.().run?.())
+        }
+        if (typeof cmds?.unsetAllMarks === 'function') {
+          return Boolean(cmds.unsetAllMarks())
+        }
+        return false
+      })
+
+    const toggleMark = (cmdName: 'toggleBold' | 'toggleItalic' | 'toggleUnderline' | 'toggleStrike'): boolean =>
+      runMutatingCommand((activeEditor) => {
+        const cmds = (activeEditor as { commands?: Record<string, (() => boolean) | undefined> }).commands
+        const fn = cmds?.[cmdName]
+        if (typeof fn !== 'function') return false
+        return Boolean(fn.call(cmds))
+      })
+
+    const stepFontSize = (direction: 1 | -1): boolean =>
+      runMutatingCommand((activeEditor) => {
+        const ed = activeEditor as unknown as {
+          getAttributes?: (name: string) => Record<string, unknown>
+          commands?: { setFontSize?: (size: string | number) => boolean }
+        }
+        if (typeof ed.commands?.setFontSize !== 'function') return false
+        const attrs = ed.getAttributes?.('textStyle')
+        const currentPt = parseWordFontSizePt(attrs?.fontSize) ?? 11
+        const nextPt = stepWordFontSizePt(currentPt, direction)
+        return Boolean(ed.commands.setFontSize(`${nextPt}pt`))
+      })
+
+    const handlers: ShortcutHandlerMap = {
+      saveAs,
+      find: () => openFindReplace(false),
+      replace: () => openFindReplace(true),
+      findNext: () => navigateFindMatch('next'),
+      findPrevious: () => navigateFindMatch('prev'),
+      hyperlink: () => openLinkPopover(),
+      pasteTextOnly: () => pastePlainText(),
+      alignLeft: () => setAlignment('left'),
+      alignCenter: () => setAlignment('center'),
+      alignRight: () => setAlignment('right'),
+      alignJustify: () => setAlignment('justify'),
+      clearFormat: () => clearFormatting(),
+      bold: () => toggleMark('toggleBold'),
+      italic: () => toggleMark('toggleItalic'),
+      underline: () => toggleMark('toggleUnderline'),
+      strikethrough: () => toggleMark('toggleStrike'),
+      increaseFont: () => stepFontSize(1),
+      decreaseFont: () => stepFontSize(-1),
+      zoomIn: () => {
+        if (hasOpenModalDialog()) return false
+        applyZoomWithAnchor(clampWordPercent(Math.round(zoomRef.current * 100) + 10))
+      },
+      zoomOut: () => {
+        if (hasOpenModalDialog()) return false
+        applyZoomWithAnchor(clampWordPercent(Math.round(zoomRef.current * 100) - 10))
+      },
+      zoomReset: () => {
+        if (hasOpenModalDialog()) return false
+        applyZoomWithAnchor(100)
+      },
+    }
+
+    onRegisterShortcuts(handlers)
+    return () => onRegisterShortcuts(null)
+  }, [
+    applyZoomWithAnchor,
+    armDirtyTracking,
+    editorInstance,
+    filePath,
+    onRegisterShortcuts,
+    onSaveSuccess,
+    setCurrentFile,
+    superdocInstance,
+  ])
 
   if (error) {
     return (
