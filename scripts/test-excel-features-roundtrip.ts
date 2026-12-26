@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import type { Cell, Sheet } from '@fortune-sheet/core'
+import { validateCellData } from '@fortune-sheet/core'
+import type { Cell, Context, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
   csvBufferToSheets,
@@ -1792,6 +1793,247 @@ function assertAgentExcelMergedCellsAndBatchRollback(): void {
   ])
 }
 
+async function assertDateValidationOperatorsAndErrorMessages(): Promise<void> {
+  const previousTimeZone = process.env.TZ
+  try {
+    // Exercise non-UTC timezone to verify UTC calendar date normalization never shifts by a day.
+    process.env.TZ = 'America/Los_Angeles'
+
+    const workbook = new ExcelJS.Workbook()
+    const ws = workbook.addWorksheet('DateValidation')
+    const dvApi = (ws as unknown as {
+      dataValidations: { add(address: string, validation: unknown): void }
+    }).dataValidations
+
+    const bound1 = new Date(Date.UTC(2025, 5, 1)) // 2025-06-01
+    const bound2 = new Date(Date.UTC(2025, 5, 30)) // 2025-06-30
+
+    // All 4 date-specific operators + 4 shared operators + custom errorTitle/error/promptTitle.
+    dvApi.add('A1', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorStyle: 'stop',
+      errorTitle: 'Date Too Late',
+      error: 'Must be earlier than 2025-06-01',
+      showInputMessage: true,
+      promptTitle: 'Deadline',
+      prompt: 'Enter a date before June 1',
+    })
+    dvApi.add('A2', {
+      type: 'date',
+      operator: 'lessThanOrEqual',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Cutoff',
+      error: 'Must be on or before 2025-06-01',
+    })
+    dvApi.add('A3', {
+      type: 'date',
+      operator: 'greaterThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Date Too Early',
+      error: 'Must be later than 2025-06-01',
+    })
+    dvApi.add('A4', {
+      type: 'date',
+      operator: 'greaterThanOrEqual',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Start Date',
+      error: 'Must be on or after 2025-06-01',
+    })
+    dvApi.add('A5', {
+      type: 'date',
+      operator: 'between',
+      allowBlank: true,
+      formulae: [bound1, bound2],
+    })
+    dvApi.add('A6', {
+      type: 'date',
+      operator: 'notBetween',
+      allowBlank: true,
+      formulae: [bound1, bound2],
+    })
+    dvApi.add('A7', {
+      type: 'date',
+      operator: 'equal',
+      allowBlank: true,
+      formulae: [bound1],
+    })
+    dvApi.add('A8', {
+      type: 'date',
+      operator: 'notEqual',
+      allowBlank: true,
+      formulae: [bound1],
+    })
+    // Adjacent cells with identical date rule except distinct error messages must not coalesce.
+    dvApi.add('B1', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Error B1',
+      error: 'Message B1',
+    })
+    dvApi.add('B2', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Error B2',
+      error: 'Message B2',
+    })
+    // Numeric & textLength operators must remain unchanged.
+    dvApi.add('C1', {
+      type: 'whole',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [10],
+    })
+    dvApi.add('C2', {
+      type: 'textLength',
+      operator: 'greaterThanOrEqual',
+      allowBlank: true,
+      formulae: [3],
+    })
+
+    const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+    const [imported] = await xlsxBufferToSheets(sourceBuffer)
+    const dv = imported.dataVerification as Record<string, Record<string, unknown>> | undefined
+    assert.ok(dv)
+
+    // Verify imported Fortune operators & YYYY-MM-DD bounds.
+    assert.equal(dv['0_0']?.type, 'date')
+    assert.equal(dv['0_0']?.type2, 'earlierThan')
+    assert.equal(dv['0_0']?.value1, '2025-06-01')
+    assert.equal(dv['0_0']?.errorTitle, 'Date Too Late')
+    assert.equal(dv['0_0']?.error, 'Must be earlier than 2025-06-01')
+    assert.equal(dv['0_0']?.errorStyle, 'stop')
+    assert.equal(dv['0_0']?.promptTitle, 'Deadline')
+    assert.equal(dv['0_0']?.hintText, 'Enter a date before June 1')
+
+    assert.equal(dv['1_0']?.type2, 'noLaterThan')
+    assert.equal(dv['1_0']?.value1, '2025-06-01')
+    assert.equal(dv['2_0']?.type2, 'laterThan')
+    assert.equal(dv['2_0']?.value1, '2025-06-01')
+    assert.equal(dv['3_0']?.type2, 'noEarlierThan')
+    assert.equal(dv['3_0']?.value1, '2025-06-01')
+
+    assert.equal(dv['4_0']?.type2, 'between')
+    assert.equal(dv['4_0']?.value1, '2025-06-01')
+    assert.equal(dv['4_0']?.value2, '2025-06-30')
+    assert.equal(dv['5_0']?.type2, 'notBetween')
+    assert.equal(dv['6_0']?.type2, 'equal')
+    assert.equal(dv['7_0']?.type2, 'notEqualTo')
+
+    // Numeric & textLength stay on numeric Fortune operators.
+    assert.equal(dv['0_2']?.type, 'number_integer')
+    assert.equal(dv['0_2']?.type2, 'lessThan')
+    assert.equal(dv['1_2']?.type, 'text_length')
+    assert.equal(dv['1_2']?.type2, 'greaterOrEqualTo')
+
+    // Verify @fortune-sheet/core validateCellData enforces the imported Excel rules.
+    const ctx = { lang: 'en' } as unknown as Context
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-05-31'), true)
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-06-01'), false)
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-06-15'), false)
+    assert.equal(validateCellData(ctx, dv['1_0'], '2025-06-01'), true)
+    assert.equal(validateCellData(ctx, dv['1_0'], '2025-06-02'), false)
+    assert.equal(validateCellData(ctx, dv['2_0'], '2025-06-02'), true)
+    assert.equal(validateCellData(ctx, dv['2_0'], '2025-06-01'), false)
+    assert.equal(validateCellData(ctx, dv['3_0'], '2025-06-01'), true)
+    assert.equal(validateCellData(ctx, dv['3_0'], '2025-05-31'), false)
+    assert.equal(validateCellData(ctx, dv['4_0'], '2025-06-15'), true)
+    assert.equal(validateCellData(ctx, dv['4_0'], '2025-07-01'), false)
+
+    // Export back to XLSX and verify all operators, bounds, and error messages survive round-trip.
+    const exportedBuffer = await sheetsToXlsxBuffer([imported])
+    const reloaded = new ExcelJS.Workbook()
+    await reloaded.xlsx.load(exportedBuffer as never)
+    const reloadedWs = reloaded.getWorksheet('DateValidation')
+    assert.ok(reloadedWs)
+    const model = (reloadedWs as unknown as {
+      dataValidations: {
+        model: Record<string, {
+          type: string
+          operator?: string
+          formulae: unknown[]
+          errorTitle?: string
+          error?: string
+          errorStyle?: string
+          promptTitle?: string
+          prompt?: string
+        }>
+      }
+    }).dataValidations.model
+
+    assert.equal(model.A1?.type, 'date')
+    assert.equal(model.A1?.operator, 'lessThan')
+    assert.equal(model.A1?.errorTitle, 'Date Too Late')
+    assert.equal(model.A1?.error, 'Must be earlier than 2025-06-01')
+    assert.equal(model.A1?.errorStyle, 'stop')
+    assert.equal(model.A1?.promptTitle, 'Deadline')
+    assert.equal(model.A1?.prompt, 'Enter a date before June 1')
+    assert.ok(model.A1?.formulae[0] instanceof Date)
+    assert.equal((model.A1?.formulae[0] as Date).toISOString().slice(0, 10), '2025-06-01')
+
+    assert.equal(model.A2?.operator, 'lessThanOrEqual')
+    assert.equal(model.A2?.errorTitle, 'Cutoff')
+    assert.equal(model.A2?.error, 'Must be on or before 2025-06-01')
+    assert.equal(model.A3?.operator, 'greaterThan')
+    assert.equal(model.A3?.errorTitle, 'Date Too Early')
+    assert.equal(model.A3?.error, 'Must be later than 2025-06-01')
+    assert.equal(model.A4?.operator, 'greaterThanOrEqual')
+    assert.equal(model.A4?.errorTitle, 'Start Date')
+    assert.equal(model.A4?.error, 'Must be on or after 2025-06-01')
+    assert.equal(model.A5?.operator, 'between')
+    assert.equal(model.A6?.operator, 'notBetween')
+    assert.equal(model.A7?.operator, 'equal')
+    assert.equal(model.A8?.operator, 'notEqual')
+
+    // Distinct error metadata on adjacent cells B1/B2 must be preserved separately.
+    assert.equal(model.B1?.errorTitle, 'Error B1')
+    assert.equal(model.B1?.error, 'Message B1')
+    assert.equal(model.B2?.errorTitle, 'Error B2')
+    assert.equal(model.B2?.error, 'Message B2')
+
+    // Direct import edge cases: Excel date serial numbers (numeric & string) and formula bounds (=TODAY()).
+    const directDv = collectFortuneDataVerification({
+      rowCount: 10,
+      columnCount: 5,
+      dataValidations: {
+        model: {
+          A1: { type: 'date', operator: 'lessThan', formulae: [45672] },
+          A2: { type: 'date', operator: 'greaterThanOrEqual', formulae: ['45672'] },
+          A3: { type: 'date', operator: 'greaterThan', formulae: ['=TODAY()'] },
+          A4: { type: 'date', operator: 'lessThanOrEqual', formulae: ['TODAY()'] },
+        },
+      },
+    } as unknown as ExcelJS.Worksheet) as Record<string, Record<string, unknown>> | undefined
+    assert.ok(directDv)
+    assert.equal(directDv['0_0']?.type2, 'earlierThan')
+    assert.equal(directDv['0_0']?.value1, '2025-01-15')
+    assert.equal(directDv['1_0']?.type2, 'noEarlierThan')
+    assert.equal(directDv['1_0']?.value1, '2025-01-15')
+    assert.equal(directDv['2_0']?.type2, 'laterThan')
+    assert.equal(directDv['2_0']?.value1, '=TODAY()')
+    assert.equal(directDv['3_0']?.type2, 'noLaterThan')
+    assert.equal(directDv['3_0']?.value1, 'TODAY()')
+  } finally {
+    if (previousTimeZone === undefined) delete process.env.TZ
+    else process.env.TZ = previousTimeZone
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -1803,6 +2045,7 @@ async function main() {
   await assertMailtoAndUnsafeHyperlinks()
   await assertRenderBudgetAndSheetNameApostrophes()
   await assertBoundedValidationAndRangeCoalescing()
+  await assertDateValidationOperatorsAndErrorMessages()
   await assertBlankCellCommentsFallback()
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
