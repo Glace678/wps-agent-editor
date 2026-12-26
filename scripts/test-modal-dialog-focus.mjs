@@ -9,10 +9,16 @@
 // 5. Fallback ancestor-walk path works when Element.prototype.checkVisibility is absent.
 
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { useModalDialog } from '../src/lib/use-modal-dialog.ts'
+import { WordInsertTableDialog } from '../src/lightweight-office/components/WordInsertTableDialog.tsx'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 async function withModalDom({ supportsCheckVisibility = true } = {}, fn) {
   const dom = new JSDOM(
@@ -22,6 +28,12 @@ async function withModalDom({ supportsCheckVisibility = true } = {}, fn) {
 
   let offsetParentReads = 0
   const focusCalls = new WeakMap()
+
+  // React 18 checks `'oninput' in document` at module load time (before JSDOM
+  // is created per test); provide no-op IE8 fallbacks so controlled inputs in
+  // real dialog components do not log spurious attachEvent/detachEvent errors.
+  dom.window.HTMLElement.prototype.attachEvent = () => {}
+  dom.window.HTMLElement.prototype.detachEvent = () => {}
 
   const origFocus = dom.window.HTMLElement.prototype.focus
   dom.window.HTMLElement.prototype.focus = function focus(options) {
@@ -59,11 +71,14 @@ async function withModalDom({ supportsCheckVisibility = true } = {}, fn) {
     'window',
     'document',
     'navigator',
+    'localStorage',
     'Element',
     'HTMLElement',
     'Node',
     'Event',
     'KeyboardEvent',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
     'IS_REACT_ACT_ENVIRONMENT',
   ]
   const saved = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
@@ -71,11 +86,14 @@ async function withModalDom({ supportsCheckVisibility = true } = {}, fn) {
     window: dom.window,
     document: dom.window.document,
     navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node,
     Event: dom.window.Event,
     KeyboardEvent: dom.window.KeyboardEvent,
+    requestAnimationFrame: (cb) => dom.window.setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => dom.window.clearTimeout(id),
     IS_REACT_ACT_ENVIRONMENT: true,
   }
   for (const [key, value] of Object.entries(overrides)) {
@@ -300,10 +318,366 @@ async function testEmptyModalAndDetachedTrigger() {
   })
 }
 
+async function testReactiveOpenAndCloseOnEsc() {
+  function ToggleModal({ open, closeOnEsc, onClose }) {
+    const ref = useModalDialog({ open, closeOnEsc, onClose })
+    if (!open) return null
+    return createElement(
+      'div',
+      { ref, id: 'toggle-modal', role: 'dialog', 'aria-modal': 'true', tabIndex: -1 },
+      createElement('button', { id: 'toggle-ok', type: 'button' }, 'OK'),
+    )
+  }
+
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    let closeCalls = 0
+    const onClose = () => { closeCalls += 1 }
+
+    await act(async () => {
+      h.root.render(createElement(ToggleModal, { open: false, closeOnEsc: true, onClose }))
+    })
+    assert.equal(h.dom.window.document.activeElement, h.triggerBtn)
+
+    h.dom.window.document.body.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    assert.equal(closeCalls, 0, 'closed modal must not react to Escape')
+
+    await act(async () => {
+      h.root.render(createElement(ToggleModal, { open: true, closeOnEsc: false, onClose }))
+    })
+    const modal = h.dom.window.document.getElementById('toggle-modal')
+    assert.equal(h.dom.window.document.activeElement, modal, 'opening modal focuses container')
+    assert.deepEqual(h.getFocusCalls(modal)[0], { preventScroll: true })
+
+    // closeOnEsc=false blocks Escape
+    h.dom.window.document.body.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    assert.equal(closeCalls, 0, 'closeOnEsc=false must block Escape')
+
+    // Flip closeOnEsc=true while still open: Escape on document.body now works
+    await act(async () => {
+      h.root.render(createElement(ToggleModal, { open: true, closeOnEsc: true, onClose }))
+    })
+    h.dom.window.document.body.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    assert.equal(closeCalls, 1, 'reactive closeOnEsc=true allows document-level Escape')
+
+    // Close via open=false restores focus to triggerBtn with preventScroll
+    await act(async () => {
+      h.root.render(createElement(ToggleModal, { open: false, closeOnEsc: true, onClose }))
+    })
+    assert.equal(h.dom.window.document.activeElement, h.triggerBtn)
+    assert.deepEqual(h.getFocusCalls(h.triggerBtn)[0], { preventScroll: true })
+
+    // Re-open cycle focuses modal again
+    await act(async () => {
+      h.root.render(createElement(ToggleModal, { open: true, closeOnEsc: true, onClose }))
+    })
+    const reopenedModal = h.dom.window.document.getElementById('toggle-modal')
+    assert.equal(h.dom.window.document.activeElement, reopenedModal)
+    assert.equal(h.getOffsetParentReads(), 0)
+  })
+}
+
+async function testEscapeGuardsImePopoverAndShortcutRecorder() {
+  function GuardedModal({ onClose }) {
+    const ref = useModalDialog({ onClose })
+    return createElement(
+      'div',
+      { ref, id: 'guarded-modal', role: 'dialog', 'aria-modal': 'true', tabIndex: -1 },
+      createElement('button', { id: 'modal-action', type: 'button' }, 'Action'),
+      createElement(
+        'div',
+        { 'data-shortcut-recorder': 'true' },
+        createElement('button', { id: 'recorder-btn', type: 'button' }, 'Record'),
+      ),
+    )
+  }
+
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    let closeCalls = 0
+    await act(async () => {
+      h.root.render(createElement(GuardedModal, { onClose: () => { closeCalls += 1 } }))
+    })
+
+    const actionBtn = h.dom.window.document.getElementById('modal-action')
+    const recorderBtn = h.dom.window.document.getElementById('recorder-btn')
+    actionBtn.focus()
+
+    // 1. IME isComposing=true guard
+    actionBtn.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(closeCalls, 0, 'Escape during IME isComposing must not close modal')
+
+    // 2. IME keyCode=229 guard
+    actionBtn.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        keyCode: 229,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(closeCalls, 0, 'Escape with IME keyCode=229 must not close modal')
+
+    // 3. Shortcut recorder target guard
+    recorderBtn.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(closeCalls, 0, 'Escape inside [data-shortcut-recorder] must not close modal')
+
+    // 4. Capture-phase popover listener calling preventDefault() takes precedence
+    let popoverClosed = false
+    const popoverCaptureListener = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        popoverClosed = true
+      }
+    }
+    h.dom.window.document.addEventListener('keydown', popoverCaptureListener, true)
+    actionBtn.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    h.dom.window.document.removeEventListener('keydown', popoverCaptureListener, true)
+    assert.equal(popoverClosed, true, 'nested popover capture listener should handle Escape first')
+    assert.equal(closeCalls, 0, 'parent modal must not close when event.defaultPrevented is true')
+
+    // 5. Normal Escape closes modal
+    actionBtn.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(closeCalls, 1, 'unblocked Escape should close modal')
+    assert.equal(h.getOffsetParentReads(), 0)
+  })
+}
+
+async function testNestedModalStack() {
+  function StackModal({ id, buttonId, onClose, children }) {
+    const ref = useModalDialog({ onClose })
+    return createElement(
+      'div',
+      { ref, id, role: 'dialog', 'aria-modal': 'true', tabIndex: -1 },
+      createElement('button', { id: buttonId, type: 'button' }, buttonId),
+      children,
+    )
+  }
+
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    let outerCloses = 0
+    let innerCloses = 0
+
+    // Open outer modal first
+    await act(async () => {
+      h.root.render(
+        createElement(StackModal, {
+          id: 'outer-modal',
+          buttonId: 'outer-btn',
+          onClose: () => { outerCloses += 1 },
+        }),
+      )
+    })
+
+    // Then open inner modal on top of outer modal
+    await act(async () => {
+      h.root.render(
+        createElement(
+          StackModal,
+          { id: 'outer-modal', buttonId: 'outer-btn', onClose: () => { outerCloses += 1 } },
+          createElement(StackModal, {
+            id: 'inner-modal',
+            buttonId: 'inner-btn',
+            onClose: () => { innerCloses += 1 },
+          }),
+        ),
+      )
+    })
+
+    const outerBtn = h.dom.window.document.getElementById('outer-btn')
+    const innerBtn = h.dom.window.document.getElementById('inner-btn')
+
+    // Tab wraps within inner modal only
+    innerBtn.focus()
+    const tabEv = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    })
+    innerBtn.dispatchEvent(tabEv)
+    assert.equal(tabEv.defaultPrevented, true)
+    assert.equal(
+      h.dom.window.document.activeElement?.id,
+      'inner-btn',
+      'Tab stays trapped in top-most modal',
+    )
+
+    // Escape closes only inner modal
+    h.dom.window.document.body.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    assert.equal(innerCloses, 1, 'Escape should close top-most modal')
+    assert.equal(outerCloses, 0, 'Escape must not close underlying modal')
+
+    // Unmount inner modal; outer modal becomes top-most again
+    await act(async () => {
+      h.root.render(
+        createElement(StackModal, {
+          id: 'outer-modal',
+          buttonId: 'outer-btn',
+          onClose: () => { outerCloses += 1 },
+        }),
+      )
+    })
+    outerBtn.focus()
+    h.dom.window.document.body.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    assert.equal(outerCloses, 1, 'Escape closes outer modal after inner modal unmounts')
+    assert.equal(h.getOffsetParentReads(), 0)
+  })
+}
+
+async function testWordInsertTableDialogEnterOnCancel() {
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    let insertCalls = 0
+    let closeCalls = 0
+
+    await act(async () => {
+      h.root.render(
+        createElement(WordInsertTableDialog, {
+          open: true,
+          onInsert: () => { insertCalls += 1 },
+          onClose: () => { closeCalls += 1 },
+        }),
+      )
+    })
+
+    const dialog = h.dom.window.document.querySelector('[role="dialog"][aria-modal="true"]')
+    assert.ok(dialog, 'WordInsertTableDialog should render role=dialog aria-modal=true')
+    assert.equal(dialog.getAttribute('tabindex'), '-1')
+
+    const buttons = Array.from(dialog.querySelectorAll('button'))
+    const cancelBtn = buttons[buttons.length - 1]
+    assert.ok(cancelBtn, 'Cancel button should exist')
+
+    // Pressing Enter while Cancel has focus must NOT invoke handleConfirm/onInsert
+    cancelBtn.focus()
+    const cancelEnter = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    })
+    cancelBtn.dispatchEvent(cancelEnter)
+    assert.equal(cancelEnter.defaultPrevented, false, 'Enter on Cancel button must not be hijacked')
+    assert.equal(insertCalls, 0, 'Enter on Cancel button must not call onInsert')
+
+    // Clicking Cancel closes without calling onInsert
+    await act(async () => {
+      cancelBtn.click()
+    })
+    assert.equal(closeCalls, 1, 'Cancel click should close dialog')
+    assert.equal(insertCalls, 0, 'Cancel click must not call onInsert')
+
+    // Escape closes via useModalDialog
+    dialog.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(closeCalls, 2, 'Escape should close WordInsertTableDialog via useModalDialog')
+
+    // IME Enter on dialog container must NOT call onInsert
+    dialog.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(insertCalls, 0, 'IME Enter must not call onInsert')
+
+    // Normal Enter on dialog container (non-button target) submits
+    dialog.dispatchEvent(
+      new h.dom.window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      }),
+    )
+    assert.equal(insertCalls, 1, 'Enter on non-button target should call onInsert')
+    assert.equal(closeCalls, 3, 'handleConfirm should also call onClose')
+  })
+}
+
+function testAllModalDialogFilesAdoptUseModalDialog() {
+  const auditedFiles = [
+    'src/components/agent/AgentConfigDialog.tsx',
+    'src/components/agent/CollaborationConfigDialog.tsx',
+    'src/components/agent/ProviderSettings.tsx',
+    'src/lightweight-office/components/NotepadModal.tsx',
+    'src/components/file-manager/RecentFileDialogs.tsx',
+    'src/lightweight-office/components/WordInsertTableDialog.tsx',
+    'src/lightweight-office/editors/PresentationEditDialog.tsx',
+    'src/lightweight-office/components/SaveConfirmDialog.tsx',
+    'src/components/agent/AgentChatHistory.tsx',
+    'src/lightweight-office/document-shortcuts.tsx',
+  ]
+
+  for (const relPath of auditedFiles) {
+    const src = fs.readFileSync(path.join(repoRoot, relPath), 'utf8')
+    assert.match(src, /useModalDialog/, `${relPath} must adopt useModalDialog`)
+    assert.match(src, /role="dialog"/, `${relPath} must render role="dialog"`)
+    assert.match(src, /aria-modal="true"/, `${relPath} must render aria-modal="true"`)
+    assert.match(src, /tabIndex=\{-1\}/, `${relPath} must set tabIndex={-1} on dialog container`)
+  }
+
+  const agentConfigSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/components/agent/AgentConfigDialog.tsx'),
+    'utf8',
+  )
+  assert.match(agentConfigSrc, /createPortal\([\s\S]*document\.body\)/)
+  assert.match(agentConfigSrc, /open:\s*Boolean\(agent && form\)/)
+  assert.match(agentConfigSrc, /closeOnEsc:\s*!saving/)
+
+  const saveConfirmSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/lightweight-office/components/SaveConfirmDialog.tsx'),
+    'utf8',
+  )
+  assert.match(saveConfirmSrc, /useModalDialog<HTMLElement>\(\{\s*open:\s*isOpen,\s*closeOnEsc:\s*false\s*\}\)/)
+}
+
 async function main() {
   await testCheckVisibilityPath()
   await testFallbackWithoutCheckVisibility()
   await testEmptyModalAndDetachedTrigger()
+  await testReactiveOpenAndCloseOnEsc()
+  await testEscapeGuardsImePopoverAndShortcutRecorder()
+  await testNestedModalStack()
+  await testWordInsertTableDialogEnterOnCancel()
+  testAllModalDialogFilesAdoptUseModalDialog()
   console.log('All modal dialog focus checks passed.')
 }
 

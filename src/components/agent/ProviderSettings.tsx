@@ -19,6 +19,7 @@ import { orderProvidersForSettings } from '@/lib/provider-order'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import {
   DEFAULT_LIST_WIDTH,
   MAX_LIST_WIDTH,
@@ -487,6 +488,8 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     apiDocumentation: t('providerSettings.apiDocumentation'),
   }), [selectedEnvVariables, t])
 
+  const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -496,7 +499,9 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       }}
     >
       <div
-        className="flex h-[82vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex h-[82vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={t('providerSettings.title')}

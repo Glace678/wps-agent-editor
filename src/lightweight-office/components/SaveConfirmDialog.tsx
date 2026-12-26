@@ -94,7 +94,7 @@ export function SaveConfirmDialog({
   onCancel,
 }: SaveConfirmDialogProps) {
   const { language, t } = useTranslation()
-  const dialogRef = useModalDialog<HTMLElement>({ closeOnEsc: false })
+  const dialogRef = useModalDialog<HTMLElement>({ open: isOpen, closeOnEsc: false })
   const texts = SAVE_CONFIRM_TEXTS[language as LanguageCode] ?? SAVE_CONFIRM_TEXTS.en
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState(false)

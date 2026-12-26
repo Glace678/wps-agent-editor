@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { X, ChevronUp, ChevronDown } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 export interface WordInsertTableDialogProps {
   open: boolean
@@ -189,8 +190,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   const [fixedWidth, setFixedWidth] = useState('2.50')
   const [remember, setRemember] = useState(initial.remember)
   const colsInputRef = useRef<HTMLInputElement>(null)
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
+  const dialogRef = useModalDialog<HTMLDivElement>({ open, onClose })
 
   useEffect(() => {
     if (!open) return
@@ -208,17 +208,8 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
     const focusFrame = requestAnimationFrame(() => {
       colsInputRef.current?.focus()
     })
-    const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        onCloseRef.current()
-      }
-    }
-    document.addEventListener('keydown', onGlobalKeyDown, true)
     return () => {
       cancelAnimationFrame(focusFrame)
-      document.removeEventListener('keydown', onGlobalKeyDown, true)
     }
   }, [open])
 
@@ -262,12 +253,11 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'Enter') {
+      if (e.target instanceof Element && e.target.closest('button')) return
       e.preventDefault()
       handleConfirm()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
     }
   }
 
@@ -280,7 +270,9 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
       onKeyDown={handleKeyDown}
     >
       <div
-        className="w-[360px] rounded-xl border border-black/15 bg-white text-[#1f1f1f] shadow-2xl dark:border-white/15 dark:bg-[#1f1f1f] dark:text-[#f0f0f0]"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-[360px] rounded-xl border border-black/15 bg-white text-[#1f1f1f] shadow-2xl outline-none dark:border-white/15 dark:bg-[#1f1f1f] dark:text-[#f0f0f0]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="word-insert-table-title"
