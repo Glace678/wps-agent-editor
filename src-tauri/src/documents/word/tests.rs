@@ -673,3 +673,130 @@ fn vml_scan_skips_boilerplate_namespace_and_normalizes_actual_vml_shapes() {
     assert!(xml.contains("<w:drawing"));
     assert!(!xml.contains("<v:shape"));
 }
+
+#[test]
+fn preserves_ole_objects_and_mc_fallback_vml_images() {
+    let ole_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:object w:dxaOrig="1440" w:dyaOrig="720"><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f" o:ole=""><v:imagedata r:id="rIdImage" o:title=""/></v:shape><o:OLEObject Type="Embed" ProgID="Excel.Sheet.12" ShapeID="_x0000_i1025" DrawAspect="Content" ObjectID="_12345" r:id="rIdUnknown"/></w:object></w:r></w:p>
+<w:p><w:r><w:object><v:shape id="_x0000_i1026" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f" o:ole=""><v:imagedata r:id="rIdImage"/></v:shape></w:object></w:r></w:p>
+<w:p><w:r><w:object><v:shape id="_x0000_i1027" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape><w:control r:id="rIdUnknown"/></w:object></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let ole_source = minimal_package(
+        &ole_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"ole-preview"),
+            ("custom/item.bin", b"ole-binary"),
+        ],
+    );
+    let ole_result = normalize_package(ole_source.clone()).unwrap();
+    assert_eq!(ole_result.normalized_legacy_image_count, 0);
+    assert_eq!(ole_result.data, ole_source);
+
+    let fallback_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Modern</w:t></mc:Choice><mc:Fallback><w:pict><v:shape id="_x0000_i1028" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let fallback_source = minimal_package(
+        &fallback_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"fallback-image"),
+        ],
+    );
+    let fallback_result = normalize_package(fallback_source.clone()).unwrap();
+    assert_eq!(fallback_result.normalized_legacy_image_count, 0);
+    assert_eq!(fallback_result.data, fallback_source);
+}
+
+#[test]
+fn skips_active_vml_strokes_and_fills_but_converts_explicitly_disabled_ones() {
+    let active_cases = [
+        r#"<v:stroke on="t" color="red"/>"#,
+        r#"<v:stroke color="red"/>"#,
+        r#"<v:fill on="t" color="yellow"/>"#,
+        r#"<v:fill color="yellow"/>"#,
+    ];
+    for child in active_cases {
+        let doc = format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1030" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/>{child}</v:shape></w:pict></w:r></w:p>
+</w:body></w:document>"##,
+        );
+        let source = minimal_package(
+            &doc,
+            &[
+                ("word/_rels/document.xml.rels", RELS),
+                ("word/media/image1.png", b"styled-image"),
+            ],
+        );
+        let result = normalize_package(source.clone()).unwrap();
+        assert_eq!(
+            result.normalized_legacy_image_count, 0,
+            "expected {child} to prevent VML conversion"
+        );
+        assert_eq!(result.data, source);
+    }
+
+    let disabled_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1031" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/><v:stroke on="f" color="red"/><v:fill on="false" color="yellow"/></v:shape></w:pict></w:r></w:p>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1032" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/><v:stroke on="0"/><v:fill on="0"/></v:shape></w:pict></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let disabled_source = minimal_package(
+        &disabled_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"disabled-style-image"),
+        ],
+    );
+    let disabled_result = normalize_package(disabled_source).unwrap();
+    assert_eq!(disabled_result.normalized_legacy_image_count, 2);
+    let xml = String::from_utf8(read_part(&disabled_result.data, "word/document.xml")).unwrap();
+    assert!(!xml.contains("<w:pict"));
+    assert_eq!(xml.matches("<w:drawing").count(), 2);
+}
+
+#[test]
+fn converts_unitless_vml_css_lengths_as_pixels_and_enforces_i32_emu_bound() {
+    let unitless_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1040" type="#_x0000_t75" style="width:100;height:50" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let unitless_source = minimal_package(
+        &unitless_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"unitless-image"),
+        ],
+    );
+    let unitless_result = normalize_package(unitless_source).unwrap();
+    assert_eq!(unitless_result.normalized_legacy_image_count, 1);
+    let xml = String::from_utf8(read_part(&unitless_result.data, "word/document.xml")).unwrap();
+    assert!(
+        xml.contains(r#"cx="952500" cy="476250""#),
+        "expected unitless 100x50 to convert as 96 DPI px: {xml}"
+    );
+
+    // 300000 * 9525 = 2_857_500_000 > i32::MAX (2_147_483_647)
+    let oversized_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><w:pict><v:shape id="_x0000_i1041" type="#_x0000_t75" style="width:300000;height:50" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p>
+</w:body></w:document>"##,
+    );
+    let oversized_source = minimal_package(
+        &oversized_doc,
+        &[
+            ("word/_rels/document.xml.rels", RELS),
+            ("word/media/image1.png", b"oversized-image"),
+        ],
+    );
+    let oversized_result = normalize_package(oversized_source.clone()).unwrap();
+    assert_eq!(oversized_result.normalized_legacy_image_count, 0);
+    assert_eq!(oversized_result.data, oversized_source);
+}
