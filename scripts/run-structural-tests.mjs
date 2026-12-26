@@ -44,6 +44,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-features-roundtrip.ts',
   'test-excel-font-picker-search-pin.mjs',
   'test-excel-format-picker-width.mjs',
+  'test-excel-formula-recalc.ts',
   'test-excel-frame-scroll.mjs',
   'test-excel-live-resize.mjs',
   'test-excel-style-roundtrip.ts',
