@@ -53,6 +53,8 @@ function disposeCurrent(): void {
   renderCountSinceTrim = 0
   if (!current) return
   for (const font of current.fonts.values()) destroyObject(font)
+  current.annotationsByPage?.clear()
+  current.annotationPageById?.clear()
   destroyObject(current.document)
   current = null
   try {
@@ -102,6 +104,8 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         journalEnabled: false,
         fonts: new Map(),
         fontDescriptors: new Map(),
+        annotationsByPage: new Map(),
+        annotationPageById: new Map(),
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
@@ -189,10 +193,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     return { result: textLayerForPage(state, request.pageIndex) }
   }
   if (request.type === 'upsertText') {
+    let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Edit PDF text', () => {
-      upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
+      affectedPage = upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -210,7 +215,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         request.auxFonts,
       )
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -220,32 +225,40 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
     })
-    const result = mutationResult(state, { previewImageIds: new Set([request.annotation.id]) })
+    const result = mutationResult(state, {
+      dirtyPages: [request.annotation.pageIndex],
+      previewImageIds: new Set([request.annotation.id]),
+    })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
   if (request.type === 'updateGeometry') {
+    let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Move or resize PDF annotation', () => {
-      updateAnnotationGeometry(state, request.annotation)
+      affectedPage = updateAnnotationGeometry(state, request.annotation)
     })
-    const result = mutationResult(
-      state,
-      request.annotation.type === 'image'
+    const result = mutationResult(state, {
+      dirtyPages: [affectedPage],
+      ...(request.annotation.type === 'image'
         ? { previewImageIds: new Set([request.annotation.id]) }
-        : undefined,
-    )
+        : {}),
+    })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
   if (request.type === 'deleteAnnotation') {
+    let affectedPage: number | undefined
     withOperation(state, 'Delete PDF annotation', () => {
-      deleteAnnotation(state, request.annotationId)
+      affectedPage = deleteAnnotation(state, request.annotationId)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(
+      state,
+      affectedPage !== undefined ? { dirtyPages: [affectedPage] } : undefined,
+    )
     return {
       result,
       transfer: mutationTransfer(result),
@@ -255,7 +268,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Delete PDF image', () => {
       deletePageImage(state, request.pageIndex, request.rect)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -265,7 +278,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state, { previewImageIds: 'all' })
+    const result = mutationResult(state, { previewImageIds: 'all', fullRebuild: true })
     return {
       result,
       transfer: mutationTransfer(result),

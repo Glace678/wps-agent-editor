@@ -4,7 +4,7 @@ import { destroyObject } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeRect } from './mupdf-geometry'
-import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
+import { findAnnotationOnPage, findEditableAnnotation, invalidateAnnotationIndex, isAnnotationIndexReady, writeMetadata } from './mupdf-annotations'
 import { applyTextAppearance } from './mupdf-appearance'
 
 export function withOperation(
@@ -21,6 +21,7 @@ export function withOperation(
     state.document.endOperation()
   } catch (error) {
     state.document.abandonOperation()
+    invalidateAnnotationIndex(state)
     throw error
   }
 }
@@ -67,8 +68,8 @@ export function createImageAnnotation(
 export function updateAnnotationGeometry(
   state: OpenDocumentState,
   record: PdfAnnotationRecord,
-): void {
-  const located = findEditableAnnotation(state, record.id)
+): number {
+  const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     if (record.type === 'text') {
@@ -79,6 +80,7 @@ export function updateAnnotationGeometry(
       located.annotation.update()
       writeMetadata(state, located.annotation, record)
     }
+    return located.pageIndex
   } finally {
     destroyObject(located.annotation)
     destroyObject(located.page)
@@ -90,16 +92,44 @@ export function upsertTextAnnotation(
   record: PdfTextAnnotationRecord,
   fontData?: ArrayBuffer,
   auxFonts?: PdfAuxFontPayload[],
-): void {
-  const located = findEditableAnnotation(state, record.id)
+): number {
+  const indexReady = isAnnotationIndexReady(state)
+  const indexedPage = state.annotationPageById?.get(record.id)
+  if (indexReady && indexedPage === undefined) {
+    const page = state.document.loadPage(record.pageIndex)
+    try {
+      const existing = findAnnotationOnPage(page, record.pageIndex, record.id)
+      if (existing) {
+        try {
+          applyTextAppearance(state, page, existing, record, fontData, auxFonts)
+        } finally {
+          destroyObject(existing)
+        }
+        return record.pageIndex
+      }
+      const annotation = page.createAnnotation('FreeText')
+      try {
+        annotation.setName(`WAE:${record.id}`)
+        annotation.setCreationDate(new Date())
+        applyTextAppearance(state, page, annotation, record, fontData, auxFonts)
+      } finally {
+        destroyObject(annotation)
+      }
+      return record.pageIndex
+    } finally {
+      destroyObject(page)
+    }
+  }
+
+  const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (located) {
     try {
       applyTextAppearance(state, located.page, located.annotation, record, fontData, auxFonts)
+      return located.pageIndex
     } finally {
       destroyObject(located.annotation)
       destroyObject(located.page)
     }
-    return
   }
 
   const page = state.document.loadPage(record.pageIndex)
@@ -112,6 +142,7 @@ export function upsertTextAnnotation(
     } finally {
       destroyObject(annotation)
     }
+    return record.pageIndex
   } finally {
     destroyObject(page)
   }
@@ -186,11 +217,13 @@ export function replaceBodyText(
   }
 }
 
-export function deleteAnnotation(state: OpenDocumentState, annotationId: string): void {
-  const located = findEditableAnnotation(state, annotationId)
+export function deleteAnnotation(state: OpenDocumentState, annotationId: string): number {
+  const pageIndexHint = state.annotationPageById?.get(annotationId)
+  const located = findEditableAnnotation(state, annotationId, pageIndexHint)
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     located.page.deleteAnnotation(located.annotation)
+    return located.pageIndex
   } finally {
     destroyObject(located.annotation)
     destroyObject(located.page)
