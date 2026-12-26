@@ -8,6 +8,13 @@ import {
 } from '../src/lightweight-office/agent/document-bridge'
 import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import { createPdfBridgeAdapter } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
+import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import type { PdfBatchReplaceStep, PdfMutationResult, PdfTextAnnotationRecord, PdfTextLayer } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { PDF_BASE_FONT } from '../src/lightweight-office/pdf/pdf-messages'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -1276,6 +1283,347 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyPdfBatchReplaceAndSaveQueue(): Promise<void> {
+  // 1. Atomic batchReplaceText dispatch via createPdfBridgeAdapter (annotation + multi-page body + font deduplication).
+  const batchCalls: PdfBatchReplaceStep[][] = []
+  let singleStepCalls = 0
+  let undoCalls = 0
+  const appliedResults: PdfMutationResult[] = []
+  const invalidatedPages: number[] = []
+
+  const existingAnnot: PdfTextAnnotationRecord = {
+    id: 'annot-1',
+    type: 'text',
+    pageIndex: 0,
+    rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.08 },
+    text: 'Alpha note',
+    font: { fontId: 'sys:CustomSans', familyName: 'CustomSans', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  }
+
+  const pageLayers = new Map<number, PdfTextLayer>([
+    [0, {
+      pageIndex: 0,
+      lines: [],
+      images: [],
+      paragraphs: [{
+        text: 'Page 1 Alpha paragraph',
+        x: 0.1,
+        y: 0.3,
+        width: 0.5,
+        height: 0.06,
+        fontSize: 12,
+        lines: [{ text: 'Page 1 Alpha paragraph', x: 0.1, y: 0.3, width: 0.5, height: 0.06 }],
+      }],
+    }],
+    [1, {
+      pageIndex: 1,
+      lines: [],
+      images: [],
+      paragraphs: [{
+        text: 'Page 2 Alpha paragraph',
+        x: 0.1,
+        y: 0.4,
+        width: 0.5,
+        height: 0.06,
+        fontSize: 12,
+        lines: [{ text: 'Page 2 Alpha paragraph', x: 0.1, y: 0.4, width: 0.5, height: 0.06 }],
+      }],
+    }],
+  ])
+
+  let failNextBatch = false
+  const mockClient = {
+    async extractText() { return 'Alpha' },
+    async loadTextLayer(pageIndex: number) {
+      return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] }
+    },
+    invalidateTextLayer(pageIndex: number) { invalidatedPages.push(pageIndex) },
+    async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+      batchCalls.push(steps)
+      if (failNextBatch) {
+        failNextBatch = false
+        throw new Error('SIMULATED_MID_BATCH_FAILURE')
+      }
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async replaceBodyText(): Promise<PdfMutationResult> {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async upsertText(): Promise<PdfMutationResult> {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async undo(): Promise<PdfMutationResult> {
+      undoCalls += 1
+      return { annotations: [], canUndo: false, canRedo: true, dirty: false }
+    },
+  }
+
+  const mutationQueueRef = { current: Promise.resolve() }
+  const clientRef = { current: mockClient as never }
+  const pages = [
+    { index: 0, width: 300, height: 400 },
+    { index: 1, width: 300, height: 400 },
+  ]
+  const customFace = {
+    ...PDF_BASE_FONT,
+    fontId: 'sys:CustomSans',
+    familyName: 'CustomSans',
+    displayName: 'CustomSans',
+    faceName: 'CustomSans',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal' as const,
+    path: '/mock/CustomSans.ttf',
+  }
+
+  const adapter = createPdfBridgeAdapter(() => ({
+    filePath: '/mock/atomic.pdf',
+    pages,
+    canAnnotate: true,
+    clientRef,
+    pagesRef: { current: pages },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [existingAnnot] },
+    editEpochRef: { current: 0 },
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef,
+    bodyEditedPagesRef: { current: new Set<number>() },
+    forcedRerenderRef: { current: new Set<number>() },
+    textLayersRef: { current: new Map<number, PdfTextLayer>() },
+    setTextLayerVersion: () => {},
+    setRenderDispatchTick: () => {},
+    applyMutationResult: (res) => { appliedResults.push(res) },
+    eligibleFontFaces: [customFace, PDF_BASE_FONT],
+    selectFontFace: () => customFace,
+    upsertText: async () => {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    withWorkerTextFonts: async (_owner, record, apply) => {
+      const bytes = record.font.fontId.startsWith('builtin:') ? undefined : new Uint8Array([1, 2, 3, 4]).buffer
+      return apply(bytes, undefined)
+    },
+  }))
+
+  assert.ok(adapter.replaceText, 'PDF bridge adapter must expose replaceText')
+  const batchResult = await adapter.replaceText('Alpha', 'Beta', true)
+  assert.equal(batchResult.success, true)
+  assert.equal(batchResult.changed, true)
+  assert.equal(batchResult.replaced, 3)
+  assert.deepEqual(batchResult.updatedPages, [1, 2])
+  assert.equal(batchCalls.length, 1, 'replaceText(all: true) must dispatch exactly one batchReplaceText request')
+  assert.equal(singleStepCalls, 0, 'replaceText(all: true) must not fall back to per-match upsertText/replaceBodyText')
+  assert.equal(batchCalls[0].length, 3)
+  assert.equal(batchCalls[0][0].kind, 'annotation')
+  assert.equal(batchCalls[0][1].kind, 'body')
+  assert.equal(batchCalls[0][2].kind, 'body')
+  // Non-builtin font bytes attached once and deduplicated for subsequent steps using the same fontId.
+  const attachedByteSteps = batchCalls[0].filter((step) => step.fontData !== undefined)
+  assert.equal(attachedByteSteps.length, 1, 'shared non-builtin font bytes should be attached once per batch')
+  assert.equal(appliedResults.length, 1)
+  assert.deepEqual(invalidatedPages.sort(), [0, 1])
+
+  // Mid-batch rejection must NOT call client.undo() (worker abandonOperation handles rollback cleanly).
+  failNextBatch = true
+  const failedBatch = await adapter.replaceText('Alpha', 'Gamma', true)
+  assert.equal(failedBatch.success, false)
+  assert.equal(failedBatch.changed, false)
+  assert.match(failedBatch.error ?? '', /SIMULATED_MID_BATCH_FAILURE/)
+  assert.equal(undoCalls, 0, 'failed batchReplaceText must rely on abandonOperation rather than client.undo()')
+
+  // 2. Real MuPDF verification: atomic multi-step batchReplaceText, savedJournalPosition checkpoint,
+  //    redo-truncation reset, and mid-batch abandonOperation leaving canRedo === false.
+  await initializeMuPdf()
+  const buildMinimalTwoPagePdf = (): Uint8Array => {
+    const doc = new mupdf.PDFDocument()
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const page = doc.addPage([0, 0, 300, 400], 0, {}, `BT /F1 12 Tf 40 340 Td (Page ${i + 1} Alpha) Tj ET`)
+        doc.insertPage(-1, page)
+        page.destroy()
+      }
+      const buf = doc.saveToBuffer('compress=yes')
+      try {
+        return buf.asUint8Array().slice()
+      } finally {
+        buf.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  const createOpenState = (bytes: Uint8Array): OpenDocumentState => {
+    const document = new mupdf.PDFDocument(bytes)
+    const state: OpenDocumentState = {
+      documentId: `batch-test-${crypto.randomUUID()}`,
+      document,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new Map(),
+      fontDescriptors: new Map(),
+    }
+    openResult(state)
+    return state
+  }
+
+  const makeAnnot = (id: string, pageIndex: number, text: string): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.15, width: 0.5, height: 0.1 },
+    text,
+    font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  })
+
+  const pdfBytes = buildMinimalTwoPagePdf()
+  const state = createOpenState(pdfBytes)
+  const seedId = crypto.randomUUID()
+  const bodyId = crypto.randomUUID()
+  try {
+    // Seed an existing annotation before the batch.
+    withOperation(state, 'Seed annotation', () => {
+      upsertTextAnnotation(state, makeAnnot(seedId, 0, 'Alpha seed'))
+    })
+    assert.equal(state.document.getJournal().position, 1)
+
+    // Execute a mixed annotation + body replacement inside one withOperation().
+    withOperation(state, 'Replace PDF text', () => {
+      batchReplaceText(state, [
+        { kind: 'annotation', annotation: makeAnnot(seedId, 0, 'Beta seed') },
+        {
+          kind: 'body',
+          pageIndex: 1,
+          redactionRect: { x: 0.1, y: 0.1, width: 0.6, height: 0.1 },
+          annotation: makeAnnot(bodyId, 1, 'Page 2 Beta'),
+        },
+      ])
+    })
+    assert.equal(state.document.getJournal().position, 2, 'multi-step batchReplaceText must create one journal entry')
+    const afterBatch = mutationResult(state)
+    assert.equal(afterBatch.annotations.length, 2)
+    assert.equal(afterBatch.dirty, true)
+
+    // Record in-place save checkpoint at position 2.
+    state.savedJournalPosition = state.document.getJournal().position
+    assert.equal(mutationResult(state).dirty, false)
+
+    // One undo reverts BOTH the annotation edit and body replacement, and marks dirty again.
+    state.document.undo()
+    const afterUndo = mutationResult(state)
+    assert.equal(afterUndo.annotations.length, 1)
+    assert.equal(afterUndo.annotations[0].type === 'text' ? afterUndo.annotations[0].text : '', 'Alpha seed')
+    assert.equal(afterUndo.dirty, true, 'undoing past savedJournalPosition must mark document dirty')
+    assert.equal(afterUndo.canRedo, true)
+
+    // Redoing back to savedJournalPosition clears dirty again.
+    state.document.redo()
+    const afterRedo = mutationResult(state)
+    assert.equal(afterRedo.annotations.length, 2)
+    assert.equal(afterRedo.dirty, false, 'redoing back to savedJournalPosition must clear dirty')
+
+    // Undoing past savedJournalPosition and starting a new edit truncates redo and clears savedJournalPosition.
+    state.document.undo()
+    withOperation(state, 'Divergent edit', () => {
+      upsertTextAnnotation(state, makeAnnot(seedId, 0, 'Divergent branch'))
+    })
+    assert.equal(state.savedJournalPosition, null, 'truncating redo history past saved position must reset savedJournalPosition')
+    assert.equal(mutationResult(state).dirty, true)
+  } finally {
+    for (const font of state.fonts.values()) font.destroy()
+    state.document.destroy()
+  }
+
+  // Mid-batch failure triggers abandonOperation() and leaves canRedo === false.
+  const rollbackState = createOpenState(pdfBytes)
+  try {
+    assert.throws(
+      () => {
+        withOperation(rollbackState, 'Replace PDF text', () => {
+          batchReplaceText(rollbackState, [
+            { kind: 'annotation', annotation: makeAnnot(crypto.randomUUID(), 0, 'Should be abandoned') },
+            {
+              kind: 'body',
+              pageIndex: 99,
+              redactionRect: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+              annotation: makeAnnot(crypto.randomUUID(), 99, 'Invalid page'),
+            },
+          ])
+        })
+      },
+      /out of range/,
+    )
+    const afterFailure = mutationResult(rollbackState)
+    assert.equal(afterFailure.annotations.length, 0, 'abandoned batch must not leave partial edits')
+    assert.equal(afterFailure.canUndo, false)
+    assert.equal(afterFailure.canRedo, false, 'abandoned batch must leave zero entries on Redo stack')
+    assert.equal(afterFailure.dirty, false)
+  } finally {
+    for (const font of rollbackState.fonts.values()) font.destroy()
+    rollbackState.document.destroy()
+  }
+
+  // 3. Serialized save queuing: concurrent AI edit arriving during an in-place save waits behind mutationQueueRef.
+  const order: string[] = []
+  let releaseSaveWrite!: () => void
+  const saveWriteGate = new Promise<void>((resolve) => { releaseSaveWrite = resolve })
+  const sharedQueueRef = { current: Promise.resolve() }
+  const queuedAdapter = createPdfBridgeAdapter(() => ({
+    filePath: '/mock/queued.pdf',
+    pages,
+    canAnnotate: true,
+    clientRef,
+    pagesRef: { current: pages },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [] },
+    editEpochRef: { current: 0 },
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef: sharedQueueRef,
+    bodyEditedPagesRef: { current: new Set<number>() },
+    forcedRerenderRef: { current: new Set<number>() },
+    textLayersRef: { current: new Map<number, PdfTextLayer>() },
+    setTextLayerVersion: () => {},
+    setRenderDispatchTick: () => {},
+    applyMutationResult: () => {},
+    eligibleFontFaces: [PDF_BASE_FONT],
+    selectFontFace: () => PDF_BASE_FONT,
+    upsertText: async () => {
+      order.push('ai:insert')
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    withWorkerTextFonts: async (_owner, _record, apply) => apply(undefined, undefined),
+  }))
+
+  const savePromise = enqueuePdfSaveStep(sharedQueueRef, async () => {
+    order.push('save:start')
+    await saveWriteGate
+    order.push('save:end')
+    return { saved: true }
+  })
+  const concurrentAiPromise = queuedAdapter.insertText!('Concurrent AI note', 'end')
+
+  // Flush microtasks: save is in progress, AI edit must still be queued behind mutationQueueRef.
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(order, ['save:start'])
+
+  releaseSaveWrite()
+  const [saveOutcome, aiOutcome] = await Promise.all([savePromise, concurrentAiPromise])
+  assert.deepEqual(saveOutcome, { saved: true })
+  assert.equal(aiOutcome.success, true)
+  assert.deepEqual(order, ['save:start', 'save:end', 'ai:insert'])
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1635,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyPdfBatchReplaceAndSaveQueue()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

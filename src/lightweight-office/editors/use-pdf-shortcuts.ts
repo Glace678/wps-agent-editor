@@ -32,6 +32,7 @@ function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | n
 interface EditKeys {
   rootRef: RefObject<HTMLDivElement>
   enabled: () => boolean
+  historyEnabled?: () => boolean
   hasSelection: () => boolean
   clearSelection: () => void
   removeSelectedAnnotation: () => void
@@ -48,13 +49,15 @@ export function usePdfEditShortcuts(actions: EditKeys) {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const actions = latest.current
-      if (!actions.enabled()) return
+      const editEnabled = actions.enabled()
+      const historyEnabled = actions.historyEnabled ? actions.historyEnabled() : editEnabled
+      if (!editEnabled && !historyEnabled) return
       const root = actions.rootRef.current
       if (isBlockedShortcutTarget(root, event.target)) return
       const key = event.key.toLowerCase()
       const command = (event.ctrlKey || event.metaKey) && !event.altKey
-      const format = command && !event.shiftKey && ['b', 'i', 'u'].includes(key)
-      const history = command && (key === 'z' || key === 'y')
+      const format = editEnabled && command && !event.shiftKey && ['b', 'i', 'u'].includes(key)
+      const history = historyEnabled && command && (key === 'z' || key === 'y')
       const editable = isEditableTarget(event.target)
       // Inside a live text input / contentEditable, let native text undo/redo handle Ctrl+Z/Y,
       // and only intercept Ctrl+B/I/U when typing inside a PDF annotation box (never page input).
@@ -62,11 +65,13 @@ export function usePdfEditShortcuts(actions: EditKeys) {
         if (!format || !isPdfAnnotationEditor(root, event.target)) return
       }
       if (!command && isForeignInteractivePanel(root, event.target)) return
-      if (event.key === 'Escape') { actions.clearSelection(); return }
-      if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
-        event.preventDefault()
-        actions.removeSelectedAnnotation()
-        return
+      if (editEnabled) {
+        if (event.key === 'Escape') { actions.clearSelection(); return }
+        if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
+          event.preventDefault()
+          actions.removeSelectedAnnotation()
+          return
+        }
       }
       if (!format && !history) return
       event.preventDefault()

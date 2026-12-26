@@ -9,6 +9,7 @@ export interface OpenDocumentState {
   encrypted: boolean
   authenticated: boolean
   journalEnabled: boolean
+  savedJournalPosition: number | null
   fonts: Map<string, InstanceType<typeof mupdf.Font>>
   fontDescriptors: Map<string, PdfFontDescriptor>
 }

@@ -199,7 +199,7 @@ function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUnd
   return {
     canUndo: state.document.canUndo(),
     canRedo: state.document.canRedo(),
-    dirty: journal.position > 0,
+    dirty: state.savedJournalPosition === null || journal.position !== state.savedJournalPosition,
   }
 }
 

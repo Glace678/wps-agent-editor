@@ -405,7 +405,7 @@ test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom
   await expect(savedRedAnnot).toHaveCSS('color', 'rgb(255, 0, 0)')
 
   // 5. P1-5: Pressing Ctrl+Z while actively typing in a new text box does NOT delete the box via MuPDF journal undo.
-  await page.getByTestId('pdf-edit-mode').click()
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await page.getByTestId('pdf-tool-text').click()
   await page.locator('[data-edit-page="0"]').click({ position: { x: 420, y: 320 } })
   const activeEditor = page.locator('.pdf-annot-text[contenteditable="true"]')

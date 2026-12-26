@@ -71,6 +71,7 @@ function verifySaveUndoRedo(label: string, pdfBytes: ArrayBuffer, password?: str
     encrypted: Boolean(password),
     authenticated: !password,
     journalEnabled: false,
+    savedJournalPosition: 0,
     fonts: new Map(),
     fontDescriptors: new Map(),
   }
@@ -162,6 +163,7 @@ function verifyErrorGuardsAndNoLiveMutation(): void {
     encrypted,
     authenticated: true,
     journalEnabled: true,
+    savedJournalPosition: 0,
     fonts: new Map(),
     fontDescriptors: new Map(),
     document: {
