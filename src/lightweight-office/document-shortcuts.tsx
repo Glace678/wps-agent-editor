@@ -7,6 +7,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
+import { handleBinaryDocSave, type BinaryDocKind } from './utils/binary-doc-save'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 
 const ShortcutSettingsPanel = lazy(() =>
@@ -67,8 +68,10 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
  * 缩放/适配/旋转等由 PdfViewer 自己的按键监听处理，这里不注册对�?handler�?
  * dispatch 会以 no-handler 放行，不拦截事件�?
  */
+export { formatBinarySaveError, handleBinaryDocSave, isSaveCancelledError, type BinaryDocKind } from './utils/binary-doc-save'
+
 export function useBinaryDocShortcuts(
-  kind: 'word' | 'excel' | 'slide' | 'pdf' | null,
+  kind: BinaryDocKind | null,
   saveRef: MutableRefObject<(() => Promise<void>) | null>,
   tabNav?: {
     nextTab: () => void
@@ -78,18 +81,14 @@ export function useBinaryDocShortcuts(
   },
   printRef?: MutableRefObject<(() => void) | null>,
 ) {
+  const { t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
   const handlers = useMemo<ShortcutHandlerMap>(() => {
     if (!kind) return {}
     return {
       save: () => {
-        const pending = saveRef.current?.()
-        if (pending) {
-          void pending.catch((error) => {
-            console.error('Document save failed', error)
-          })
-        }
+        void handleBinaryDocSave(saveRef.current, { kind, t })
       },
       nextTab: () => tabNav?.nextTab(),
       previousTab: () => tabNav?.previousTab(),
@@ -134,7 +133,7 @@ export function useBinaryDocShortcuts(
       undo: () => false,
       redo: () => false,
     }
-  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
+  }, [kind, printRef, saveRef, setCurrentFile, t, tabNav])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
