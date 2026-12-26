@@ -8,6 +8,8 @@ import type {
   PdfRenderResult,
   PdfRotation,
   PdfSaveResult,
+  PdfSearchTextOptions,
+  PdfSearchTextResult,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfWorkerRequest,
@@ -504,6 +506,44 @@ export class MuPdfWorkerClient {
       endPage: options?.endPage,
       search: options?.search,
     })
+  }
+
+  searchText(query: string, options?: PdfSearchTextOptions): Promise<PdfSearchTextResult> {
+    return this.request<PdfSearchTextResult>({
+      type: 'searchText',
+      query,
+      maxHits: options?.maxHits,
+      epoch: options?.epoch,
+    })
+  }
+
+  /**
+   * Cancel queued/in-flight searchText requests on both client and worker
+   * without degrading the worker.
+   */
+  cancelSearch(options?: { minEpoch?: number }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const minEpoch = options?.minEpoch
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'searchText') continue
+      const staleEpoch = minEpoch === undefined
+        || (pending.epoch !== undefined && pending.epoch < minEpoch)
+      if (staleEpoch) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        pending.reject(new MuPdfClientError('search-cancelled', 'Superseded by a newer search request'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelSearch',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        minEpoch,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
   }
 
   loadTextLayer(pageIndex: number, priority?: 'high' | 'low'): Promise<PdfTextLayer> {

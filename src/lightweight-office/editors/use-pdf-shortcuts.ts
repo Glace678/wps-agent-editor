@@ -89,12 +89,27 @@ interface ViewKeys {
   toggleFit: (fit: 'page' | 'width') => void
   rotateBy: (angle: 90 | 270) => void
   focusPageInput: () => void
+  openFind?: () => void
+  isFindOpen?: () => boolean
+  closeFind?: () => void
   zoomInPdf: () => void
   zoomOutPdf: () => void
   zoomResetPdf: () => void
 }
 
-export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateBy, focusPageInput, zoomInPdf, zoomOutPdf, zoomResetPdf }: ViewKeys) {
+export function usePdfViewShortcuts({
+  rootRef,
+  setLayoutMode,
+  toggleFit,
+  rotateBy,
+  focusPageInput,
+  openFind,
+  isFindOpen,
+  closeFind,
+  zoomInPdf,
+  zoomOutPdf,
+  zoomResetPdf,
+}: ViewKeys) {
   useEffect(() => {
     const element = rootRef.current
     if (!element) return
@@ -111,8 +126,23 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
       if (isBlockedShortcutTarget(rootRef.current, event.target)) return
+      if (
+        event.key === 'Escape'
+        && !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && isFindOpen?.()
+        && !isPdfAnnotationEditor(rootRef.current, event.target)
+        && !isForeignInteractivePanel(rootRef.current, event.target)
+      ) {
+        event.preventDefault()
+        event.stopPropagation()
+        event.stopImmediatePropagation()
+        closeFind?.()
+        return
+      }
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
       const editable = isEditableTarget(event.target)
       if (event.shiftKey) {
         if (isDigitKey(event, 1) && !editable) {
@@ -128,6 +158,12 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
           event.preventDefault()
           rotateBy(270)
         }
+        return
+      }
+      if ((event.key.toLowerCase() === 'f' || event.code === 'KeyF') && openFind) {
+        event.preventDefault()
+        event.stopPropagation()
+        openFind()
         return
       }
       if (isDigitKey(event, 1) && !editable) {
@@ -152,5 +188,5 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [focusPageInput, rootRef, rotateBy, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
+  }, [closeFind, focusPageInput, isFindOpen, openFind, rootRef, rotateBy, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
 }

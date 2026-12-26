@@ -1546,3 +1546,133 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
 })
+
+function buildMultiPageTextPdfBase64(pageTexts: Array<string | null>): string {
+  const fontObjNum = 3
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const kidRefs: string[] = []
+  for (let i = 0; i < pageTexts.length; i += 1) {
+    const text = pageTexts[i]
+    const pageObjNum = objects.length + 1
+    kidRefs.push(`${pageObjNum} 0 R`)
+    if (text !== null) {
+      const contentObjNum = pageObjNum + 1
+      const escaped = text.replace(/[()\\]/g, '\\$&')
+      const stream = `BT /F1 18 Tf 40 320 Td (${escaped}) Tj ET\n`
+      objects.push(
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 ${fontObjNum} 0 R >> >> /Contents ${contentObjNum} 0 R >>`,
+      )
+      objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`)
+    } else {
+      objects.push(
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> >>',
+      )
+    }
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kidRefs.join(' ')}] /Count ${pageTexts.length} >>`
+
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const bytes = new TextEncoder().encode(pdf)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+test('PDF find bar searches across virtualized pages, highlights rotated quads, and detects scanned PDFs', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const screenshotDir = process.env.WAE_PDF_FIND_SCREENSHOT_DIR
+  const fixture = buildMultiPageTextPdfBase64([
+    'Alpha needle first and NEEDLE second',
+    'Middle page without match',
+    'Another middle page without match',
+    'Fourth page without match',
+    'Fifth page with final Needle match',
+  ])
+  await installPdfDesktopMock(page, fixture)
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  // Ctrl+F opens and focuses the PDF find bar without triggering native browser find.
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  // Search across all 5 pages (including off-screen page 5).
+  await findInput.fill('needle')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('1 / 3', { timeout: 15_000 })
+  const page0Highlights = page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-match]')
+  await expect(page0Highlights).toHaveCount(2)
+  await expect(page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')).toHaveCount(1)
+
+  if (screenshotDir) {
+    await page.screenshot({ path: path.join(screenshotDir, 'pdf-find-bar-matches.png') })
+  }
+
+  // Step to match 2 -> match 3 (jumps to off-screen page 5 and highlights it).
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('2 / 3')
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('3 / 3')
+  await expect(page.locator('[data-page-num="5"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')).toHaveCount(1)
+
+  // Rotate 90 degrees and verify the active highlight box remains visible inside page 5 bounds.
+  await page.getByTestId('pdf-rotate-right').click()
+  await expect(page.locator('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')).toBeVisible()
+  const rotatedBoxes = await page.evaluate(() => {
+    const pageEl = document.querySelector('[data-page-num="5"]')!.getBoundingClientRect()
+    const hlEl = document.querySelector('[data-testid="pdf-search-highlights-4"] [data-pdf-search-active="true"]')!.getBoundingClientRect()
+    return {
+      inside: hlEl.left >= pageEl.left - 1 && hlEl.right <= pageEl.right + 1
+        && hlEl.top >= pageEl.top - 1 && hlEl.bottom <= pageEl.bottom + 1,
+      width: hlEl.width,
+      height: hlEl.height,
+    }
+  })
+  expect(rotatedBoxes.inside).toBe(true)
+  expect(rotatedBoxes.width).toBeGreaterThan(2)
+  expect(rotatedBoxes.height).toBeGreaterThan(2)
+
+  if (screenshotDir) {
+    await page.screenshot({ path: path.join(screenshotDir, 'pdf-find-bar-rotated.png') })
+  }
+
+  // Escape dismisses the find bar and removes all highlight overlays.
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+  await expect(page.locator('[data-pdf-search-match]')).toHaveCount(0)
+})
+
+test('PDF find bar shows no-searchable-text notice on scanned image-only PDF', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const screenshotDir = process.env.WAE_PDF_FIND_SCREENSHOT_DIR
+  const scannedFixture = buildMultiPageTextPdfBase64([null, null])
+  await installPdfDesktopMock(page, scannedFixture)
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  await page.getByTestId('pdf-find-button').click()
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeFocused()
+  await findInput.fill('invoice')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('0 / 0', { timeout: 15_000 })
+  await expect(page.getByTestId('pdf-find-no-text-notice')).toBeVisible()
+
+  if (screenshotDir) {
+    await page.screenshot({ path: path.join(screenshotDir, 'pdf-find-bar-scanned.png') })
+  }
+})

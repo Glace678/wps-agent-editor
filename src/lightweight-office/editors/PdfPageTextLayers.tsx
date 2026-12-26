@@ -1,6 +1,8 @@
 import { Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { PdfNormalizedRect, PdfPageImage, PdfTextLine, PdfTextParagraph } from '../pdf/mupdf-protocol'
+import type { PdfNormalizedRect, PdfPageImage, PdfRotation, PdfTextLine, PdfTextParagraph } from '../pdf/mupdf-protocol'
+import { pdfCanonicalToViewRect } from '../pdf/pdf-coordinates'
+import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
 type InViewport = (rect: PdfNormalizedRect) => boolean
 
@@ -160,6 +162,52 @@ export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, hint
           }}
         />
       ))}
+    </div>
+  )
+}
+
+export function PdfMatchHighlightLayer({
+  pageIndex,
+  matches,
+  activeMatchIndex,
+  rotation,
+}: {
+  pageIndex: number
+  matches: readonly PdfPageSearchMatch[]
+  activeMatchIndex: number
+  rotation: PdfRotation
+}) {
+  if (matches.length === 0) return null
+  return (
+    <div
+      className="pointer-events-none absolute inset-0"
+      data-testid={`pdf-search-highlights-${pageIndex}`}
+    >
+      {matches.map((match) => {
+        const isActive = match.matchIndex === activeMatchIndex
+        return match.rects.map((rect, rectIndex) => {
+          const viewRect = pdfCanonicalToViewRect(rect, rotation)
+          return (
+            <div
+              key={`${match.matchIndex}-${rectIndex}`}
+              data-pdf-search-match={match.matchIndex}
+              data-pdf-search-active={isActive ? 'true' : undefined}
+              className={cn(
+                'absolute rounded-[2px] mix-blend-multiply',
+                isActive
+                  ? 'bg-amber-500/60 ring-1 ring-amber-600/80'
+                  : 'bg-yellow-300/45',
+              )}
+              style={{
+                left: `${viewRect.x * 100}%`,
+                top: `${viewRect.y * 100}%`,
+                width: `${viewRect.width * 100}%`,
+                height: `${viewRect.height * 100}%`,
+              }}
+            />
+          )
+        })
+      })}
     </div>
   )
 }

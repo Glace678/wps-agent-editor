@@ -1,4 +1,5 @@
-import type { PdfExtractTextOptions, PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfExtractTextOptions, PdfNormalizedRect, PdfPageImage, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS, normalizeQuadToRect } from './pdf-search'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
 import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-limits'
@@ -264,6 +265,80 @@ export function textLayerForPage(
 }
 
 const EXTRACT_TEXT_SHRINK_INTERVAL = 10
+const SEARCH_TEXT_SHRINK_INTERVAL = 10
+
+export function searchDocumentText(
+  state: OpenDocumentState,
+  query: string,
+  options?: PdfSearchTextOptions,
+): PdfSearchTextResult {
+  const needle = query.trim()
+  const totalPages = state.document.countPages()
+  if (!needle || totalPages <= 0) {
+    return {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: totalPages > 0,
+    }
+  }
+  const maxHits = Math.max(
+    1,
+    Math.min(
+      Number.isFinite(options?.maxHits) ? Math.floor(options!.maxHits!) : DEFAULT_PDF_SEARCH_MAX_HITS,
+      MAX_PDF_SEARCH_MAX_HITS,
+    ),
+  )
+  const matches: PdfSearchMatch[] = []
+  let truncated = false
+  let hasSelectableText = false
+
+  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const bounds = pageBounds(page)
+      const rawHits = page.search(needle, 'ignore-case')
+      if (rawHits.length > 0) {
+        hasSelectableText = true
+        for (const hitQuads of rawHits) {
+          const rects: PdfNormalizedRect[] = []
+          for (const quad of hitQuads) {
+            const rect = normalizeQuadToRect(quad, bounds)
+            if (rect) rects.push(rect)
+          }
+          if (rects.length === 0) continue
+          if (matches.length >= maxHits) {
+            truncated = true
+            break
+          }
+          matches.push({ pageIndex, rects })
+        }
+      } else if (!hasSelectableText) {
+        const structuredText = page.toStructuredText('')
+        try {
+          if (structuredText.asText().trim().length > 0) {
+            hasSelectableText = true
+          }
+        } finally {
+          destroyObject(structuredText)
+        }
+      }
+      if (truncated) break
+    } finally {
+      destroyObject(page)
+      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+  }
+
+  return {
+    query: needle,
+    matches,
+    truncated,
+    hasSelectableText,
+  }
+}
 
 export function extractText(
   state: OpenDocumentState,
