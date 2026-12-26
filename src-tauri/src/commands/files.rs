@@ -457,13 +457,22 @@ fn resolve_session_path(
     request: PathAccessRequest,
     expect_directory: bool,
 ) -> AppResult<StoredSessionPath> {
-    let (path, writable) = files.access.resolve_with_permissions(
+    let (path, writable, source) = files.access.resolve_with_source(
         owner,
         &request.path,
         &request.grant_id,
         false,
         Some(expect_directory),
     )?;
+    if matches!(
+        source,
+        GrantSource::Attachment | GrantSource::Startup | GrantSource::SaveDialog
+    ) {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Attachment and time-bounded grants cannot be persisted in the file session",
+        ));
+    }
     if !expect_directory {
         ensure_file_can_be_opened(&path)?;
     }
@@ -954,6 +963,122 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(revoked.code, "access-denied");
+    }
+
+    #[test]
+    fn session_save_rejects_readonly_attachment_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("attachment.txt");
+        std::fs::write(&file, "attachment").unwrap();
+        let services =
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap();
+
+        let attachment = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let error = resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: attachment.path,
+                grant_id: attachment.grant_id,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ACCESS_DENIED);
+    }
+
+    #[test]
+    fn session_save_rejects_time_bounded_startup_and_save_dialog_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("document.txt");
+        std::fs::write(&file, "content").unwrap();
+        let services =
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap();
+
+        let startup = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Startup)
+            .unwrap();
+        let startup_error = resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: startup.path,
+                grant_id: startup.grant_id,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(startup_error.code, crate::error::codes::ACCESS_DENIED);
+
+        let save_dialog = services.access.grant_save_target("main", &file).unwrap();
+        let save_error = resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: save_dialog.path,
+                grant_id: save_dialog.grant_id,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(save_error.code, crate::error::codes::ACCESS_DENIED);
+
+        // Legitimate non-expiring workspace sources must still be persistable.
+        let home = services
+            .access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        assert!(resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: home.path.clone(),
+                grant_id: home.grant_id.clone(),
+            },
+            true,
+        )
+        .is_ok());
+
+        let child = services
+            .access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        for grant in [
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::Dialog)
+                .unwrap(),
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap(),
+            services
+                .access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap(),
+            child,
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::Session)
+                .unwrap(),
+        ] {
+            assert!(resolve_session_path(
+                "main",
+                &services,
+                PathAccessRequest {
+                    path: grant.path,
+                    grant_id: grant.grant_id,
+                },
+                false,
+            )
+            .is_ok());
+        }
     }
 
     #[test]
