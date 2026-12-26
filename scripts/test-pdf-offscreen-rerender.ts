@@ -6,15 +6,27 @@
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { mock } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { PdfPageInfo, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
 
+interface MockBitmap {
+  id: string
+  width: number
+  height: number
+  closed: boolean
+  close(): void
+}
+
 interface RenderedPage {
-  url: string
+  bitmap?: ImageBitmap
+  rgba?: ArrayBuffer
+  renderId: number
   targetWidth: number
   rotation: PdfRotation
   deviceScale: number
+  width: number
+  height: number
+  decodedBytes: number
 }
 
 interface InFlightRender {
@@ -66,7 +78,7 @@ interface VisibleRendersModule {
     targetWidthAll: number,
     renderedPages: Map<number, RenderedPage>,
     inFlightRenders: Map<number, InFlightRender>,
-    revokeBlobUrl?: (url: string) => void,
+    onEvict?: (rendered: RenderedPage) => void,
   ) => { staleWidths: Map<number, number>; evictedCachedBitmap: boolean }
   dispatchPdfVisibleRenders: (
     options: PdfVisibleRendersDispatchOptions,
@@ -86,24 +98,45 @@ interface DeferredRender {
   pageIndex: number
   width: number
   rotation: PdfRotation
-  resolve: (pngByte: number) => void
+  resolveBitmap: (tag: string) => MockBitmap
+  resolveRgba: () => void
 }
 
-function makeFakeClient() {
+function makeFakeClient(closedTags: string[]) {
   const requests: DeferredRender[] = []
   const client: PdfRenderClient = {
     render(pageIndex: number, targetWidth: number, rotation: PdfRotation): Promise<PdfRenderResult> {
       return new Promise<PdfRenderResult>((resolve) => {
+        const height = Math.round(targetWidth * 1.4)
         requests.push({
           pageIndex,
           width: targetWidth,
           rotation,
-          resolve(pngByte: number) {
+          resolveBitmap(tag: string) {
+            const bitmap: MockBitmap = {
+              id: tag,
+              width: targetWidth,
+              height,
+              closed: false,
+              close() {
+                this.closed = true
+                closedTags.push(tag)
+              },
+            }
             resolve({
               pageIndex,
               width: targetWidth,
-              height: Math.round(targetWidth * 1.4),
-              png: Uint8Array.of(137, 80, 78, 71, pngByte).buffer,
+              height,
+              bitmap: bitmap as unknown as ImageBitmap,
+            })
+            return bitmap
+          },
+          resolveRgba() {
+            resolve({
+              pageIndex,
+              width: targetWidth,
+              height,
+              rgba: new ArrayBuffer(targetWidth * height * 4),
             })
           },
         })
@@ -114,7 +147,8 @@ function makeFakeClient() {
 }
 
 function makeHarness(pageCount = 12) {
-  const { client, requests } = makeFakeClient()
+  const closedTags: string[] = []
+  const { client, requests } = makeFakeClient(closedTags)
   const pages: PdfPageInfo[] = Array.from({ length: pageCount }, (_, index) => ({
     index,
     width: 600,
@@ -157,6 +191,7 @@ function makeHarness(pageCount = 12) {
   return {
     state,
     requests,
+    closedTags,
     dispatch,
     getRevision: () => revision,
   }
@@ -169,184 +204,143 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 async function testOffscreenForcedRerenderEvictsAndRerendersOnScrollBack(): Promise<void> {
-  const createdUrls: string[] = []
-  const revokedUrls: string[] = []
-  let urlSeq = 0
-  const originalCreate = URL.createObjectURL
-  const originalRevoke = URL.revokeObjectURL
-  URL.createObjectURL = () => {
-    const url = `blob:pdf-test/${++urlSeq}`
-    createdUrls.push(url)
-    return url
-  }
-  URL.revokeObjectURL = (url: string) => {
-    revokedUrls.push(url)
-  }
-  mock.timers.enable({ apis: ['setTimeout'] })
-  try {
-    const harness = makeHarness(12)
+  const harness = makeHarness(12)
 
-    // 1. Render initial visible range [0, 1] and cache page 0's bitmap.
-    harness.dispatch([0, 1], [0])
-    assert.equal(harness.requests.length, 2)
-    harness.requests[0]!.resolve(1)
-    harness.requests[1]!.resolve(2)
-    await flushMicrotasks()
-    const stalePage0Url = harness.state.renderedPagesRef.current.get(0)?.url
-    assert.equal(stalePage0Url, 'blob:pdf-test/1')
+  // 1. Render initial visible range [0, 1] and cache page 0's bitmap.
+  harness.dispatch([0, 1], [0])
+  assert.equal(harness.requests.length, 2)
+  // At DPR=1 and displayWidth=500, deviceScale is 1.5 -> requiredWidth = 750.
+  assert.equal(harness.requests[0]!.width, 750)
+  const firstPage0Bitmap = harness.requests[0]!.resolveBitmap('page-0-v1')
+  harness.requests[1]!.resolveBitmap('page-1-v1')
+  await flushMicrotasks()
+  const stalePage0RenderId = harness.state.renderedPagesRef.current.get(0)?.renderId
+  assert.ok(stalePage0RenderId !== undefined)
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.bitmap, firstPage0Bitmap as unknown as ImageBitmap)
 
-    // 2. Scroll away to [10, 11]; page 0 stays cached in the 20-page LRU cache.
-    harness.dispatch([10, 11], [10])
-    assert.equal(harness.requests.length, 4)
-    harness.requests[2]!.resolve(10)
-    harness.requests[3]!.resolve(11)
-    await flushMicrotasks()
-    assert.equal(harness.state.renderedPagesRef.current.get(0)?.url, stalePage0Url)
+  // 2. Scroll away to [10, 11]; page 0 stays cached in the 20-page LRU cache.
+  harness.dispatch([10, 11], [10])
+  assert.equal(harness.requests.length, 4)
+  harness.requests[2]!.resolveBitmap('page-10-v1')
+  harness.requests[3]!.resolveBitmap('page-11-v1')
+  await flushMicrotasks()
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.renderId, stalePage0RenderId)
+  assert.equal(firstPage0Bitmap.closed, false)
 
-    // 3. Edit / undo off-screen page 0 while viewing [10, 11].
-    const revisionBeforeEvict = harness.getRevision()
-    harness.state.forcedRerenderRef.current.add(0)
-    harness.dispatch([10, 11], [10])
+  // 3. Edit / undo off-screen page 0 while viewing [10, 11].
+  const revisionBeforeEvict = harness.getRevision()
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.dispatch([10, 11], [10])
 
-    // Page 0's stale bitmap must be evicted, its blob URL scheduled for revoke,
-    // renderRevision incremented, and forcedRerenderRef cleared.
-    assert.equal(harness.state.renderedPagesRef.current.has(0), false, 'off-screen forced page must be evicted from renderedPagesRef')
-    assert.equal(harness.state.forcedRerenderRef.current.size, 0, 'forcedRerenderRef must be cleared after dispatch')
-    assert.equal(harness.getRevision(), revisionBeforeEvict + 1, 'setRenderRevision must increment when cached bitmap is evicted')
-    mock.timers.tick(500)
-    assert.deepEqual(revokedUrls, [stalePage0Url], 'evicted off-screen blob URL must be scheduled for revocation')
+  // Page 0's stale bitmap must be evicted, closed immediately, renderRevision incremented, and forcedRerenderRef cleared.
+  assert.equal(harness.state.renderedPagesRef.current.has(0), false, 'off-screen forced page must be evicted from renderedPagesRef')
+  assert.equal(harness.state.forcedRerenderRef.current.size, 0, 'forcedRerenderRef must be cleared after dispatch')
+  assert.equal(harness.getRevision(), revisionBeforeEvict + 1, 'setRenderRevision must increment when cached bitmap is evicted')
+  assert.deepEqual(harness.closedTags, ['page-0-v1'], 'evicted off-screen ImageBitmap must be closed immediately')
 
-    // 4. Scroll back to [0, 1]; page 0 must dispatch a fresh render (not reuse stale cache).
-    const requestCountBeforeReturn = harness.requests.length
-    harness.dispatch([0, 1], [0])
-    const returnedRequests = harness.requests.slice(requestCountBeforeReturn)
-    assert.deepEqual(
-      returnedRequests.map((req) => req.pageIndex),
-      [0],
-      'scrolling back to evicted off-screen page must dispatch a fresh render (while unedited page 1 hits cache)',
-    )
-    returnedRequests[0]!.resolve(99)
-    await flushMicrotasks()
-    const freshPage0Url = harness.state.renderedPagesRef.current.get(0)?.url
-    assert.ok(freshPage0Url && freshPage0Url !== stalePage0Url, 'fresh bitmap must replace evicted off-screen page')
-  } finally {
-    mock.timers.reset()
-    URL.createObjectURL = originalCreate
-    URL.revokeObjectURL = originalRevoke
-  }
+  // 4. Scroll back to [0, 1]; page 0 must dispatch a fresh render (not reuse stale cache).
+  const requestCountBeforeReturn = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  const returnedRequests = harness.requests.slice(requestCountBeforeReturn)
+  assert.deepEqual(
+    returnedRequests.map((req) => req.pageIndex),
+    [0],
+    'scrolling back to evicted off-screen page must dispatch a fresh render (while unedited page 1 hits cache)',
+  )
+  returnedRequests[0]!.resolveBitmap('page-0-v2')
+  await flushMicrotasks()
+  const freshPage0RenderId = harness.state.renderedPagesRef.current.get(0)?.renderId
+  assert.ok(freshPage0RenderId && freshPage0RenderId !== stalePage0RenderId, 'fresh bitmap must replace evicted off-screen page')
 }
 
 async function testOffscreenStaleInFlightRenderCannotRepopulateCache(): Promise<void> {
-  const originalCreate = URL.createObjectURL
-  const originalRevoke = URL.revokeObjectURL
-  let urlSeq = 0
-  URL.createObjectURL = () => `blob:pdf-inflight/${++urlSeq}`
-  URL.revokeObjectURL = () => {}
-  try {
-    const harness = makeHarness(12)
+  const harness = makeHarness(12)
 
-    // Start rendering page 0, but leave it in-flight when user scrolls away.
-    harness.dispatch([0], [0])
-    assert.equal(harness.requests.length, 1)
-    const staleInFlight = harness.requests[0]!
-    assert.equal(harness.state.inFlightRendersRef.current.has(0), true)
+  // Start rendering page 0, but leave it in-flight when user scrolls away.
+  harness.dispatch([0], [0])
+  assert.equal(harness.requests.length, 1)
+  const staleInFlight = harness.requests[0]!
+  assert.equal(harness.state.inFlightRendersRef.current.has(0), true)
 
-    // Scroll to [10] and force re-render of off-screen page 0 (not cached yet, only in-flight).
-    const revisionBefore = harness.getRevision()
-    harness.state.forcedRerenderRef.current.add(0)
-    harness.dispatch([10], [10])
-    assert.equal(harness.state.inFlightRendersRef.current.has(0), false, 'stale in-flight entry for off-screen forced page must be cleared')
-    assert.equal(harness.getRevision(), revisionBefore, 'no-op eviction of uncached page must not bump renderRevision')
+  // Scroll to [10] and force re-render of off-screen page 0 (not cached yet, only in-flight).
+  const revisionBefore = harness.getRevision()
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.dispatch([10], [10])
+  assert.equal(harness.state.inFlightRendersRef.current.has(0), false, 'stale in-flight entry for off-screen forced page must be cleared')
+  assert.equal(harness.getRevision(), revisionBefore, 'no-op eviction of uncached page must not bump renderRevision')
 
-    // Scroll back quickly while the old render is still unresolved: must dispatch a NEW render.
-    harness.dispatch([0], [0])
-    assert.equal(harness.requests.length, 3, 'quick scroll-back must not deduplicate against cleared stale in-flight render')
-    const freshInFlight = harness.requests[2]!
-    assert.equal(freshInFlight.pageIndex, 0)
+  // Scroll back quickly while the old render is still unresolved: must dispatch a NEW render.
+  harness.dispatch([0], [0])
+  assert.equal(harness.requests.length, 3, 'quick scroll-back must not deduplicate against cleared stale in-flight render')
+  const freshInFlight = harness.requests[2]!
+  assert.equal(freshInFlight.pageIndex, 0)
 
-    // Resolving the stale pre-edit render must be ignored and must not populate renderedPagesRef.
-    staleInFlight.resolve(1)
-    await flushMicrotasks()
-    assert.equal(harness.state.renderedPagesRef.current.has(0), false, 'stale pre-edit in-flight render must not repopulate cache')
+  // Resolving the stale pre-edit render must close its ImageBitmap and not populate renderedPagesRef.
+  const staleBitmap = staleInFlight.resolveBitmap('stale-inflight')
+  await flushMicrotasks()
+  assert.equal(harness.state.renderedPagesRef.current.has(0), false, 'stale pre-edit in-flight render must not repopulate cache')
+  assert.equal(staleBitmap.closed, true, 'dropped stale in-flight ImageBitmap must be closed')
 
-    // Resolving the fresh post-edit render populates renderedPagesRef.
-    freshInFlight.resolve(2)
-    await flushMicrotasks()
-    assert.equal(harness.state.renderedPagesRef.current.get(0)?.url, 'blob:pdf-inflight/1')
-  } finally {
-    URL.createObjectURL = originalCreate
-    URL.revokeObjectURL = originalRevoke
-  }
+  // Resolving the fresh post-edit render with RGBA fallback populates renderedPagesRef.
+  freshInFlight.resolveRgba()
+  await flushMicrotasks()
+  const populated = harness.state.renderedPagesRef.current.get(0)
+  assert.ok(populated?.rgba instanceof ArrayBuffer, 'JSDOM/Node RGBA fallback must populate renderedPagesRef')
+  assert.equal(populated.bitmap, undefined)
 }
 
 async function testVisibleForcedPageKeepsPlaceholderUntilNewBitmapArrives(): Promise<void> {
-  const revokedUrls: string[] = []
-  let urlSeq = 0
-  const originalCreate = URL.createObjectURL
-  const originalRevoke = URL.revokeObjectURL
-  URL.createObjectURL = () => `blob:pdf-visible/${++urlSeq}`
-  URL.revokeObjectURL = (url: string) => {
-    revokedUrls.push(url)
-  }
-  mock.timers.enable({ apis: ['setTimeout'] })
-  try {
-    const harness = makeHarness(4)
+  const harness = makeHarness(4)
 
-    // Render and cache visible page 0.
-    harness.dispatch([0, 1], [0])
-    harness.requests[0]!.resolve(1)
-    harness.requests[1]!.resolve(2)
-    await flushMicrotasks()
-    const oldUrl = harness.state.renderedPagesRef.current.get(0)?.url
-    assert.equal(oldUrl, 'blob:pdf-visible/1')
+  // Render and cache visible page 0.
+  harness.dispatch([0, 1], [0])
+  const oldBitmap = harness.requests[0]!.resolveBitmap('visible-old')
+  harness.requests[1]!.resolveBitmap('visible-1')
+  await flushMicrotasks()
+  const oldRenderId = harness.state.renderedPagesRef.current.get(0)?.renderId
+  assert.ok(oldRenderId !== undefined)
 
-    // Force re-render of currently visible page 0 (e.g. inline text commit / blur).
-    harness.state.forcedRerenderRef.current.add(0)
-    harness.dispatch([0, 1], [0])
+  // Force re-render of currently visible page 0 (e.g. inline text commit / blur).
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.dispatch([0, 1], [0])
 
-    // Old bitmap MUST remain in renderedPagesRef as placeholder while new render is in-flight.
-    assert.equal(harness.state.renderedPagesRef.current.get(0)?.url, oldUrl, 'visible forced page must keep old bitmap placeholder until fresh render resolves')
-    mock.timers.tick(500)
-    assert.deepEqual(revokedUrls, [], 'visible placeholder blob URL must not be revoked before new bitmap arrives')
-    assert.equal(harness.requests.length, 3)
-    assert.equal(harness.requests[2]!.pageIndex, 0)
+  // Old bitmap MUST remain in renderedPagesRef as placeholder while new render is in-flight.
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.renderId, oldRenderId, 'visible forced page must keep old bitmap placeholder until fresh render resolves')
+  assert.equal(oldBitmap.closed, false, 'visible placeholder ImageBitmap must not be closed before new bitmap arrives')
+  assert.equal(harness.requests.length, 3)
+  assert.equal(harness.requests[2]!.pageIndex, 0)
 
-    // Once the fresh render resolves, replace placeholder and schedule revoke of old URL.
-    harness.requests[2]!.resolve(99)
-    await flushMicrotasks()
-    const newUrl = harness.state.renderedPagesRef.current.get(0)?.url
-    assert.equal(newUrl, 'blob:pdf-visible/3')
-    mock.timers.tick(500)
-    assert.deepEqual(revokedUrls, [oldUrl], 'old placeholder blob URL must be revoked after new bitmap replaces it')
-  } finally {
-    mock.timers.reset()
-    URL.createObjectURL = originalCreate
-    URL.revokeObjectURL = originalRevoke
-  }
+  // Once the fresh render resolves, replace placeholder and close old bitmap.
+  const newBitmap = harness.requests[2]!.resolveBitmap('visible-new')
+  await flushMicrotasks()
+  const newEntry = harness.state.renderedPagesRef.current.get(0)
+  assert.equal(newEntry?.bitmap, newBitmap as unknown as ImageBitmap)
+  assert.equal(oldBitmap.closed, true, 'old placeholder ImageBitmap must be closed after new bitmap replaces it')
+  assert.deepEqual(harness.closedTags, ['visible-old'])
 }
 
 function testConsumeForcedRerendersUnit(): void {
-  const revoked: string[] = []
+  const evictedIds: number[] = []
   const forced = new Set([0, 2, 5])
   const targets = new Set([0, 1])
   const renderedPages = new Map<number, RenderedPage>([
-    [0, { url: 'blob:page-0', targetWidth: 1000, rotation: 0, deviceScale: 2 }],
-    [2, { url: 'blob:page-2', targetWidth: 1000, rotation: 0, deviceScale: 2 }],
+    [0, { renderId: 1, targetWidth: 750, rotation: 0, deviceScale: 1.5, width: 750, height: 1050, decodedBytes: 750 * 1050 * 4 }],
+    [2, { renderId: 2, targetWidth: 750, rotation: 0, deviceScale: 1.5, width: 750, height: 1050, decodedBytes: 750 * 1050 * 4 }],
   ])
   const inFlight = new Map<number, InFlightRender>([
-    [0, { width: 1000, rotation: 0, sequence: 1 }],
-    [2, { width: 1000, rotation: 0, sequence: 2 }],
-    [5, { width: 1000, rotation: 0, sequence: 3 }],
+    [0, { width: 750, rotation: 0, sequence: 1 }],
+    [2, { width: 750, rotation: 0, sequence: 2 }],
+    [5, { width: 750, rotation: 0, sequence: 3 }],
   ])
 
-  const result = consumeForcedRerenders(forced, targets, 1000, renderedPages, inFlight, (url) => revoked.push(url))
+  const result = consumeForcedRerenders(forced, targets, 750, renderedPages, inFlight, (rendered) => evictedIds.push(rendered.renderId))
 
   assert.equal(forced.size, 0)
   assert.equal(result.evictedCachedBitmap, true)
-  assert.deepEqual([...result.staleWidths.entries()], [[0, 1000]])
+  assert.deepEqual([...result.staleWidths.entries()], [[0, 750]])
   assert.equal(renderedPages.has(0), true, 'visible page keeps placeholder bitmap')
   assert.equal(renderedPages.has(2), false, 'off-screen cached page is evicted')
-  assert.deepEqual(revoked, ['blob:page-2'])
+  assert.deepEqual(evictedIds, [2])
   assert.equal(inFlight.has(0), true, 'visible page in-flight entry is preserved for sequence bumping')
   assert.equal(inFlight.has(2), false, 'off-screen cached page in-flight entry is cleared')
   assert.equal(inFlight.has(5), false, 'off-screen uncached page in-flight entry is cleared')

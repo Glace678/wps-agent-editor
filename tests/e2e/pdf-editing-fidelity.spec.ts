@@ -150,16 +150,17 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto('/')
 
-  const pageImg = page.locator('[data-page-num="1"] > img')
-  await pageImg.waitFor({ timeout: 30_000 })
+  const pageCanvas = page.locator('[data-page-num="1"] > canvas')
+  await pageCanvas.waitFor({ timeout: 30_000 })
   await page.waitForTimeout(300)
 
-  // 1. Crisp supersampled rendering even at DPR=1 (>= 1.9x naturalWidth/clientWidth)
-  const sharpness = await pageImg.evaluate((el: HTMLImageElement) => ({
-    naturalWidth: el.naturalWidth,
+  // 1. Crisp supersampled rendering even at DPR=1 (1.5x DPR budget: canvas.width / clientWidth ~= 1.5)
+  const sharpness = await pageCanvas.evaluate((el: HTMLCanvasElement) => ({
+    canvasWidth: el.width,
     clientWidth: el.clientWidth,
   }))
-  expect(sharpness.naturalWidth).toBeGreaterThanOrEqual(Math.floor(sharpness.clientWidth * 1.9))
+  expect(sharpness.canvasWidth).toBeGreaterThanOrEqual(Math.floor(sharpness.clientWidth * 1.45))
+  expect(sharpness.canvasWidth).toBeLessThanOrEqual(Math.ceil(sharpness.clientWidth * 1.55))
 
   // Enter edit mode
   await page.getByTestId('pdf-edit-mode').click()
@@ -250,7 +251,7 @@ test('PDF fit to page follows a height-only window resize without changing docum
   await installMock(page, await buildFidelityTestPdf())
   await page.setViewportSize({width: 1360, height: 820})
   await page.goto('/')
-  await expect(page.locator('[data-page-num="1"] > img')).toBeVisible({timeout: 30_000})
+  await expect(page.locator('[data-page-num="1"] > canvas')).toBeVisible({timeout: 30_000})
   await page.getByTestId('pdf-fit-page').click()
   const box = () => page.locator('[data-page-num="1"]').first().evaluate(el => ({height:el.getBoundingClientRect().height, width:el.getBoundingClientRect().width}))
   const initial = await box()
@@ -280,9 +281,9 @@ test('a delayed image read cannot insert a first PDF’s image into the next doc
     }
   })
   await page.goto('/')
-  const pageImage = page.locator('[data-page-num="1"] > img')
-  await expect(pageImage).toBeVisible({ timeout: 30_000 })
-  const firstBitmap = await pageImage.getAttribute('src')
+  const pageCanvas = page.locator('[data-page-num="1"] > canvas')
+  await expect(pageCanvas).toBeVisible({ timeout: 30_000 })
+  const firstRenderId = await pageCanvas.getAttribute('data-render-id')
   await page.getByTestId('pdf-edit-mode').click()
   const chooseImage = async (name: string, width: number) => {
     const choosing = page.waitForEvent('filechooser')
@@ -294,8 +295,8 @@ test('a delayed image read cannot insert a first PDF’s image into the next doc
   const tab = page.getByTestId('shell-document-tab-bar').getByRole('tab').filter({ hasText: 'second.pdf' })
   await tab.click()
   await expect(tab).toHaveAttribute('aria-selected', 'true')
-  await expect(pageImage).toBeVisible()
-  await expect(pageImage).not.toHaveAttribute('src', firstBitmap ?? '')
+  await expect(pageCanvas).toBeVisible()
+  await expect(pageCanvas).not.toHaveAttribute('data-render-id', firstRenderId ?? '')
   await page.getByTestId('pdf-edit-mode').click()
   await page.evaluate(() => {
     const release = Reflect.get(window, '__WPS_RELEASE_IMAGE_READ__')
@@ -357,8 +358,8 @@ test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom
   await installMock(page, await buildFidelityTestPdf())
   await page.setViewportSize({ width: 1280, height: 600 })
   await page.goto('/')
-  const pageImg = page.locator('[data-page-num="1"] > img')
-  await expect(pageImg).toBeVisible({ timeout: 30_000 })
+  const pageCanvas = page.locator('[data-page-num="1"] > canvas')
+  await expect(pageCanvas).toBeVisible({ timeout: 30_000 })
 
   // 1. P2-1: Zoom Out from Fit Page steps below the fitted zoom rather than jumping back to a larger prior zoom.
   for (let i = 0; i < 5; i++) await page.getByTestId('pdf-zoom-in').click()
@@ -383,9 +384,9 @@ test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom
   await page.keyboard.press('Escape')
 
   // 3. P1-4: Under 90° rotation, background color sampling of the yellow code box still samples yellow.
-  const beforeRotateSrc = await pageImg.getAttribute('src')
+  const beforeRotateRenderId = await pageCanvas.getAttribute('data-render-id')
   await page.getByTestId('pdf-rotate-right').click()
-  await expect(pageImg).not.toHaveAttribute('src', beforeRotateSrc ?? '', { timeout: 15_000 })
+  await expect(pageCanvas).not.toHaveAttribute('data-render-id', beforeRotateRenderId ?? '', { timeout: 15_000 })
   await paragraphs.nth(1).click()
   const rotatedBg = await page.locator('[data-pdf-body-draft="true"] [data-pdf-text-viewport]')
     .evaluate((el) => getComputedStyle(el).backgroundColor)

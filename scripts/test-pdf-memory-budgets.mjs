@@ -5,7 +5,10 @@ import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles.ts'
 import { standaloneBuffer } from '../src/lightweight-office/pdf/pdf-viewer-utils.ts'
 import {
   DEFAULT_MAX_RENDERED_RGBA_BYTES,
+  MAX_PDF_DEVICE_SCALE,
   MAX_RENDERED_PAGES,
+  MIN_PDF_DEVICE_SCALE,
+  computePdfDeviceScale,
   computeRenderedRgbaBytes,
   evictRenderedLru,
   totalRenderedRgbaBytes,
@@ -60,75 +63,109 @@ async function testRgbaByteBudgetedLruEviction() {
   assert.equal(computeRenderedRgbaBytes(Number.NaN, 100), 0)
   assert.equal(DEFAULT_MAX_RENDERED_RGBA_BYTES, 96 * 1024 * 1024)
   assert.equal(MAX_RENDERED_PAGES, 20)
+  assert.equal(MIN_PDF_DEVICE_SCALE, 1.5)
+  assert.equal(MAX_PDF_DEVICE_SCALE, 2.5)
 
-  const revoked = []
-  const originalRevoke = URL.revokeObjectURL
-  URL.revokeObjectURL = (url) => { revoked.push(url) }
-  try {
-    const cache = new Map()
-    // Simulate scrolling through 20 A4 pages at 2x DPR with default 96 MiB ceiling.
-    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
-      const visible = new Set([pageIndex])
-      const targets = new Set([
-        pageIndex,
-        Math.min(19, pageIndex + 1),
-        Math.min(19, pageIndex + 2),
-        Math.max(0, pageIndex - 1),
-        Math.max(0, pageIndex - 2),
-      ])
-      cache.set(pageIndex, {
-        url: `blob:http://127.0.0.1/page-${pageIndex}`,
-        targetWidth: 1654,
-        rotation: 0,
-        deviceScale: 2,
-        width: 1654,
-        height: 2339,
-        decodedBytes: a4RgbaBytes,
-      })
-      evictRenderedLru(cache, targets, { visibleTargets: visible })
-      assert.ok(
-        totalRenderedRgbaBytes(cache) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
-        `expected RGBA bytes <= 96 MiB at page ${pageIndex}, got ${totalRenderedRgbaBytes(cache)}`,
-      )
-      assert.ok(cache.size <= MAX_RENDERED_PAGES)
-      assert.ok(cache.has(pageIndex), `visible page ${pageIndex} must never be evicted`)
-    }
-    // 6 pages * 14.76 MiB = 88.55 MiB <= 96 MiB; 7 pages would exceed 96 MiB.
-    assert.equal(cache.size, 6)
-    assert.ok(cache.has(19), 'most recently visible page stays cached')
-    assert.ok(!cache.has(0), 'oldest off-screen page was evicted')
-
-    // Extreme zoom pass-2 eviction: 32 MiB per page with 48 MiB budget evicts non-visible
-    // overscan pages while preserving the currently visible page.
-    const highZoomCache = new Map()
-    const hugePageBytes = computeRenderedRgbaBytes(2896, 2896) // ~32 MiB
-    for (const idx of [0, 1, 2]) {
-      highZoomCache.set(idx, {
-        url: `blob:http://127.0.0.1/zoom-${idx}`,
-        targetWidth: 2896,
-        rotation: 0,
-        deviceScale: 3,
-        width: 2896,
-        height: 2896,
-        decodedBytes: hugePageBytes,
-      })
-    }
-    const changed = evictRenderedLru(highZoomCache, new Set([0, 1, 2]), {
-      maxBytes: 48 * 1024 * 1024,
-      visibleTargets: new Set([1]),
-    })
-    assert.equal(changed, true)
-    assert.equal(highZoomCache.size, 1)
-    assert.ok(highZoomCache.has(1), 'currently visible page stays protected under extreme zoom')
-
-    // Evicted Blob URLs are revoked asynchronously via scheduleBlobUrlRevoke.
-    assert.equal(revoked.length, 0, 'evicted Blob URLs must not revoke synchronously')
-    await new Promise((resolve) => realTimeout(resolve, 350))
-    assert.ok(revoked.includes('blob:http://127.0.0.1/page-0'), 'evicted page 0 Blob URL was revoked')
-    assert.ok(revoked.includes('blob:http://127.0.0.1/zoom-0'), 'evicted overscan zoom page Blob URL was revoked')
-  } finally {
-    URL.revokeObjectURL = originalRevoke
+  // DPR-aware scale budget for an A4 900x1273 page:
+  // 1x DPR -> 1.5x (9.84 MiB), 2x DPR -> 2.0x (17.48 MiB), 3x-4x DPR -> 2.5x (27.32 MiB).
+  const a4DisplayW = 900
+  const a4DisplayH = 1273
+  const mib = 1024 * 1024
+  for (const [dpr, expectedScale, maxMib] of [
+    [1, 1.5, 9.85],
+    [1.5, 1.5, 9.85],
+    [2, 2.0, 17.5],
+    [3, 2.5, 27.35],
+    [4, 2.5, 27.35],
+  ]) {
+    const scale = computePdfDeviceScale(dpr, a4DisplayW, a4DisplayH)
+    assert.equal(scale, expectedScale, `expected scale ${expectedScale} at ${dpr}x DPR`)
+    const bytes = computeRenderedRgbaBytes(Math.round(a4DisplayW * scale), Math.round(a4DisplayH * scale))
+    assert.ok(bytes / mib <= maxMib, `expected <= ${maxMib} MiB at ${dpr}x DPR, got ${(bytes / mib).toFixed(2)} MiB`)
   }
+  // Single zoomed page is bounded by DEFAULT_MAX_RENDERED_RGBA_BYTES.
+  const extremeZoomScale = computePdfDeviceScale(3, 3200, 4526, DEFAULT_MAX_RENDERED_RGBA_BYTES)
+  assert.ok(extremeZoomScale < 2.5, 'extreme zoom must clamp deviceScale under RGBA budget')
+  const extremeZoomBytes = computeRenderedRgbaBytes(
+    Math.round(3200 * extremeZoomScale),
+    Math.round(4526 * extremeZoomScale),
+  )
+  assert.ok(
+    extremeZoomBytes <= DEFAULT_MAX_RENDERED_RGBA_BYTES + 65_536,
+    `expected bounded single-page RGBA bytes <= 96 MiB, got ${extremeZoomBytes}`,
+  )
+
+  const closedIds = []
+  const makeMockBitmap = (id, width, height) => ({
+    width,
+    height,
+    close() {
+      closedIds.push(id)
+    },
+  })
+
+  const cache = new Map()
+  // Simulate scrolling through 20 A4 pages at 2x DPR with default 96 MiB ceiling.
+  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+    const visible = new Set([pageIndex])
+    const targets = new Set([
+      pageIndex,
+      Math.min(19, pageIndex + 1),
+      Math.min(19, pageIndex + 2),
+      Math.max(0, pageIndex - 1),
+      Math.max(0, pageIndex - 2),
+    ])
+    cache.set(pageIndex, {
+      bitmap: makeMockBitmap(`page-${pageIndex}`, 1654, 2339),
+      renderId: pageIndex + 1,
+      targetWidth: 1654,
+      rotation: 0,
+      deviceScale: 2,
+      width: 1654,
+      height: 2339,
+      decodedBytes: a4RgbaBytes,
+    })
+    evictRenderedLru(cache, targets, { visibleTargets: visible })
+    assert.ok(
+      totalRenderedRgbaBytes(cache) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
+      `expected RGBA bytes <= 96 MiB at page ${pageIndex}, got ${totalRenderedRgbaBytes(cache)}`,
+    )
+    assert.ok(cache.size <= MAX_RENDERED_PAGES)
+    assert.ok(cache.has(pageIndex), `visible page ${pageIndex} must never be evicted`)
+  }
+  // 6 pages * 14.76 MiB = 88.55 MiB <= 96 MiB; 7 pages would exceed 96 MiB.
+  assert.equal(cache.size, 6)
+  assert.ok(cache.has(19), 'most recently visible page stays cached')
+  assert.ok(!cache.has(0), 'oldest off-screen page was evicted')
+  assert.ok(closedIds.includes('page-0'), 'evicted page 0 ImageBitmap was closed immediately')
+  assert.ok(!closedIds.includes('page-19'), 'retained visible page 19 ImageBitmap remains open')
+
+  // Extreme zoom pass-2 eviction: 32 MiB per page with 48 MiB budget evicts non-visible
+  // overscan pages while preserving the currently visible page.
+  const highZoomCache = new Map()
+  const hugePageBytes = computeRenderedRgbaBytes(2896, 2896) // ~32 MiB
+  for (const idx of [0, 1, 2]) {
+    highZoomCache.set(idx, {
+      bitmap: makeMockBitmap(`zoom-${idx}`, 2896, 2896),
+      renderId: 100 + idx,
+      targetWidth: 2896,
+      rotation: 0,
+      deviceScale: 2.5,
+      width: 2896,
+      height: 2896,
+      decodedBytes: hugePageBytes,
+    })
+  }
+  const changed = evictRenderedLru(highZoomCache, new Set([0, 1, 2]), {
+    maxBytes: 48 * 1024 * 1024,
+    visibleTargets: new Set([1]),
+  })
+  assert.equal(changed, true)
+  assert.equal(highZoomCache.size, 1)
+  assert.ok(highZoomCache.has(1), 'currently visible page stays protected under extreme zoom')
+  assert.ok(closedIds.includes('zoom-0'), 'evicted overscan zoom page 0 ImageBitmap was closed')
+  assert.ok(closedIds.includes('zoom-2'), 'evicted overscan zoom page 2 ImageBitmap was closed')
+  assert.ok(!closedIds.includes('zoom-1'), 'visible zoom page 1 ImageBitmap remains open')
 }
 
 function testOffscreenPageImageVirtualization() {

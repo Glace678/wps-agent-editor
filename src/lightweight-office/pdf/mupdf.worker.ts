@@ -151,7 +151,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
 
   requireAuthenticated(state)
   if (request.type === 'render') {
-    const result = renderPage(
+    const result = await renderPage(
       state,
       request.pageIndex,
       request.targetWidth,
@@ -167,7 +167,17 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       renderedPixelsSinceTrim = 0
       renderCountSinceTrim = 0
     }
-    return { result, transfer: [result.png] }
+    const supersededWhileRendering = request.epoch !== undefined
+      && latestRenderEpochByDoc?.documentId === request.documentId
+      && request.epoch < latestRenderEpochByDoc.epoch
+    if (supersededWhileRendering) {
+      result.bitmap?.close()
+      throw new PdfWorkerError('render-superseded', 'Superseded by a newer render request')
+    }
+    const transfer: Transferable[] = []
+    if (result.bitmap) transfer.push(result.bitmap)
+    else if (result.rgba) transfer.push(result.rgba)
+    return { result, transfer }
   }
   if (request.type === 'extractText') {
     return {

@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
-import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import type { RenderedPage } from './PdfViewer'
 
 export interface InFlightRender {
@@ -19,9 +18,12 @@ export type PdfRenderClient = Pick<MuPdfWorkerClient, 'render'>
 // pinning hundreds of MiB of decoded bitmaps in Chromium image/GPU caches.
 export const MAX_RENDERED_PAGES = 20
 export const DEFAULT_MAX_RENDERED_RGBA_BYTES = 96 * 1024 * 1024
+export const MIN_PDF_DEVICE_SCALE = 1.5
+export const MAX_PDF_DEVICE_SCALE = 2.5
 // Debounce re-rasterization during continuous Ctrl+Wheel zoom / sidebar drag
-// resize while CSS smoothly scales the existing crisp 2x bitmap at 60fps.
+// resize while CSS smoothly scales the existing crisp bitmap at 60fps.
 const WIDTH_CHANGE_DEBOUNCE_MS = 100
+let nextRenderedPageId = 1
 
 export interface PdfVisibleRendersOptions {
   clientRef: React.MutableRefObject<PdfRenderClient | null>
@@ -48,6 +50,42 @@ export interface PdfVisibleRendersOptions {
   renderSequenceRef: React.MutableRefObject<Map<number, number>>
   renderDispatchTick: number
   maxRenderedBytes?: number
+}
+
+export function computePdfDeviceScale(
+  devicePixelRatio: number,
+  pageDisplayWidth?: number,
+  pageDisplayHeight?: number,
+  maxRenderedBytes: number = DEFAULT_MAX_RENDERED_RGBA_BYTES,
+): number {
+  const safeDpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1
+  let scale = Math.min(Math.max(safeDpr, MIN_PDF_DEVICE_SCALE), MAX_PDF_DEVICE_SCALE)
+  if (
+    pageDisplayWidth !== undefined
+    && pageDisplayHeight !== undefined
+    && Number.isFinite(pageDisplayWidth) && pageDisplayWidth > 0
+    && Number.isFinite(pageDisplayHeight) && pageDisplayHeight > 0
+    && Number.isFinite(maxRenderedBytes) && maxRenderedBytes > 0
+  ) {
+    const baseBytes = pageDisplayWidth * pageDisplayHeight * 4
+    if (baseBytes > 0 && baseBytes * scale * scale > maxRenderedBytes) {
+      scale = Math.max(0.25, Math.sqrt(maxRenderedBytes / baseBytes))
+    }
+  }
+  return scale
+}
+
+export function releaseRenderedPage(rendered: RenderedPage | null | undefined): void {
+  if (!rendered) return
+  if (rendered.bitmap && typeof rendered.bitmap.close === 'function') {
+    try {
+      rendered.bitmap.close()
+    } catch {
+      // Ignore already-closed ImageBitmap instances.
+    }
+  }
+  rendered.bitmap = undefined
+  rendered.rgba = undefined
 }
 
 export function computeRenderedRgbaBytes(width: number, height: number): number {
@@ -82,7 +120,7 @@ export function evictRenderedLru(
   for (const [index, rendered] of renderedPages) {
     if (renderedPages.size <= maxPages && totalBytes <= maxBytes) break
     if (protectedTargets.has(index)) continue
-    scheduleBlobUrlRevoke(rendered.url)
+    releaseRenderedPage(rendered)
     renderedPages.delete(index)
     totalBytes -= rendered.decodedBytes ?? 0
     changed = true
@@ -95,7 +133,7 @@ export function evictRenderedLru(
     for (const [index, rendered] of renderedPages) {
       if (renderedPages.size <= maxPages && totalBytes <= maxBytes) break
       if (visibleTargets.has(index)) continue
-      scheduleBlobUrlRevoke(rendered.url)
+      releaseRenderedPage(rendered)
       renderedPages.delete(index)
       totalBytes -= rendered.decodedBytes ?? 0
       changed = true
@@ -115,7 +153,7 @@ export function consumeForcedRerenders(
   targetWidthAll: number,
   renderedPages: Map<number, RenderedPage>,
   inFlightRenders: Map<number, InFlightRender>,
-  revokeBlobUrl: (url: string) => void = scheduleBlobUrlRevoke,
+  onEvict: (rendered: RenderedPage) => void = releaseRenderedPage,
 ): ConsumeForcedRerendersResult {
   const staleWidths = new Map<number, number>()
   let evictedCachedBitmap = false
@@ -127,7 +165,7 @@ export function consumeForcedRerenders(
       }
       const cached = renderedPages.get(pageIndex)
       if (cached) {
-        revokeBlobUrl(cached.url)
+        onEvict(cached)
         renderedPages.delete(pageIndex)
         evictedCachedBitmap = true
       }
@@ -217,10 +255,9 @@ export function dispatchPdfVisibleRenders(
 
   // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
   // 避免提交后出现空白帧（点击外部时的闪烁）。
-  // 1K / 100% DPI 屏幕下默认 1x 栅格化发糊；使用 >=2x 超采样并严格对齐像素宽度，
-  // 避免 ±10% 旧图拉伸造成的双线性模糊。
-  const deviceScale = Math.min(Math.max(devicePixelRatio * 1.5, 2), 3)
-  const targetWidthAll = Math.max(64, Math.round(displayWidth * deviceScale))
+  // 按 DPR 分档预算（1x 保持 1.5x 锐度、HiDPI 保持原生上限 2.5x）并受单页 RGBA 预算约束。
+  const baseDeviceScale = computePdfDeviceScale(devicePixelRatio)
+  const targetWidthAll = Math.max(64, Math.round(displayWidth * baseDeviceScale))
   const { staleWidths, evictedCachedBitmap } = consumeForcedRerenders(
     forcedRerenderRef.current,
     targets,
@@ -234,13 +271,19 @@ export function dispatchPdfVisibleRenders(
 
   for (const pageIndex of renderTargets) {
     const forced = staleWidths.has(pageIndex)
-    const requiredWidth = targetWidthAll
+    const pageInfo = pages[pageIndex]
+    const swapped = rotation === 90 || rotation === 270
+    const pageDisplayHeight = pageInfo && pageInfo.width > 0 && pageInfo.height > 0
+      ? Math.max(64, Math.round(displayWidth * (swapped ? pageInfo.width / pageInfo.height : pageInfo.height / pageInfo.width)))
+      : displayWidth
+    const deviceScale = computePdfDeviceScale(devicePixelRatio, displayWidth, pageDisplayHeight, maxRenderedBytes)
+    const requiredWidth = Math.max(64, Math.round(displayWidth * deviceScale))
     const currentRendered = renderedPagesRef.current.get(pageIndex)
     if (
       !forced
       && currentRendered
       && currentRendered.rotation === rotation
-      && currentRendered.deviceScale === deviceScale
+      && Math.abs(currentRendered.deviceScale - deviceScale) < 1e-4
       && Math.abs(requiredWidth - currentRendered.targetWidth) <= 1
     ) continue
 
@@ -275,12 +318,15 @@ export function dispatchPdfVisibleRenders(
       && inFlightRendersRef.current.get(pageIndex)?.sequence === sequence
     void client.render(pageIndex, requiredWidth, rotation, { priority, epoch })
       .then((result) => {
-        if (!ownsRequest()) return
+        if (!ownsRequest()) {
+          result.bitmap?.close()
+          return
+        }
         inFlightRendersRef.current.delete(pageIndex)
-        if (!renderTargetsRef.current.has(pageIndex)) return
-        const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-        const pageInfo = pages[pageIndex]
-        const swapped = rotation === 90 || rotation === 270
+        if (!renderTargetsRef.current.has(pageIndex)) {
+          result.bitmap?.close()
+          return
+        }
         const fallbackHeight = pageInfo && pageInfo.width > 0 && pageInfo.height > 0
           ? Math.max(1, Math.round(requiredWidth * (swapped ? pageInfo.width / pageInfo.height : pageInfo.height / pageInfo.width)))
           : requiredWidth
@@ -290,7 +336,9 @@ export function dispatchPdfVisibleRenders(
         const previous = renderedPagesRef.current.get(pageIndex)
         if (previous) renderedPagesRef.current.delete(pageIndex)
         renderedPagesRef.current.set(pageIndex, {
-          url,
+          bitmap: result.bitmap,
+          rgba: result.rgba,
+          renderId: nextRenderedPageId++,
           targetWidth: requiredWidth,
           rotation,
           deviceScale,
@@ -298,7 +346,7 @@ export function dispatchPdfVisibleRenders(
           height: renderedHeight,
           decodedBytes,
         })
-        if (previous) scheduleBlobUrlRevoke(previous.url)
+        if (previous) releaseRenderedPage(previous)
         evictRenderedLru(renderedPagesRef.current, renderTargetsRef.current, {
           maxBytes: maxRenderedBytes,
           visibleTargets: visiblePagesRef?.current ?? visibleSet,

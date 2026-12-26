@@ -62,13 +62,26 @@ export function rgbCssToHex(value: string | null | undefined, fallback = '#00000
  * callouts/code boxes instead of pasting a stark white rectangle.
  */
 export function samplePageBackgroundColor(
-  img: HTMLImageElement | null | undefined,
+  source: HTMLCanvasElement | HTMLImageElement | null | undefined,
   rect: PdfNormalizedRect,
 ): string {
-  if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return '#ffffff'
+  if (!source) return '#ffffff'
+  let nw = 0
+  let nh = 0
+  if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
+    nw = source.width
+    nh = source.height
+  } else if ('naturalWidth' in source && 'naturalHeight' in source) {
+    if (!source.complete) return '#ffffff'
+    nw = source.naturalWidth
+    nh = source.naturalHeight
+  } else if ('width' in source && 'height' in source && typeof (source as HTMLCanvasElement).getContext === 'function') {
+    nw = (source as HTMLCanvasElement).width
+    nh = (source as HTMLCanvasElement).height
+  }
+  if (nw <= 0 || nh <= 0) return '#ffffff'
+  let canvas: HTMLCanvasElement | null = null
   try {
-    const nw = img.naturalWidth
-    const nh = img.naturalHeight
     const pad = 6
     const sx = Math.max(0, Math.floor(rect.x * nw) - pad)
     const sy = Math.max(0, Math.floor(rect.y * nh) - pad)
@@ -76,12 +89,12 @@ export function samplePageBackgroundColor(
     const ey = Math.min(nh, Math.ceil((rect.y + rect.height) * nh) + pad)
     const cw = Math.max(1, ex - sx)
     const ch = Math.max(1, ey - sy)
-    const canvas = document.createElement('canvas')
+    canvas = document.createElement('canvas')
     canvas.width = cw
     canvas.height = ch
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
     if (!ctx) return '#ffffff'
-    ctx.drawImage(img, sx, sy, cw, ch, 0, 0, cw, ch)
+    ctx.drawImage(source, sx, sy, cw, ch, 0, 0, cw, ch)
     const data = ctx.getImageData(0, 0, cw, ch).data
     const rs: number[] = []
     const gs: number[] = []
@@ -101,6 +114,11 @@ export function samplePageBackgroundColor(
     return `#${hex(median(rs))}${hex(median(gs))}${hex(median(bs))}`
   } catch {
     return '#ffffff'
+  } finally {
+    if (canvas) {
+      canvas.width = 0
+      canvas.height = 0
+    }
   }
 }
 

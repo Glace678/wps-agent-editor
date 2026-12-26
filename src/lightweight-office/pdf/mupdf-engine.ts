@@ -97,7 +97,7 @@ export function initializeMuPdf(): Promise<void> {
   return mupdfReady
 }
 
-export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike>): ArrayBuffer {
+export function copyArrayBuffer(bytes: Uint8Array<ArrayBufferLike> | Uint8ClampedArray<ArrayBufferLike>): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer

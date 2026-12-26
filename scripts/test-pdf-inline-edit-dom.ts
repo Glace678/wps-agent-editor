@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
-import { extractEditedLineSpans, renderLineSpansHtml } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
+import { extractEditedLineSpans, renderLineSpansHtml, samplePageBackgroundColor } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
 
 class StubNode {
   static readonly ELEMENT_NODE = 1
@@ -244,6 +244,64 @@ try {
   const midBlockBr = extractEditedLineSpans(midBlockBrRoot as unknown as HTMLElement, '#000000', false, false)
   assert.equal(midBlockBr.text, 'a\nb')
   assert.equal(midBlockBr.lineSpans.length, 2)
+
+  // 10. samplePageBackgroundColor supports HTMLCanvasElement & HTMLImageElement and always zeros its temporary canvas in finally.
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  try {
+    const tempCanvases: Array<{ width: number; height: number }> = []
+    let throwOnGetImageData = false
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        createElement(tag: string) {
+          assert.equal(tag, 'canvas')
+          const stub = {
+            width: 0,
+            height: 0,
+            getContext() {
+              return {
+                drawImage() {},
+                getImageData(_x: number, _y: number, w: number, h: number) {
+                  if (throwOnGetImageData) throw new Error('tainted canvas')
+                  const data = new Uint8ClampedArray(w * h * 4)
+                  for (let i = 0; i < data.length; i += 4) {
+                    data[i] = 0xfe
+                    data[i + 1] = 0xf3
+                    data[i + 2] = 0xc7
+                    data[i + 3] = 255
+                  }
+                  return { data }
+                },
+              }
+            },
+          }
+          tempCanvases.push(stub)
+          return stub
+        },
+      },
+    })
+    const fakeCanvasSource = { width: 400, height: 600, getContext: () => null } as unknown as HTMLCanvasElement
+    const sampledFromCanvas = samplePageBackgroundColor(fakeCanvasSource, { x: 0.1, y: 0.1, width: 0.4, height: 0.1 })
+    assert.equal(sampledFromCanvas, '#fef3c7')
+    assert.equal(tempCanvases.length, 1)
+    assert.equal(tempCanvases[0]!.width, 0, 'temporary sampling canvas width must be zeroed in finally')
+    assert.equal(tempCanvases[0]!.height, 0, 'temporary sampling canvas height must be zeroed in finally')
+
+    const fakeImgSource = { complete: true, naturalWidth: 400, naturalHeight: 600 } as unknown as HTMLImageElement
+    const sampledFromImg = samplePageBackgroundColor(fakeImgSource, { x: 0.1, y: 0.1, width: 0.4, height: 0.1 })
+    assert.equal(sampledFromImg, '#fef3c7')
+    assert.equal(tempCanvases[1]!.width, 0)
+    assert.equal(tempCanvases[1]!.height, 0)
+
+    throwOnGetImageData = true
+    const sampledOnError = samplePageBackgroundColor(fakeCanvasSource, { x: 0.1, y: 0.1, width: 0.4, height: 0.1 })
+    assert.equal(sampledOnError, '#ffffff')
+    assert.equal(tempCanvases[2]!.width, 0, 'temporary sampling canvas width must be zeroed even on error')
+    assert.equal(tempCanvases[2]!.height, 0, 'temporary sampling canvas height must be zeroed even on error')
+  } finally {
+    if (origDoc) Object.defineProperty(globalThis, 'document', origDoc)
+    else Reflect.deleteProperty(globalThis, 'document')
+  }
 
   console.log('test-pdf-inline-edit-dom: all assertions passed')
 } finally {

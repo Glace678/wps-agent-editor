@@ -18,7 +18,7 @@ import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonic
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
-import { usePdfVisibleRenders } from './use-pdf-visible-renders'
+import { releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
@@ -47,16 +47,81 @@ type PdfTextPatch = Partial<Omit<PdfTextAnnotationRecord, 'id' | 'type' | 'pageI
 type PdfTextUpdate = PdfTextPatch | ((record: PdfTextAnnotationRecord) => PdfTextAnnotationRecord)
 
 export interface RenderedPage {
-  url: string
+  bitmap?: ImageBitmap
+  rgba?: ArrayBuffer
+  /** Monotonic per-render identifier so canvas blits detect replacements. */
+  renderId: number
   targetWidth: number
   rotation: PdfRotation
-  /** devicePixelRatio the bitmap was rasterized at (F14). */
+  /** Effective pixel scale the bitmap was rasterized at (F14). */
   deviceScale: number
-  /** Rasterized bitmap dimensions in pixels (used for RGBA byte budgeting). */
-  width?: number
-  height?: number
+  /** Rasterized bitmap dimensions in pixels (used for RGBA byte budgeting and canvas sizing). */
+  width: number
+  height: number
   /** Decoded RGBA memory footprint in bytes (width * height * 4). */
-  decodedBytes?: number
+  decodedBytes: number
+}
+
+function PdfPageCanvas({
+  rendered,
+  pageNumber,
+  delta,
+  displayWidth,
+  pageHeight,
+  ariaLabel,
+}: {
+  rendered: RenderedPage
+  pageNumber: number
+  delta: PdfRotation
+  displayWidth: number
+  pageHeight: number
+  ariaLabel: string
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const width = Math.max(1, Math.round(rendered.width))
+    const height = Math.max(1, Math.round(rendered.height))
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    if (rendered.bitmap && rendered.bitmap.width > 0 && rendered.bitmap.height > 0) {
+      ctx.clearRect(0, 0, width, height)
+      ctx.drawImage(rendered.bitmap, 0, 0, width, height)
+    } else if (rendered.rgba && typeof ImageData === 'function') {
+      const expectedBytes = width * height * 4
+      if (rendered.rgba.byteLength === expectedBytes) {
+        const imageData = new ImageData(new Uint8ClampedArray(rendered.rgba), width, height)
+        ctx.putImageData(imageData, 0, 0)
+      }
+    }
+  }, [rendered])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    return () => {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    }
+  }, [])
+
+  return (
+    <canvas
+      ref={canvasRef}
+      role="img"
+      aria-label={ariaLabel}
+      data-pdf-page-canvas={pageNumber}
+      data-render-id={rendered.renderId}
+      className={delta === 0 ? 'block h-full w-full select-none' : 'absolute left-0 top-0 block select-none'}
+      style={delta === 0 ? undefined : canonicalLayerStyle(delta, displayWidth, pageHeight)}
+      draggable={false}
+    />
+  )
 }
 
 /**
@@ -379,7 +444,7 @@ export function PdfViewer({
       pagesLength: 0,
       targetsKey: '',
     }
-    for (const rendered of renderedPagesRef.current.values()) scheduleBlobUrlRevoke(rendered.url)
+    for (const rendered of renderedPagesRef.current.values()) releaseRenderedPage(rendered)
     renderedPagesRef.current.clear()
     setRenderRevision((value) => value + 1)
   }, [])
@@ -1139,8 +1204,10 @@ export function PdfViewer({
     const canonicalRect: PdfNormalizedRect = {
       x: paragraph.x, y: paragraph.y, width: paragraph.width, height: paragraph.height,
     }
-    const pageImg = scrollRef.current?.querySelector<HTMLImageElement>(`[data-page-num="${pageIndex + 1}"] > img`)
-    const backgroundColor = samplePageBackgroundColor(pageImg, pdfCanonicalToViewRect(canonicalRect, rotationRef.current))
+    const pageSurface = scrollRef.current?.querySelector<HTMLCanvasElement | HTMLImageElement>(
+      `[data-page-num="${pageIndex + 1}"] > canvas, [data-page-num="${pageIndex + 1}"] > img`,
+    )
+    const backgroundColor = samplePageBackgroundColor(pageSurface, pdfCanonicalToViewRect(canonicalRect, rotationRef.current))
     const annotation: PdfTextAnnotationRecord = {
       id: crypto.randomUUID(),
       type: 'text',
@@ -1820,13 +1887,13 @@ export function PdfViewer({
                     (() => {
                       const delta = (((rotation - rendered.rotation) % 360) + 360) % 360 as PdfRotation
                       return (
-                        <img
-                          src={rendered.url}
-                          alt={t('pdfViewer.pageNumber', { number: pageIndex + 1 })}
-                          className={delta === 0 ? 'h-full w-full select-none object-fill' : 'absolute left-0 top-0 select-none object-fill'}
-                          style={delta === 0 ? undefined : canonicalLayerStyle(delta, displayWidth, pageHeight)}
-                          decoding="async"
-                          draggable={false}
+                        <PdfPageCanvas
+                          rendered={rendered}
+                          pageNumber={pageIndex + 1}
+                          delta={delta}
+                          displayWidth={displayWidth}
+                          pageHeight={pageHeight}
+                          ariaLabel={t('pdfViewer.pageNumber', { number: pageIndex + 1 })}
                         />
                       )
                     })()
