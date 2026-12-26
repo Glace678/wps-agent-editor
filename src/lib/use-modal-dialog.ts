@@ -44,27 +44,69 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 export interface ModalDialogOptions {
+  /** Whether the modal is currently open. Defaults to true for conditionally-mounted dialogs. */
+  open?: boolean
   onClose?: () => void
   closeOnEsc?: boolean
   /** 'first': focus the first control; 'container': focus the container itself */
   initialFocus?: 'first' | 'container'
 }
 
+// Tracks currently open modal containers from bottom to top so nested modals
+// only delegate Escape and Tab focus trapping to the top-most dialog.
+const activeDialogStack: HTMLElement[] = []
+
+function isTopMostDialog(container: HTMLElement): boolean {
+  while (activeDialogStack.length > 0 && !activeDialogStack[activeDialogStack.length - 1]!.isConnected) {
+    activeDialogStack.pop()
+  }
+  return activeDialogStack[activeDialogStack.length - 1] === container
+}
+
+function isImeComposing(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229
+}
+
 export function useModalDialog<T extends HTMLElement>(
   options: ModalDialogOptions = {},
 ): RefObject<T> {
+  const open = options.open ?? true
   const containerRef = useRef<T>(null)
   const onCloseRef = useRef(options.onClose)
   onCloseRef.current = options.onClose
+  const closeOnEscRef = useRef(options.closeOnEsc !== false)
+  closeOnEscRef.current = options.closeOnEsc !== false
+  const initialFocusRef = useRef(options.initialFocus)
+  initialFocusRef.current = options.initialFocus
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null)
+  const wasOpenRef = useRef(false)
 
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-    const previouslyFocused = document.activeElement instanceof HTMLElement
+  // Capture the previously focused trigger during render (before commit) so
+  // dialogs with `autoFocus` children do not overwrite `document.activeElement`
+  // before `useEffect` runs.
+  if (open && !wasOpenRef.current) {
+    wasOpenRef.current = true
+    previouslyFocusedRef.current = typeof document !== 'undefined'
+      && document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
+  } else if (!open && wasOpenRef.current) {
+    wasOpenRef.current = false
+  }
 
-    if (options.initialFocus === 'first') {
+  useEffect(() => {
+    if (!open) return
+    const container = containerRef.current
+    if (!container) return
+    const previouslyFocused = previouslyFocusedRef.current
+
+    const existingIndex = activeDialogStack.indexOf(container)
+    if (existingIndex !== -1) {
+      activeDialogStack.splice(existingIndex, 1)
+    }
+    activeDialogStack.push(container)
+
+    if (initialFocusRef.current === 'first') {
       const focusables = getFocusableElements(container)
       ;(focusables[0] ?? container).focus({ preventScroll: true })
     } else {
@@ -72,12 +114,15 @@ export function useModalDialog<T extends HTMLElement>(
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTopMostDialog(container)) return
+      if (event.defaultPrevented || isImeComposing(event)) return
+
       if (event.key === 'Escape') {
         // Let the shortcut recorder's own Escape handler cancel recording.
         if (event.target instanceof Element && event.target.closest('[data-shortcut-recorder]')) {
           return
         }
-        if (options.closeOnEsc === false) return
+        if (!closeOnEscRef.current) return
         event.preventDefault()
         event.stopPropagation()
         onCloseRef.current?.()
@@ -105,14 +150,16 @@ export function useModalDialog<T extends HTMLElement>(
       }
     }
 
-    container.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown)
     return () => {
-      container.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown)
+      const stackIndex = activeDialogStack.lastIndexOf(container)
+      if (stackIndex !== -1) {
+        activeDialogStack.splice(stackIndex, 1)
+      }
       if (previouslyFocused?.isConnected) previouslyFocused.focus({ preventScroll: true })
     }
-    // Mount-once behavior; latest onClose is read through the ref.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [open])
 
   return containerRef
 }

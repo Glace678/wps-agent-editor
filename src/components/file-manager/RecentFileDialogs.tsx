@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { formatDate, formatFileSize, formatShortDate } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useEditorStore } from '@/stores/editor.store'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import { FileIcon } from './FileIcon'
 import type { FileStatInfo, FileVersion, RecentFile } from '@/types/file'
 
@@ -21,17 +22,7 @@ function ModalShell({
   testId?: string
 }) {
   const { t } = useTranslation()
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation()
-        onClose()
-      }
-    }
-    document.addEventListener('keydown', handleKeyDown, true)
-    return () => document.removeEventListener('keydown', handleKeyDown, true)
-  }, [onClose])
+  const dialogRef = useModalDialog<HTMLElement>({ onClose })
 
   return createPortal(
     <div
@@ -42,7 +33,9 @@ function ModalShell({
       }}
     >
       <section
-        className="flex max-h-[calc(100%-2rem)] w-full max-w-[380px] flex-col rounded-2xl border border-border bg-card text-card-foreground shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex max-h-[calc(100%-2rem)] w-full max-w-[380px] flex-col rounded-2xl border border-border bg-card text-card-foreground shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={title}

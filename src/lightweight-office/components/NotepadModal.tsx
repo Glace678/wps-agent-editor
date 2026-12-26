@@ -1,6 +1,7 @@
 import { X } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 /**
  * Fixed inset overlay used by the Windows-11-Notepad-style dialogs: Go to,
@@ -19,6 +20,7 @@ export function NotepadModal({
   wide?: boolean
 }) {
   const { t } = useTranslation()
+  const dialogRef = useModalDialog<HTMLElement>({ onClose })
   return (
     <div
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
@@ -28,7 +30,9 @@ export function NotepadModal({
       }}
     >
       <section
-        className={`flex max-h-[calc(100%-2rem)] w-full flex-col rounded-2xl border border-black/10 bg-[#f9f9f9] text-[#1f1f1f] shadow-2xl dark:border-white/10 dark:bg-[#2b2b2b] dark:text-[#f5f5f5] ${wide ? 'max-w-[720px]' : 'max-w-[400px]'}`}
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`flex max-h-[calc(100%-2rem)] w-full flex-col rounded-2xl border border-black/10 bg-[#f9f9f9] text-[#1f1f1f] shadow-2xl outline-none dark:border-white/10 dark:bg-[#2b2b2b] dark:text-[#f5f5f5] ${wide ? 'max-w-[720px]' : 'max-w-[400px]'}`}
         role="dialog"
         aria-modal="true"
         aria-label={title}

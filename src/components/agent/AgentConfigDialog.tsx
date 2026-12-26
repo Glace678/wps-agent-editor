@@ -1,5 +1,6 @@
 import { desktopApi } from '@/platform'
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { AgentConfig } from '@/types/agent'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
 import { Button } from '@/components/ui/button'
@@ -8,6 +9,7 @@ import { Separator } from '@/components/ui/separator'
 import { AgentProviderPicker } from './AgentProviderPicker'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 interface AgentConfigDialogProps {
   agent: AgentConfig | null
@@ -33,6 +35,11 @@ export function AgentConfigDialog({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const dialogRef = useModalDialog<HTMLDivElement>({
+    open: Boolean(agent && form),
+    onClose,
+    closeOnEsc: !saving,
+  })
 
   useEffect(() => {
     if (!agent) return
@@ -140,10 +147,12 @@ export function AgentConfigDialog({
     }
   }
 
-  return (
+  const dialog = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div
-        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={t('agentConfig.configAgent')}
@@ -253,4 +262,6 @@ export function AgentConfigDialog({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' ? createPortal(dialog, document.body) : dialog
 }
