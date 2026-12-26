@@ -166,6 +166,7 @@
   }
 
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] img,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] canvas,
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id],
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id] * {
     visibility: visible !important;

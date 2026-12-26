@@ -80,10 +80,13 @@ test('overflow / three-dots chrome is styled and not zero-width', () => {
   assert.match(css, /position:\s*absolute/)
 })
 
-test('document mode selector is removed while the editor remains mounted in editing mode', () => {
-  assert.doesNotMatch(toolbar, /'documentMode'/)
-  assert.doesNotMatch(overflowPolicy, /documentMode/)
-  assert.match(wordEditor, /documentMode="editing"/)
+test('document mode selector and add-comment control are wired while the editor starts in editing mode', () => {
+  assert.match(toolbar, /'documentMode'/)
+  assert.match(toolbar, /'addComment'/)
+  assert.match(overflowPolicy, /'documentMode'/)
+  assert.match(overflowPolicy, /'addComment'/)
+  assert.match(wordEditor, /useState<DocumentMode>\('editing'\)/)
+  assert.match(wordEditor, /documentMode=\{documentMode\}/)
 })
 
 test('the current font name is centered in the toolbar combobox', () => {
@@ -162,7 +165,7 @@ test('btn-zoom fits 100% without ellipsis truncation and table picker closes on 
     path.join(root, 'src/lightweight-office/components/WordInsertTableDialog.tsx'),
     'utf8',
   )
-  assert.match(tableDialog, /document\.addEventListener\('keydown',\s*onGlobalKeyDown,\s*true\)/)
+  assert.match(tableDialog, /useModalDialog<HTMLDivElement>\(\{\s*open,\s*onClose\s*\}\)/)
   assert.match(css, /\.overflow-menu_items\s*\{[\s\S]*?left:\s*auto\s*!important[\s\S]*?right:\s*0\s*!important[\s\S]*?transform:\s*none\s*!important/)
   assert.match(overflowPolicy, /--word-toolbar-width/)
 })

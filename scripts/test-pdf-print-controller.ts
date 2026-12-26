@@ -11,8 +11,9 @@ import {
   MAX_PRINT_PAGE_SIDE,
   PDF_PRINT_PAGE_ATTR,
   PDF_PRINT_ROOT_ATTR,
+  type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
-import type { PdfPageInfo, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -59,8 +60,8 @@ async function main() {
     assert.ok(longDocWidth >= 400, 'scaled-down width must remain legible')
   }
 
-  // 2. Full print lifecycle: flush -> sequential render with rotation & WAE annotations ->
-  //    mount [data-pdf-print-root] -> print() -> afterprint cleanup + blob revocation + scroll restore.
+  // 2. Full print lifecycle: flush -> sequential render with rotation, PNG format & WAE annotations ->
+  //    progress reporting -> mount [data-pdf-print-root] -> print() -> afterprint cleanup + blob revocation + scroll restore.
   {
     const pages: PdfPageInfo[] = [
       { index: 0, width: 612, height: 792 },
@@ -72,16 +73,18 @@ async function main() {
     scrollEl.scrollLeft = 35
 
     const events: string[] = []
+    const progressLog: Array<PdfPrintProgress | null> = []
     let activeRenders = 0
     let maxConcurrentRenders = 0
     const createdUrls: string[] = []
     const revokedUrls: string[] = []
     let printCalls = 0
-    let renderedCalls: Array<{
+    const renderedCalls: Array<{
       pageIndex: number
       targetWidth: number
       rotation: PdfRotation
       includeWaeAnnotations?: boolean
+      format?: PdfRenderFormat
     }> = []
 
     const fakeClient = {
@@ -89,7 +92,7 @@ async function main() {
         pageIndex: number,
         targetWidth: number,
         rotation: PdfRotation,
-        options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean },
+        options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean; format?: PdfRenderFormat },
       ): Promise<PdfRenderResult> => {
         activeRenders += 1
         maxConcurrentRenders = Math.max(maxConcurrentRenders, activeRenders)
@@ -99,6 +102,7 @@ async function main() {
           targetWidth,
           rotation,
           includeWaeAnnotations: options?.includeWaeAnnotations,
+          format: options?.format,
         })
         await sleep(5)
         events.push(`render-end:${pageIndex}`)
@@ -120,6 +124,7 @@ async function main() {
       getPages: () => pages,
       getRotation: () => 90,
       getScrollElement: () => scrollEl,
+      onProgress: (p) => progressLog.push(p ? { ...p } : null),
       flushBeforePrint: async () => {
         events.push('flush-start')
         await sleep(5)
@@ -159,9 +164,17 @@ async function main() {
         'render-end:2',
         'print',
       ])
+      assert.deepEqual(progressLog, [
+        { completed: 0, total: 3 },
+        { completed: 1, total: 3 },
+        { completed: 2, total: 3 },
+        { completed: 3, total: 3 },
+        null,
+      ])
       assert.equal(renderedCalls.length, 3)
       assert.ok(renderedCalls.every((call) => call.rotation === 90))
       assert.ok(renderedCalls.every((call) => call.includeWaeAnnotations === true))
+      assert.ok(renderedCalls.every((call) => call.format === 'png'))
 
       const printRoot = dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`)
       assert.ok(printRoot, 'print root container must be mounted during print')
@@ -279,7 +292,77 @@ async function main() {
     assert.equal(revokedUrls.length, 0)
   }
 
-  // 5. Render error cleans up earlier page blob URLs and unlocks subsequent prints
+  // 5. User cancelPrint() mid-render aborts cleanly, clears progress, revokes URLs, and allows retry (#321)
+  {
+    const pages: PdfPageInfo[] = [
+      { index: 0, width: 612, height: 792 },
+      { index: 1, width: 612, height: 792 },
+      { index: 2, width: 612, height: 792 },
+    ]
+    const revokedUrls: string[] = []
+    const progressLog: Array<PdfPrintProgress | null> = []
+    let urlCounter = 0
+    let printCalls = 0
+    let resolvePage1!: (value: PdfRenderResult) => void
+    let stallPage1 = true
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: (pageIndex, targetWidth) => {
+          if (stallPage1 && pageIndex === 1) {
+            return new Promise<PdfRenderResult>((resolve) => {
+              resolvePage1 = resolve
+            })
+          }
+          return Promise.resolve({
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * 1.29),
+            png: new Uint8Array([pageIndex]).buffer,
+          })
+        },
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      onProgress: (p) => progressLog.push(p ? { ...p } : null),
+      createObjectURL: () => `blob:user-cancel-${++urlCounter}`,
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => undefined,
+      print: () => {
+        printCalls += 1
+      },
+    })
+
+    try {
+      const promise = controller.prepareAndPrint()
+      await sleep(10)
+      assert.equal(controller.isPrinting(), true)
+      controller.cancelPrint()
+      assert.equal(controller.isPrinting(), false)
+      assert.deepEqual(revokedUrls, ['blob:user-cancel-1'])
+      assert.equal(progressLog[progressLog.length - 1], null)
+      resolvePage1({
+        pageIndex: 1,
+        width: 1000,
+        height: 1290,
+        png: new Uint8Array([1]).buffer,
+      })
+      const cancelledOk = await promise
+      assert.equal(cancelledOk, false)
+      assert.equal(printCalls, 0)
+
+      // Subsequent print after cancelPrint() must succeed normally.
+      stallPage1 = false
+      const retryOk = await controller.prepareAndPrint()
+      assert.equal(retryOk, true)
+      assert.equal(printCalls, 1)
+      controller.cleanupAfterPrint()
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 6. Render error cleans up earlier page blob URLs and unlocks subsequent prints
   {
     const pages: PdfPageInfo[] = [
       { index: 0, width: 612, height: 792 },
@@ -333,7 +416,7 @@ async function main() {
     }
   }
 
-  // 6. @media print CSS & source wiring guards
+  // 7. @media print CSS & source wiring guards
   {
     const pdfPrintCss = fs.readFileSync(
       path.join(root, 'src', 'lightweight-office', 'pdf-print.css'),
@@ -368,6 +451,8 @@ async function main() {
     )
     assert.match(viewerSource, /createPdfPrintController/, 'PdfViewer.tsx must mount createPdfPrintController')
     assert.match(viewerSource, /onRegisterPrint\?\.\(controller\.triggerPrint\)/, 'PdfViewer.tsx must register controller.triggerPrint')
+    assert.match(viewerSource, /data-testid="pdf-print-progress"/, 'PdfViewer.tsx must render print progress overlay')
+    assert.match(viewerSource, /cancelPrint\(\)/, 'PdfViewer.tsx must wire cancelPrint()')
   }
 
   dom.window.close()

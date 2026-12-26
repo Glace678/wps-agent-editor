@@ -1,4 +1,4 @@
-import type { PdfPageInfo, PdfRenderResult, PdfRotation } from './pdf/mupdf-protocol'
+import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from './pdf/mupdf-protocol'
 import { pdfViewSize } from './pdf/pdf-coordinates'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
@@ -22,8 +22,13 @@ export interface PdfPrintRenderClient {
     pageIndex: number,
     targetWidth: number,
     rotation: PdfRotation,
-    options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean },
+    options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean; format?: PdfRenderFormat },
   ) => Promise<PdfRenderResult>
+}
+
+export interface PdfPrintProgress {
+  completed: number
+  total: number
 }
 
 export interface PdfPrintSizeOptions {
@@ -40,6 +45,8 @@ export interface PdfPrintControllerOptions {
   getRotation: () => PdfRotation
   getScrollElement?: () => HTMLElement | null
   flushBeforePrint?: () => Promise<void> | void
+  onProgress?: (progress: PdfPrintProgress | null) => void
+  onError?: (error: unknown) => void
   dpi?: number
   maxSide?: number
   maxPixels?: number
@@ -54,6 +61,7 @@ export interface PdfPrintControllerOptions {
 export interface PdfPrintController {
   triggerPrint: () => void
   prepareAndPrint: () => Promise<boolean>
+  cancelPrint: () => void
   cleanupAfterPrint: () => void
   isPrinting: () => boolean
   dispose: () => void
@@ -128,10 +136,10 @@ function defaultDecodeImage(img: HTMLImageElement): Promise<void> {
  * draws WAE annotations as editable DOM overlays. Before printing (via Ctrl+P
  * or File -> Print), this controller flushes any active inline text drafts,
  * renders every page sequentially through MuPdfWorkerClient.render at print DPI
- * with the active view rotation and baked WAE annotations, mounts the resulting
- * images inside a dedicated [data-pdf-print-root] container, invokes
- * window.print(), and revokes all temporary blob URLs + unmounts the container
- * on afterprint (with a fallback timer if afterprint does not fire).
+ * with the active view rotation and baked WAE annotations (`format: 'png'`),
+ * reports progress / supports cancellation, mounts the resulting images inside
+ * a dedicated [data-pdf-print-root] container, invokes window.print(), and
+ * revokes all temporary blob URLs + unmounts the container on afterprint.
  */
 export function createPdfPrintController(options: PdfPrintControllerOptions): PdfPrintController {
   const createUrl = options.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob))
@@ -215,6 +223,11 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     revokeAllBlobUrls()
     restoreScroll()
     printing = false
+    options.onProgress?.(null)
+  }
+
+  const cancelPrint = () => {
+    cleanupAfterPrint()
   }
 
   const scheduleFallbackCleanup = () => {
@@ -252,6 +265,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       : null
 
     const isCancelled = () => disposed || jobId !== activeJobId
+    options.onProgress?.({ completed: 0, total: initialPages.length })
 
     try {
       await options.flushBeforePrint?.()
@@ -270,7 +284,9 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
       const container = document.createElement('div')
       container.setAttribute(PDF_PRINT_ROOT_ATTR, 'true')
-      container.className = 'pdf-print-root'
+      container.setAttribute('data-testid', 'pdf-print-document')
+      container.setAttribute('data-pdf-print-pages', String(pages.length))
+      container.className = 'pdf-print-root pdf-print-document'
       container.setAttribute('aria-hidden', 'true')
 
       const images: HTMLImageElement[] = []
@@ -290,10 +306,16 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         const rendered = await client.render(pageIndex, targetWidth, rotation, {
           priority: 'high',
           includeWaeAnnotations: true,
+          format: 'png',
         })
         if (isCancelled()) {
+          rendered.bitmap?.close()
           cleanupAfterPrint()
           return false
+        }
+        if (!rendered.png) {
+          rendered.bitmap?.close()
+          throw new Error('PDF print render did not return PNG image data')
         }
         const url = createUrl(new Blob([rendered.png], { type: 'image/png' }))
         activeBlobUrls.push(url)
@@ -303,6 +325,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         sheet.className = 'pdf-print-page'
 
         const img = document.createElement('img')
+        img.className = 'pdf-print-page-image'
         img.src = url
         img.alt = ''
         img.width = rendered.width
@@ -312,6 +335,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         sheet.appendChild(img)
         container.appendChild(sheet)
         images.push(img)
+        options.onProgress?.({ completed: pageIndex + 1, total: pages.length })
       }
 
       if (isCancelled()) {
@@ -323,6 +347,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       removeContainer()
       document.body.appendChild(container)
       mountedContainer = container
+      options.onProgress?.(null)
 
       await Promise.allSettled(images.map((img) => decodeImage(img)))
       if (isCancelled()) {
@@ -347,6 +372,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     } catch (err) {
       console.warn('[PdfPrint] Failed to prepare PDF pages for print:', err)
       cleanupAfterPrint()
+      options.onError?.(err)
       return false
     }
   }
@@ -384,6 +410,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   return {
     triggerPrint,
     prepareAndPrint,
+    cancelPrint,
     cleanupAfterPrint,
     isPrinting: () => printing,
     dispose,
