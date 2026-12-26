@@ -5,8 +5,9 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { saveFileBuffer } from '../utils/file-io'
+import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
+import { readFileBaselineStat } from '../utils/save-conflict'
 
 interface Actions {
   file: PresentationFileSession
@@ -18,10 +19,14 @@ interface Actions {
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
 }
 
-async function selectSaveTarget(path: string): Promise<string | null> {
-  if (desktopApi.files.getGrantId(path)) return path
+async function selectSaveAsTarget(path: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
   return (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
+}
+
+async function selectSaveTarget(path: string): Promise<string | null> {
+  if (desktopApi.files.getGrantId(path)) return path
+  return selectSaveAsTarget(path)
 }
 
 export function usePresentationFileActions({
@@ -40,13 +45,35 @@ export function usePresentationFileActions({
   useEffect(() => {
     onRegisterSave?.(async () => {
       await beforeSaveRef?.current?.()
-      await file.save(selectSaveTarget, saveFileBuffer, (target) => {
-        onSaveSuccess?.()
-        if (!isSamePath(target, file.path)) setCurrentFile(target)
-      })
+      const savedPath = await file.save(
+        selectSaveTarget,
+        saveFileBuffer,
+        (target) => {
+          onSaveSuccess?.()
+          if (!isSamePath(target, file.path)) setCurrentFile(target)
+        },
+        {
+          stat: (path) => desktopApi.files.stat(path),
+          confirm: (message) => window.confirm(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+          selectSaveAsTarget,
+          reload: async (path) => {
+            invalidatePreparedFileCache(path)
+            const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
+            const { buffer } = await readPresentationBuffer(path, { clone: true })
+            const baselineStat = await statPromise
+            return { bytes: buffer, baselineStat }
+          },
+          onReloaded: () => {
+            contentChanged()
+            onSaveSuccess?.()
+          },
+        },
+      )
+      if (!savedPath) throw new Error(t('errors.cancelled'))
     })
     return () => onRegisterSave?.(null)
-  }, [beforeSaveRef, file, onRegisterSave, onSaveSuccess, setCurrentFile])
+  }, [beforeSaveRef, contentChanged, file, onRegisterSave, onSaveSuccess, setCurrentFile, t])
 
   const describeEditError = useCallback((error: unknown) => {
     const { code, message } = AppError.from(error)

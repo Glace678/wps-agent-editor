@@ -16,7 +16,20 @@ import { CODE_FONT_LINE_HEIGHT_RATIO, CODE_FONT_SIZE_DEFAULT, decodeSource, getD
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
+import type { FileBaselineStat } from '../utils/save-conflict'
 import type { CodeCommand } from './CodeEditor'
+
+export function isValidUtf8Bytes(bytes: Uint8Array): boolean {
+  try {
+    const body = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes
+    new TextDecoder('utf-8', { fatal: true }).decode(body)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const MAX_VIEW_STATES = 64
 const viewStates = new Map<string, monaco.editor.ICodeEditorViewState>()
@@ -219,6 +232,8 @@ interface MonacoDocumentOptions {
   modelRef: React.MutableRefObject<monaco.editor.ITextModel | null>
   setLoadState: React.Dispatch<React.SetStateAction<"loading" | "error" | "ready">>
   nonUtf8Ref: React.MutableRefObject<boolean>
+  baselineStatRef: React.MutableRefObject<FileBaselineStat | null>
+  suppressDirtyRef: React.MutableRefObject<boolean>
   editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
   decorationsRef: React.MutableRefObject<monaco.editor.IEditorDecorationsCollection | null>
   onDirtyRef: React.MutableRefObject<() => void>
@@ -239,7 +254,8 @@ interface MonacoDocumentOptions {
 }
 
 export function useMonacoDocument({
-    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
+    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
+    baselineStatRef, suppressDirtyRef, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
@@ -249,6 +265,7 @@ export function useMonacoDocument({
     const host = editorHostRef.current
     if (!host || !language) return
     notifyCodeEditorMounted()
+    baselineStatRef.current = null
     let cancelled = false
     let editor: monaco.editor.IStandaloneCodeEditor | null = null
     let retainedModel: monaco.editor.ITextModel | null = null
@@ -340,15 +357,7 @@ export function useMonacoDocument({
             if (cancelled) return
             // Detect non-UTF-8 content so we can fail closed on save instead of
             // silently corrupting the file by re-encoding it as UTF-8.
-            try {
-              const body = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
-                ? bytes.subarray(3)
-                : bytes
-              new TextDecoder('utf-8', { fatal: true }).decode(body)
-              nonUtf8Ref.current = false
-            } catch {
-              nonUtf8Ref.current = true
-            }
+            nonUtf8Ref.current = !isValidUtf8Bytes(bytes)
             const raced = monaco.editor.getModel(uri)
             if (raced && !raced.isDisposed()) {
               model = raced
@@ -371,6 +380,7 @@ export function useMonacoDocument({
         }
 
         modelRef.current = model
+        baselineStatRef.current = loadedStat
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
         editor = monaco.editor.create(host, {
           model,
@@ -418,6 +428,7 @@ export function useMonacoDocument({
 
         disposables.push(
           editor.onDidChangeModelContent(() => {
+            if (suppressDirtyRef.current) return
             dirtyDuringMount = true
             documentBridge.setPlainText(model.getValue(), filePath)
             onDirtyRef.current()
@@ -494,6 +505,7 @@ export function useMonacoDocument({
     return () => {
       cancelled = true
       unmountedRef.current = true
+      baselineStatRef.current = null
       unsubscribePlainText()
       documentBridge.clear()
       host.removeEventListener('wheel', onWheel, { capture: true })

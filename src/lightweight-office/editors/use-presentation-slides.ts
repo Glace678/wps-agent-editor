@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
 import { PptxViewer, RECOMMENDED_ZIP_LIMITS } from '@aiden0z/pptx-renderer'
+import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
+import { readFileBaselineStat } from '../utils/save-conflict'
 import { DEFAULT_ASPECT_RATIO, clamp } from '../utils/presentation-viewer-constants'
 import { formatPresentationBridgeText, mainSlideElement } from '../utils/presentation-outline'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
@@ -201,9 +203,20 @@ export function usePresentationSlides({
 
     void (async () => {
       try {
-        const buffer = file.bytes ?? await prepareCurrentPresentation(filePath, abortController.signal, (bytes) => {
-          file.bytes = bytes
-        })
+        let buffer = file.bytes
+        if (!buffer) {
+          const statPromise = readFileBaselineStat(
+            file.targetPath,
+            (path) => desktopApi.files.stat(path),
+          )
+          buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes) => {
+            file.bytes = bytes
+          })
+          if (!buffer || cancelled) return
+          const openStat = await statPromise
+          if (cancelled) return
+          file.baselineStat = openStat
+        }
         if (!buffer || cancelled) return
         await nextViewer.open(buffer, {
           renderMode: 'slide',
