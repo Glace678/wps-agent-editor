@@ -1020,6 +1020,9 @@ export function PdfViewer({
           const nextList = annotationsRef.current.map((item) => item.id === annotation.id ? updatedRecord : item)
           annotationsRef.current = nextList
           setAnnotations(nextList)
+          if (!documentBridge.isAgentMutating()) {
+            documentBridge.markUserEdit()
+          }
         }
         return true
       }
@@ -1209,6 +1212,9 @@ export function PdfViewer({
     const next = [...annotationsRef.current, annotation]
     annotationsRef.current = next
     setAnnotations(next)
+    if (!documentBridge.isAgentMutating()) {
+      documentBridge.markUserEdit()
+    }
     setSelectedAnnotationId(annotation.id)
     syncTextEditState(annotation)
     pendingTextEditRef.current.add(annotation.id)
@@ -1348,6 +1354,9 @@ export function PdfViewer({
       annotationsRef.current = updated
       setAnnotations(updated)
       syncTextEditState(next)
+      if (!documentBridge.isAgentMutating()) {
+        documentBridge.markUserEdit()
+      }
       return
     }
     if (!client) return
@@ -1601,7 +1610,7 @@ export function PdfViewer({
   })
 
   usePdfBridgeAdapter({
-    filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, editEpochRef,
+    filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
     selectFontFace, upsertText, withWorkerTextFonts,
@@ -1934,7 +1943,12 @@ export function PdfViewer({
                                 boxPaddingPx={annotation.baseline === undefined
                                   ? Math.min(4, (annotation.rect.width * page.width) / 8, (annotation.rect.height * page.height) / 8) * fontScale
                                   : undefined}
-                                onInput={id => freshTextAnnotationsRef.current.delete(id)}
+                                onInput={(id) => {
+                                  freshTextAnnotationsRef.current.delete(id)
+                                  if (!documentBridge.isAgentMutating()) {
+                                    documentBridge.markUserEdit()
+                                  }
+                                }}
                                 onSave={saveInlineText} onFinish={finishTextAnnotationEdit}
                               />
                             ) : previewUrl ? (

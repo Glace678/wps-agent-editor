@@ -5,9 +5,25 @@ import {
   documentBridge,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
+  type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
 import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  computeNonOverlappingInsertRect,
+  createPdfBridgeAdapter,
+  remapPdfLineSpans,
+  type UsePdfBridgeAdapterOptions,
+} from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import type {
+  PdfMutationResult,
+  PdfNormalizedRect,
+  PdfTextAnnotationRecord,
+  PdfTextLayer,
+  PdfTextParagraph,
+} from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -1276,10 +1292,467 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
+  // 1. documentBridge forwards occurrence, before, after, and blockIndex to pdfAdapter.replaceText
+  const forwardedCalls: Array<{
+    search: string
+    replace: string
+    all?: boolean
+    options?: PdfReplaceTextOptions
+  }> = []
+  const forwardingAdapter: PdfDocumentBridgeAdapter = {
+    async readDocument() {
+      return 'Total 100\nNet Total 200 USD'
+    },
+    async replaceText(search, replace, all, options) {
+      forwardedCalls.push({ search, replace, all, options })
+      return { success: true, changed: true, replaced: 1 }
+    },
+  }
+  documentBridge.setPdfAdapter(forwardingAdapter, 'forward.pdf')
+  const fwdRes = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Subtotal',
+    occurrence: 2,
+    before: 'Net ',
+    after: ' 200',
+    blockIndex: 2,
+  }) as { success: boolean }
+  assert.equal(fwdRes.success, true)
+  assert.equal(forwardedCalls.length, 1)
+  assert.deepEqual(forwardedCalls[0], {
+    search: 'Total',
+    replace: 'Subtotal',
+    all: undefined,
+    options: { occurrence: 2, before: 'Net ', after: ' 200', blockIndex: 2 },
+  })
+
+  // Stale AI write fails with revision conflict after manual body draft markUserEdit()
+  await new Promise((resolve) => setTimeout(resolve, 275))
+  documentBridge.beginRun('pdf-draft-conflict-run', 'forward.pdf')
+  const revBeforeDraft = documentBridge.getState().revision
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, revBeforeDraft + 1)
+  const staleRes = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'pdf-draft-conflict-run',
+    baseRevision: revBeforeDraft,
+    search: 'Total',
+    replace: 'Stale',
+  }) as { success: boolean; error?: string }
+  assert.equal(staleRes.success, false)
+  assert.match(staleRes.error ?? '', /Document revision conflict/)
+  documentBridge.endRun('pdf-draft-conflict-run')
+  documentBridge.clear()
+
+  // 2. Source guard: PdfViewer.tsx marks user edits on body drafts and wires bodyDraftsRef
+  const pdfViewerSource = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  const startBodyMatch = pdfViewerSource.match(/const startBodyParagraphEdit = useCallback\([\s\S]*?\n  \}, \[/)
+  assert.ok(startBodyMatch, 'expected startBodyParagraphEdit in PdfViewer.tsx')
+  assert.match(
+    startBodyMatch[0],
+    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'startBodyParagraphEdit must call documentBridge.markUserEdit() when not agent-mutating',
+  )
+  const updateSelectedMatch = pdfViewerSource.match(/const updateSelectedText = useCallback\([\s\S]*?if\s*\(!client\)\s*return/)
+  assert.ok(updateSelectedMatch, 'expected updateSelectedText body-draft branch in PdfViewer.tsx')
+  assert.match(
+    updateSelectedMatch[0],
+    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'updateSelectedText body-draft branch must call documentBridge.markUserEdit()',
+  )
+  const finishEditMatch = pdfViewerSource.match(/if\s*\(!cancel && movingToToolbar\)\s*\{[\s\S]*?return true\s*\}/)
+  assert.ok(finishEditMatch, 'expected finishTextAnnotationEdit toolbar-blur branch in PdfViewer.tsx')
+  assert.match(
+    finishEditMatch[0],
+    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
+    'finishTextAnnotationEdit toolbar-blur branch must call documentBridge.markUserEdit()',
+  )
+  assert.match(
+    pdfViewerSource,
+    /onInput=\{\(id\)\s*=>\s*\{[\s\S]*?documentBridge\.markUserEdit\(\)[\s\S]*?\}\}/,
+    'PdfAnnotationText onInput must call documentBridge.markUserEdit()',
+  )
+  assert.match(
+    pdfViewerSource,
+    /usePdfBridgeAdapter\(\{[\s\S]*?\bbodyDraftsRef\b[\s\S]*?\}\)/,
+    'PdfViewer.tsx must pass bodyDraftsRef to usePdfBridgeAdapter',
+  )
+
+  // Helper harness for real createPdfBridgeAdapter tests
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+  const makeParagraph = (
+    text: string,
+    opts?: { y?: number; lineSpans?: PdfTextAnnotationRecord['lineSpans']; width?: number },
+  ): PdfTextParagraph => ({
+    x: 0.1,
+    y: opts?.y ?? 0.1,
+    width: opts?.width ?? 0.5,
+    height: 0.05,
+    text,
+    fontSize: 12,
+    baseline: 10,
+    lineHeight: 14,
+    firstLineIndent: 0,
+    align: 'left',
+    fontMono: false,
+    color: '#000000',
+    ...(opts?.lineSpans ? { lineSpans: opts.lineSpans } : {}),
+    lines: [{
+      x: 0.1,
+      y: opts?.y ?? 0.1,
+      width: opts?.width ?? 0.5,
+      height: 0.05,
+      text,
+      spans: opts?.lineSpans?.[0] ?? [],
+    }],
+  })
+  const makeAnnot = (
+    id: string,
+    pageIndex: number,
+    text: string,
+    extra?: Partial<PdfTextAnnotationRecord>,
+  ): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.05 },
+    text,
+    font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+    ...extra,
+  })
+  const makeLayer = (pageIndex: number, paragraphs: PdfTextParagraph[]): PdfTextLayer => ({
+    pageIndex,
+    lines: paragraphs.flatMap((p) => p.lines),
+    paragraphs,
+    images: [],
+  })
+
+  const createPdfHarness = (config: {
+    layers: PdfTextLayer[]
+    annotations?: PdfTextAnnotationRecord[]
+    bodyDraftIds?: string[]
+    failBodyOnCall?: number
+  }) => {
+    const upsertCalls: PdfTextAnnotationRecord[] = []
+    const deleteCalls: string[] = []
+    const bodyCalls: Array<{ pageIndex: number; record: PdfTextAnnotationRecord }> = []
+    let undoCalls = 0
+    let annotations = [...(config.annotations ?? [])]
+    const bodyDraftsRef = {
+      current: new Map<string, unknown>((config.bodyDraftIds ?? []).map((id) => [id, { id }])),
+    }
+    const makeRes = (): PdfMutationResult => ({
+      annotations: [...annotations],
+      canUndo: true,
+      canRedo: false,
+      dirty: true,
+    })
+    const client = {
+      async extractText() { return '' },
+      async loadTextLayer(pageIndex: number) {
+        return config.layers[pageIndex] ?? makeLayer(pageIndex, [])
+      },
+      invalidateTextLayer() {},
+      async deleteAnnotation(id: string) {
+        deleteCalls.push(id)
+        annotations = annotations.filter((a) => a.id !== id)
+        return makeRes()
+      },
+      async replaceBodyText(pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) {
+        bodyCalls.push({ pageIndex, record })
+        if (config.failBodyOnCall === bodyCalls.length) {
+          throw new Error('simulated body failure')
+        }
+        annotations.push(record)
+        return makeRes()
+      },
+      async undo() {
+        undoCalls += 1
+        return makeRes()
+      },
+    } as unknown as MuPdfWorkerClient
+
+    const options: UsePdfBridgeAdapterOptions = {
+      filePath: 'parity.pdf',
+      pages: config.layers.map((l) => ({ index: l.pageIndex, width: 612, height: 792 })),
+      canAnnotate: true,
+      clientRef: { current: client },
+      pagesRef: { current: config.layers.map((l) => ({ index: l.pageIndex, width: 612, height: 792 })) },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: annotations },
+      bodyDraftsRef,
+      editEpochRef: { current: 1 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: (res) => {
+        annotations = res.annotations.filter((r): r is PdfTextAnnotationRecord => r.type === 'text')
+        options.annotationsRef.current = annotations
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        upsertCalls.push(record)
+        const exists = annotations.some((a) => a.id === record.id)
+        annotations = exists
+          ? annotations.map((a) => (a.id === record.id ? record : a))
+          : [...annotations, record]
+        return makeRes()
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }
+
+    return {
+      adapter: createPdfBridgeAdapter(() => options),
+      upsertCalls,
+      deleteCalls,
+      bodyCalls,
+      getUndoCalls: () => undoCalls,
+      getAnnotations: () => options.annotationsRef.current,
+    }
+  }
+
+  // 3. Body draft exclusion prevents false AMBIGUOUS_MATCH and duplicate all:true replacement
+  const draftHarness = createPdfHarness({
+    annotations: [makeAnnot('draft-1', 0, 'Total due: $100')],
+    bodyDraftIds: ['draft-1'],
+    layers: [makeLayer(0, [makeParagraph('Total due: $100')])],
+  })
+  const singleRes = await draftHarness.adapter.replaceText!('Total due', 'Amount due', false)
+  assert.equal(singleRes.success, true)
+  assert.equal(singleRes.replaced, 1)
+  assert.equal(draftHarness.upsertCalls.length, 0, 'uncommitted body draft must not be mutated')
+  assert.equal(draftHarness.bodyCalls.length, 1)
+  assert.equal(draftHarness.bodyCalls[0].record.text, 'Amount due: $100')
+
+  const draftAllHarness = createPdfHarness({
+    annotations: [makeAnnot('draft-2', 0, 'Total due: $100')],
+    bodyDraftIds: ['draft-2'],
+    layers: [makeLayer(0, [makeParagraph('Total due: $100')])],
+  })
+  const allDraftRes = await draftAllHarness.adapter.replaceText!('Total due', 'Amount due', true)
+  assert.equal(allDraftRes.success, true)
+  assert.equal(allDraftRes.replaced, 1)
+  assert.equal(draftAllHarness.upsertCalls.length, 0)
+  assert.equal(draftAllHarness.bodyCalls.length, 1)
+
+  // 4. Candidate-level disambiguation through documentBridge.execute
+  const disambigHarness = createPdfHarness({
+    annotations: [makeAnnot('ann-1', 0, 'Gross Total: $100')],
+    layers: [makeLayer(0, [makeParagraph('Net Total: $200 and Final Total: $300')])],
+  })
+  documentBridge.setPdfAdapter(disambigHarness.adapter, 'disambig.pdf')
+
+  const ambigPdf = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Subtotal',
+  }) as {
+    success: boolean
+    error: string
+    matchCount: number
+    candidates: Array<{ occurrence: number; blockIndex: number; source: string }>
+  }
+  assert.equal(ambigPdf.success, false)
+  assert.equal(ambigPdf.error, 'AMBIGUOUS_MATCH')
+  assert.equal(ambigPdf.matchCount, 3)
+  assert.deepEqual(
+    ambigPdf.candidates.map((c) => ({ occ: c.occurrence, block: c.blockIndex, source: c.source })),
+    [
+      { occ: 1, block: 1, source: 'annotation' },
+      { occ: 2, block: 2, source: 'body' },
+      { occ: 3, block: 2, source: 'body' },
+    ],
+  )
+
+  const outOfRange = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Subtotal',
+    occurrence: 5,
+  }) as { success: boolean; error: string; matchCount: number; requestedOccurrence: number }
+  assert.equal(outOfRange.success, false)
+  assert.equal(outOfRange.error, 'OCCURRENCE_OUT_OF_RANGE')
+  assert.equal(outOfRange.matchCount, 3)
+  assert.equal(outOfRange.requestedOccurrence, 5)
+
+  // Select occurrence 2 (first match in block 2) -> replaces ONLY "Net Total"
+  const occ2 = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Subtotal',
+    occurrence: 2,
+  }) as { success: boolean; replaced: number }
+  assert.equal(occ2.success, true)
+  assert.equal(occ2.replaced, 1)
+  assert.equal(disambigHarness.bodyCalls.length, 1)
+  assert.equal(disambigHarness.bodyCalls[0].record.text, 'Net Subtotal: $200 and Final Total: $300')
+
+  // Disambiguate with before/after anchors and blockIndex
+  const beforeAfterHarness = createPdfHarness({
+    annotations: [makeAnnot('ann-1', 0, 'Gross Total: $100')],
+    layers: [makeLayer(0, [makeParagraph('Net Total: $200 and Final Total: $300')])],
+  })
+  documentBridge.setPdfAdapter(beforeAfterHarness.adapter, 'anchors.pdf')
+  const byBefore = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Sum',
+    before: 'Final ',
+    after: ': $300',
+  }) as { success: boolean; replaced: number }
+  assert.equal(byBefore.success, true)
+  assert.equal(byBefore.replaced, 1)
+  assert.equal(beforeAfterHarness.bodyCalls[0].record.text, 'Net Total: $200 and Final Sum: $300')
+
+  const byBlock = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Total',
+    replace: 'Sum',
+    blockIndex: 1,
+  }) as { success: boolean; replaced: number }
+  assert.equal(byBlock.success, true)
+  assert.equal(byBlock.replaced, 1)
+  assert.equal(beforeAfterHarness.upsertCalls[0].text, 'Gross Sum: $100')
+  documentBridge.clear()
+
+  // 5. lineSpans and letterSpacingPt preservation on annotation & body replacements
+  const styledSpans = [[
+    { text: 'Total: ', bold: true, color: '#111111' },
+    { text: '$100', color: '#cc0000' },
+  ]]
+  const remappedUnit = remapPdfLineSpans('Total: $100', styledSpans, [{ start: 7, end: 11 }], '$250')
+  assert.deepEqual(remappedUnit, [[
+    { text: 'Total: ', bold: true, color: '#111111' },
+    { text: '$250', color: '#cc0000' },
+  ]])
+
+  const styledHarness = createPdfHarness({
+    annotations: [makeAnnot('styled-1', 0, 'Total: $100', {
+      lineSpans: styledSpans,
+      letterSpacingPt: -0.15,
+    })],
+    layers: [makeLayer(0, [makeParagraph('Body: $500', {
+      lineSpans: [[
+        { text: 'Body: ', bold: true },
+        { text: '$500', color: '#0055aa' },
+      ]],
+    })])],
+  })
+  const styledAnnotRes = await styledHarness.adapter.replaceText!('$100', '$200', false)
+  assert.equal(styledAnnotRes.success, true)
+  assert.equal(styledHarness.upsertCalls.length, 1)
+  assert.equal(styledHarness.upsertCalls[0].letterSpacingPt, -0.15)
+  assert.deepEqual(styledHarness.upsertCalls[0].lineSpans, [[
+    { text: 'Total: ', bold: true, color: '#111111' },
+    { text: '$200', color: '#cc0000' },
+  ]])
+
+  const styledBodyRes = await styledHarness.adapter.replaceText!('$500', '$750', false)
+  assert.equal(styledBodyRes.success, true)
+  assert.equal(styledHarness.bodyCalls.length, 1)
+  assert.deepEqual(styledHarness.bodyCalls[0].record.lineSpans, [[
+    { text: 'Body: ', bold: true },
+    { text: '$750', color: '#0055aa' },
+  ]])
+
+  // 6. Emptied annotation calls deleteAnnotation instead of upsertText, and rolls back on failure
+  const emptyDelHarness = createPdfHarness({
+    annotations: [makeAnnot('empty-me', 0, 'RemoveMe')],
+    layers: [makeLayer(0, [])],
+  })
+  const emptyDelRes = await emptyDelHarness.adapter.replaceText!('RemoveMe', '', false)
+  assert.equal(emptyDelRes.success, true)
+  assert.equal(emptyDelRes.replaced, 1)
+  assert.deepEqual(emptyDelHarness.deleteCalls, ['empty-me'])
+  assert.equal(emptyDelHarness.upsertCalls.length, 0)
+
+  const rollbackDelHarness = createPdfHarness({
+    annotations: [makeAnnot('del-rb', 0, 'Token')],
+    layers: [makeLayer(0, [makeParagraph('Token')])],
+    failBodyOnCall: 1,
+  })
+  const rbDelRes = await rollbackDelHarness.adapter.replaceText!('Token', '', true)
+  assert.equal(rbDelRes.success, false)
+  assert.equal(rbDelRes.rolledBack, true)
+  assert.deepEqual(rollbackDelHarness.deleteCalls, ['del-rb'])
+  assert.equal(rollbackDelHarness.getUndoCalls(), 1, 'deleteAnnotation step must be rolled back via undo()')
+
+  // 7. Repeated insertText calls produce non-overlapping normalized rectangles
+  const overlaps = (a: PdfNormalizedRect, b: PdfNormalizedRect) => (
+    a.x < b.x + b.width
+    && a.x + a.width > b.x
+    && a.y < b.y + b.height
+    && a.y + a.height > b.y
+  )
+  const insertHarness = createPdfHarness({
+    layers: [makeLayer(0, [])],
+  })
+  const ins1 = await insertHarness.adapter.insertText!('First note', 'cursor')
+  const ins2 = await insertHarness.adapter.insertText!('Second note', 'cursor')
+  assert.equal(ins1.success, true)
+  assert.equal(ins2.success, true)
+  assert.equal(insertHarness.upsertCalls.length, 2)
+  const r1 = insertHarness.upsertCalls[0].rect
+  const r2 = insertHarness.upsertCalls[1].rect
+  assert.equal(overlaps(r1, r2), false, 'repeated cursor inserts must not overlap')
+  assert.ok(r2.y >= r1.y + r1.height, 'second cursor insert should shift below first')
+
+  const endHarness = createPdfHarness({
+    layers: [makeLayer(0, [])],
+  })
+  await endHarness.adapter.insertText!('Bottom note 1', 'end')
+  await endHarness.adapter.insertText!('Bottom note 2', 'end')
+  const e1 = endHarness.upsertCalls[0].rect
+  const e2 = endHarness.upsertCalls[1].rect
+  assert.equal(overlaps(e1, e2), false, 'repeated end inserts must not overlap')
+  assert.ok(e2.y + e2.height <= e1.y, 'second end insert should shift above first')
+
+  // Column shift when vertical space fills up
+  const colRects: PdfNormalizedRect[] = []
+  for (let i = 0; i < 3; i += 1) {
+    const nextRect = computeNonOverlappingInsertRect(colRects, {
+      position: 'start',
+      width: 0.35,
+      height: 0.4,
+    })
+    for (const prev of colRects) {
+      assert.equal(overlaps(prev, nextRect), false, `insert ${i + 1} must not overlap previous boxes`)
+    }
+    colRects.push(nextRect)
+  }
+  assert.ok(colRects[2].x > colRects[0].x, 'third tall box should shift x to a new column')
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyPdfBridgeReplaceParityAndDraftSafety()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()

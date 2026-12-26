@@ -160,6 +160,13 @@ export interface DocumentOperationResult {
 
 export type DocumentEditResult = DocumentOperationResult
 
+export interface PdfReplaceTextOptions {
+  occurrence?: number
+  before?: string
+  after?: string
+  blockIndex?: number
+}
+
 export interface PdfDocumentBridgeAdapter {
   readDocument: (options?: {
     startPage?: number
@@ -170,6 +177,7 @@ export interface PdfDocumentBridgeAdapter {
     search: string,
     replace: string,
     all?: boolean,
+    options?: PdfReplaceTextOptions,
   ) => Promise<DocumentEditResult> | DocumentEditResult
   insertText?: (
     text: string,
