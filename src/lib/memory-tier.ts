@@ -73,6 +73,12 @@ export const MONACO_MODEL_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
   high: Object.freeze({ maxEntries: 8, maxBytes: 8 * MIB }),
 })
 
+export const AGENT_BRIDGE_SETTLED_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 32, maxBytes: 1 * MIB, maxEntryBytes: 256 * 1024 }),
+  medium: Object.freeze({ maxEntries: 64, maxBytes: 2 * MIB, maxEntryBytes: 512 * 1024 }),
+  high: Object.freeze({ maxEntries: 128, maxBytes: 4 * MIB, maxEntryBytes: 1 * MIB }),
+})
+
 export const CACHE_IDLE_TTL_MS: Readonly<Record<MemoryTier, number>> = Object.freeze({
   low: 2 * 60 * 1000,
   medium: 5 * 60 * 1000,
