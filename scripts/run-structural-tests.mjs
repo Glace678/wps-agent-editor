@@ -79,6 +79,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-normalize-rect.ts',
   'test-pdf-offscreen-rerender.ts',
   'test-pdf-page-visibility-perf.ts',
+  'test-pdf-print-controller.ts',
   'test-pdf-rotated-appearance.ts',
   'test-pdf-save-undo.ts',
   'test-pdf-text-paragraphs.ts',

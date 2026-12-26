@@ -26,6 +26,7 @@ export function usePdfViewport({scrollRef, pages, currentPage, currentPageRef, s
     if (!el) return
     const measure = () => {
       const width = el.clientWidth, height = el.clientHeight
+      if (width <= 0 || height <= 0) return
       setBox(previous => previous.width === width && previous.height === height ? previous : {width, height})
     }
     measure()

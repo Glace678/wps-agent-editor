@@ -20,6 +20,7 @@ interface PendingRequest {
   documentId: string
   pageIndex?: number
   epoch?: number
+  includeWaeAnnotations?: boolean
   promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -423,6 +424,9 @@ export class MuPdfWorkerClient {
     const epoch = 'epoch' in request && typeof request.epoch === 'number'
       ? request.epoch
       : undefined
+    const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
+      ? true
+      : undefined
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
       pendingEntry = {
@@ -431,6 +435,7 @@ export class MuPdfWorkerClient {
         documentId: this.documentId,
         pageIndex,
         epoch,
+        includeWaeAnnotations,
         resolve: resolve as (value: unknown) => void,
         reject,
       }
@@ -485,7 +490,7 @@ export class MuPdfWorkerClient {
     pageIndex: number,
     targetWidth: number,
     rotation: PdfRotation,
-    options?: { priority?: 'high' | 'low'; epoch?: number },
+    options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean },
   ): Promise<PdfRenderResult> {
     return this.request({
       type: 'render',
@@ -494,6 +499,7 @@ export class MuPdfWorkerClient {
       rotation,
       priority: options?.priority,
       epoch: options?.epoch,
+      includeWaeAnnotations: options?.includeWaeAnnotations,
     })
   }
 
@@ -536,6 +542,7 @@ export class MuPdfWorkerClient {
     const minEpoch = options?.minEpoch
     for (const [requestId, pending] of [...this.pending.entries()]) {
       if (pending.type !== 'render' || pending.pageIndex === undefined) continue
+      if (pending.includeWaeAnnotations) continue
       const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
       const staleEpoch = minEpoch !== undefined
         && pending.epoch !== undefined
