@@ -104,6 +104,69 @@ export function samplePageBackgroundColor(
   }
 }
 
+const BLOCK_TAGS = new Set([
+  'DIV',
+  'P',
+  'TR',
+  'LI',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'BLOCKQUOTE',
+  'PRE',
+])
+
+const SKIP_TAGS = new Set(['SCRIPT', 'STYLE'])
+
+const TABLE_CELL_TAGS = new Set(['TD', 'TH'])
+
+const STRUCTURAL_WHITESPACE_CONTAINER_TAGS = new Set([
+  'TABLE',
+  'THEAD',
+  'TBODY',
+  'TFOOT',
+  'TR',
+  'UL',
+  'OL',
+])
+
+export function normalizeClipboardLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
+/**
+ * Extract normalized plain text from a clipboard payload.
+ * Falls back to serializing `text/html` through a detached element and
+ * `extractEditedLineSpans` when `text/plain` is empty.
+ */
+export function extractClipboardPlainText(
+  clipboardData: Pick<DataTransfer, 'getData'> | null | undefined,
+  fallbackColor = '#000000',
+  fallbackBold = false,
+  fallbackItalic = false,
+): string {
+  if (!clipboardData) return ''
+  const rawPlain = clipboardData.getData('text/plain')
+  if (rawPlain) return normalizeClipboardLineEndings(rawPlain)
+  const rawHtml = clipboardData.getData('text/html')
+  if (!rawHtml) return ''
+  let container: HTMLElement | null = null
+  if (typeof DOMParser !== 'undefined') {
+    container = new DOMParser().parseFromString(rawHtml, 'text/html').body
+  } else if (typeof document !== 'undefined') {
+    const div = document.createElement('div')
+    div.innerHTML = rawHtml
+    container = div
+  }
+  if (!container) return ''
+  return normalizeClipboardLineEndings(
+    extractEditedLineSpans(container, fallbackColor, fallbackBold, fallbackItalic).text,
+  )
+}
+
 /**
  * Serialize a contentEditable PDF text box back into plain text + per-line
  * styled runs so inline colors and weights survive editing and saving.
@@ -148,12 +211,13 @@ export function extractEditedLineSpans(
       return
     }
     if (!(node instanceof HTMLElement)) return
+    if (SKIP_TAGS.has(node.tagName)) return
     if (node.tagName === 'BR') {
       if (parentIsBlock && !node.nextSibling) return
       lines.push([])
       return
     }
-    const isBlock = node !== root && (node.tagName === 'DIV' || node.tagName === 'P')
+    const isBlock = node !== root && BLOCK_TAGS.has(node.tagName)
     if (isBlock && lines[lines.length - 1].length > 0) lines.push([])
     const nextColor = node.style.color ? rgbCssToHex(node.style.color, color) : color
     const fw = node.style.fontWeight
@@ -161,8 +225,29 @@ export function extractEditedLineSpans(
     const nextItalic = node.style.fontStyle ? node.style.fontStyle !== 'normal' : (node.tagName === 'I' || node.tagName === 'EM' ? true : italic)
     const rawSpacePt = node.dataset.spacePt ? Number.parseFloat(node.dataset.spacePt) : Number.NaN
     const nextSpacePt = Number.isFinite(rawSpacePt) && rawSpacePt > 0 ? rawSpacePt : undefined
-    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic, nextSpacePt, isBlock)
-    if (isBlock && node.nextSibling) lines.push([])
+    const skipWhitespaceTextChildren = STRUCTURAL_WHITESPACE_CONTAINER_TAGS.has(node.tagName)
+    let seenTableCell = false
+    for (const child of Array.from(node.childNodes)) {
+      if (
+        skipWhitespaceTextChildren
+        && child.nodeType === Node.TEXT_NODE
+        && /^\s*$/.test(child.textContent ?? '')
+      ) {
+        continue
+      }
+      if (child instanceof HTMLElement && TABLE_CELL_TAGS.has(child.tagName)) {
+        if (seenTableCell) appendRun('\t', nextColor, nextBold, nextItalic)
+        seenTableCell = true
+      }
+      walk(child, nextColor, nextBold, nextItalic, nextSpacePt, isBlock)
+    }
+    if (isBlock && node.nextSibling) {
+      const lastChild = node.childNodes[node.childNodes.length - 1]
+      const hasTrailingBr = lastChild instanceof HTMLElement && lastChild.tagName === 'BR'
+      if (lines[lines.length - 1].length > 0 || hasTrailingBr) {
+        lines.push([])
+      }
+    }
   }
   walk(root, fallbackColor, fallbackBold, fallbackItalic)
   while (lines.length > 1 && lines[lines.length - 1].length === 0) lines.pop()
