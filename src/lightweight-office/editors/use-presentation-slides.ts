@@ -4,7 +4,7 @@ import { AppError } from '@/platform/app-error'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
 import { DEFAULT_ASPECT_RATIO, clamp } from '../utils/presentation-viewer-constants'
-import { mainSlideElement } from '../utils/presentation-outline'
+import { formatPresentationBridgeText, mainSlideElement } from '../utils/presentation-outline'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
 import {
@@ -35,6 +35,7 @@ export function usePresentationSlides({
   const openedBufferRef = useRef<ArrayBuffer | null>(null)
   const extractingSlidesRef = useRef<Set<number>>(new Set())
   const desiredSlideIndexRef = useRef(0)
+  const navigationTokenRef = useRef(0)
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
   const [loading, setLoading] = useState(true)
@@ -48,6 +49,7 @@ export function usePresentationSlides({
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     desiredSlideIndexRef.current = 0
+    navigationTokenRef.current += 1
   }, [filePath])
 
   const ensureSlideXmlLoaded = useCallback((
@@ -129,9 +131,18 @@ export function usePresentationSlides({
     if (!activeViewer || activeViewer.slideCount === 0) return
     const previous = activeViewer.currentSlideIndex
     const next = Math.max(0, Math.min(index, activeViewer.slideCount - 1))
-    if (next === previous) return
-    await activeViewer.goToSlide(next)
-    if (viewerRef.current !== activeViewer) return
+    if (next === previous) {
+      navigationTokenRef.current += 1
+      return
+    }
+    const token = ++navigationTokenRef.current
+    try {
+      await activeViewer.goToSlide(next)
+    } catch (error) {
+      if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
+      throw error
+    }
+    if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
     desiredSlideIndexRef.current = next
     setCurrentSlide(next)
     ensureSlideXmlLoaded(activeViewer, next)
@@ -150,6 +161,7 @@ export function usePresentationSlides({
     let animationIdleHandle: number | null = null
     let animationIdleUsesRic = false
     const abortController = new AbortController()
+    navigationTokenRef.current += 1
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
     documentBridge.clear()
@@ -220,6 +232,10 @@ export function usePresentationSlides({
             : DEFAULT_ASPECT_RATIO,
         )
         prepareSlideRuntime(nextViewer, desiredSlide)
+        documentBridge.setPresentation(
+          formatPresentationBridgeText(nextViewer.presentationData),
+          filePath,
+        )
         setViewer(nextViewer)
         setLoading(false)
         onReady?.()
@@ -252,6 +268,7 @@ export function usePresentationSlides({
         // in the diagnostic console, never in the error UI.
         const appError = AppError.from(error)
         console.error('[PresentationViewer] Unable to open presentation:', appError.code, appError.message)
+        documentBridge.clear()
         setLoadError(
           ['ppt', 'odp'].includes(getExtension(filePath))
             && appError.code === 'dependency-missing'
@@ -264,6 +281,7 @@ export function usePresentationSlides({
 
     return () => {
       cancelled = true
+      navigationTokenRef.current += 1
       if (animationIdleHandle !== null) {
         if (animationIdleUsesRic) {
           (window as Window & { cancelIdleCallback?: (id: number) => void })
@@ -283,10 +301,12 @@ export function usePresentationSlides({
   }, [contentRevision, ensureSlideXmlLoaded, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
 
   useEffect(() => () => {
+    navigationTokenRef.current += 1
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
   }, [])
 
   const adoptEditedSlide = useCallback((index: number, count: number) => {
+    navigationTokenRef.current += 1
     desiredSlideIndexRef.current = index
     setSlideCount(count)
     setCurrentSlide(index)

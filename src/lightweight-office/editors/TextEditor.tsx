@@ -35,7 +35,13 @@ import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 import { useNotepadZoom } from './use-notepad-zoom'
 import { useNotepadSettingsOverlay } from './use-notepad-settings-overlay'
 import { useNotepadFind } from './use-notepad-find'
-import { initialNotepadHistory, NotepadHistory, type NotepadHistorySnapshot } from './text-editor/history'
+import {
+  DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+  enforceAggregateHistoryBudget,
+  initialNotepadHistory,
+  NotepadHistory,
+  type NotepadHistorySnapshot,
+} from './text-editor/history'
 import { useNotepadFonts } from './use-notepad-fonts'
 import { useNotepadPreferences } from './use-notepad-preferences'
 import { useNotepadRecent } from './use-notepad-recent'
@@ -223,9 +229,15 @@ export function TextEditor({
   }, [history])
 
   const replaceTabs = useCallback((next: TextTab[]) => {
-    tabsRef.current = next
-    setTabs(next)
-  }, [])
+    const bounded = enforceAggregateHistoryBudget(
+      next,
+      activeTabIdRef.current,
+      DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+      history.snapshot.characters,
+    )
+    tabsRef.current = bounded
+    setTabs(bounded)
+  }, [history])
 
   const captureCurrentTab = useCallback((): TextTab | null => {
     const existing = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)
@@ -342,12 +354,24 @@ export function TextEditor({
       if (recordHistory) {
         history.record(value, start, end)
         syncHistoryState()
+        if (tabsRef.current.length > 1) {
+          const bounded = enforceAggregateHistoryBudget(
+            tabsRef.current,
+            activeTabIdRef.current,
+            DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+            history.snapshot.characters,
+          )
+          if (bounded !== tabsRef.current) {
+            tabsRef.current = bounded
+            setTabs(bounded)
+          }
+        }
       }
 
       if (syncToBridge) syncBridge(value)
       updateDirtyState(value)
     },
-    [syncBridge, syncHistoryState, updateDirtyState],
+    [history, syncBridge, syncHistoryState, updateDirtyState],
   )
 
   useEffect(() => documentBridge.subscribePlainText((value) => {
