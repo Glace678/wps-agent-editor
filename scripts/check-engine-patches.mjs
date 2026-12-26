@@ -135,12 +135,20 @@ for (const name of wordAppChunks) {
       && source.includes('disposeWpsOwnedPinia(pinia);') && source.includes('pinia._a = null;'),
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
+  check(
+    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")'),
+    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
+  )
 }
 const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))
 check(
   standaloneWord.includes('getWpsPiniaDescriptor') && standaloneWord.includes('reset(){this.#e?.dispose(),')
     && standaloneWord.includes('rDn(UQ)') && standaloneWord.includes('disposeWpsOwnedPinia(n)'),
   'SuperDoc standalone distribution lacks closed-app or painter cleanup',
+)
+check(
+  standaloneWord.includes('!Me.metaKey&&!Me.ctrlKey&&Me.altKey&&Me.shiftKey&&(Me.code==="Digit8"||Me.key==="8"||Me.key==="*")'),
+  'SuperDoc standalone distribution lacks formatting marks shortcut rebind (Alt+Shift+8)',
 )
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
