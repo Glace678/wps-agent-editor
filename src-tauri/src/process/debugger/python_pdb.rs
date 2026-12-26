@@ -61,6 +61,7 @@ pub(super) fn start_python(
         _temp_dir: None,
         events,
         child: Mutex::new(DebugChild::new(child)),
+        child_exit: Arc::new(ChildExitNotifier::new()),
         pid,
         control: DebugControl::Python {
             stdin,

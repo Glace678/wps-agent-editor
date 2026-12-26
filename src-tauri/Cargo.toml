@@ -47,7 +47,7 @@ tauri-plugin-updater = "2"
 tempfile = "3"
 thiserror = "2"
 ttf-parser = "=0.25.1"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 trash = "5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
