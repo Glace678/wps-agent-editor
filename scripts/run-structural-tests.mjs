@@ -102,6 +102,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
+  'test-terminal-lifecycle.mjs',
   'test-terminal-resize-scheduling.mjs',
   'test-use-popover-scroll-focus.mjs',
   'test-word-agent-ops.ts',
