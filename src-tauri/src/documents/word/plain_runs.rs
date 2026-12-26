@@ -432,25 +432,35 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
         if !element.is("w:p") || !paragraph_is_invisible_text_only(element) {
             continue;
         }
-        let removable = element
-            .children
-            .iter()
-            .enumerate()
-            .filter_map(|(index, child)| match child {
-                XmlNode::Element(run) if removable_underlined_run(run) => Some(index),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for index in removable.iter().rev() {
-            element.children.remove(*index);
+        for child in &mut element.children {
+            let XmlNode::Element(run) = child else {
+                continue;
+            };
+            if !removable_underlined_run(run) {
+                continue;
+            }
+            if let Some(properties) = run.direct_element_mut("w:rPr") {
+                properties
+                    .children
+                    .retain(|node| !matches!(node, XmlNode::Element(el) if el.is("w:u")));
+                let properties_empty = properties.attributes.is_empty()
+                    && properties
+                        .children
+                        .iter()
+                        .all(|node| matches!(node, XmlNode::Raw(event) if raw_event_is_whitespace(event)));
+                if properties_empty {
+                    run.children
+                        .retain(|node| !matches!(node, XmlNode::Element(el) if el.is("w:rPr")));
+                }
+                removed += 1;
+            }
         }
-        removed += removable.len();
     }
     removed
 }
 
 fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
-    const FORBIDDEN: [&str; 27] = [
+    const FORBIDDEN: [&str; 35] = [
         "w:tab",
         "w:br",
         "w:cr",
@@ -466,6 +476,14 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
         "w:noBreakHyphen",
         "w:softHyphen",
         "w:pgNum",
+        "w:dayShort",
+        "w:dayLong",
+        "w:monthShort",
+        "w:monthLong",
+        "w:yearShort",
+        "w:yearLong",
+        "w:control",
+        "w:contentPart",
         "w:lastRenderedPageBreak",
         "m:oMath",
         "m:oMathPara",
@@ -501,6 +519,7 @@ fn has_visible_run_formatting(properties: &XmlElement) -> bool {
             return false;
         };
         match element.name() {
+            b"w:rStyle" => true,
             b"w:highlight" => element.attribute("w:val") != Some("none"),
             b"w:shd" => {
                 let val = element.attribute("w:val");
