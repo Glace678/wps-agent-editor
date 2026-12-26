@@ -320,15 +320,19 @@ function FormattingDropdown({
   children,
   contentClassName = contentClass,
   align = 'start',
+  open,
+  onOpenChange,
 }: {
   label: string
   trigger: ReactNode
   children: ReactNode
   contentClassName?: string
   align?: 'start' | 'center' | 'end'
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }) {
   return (
-    <DropdownMenu.Root modal={false}>
+    <DropdownMenu.Root modal={false} open={open} onOpenChange={onOpenChange}>
       <CommandBarTooltip label={label}>
         <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       </CommandBarTooltip>
@@ -407,10 +411,12 @@ function TableInsertGrid({
   selection,
   onSelectionChange,
   onInsertTable,
+  onAfterInsert,
 }: {
   selection: TableSelection
   onSelectionChange: (selection: TableSelection) => void
   onInsertTable: (rows: number, columns: number) => void
+  onAfterInsert?: () => void
 }) {
   const { t } = useTranslation()
   const rows = 5
@@ -438,7 +444,10 @@ function TableInsertGrid({
             aria-label={t('notepad.tableCellLabel', { row, column })}
             onPointerEnter={() => onSelectionChange({ rows: row, columns: column })}
             onFocus={() => onSelectionChange({ rows: row, columns: column })}
-            onClick={() => onInsertTable(row, column)}
+            onClick={() => {
+              onInsertTable(row, column)
+              onAfterInsert?.()
+            }}
           />
         )
       })}
@@ -446,7 +455,13 @@ function TableInsertGrid({
   )
 }
 
-function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, columns: number) => void }) {
+function TableInsertPicker({
+  onInsertTable,
+  onAfterInsert,
+}: {
+  onInsertTable: (rows: number, columns: number) => void
+  onAfterInsert?: () => void
+}) {
   const { t } = useTranslation()
   const [selection, setSelection] = useState<TableSelection>({ rows: 1, columns: 1 })
 
@@ -462,19 +477,17 @@ function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, co
         selection={selection}
         onSelectionChange={setSelection}
         onInsertTable={onInsertTable}
+        onAfterInsert={onAfterInsert}
       />
       <DropdownMenu.Separator className="my-2 h-px bg-black/10 dark:bg-white/10" />
       <MenuItem
         className="h-6 gap-1 px-1.5"
-        onSelect={() => onInsertTable(selection.rows, selection.columns)}
+        onSelect={() => {
+          onInsertTable(selection.rows, selection.columns)
+          onAfterInsert?.()
+        }}
       >
         {t('notepad.insertTable')}
-      </MenuItem>
-      <MenuItem className="h-6 gap-1 px-1.5" disabled onSelect={() => undefined}>
-        <span className="flex min-w-0 flex-1 items-center justify-between gap-1">
-          <span className="truncate">{t('notepad.editTable')}</span>
-          <ChevronRight className="h-4 w-4 shrink-0 opacity-60" />
-        </span>
       </MenuItem>
     </>
   )
@@ -482,8 +495,9 @@ function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, co
 
 function TableInsertMenu({ onInsertTable }: { onInsertTable: (rows: number, columns: number) => void }) {
   const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
   return (
-    <DropdownMenu.Root modal={false}>
+    <DropdownMenu.Root modal={false} open={open} onOpenChange={setOpen}>
       <CommandBarTooltip label={t('notepad.insertTable')}>
         <DropdownMenu.Trigger asChild>
           <button
@@ -499,7 +513,7 @@ function TableInsertMenu({ onInsertTable }: { onInsertTable: (rows: number, colu
       </CommandBarTooltip>
       <DropdownMenu.Portal>
         <DropdownMenu.Content sideOffset={4} align="start" className={compactTableContentClass}>
-          <TableInsertPicker onInsertTable={onInsertTable} />
+          <TableInsertPicker onInsertTable={onInsertTable} onAfterInsert={() => setOpen(false)} />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -522,12 +536,15 @@ function OverflowFormattingMenu({
   onInsertTable: (rows: number, columns: number) => void
 }) {
   const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
   if (tier < 1 || tier >= 6) return null
   return (
     <FormattingDropdown
       label={t('notepad.moreOptions')}
       contentClassName={horizontalFormatContentClass}
       align="center"
+      open={open}
+      onOpenChange={setOpen}
       trigger={(
         <button
           type="button"
@@ -572,7 +589,7 @@ function OverflowFormattingMenu({
         </CommandBarTooltip>
         <DropdownMenu.Portal>
           <DropdownMenu.SubContent sideOffset={4} className={compactTableContentClass}>
-            <TableInsertPicker onInsertTable={onInsertTable} />
+            <TableInsertPicker onInsertTable={onInsertTable} onAfterInsert={() => setOpen(false)} />
           </DropdownMenu.SubContent>
         </DropdownMenu.Portal>
       </DropdownMenu.Sub>

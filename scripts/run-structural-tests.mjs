@@ -103,6 +103,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-terminal-resize-scheduling.mjs',
+  'test-toolbar-popover-shortcut-controls.ts',
   'test-use-popover-scroll-focus.mjs',
   'test-word-agent-ops.ts',
   'test-word-dom-observers.mjs',
