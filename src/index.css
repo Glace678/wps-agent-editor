@@ -739,6 +739,11 @@
     visibility: hidden !important;
   }
 
+  .presentation-print-root,
+  .presentation-print-root * {
+    visibility: visible !important;
+  }
+
   .notepad-print-document {
     display: block;
     visibility: visible !important;

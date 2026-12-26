@@ -10,6 +10,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
+import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
@@ -29,6 +30,7 @@ interface PresentationViewerProps {
   onDirty?: () => void
   onSaveSuccess?: () => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 interface PresentationOutlineSlide {
@@ -49,6 +51,7 @@ export function PresentationViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterPrint,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
   const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
@@ -105,6 +108,21 @@ export function PresentationViewer({
   const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
     file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
   })
+
+  useEffect(() => {
+    if (!viewer) {
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createPresentationPrintController({
+      getViewer: () => viewerRef.current ?? viewer,
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [onRegisterPrint, viewer, viewerRef])
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
     const rootWidth = rootRef.current?.clientWidth ?? 0
