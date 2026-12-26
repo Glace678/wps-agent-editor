@@ -7,6 +7,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { Key } from 'lucide-react'
 import type {
   AuthStatus,
@@ -19,6 +20,7 @@ import { orderProvidersForSettings } from '@/lib/provider-order'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import {
   DEFAULT_LIST_WIDTH,
   MAX_LIST_WIDTH,
@@ -241,7 +243,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     return () => {
       cancelled = true
     }
-  }, [language, load])
+  }, [load])
 
   const orderedProviders = useMemo(
     () => orderProvidersForSettings(providers, authStatus),
@@ -487,7 +489,9 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     apiDocumentation: t('providerSettings.apiDocumentation'),
   }), [selectedEnvVariables, t])
 
-  return (
+  const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
+
+  const modal = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       role="presentation"
@@ -496,7 +500,9 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       }}
     >
       <div
-        className="flex h-[82vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex h-[82vh] w-full max-w-3xl flex-col rounded-2xl border border-border bg-card shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={t('providerSettings.title')}
@@ -531,9 +537,10 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           <div
             role="separator"
             aria-orientation="vertical"
+            tabIndex={0}
             data-testid="provider-list-resizer"
             onPointerDown={startListResize}
-            className="group flex w-1.5 shrink-0 cursor-col-resize touch-none items-stretch justify-center outline-none"
+            className="group flex w-1.5 shrink-0 cursor-col-resize touch-none items-stretch justify-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <div className="w-0.5 bg-border transition-colors group-hover:bg-primary/40 group-active:bg-primary/60 group-data-[resizing=true]:bg-primary/60" />
           </div>
@@ -593,4 +600,8 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(modal, document.body)
+    : modal
 }

@@ -84,6 +84,31 @@ async function run() {
   assert.equal(corruptDetection.hasUnsupportedCharts, false)
   assert.equal(corruptDetection.unsupportedChartCount, 0)
 
+  // 4b. Pre-decompression ZIP validation rejects oversized/bomb archives BEFORE chart JSZip scanning runs.
+  const bombZip = await JSZip.loadAsync(plainXlsx)
+  bombZip.file('xl/charts/chart1.xml', '<c:chartSpace/>')
+  bombZip.file('xl/bomb.bin', new Uint8Array(2 * 1024 * 1024), {
+    compression: 'DEFLATE',
+    compressionOptions: { level: 9 },
+  })
+  const bombBuf = await bombZip.generateAsync({ type: 'arraybuffer' })
+  const origLoadAsync = JSZip.loadAsync
+  let jsZipCalls = 0
+  JSZip.loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+    jsZipCalls += 1
+    return origLoadAsync.apply(JSZip, args)
+  }) as typeof JSZip.loadAsync
+  try {
+    await assert.rejects(
+      () => xlsxBufferToSheetsWithMetadata(bombBuf),
+      /ratio|compression/i,
+      'xlsxBufferToSheetsWithMetadata must reject high-ratio ZIP bomb before JSZip chart scan',
+    )
+    assert.equal(jsZipCalls, 0, 'JSZip.loadAsync must not be invoked when validateXlsxZipArchive rejects')
+  } finally {
+    JSZip.loadAsync = origLoadAsync
+  }
+
   // 5. Workbook cache preserves unsupported chart metadata across tab switches.
   clearWorkbookSheetsCache()
   const stat = { size: singleChartXlsx.byteLength, modifiedAt: 1700000000000 }

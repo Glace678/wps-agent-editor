@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
   CACHE_IDLE_TTL_MS,
   detectMemoryTier,
   MONACO_MODEL_CACHE_BUDGETS,
@@ -96,6 +97,7 @@ async function main() {
     PDF_FONT_CACHE_BUDGETS,
     XLSX_WORKBOOK_CACHE_BUDGETS,
     MONACO_MODEL_CACHE_BUDGETS,
+    AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
   ]) {
     assert.ok(table.low.maxBytes < table.medium.maxBytes)
     assert.ok(table.medium.maxBytes < table.high.maxBytes)
