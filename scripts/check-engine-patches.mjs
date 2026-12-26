@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+formula-parser+0.2.13.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -44,6 +45,10 @@ check(
 check(
   installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
   '@fortune-sheet/react version drifted from 1.0.4; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'formula-parser')) === '0.2.13',
+  '@fortune-sheet/formula-parser version drifted from 0.2.13; regenerate its patch with patch-package',
 )
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
@@ -152,6 +157,55 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('api.setSelection(draftCtx, initialRange, {})'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const formulaParserRoot = path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser')
+for (const flavor of ['es', 'lib']) {
+  const errorFile = path.join(formulaParserRoot, flavor, 'error.js')
+  const errorSrc = existsSync(errorFile) ? readText(errorFile) : ''
+  check(
+    errorSrc.includes('function firstError(') && errorSrc.includes('function createError(')
+      && errorSrc.includes('function toFormulaError('),
+    `@fortune-sheet/formula-parser error helper markers missing from ${flavor}/error.js`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+
+  const divideFile = path.join(formulaParserRoot, flavor, 'evaluate-by-operator', 'operator', 'divide.js')
+  const divideSrc = existsSync(divideFile) ? readText(divideFile) : ''
+  check(
+    divideSrc.includes('firstError') && divideSrc.includes('divisor === 0')
+      && divideSrc.includes('ERROR_DIV_ZERO') && !divideSrc.includes('return ERROR_DIV_ZERO')
+      && !divideSrc.includes('return _error.ERROR_DIV_ZERO'),
+    `@fortune-sheet/formula-parser divide patch markers missing from ${flavor}/evaluate-by-operator/operator/divide.js`,
+  )
+
+  for (const op of [
+    'add.js',
+    'minus.js',
+    'multiply.js',
+    'power.js',
+    'ampersand.js',
+    'equal.js',
+    'not-equal.js',
+    'greater-than.js',
+    'greater-than-or-equal.js',
+    'less-than.js',
+    'less-than-or-equal.js',
+  ]) {
+    const opFile = path.join(formulaParserRoot, flavor, 'evaluate-by-operator', 'operator', op)
+    const opSrc = existsSync(opFile) ? readText(opFile) : ''
+    check(
+      opSrc.includes('firstError'),
+      `@fortune-sheet/formula-parser error propagation marker 'firstError' missing from ${flavor}/evaluate-by-operator/operator/${op}`,
+    )
+  }
+
+  const grammarFile = path.join(formulaParserRoot, flavor, 'grammar-parser', 'grammar-parser.js')
+  const grammarSrc = existsSync(grammarFile) ? readText(grammarFile) : ''
+  check(
+    grammarSrc.includes('yy.toFormulaError'),
+    `@fortune-sheet/formula-parser unary error propagation marker missing from ${flavor}/grammar-parser/grammar-parser.js`,
   )
 }
 
