@@ -69,7 +69,7 @@ pub fn run() {
                 // Block the native close and ask the renderer to walk its dirty
                 // tabs; it closes for real via app_close_confirmed (wps_10 A1).
                 api.prevent_close();
-                let _ = window.emit(commands::app::CLOSE_REQUESTED_EVENT, ());
+                let _ = window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ());
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -248,9 +248,9 @@ fn handle_second_instance(
     if let Some(state) = app.try_state::<AppState>() {
         let cwd = PathBuf::from(working_directory);
         if let Some(path) = find_second_instance_file_argument(arguments, Some(&cwd)) {
-            let target = app.get_webview_window("main");
+            let target = commands::app::target_window(app);
             let Some(window) = target else {
-                log::warn!("Cannot deliver second-instance file: main window is unavailable");
+                log::warn!("Cannot deliver second-instance file: no window is available");
                 return;
             };
             match state.files.access.grant_existing(
@@ -261,7 +261,7 @@ fn handle_second_instance(
             ) {
                 Ok(grant) => {
                     state.enqueue_startup_file(window.label(), grant);
-                    let _ = window.emit("app:open-file", ());
+                    let _ = window.emit_to(window.label(), "app:open-file", ());
                 }
                 Err(error) => log::warn!("Cannot grant second-instance file: {error}"),
             }

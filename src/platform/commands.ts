@@ -1,3 +1,5 @@
+import type { RegisteredDesktopCommand } from './generated-command-names'
+
 export const DESKTOP_COMMANDS = {
   files: {
     list: 'files_list',
@@ -95,4 +97,4 @@ export const DESKTOP_COMMANDS = {
     takeStartupFiles: 'app_take_startup_files',
     takeRecoveryNotices: 'app_take_recovery_notices',
   },
-} as const
+} as const satisfies Record<string, Record<string, RegisteredDesktopCommand>>

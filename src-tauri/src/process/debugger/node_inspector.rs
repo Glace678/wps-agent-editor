@@ -1,4 +1,246 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
+
+#[derive(Default)]
+struct PreStartBuffer {
+    started: bool,
+    aborted: bool,
+    pending: String,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct NodeStderrGate {
+    inner: Arc<Mutex<PreStartBuffer>>,
+}
+
+enum StderrDelivery {
+    Buffered,
+    Aborted,
+    EmitNow,
+}
+
+impl NodeStderrGate {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn already_started() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PreStartBuffer {
+                started: true,
+                aborted: false,
+                pending: String::new(),
+            })),
+        }
+    }
+
+    pub(super) fn abort(&self) {
+        let mut state = self.inner.lock();
+        state.aborted = true;
+        state.pending.clear();
+    }
+
+    pub(super) fn flush_or_abort(&self, session: &DebugSession, started_ok: bool) -> bool {
+        let mut state = self.inner.lock();
+        if !started_ok {
+            state.aborted = true;
+            state.pending.clear();
+            return false;
+        }
+        let buffered = std::mem::take(&mut state.pending);
+        if !buffered.is_empty()
+            && !emit_event(
+                session,
+                json!({ "event": "output", "kind": "stderr", "text": buffered }),
+            )
+        {
+            log::warn!(
+                "node debug stderr pre-start flush failed for session {}",
+                session.id
+            );
+            state.aborted = true;
+            return false;
+        }
+        state.started = true;
+        true
+    }
+
+    fn deliver(&self, text: &str) -> StderrDelivery {
+        let mut state = self.inner.lock();
+        if state.aborted {
+            return StderrDelivery::Aborted;
+        }
+        if !state.started {
+            state.pending.push_str(text);
+            return StderrDelivery::Buffered;
+        }
+        StderrDelivery::EmitNow
+    }
+}
+
+enum StderrItem {
+    Line(String),
+    LimitReached,
+}
+
+pub(super) fn spawn_node_stderr_reader(
+    stderr: impl Read + Send + 'static,
+    url_sender: SyncSender<String>,
+    url_events: Channel<Value>,
+    url_id: String,
+    url_label: String,
+    stderr_counter: Arc<AtomicUsize>,
+    gate: NodeStderrGate,
+) -> AppResult<JoinHandle<()>> {
+    let (tx, rx) = mpsc::sync_channel::<StderrItem>(16);
+    let pump_id = url_id.clone();
+    std::thread::Builder::new()
+        .name(format!("node-debug-stderr-pump-{pump_id}"))
+        .spawn(move || {
+            let mut sent_url = false;
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                // Bound the read itself, not only the bytes counted after it:
+                // read_until would otherwise wait and grow until a newline.
+                let remaining =
+                    OUTPUT_LIMIT_BYTES.saturating_sub(stderr_counter.load(Ordering::Relaxed));
+                match read_inspector_stderr_line(&mut reader, remaining, &mut line) {
+                    // wps_10 D1: reader death must be traceable, like terminal.rs.
+                    Ok(0) => {
+                        log::debug!("node debug stderr reader reached EOF for session {pump_id}");
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "node debug stderr reader failed for session {pump_id}: {error}"
+                        );
+                        break;
+                    }
+                    Ok(_) => {
+                        let previous = stderr_counter.fetch_add(line.len(), Ordering::Relaxed);
+                        if previous >= OUTPUT_LIMIT_BYTES {
+                            let _ = tx.send(StderrItem::LimitReached);
+                            break;
+                        }
+                        let keep = line.len().min(OUTPUT_LIMIT_BYTES - previous);
+                        let text = String::from_utf8_lossy(&line[..keep]);
+                        let trimmed = text.trim_end_matches(['\n', '\r']);
+                        if let Some(url) = inspector_url(trimmed) {
+                            if !sent_url {
+                                // wps_10 D1: a send failure means the starter dropped the
+                                // receiver; the session would wait for a URL that never
+                                // arrives. Only the channel error is logged, never stderr text.
+                                if let Err(error) = url_sender.send(url) {
+                                    log::error!(
+                                        "could not deliver inspector URL to starter for session {pump_id}: {error}"
+                                    );
+                                }
+                                sent_url = true;
+                            }
+                            continue;
+                        }
+                        if !is_inspector_boilerplate(trimmed)
+                            && tx.send(StderrItem::Line(format!("{trimmed}\n"))).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|error| AppError::internal(error.to_string()))?;
+
+    let stderr_id = url_id.clone();
+    std::thread::Builder::new()
+        .name(format!("node-debug-stderr-{stderr_id}"))
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut batch = String::new();
+                let mut limit_reached = false;
+                let mut eof = false;
+
+                match first {
+                    StderrItem::Line(line) => batch.push_str(&line),
+                    StderrItem::LimitReached => limit_reached = true,
+                }
+
+                if !limit_reached {
+                    let deadline = Instant::now() + COALESCE_WINDOW;
+                    while batch.len() < MAX_COALESCE_BYTES {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        match rx.recv_timeout(remaining) {
+                            Ok(StderrItem::Line(line)) => batch.push_str(&line),
+                            Ok(StderrItem::LimitReached) => {
+                                limit_reached = true;
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !batch.is_empty() {
+                    match gate.deliver(&batch) {
+                        StderrDelivery::Buffered => {}
+                        StderrDelivery::Aborted => break,
+                        StderrDelivery::EmitNow => {
+                            if !emit_raw(
+                                &url_events,
+                                &url_id,
+                                &url_label,
+                                json!({ "event": "output", "kind": "stderr", "text": batch }),
+                            ) {
+                                log::warn!(
+                                    "node debug stderr reader stopping after event channel send failure for session {stderr_id}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if limit_reached {
+                    // wps_09 A-4: match terminal.rs and announce the
+                    // truncation instead of stopping the reader silently.
+                    let notice = "[stderr output limit reached; further output is discarded]\n";
+                    if matches!(gate.deliver(notice), StderrDelivery::EmitNow)
+                        && !emit_raw(
+                            &url_events,
+                            &url_id,
+                            &url_label,
+                            json!({
+                                "event": "output",
+                                "kind": "stderr",
+                                "text": notice,
+                            }),
+                        )
+                    {
+                        log::warn!(
+                            "node debug stderr reader failed to send output limit notice for session {stderr_id}"
+                        );
+                    }
+                    break;
+                }
+
+                if eof {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| AppError::internal(error.to_string()))
+}
 
 pub(super) fn start_node(
     window: WebviewWindow,
@@ -92,92 +334,24 @@ pub(super) fn start_node(
     // Shared with the DebugSession built below so the stderr reader's byte
     // counting feeds the same cumulative OUTPUT_LIMIT_BYTES budget as the
     // stdout reader.
-    let output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let output_bytes = Arc::new(AtomicUsize::new(0));
     let stderr_counter = output_bytes.clone();
-    // P6: previously this thread used `BufReader::lines()` capped by a *line
-    // count* (not bytes) and never incremented `output_bytes`, so a single
-    // giant stderr line could be buffered unbounded. Read line-by-line with
-    // `read_until` while counting every byte against OUTPUT_LIMIT_BYTES,
-    // shared with the stdout reader.
-    // Clone id for the moved closure; the starter below keeps using `id` for
-    // the timeout/connect logs and the built session.
-    let stderr_id = id.clone();
-    std::thread::Builder::new()
-        .name(format!("node-debug-stderr-{id}"))
-        .spawn(move || {
-            let mut sent_url = false;
-            let mut reader = BufReader::new(stderr);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                // Bound the read itself, not only the bytes counted after it:
-                // read_until would otherwise wait and grow until a newline.
-                let remaining = OUTPUT_LIMIT_BYTES
-                    .saturating_sub(stderr_counter.load(Ordering::Relaxed));
-                match read_inspector_stderr_line(&mut reader, remaining, &mut line) {
-                    // wps_10 D1: reader death must be traceable, like terminal.rs.
-                    Ok(0) => {
-                        log::debug!("node debug stderr reader reached EOF for session {stderr_id}");
-                        break;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "node debug stderr reader failed for session {stderr_id}: {error}"
-                        );
-                        break;
-                    }
-                    Ok(_) => {
-                        let previous = stderr_counter.fetch_add(line.len(), Ordering::Relaxed);
-                        if previous >= OUTPUT_LIMIT_BYTES {
-                            // wps_09 A-4: match terminal.rs and announce the
-                            // truncation instead of stopping the reader silently.
-                            emit_raw(
-                                &url_events,
-                                &url_id,
-                                &url_label,
-                                json!({
-                                    "event": "output",
-                                    "kind": "stderr",
-                                    "text": "[stderr output limit reached; further output is discarded]\n",
-                                }),
-                            );
-                            break;
-                        }
-                        let keep = line.len().min(OUTPUT_LIMIT_BYTES - previous);
-                        let text = String::from_utf8_lossy(&line[..keep]);
-                        let trimmed = text.trim_end_matches(['\n', '\r']);
-                        if let Some(url) = inspector_url(trimmed) {
-                            if !sent_url {
-                                // wps_10 D1: a send failure means the starter dropped the
-                                // receiver; the session would wait for a URL that never
-                                // arrives. Only the channel error is logged, never stderr text.
-                                if let Err(error) = url_sender.send(url) {
-                                    log::error!(
-                                        "could not deliver inspector URL to starter for session {stderr_id}: {error}"
-                                    );
-                                }
-                                sent_url = true;
-                            }
-                            continue;
-                        }
-                        if !is_inspector_boilerplate(trimmed) {
-                            emit_raw(
-                                &url_events,
-                                &url_id,
-                                &url_label,
-                                json!({ "event": "output", "kind": "stderr", "text": format!("{trimmed}\n") }),
-                            );
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(|error| AppError::internal(error.to_string()))?;
+    let stderr_gate = NodeStderrGate::new();
+    let stderr_handle = spawn_node_stderr_reader(
+        stderr,
+        url_sender,
+        url_events,
+        url_id,
+        url_label,
+        stderr_counter,
+        stderr_gate.clone(),
+    )?;
     let ws_url = match url_receiver.recv_timeout(INSPECTOR_START_TIMEOUT) {
         Ok(url) => url,
         Err(error) => {
             // wps_10 D1: previously this timeout carried no cause at all.
             log::warn!("inspector URL not received within start timeout for session {id}: {error}");
+            stderr_gate.abort();
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
                 log::debug!(
@@ -192,6 +366,7 @@ pub(super) fn start_node(
         Ok(socket) => socket,
         Err(error) => {
             log::warn!("inspector connection failed for session {id}: {error}");
+            stderr_gate.abort();
             reaper::terminate_process_tree_sync(Some(pid));
             if let Err(kill_error) = child.kill() {
                 log::debug!("child kill after inspector connect failure failed for session {id}: {kill_error}");
@@ -235,12 +410,17 @@ pub(super) fn start_node(
         }
     };
     if let Err(error) = inserted {
+        stderr_gate.abort();
         stop_session(&session);
         return Err(error);
     }
-    spawn_output_reader(session.clone(), stdout, "stdout");
-    spawn_node_loop(session.clone(), socket, receiver, breakpoints);
-    emit_event(&session, json!({ "event": "started", "kind": "node" }));
+    let started_ok = emit_event(&session, json!({ "event": "started", "kind": "node" }));
+    stderr_gate.flush_or_abort(&session, started_ok);
+    let mut readers = vec![stderr_handle];
+    if let Some(stdout_handle) = spawn_output_reader(session.clone(), stdout, "stdout") {
+        readers.push(stdout_handle);
+    }
+    spawn_node_loop(session.clone(), socket, receiver, breakpoints, readers);
     Ok(DebugStartResult {
         ok: true,
         kind: Some("node"),
@@ -254,6 +434,7 @@ fn spawn_node_loop(
     mut socket: WebSocket<TcpStream>,
     receiver: Receiver<NodeRequest>,
     breakpoints: Vec<DebugBreakpoint>,
+    readers: Vec<JoinHandle<()>>,
 ) {
     let session_id = session.id.clone();
     if let Err(error) = std::thread::Builder::new()
@@ -273,6 +454,7 @@ fn spawn_node_loop(
                 );
                 session.stopping.store(true, Ordering::SeqCst);
                 let code = terminate_child(&session);
+                join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                 emit_exit_once(&session, code);
                 remove_session(&session);
                 return;
@@ -330,15 +512,18 @@ fn spawn_node_loop(
                                 Ok(command_id) => {
                                     pending_evaluations.insert(command_id, id);
                                 }
-                                Err(error) => emit_event(
-                                    &session,
-                                    json!({ "event": "eval-result", "id": id, "error": error.to_string() }),
-                                ),
+                                Err(error) => {
+                                    let _ = emit_event(
+                                        &session,
+                                        json!({ "event": "eval-result", "id": id, "error": error.to_string() }),
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 if let Ok(Some(code)) = try_reap_child(&session) {
+                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                     emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
@@ -459,6 +644,7 @@ fn spawn_node_loop(
             } else {
                 try_reap_child(&session).ok().flatten().flatten()
             };
+            join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
             emit_exit_once(&session, code);
             remove_session(&session);
         })

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    atomic::write_atomic,
+    atomic::{write_atomic, write_atomic_from_reader},
     models::{FileVersion, HistoryIndexEntry},
     path_key,
 };
@@ -25,6 +25,7 @@ use super::{
 const MAX_VERSIONS: usize = 10;
 const MAX_SNAPSHOT_SIZE: u64 = 50 * 1024 * 1024;
 const MIN_SNAPSHOT_INTERVAL_MS: u64 = 5 * 60 * 1000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,16 +121,11 @@ impl HistoryStore {
 
     pub async fn write_with_snapshot(&self, path: &Path, data: &[u8]) -> AppResult<()> {
         self.drain_pending(path).await;
-        let this = self.clone();
-        let path = path.to_owned();
-        let data = data.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let _guard = this.lock.lock();
-            this.snapshot_unlocked(&path, false)?;
-            write_atomic(&path, &data)
+        run_blocking(|| {
+            let _guard = self.lock.lock();
+            self.snapshot_unlocked(path, false)?;
+            write_atomic(path, data)
         })
-        .await
-        .map_err(|error| AppError::internal(format!("History write task failed: {error}")))?
     }
 
     pub async fn list(&self, path: &Path) -> AppResult<Vec<FileVersion>> {
@@ -203,11 +199,27 @@ impl HistoryStore {
         }
         let directory = self.directory_for(path);
         let snapshot = directory.join(version_id);
-        let Some((data, _)) = read_snapshot_candidate(&snapshot)? else {
+        let Some((mut snapshot_file, _, _)) = open_snapshot_candidate(&snapshot)? else {
             return Ok(false);
         };
-        self.snapshot_unlocked(path, true)?;
-        write_atomic(path, &data)?;
+        // Defer pruning `version_id` until after `snapshot_file` is closed so
+        // restoring the oldest snapshot at MAX_VERSIONS does not fail to delete
+        // an open file handle on Windows.
+        let (_, deferred_deletes) =
+            self.snapshot_unlocked_with_deferred_prune(path, true, Some(version_id))?;
+        let write_result = write_atomic_from_reader(path, &mut snapshot_file, MAX_SNAPSHOT_SIZE);
+        drop(snapshot_file);
+        for stale in deferred_deletes {
+            if let Err(error) = std::fs::remove_file(&stale) {
+                log::warn!(
+                    "failed to delete pruned history snapshot {} after restore: {error}",
+                    stale.display()
+                );
+            }
+        }
+        let Some(_) = write_result? else {
+            return Ok(false);
+        };
         Ok(true)
     }
 
@@ -237,28 +249,43 @@ impl HistoryStore {
     }
 
     fn snapshot_unlocked(&self, path: &Path, force: bool) -> AppResult<bool> {
-        let Some((data, source_mtime_ms)) = read_snapshot_candidate(path)? else {
-            return Ok(false);
+        let (created, _) = self.snapshot_unlocked_with_deferred_prune(path, force, None)?;
+        Ok(created)
+    }
+
+    fn snapshot_unlocked_with_deferred_prune(
+        &self,
+        path: &Path,
+        force: bool,
+        defer_delete_id: Option<&str>,
+    ) -> AppResult<(bool, Vec<PathBuf>)> {
+        let Some((mut source_file, declared_len, source_mtime_ms)) = open_snapshot_candidate(path)?
+        else {
+            return Ok((false, Vec::new()));
         };
-        let actual_len = data.len() as u64;
         let directory = self.directory_for(path);
         let mut index = self.read_index(&directory)?;
         if let Some(latest) = index.first() {
             let latest_path = directory.join(&latest.id);
             if latest_path.is_file() {
                 if !force && now_ms().saturating_sub(latest.saved_at) < MIN_SNAPSHOT_INTERVAL_MS {
-                    return Ok(false);
+                    return Ok((false, Vec::new()));
                 }
                 // Size + mtime alone can collide on coarse filesystems or
                 // after an external same-size edit restores the timestamp.
                 // A forced snapshot (including before Restore) must not drop
-                // distinct data. Compare real bytes only for matching metadata.
-                if latest.source_mtime_ms == source_mtime_ms
-                    && latest.size == actual_len
-                    && read_snapshot_candidate(&latest_path)?
-                        .is_some_and(|(previous, _)| previous == data)
-                {
-                    return Ok(false);
+                // distinct data. Stream-compare bytes in fixed 64 KiB chunks
+                // without loading either file into RAM.
+                if latest.source_mtime_ms == source_mtime_ms && latest.size == declared_len {
+                    match files_equal_streaming(&mut source_file, &latest_path, MAX_SNAPSHOT_SIZE)?
+                    {
+                        StreamCompare::Equal | StreamCompare::SourceTooLarge => {
+                            return Ok((false, Vec::new()));
+                        }
+                        StreamCompare::Different => {
+                            source_file.seek(SeekFrom::Start(0))?;
+                        }
+                    }
                 }
             }
         }
@@ -281,7 +308,11 @@ impl HistoryStore {
             id = format!("{saved_at}{extension}");
         }
 
-        write_atomic(&directory.join(&id), &data)?;
+        let Some(actual_len) =
+            write_atomic_from_reader(&directory.join(&id), &mut source_file, MAX_SNAPSHOT_SIZE)?
+        else {
+            return Ok((false, Vec::new()));
+        };
         index.insert(
             0,
             HistoryIndexEntry {
@@ -305,10 +336,16 @@ impl HistoryStore {
             }
             return Err(error);
         }
+        let mut deferred_deletes = Vec::new();
         for entry in removed {
+            let entry_path = directory.join(&entry.id);
+            if defer_delete_id == Some(entry.id.as_str()) {
+                deferred_deletes.push(entry_path);
+                continue;
+            }
             // wps_10 D1: the index no longer references this snapshot; a delete
             // failure leaves an orphaned version file, so record it.
-            if let Err(error) = std::fs::remove_file(directory.join(&entry.id)) {
+            if let Err(error) = std::fs::remove_file(&entry_path) {
                 log::warn!(
                     "failed to delete pruned history snapshot {} in {}: {error}",
                     entry.id,
@@ -316,7 +353,7 @@ impl HistoryStore {
                 );
             }
         }
-        Ok(true)
+        Ok((true, deferred_deletes))
     }
 
     fn directory_for(&self, path: &Path) -> PathBuf {
@@ -346,10 +383,16 @@ impl HistoryStore {
     }
 }
 
-fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
+enum StreamCompare {
+    Equal,
+    Different,
+    SourceTooLarge,
+}
+
+fn open_snapshot_candidate(path: &Path) -> AppResult<Option<(std::fs::File, u64, u64)>> {
     // Retain a regular-file and size precheck so obviously ineligible files
     // do not enter an unbounded or unnecessary read. Revalidate the open
-    // handle and enforce the actual byte count in case the file grows.
+    // handle so the actual byte count is enforced in case the file grows.
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -367,12 +410,63 @@ fn read_snapshot_candidate(path: &Path) -> AppResult<Option<(Vec<u8>, u64)>> {
     if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_SIZE {
         return Ok(None);
     }
-    let mut data = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_SNAPSHOT_SIZE + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_SNAPSHOT_SIZE {
-        return Ok(None);
+    Ok(Some((
+        file,
+        metadata.len(),
+        system_time_ms(metadata.modified().ok()),
+    )))
+}
+
+fn read_chunk_exact_or_eof(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    Ok(Some((data, system_time_ms(metadata.modified().ok()))))
+    Ok(filled)
+}
+
+fn files_equal_streaming(
+    source: &mut std::fs::File,
+    latest_path: &Path,
+    max_bytes: u64,
+) -> AppResult<StreamCompare> {
+    let Some((mut latest_file, _, _)) = open_snapshot_candidate(latest_path)? else {
+        return Ok(StreamCompare::Different);
+    };
+    let mut source_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut latest_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut total_source: u64 = 0;
+    loop {
+        let source_read = read_chunk_exact_or_eof(source, &mut source_buf)?;
+        total_source = total_source.saturating_add(source_read as u64);
+        if total_source > max_bytes {
+            return Ok(StreamCompare::SourceTooLarge);
+        }
+        let latest_read = read_chunk_exact_or_eof(&mut latest_file, &mut latest_buf)?;
+        if source_read != latest_read || source_buf[..source_read] != latest_buf[..latest_read] {
+            return Ok(StreamCompare::Different);
+        }
+        if source_read == 0 {
+            return Ok(StreamCompare::Equal);
+        }
+    }
+}
+
+fn run_blocking<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 fn history_hash(value: &str) -> String {
@@ -494,6 +588,71 @@ mod tests {
         assert_eq!(
             std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
             b"initial contents"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_snapshot_comparison_dedups_identical_and_captures_mid_file_diffs() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("multi-chunk.bin");
+        let store = HistoryStore::new(temp.path().join("history"));
+        let timestamp = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        // Multi-chunk file (> 3 * 64 KiB) to exercise chunked streaming comparison.
+        let mut payload = vec![0xAB_u8; STREAM_CHUNK_BYTES * 3 + 123];
+        std::fs::write(&document, &payload).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&document)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+            .unwrap();
+
+        assert!(store.snapshot(&document, true).await.unwrap());
+        // Forced snapshot with identical bytes and same mtime must be deduplicated.
+        assert!(!store.snapshot(&document, true).await.unwrap());
+        assert_eq!(store.list(&document).await.unwrap().len(), 1);
+
+        // Mutate a single byte in the third chunk while keeping identical size and mtime.
+        payload[STREAM_CHUNK_BYTES * 2 + 17] ^= 0xFF;
+        std::fs::write(&document, &payload).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&document)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(timestamp))
+            .unwrap();
+
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
+            payload
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_oldest_snapshot_at_max_versions_prunes_cleanly_after_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("full-history.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+        for idx in 0..MAX_VERSIONS {
+            std::fs::write(&document, format!("version-{idx}")).unwrap();
+            assert!(store.snapshot(&document, true).await.unwrap());
+        }
+        std::fs::write(&document, "current-unsaved").unwrap();
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), MAX_VERSIONS);
+        let oldest = versions.last().unwrap().clone();
+        let oldest_path = store.directory_for(&document).join(&oldest.id);
+        assert!(oldest_path.exists());
+
+        assert!(store.restore(&document, &oldest.id).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "version-0");
+        assert!(
+            !oldest_path.exists(),
+            "pruned oldest snapshot must be deleted after restore handle closes"
         );
     }
 }

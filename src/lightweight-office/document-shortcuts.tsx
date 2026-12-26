@@ -76,6 +76,7 @@ export function useBinaryDocShortcuts(
     /** Ctrl+W �?close the active shell document tab (not just clear currentFile). */
     closeActiveTab: () => void
   },
+  printRef?: MutableRefObject<(() => void) | null>,
 ) {
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
@@ -111,7 +112,11 @@ export function useBinaryDocShortcuts(
         })
       },
       print: () => {
-        window.print()
+        if (printRef?.current) {
+          printRef.current()
+        } else {
+          window.print()
+        }
       },
       // Must remove the tab from DocumentTabBar; setCurrentFile(null) alone leaves it.
       close: () => {
@@ -129,7 +134,7 @@ export function useBinaryDocShortcuts(
       undo: () => false,
       redo: () => false,
     }
-  }, [kind, saveRef, setCurrentFile, tabNav])
+  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }

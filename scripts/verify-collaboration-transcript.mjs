@@ -12,7 +12,13 @@ import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const mod = await loadVerifierEntry("export * from './src/lib/collaboration-transcript.ts'", root)
-const { buildCollaborationTranscript, stripToolFences, stripToolFencesLive, isSystemLineKey } = mod
+const {
+  buildCollaborationTranscript,
+  normalizeInvocationKey,
+  stripToolFences,
+  stripToolFencesLive,
+  isSystemLineKey,
+} = mod
 
 const AGENTS = [
   { id: 'doubao', name: '豆包', providerId: 'custom-uuid', model: 'custom-uuid/doubao-pro', color: '#1f6bff', enabled: true },
@@ -415,6 +421,69 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'overlapping concurrent invocations of the same agent correlate by normalized invocation key',
+    events: [
+      { type: 'agent-start', runId: 'r', operationId: 'start:writer:tokA:1', agentId: 'writer', agentName: 'Writer' },
+      { type: 'agent-stream', runId: 'r', operationId: 'stream:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: 'Part A draft' },
+      { type: 'agent-start', runId: 'r', operationId: 'start:writer:tokB:1', agentId: 'writer', agentName: 'Writer' },
+      { type: 'agent-stream', runId: 'r', operationId: 'stream:writer:tokB:1', agentId: 'writer', agentName: 'Writer', content: 'Part B draft' },
+      { type: 'agent-message', runId: 'r', operationId: 'message:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: 'Part A FINAL' },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'writer')
+      return [
+        [bubbles.length === 2, 'two concurrent invocations render two separate bubbles'],
+        [bubbles[0].text === 'Part A FINAL' && bubbles[0].streaming === false, 'tokA bubble is settled with Part A FINAL'],
+        [bubbles[1].text === 'Part B draft' && bubbles[1].streaming === true, 'tokB bubble remains streaming with its own draft'],
+        [!items.some((i) => i.kind === 'typing'), 'both typing indicators settled when their streams arrived'],
+      ]
+    },
+  },
+
+  {
+    name: 'overlapping concurrent invocations settle both bubbles and per-invocation typing independently',
+    events: [
+      { type: 'agent-start', runId: 'r', operationId: 'start:writer:tokA:1', agentId: 'writer', agentName: 'Writer' },
+      { type: 'agent-start', runId: 'r', operationId: 'start:writer:tokB:1', agentId: 'writer', agentName: 'Writer' },
+      { type: 'agent-stream', runId: 'r', operationId: 'stream:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: 'Part A draft' },
+      { type: 'agent-message', runId: 'r', operationId: 'message:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: 'Part A FINAL' },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'writer')
+      const typing = items.filter((i) => i.kind === 'typing')
+      return [
+        [bubbles.length === 1 && bubbles[0].text === 'Part A FINAL' && bubbles[0].streaming === false, 'tokA settled cleanly'],
+        [typing.length === 1 && typing[0].agent.agentId === 'writer', 'tokB typing indicator stays visible until tokB responds'],
+      ]
+    },
+  },
+
+  {
+    name: 'tool-only message with message: prefix hides matching stream: bubble without affecting concurrent invocation',
+    events: [
+      { type: 'agent-stream', runId: 'r', operationId: 'stream:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: 'Let me check A' },
+      { type: 'agent-stream', runId: 'r', operationId: 'stream:writer:tokB:1', agentId: 'writer', agentName: 'Writer', content: 'Part B draft' },
+      { type: 'agent-message', runId: 'r', operationId: 'message:writer:tokA:1', agentId: 'writer', agentName: 'Writer', content: '```tool {"tool":"web_search","args":{"q":"A"}}\n```' },
+    ],
+    agents: [
+      { id: 'writer', name: 'Writer', providerId: 'openai', model: 'gpt-4o', color: '#22c55e', enabled: true },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'writer')
+      return [
+        [bubbles.length === 1, 'only tokB bubble remains visible'],
+        [bubbles[0].text === 'Part B draft' && bubbles[0].streaming === true, 'tokB streaming bubble is untouched'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
@@ -475,6 +544,13 @@ const unitAssertions = [
   [isSystemLineKey('error') === true, 'isSystemLineKey accepts a known key'],
   [isSystemLineKey('notAKey') === false, 'isSystemLineKey rejects an unknown key'],
   [isSystemLineKey(undefined) === false, 'isSystemLineKey rejects undefined'],
+  [normalizeInvocationKey('stream:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips stream: prefix'],
+  [normalizeInvocationKey('message:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips message: prefix'],
+  [normalizeInvocationKey('start:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips start: prefix'],
+  [normalizeInvocationKey('question:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips question: prefix'],
+  [normalizeInvocationKey('answer:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips answer: prefix'],
+  [normalizeInvocationKey('op-1') === 'op-1', 'normalizeInvocationKey preserves unprefixed operationId'],
+  [normalizeInvocationKey('') === undefined && normalizeInvocationKey(undefined) === undefined, 'normalizeInvocationKey returns undefined for empty or absent input'],
 ]
 for (const [cond, description] of unitAssertions) {
   totalAssertions++

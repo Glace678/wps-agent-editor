@@ -54,7 +54,18 @@ export function isDigitKey(event: KeyboardEvent, digit: 1 | 2): boolean {
     || event.code === `Numpad${digit}`
 }
 
-export function standaloneBuffer(bytes: Uint8Array): ArrayBuffer {
+export function standaloneBuffer(
+  bytes: Uint8Array,
+  options?: { allowTransfer?: boolean },
+): ArrayBuffer {
+  if (
+    options?.allowTransfer
+    && bytes.buffer instanceof ArrayBuffer
+    && bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer
+  }
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer

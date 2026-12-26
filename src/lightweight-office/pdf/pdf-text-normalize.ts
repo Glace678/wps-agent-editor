@@ -57,6 +57,13 @@ export function normalizeFontMatchKey(name: string): string {
   return name.trim().replace(/["']/g, '').toLowerCase().replace(/[\s_-]+/g, '')
 }
 
+const PDF_FONT_STYLE_TOKEN_PATTERN =
+  '(?:ExtraBold|UltraBold|SemiBold|DemiBold|ExtraLight|UltraLight|Bold|Italic|Oblique|Regular|Light|Medium|Thin|Black|Heavy|Roman|Normal)'
+const PDF_FONT_SUFFIX_RE = new RegExp(
+  `(?:PS)?[-,]${PDF_FONT_STYLE_TOKEN_PATTERN}(?:[-,]?${PDF_FONT_STYLE_TOKEN_PATTERN})*(?:MT)?$`,
+  'i',
+)
+
 export function parsePdfFontName(rawName: string | undefined): ParsedPdfFontName {
   if (!rawName) return { canonicalKey: '', aliases: [], monoHint: false }
   const stripped = rawName.replace(/^[A-Z]{6}\+/, '').trim()
@@ -67,13 +74,13 @@ export function parsePdfFontName(rawName: string | undefined): ParsedPdfFontName
   else if (/semibold|demibold/.test(lower)) weightHint = 600
   else if (/bold/.test(lower)) weightHint = 700
   else if (/medium/.test(lower)) weightHint = 500
-  else if (/light/.test(lower)) weightHint = 300
   else if (/thin|extralight|ultralight/.test(lower)) weightHint = 200
+  else if (/light/.test(lower)) weightHint = 300
   else if (/regular|roman|normal/.test(lower)) weightHint = 400
 
   const monoHint = /courier|consolas|mono|menlo|monaco|code|fixed/.test(lower)
   const base = stripped
-    .replace(/(?:PS)?(?:[-,](?:Bold|Italic|Oblique|Regular|Light|Medium|SemiBold|ExtraBold|Thin|Roman|Normal))+(?:MT)?$/i, '')
+    .replace(PDF_FONT_SUFFIX_RE, '')
     .replace(/(?:PS)?MT$/i, '')
     .replace(/[-,\s]+$/g, '')
   const canonicalKey = normalizeFontMatchKey(base || stripped)

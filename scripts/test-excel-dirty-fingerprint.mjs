@@ -180,6 +180,77 @@ test('type discrimination and undefined key skipping match canonical JSON semant
   assert.equal(fingerprintExcelSheets(withUndefined), fingerprintExcelSheets(withoutUndefined))
 })
 
+test('cell type fast path matches canonical hashJsonValue across all ct shapes', () => {
+  const sheetWithCt = (ct) => [{
+    name: 'Sheet1',
+    id: 's1',
+    order: 0,
+    celldata: [{ r: 0, c: 0, v: { v: 'X', m: 'X', ct } }],
+  }]
+
+  // Exact golden hashes produced by canonical hashJsonValue before the fast path
+  const fpStandard = fingerprintExcelSheets(sheetWithCt({ fa: 'General', t: 'g' }))
+  const fpReversed = fingerprintExcelSheets(sheetWithCt({ t: 'g', fa: 'General' }))
+  assert.equal(fpStandard, 'h64:94d54b53:9b6af27b')
+  assert.equal(fpReversed, fpStandard)
+
+  // Single-key objects and undefined value skipping
+  const fpOnlyFa = fingerprintExcelSheets(sheetWithCt({ fa: 'General' }))
+  const fpFaUndefT = fingerprintExcelSheets(sheetWithCt({ fa: 'General', t: undefined }))
+  assert.equal(fpOnlyFa, 'h64:68bbc055:90dc51a7')
+  assert.equal(fpFaUndefT, fpOnlyFa)
+
+  const fpOnlyT = fingerprintExcelSheets(sheetWithCt({ t: 'g' }))
+  const fpUndefFaT = fingerprintExcelSheets(sheetWithCt({ fa: undefined, t: 'g' }))
+  assert.equal(fpOnlyT, 'h64:af04dc2c:a58a3d3c')
+  assert.equal(fpUndefFaT, fpOnlyT)
+
+  const fpEmpty = fingerprintExcelSheets(sheetWithCt({}))
+  const fpBothUndef = fingerprintExcelSheets(sheetWithCt({ fa: undefined, t: undefined }))
+  assert.equal(fpEmpty, 'h64:f73d47a6:cb78a465')
+  assert.equal(fpBothUndef, fpEmpty)
+
+  // inlineStr rich-text runs and extra keys fall back to hashJsonValue
+  assert.equal(
+    fingerprintExcelSheets(sheetWithCt({ fa: 'General', t: 'inlineStr', s: [{ v: 'hello', bl: 1 }] })),
+    'h64:e90468e8:970d5105',
+  )
+  const fpExtra = fingerprintExcelSheets(sheetWithCt({ fa: 'General', t: 'g', custom: 42 }))
+  const fpExtraRev = fingerprintExcelSheets(sheetWithCt({ custom: 42, t: 'g', fa: 'General' }))
+  assert.equal(fpExtra, 'h64:9745a520:be8a7deb')
+  assert.equal(fpExtraRev, fpExtra)
+
+  // Null, undefined, array, and primitive ct values
+  assert.equal(fingerprintExcelSheets(sheetWithCt(null)), 'h64:aa54f66f:eb1ad746')
+  assert.equal(fingerprintExcelSheets(sheetWithCt(undefined)), 'h64:aa54f66f:eb1ad746')
+  assert.equal(fingerprintExcelSheets(sheetWithCt(['General', 'g'])), 'h64:1f603a5f:88cd0933')
+  assert.equal(fingerprintExcelSheets(sheetWithCt('General')), 'h64:e60e8bb3:4d767704')
+  assert.equal(fingerprintExcelSheets(sheetWithCt(123)), 'h64:2dee534a:3f9750cc')
+  assert.equal(fingerprintExcelSheets(sheetWithCt(true)), 'h64:87d13b7a:99536fc6')
+
+  // Inherited keys must not skew key checks; null-prototype and non-enumerable own keys match Object.keys
+  const withProto = Object.create({ inherited: 'skip', fa: 'inheritedFa' })
+  withProto.t = 'n'
+  assert.equal(fingerprintExcelSheets(sheetWithCt(withProto)), fingerprintExcelSheets(sheetWithCt({ t: 'n' })))
+  assert.equal(fingerprintExcelSheets(sheetWithCt(withProto)), 'h64:c840014e:89802d22')
+
+  const nullProto = Object.create(null)
+  nullProto.t = 'g'
+  nullProto.fa = 'General'
+  assert.equal(fingerprintExcelSheets(sheetWithCt(nullProto)), fpStandard)
+
+  const nonEnum = {}
+  Object.defineProperty(nonEnum, 'fa', { value: 'General', enumerable: false })
+  nonEnum.t = 'g'
+  assert.equal(fingerprintExcelSheets(sheetWithCt(nonEnum)), fpOnlyT)
+
+  // Non-string fa / t values inside standard ct shape
+  assert.equal(
+    fingerprintExcelSheets(sheetWithCt({ fa: null, t: 0 })),
+    fingerprintExcelSheets(sheetWithCt({ t: 0, fa: null })),
+  )
+})
+
 test('ExcelEditor wires content fingerprint for dirty (not bare onDirty)', () => {
   assert.match(excelSrc, /fingerprintExcelSheets/)
   assert.match(excelSrc, /baselineFingerprintRef/)

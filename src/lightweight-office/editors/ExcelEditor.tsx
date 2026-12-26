@@ -11,7 +11,7 @@ import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.stor
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
-import { configureFortuneRendering } from '../utils/fortune-rendering'
+import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
@@ -230,7 +230,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             readSpreadsheetBuffer(filePath),
           ])
         }
-        if (cancelled) return
+        if (cancelled) {
+          prefetchedBuffer = null
+          return
+        }
         if (openStat.exists) baselineStatRef.current = openStat
 
         const cachedHit = mayHitCache && openStat.exists
@@ -239,14 +242,23 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         let loaded: Sheet[]
         let provisionalFingerprint: string
         if (cachedHit) {
+          prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
         } else {
-          const buffer = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
-          if (cancelled) return
-          loaded = sourceExtension === 'csv'
-            ? csvBufferToSheets(buffer)
-            : await xlsxBufferToSheets(buffer)
+          let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
+          prefetchedBuffer = null
+          if (cancelled) {
+            buffer = null
+            return
+          }
+          try {
+            loaded = sourceExtension === 'csv'
+              ? csvBufferToSheets(buffer)
+              : await xlsxBufferToSheets(buffer)
+          } finally {
+            buffer = null
+          }
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
           if (cancelled) return
@@ -270,6 +282,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => {
       cancelled = true
       loadGenerationRef.current += 1
+      sheetsRef.current = []
+      lastContentSnapshotRef.current = null
       documentBridge.clear()
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
@@ -312,11 +326,18 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         const snapshot = workbookRef.current?.getAllSheets()
         if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
-        const buffer = getExtension(target) === 'csv'
+        let buffer: ArrayBuffer | null = getExtension(target) === 'csv'
           ? sheetsToCsvBuffer(snapshot)
           : await sheetsToXlsxBuffer(snapshot)
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        await saveFileBuffer(target, buffer)
+        if (!isCurrent()) {
+          buffer = null
+          throw new Error(t('errors.cancelled'))
+        }
+        try {
+          await saveFileBuffer(target, buffer)
+        } finally {
+          buffer = null
+        }
         invalidateCachedWorkbookSheets(filePath)
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
@@ -369,6 +390,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // fontLibraryReady gates the shell render: when fonts settle AFTER the
     // file parse, an effect keyed on sheets alone runs once against a null
     // shell and never re-attaches.
+  }, [sheets, fontLibraryReady])
+
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) return
+    return registerExcelRenderingShell(shell)
   }, [sheets, fontLibraryReady])
 
   useEffect(() => {

@@ -35,7 +35,13 @@ import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
 import { useNotepadZoom } from './use-notepad-zoom'
 import { useNotepadSettingsOverlay } from './use-notepad-settings-overlay'
 import { useNotepadFind } from './use-notepad-find'
-import { initialNotepadHistory, NotepadHistory, type NotepadHistorySnapshot } from './text-editor/history'
+import {
+  DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+  enforceAggregateHistoryBudget,
+  initialNotepadHistory,
+  NotepadHistory,
+  type NotepadHistorySnapshot,
+} from './text-editor/history'
 import { useNotepadFonts } from './use-notepad-fonts'
 import { useNotepadPreferences } from './use-notepad-preferences'
 import { useNotepadRecent } from './use-notepad-recent'
@@ -223,9 +229,15 @@ export function TextEditor({
   }, [history])
 
   const replaceTabs = useCallback((next: TextTab[]) => {
-    tabsRef.current = next
-    setTabs(next)
-  }, [])
+    const bounded = enforceAggregateHistoryBudget(
+      next,
+      activeTabIdRef.current,
+      DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+      history.snapshot.characters,
+    )
+    tabsRef.current = bounded
+    setTabs(bounded)
+  }, [history])
 
   const captureCurrentTab = useCallback((): TextTab | null => {
     const existing = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)
@@ -324,16 +336,16 @@ export function TextEditor({
     setDocumentType(tab.name.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain')
     setSelection({ ...tab.selection })
     syncHistoryState()
-    documentBridge.setPlainText(tab.text, tab.path || tab.name)
+    documentBridge.setPlainText(tab.text, tab.path || tab.name, 'system')
     requestAnimationFrame(() => focusSelection(tab.selection.start, tab.selection.end))
   }, [focusSelection, setIsDirty, syncHistoryState])
 
   const syncBridge = useCallback((value: string) => {
-    documentBridge.setPlainText(value, currentPathRef.current || 'Untitled.txt')
+    documentBridge.setPlainText(value, currentPathRef.current || 'Untitled.txt', 'user')
   }, [])
 
   const applyText = useCallback(
-    (value: string, start: number, end: number, recordHistory: boolean) => {
+    (value: string, start: number, end: number, recordHistory: boolean, syncToBridge = true) => {
       textRef.current = value
       setText(value)
       selectionRef.current = { start, end }
@@ -342,18 +354,30 @@ export function TextEditor({
       if (recordHistory) {
         history.record(value, start, end)
         syncHistoryState()
+        if (tabsRef.current.length > 1) {
+          const bounded = enforceAggregateHistoryBudget(
+            tabsRef.current,
+            activeTabIdRef.current,
+            DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET,
+            history.snapshot.characters,
+          )
+          if (bounded !== tabsRef.current) {
+            tabsRef.current = bounded
+            setTabs(bounded)
+          }
+        }
       }
 
-      syncBridge(value)
+      if (syncToBridge) syncBridge(value)
       updateDirtyState(value)
     },
-    [syncBridge, syncHistoryState, updateDirtyState],
+    [history, syncBridge, syncHistoryState, updateDirtyState],
   )
 
   useEffect(() => documentBridge.subscribePlainText((value) => {
     if (value === textRef.current) return
     const cursor = Math.min(selectionRef.current.start, value.length)
-    applyText(value, cursor, cursor, true)
+    applyText(value, cursor, cursor, true, false)
   }), [applyText])
 
   const resetDocument = useCallback(
@@ -381,7 +405,7 @@ export function TextEditor({
       setSelection({ start: 0, end: 0 })
       setIsDirty(false)
       syncHistoryState()
-      documentBridge.setPlainText(value, path || 'Untitled.txt')
+      documentBridge.setPlainText(value, path || 'Untitled.txt', 'system')
       registerLoadedTab(value, path, name, nextEncoding, nextEnding)
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
@@ -447,7 +471,7 @@ export function TextEditor({
         setEncoding(targetEncoding)
         setLineEnding(targetLineEnding)
         setDocumentType(/\.(?:md|markdown)$/i.test(name) ? 'markdown' : 'plain')
-        documentBridge.setPlainText(textRef.current, target)
+        documentBridge.setPlainText(textRef.current, target, 'system')
         if (!isSamePath(target, filePath)) {
           if (dirty) {
             pendingDirtyPathRef.current = target
@@ -523,7 +547,7 @@ export function TextEditor({
       && currentPathRef.current
       && isSamePath(currentPathRef.current, filePath)
     ) {
-      documentBridge.setPlainText(textRef.current, filePath)
+      documentBridge.setPlainText(textRef.current, filePath, 'system')
       setLoading(false)
       readyOnceRef.current = true
       onReady()

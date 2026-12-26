@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react'
-import type { LegacyRef } from 'react'
+import { memo, type LegacyRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -8,7 +8,7 @@ import type { ProviderSearchResult } from '@/lib/provider-search'
 import { ProviderLogo } from '../ProviderLogo'
 import { ProviderEnableSwitch } from './ProviderEnableSwitch'
 
-export function ProviderListPanel({
+export const ProviderListPanel = memo(function ProviderListPanel({
   listRef,
   contentRef,
   width,
@@ -142,4 +142,4 @@ export function ProviderListPanel({
       </div>
     </div>
   )
-}
+})

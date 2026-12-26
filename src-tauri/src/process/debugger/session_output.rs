@@ -1,55 +1,172 @@
 use super::*;
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread::JoinHandle;
+
+pub(super) const COALESCE_WINDOW: Duration = Duration::from_millis(8);
+pub(super) const MAX_COALESCE_BYTES: usize = 16 * 1024;
+pub(super) const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(super) fn join_readers_with_timeout(mut readers: Vec<JoinHandle<()>>, timeout: Duration) {
+    if readers.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut idx = 0;
+        while idx < readers.len() {
+            if readers[idx].is_finished() {
+                let handle = readers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+        if readers.is_empty() {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            log::warn!(
+                "timed out waiting {}ms for {} debugger reader thread(s) to drain before exit",
+                timeout.as_millis(),
+                readers.len()
+            );
+            return;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
 
 pub(super) fn spawn_output_reader(
     session: Arc<DebugSession>,
     mut reader: impl Read + Send + 'static,
     kind: &'static str,
-) {
+) -> Option<JoinHandle<()>> {
     let session_id = session.id.clone();
-    // wps_10 D1: a failed spawn used to be discarded via `.ok()`.
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+    let pump_session_id = session_id.clone();
     if let Err(spawn_error) = std::thread::Builder::new()
-        .name(format!("debug-{kind}-{session_id}"))
+        .name(format!("debug-{kind}-pump-{session_id}"))
         .spawn(move || {
             let mut bytes = [0_u8; 8192];
-            let mut decoder = OutputUtf8::default();
             loop {
-                let count = match reader.read(&mut bytes) {
+                match reader.read(&mut bytes) {
                     Ok(0) => {
-                        log::debug!("debug {kind} reader reached EOF for session {}", session.id);
+                        log::debug!(
+                            "debug {kind} reader reached EOF for session {pump_session_id}"
+                        );
                         break;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         log::warn!(
-                            "debug {kind} reader failed for session {}: {error}",
-                            session.id
+                            "debug {kind} reader failed for session {pump_session_id}: {error}"
                         );
                         break;
                     }
-                    Ok(count) => count,
-                };
+                    Ok(count) => {
+                        if tx.send(bytes[..count].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    {
+        log::error!(
+            "failed to start debug {kind} pump thread for session {session_id}: {spawn_error}"
+        );
+        return None;
+    }
+
+    // wps_10 D1: a failed spawn used to be discarded via `.ok()`.
+    match std::thread::Builder::new()
+        .name(format!("debug-{kind}-{session_id}"))
+        .spawn(move || {
+            let mut decoder = OutputUtf8::default();
+            let mut channel_closed = false;
+            let mut over_limit = false;
+
+            let append_chunk = |chunk: &[u8],
+                                decoder: &mut OutputUtf8,
+                                batch: &mut String,
+                                limit_hit: &mut bool,
+                                already_over: &mut bool| {
+                let count = chunk.len();
                 let previous = session.output_bytes.fetch_add(count, Ordering::Relaxed);
                 if previous >= OUTPUT_LIMIT_BYTES {
                     log::warn!(
                         "debug {kind} output limit reached, ending reader for session {}",
                         session.id
                     );
-                    break;
+                    *already_over = true;
+                    return;
                 }
                 let keep = count.min(OUTPUT_LIMIT_BYTES - previous);
-                let mut text = String::new();
-                decoder.append(&bytes[..keep], &mut text);
+                decoder.append(&chunk[..keep], batch);
                 if keep < count {
-                    decoder.finish(&mut text);
+                    decoder.finish(batch);
+                    *limit_hit = true;
                 }
-                if !text.is_empty() {
-                    emit_event(
+            };
+
+            while let Ok(first) = rx.recv() {
+                let mut batch = String::new();
+                let mut already_over = false;
+                let mut eof = false;
+
+                append_chunk(
+                    &first,
+                    &mut decoder,
+                    &mut batch,
+                    &mut over_limit,
+                    &mut already_over,
+                );
+
+                if !already_over && !over_limit {
+                    let deadline = Instant::now() + COALESCE_WINDOW;
+                    while batch.len() < MAX_COALESCE_BYTES {
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        match rx.recv_timeout(remaining) {
+                            Ok(chunk) => {
+                                append_chunk(
+                                    &chunk,
+                                    &mut decoder,
+                                    &mut batch,
+                                    &mut over_limit,
+                                    &mut already_over,
+                                );
+                                if already_over || over_limit {
+                                    break;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !batch.is_empty()
+                    && !emit_event(
                         &session,
-                        json!({ "event": "output", "kind": kind, "text": text }),
+                        json!({ "event": "output", "kind": kind, "text": batch }),
+                    )
+                {
+                    log::warn!(
+                        "debug {kind} reader stopping after event channel send failure for session {}",
+                        session.id
                     );
+                    channel_closed = true;
+                    break;
                 }
-                if keep < count {
-                    emit_event(
+
+                if over_limit {
+                    let _ = emit_event(
                         &session,
                         json!({ "event": "error", "messageKey": "debugger.outputLimit" }),
                     );
@@ -58,31 +175,50 @@ pub(super) fn spawn_output_reader(
                     }
                     break;
                 }
+
+                if already_over || eof {
+                    break;
+                }
             }
-            let mut tail = String::new();
-            decoder.finish(&mut tail);
-            if !tail.is_empty() {
-                emit_event(
-                    &session,
-                    json!({ "event": "output", "kind": kind, "text": tail }),
-                );
+
+            if !channel_closed && !over_limit {
+                let mut tail = String::new();
+                decoder.finish(&mut tail);
+                if !tail.is_empty()
+                    && !emit_event(
+                        &session,
+                        json!({ "event": "output", "kind": kind, "text": tail }),
+                    )
+                {
+                    log::warn!(
+                        "debug {kind} reader failed to flush trailing output for session {}",
+                        session.id
+                    );
+                }
             }
-        })
-    {
-        log::error!(
-            "failed to start debug {kind} reader thread for session {session_id}: {spawn_error}"
-        );
+        }) {
+        Ok(handle) => Some(handle),
+        Err(spawn_error) => {
+            log::error!(
+                "failed to start debug {kind} reader thread for session {session_id}: {spawn_error}"
+            );
+            None
+        }
     }
 }
 
-pub(super) fn spawn_child_monitor(session: Arc<DebugSession>) {
+pub(super) fn spawn_child_monitor(
+    session: Arc<DebugSession>,
+    readers: Vec<JoinHandle<()>>,
+) -> Option<JoinHandle<()>> {
     let session_id = session.id.clone();
     // wps_10 D1: monitor spawn failures must not be swallowed.
-    if let Err(spawn_error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name(format!("debug-monitor-{session_id}"))
         .spawn(move || loop {
             match try_reap_child(&session) {
                 Ok(Some(code)) => {
+                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                     emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
@@ -116,15 +252,19 @@ pub(super) fn spawn_child_monitor(session: Arc<DebugSession>) {
                 } else {
                     try_reap_child(&session).ok().flatten().flatten()
                 };
+                join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                 emit_exit_once(&session, code);
                 remove_session(&session);
                 return;
             }
-        })
-    {
-        log::error!(
-            "failed to start debug child monitor thread for session {session_id}: {spawn_error}"
-        );
+        }) {
+        Ok(handle) => Some(handle),
+        Err(spawn_error) => {
+            log::error!(
+                "failed to start debug child monitor thread for session {session_id}: {spawn_error}"
+            );
+            None
+        }
     }
 }
 
@@ -163,20 +303,11 @@ pub(super) fn write_line(stdin: &Arc<Mutex<ChildStdin>>, line: &str) -> AppResul
     Ok(())
 }
 
-/// Send a debug-session frame. Send failures (webview gone/stalled) are
-/// intentionally ignored: the event rate is inherently bounded — every frame
-/// is charged against the 4 MiB session output cap and reader buffers are at
-/// least 4 KiB, so at most ~1024 frames can ever be produced per session —
-/// and the session reaps at MAX_SESSION_AGE (wps_02 D-6, dev-only surface).
-pub(super) fn emit_event(session: &DebugSession, mut event: Value) {
-    if let Some(object) = event.as_object_mut() {
-        object.insert("sessionId".into(), Value::String(session.id.clone()));
-        object.insert(
-            "windowLabel".into(),
-            Value::String(session.window_label.clone()),
-        );
-    }
-    let _ = session.events.send(event);
+/// Send a debug-session frame after rewriting integers outside the JavaScript
+/// safe-integer range into decimal strings. Returns `false` if the IPC channel
+/// is closed or fails so reader loops can stop immediately.
+pub(super) fn emit_event(session: &DebugSession, event: Value) -> bool {
+    emit_raw(&session.events, &session.id, &session.window_label, event)
 }
 
 pub(super) fn emit_raw(
@@ -184,17 +315,26 @@ pub(super) fn emit_raw(
     session_id: &str,
     window_label: &str,
     mut event: Value,
-) {
+) -> bool {
     if let Some(object) = event.as_object_mut() {
         object.insert("sessionId".into(), Value::String(session_id.to_owned()));
         object.insert("windowLabel".into(), Value::String(window_label.to_owned()));
     }
-    let _ = events.send(event);
+    let sanitized = crate::serde_util::stringify_unsafe_ints(event);
+    match events.send(sanitized) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("failed to send debug event for session {session_id}: {error}");
+            false
+        }
+    }
 }
 
-pub(super) fn emit_exit_once(session: &DebugSession, code: Option<i32>) {
+pub(super) fn emit_exit_once(session: &DebugSession, code: Option<i32>) -> bool {
     if !session.exit_emitted.swap(true, Ordering::SeqCst) {
-        emit_event(session, json!({ "event": "exit", "code": code }));
+        emit_event(session, json!({ "event": "exit", "code": code }))
+    } else {
+        true
     }
 }
 

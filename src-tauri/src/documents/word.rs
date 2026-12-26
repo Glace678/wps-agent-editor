@@ -16,6 +16,8 @@ use crate::error::{AppError, AppResult};
 use quick_xml::{
     escape::{escape, unescape},
     events::{BytesEnd, BytesStart, Event},
+    name::ResolveResult,
+    reader::NsReader,
     Reader, Writer,
 };
 use std::{
@@ -35,6 +37,7 @@ const MAX_XML_ATTRIBUTES: usize = 256;
 const MAX_PART_NAME_BYTES: usize = 512;
 
 const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WORD_STRICT_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const DRAWING_WORD_NS: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -632,7 +635,7 @@ impl XmlDocument {
                     .write_event(event.borrow())
                     .map_err(|error| invalid_word(format!("Cannot serialize OOXML: {error}")))?,
                 XmlNode::Element(element) => {
-                    if let Some(end) = &element.end {
+                    if element.end.is_some() || !element.children.is_empty() {
                         writer
                             .write_event(Event::Start(element.start.borrow()))
                             .map_err(|error| {
@@ -641,11 +644,14 @@ impl XmlDocument {
                         for child in &element.children {
                             write_node(writer, child)?;
                         }
-                        writer
-                            .write_event(Event::End(end.borrow()))
-                            .map_err(|error| {
-                                invalid_word(format!("Cannot serialize OOXML: {error}"))
-                            })?;
+                        let end = element
+                            .end
+                            .as_ref()
+                            .map(BytesEnd::borrow)
+                            .unwrap_or_else(|| element.start.to_end());
+                        writer.write_event(Event::End(end)).map_err(|error| {
+                            invalid_word(format!("Cannot serialize OOXML: {error}"))
+                        })?;
                     } else {
                         writer
                             .write_event(Event::Empty(element.start.borrow()))

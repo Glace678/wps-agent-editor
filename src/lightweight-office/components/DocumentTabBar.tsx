@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type DragEvent,
@@ -134,6 +135,25 @@ export function DocumentTabBar({
   const [tabWidths, setTabWidths] = useState<Record<string, number>>({})
   const dragIdRef = useRef<string | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const focusFrameRef = useRef<number | null>(null)
+
+  const scheduleTabFocus = useCallback((tabId: string) => {
+    if (focusFrameRef.current !== null) {
+      cancelAnimationFrame(focusFrameRef.current)
+      focusFrameRef.current = null
+    }
+    focusFrameRef.current = requestAnimationFrame(() => {
+      focusFrameRef.current = null
+      tabElementsRef.current.get(tabId)?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  useEffect(() => () => {
+    if (focusFrameRef.current !== null) {
+      cancelAnimationFrame(focusFrameRef.current)
+      focusFrameRef.current = null
+    }
+  }, [])
 
   const commitReorder = useCallback(
     (fromId: string, toId: string) => {
@@ -201,12 +221,7 @@ export function DocumentTabBar({
     if (index < 0 || index >= tabs.length) return
     const tab = tabs[index]
     onSelect(tab.id)
-    requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLElement>(
-        `[data-document-tab-id="${CSS.escape(tab.id)}"]`,
-      )
-      el?.focus()
-    })
+    scheduleTabFocus(tab.id)
   }
 
   const onTabKeyDown = (event: ReactKeyboardEvent, tabId: string) => {
@@ -226,11 +241,7 @@ export function DocumentTabBar({
       const targetIndex = event.key === 'ArrowLeft' ? index - 1 : index + 1
       if (targetIndex < 0 || targetIndex >= tabs.length) return
       commitReorder(tabId, tabs[targetIndex].id)
-      requestAnimationFrame(() => {
-        document
-          .querySelector<HTMLElement>(`[data-document-tab-id="${CSS.escape(tabId)}"]`)
-          ?.focus()
-      })
+      scheduleTabFocus(tabId)
       return
     }
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -303,7 +314,8 @@ export function DocumentTabBar({
                         : 'background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease',
                     }}
                     className={cn(
-                      'group relative flex h-[30px] flex-1 min-w-[34px] max-w-[200px] shrink cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all active:cursor-grabbing will-change-transform select-none',
+                      'group relative flex h-[30px] flex-1 min-w-[34px] max-w-[200px] shrink cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all active:cursor-grabbing select-none',
+                      draggingId !== null && 'will-change-transform',
                       active
                         ? 'border-border bg-card text-card-foreground font-medium shadow-xs'
                         : 'border-transparent bg-secondary/60 text-muted-foreground hover:bg-secondary hover:text-foreground hover:border-border/40',

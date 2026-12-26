@@ -114,7 +114,7 @@ async function installMock(page: Page, pdfBytes: number[], secondDocument = fals
           activeFile: '/mock/fidelity.pdf',
         }
       }
-      if (command === 'documents_read_file') return currentPdf
+      if (command === 'documents_read_file') return currentPdf.slice()
       if (command === 'documents_save_binary') {
         const nextBytes = binaryBytes(args)
         if (!nextBytes) throw new Error('Expected binary payload for documents_save_binary')

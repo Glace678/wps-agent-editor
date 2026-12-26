@@ -4,7 +4,8 @@ pub(super) fn payload_digest(path: &Path) -> AppResult<String> {
     let mut digest = Sha256::new();
     digest.update(b"WAE-PAYLOAD-DIGEST-V1\0");
     let mut budget = CopyBudget::default();
-    digest_payload_entry(path, path, &mut digest, &mut budget)?;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    digest_payload_entry(path, path, &mut digest, &mut budget, &mut buffer)?;
     Ok(hex::encode(digest.finalize()))
 }
 
@@ -19,6 +20,7 @@ fn digest_payload_entry(
     path: &Path,
     digest: &mut Sha256,
     budget: &mut CopyBudget,
+    buffer: &mut [u8],
 ) -> AppResult<()> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(windows)]
@@ -49,11 +51,9 @@ fn digest_payload_entry(
         digest_record(digest, b'D', &relative_bytes);
         digest_metadata_mode(digest, &metadata);
         let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by(|left, right| {
-            os_str_bytes(&left.file_name()).cmp(&os_str_bytes(&right.file_name()))
-        });
+        entries.sort_by_cached_key(|entry| os_str_bytes(&entry.file_name()));
         for entry in entries {
-            digest_payload_entry(root, &entry.path(), digest, budget)?;
+            digest_payload_entry(root, &entry.path(), digest, budget, buffer)?;
         }
         return Ok(());
     }
@@ -68,10 +68,9 @@ fn digest_payload_entry(
     digest_metadata_mode(digest, &metadata);
     digest.update(metadata.len().to_le_bytes());
     let mut file = fs::File::open(path)?;
-    let mut buffer = [0_u8; 64 * 1024];
     let mut read_total = 0_u64;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = file.read(buffer)?;
         if read == 0 {
             break;
         }
@@ -260,4 +259,74 @@ pub(super) fn verify_restore_permissions(target: &Path) -> AppResult<()> {
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_payload_digest_iterative(root: &Path) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"WAE-PAYLOAD-DIGEST-V1\0");
+
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let relative = path.strip_prefix(root).unwrap();
+            let relative_bytes = os_str_bytes(relative.as_os_str());
+            if metadata.is_dir() {
+                digest_record(&mut digest, b'D', &relative_bytes);
+                digest_metadata_mode(&mut digest, &metadata);
+                let mut entries = fs::read_dir(&path)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                entries.sort_by(|left, right| {
+                    os_str_bytes(&left.file_name()).cmp(&os_str_bytes(&right.file_name()))
+                });
+                for entry in entries.into_iter().rev() {
+                    stack.push(entry.path());
+                }
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                digest_record(&mut digest, b'F', &relative_bytes);
+                digest_metadata_mode(&mut digest, &metadata);
+                digest.update(metadata.len().to_le_bytes());
+                digest.update(&bytes);
+            }
+        }
+        hex::encode(digest.finalize())
+    }
+
+    #[test]
+    fn payload_digest_handles_25_level_nested_tree_on_1mib_stack_with_exact_parity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("payload");
+        fs::create_dir(&root).unwrap();
+
+        // Write a >64 KiB file followed lexicographically by a smaller file so
+        // the shared heap buffer is exercised across multi-chunk and short reads.
+        fs::write(root.join("a-large.bin"), vec![0xA5_u8; 70 * 1024 + 13]).unwrap();
+        fs::write(root.join("b-small.bin"), b"small-payload").unwrap();
+
+        let mut current = root.clone();
+        for depth in 0..25 {
+            current = current.join(format!("level-{depth:02}"));
+            fs::create_dir(&current).unwrap();
+        }
+        fs::write(current.join("leaf.txt"), b"deep-leaf-payload").unwrap();
+
+        let expected = reference_payload_digest_iterative(&root);
+        let root_for_thread = root.clone();
+        let actual = thread::Builder::new()
+            .name("payload-digest-1mib-stack".to_owned())
+            .stack_size(1024 * 1024)
+            .spawn(move || payload_digest(&root_for_thread))
+            .unwrap()
+            .join()
+            .expect("payload_digest thread should not overflow 1 MiB stack")
+            .unwrap();
+
+        assert_eq!(actual, expected);
+    }
 }

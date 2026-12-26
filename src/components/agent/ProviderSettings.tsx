@@ -13,6 +13,7 @@ import type {
   CustomProviderConfig,
   ProviderDefinition,
   ProviderModel,
+  ProviderReasoningOption,
 } from '@/types/provider'
 import { orderProvidersForSettings } from '@/lib/provider-order'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
@@ -30,7 +31,91 @@ import {
 import { createCustomProviderForm } from './provider-settings/custom-provider-form'
 import { ProviderListPanel } from './provider-settings/ProviderListPanel'
 import { CustomProviderWizard } from './provider-settings/CustomProviderWizard'
-import { ProviderDetailPanel } from './provider-settings/ProviderDetailPanel'
+import {
+  ProviderDetailPanel,
+  type BaseURLResetResult,
+  type BaseURLSaveResult,
+} from './provider-settings/ProviderDetailPanel'
+
+function areReasoningOptionsEqual(
+  left: readonly ProviderReasoningOption[] | undefined,
+  right: readonly ProviderReasoningOption[] | undefined,
+): boolean {
+  if (left === right) return true
+  if (!left || !right || left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]
+    const b = right[i]
+    if (a.type !== b.type) return false
+    if (a.type === 'effort' && b.type === 'effort') {
+      if (a.values.length !== b.values.length) return false
+      for (let j = 0; j < a.values.length; j += 1) {
+        if (a.values[j] !== b.values[j]) return false
+      }
+    } else if (a.type === 'budget_tokens' && b.type === 'budget_tokens') {
+      if (a.min !== b.min || a.max !== b.max) return false
+    }
+  }
+  return true
+}
+
+function areProviderModelsEqual(
+  left: readonly ProviderModel[],
+  right: readonly ProviderModel[],
+): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]
+    const b = right[i]
+    if (a === b) continue
+    if (
+      a.id !== b.id
+      || a.name !== b.name
+      || a.family !== b.family
+      || a.reasoning !== b.reasoning
+      || !areReasoningOptionsEqual(a.reasoningOptions, b.reasoningOptions)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areProviderListsEqual(
+  left: readonly ProviderDefinition[],
+  right: readonly ProviderDefinition[],
+): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]
+    const b = right[i]
+    if (a === b) continue
+    if (
+      a.id !== b.id
+      || a.name !== b.name
+      || a.sortName !== b.sortName
+      || a.api !== b.api
+      || a.npm !== b.npm
+      || a.protocol !== b.protocol
+      || a.doc !== b.doc
+      || a.defaultModel !== b.defaultModel
+      || a.defaultApi !== b.defaultApi
+      || a.isApiOverridden !== b.isApiOverridden
+      || a.isCustom !== b.isCustom
+      || a.isLocal !== b.isLocal
+      || a.env.length !== b.env.length
+    ) {
+      return false
+    }
+    for (let j = 0; j < a.env.length; j += 1) {
+      if (a.env[j] !== b.env[j]) return false
+    }
+    if (!areProviderModelsEqual(a.models, b.models)) return false
+  }
+  return true
+}
 
 interface ProviderSettingsProps {
   onClose: () => void
@@ -42,10 +127,6 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   const [authStatus, setAuthStatus] = useState<Record<string, AuthStatus>>({})
   const [enabledProviderId, setEnabledProviderId] = useState<string | null>(readEnabledProviderId)
   const [selectedId, setSelectedId] = useState<string>('deepseek')
-  const [apiKey, setApiKey] = useState('')
-  const [baseURL, setBaseURL] = useState('')
-  const [baseURLError, setBaseURLError] = useState('')
-  const [baseURLSaved, setBaseURLSaved] = useState(false)
   const [search, setSearch] = useState('')
   const [showCustomForm, setShowCustomForm] = useState(false)
   const [customForm, setCustomForm] = useState<Partial<CustomProviderConfig>>(createCustomProviderForm)
@@ -149,9 +230,12 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   useEffect(() => {
     let cancelled = false
     void load()
-      .then(() => desktopApi.providers.list(true))
-      .then((list) => {
-        if (!cancelled) setProviders(list)
+      .then(async (initialList) => {
+        if (cancelled) return
+        const refreshedList = await desktopApi.providers.list(true)
+        if (!cancelled && !areProviderListsEqual(initialList, refreshedList)) {
+          setProviders((current) => (areProviderListsEqual(current, refreshedList) ? current : refreshedList))
+        }
       })
       .catch(() => {})
     return () => {
@@ -165,7 +249,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   )
 
   const providerSearchIndex = useMemo(
-    () => createProviderSearchIndex(orderedProviders, language),
+    () => (orderedProviders.length > 0 ? createProviderSearchIndex(orderedProviders, language) : []),
     [language, orderedProviders],
   )
   const filtered = useMemo(
@@ -183,18 +267,9 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     ? selected.doc?.trim() || selected.api.trim() || 'https://models.dev'
     : ''
   const defaultBaseURL = selected?.defaultApi ?? selected?.api ?? ''
-  const hasCustomBaseURL = Boolean(
-    selected && baseURL.trim() !== defaultBaseURL.trim(),
-  )
 
-  useEffect(() => {
-    setBaseURL(selected?.api || '')
-    setBaseURLError('')
-    setBaseURLSaved(false)
-  }, [selectedId, providers.length])
-
-  const handleSaveBaseURL = useCallback(async () => {
-    const value = baseURL.trim()
+  const handleSaveBaseURL = useCallback(async (draftBaseURL: string): Promise<BaseURLSaveResult> => {
+    const value = draftBaseURL.trim()
     try {
       const parsed = new URL(value)
       if (!value || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
@@ -202,59 +277,73 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       }
       await desktopApi.providers.setBaseURL(selectedId, value)
       const list = await load()
-      setBaseURL(list.find((provider) => provider.id === selectedId)?.api || value)
-      setBaseURLError('')
-      setBaseURLSaved(true)
+      const savedBaseURL = list.find((provider) => provider.id === selectedId)?.api || value
+      return { ok: true, savedBaseURL }
     } catch {
-      setBaseURLError(t('providerSettings.invalidBaseUrl'))
-      setBaseURLSaved(false)
+      return { ok: false, error: t('providerSettings.invalidBaseUrl') }
     }
-  }, [baseURL, load, selectedId, t])
+  }, [load, selectedId, t])
 
-  const handleResetBaseURL = useCallback(async () => {
-    if (isResettingBaseURL) return
+  const handleResetBaseURL = useCallback(async (): Promise<BaseURLResetResult> => {
+    if (isResettingBaseURL) return { ok: false, error: '' }
     const providerId = selectedId
     const restoredBaseURL = defaultBaseURL
-    const previousValue = baseURL
 
     setIsResettingBaseURL(true)
-    setBaseURLError('')
     try {
       // 先持久化成功，再更新本地 UI；失败时恢复旧值。
       await desktopApi.providers.setBaseURL(providerId, '')
-      setBaseURL(restoredBaseURL)
-      setBaseURLSaved(false)
       setProviders((current) => current.map((provider) => (
         provider.id === providerId
           ? { ...provider, api: restoredBaseURL, isApiOverridden: false }
           : provider
       )))
+      return { ok: true, restoredBaseURL }
     } catch {
-      setBaseURL(previousValue)
-      setBaseURLError(t('recentFiles.errorOperationFailed'))
+      return { ok: false, error: t('recentFiles.errorOperationFailed') }
     } finally {
       setIsResettingBaseURL(false)
     }
-  }, [baseURL, defaultBaseURL, isResettingBaseURL, selectedId, t])
+  }, [defaultBaseURL, isResettingBaseURL, selectedId, t])
 
-  const handleSaveKey = useCallback(async () => {
-    if (!apiKey.trim() || isSavingKey) return
+  const handleSaveKey = useCallback(async (draftApiKey: string): Promise<boolean> => {
+    if (!draftApiKey.trim() || isSavingKey) return false
     setIsSavingKey(true)
     setApiKeyError('')
     try {
-      await desktopApi.providers.auth.set(selectedId, apiKey.trim())
+      await desktopApi.providers.auth.set(selectedId, draftApiKey.trim())
       await load()
-      setApiKey('')
+      return true
     } catch {
       setApiKeyError(t('providerSettings.testConnectionFailed'))
+      return false
     } finally {
       setIsSavingKey(false)
     }
-  }, [apiKey, isSavingKey, load, selectedId, t])
+  }, [isSavingKey, load, selectedId, t])
+
+  const handleDeleteKey = useCallback(async () => {
+    try {
+      await desktopApi.providers.auth.remove(selectedId)
+    } catch (removeError) {
+      console.error('[ProviderSettings] Failed to remove API key:', removeError)
+    } finally {
+      await load()
+    }
+  }, [load, selectedId])
+
+  const handleOpenLink = useCallback((url: string) => {
+    void desktopApi.app.openUrl(url)
+  }, [])
+
+  const handleSelectProvider = useCallback((id: string) => {
+    setSelectedId(id)
+    setApiKeyError('')
+  }, [])
 
   const handleToggleProvider = useCallback((providerId: string) => {
     setSelectedId(providerId)
-    setApiKey('')
+    setApiKeyError('')
     setEnabledProviderId((current) => {
       const next = current === providerId ? null : providerId
       persistEnabledProviderId(next)
@@ -359,6 +448,45 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     [],
   )
 
+  const handleAddCustom = useCallback(() => {
+    closeCustomForm()
+    setShowCustomForm(true)
+  }, [closeCustomForm])
+
+  const listLabels = useMemo(() => ({
+    search: t('providerSettings.search'),
+    searchSummary: t('providerSettings.searchSummary'),
+    noSearchResults: t('providerSettings.noSearchResults'),
+    addCustom: t('providerSettings.addCustom'),
+  }), [t])
+
+  const searchSummaryText = useMemo(
+    () => t('providerSettings.searchSummary', {
+      providers: filtered.length,
+      models: matchedModelCount,
+    }),
+    [filtered.length, matchedModelCount, t],
+  )
+
+  const selectedEnvVariables = selected?.env.join(', ') ?? ''
+  const detailLabels = useMemo(() => ({
+    apiBaseUrl: t('providerSettings.apiBaseUrl'),
+    apiBaseUrlPlaceholder: t('providerSettings.apiBaseUrlPlaceholder'),
+    saveBaseUrl: t('providerSettings.saveBaseUrl'),
+    resetBaseUrl: t('providerSettings.resetBaseUrl'),
+    baseUrlSaved: t('providerSettings.baseUrlSaved'),
+    apiKeyStorage: t('providerSettings.apiKeyStorage'),
+    configuredKeyPlaceholder: t('providerSettings.configuredKeyPlaceholder'),
+    enterApiKey: t('providerSettings.enterApiKey'),
+    saveKey: t('providerSettings.saveKey'),
+    delete: t('providerSettings.delete'),
+    environmentVariables: t('providerSettings.environmentVariables', {
+      variables: selectedEnvVariables,
+    }),
+    localNoApiKey: t('providerSettings.localNoApiKey'),
+    apiDocumentation: t('providerSettings.apiDocumentation'),
+  }), [selectedEnvVariables, t])
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -386,16 +514,8 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
             listRef={listPanelRef}
             contentRef={listContentRef}
             width={listWidth}
-            searchSummaryText={t('providerSettings.searchSummary', {
-              providers: filtered.length,
-              models: matchedModelCount,
-            })}
-            labels={{
-              search: t('providerSettings.search'),
-              searchSummary: t('providerSettings.searchSummary'),
-              noSearchResults: t('providerSettings.noSearchResults'),
-              addCustom: t('providerSettings.addCustom'),
-            }}
+            searchSummaryText={searchSummaryText}
+            labels={listLabels}
             search={search}
             filtered={filtered}
             hasSearchQuery={hasSearchQuery}
@@ -403,15 +523,9 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
             authStatus={authStatus}
             enabledProviderId={enabledProviderId}
             onSearchChange={setSearch}
-            onSelect={(id) => {
-              setSelectedId(id)
-              setApiKey('')
-            }}
+            onSelect={handleSelectProvider}
             onToggleProvider={handleToggleProvider}
-            onAddCustom={() => {
-              closeCustomForm()
-              setShowCustomForm(true)
-            }}
+            onAddCustom={handleAddCustom}
           />
 
           <div
@@ -463,50 +577,15 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
                 authStatus={authStatus}
                 selectedId={selectedId}
                 providerLink={providerLink}
-                baseURL={baseURL}
-                baseURLError={baseURLError}
-                baseURLSaved={baseURLSaved}
-                apiKey={apiKey}
                 apiKeyError={apiKeyError}
                 isSavingKey={isSavingKey}
-                hasCustomBaseURL={hasCustomBaseURL}
                 isResettingBaseURL={isResettingBaseURL}
-                labels={{
-                  apiBaseUrl: t('providerSettings.apiBaseUrl'),
-                  apiBaseUrlPlaceholder: t('providerSettings.apiBaseUrlPlaceholder'),
-                  saveBaseUrl: t('providerSettings.saveBaseUrl'),
-                  resetBaseUrl: t('providerSettings.resetBaseUrl'),
-                  baseUrlSaved: t('providerSettings.baseUrlSaved'),
-                  apiKeyStorage: t('providerSettings.apiKeyStorage'),
-                  configuredKeyPlaceholder: t('providerSettings.configuredKeyPlaceholder'),
-                  enterApiKey: t('providerSettings.enterApiKey'),
-                  saveKey: t('providerSettings.saveKey'),
-                  delete: t('providerSettings.delete'),
-                  environmentVariables: t('providerSettings.environmentVariables', {
-                    variables: selected.env.join(', '),
-                  }),
-                  localNoApiKey: t('providerSettings.localNoApiKey'),
-                  apiDocumentation: t('providerSettings.apiDocumentation'),
-                }}
-                onBaseURLChange={(value) => {
-                  setBaseURL(value)
-                  setBaseURLError('')
-                  setBaseURLSaved(false)
-                }}
-                onSaveBaseURL={() => void handleSaveBaseURL()}
-                onResetBaseURL={() => void handleResetBaseURL()}
-                onApiKeyChange={setApiKey}
-                onSaveKey={() => void handleSaveKey()}
-                onDeleteKey={async () => {
-                  try {
-                    await desktopApi.providers.auth.remove(selectedId)
-                  } catch (removeError) {
-                    console.error('[ProviderSettings] Failed to remove API key:', removeError)
-                  } finally {
-                    await load()
-                  }
-                }}
-                onOpenLink={(url) => void desktopApi.app.openUrl(url)}
+                labels={detailLabels}
+                onSaveBaseURL={handleSaveBaseURL}
+                onResetBaseURL={handleResetBaseURL}
+                onSaveKey={handleSaveKey}
+                onDeleteKey={handleDeleteKey}
+                onOpenLink={handleOpenLink}
               />
             ) : null}
           </div>

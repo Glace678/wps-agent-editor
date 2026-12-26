@@ -71,10 +71,14 @@ export function updateAnnotationGeometry(
   const located = findEditableAnnotation(state, record.id)
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
-    located.annotation.setRect(denormalizeRect(located.page, record.rect))
-    located.annotation.setModificationDate(new Date())
-    located.annotation.update()
-    writeMetadata(state, located.annotation, record)
+    if (record.type === 'text') {
+      applyTextAppearance(state, located.page, located.annotation, record)
+    } else {
+      located.annotation.setRect(denormalizeRect(located.page, record.rect))
+      located.annotation.setModificationDate(new Date())
+      located.annotation.update()
+      writeMetadata(state, located.annotation, record)
+    }
   } finally {
     destroyObject(located.annotation)
     destroyObject(located.page)

@@ -1,0 +1,84 @@
+export type MemoryTier = 'low' | 'medium' | 'high'
+
+export interface CacheBudget {
+  readonly maxEntries: number
+  readonly maxBytes: number
+  readonly maxEntryBytes?: number
+}
+
+export interface CacheBudgetTable {
+  readonly low: CacheBudget
+  readonly medium: CacheBudget
+  readonly high: CacheBudget
+}
+
+const MIB = 1024 * 1024
+
+/**
+ * Classifies the host device into low / medium / high memory tiers using
+ * `navigator.deviceMemory` (W3C Device Memory API, values in GiB capped at 8).
+ *
+ * When `deviceMemory` is unavailable (e.g. Node.js, Safari, Firefox) we fall
+ * back to `'high'` so desktop defaults and existing tests remain unaffected.
+ */
+export function detectMemoryTier(deviceMemoryGb?: number | null): MemoryTier {
+  const reported = deviceMemoryGb !== undefined
+    ? deviceMemoryGb
+    : (typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+        : undefined)
+
+  if (typeof reported !== 'number' || !Number.isFinite(reported) || reported <= 0) {
+    return 'high'
+  }
+  if (reported <= 2) return 'low'
+  if (reported < 8) return 'medium'
+  return 'high'
+}
+
+export function resolveCacheBudget(
+  table: CacheBudgetTable,
+  deviceMemoryGb?: number | null,
+): CacheBudget {
+  return table[detectMemoryTier(deviceMemoryGb)]
+}
+
+/**
+ * Frontend static cache ceilings scaled by memory tier:
+ * - high   (>= 8 GiB or unknown): 48 + 64 + 30 + 8 = 150 MiB (+ 80 MiB Rust = 230 MiB)
+ * - medium (4–6 GiB):             24 + 32 + 15 + 4 =  75 MiB (+ 40 MiB Rust = 115 MiB)
+ * - low    (<= 2 GiB):            12 + 16 +  8 + 2 =  38 MiB (+ 20 MiB Rust =  58 MiB)
+ */
+export const PREPARED_FILE_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 2, maxBytes: 12 * MIB, maxEntryBytes: 6 * MIB }),
+  medium: Object.freeze({ maxEntries: 4, maxBytes: 24 * MIB, maxEntryBytes: 12 * MIB }),
+  high: Object.freeze({ maxEntries: 6, maxBytes: 48 * MIB, maxEntryBytes: 24 * MIB }),
+})
+
+export const PDF_FONT_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 1, maxBytes: 16 * MIB }),
+  medium: Object.freeze({ maxEntries: 2, maxBytes: 32 * MIB }),
+  high: Object.freeze({ maxEntries: 4, maxBytes: 64 * MIB }),
+})
+
+export const XLSX_WORKBOOK_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 2, maxBytes: 8 * MIB, maxEntryBytes: 4 * MIB }),
+  medium: Object.freeze({ maxEntries: 4, maxBytes: 15 * MIB, maxEntryBytes: 8 * MIB }),
+  high: Object.freeze({ maxEntries: 8, maxBytes: 30 * MIB, maxEntryBytes: 15 * MIB }),
+})
+
+export const MONACO_MODEL_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 2, maxBytes: 2 * MIB }),
+  medium: Object.freeze({ maxEntries: 4, maxBytes: 4 * MIB }),
+  high: Object.freeze({ maxEntries: 8, maxBytes: 8 * MIB }),
+})
+
+export const CACHE_IDLE_TTL_MS: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 2 * 60 * 1000,
+  medium: 5 * 60 * 1000,
+  high: 10 * 60 * 1000,
+})
+
+export function getCacheIdleTtlMs(deviceMemoryGb?: number | null): number {
+  return CACHE_IDLE_TTL_MS[detectMemoryTier(deviceMemoryGb)]
+}

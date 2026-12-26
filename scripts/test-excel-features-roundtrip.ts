@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
-import type { Sheet } from '@fortune-sheet/core'
+import JSZip from 'jszip'
+import type { Cell, Sheet } from '@fortune-sheet/core'
+import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
   csvBufferToSheets,
   sheetsToCsvBuffer,
@@ -10,6 +12,8 @@ import {
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
+  estimateWorkbookSheetsBytes,
+  evictIdleWorkbookSheetsCache,
   getCachedWorkbookEntry,
   getCachedWorkbookSheets,
   getWorkbookSheetsCacheStats,
@@ -17,8 +21,31 @@ import {
   invalidateCachedWorkbookSheets,
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
+import { invalidatePreparedFileCache } from '../src/lightweight-office/utils/file-io'
 import { measureExcelPickerTextWidth } from '../src/lightweight-office/utils/excel-picker-width'
-import { collectFortuneDataVerification } from '../src/lightweight-office/utils/xlsx-validation'
+import {
+  applyFortuneDataValidations,
+  collectFortuneDataVerification,
+  MAX_DATA_VERIFICATION_CELLS,
+} from '../src/lightweight-office/utils/xlsx-validation'
+import { collectFortuneColumnConfig } from '../src/lightweight-office/utils/xlsx-layout'
+import { exportHyperlink, importHyperlink } from '../src/lightweight-office/utils/xlsx-hyperlinks'
+import {
+  asArrayBuffer,
+  checkWorkbookRenderBudget,
+  excelColumnWidthToPixels,
+  parseCellAddress,
+  uniqueSheetName,
+} from '../src/lightweight-office/utils/xlsx-coordinates'
+import { extractFallbackXlsxComments } from '../src/lightweight-office/utils/xlsx-comments'
+import {
+  applyFortuneConditionalFormats,
+  collectFortuneConditionalFormats,
+} from '../src/lightweight-office/utils/xlsx-conditional-format'
+import {
+  setExcelCellValue,
+  setExcelCellsBatch,
+} from '../src/lightweight-office/agent/excel-document-ops'
 
 // 1x1 transparent PNG, enough to exercise image media round-tripping.
 const PNG_1X1_BASE64 =
@@ -185,7 +212,7 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   // AutoFilter imported into filter_select.
   assert.deepEqual(sheet.filter_select, { row: [0, 4], column: [0, 2] })
 
-  // Data validation (including non-aliased entries across ranges and space-separated multi-range import).
+  // Data validation (including shared frozen entries across ranges and space-separated multi-range import).
   assert.equal(sheet.dataVerification?.['2_0']?.type, 'dropdown')
   assert.equal(sheet.dataVerification?.['2_0']?.value1, 'x,y,z')
   assert.equal(sheet.dataVerification?.['2_1']?.type, 'number_integer')
@@ -194,7 +221,8 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.equal(sheet.dataVerification?.['2_1']?.value2, '10')
   assert.equal(sheet.dataVerification?.['0_3']?.value1, 'yes,no')
   assert.equal(sheet.dataVerification?.['1_3']?.value1, 'yes,no')
-  assert.notEqual(sheet.dataVerification?.['0_3'], sheet.dataVerification?.['1_3'])
+  assert.equal(sheet.dataVerification?.['0_3'], sheet.dataVerification?.['1_3'])
+  assert.ok(Object.isFrozen(sheet.dataVerification?.['0_3']))
 
   const multiRangeDv = collectFortuneDataVerification({
     dataValidations: {
@@ -206,7 +234,8 @@ async function assertImported(buffer: ArrayBuffer): Promise<Sheet[]> {
   assert.equal(multiRangeDv?.['0_3']?.value1, 'yes,no')
   assert.equal(multiRangeDv?.['1_3']?.value1, 'yes,no')
   assert.equal(multiRangeDv?.['2_5']?.value1, 'yes,no')
-  assert.notEqual(multiRangeDv?.['0_3'], multiRangeDv?.['2_5'])
+  assert.equal(multiRangeDv?.['0_3'], multiRangeDv?.['2_5'])
+  assert.ok(Object.isFrozen(multiRangeDv?.['0_3']))
 
   // Conditional formatting uses Fortune's live schema (`type: 'default'` + plain string/null format).
   const rules = sheet.luckysheet_conditionformat_save
@@ -536,6 +565,64 @@ async function assertStrictFormatAndCellValues() {
   assert.equal(csv[0].celldata?.find(({ r, c }) => r === 2 && c === 1)?.v?.v, true)
   assert.equal(csv[0].celldata?.find(({ r, c }) => r === 3 && c === 1)?.v?.v, false)
 
+  // Quoted delimiters and RFC 4180 escaped quotes must not skew delimiter detection.
+  const csvMatrix = (csvText: string) => {
+    const [sheet] = csvBufferToSheets(asArrayBuffer(new TextEncoder().encode(csvText)))
+    const cells = sheet.celldata ?? []
+    let maxRow = -1
+    let maxCol = -1
+    for (const cell of cells) {
+      maxRow = Math.max(maxRow, cell.r)
+      maxCol = Math.max(maxCol, cell.c)
+    }
+    const matrix: Array<Array<unknown>> = Array.from(
+      { length: maxRow + 1 },
+      () => Array.from({ length: maxCol + 1 }, () => undefined),
+    )
+    for (const cell of cells) matrix[cell.r][cell.c] = cell.v?.v
+    return matrix
+  }
+  assert.deepEqual(
+    csvMatrix('"Tag;A;B",Amount\n"12"" pipe;x;y",100\n"Col1\tCol2\tCol3",200'),
+    [
+      ['Tag;A;B', 'Amount'],
+      ['12" pipe;x;y', 100],
+      ['Col1\tCol2\tCol3', 200],
+    ],
+  )
+  assert.deepEqual(
+    csvMatrix('"""","a;b;c;d",1\n""""";e;f;g",2,3'),
+    [
+      ['"', 'a;b;c;d', 1],
+      ['"";e;f;g', 2, 3],
+    ],
+  )
+  assert.deepEqual(
+    csvMatrix('"line1;a;b\nline2;c;d",10\n"line3;e;f",20'),
+    [
+      ['line1;a;b\nline2;c;d', 10],
+      ['line3;e;f', 20],
+    ],
+  )
+  assert.deepEqual(
+    csvMatrix('"Last, First";Role;Score\n"Doe, Jane";Admin;95'),
+    [
+      ['Last, First', 'Role', 'Score'],
+      ['Doe, Jane', 'Admin', 95],
+    ],
+  )
+  assert.deepEqual(
+    csvMatrix('"A, B; C"\tCount\tActive\n"D, E; F"\t7\tTRUE'),
+    [
+      ['A, B; C', 'Count', 'Active'],
+      ['D, E; F', 7, true],
+    ],
+  )
+  assert.throws(
+    () => csvBufferToSheets(asArrayBuffer(new TextEncoder().encode('"unterminated;a;b,c'))),
+    /unterminated quoted field/,
+  )
+
   // inlineStr cells without m/v must still serialize to CSV.
   const richCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
     name: 'S1',
@@ -555,7 +642,7 @@ async function assertStrictFormatAndCellValues() {
   // A normal workbook with a single off-screen value can have very few
   // stored cells but still exceed the editor's dense layout budget.
   const sparse = new ExcelJS.Workbook()
-  sparse.addWorksheet('Wide layout').getCell('XFD80').value = 'Off-screen note'
+  sparse.addWorksheet('Wide layout').getCell('XFD250').value = 'Off-screen note'
   await assert.rejects(xlsxBufferToSheets(new Uint8Array(await sparse.xlsx.writeBuffer()).buffer),
     /spreadsheet layout is too large/)
   const previousTimeZone = process.env.TZ
@@ -787,12 +874,940 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   }
 }
 
+async function assertEmptyWorksheetAndNullColumns(): Promise<void> {
+  // Direct unit checks: null, undefined, and sparse worksheet.columns arrays.
+  assert.deepEqual(
+    collectFortuneColumnConfig({ columns: null } as unknown as ExcelJS.Worksheet),
+    {},
+  )
+  assert.deepEqual(
+    collectFortuneColumnConfig({ columns: undefined } as unknown as ExcelJS.Worksheet),
+    {},
+  )
+  const sparseConfig = collectFortuneColumnConfig({
+    columns: [undefined, { hidden: true, width: 20 }],
+  } as unknown as ExcelJS.Worksheet)
+  assert.deepEqual(sparseConfig.colhidden, { '1': 1 })
+  assert.equal(sparseConfig.columnlen?.['1'], excelColumnWidthToPixels(20))
+
+  // Blank, image-only, and mixed workbooks where ExcelJS sets worksheet.columns = null.
+  const wb = new ExcelJS.Workbook()
+  wb.addWorksheet('EmptyTab')
+  const imgSheet = wb.addWorksheet('ImageOnly')
+  const imgId = wb.addImage({ extension: 'png', base64: PNG_1X1_BASE64 })
+  imgSheet.addImage(imgId, { tl: { col: 1, row: 1 }, ext: { width: 64, height: 32 } })
+  const dataWs = wb.addWorksheet('Data')
+  dataWs.getCell('A1').value = 'ok'
+  dataWs.getColumn(1).width = 24
+  dataWs.getColumn(2).hidden = true
+  const buf = asArrayBuffer((await wb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const imported = await xlsxBufferToSheets(buf)
+  assert.deepEqual(imported.map((s) => s.name), ['EmptyTab', 'ImageOnly', 'Data'])
+  assert.deepEqual(imported[0].celldata, [])
+  assert.equal(imported[0].config, undefined)
+  assert.deepEqual(imported[1].celldata, [])
+  assert.equal(imported[1].config, undefined)
+  assert.equal(imported[1].images?.length, 1)
+  assert.equal(imported[2].celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.v, 'ok')
+  assert.equal(imported[2].config?.columnlen?.['0'], excelColumnWidthToPixels(24))
+  assert.equal(imported[2].config?.colhidden?.['1'], 1)
+}
+
+async function assertFalsyCachedFormulaResults(): Promise<void> {
+  const zip = new JSZip()
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+  )
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+  )
+  zip.file(
+    'xl/workbook.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Formulas" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`,
+  )
+  zip.file(
+    'xl/_rels/workbook.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+  )
+  zip.file(
+    'xl/worksheets/sheet1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><v>0</v></c><c r="B1"><f>A1*2</f><v>0</v></c></row>
+    <row r="2"><c r="A2"><v>40</v></c><c r="B2" t="b"><f>A1&gt;100</f><v>0</v></c></row>
+    <row r="3"><c r="B3" t="str"><f>IF(A1=0,"","x")</f><v></v></c></row>
+    <row r="4"><c r="B4"><f>A2+2</f><v>42</v></c></row>
+    <row r="5"><c r="B5" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>
+    <row r="6"><c r="B6"><f>A1+1</f></c></row>
+  </sheetData>
+</worksheet>`,
+  )
+
+  const fixture = await zip.generateAsync({ type: 'arraybuffer' })
+  const sheets = await xlsxBufferToSheets(fixture)
+  const celldata = sheets[0].celldata ?? []
+  const cellAt = (r: number, c: number) => celldata.find((entry) => entry.r === r && entry.c === c)?.v
+
+  assert.equal(cellAt(0, 1)?.f, '=A1*2')
+  assert.equal(cellAt(0, 1)?.v, 0)
+  assert.equal(cellAt(0, 1)?.m, '0')
+  assert.equal(cellAt(0, 1)?.ct?.t, 'n')
+
+  assert.equal(cellAt(1, 1)?.f, '=A1>100')
+  assert.equal(cellAt(1, 1)?.v, false)
+  assert.equal(cellAt(1, 1)?.m, 'false')
+  assert.equal(cellAt(1, 1)?.ct?.t, 'b')
+
+  assert.equal(cellAt(2, 1)?.f, '=IF(A1=0,"","x")')
+  assert.equal(cellAt(3, 1)?.v, 42)
+  assert.equal(cellAt(4, 1)?.v, '#DIV/0!')
+  assert.equal(cellAt(5, 1)?.v, undefined)
+
+  const b3Entry = celldata.find((entry) => entry.r === 2 && entry.c === 1)
+  assert.ok(b3Entry?.v)
+  b3Entry.v.v = ''
+  b3Entry.v.m = ''
+
+  const exported = await sheetsToXlsxBuffer(sheets)
+  const exportedZip = await JSZip.loadAsync(exported)
+  const sheetXml = await exportedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml)
+  const cellXml = (ref: string) => {
+    const match = new RegExp(`<c\\b[^>]*\\br="${ref}"[^>]*>[\\s\\S]*?<\\/c>`).exec(sheetXml)
+    assert.ok(match, `expected cell ${ref}`)
+    return match[0]
+  }
+  assert.match(cellXml('B1'), /<v>0<\/v>/)
+  assert.match(cellXml('B2'), /\bt="b"[\s\S]*<v>0<\/v>/)
+  assert.match(cellXml('B3'), /\bt="str"[\s\S]*<v(?:\/>|><\/v>)/)
+  assert.doesNotMatch(cellXml('B6'), /<v\b/)
+
+  const reimported = await xlsxBufferToSheets(exported)
+  const reAt = (r: number, c: number) => reimported[0].celldata?.find((e) => e.r === r && e.c === c)?.v
+  assert.equal(reAt(0, 1)?.v, 0)
+  assert.equal(reAt(1, 1)?.v, false)
+  assert.equal(reAt(3, 1)?.v, 42)
+  assert.equal(reAt(4, 1)?.v, '#DIV/0!')
+  assert.equal(reAt(5, 1)?.v, undefined)
+}
+
+async function assertMailtoAndUnsafeHyperlinks(): Promise<void> {
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('MailtoLinks')
+  ws.getCell('A1').value = { text: 'Email', hyperlink: 'mailto:user@example.com' }
+  ws.getCell('A2').value = {
+    text: 'Contact Support',
+    hyperlink: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  }
+  ws.getCell('A3').value = {
+    text: 'Team',
+    hyperlink: 'MAILTO:alice@example.com,bob@example.org',
+  }
+
+  const sourceBuffer = asArrayBuffer((await workbook.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const importedSheets = await xlsxBufferToSheets(sourceBuffer)
+  const imported = importedSheets[0]
+  assert.deepEqual(imported.hyperlink?.['0_0'], { linkType: 'webpage', linkAddress: 'mailto:user@example.com' })
+  assert.deepEqual(imported.hyperlink?.['1_0'], {
+    linkType: 'webpage',
+    linkAddress: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  })
+  assert.deepEqual(imported.hyperlink?.['2_0'], {
+    linkType: 'webpage',
+    linkAddress: 'MAILTO:alice@example.com,bob@example.org',
+  })
+
+  const exportedBuffer = await sheetsToXlsxBuffer(importedSheets)
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(exportedBuffer as never)
+  const roundTrip = reloaded.getWorksheet('MailtoLinks')
+  assert.ok(roundTrip)
+  assert.deepEqual(roundTrip.getCell('A1').value, { text: 'Email', hyperlink: 'mailto:user@example.com' })
+  assert.deepEqual(roundTrip.getCell('A2').value, {
+    text: 'Contact Support',
+    hyperlink: 'mailto:support@example.com?subject=Hello%20World&body=Test',
+  })
+  assert.deepEqual(roundTrip.getCell('A3').value, {
+    text: 'Team',
+    hyperlink: 'MAILTO:alice@example.com,bob@example.org',
+  })
+
+  const rejectedAddresses = [
+    'javascript:alert(1)',
+    'data:text/html,test',
+    'file:///etc/passwd',
+    'vbscript:msgbox(1)',
+    'https://user:pass@example.com',
+    'mailto:',
+    'mailto:   ',
+    'mailto:not-an-email',
+    'mailto:user@',
+    'mailto:@example.com',
+    'mailto:user@example.com\r\nBcc:evil@example.com',
+    'mailto:user@example.com\nBcc:evil@example.com',
+    'mailto:user@example.com?subject=hi%0d%0aBcc:evil@example.com',
+    'mailto:user@example.com?subject=hi%0aBcc:evil@example.com',
+    'mailto:alice@example.com,invalid',
+    'mailto://alice@example.com',
+  ]
+  for (const address of rejectedAddresses) {
+    assert.equal(importHyperlink(address), undefined, `importHyperlink must reject ${address}`)
+    assert.equal(
+      exportHyperlink({ linkType: 'webpage', linkAddress: address }, 'Sheet1'),
+      undefined,
+      `exportHyperlink must reject ${address}`,
+    )
+  }
+}
+
+async function assertRenderBudgetAndSheetNameApostrophes(): Promise<void> {
+  const layoutTooLarge = { message: 'The spreadsheet layout is too large to display' }
+  assert.doesNotThrow(() => checkWorkbookRenderBudget([[40_049, 60]]))
+  assert.doesNotThrow(() => checkWorkbookRenderBudget([[50_049, 60]]))
+  assert.doesNotThrow(() => checkWorkbookRenderBudget([[4_000_000, 1]]))
+  assert.throws(() => checkWorkbookRenderBudget([[4_000_001, 1]]), layoutTooLarge)
+  assert.throws(() => checkWorkbookRenderBudget([[100_000, 100]]), layoutTooLarge)
+  assert.doesNotThrow(() => checkWorkbookRenderBudget([[4_000_000, 1], [4_000_000, 1]]))
+  assert.throws(() => checkWorkbookRenderBudget([[4_000_000, 1], [4_000_000, 1], [1, 1]]), layoutTooLarge)
+  assert.doesNotThrow(() => checkWorkbookRenderBudget([[50_049, 60, 1_000_000]]))
+  assert.throws(() => checkWorkbookRenderBudget([[50_049, 60, 1_000_001]]), layoutTooLarge)
+  assert.throws(() => checkWorkbookRenderBudget([[20_000, 60, 600_000], [20_000, 60, 400_001]]), layoutTooLarge)
+
+  // Sparse 40k XLSX and 50k CSV open cleanly under the split budget.
+  const sparseWb = new ExcelJS.Workbook()
+  const sparseWs = sparseWb.addWorksheet('Sparse40k')
+  sparseWs.getCell('A1').value = 'Header'
+  sparseWs.getCell('A40000').value = 'Footer'
+  const sparseSheets = await xlsxBufferToSheets(
+    asArrayBuffer((await sparseWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array),
+  )
+  assert.equal(sparseSheets[0].celldata?.find((c) => c.r === 39_999 && c.c === 0)?.v?.v, 'Footer')
+
+  const csvLines = new Array<string>(50_000)
+  csvLines[0] = 'id,label,amount'
+  for (let i = 1; i < 50_000; i += 1) csvLines[i] = `${i},row-${i},${i * 10}`
+  const csvSheets = csvBufferToSheets(asArrayBuffer(new TextEncoder().encode(csvLines.join('\n'))))
+  assert.equal(csvSheets[0].row, 50_049)
+  assert.equal(csvSheets[0].celldata?.find((c) => c.r === 49_999 && c.c === 2)?.v?.v, 499_990)
+
+  // uniqueSheetName strips leading/trailing apostrophes before and after truncation/suffixing.
+  const used = new Set<string>()
+  assert.equal(uniqueSheetName("'Q1 Report'", 0, used), 'Q1 Report')
+  assert.equal(uniqueSheetName("'''", 1, used), 'Sheet2')
+  assert.equal(uniqueSheetName("' '", 2, used), 'Sheet3')
+  assert.equal(uniqueSheetName("' 'Report' '", 3, used), 'Report')
+  assert.equal(uniqueSheetName("O'Brien", 4, used), "O'Brien")
+
+  const inputNames = [
+    "'Q1 Report'",
+    "'''",
+    "O'Brien",
+    `${'a'.repeat(30)}'b`,
+    'Q1 Report',
+    "' 'Q1 Report' '",
+    `${'x'.repeat(28)}'yz`,
+    `${'x'.repeat(28)}'yz`,
+  ]
+  const exportedBuf = await sheetsToXlsxBuffer(
+    inputNames.map((name, index) => ({
+      name,
+      id: `ap_${index}`,
+      row: 84,
+      column: 60,
+      status: index === 0 ? 1 : 0,
+      celldata: [{ r: 0, c: 0, v: { v: name, m: name } }],
+    })),
+  )
+  const reloadWb = new ExcelJS.Workbook()
+  await reloadWb.xlsx.load(exportedBuf as never)
+  assert.deepEqual(
+    reloadWb.worksheets.map((ws) => ws.name),
+    [
+      'Q1 Report',
+      'Sheet2',
+      "O'Brien",
+      'a'.repeat(30),
+      'Q1 Report 2',
+      'Q1 Report 3',
+      `${'x'.repeat(28)}'yz`,
+      `${'x'.repeat(28)} 2`,
+    ],
+  )
+}
+
+async function buildWorkbookWithPatchedSqref(sqref: string): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('ValidationRange')
+  ws.getCell('A1').value = 'Header'
+  ;(ws as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations.add('A2:A5', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"Red,Green,Blue"'],
+  })
+  const baseBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(baseBuf)
+  const sheetXmlPath = 'xl/worksheets/sheet1.xml'
+  const xml = await zip.file(sheetXmlPath)!.async('string')
+  const patched = xml.replace(/sqref="[^"]*"/, `sqref="${sqref}"`)
+  assert.notEqual(patched, xml, `expected sqref attribute to be patched to ${sqref}`)
+  zip.file(sheetXmlPath, patched)
+  return Uint8Array.from(await zip.generateAsync({ type: 'uint8array' })).buffer
+}
+
+async function readSheetDataValidationsXml(buffer: ArrayBuffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer)
+  const xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const match = /<dataValidations\b[\s\S]*?<\/dataValidations>/.exec(xml)
+  return match ? match[0] : ''
+}
+
+async function assertBoundedValidationAndRangeCoalescing(): Promise<void> {
+  // 1. parseCellAddress stays strict for callers expecting explicit cell coordinates.
+  assert.equal(parseCellAddress('A:A'), null)
+  assert.equal(parseCellAddress('A:C'), null)
+  assert.equal(parseCellAddress('1:1'), null)
+  assert.equal(parseCellAddress('2:10'), null)
+
+  // 2. Direct collectFortuneDataVerification handles column-only & row-only ranges bounded to grid.
+  const colRowDv = collectFortuneDataVerification({
+    rowCount: 10,
+    columnCount: 5,
+    dataValidations: {
+      model: {
+        'A:A': { type: 'list', formulae: ['"alpha,beta"'] },
+        '2:3': { type: 'whole', operator: 'between', formulae: [1, 100] },
+        'ZZ500:ZZ600': { type: 'list', formulae: ['"Out"'] },
+      },
+    },
+  } as unknown as ExcelJS.Worksheet)
+  assert.ok(colRowDv)
+  assert.equal(colRowDv['0_0']?.value1, 'alpha,beta')
+  assert.equal(colRowDv['83_0']?.value1, 'alpha,beta')
+  assert.equal(colRowDv['84_0'], undefined)
+  assert.equal(colRowDv['0_0'], colRowDv['83_0'])
+  assert.ok(Object.isFrozen(colRowDv['0_0']))
+  assert.equal(colRowDv['1_59']?.type, 'number_integer')
+  assert.equal(colRowDv['1_60'], undefined)
+
+  // 3. OOXML round-trip for sqref="A:A" and A2:A1048576: bounded to visible rows + coalesced export.
+  const [wholeColSheet] = await xlsxBufferToSheets(await buildWorkbookWithPatchedSqref('A:A'))
+  assert.equal(Object.keys(wholeColSheet.dataVerification ?? {}).length, 84)
+  const wholeColXml = await readSheetDataValidationsXml(await sheetsToXlsxBuffer([wholeColSheet]))
+  assert.match(wholeColXml, /<dataValidations count="1">/)
+  assert.match(wholeColXml, /sqref="A1:A84"/)
+
+  const [maxRowSheet] = await xlsxBufferToSheets(await buildWorkbookWithPatchedSqref('A2:A1048576'))
+  assert.equal(Object.keys(maxRowSheet.dataVerification ?? {}).length, 83)
+  assert.equal(maxRowSheet.dataVerification?.['0_0'], undefined)
+  assert.equal(maxRowSheet.dataVerification?.['83_0']?.value1, 'Red,Green,Blue')
+  const maxRowXml = await readSheetDataValidationsXml(await sheetsToXlsxBuffer([maxRowSheet]))
+  assert.match(maxRowXml, /<dataValidations count="1">/)
+  assert.match(maxRowXml, /sqref="A2:A84"/)
+
+  // 4. Hard per-sheet entry budget caps multi-rule sheets at MAX_DATA_VERIFICATION_CELLS (50,000) with one warn.
+  const warnings: unknown[][] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args)
+  }
+  try {
+    const hugeDv = collectFortuneDataVerification({
+      name: 'HugeSheet',
+      rowCount: 60_000,
+      columnCount: 10,
+      dataValidations: {
+        model: {
+          'A1:A60000': { type: 'list', formulae: ['"A,B"'] },
+          'B1:B60000': { type: 'list', formulae: ['"C,D"'] },
+        },
+      },
+    } as unknown as ExcelJS.Worksheet)
+    assert.ok(hugeDv)
+    assert.equal(Object.keys(hugeDv).length, MAX_DATA_VERIFICATION_CELLS)
+    assert.equal(hugeDv['49999_0']?.value1, 'A,B')
+    assert.equal(hugeDv['50000_0'], undefined)
+    assert.equal(hugeDv['0_1'], undefined)
+    assert.equal(warnings.length, 1, 'expected exactly one console.warn on per-sheet truncation')
+  } finally {
+    console.warn = origWarn
+  }
+
+  // 5. applyFortuneDataValidations coalesces A2:A50000 and 2D rectangles into maximal rectangles.
+  const sharedRule = Object.freeze({
+    type: 'dropdown',
+    type2: 0,
+    value1: 'Red,Green,Blue',
+    value2: '',
+    prohibitInput: true,
+    hintShow: false,
+  })
+  const blockRule = Object.freeze({
+    type: 'number_integer',
+    type2: 'between',
+    value1: '1',
+    value2: '10',
+    prohibitInput: true,
+    hintShow: false,
+  })
+  const bigDv: Record<string, Record<string, unknown>> = {}
+  for (let r = 1; r <= 49999; r += 1) bigDv[`${r}_0`] = sharedRule
+  for (let r = 0; r <= 2; r += 1) {
+    for (let c = 2; c <= 4; c += 1) bigDv[`${r}_${c}`] = blockRule
+  }
+  const addedAddresses: string[] = []
+  applyFortuneDataValidations(
+    {
+      dataValidations: {
+        add(address: string) {
+          addedAddresses.push(address)
+        },
+      },
+    } as unknown as ExcelJS.Worksheet,
+    { name: 'Coalesce', id: 'coalesce', dataVerification: bigDv } as Sheet,
+  )
+  assert.deepEqual(addedAddresses.sort(), ['A2:A50000', 'C1:E3'])
+}
+
+async function assertBlankCellCommentsFallback(): Promise<void> {
+  const baseWorkbook = new ExcelJS.Workbook()
+  const ws = baseWorkbook.addWorksheet('BlankComments')
+  ws.getCell('A1').value = 'Only populated cell'
+  ws.getCell('A1').note = 'Populated A1 note'
+  const baseBuffer = asArrayBuffer((await baseWorkbook.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+
+  const zip = await JSZip.loadAsync(baseBuffer)
+  const commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <authors><author>Reviewer</author></authors>
+  <commentList>
+    <comment ref="A1" authorId="0"><text><t>Populated A1 note</t></text></comment>
+    <comment ref="B2" authorId="0"><text><t>Blank B2 &amp; &lt;entities&gt; &quot;quoted&quot; &apos;ok&apos; &#x2605;</t></text></comment>
+    <comment ref="D5" authorId="0"><text><r><rPr><b/></rPr><t xml:space="preserve">Blank D5 </t></r><r><t>rich-text&#10;line 2</t></r></text></comment>
+    <comment ref="Z1000" authorId="0"><text><t>Out-of-rendered-grid comment</t></text></comment>
+    <comment ref="INVALID" authorId="0"><text><t>Ignored malformed ref</t></text></comment>
+    <comment ref="XFE1" authorId="0"><text><t>Ignored out-of-bounds ref</t></text></comment>
+  </commentList>
+</comments>`
+  zip.file('xl/comments1.xml', commentsXml)
+  const blankCommentBuffer = Uint8Array.from(await zip.generateAsync({ type: 'uint8array' })).buffer
+
+  const importedSheets = await xlsxBufferToSheets(blankCommentBuffer)
+  const importedSheet = importedSheets[0]
+  assert.equal(importedSheet.celldata?.length, 3, 'only A1, B2, D5 within sheet bounds should be imported')
+  assert.equal(importedSheet.celldata?.find((c) => c.r === 1 && c.c === 1)?.v?.ps?.value, 'Blank B2 & <entities> "quoted" \'ok\' \u2605')
+  assert.equal(importedSheet.celldata?.find((c) => c.r === 4 && c.c === 3)?.v?.ps?.value, 'Blank D5 rich-text\nline 2')
+  assert.equal(importedSheet.celldata?.find((c) => c.r === 999 && c.c === 25), undefined, 'out-of-rendered-grid Z1000 comment must be bounded')
+
+  // Round-trip preserves fallback comments.
+  const reimportedSheets = await xlsxBufferToSheets(await sheetsToXlsxBuffer(importedSheets))
+  assert.equal(reimportedSheets[0].celldata?.find((c) => c.r === 1 && c.c === 1)?.v?.ps?.value, 'Blank B2 & <entities> "quoted" \'ok\' \u2605')
+  assert.equal(reimportedSheets[0].celldata?.find((c) => c.r === 4 && c.c === 3)?.v?.ps?.value, 'Blank D5 rich-text\nline 2')
+
+  // Comment-free workbooks must bypass JSZip.loadAsync in fallback reader.
+  const noCommentWb = new ExcelJS.Workbook()
+  noCommentWb.addWorksheet('Plain').getCell('A1').value = 'Plain text'
+  const noCommentBuf = asArrayBuffer((await noCommentWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const originalLoadAsync = JSZip.loadAsync
+  let loadAsyncCalls = 0
+  JSZip.loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+    loadAsyncCalls += 1
+    return originalLoadAsync.apply(JSZip, args)
+  }) as typeof JSZip.loadAsync
+  try {
+    assert.equal((await extractFallbackXlsxComments(noCommentBuf)).size, 0)
+    assert.equal(loadAsyncCalls, 0)
+    await xlsxBufferToSheets(noCommentBuf)
+    assert.equal(loadAsyncCalls, 1)
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+  }
+
+  // Non-ZIP bytes containing "comments" marker are swallowed gracefully.
+  assert.equal((await extractFallbackXlsxComments(asArrayBuffer(new TextEncoder().encode('not-a-zip-comments')))).size, 0)
+}
+
+async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('CfEdgeCases')
+  ws.getCell('A1').value = 10
+  ws.getCell('E3').value = 'say "hi" there'
+  ws.getCell('G1').value = 'dup'
+  ws.getCell('G2').value = 'dup'
+  ws.addConditionalFormatting({
+    ref: 'A1:A5',
+    rules: [{
+      type: 'cellIs',
+      operator: 'greaterThan',
+      priority: 1,
+      formulae: [5],
+      style: {
+        font: { color: { argb: 'FF9C0006' } },
+        fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } },
+      },
+    }],
+  })
+  const zip = await JSZip.loadAsync(await workbook.xlsx.writeBuffer())
+  const stylesXml = await zip.file('xl/styles.xml')!.async('string')
+  zip.file(
+    'xl/styles.xml',
+    stylesXml.replace(
+      /<dxfs\b[^>]*>[\s\S]*?<\/dxfs>/,
+      '<dxfs count="3">'
+        + '<dxf><font><color rgb="FF9C0006"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>'
+        + '<dxf><fill><patternFill patternType="solid"><fgColor auto="1"/><bgColor rgb="FFE2EFDA"/></patternFill></fill></dxf>'
+        + '<dxf><font><color rgb="FF006100"/></font><fill><patternFill><bgColor rgb="FFC6EFCE"/></patternFill></fill></dxf>'
+        + '</dxfs>',
+    ),
+  )
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  zip.file(
+    'xl/worksheets/sheet1.xml',
+    sheetXml.replace(
+      /<conditionalFormatting\b[^>]*>[\s\S]*?<\/conditionalFormatting>/,
+      '<conditionalFormatting sqref="A1:A5"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="B1:B5"><cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>20</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="E3:E10"><cfRule type="containsText" dxfId="2" priority="3" operator="containsText" text="say &quot;hi&quot;"><formula>NOT(ISERROR(SEARCH("say ""hi""",E3)))</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="F3:F10"><cfRule type="containsText" dxfId="1" priority="4" operator="containsText"><formula>LEFT(F3,2)="ok"</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="G1:G5"><cfRule type="duplicateValues" dxfId="0" priority="5"/></conditionalFormatting>',
+    ),
+  )
+
+  const importedSheets = await xlsxBufferToSheets(await zip.generateAsync({ type: 'arraybuffer' }))
+  const cfRules = (importedSheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+  }>
+  assert.equal(cfRules.length, 5)
+  assert.equal(cfRules.find((r) => r.conditionName === 'greaterThan' && r.conditionValue?.[0] === '5')?.format?.cellColor, '#FFC7CE')
+  assert.equal(cfRules.find((r) => r.conditionName === 'greaterThan' && r.conditionValue?.[0] === '20')?.format?.cellColor, '#E2EFDA')
+  assert.deepEqual(cfRules.find((r) => r.conditionName === 'textContains')?.conditionValue, ['say "hi"'])
+  assert.deepEqual(cfRules.find((r) => r.conditionName === 'formula')?.conditionValue, ['LEFT(F3,2)="ok"'])
+  assert.deepEqual(cfRules.find((r) => r.conditionName === 'duplicateValue')?.conditionValue, ['0'])
+
+  const exportedBuf = await sheetsToXlsxBuffer(importedSheets)
+  const exportedSheetXml = await (await JSZip.loadAsync(exportedBuf)).file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.ok(exportedSheetXml.includes('type="duplicateValues"'))
+  const reimported = await xlsxBufferToSheets(exportedBuf)
+  const reRules = (reimported[0].luckysheet_conditionformat_save ?? []) as Array<{
+    conditionName?: string
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+  }>
+  assert.equal(reRules.length, 5)
+  assert.deepEqual(reRules.find((r) => r.conditionName === 'textContains')?.conditionValue, ['say "hi"'])
+  assert.equal(reRules.find((r) => r.conditionName === 'duplicateValue')?.format?.cellColor, '#FFC7CE')
+
+  // Theme & indexed colors on colorScale and single-object/array dataBar rules (#147).
+  const themeColors = [
+    'FFFFFF', '000000', 'EEECE1', '1F497D', '4F81BD', 'C0504D',
+    '9BBB59', '8064A2', '4BACC6', 'F79646', '0000FF', '800080',
+  ]
+  const themeRules = collectFortuneConditionalFormats({
+    conditionalFormattings: [
+      {
+        ref: 'C1:C10',
+        rules: [{
+          type: 'colorScale',
+          cfvo: [{ type: 'min' }, { type: 'percentile', value: 50 }, { type: 'max' }],
+          color: [{ argb: 'FFF8696B' }, { theme: 4 }, { indexed: 3 }],
+        }],
+      },
+      {
+        ref: 'D1:D10',
+        rules: [{
+          type: 'dataBar',
+          cfvo: [{ type: 'min' }, { type: 'max' }],
+          color: { theme: 5 },
+        }],
+      },
+      {
+        ref: 'E1:E10',
+        rules: [{
+          type: 'dataBar',
+          cfvo: [{ type: 'min' }, { type: 'max' }],
+          color: [{ indexed: 2 }],
+        }],
+      },
+    ],
+  } as unknown as ExcelJS.Worksheet, themeColors) as Array<{ type?: string; format?: string[] }> | undefined
+  assert.equal(themeRules?.length, 3)
+  assert.deepEqual(themeRules?.[0].format, ['rgb(248,105,107)', 'rgb(79,129,189)', 'rgb(0,255,0)'])
+  assert.deepEqual(themeRules?.[1].format, ['rgb(192,80,77)'])
+  assert.deepEqual(themeRules?.[2].format, ['rgb(255,0,0)'])
+
+  // 3 consecutive round-trips of containsText with quotes/parens/empty must remain strictly idempotent.
+  const testValues = ['hello', 'say "hi"', '', 'a, b) "c"']
+  let rtSheets: Sheet[] = [{
+    name: 'ContainsText',
+    id: 'cf-text',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: [{ r: 0, c: 0, v: { v: 'hello', m: 'hello' } }],
+    luckysheet_conditionformat_save: testValues.map((value, idx) => ({
+      type: 'default',
+      conditionName: 'textContains',
+      conditionValue: [value],
+      cellrange: [{ row: [0, 5], column: [idx, idx] }],
+      format: { textColor: '#006100', cellColor: '#C6EFCE' },
+    })),
+  }]
+  for (let round = 1; round <= 3; round += 1) {
+    rtSheets = await xlsxBufferToSheets(await sheetsToXlsxBuffer(rtSheets))
+    const actual = ((rtSheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+      conditionName?: string
+      conditionValue?: string[]
+    }>)
+      .filter((r) => r.conditionName === 'textContains')
+      .map((r) => r.conditionValue?.[0])
+    assert.deepEqual(actual, testValues, `containsText drifted on round ${round}`)
+  }
+  const checkWb = new ExcelJS.Workbook()
+  const checkWs = checkWb.addWorksheet('Check')
+  applyFortuneConditionalFormats(checkWs, rtSheets[0])
+  const exportedCf = (checkWs as unknown as {
+    conditionalFormattings: Array<{ rules: Array<{ formulae?: string[] }> }>
+  }).conditionalFormattings
+  assert.equal(exportedCf[0].rules[0].formulae?.[0], 'NOT(ISERROR(SEARCH("hello",A1)))')
+  assert.equal(exportedCf[1].rules[0].formulae?.[0], 'NOT(ISERROR(SEARCH("say ""hi""",B1)))')
+}
+
+async function assertMergedCellEdgeBordersAndBorderNone(): Promise<void> {
+  const sheets: Sheet[] = [{
+    name: 'MergedBorders',
+    id: 'merged-borders',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Header A1:C2', m: 'Header A1:C2', bg: '#FFF2CC' } },
+      { r: 0, c: 4, v: { v: 'RowMerge', m: 'RowMerge' } },
+      { r: 4, c: 0, v: { v: 'ColMerge', m: 'ColMerge' } },
+      { r: 3, c: 4, v: { v: 'Box3x3', m: 'Box3x3', bg: '#DDEEFF' } },
+    ],
+    config: {
+      merge: {
+        '0_0': { r: 0, c: 0, rs: 2, cs: 3 },
+        '0_4': { r: 0, c: 4, rs: 1, cs: 3 },
+        '4_0': { r: 4, c: 0, rs: 3, cs: 1 },
+        '3_4': { r: 3, c: 4, rs: 3, cs: 3 },
+      },
+      borderInfo: [
+        { rangeType: 'range', borderType: 'border-outside', color: '#112233', style: 1, range: [{ row: [0, 1], column: [0, 2] }] },
+        { rangeType: 'range', borderType: 'border-outside', color: '#224466', style: 8, range: [{ row: [0, 0], column: [4, 6] }] },
+        { rangeType: 'range', borderType: 'border-outside', color: '#336699', style: 1, range: [{ row: [4, 6], column: [0, 0] }] },
+        { rangeType: 'range', borderType: 'border-outside', color: '#445566', style: 1, range: [{ row: [3, 5], column: [4, 6] }] },
+        { rangeType: 'range', borderType: 'border-all', color: '#000000', style: 1, range: [{ row: [9, 11], column: [0, 2] }] },
+        { rangeType: 'range', borderType: 'border-none', range: [{ row: [10, 10], column: [1, 1] }] },
+      ],
+    },
+  }]
+
+  const buffer = await sheetsToXlsxBuffer(sheets)
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.load(buffer as never)
+  const ws = workbook.getWorksheet('MergedBorders')
+  assert.ok(ws)
+
+  assert.equal(ws.getCell('A1').border?.top?.style, 'thin')
+  assert.equal(ws.getCell('A1').border?.left?.style, 'thin')
+  assert.equal(ws.getCell('A1').border?.right, undefined)
+  assert.equal(ws.getCell('A1').border?.bottom, undefined)
+  assert.equal(ws.getCell('C2').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('C2').border?.bottom?.style, 'thin')
+  assert.equal(ws.getCell('C2').border?.top, undefined)
+  assert.equal((ws.getCell('A1').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFFFF2CC')
+  assert.equal((ws.getCell('C2').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFFFF2CC')
+  assert.equal(ws.getCell('E1').border?.bottom?.style, 'medium')
+  assert.equal(ws.getCell('E1').border?.right, undefined)
+  assert.equal(ws.getCell('A5').border?.right?.style, 'thin')
+  assert.equal(ws.getCell('A5').border?.bottom, undefined)
+  assert.equal(ws.getCell('F5').border?.top, undefined)
+  assert.equal((ws.getCell('F5').fill as { fgColor?: { argb?: string } })?.fgColor?.argb, 'FFDDEEFF')
+  assert.equal(ws.getCell('B11').border?.top, undefined)
+  assert.equal(ws.getCell('B10').border?.bottom, undefined)
+  assert.equal(ws.getCell('B12').border?.top, undefined)
+  assert.equal(ws.getCell('A11').border?.right, undefined)
+  assert.equal(ws.getCell('C11').border?.left, undefined)
+
+  // Deterministic large border-all range export correctness (500 x 20 = 10,000 cells).
+  const largeBuf = await sheetsToXlsxBuffer([{
+    name: 'Borders10k',
+    id: 'borders-10k',
+    order: 0,
+    status: 1,
+    row: 500,
+    column: 20,
+    celldata: [],
+    config: {
+      borderInfo: [{
+        rangeType: 'range',
+        borderType: 'border-all',
+        color: '#333333',
+        style: 1,
+        range: [{ row: [0, 499], column: [0, 19] }],
+      }],
+    },
+  }])
+  const largeWb = new ExcelJS.Workbook()
+  await largeWb.xlsx.load(largeBuf as never)
+  const largeWs = largeWb.getWorksheet('Borders10k')
+  assert.ok(largeWs)
+  for (const ref of ['A1', 'J250', 'T500']) {
+    const cell = largeWs.getCell(ref)
+    assert.equal(cell.border?.top?.style, 'thin')
+    assert.equal(cell.border?.bottom?.style, 'thin')
+    assert.equal(cell.border?.left?.style, 'thin')
+    assert.equal(cell.border?.right?.style, 'thin')
+  }
+}
+
+async function assertWorkbookCacheEvictionAndByteAccounting(): Promise<void> {
+  clearWorkbookSheetsCache()
+  const MIB = 1024 * 1024
+  const stat = { size: 4096, modifiedAt: 1700000001000 }
+  const smallSheets: Sheet[] = [{
+    name: 'TabA',
+    id: 'tab_a',
+    row: 84,
+    column: 60,
+    status: 1,
+    celldata: [{ r: 0, c: 0, v: { v: 'hello', m: 'hello' } }],
+  }]
+  const otherSheets: Sheet[] = [{
+    name: 'TabB',
+    id: 'tab_b',
+    row: 84,
+    column: 60,
+    status: 1,
+    celldata: [{ r: 0, c: 0, v: { v: 'world', m: 'world' } }],
+  }]
+
+  // 1. Tab-close invalidation via invalidatePreparedFileCache(path) and clear-all (POSIX-safe case).
+  setCachedWorkbookSheets('/work/Docs/TabA.xlsx', stat, smallSheets, 'fp-a')
+  setCachedWorkbookSheets('/work/Docs/TabB.xlsx', stat, otherSheets, 'fp-b')
+  assert.equal(getWorkbookSheetsCacheStats().entries, 2)
+  invalidatePreparedFileCache('/work/Docs/TabA.xlsx')
+  assert.equal(hasCachedWorkbookSheets('/work/Docs/TabA.xlsx'), false)
+  assert.equal(hasCachedWorkbookSheets('/work/Docs/TabB.xlsx'), true)
+  invalidatePreparedFileCache()
+  assert.deepEqual(getWorkbookSheetsCacheStats(), { entries: 0, estimatedBytes: 0 })
+
+  // 2. Idle TTL eviction (#73).
+  setCachedWorkbookSheets('/work/IdleA.xlsx', stat, smallSheets)
+  const evictedNone = evictIdleWorkbookSheetsCache(60_000, Date.now() + 1_000)
+  assert.equal(evictedNone, 0)
+  assert.equal(getWorkbookSheetsCacheStats().entries, 1)
+  const evictedOne = evictIdleWorkbookSheetsCache(60_000, Date.now() + 120_000)
+  assert.equal(evictedOne, 1)
+  assert.deepEqual(getWorkbookSheetsCacheStats(), { entries: 0, estimatedBytes: 0 })
+
+  // 3. Accurate UTF-16 byte accounting for strings, rich text, formulas, dense matrices, and metadata.
+  const makeStringHeavySheet = (cellCount: number, charsPerField: number): Sheet => {
+    const text = 'x'.repeat(charsPerField)
+    return {
+      name: 'StringHeavy',
+      id: 'sheet_string_heavy',
+      row: 200,
+      column: 20,
+      status: 1,
+      celldata: Array.from({ length: cellCount }, (_, i) => ({
+        r: Math.floor(i / 10),
+        c: i % 10,
+        v: {
+          v: text,
+          m: text,
+          ps: { left: null, top: null, width: null, height: null, value: text, isShow: false },
+        },
+      })),
+    }
+  }
+  const heavyBytes = estimateWorkbookSheetsBytes([makeStringHeavySheet(1000, 2000)])
+  assert.ok(heavyBytes >= 11.44 * MIB && heavyBytes <= 1000 * 3 * 2000 * 2 * 1.5)
+
+  const denseText = 'd'.repeat(2000)
+  const denseMatrix: Array<Array<Cell | null>> = Array.from({ length: 100 }, () =>
+    Array.from({ length: 60 }, () => null),
+  )
+  for (let i = 0; i < 500; i += 1) denseMatrix[Math.floor(i / 10)][i % 10] = { v: denseText, m: denseText }
+  const denseSheet: Sheet = { name: 'Dense', id: 'dense', row: 100, column: 60, status: 1, data: denseMatrix }
+  const denseBytes = estimateWorkbookSheetsBytes([denseSheet])
+  const bothBytes = estimateWorkbookSheetsBytes([{
+    ...denseSheet,
+    celldata: Array.from({ length: 500 }, (_, i) => ({ r: Math.floor(i / 10), c: i % 10, v: { v: denseText, m: denseText } })),
+  }])
+  assert.equal(bothBytes, denseBytes, 'must not double-count celldata when sheet.data is populated')
+
+  // Metadata maps contribute to estimated bytes and enforce the 15 MiB single cap (#15 + #51).
+  const baseBytes = estimateWorkbookSheetsBytes([{ name: 'Empty', celldata: [] }])
+  assert.ok(estimateWorkbookSheetsBytes([{ name: 'M', celldata: [], config: { merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 2 } } } }]) > baseBytes)
+  assert.ok(estimateWorkbookSheetsBytes([{ name: 'CF', celldata: [], luckysheet_conditionformat_save: [{ type: 'default' }] }]) > baseBytes)
+  assert.ok(estimateWorkbookSheetsBytes([{ name: 'F', celldata: [], filter: { '0': {} } }]) > baseBytes)
+  assert.ok(estimateWorkbookSheetsBytes([{ name: 'C', celldata: [], calcChain: [{ r: 0, c: 0, id: 's1' }] }]) > baseBytes)
+  const hugeDvMap: Record<string, { type: string; value1: string }> = {}
+  for (let i = 0; i < 50_000; i += 1) hugeDvMap[`${i}_0`] = { type: 'dropdown', value1: 'Yes,No' }
+  assert.ok(estimateWorkbookSheetsBytes([{ name: 'HugeDV', celldata: [], dataVerification: hugeDvMap }]) > 15 * MIB)
+
+  // Oversized put must evict any stale cached entry for the same path.
+  setCachedWorkbookSheets('/work/huge.xlsx', stat, smallSheets)
+  assert.equal(hasCachedWorkbookSheets('/work/huge.xlsx'), true)
+  setCachedWorkbookSheets('/work/huge.xlsx', stat, [makeStringHeavySheet(1400, 2000)])
+  assert.equal(hasCachedWorkbookSheets('/work/huge.xlsx'), false)
+  assert.deepEqual(getWorkbookSheetsCacheStats(), { entries: 0, estimatedBytes: 0 })
+
+  // 30 MiB total cap evicts oldest ~11.75 MiB entry.
+  setCachedWorkbookSheets('/work/heavy1.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+  setCachedWorkbookSheets('/work/heavy2.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+  setCachedWorkbookSheets('/work/heavy3.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+  assert.equal(getWorkbookSheetsCacheStats().entries, 2)
+  assert.equal(hasCachedWorkbookSheets('/work/heavy1.xlsx'), false)
+  assert.equal(hasCachedWorkbookSheets('/work/heavy2.xlsx'), true)
+  assert.equal(hasCachedWorkbookSheets('/work/heavy3.xlsx'), true)
+  clearWorkbookSheetsCache()
+}
+
+function assertAgentExcelMergedCellsAndBatchRollback(): void {
+  const sheet1Data: any[][] = [
+    [{ v: 'Header', m: 'Header' }, null],
+    [null, null],
+    [null, { v: 42, m: '42' }, { v: 10, m: '10', f: '=SUM(A1:A1)' }],
+  ]
+  const sheet2Data: any[][] = [[{ v: 'EmptyMerge', m: 'EmptyMerge' }]]
+  const sheet3Data: any[][] = [[{ v: 'NoConfig', m: 'NoConfig' }]]
+  const sheets = [
+    { id: 'm1', name: 'MergedSheet', status: 1, data: sheet1Data, config: { merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 2 } } } },
+    { id: 'm2', name: 'EmptyMergeSheet', status: 0, data: sheet2Data, config: { merge: {} } },
+    { id: 'm3', name: 'NoConfigSheet', status: 0, data: sheet3Data },
+  ]
+  const clearCellCalls: Array<{ r: number; c: number; id?: string }> = []
+  const mutationLog: string[] = []
+  let shouldThrowAtD3 = false
+  const getSheetData = (id?: string) => (id === 'm2' ? sheet2Data : id === 'm3' ? sheet3Data : sheet1Data)
+
+  const fallbackWorkbook = {
+    getAllSheets: () => sheets,
+    getSheet: () => sheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const cell = getSheetData(opts?.id)[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      if (shouldThrowAtD3 && r === 2 && c === 3) throw new Error('Simulated write failure at D3')
+      mutationLog.push(`set:${r},${c}=${String(v)}`)
+      const target = getSheetData(opts?.id)
+      while (target.length <= r) target.push([])
+      target[r][c] = typeof v === 'string' && v.startsWith('=') ? { f: v, v: 10, m: '10' } : { v, m: String(v) }
+    },
+    clearCell: (r: number, c: number, opts?: { id?: string }) => {
+      clearCellCalls.push({ r, c, id: opts?.id })
+      mutationLog.push(`clear:${r},${c}`)
+      const target = getSheetData(opts?.id)
+      if (target[r]) target[r][c] = null
+    },
+    calculateFormula: () => {},
+  } as unknown as WorkbookInstance
+
+  // Covered cells inside A1:B2 must fail with MERGED_CELL_COVERED naming anchor A1.
+  const coveredB2 = setExcelCellValue(fallbackWorkbook, { action: 'setCellValue', ref: 'B2', value: 'BAD' }) as {
+    success: boolean; changed?: boolean; error?: string; anchorRef?: string
+  }
+  assert.equal(coveredB2.success, false)
+  assert.equal(coveredB2.changed, false)
+  assert.match(coveredB2.error ?? '', /MERGED_CELL_COVERED/)
+  assert.equal(coveredB2.anchorRef, 'MergedSheet!A1')
+  assert.equal(sheet1Data[1][1], null)
+
+  // Batch with covered cell fails atomically before mutating A3.
+  const coveredBatch = setExcelCellsBatch(fallbackWorkbook, {
+    action: 'setCells',
+    cells: [{ ref: 'A3', value: 'NOPE' }, { ref: 'B1', value: 'BAD' }],
+  }) as { success: boolean; failedIndex?: number; error?: string }
+  assert.equal(coveredBatch.success, false)
+  assert.equal(coveredBatch.failedIndex, 1)
+  assert.match(coveredBatch.error ?? '', /MERGED_CELL_COVERED/)
+  assert.equal(sheet1Data[2][0], null)
+
+  // Anchor write and sheets with empty/absent merge config succeed.
+  assert.equal(setExcelCellValue(fallbackWorkbook, { action: 'setCellValue', ref: 'A1', value: 'Updated Anchor' }).success, true)
+  assert.equal(sheet1Data[0][0].v, 'Updated Anchor')
+  assert.equal(setExcelCellValue(fallbackWorkbook, { action: 'setCellValue', ref: 'EmptyMergeSheet!B2', value: 'OK1' }).success, true)
+  assert.equal(setExcelCellValue(fallbackWorkbook, { action: 'setCellValue', ref: 'NoConfigSheet!B2', value: 'OK2' }).success, true)
+
+  // Mid-batch throw rolls back previously written cells in reverse order (restoring formula, value, and empty via clearCell).
+  clearCellCalls.length = 0
+  mutationLog.length = 0
+  shouldThrowAtD3 = true
+  const failedBatch = setExcelCellsBatch(fallbackWorkbook, {
+    action: 'setCells',
+    cells: [
+      { ref: 'A3', value: 'PARTIAL_A3' },
+      { ref: 'B3', value: 999 },
+      { ref: 'C3', value: '100', allowOverwriteFormula: true },
+      { ref: 'D3', value: 'TRIGGER_THROW' },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+  shouldThrowAtD3 = false
+  assert.equal(failedBatch.success, false)
+  assert.equal(failedBatch.changed, false)
+  assert.equal(failedBatch.failedIndex, 3)
+  assert.match(failedBatch.error ?? '', /Simulated write failure at D3/)
+  assert.equal(sheet1Data[2][0], null)
+  assert.equal(sheet1Data[2][1].v, 42)
+  assert.equal(sheet1Data[2][2].f, '=SUM(A1:A1)')
+  assert.deepEqual(clearCellCalls, [{ r: 2, c: 0, id: 'm1' }])
+  assert.deepEqual(mutationLog, [
+    'set:2,0=PARTIAL_A3',
+    'set:2,1=999',
+    'set:2,2=100',
+    'set:2,2==SUM(A1:A1)',
+    'set:2,1=42',
+    'clear:2,0',
+  ])
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
   await assertExported()
   await assertStrictFormatAndCellValues()
   await assertSinglePassMemoizationAndCaches()
+  await assertEmptyWorksheetAndNullColumns()
+  await assertFalsyCachedFormulaResults()
+  await assertMailtoAndUnsafeHyperlinks()
+  await assertRenderBudgetAndSheetNameApostrophes()
+  await assertBoundedValidationAndRangeCoalescing()
+  await assertBlankCellCommentsFallback()
+  await assertConditionalFormatDxfAndRulesRoundtrip()
+  await assertMergedCellEdgeBordersAndBorderNone()
+  await assertWorkbookCacheEvictionAndByteAccounting()
+  assertAgentExcelMergedCellsAndBatchRollback()
   console.log('Excel features round-trip passed')
 }
 

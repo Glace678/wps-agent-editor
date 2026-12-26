@@ -16,17 +16,51 @@ interface TerminalSessionView {
   status: 'starting' | 'running' | 'exited' | 'error'
 }
 
+const TERMINAL_RESIZE_SETTLE_MS = 80
+
 interface TerminalRuntime {
   terminal: XTermTerminal
   fitAddon: FitAddon
   resizeObserver: ResizeObserver
   disposables: IDisposable[]
+  resizeFrameId: number | null
+  resizeSettleTimer: ReturnType<typeof setTimeout> | null
+  lastSentCols: number | null
+  lastSentRows: number | null
 }
 
 function disposeTerminalRuntime(runtime: TerminalRuntime): void {
+  if (runtime.resizeFrameId !== null) {
+    cancelAnimationFrame(runtime.resizeFrameId)
+    runtime.resizeFrameId = null
+  }
+  if (runtime.resizeSettleTimer !== null) {
+    clearTimeout(runtime.resizeSettleTimer)
+    runtime.resizeSettleTimer = null
+  }
   runtime.resizeObserver.disconnect()
   for (const disposable of runtime.disposables) disposable.dispose()
   runtime.terminal.dispose()
+}
+
+function isPanelDragResizing(): boolean {
+  return typeof document !== 'undefined' && document.querySelector('[data-panel-resizing="true"]') !== null
+}
+
+function fitAndSyncTerminal(
+  session: { id: string },
+  runtime: TerminalRuntime,
+  host: HTMLDivElement | undefined,
+): void {
+  if (!host || !host.isConnected || host.clientWidth === 0 || host.clientHeight === 0) return
+  runtime.fitAddon.fit()
+  const { cols, rows } = runtime.terminal
+  if (cols <= 0 || rows <= 0) return
+  if (cols === runtime.lastSentCols && rows === runtime.lastSentRows) return
+  runtime.lastSentCols = cols
+  runtime.lastSentRows = rows
+  void desktopApi.process.terminalResize(session.id, cols, rows)
+    .catch(() => undefined)
 }
 
 let terminalDependencies: Promise<{
@@ -139,13 +173,57 @@ export function TerminalView({ active }: { active: boolean }) {
           })
           const fitAddon = new FitAddon()
           const disposables: IDisposable[] = []
+          let runtime: TerminalRuntime | null = null
+          const scheduleResizeSettle = () => {
+            if (!runtime) return
+            const activeRuntime = runtime
+            if (activeRuntime.resizeSettleTimer !== null) {
+              clearTimeout(activeRuntime.resizeSettleTimer)
+            }
+            activeRuntime.resizeSettleTimer = setTimeout(() => {
+              activeRuntime.resizeSettleTimer = null
+              if (
+                closedSessionIdsRef.current.has(session.id)
+                || runtimesRef.current.get(session.id) !== activeRuntime
+              ) return
+              if (!host.isConnected || host.clientWidth === 0 || host.clientHeight === 0) return
+              if (isPanelDragResizing()) {
+                scheduleResizeSettle()
+                return
+              }
+              fitAndSyncTerminal(session, activeRuntime, host)
+            }, TERMINAL_RESIZE_SETTLE_MS)
+          }
           const resizeObserver = new ResizeObserver(() => {
+            if (!runtime) return
+            const activeRuntime = runtime
             if (!host.isConnected || host.clientWidth === 0 || host.clientHeight === 0) return
-            fitAddon.fit()
-            void desktopApi.process.terminalResize(session.id, terminal.cols, terminal.rows)
-              .catch(() => undefined)
+            if (activeRuntime.resizeSettleTimer !== null) {
+              clearTimeout(activeRuntime.resizeSettleTimer)
+              activeRuntime.resizeSettleTimer = null
+            }
+            if (activeRuntime.resizeFrameId !== null) return
+            activeRuntime.resizeFrameId = requestAnimationFrame(() => {
+              activeRuntime.resizeFrameId = null
+              if (
+                closedSessionIdsRef.current.has(session.id)
+                || runtimesRef.current.get(session.id) !== activeRuntime
+              ) return
+              if (!host.isConnected || host.clientWidth === 0 || host.clientHeight === 0) return
+              scheduleResizeSettle()
+            })
           })
-          unregisteredRuntime = { terminal, fitAddon, resizeObserver, disposables }
+          runtime = {
+            terminal,
+            fitAddon,
+            resizeObserver,
+            disposables,
+            resizeFrameId: null,
+            resizeSettleTimer: null,
+            lastSentCols: null,
+            lastSentRows: null,
+          }
+          unregisteredRuntime = runtime
           terminal.loadAddon(fitAddon)
           terminal.open(host)
           fitAddon.fit()
@@ -159,9 +237,15 @@ export function TerminalView({ active }: { active: boolean }) {
           runtimesRef.current.set(session.id, unregisteredRuntime)
           unregisteredRuntime = null
 
+          const initialCols = terminal.cols
+          const initialRows = terminal.rows
+          if (initialCols > 0 && initialRows > 0) {
+            runtime.lastSentCols = initialCols
+            runtime.lastSentRows = initialRows
+          }
           const result = await desktopApi.process.terminalStart(
             session.id,
-            { cols: terminal.cols, rows: terminal.rows },
+            { cols: initialCols, rows: initialRows },
             (event: TerminalEvent) => {
               if (event.sessionId !== session.id) return
               if (closedSessionIdsRef.current.has(session.id)) return
@@ -182,14 +266,6 @@ export function TerminalView({ active }: { active: boolean }) {
           setSessions((current) => current.map((item) => item.id === session.id
             ? { ...item, cwd: result.cwd, status: item.status === 'starting' ? 'running' : item.status }
             : item))
-          if (activeSessionIdRef.current === session.id) {
-            requestAnimationFrame(() => {
-              if (closedSessionIdsRef.current.has(session.id) || runtimesRef.current.get(session.id)?.terminal !== terminal
-                || activeSessionIdRef.current !== session.id) return
-              fitAddon.fit()
-              terminal.focus()
-            })
-          }
         } catch (error) {
           if (closedSessionIdsRef.current.has(session.id)) {
             disposeRuntime(session.id)
@@ -218,14 +294,13 @@ export function TerminalView({ active }: { active: boolean }) {
     const runtime = runtimesRef.current.get(activeSessionId)
     if (!runtime) return
     const frame = requestAnimationFrame(() => {
-      if (closedSessionIdsRef.current.has(activeSessionId) || activeSessionIdRef.current !== activeSessionId || runtimesRef.current.get(activeSessionId) !== runtime) return
-      runtime.fitAddon.fit()
+      if (
+        closedSessionIdsRef.current.has(activeSessionId)
+        || activeSessionIdRef.current !== activeSessionId
+        || runtimesRef.current.get(activeSessionId) !== runtime
+      ) return
+      fitAndSyncTerminal({ id: activeSessionId }, runtime, hostsRef.current.get(activeSessionId))
       runtime.terminal.focus()
-      void desktopApi.process.terminalResize(
-        activeSessionId,
-        runtime.terminal.cols,
-        runtime.terminal.rows,
-      ).catch(() => undefined)
     })
     return () => cancelAnimationFrame(frame)
   }, [active, activeSessionId, sessions])

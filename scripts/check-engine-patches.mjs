@@ -77,9 +77,51 @@ for (const chunk of layoutChunks) {
       && source.includes('assignInitialBlockNodeMetadata')
       && source.includes('isActiveDragSelection')
       && source.includes('this.#painter?.dispose();')
-      && source.includes('registerSetValueDelegate(listsSetValueWrapper);'),
+      && source.includes('registerSetValueDelegate(listsSetValueWrapper);')
+      && source.includes('let leftBoundary = columnOrigin;')
+      && source.includes('this.keysByNodeId')
+      && source.includes('tableBlock.colWidths')
+      && source.includes('const partialRowsByIndex = /* @__PURE__ */ new Map();')
+      && source.includes('fragment.partialRows?.get(')
+      && source.includes('const effectiveZoom = typeof zoom === "number" && Number.isFinite(zoom) && zoom > 0 ? zoom : 1;')
+      && source.includes('scheduleVirtualWindowUpdate()')
+      && source.includes('logicalViewportHeight')
+      && source.includes('#syncHiddenHostToCaret')
+      && source.includes('.revokeMediaUrls('),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const docxZipperChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir).filter((name) => /^DocxZipper-.*\.(?:es\.js|cjs)$/.test(name)).sort()
+  : []
+check(
+  docxZipperChunks.length === 2,
+  `expected one ESM and one CJS superdoc DocxZipper chunk, found ${docxZipperChunks.length}`,
+)
+for (const chunk of docxZipperChunks) {
+  const source = readText(path.join(chunksDir, chunk))
+  check(
+    source.includes('static revokeMediaUrls(media)')
+      && source.includes('this._objectUrls = new Set();')
+      && source.includes('u8 = null;'),
+    `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
+  )
+}
+
+const converterChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir).filter((name) => /^SuperConverter-.*\.(?:es\.js|cjs)$/.test(name)).sort()
+  : []
+check(
+  converterChunks.length === 2,
+  `expected one ESM and one CJS superdoc SuperConverter chunk, found ${converterChunks.length}`,
+)
+for (const chunk of converterChunks) {
+  const source = readText(path.join(chunksDir, chunk))
+  check(
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
+    `superdoc IME composition guard missing from ${chunk}`,
   )
 }
 

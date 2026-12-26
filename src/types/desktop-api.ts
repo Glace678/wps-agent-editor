@@ -7,29 +7,39 @@ import type {
   DebugStartResult,
   RoutedDebugEvent,
 } from './code'
-import type { FileEntry, FileStatInfo, FileVersion, RecentFile } from './file'
-// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion
-// from the barrel ('@/types/desktop-api') like its sibling types.
-export type { FileStatInfo, FileVersion } from './file'
-import type { PresentationEditRequest, PresentationEditResult } from './presentation'
 import type {
   AuthStatus,
+  CodexImportResult,
+  CommandSuccess,
+  ConversationRecord,
+  ConversationSaveRequest,
+  ConversationSummary,
+  CustomProviderTestResult,
+  DependencyStatus,
+  FileDialogKind,
+  FileEntry as RustFileEntry,
+  FileOperationResult,
+  FileStatInfo,
+  FileVersion,
+  GrantedPath as RustGrantedPath,
+  OpenedFile as RustOpenedFile,
+  ProviderProtocol,
+  RecentFile as RustRecentFile,
+  TerminalStartResult,
+  UpdateInfo,
+} from './generated'
+import type { AppError as RustAppError } from './generated/AppError'
+import type { ErrorCode } from './generated/ErrorCode'
+// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion
+// from the barrel ('@/types/desktop-api') like its sibling types.
+export type { FileStatInfo, FileVersion } from './generated'
+import type { PresentationEditRequest, PresentationEditResult } from './presentation'
+import type {
   CustomProviderConfig,
-  CustomProviderConnectionTestResult,
   ProviderDefinition,
 } from './provider'
 import type { LanguageCode } from '@/lib/i18n/types'
 import type { ThemePreference } from '@/lib/theme'
-import type { AppError as RustAppError } from './generated/AppError'
-import type { GrantedPath as RustGrantedPath } from './generated/GrantedPath'
-import type { DependencyStatus } from './generated/DependencyStatus'
-import type {
-  CodexImportResult,
-  ConversationRecord,
-  ConversationSaveRequest,
-  ConversationSummary,
-} from './generated'
-import type { ErrorCode } from './generated/ErrorCode'
 
 export type DesktopRuntime = 'tauri' | 'web'
 
@@ -93,12 +103,10 @@ export interface DesktopTransport {
 
 export type GrantedPath = RustGrantedPath
 
-export type GrantedFileEntry = FileEntry & { grantId: string }
-export type GrantedRecentFile = RecentFile & { grantId: string }
+export type GrantedFileEntry = RustFileEntry
+export type GrantedRecentFile = RustRecentFile
 
-export interface OpenedFile extends GrantedPath {
-  recent: GrantedRecentFile[]
-}
+export type OpenedFile = RustOpenedFile
 
 export interface FileSessionState {
   mainDirectory: string | null
@@ -114,14 +122,7 @@ export type FileOperationErrorCode =
   | 'name-exists'
   | 'not-found'
 
-export interface FileMutationResult {
-  success: boolean
-  path?: string
-  grantId?: string
-  newPath?: string
-  recent?: GrantedRecentFile[]
-  errorCode?: FileOperationErrorCode
-}
+export type FileMutationResult = FileOperationResult
 
 export interface FileRevealResult {
   success: boolean
@@ -142,7 +143,7 @@ export interface FilesApi {
   loadSession: () => Promise<FileSessionState>
   saveSession: (session: FileSessionState) => Promise<void>
   selectFolder: () => Promise<GrantedPath | null>
-  selectFile: (kind?: 'all' | 'text' | 'presentation') => Promise<GrantedPath | null>
+  selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
   selectSaveFile: (defaultName?: string) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
@@ -232,7 +233,7 @@ export interface AgentsApi {
     conversationId: string | undefined
     runId: string
     onEvent: (event: AgentCollaborationEvent) => void
-  }) => Promise<{ runId: string; result: AgentTaskResult | { error: string } }>
+  }) => Promise<{ runId: string; result: AgentTaskResult }>
   runTask: (options: {
     agentIds: string[]
     task: string
@@ -240,8 +241,8 @@ export interface AgentsApi {
     rootAgentId: string | undefined
     mode: CollaborationMode
     onEvent: (event: AgentCollaborationEvent) => void
-  }) => Promise<{ runId: string; result: AgentTaskResult[] | { error: string } }>
-  cancel: (runId: string) => Promise<{ success: boolean; alreadyFinished?: boolean }>
+  }) => Promise<{ runId: string; result: AgentTaskResult[] }>
+  cancel: (runId: string) => Promise<CommandSuccess>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<{ success: boolean }>
   sendDocumentEvent: (event: unknown) => Promise<{ success: boolean }>
 }
@@ -266,7 +267,8 @@ export interface ProvidersApi {
     testConnection: (
       baseURL: string,
       apiKey: string,
-    ) => Promise<CustomProviderConnectionTestResult>
+      protocol?: ProviderProtocol,
+    ) => Promise<CustomProviderTestResult>
     delete: (id: string) => Promise<CustomProviderConfig[]>
   }
 }
@@ -287,7 +289,7 @@ export interface ProcessApi {
     sessionId: string,
     options: { cwd?: string; cols?: number; rows?: number } | undefined,
     onEvent: (event: TerminalEvent) => void,
-  ) => Promise<{ started: boolean; cwd: string; sessionId: string }>
+  ) => Promise<TerminalStartResult>
   terminalWrite: (sessionId: string, data: string) => Promise<{ success: boolean }>
   terminalResize: (sessionId: string, cols: number, rows: number) => Promise<{ success: boolean }>
   terminalKill: (sessionId: string) => Promise<{ success: boolean }>
@@ -321,18 +323,16 @@ export interface AppApi {
   cancelQuit: () => Promise<void>
   /** Dirty tabs resolved: perform the reload (wps_10 A1). */
   confirmReload: (force?: boolean) => Promise<void>
-  checkForUpdate: () => Promise<{
-    available: boolean
-    currentVersion: string
-    version?: string
-    notes?: string
-    publishedAt?: string
-  }>
+  checkForUpdate: () => Promise<UpdateInfo>
   installUpdate: () => Promise<{ success: boolean }>
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
-  listen: <T>(channel: string, callback: (payload: T) => void) => Promise<() => void>
+  listen: <T>(
+    channel: string,
+    callback: (payload: T) => void,
+    options?: { signal?: AbortSignal } | AbortSignal,
+  ) => Promise<() => void>
 }
 
 export interface RecoveryNotice {

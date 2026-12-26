@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { lazy, memo, Suspense, useRef, useEffect, useState, type DragEvent, type ReactNode } from 'react'
+import { lazy, memo, Suspense, useCallback, useRef, useEffect, useState, type DragEvent, type ReactNode, type RefObject } from 'react'
 import {
   AlertCircle,
   ArrowUp,
@@ -25,6 +25,11 @@ import {
   readAgentAttachmentDragData,
 } from '@/lib/agent-attachments'
 import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
+import {
+  parseSessionCacheSummary,
+  summarizeSessionCacheKey,
+  type SessionCacheTone,
+} from '@/lib/agent-session-cache'
 import { AgentModelPicker } from './AgentModelPicker'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
 import { AgentChatTranscript } from './AgentChatTranscript'
@@ -34,45 +39,28 @@ const AgentChatHistory = lazy(() =>
   import('./AgentChatHistory').then((mod) => ({ default: mod.AgentChatHistory })),
 )
 
+const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
+  high: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  partial: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  warmed: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400',
+  neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
+}
+
 const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: string }) {
   const { t } = useTranslation()
   // Return a primitive key so stream deltas with no cacheUsage update never re-render this pill.
-  const summaryKey = useAgentStore((state) => {
-    const list = state.messages[agentId]
-    if (!list || list.length === 0) return ''
-    let read = 0
-    let write = 0
-    let miss = 0
-    let requests = 0
-    for (const msg of list) {
-      if (msg.role !== 'assistant' || !msg.cacheUsage?.measured) continue
-      read += msg.cacheUsage.cacheReadTokens
-      write += msg.cacheUsage.cacheWriteTokens
-      miss += msg.cacheUsage.cacheMissTokens
-      requests += Math.max(1, msg.cacheUsage.requests)
-    }
-    if (requests === 0) return ''
-    return `${read}|${write}|${miss}|${requests}`
-  })
+  const summaryKey = useAgentStore((state) => summarizeSessionCacheKey(state.messages[agentId]))
+  const metrics = parseSessionCacheSummary(summaryKey)
+  if (!metrics) return null
 
-  if (!summaryKey) return null
-  const [read, write, miss, requests] = summaryKey.split('|').map(Number)
-  const total = read + miss
-  const hitRate = total > 0 ? read / total : 0
-  const rateText = `${(hitRate * 100).toFixed(0)}%`
+  const { read, total, requests, rateText, tooltipRateText, isWarmedOnly, tone } = metrics
   const tooltip = t('agentUi.sessionCacheTooltip', {
-    rate: `${(hitRate * 100).toFixed(1)}%`,
+    rate: tooltipRateText,
     read,
-    total: read + write + miss,
+    total,
     requests,
   })
-  const toneClass = hitRate >= 0.5
-    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-    : hitRate > 0
-      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
-      : write > 0
-        ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
-        : 'border-border/70 bg-muted/50 text-muted-foreground'
+  const toneClass = SESSION_CACHE_TONE_CLASS[tone]
 
   return (
     <span
@@ -85,7 +73,7 @@ const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: 
       data-testid="agent-session-cache-rate"
     >
       <Database className="h-2.5 w-2.5 shrink-0" />
-      <span>{hitRate === 0 && write > 0 ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
+      <span>{isWarmedOnly ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
     </span>
   )
 })
@@ -93,6 +81,113 @@ const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: 
 const STARTER_PROMPTS_LOOKUP = new Map(STARTER_PROMPTS.map((item) => [item.id, item]))
 
 const EMPTY_AGENT_ATTACHMENTS: AgentAttachment[] = []
+
+interface AgentComposerInputProps {
+  agentId: string
+  disabled: boolean
+  textareaRef: RefObject<HTMLTextAreaElement>
+  onSubmit: () => void
+}
+
+const AgentComposerInput = memo(function AgentComposerInput({
+  agentId,
+  disabled,
+  textareaRef,
+  onSubmit,
+}: AgentComposerInputProps) {
+  const { t } = useTranslation()
+  const input = useAgentStore((state) => state.drafts[agentId] ?? '')
+  const setDraft = useAgentStore((state) => state.setDraft)
+
+  useEffect(() => {
+    const syncHeight = () => {
+      const textarea = textareaRef.current
+      if (!textarea) return
+      textarea.style.height = '0px'
+      textarea.style.height = `${Math.max(40, Math.min(textarea.scrollHeight, 160))}px`
+    }
+
+    if (typeof requestAnimationFrame !== 'function') {
+      syncHeight()
+      return
+    }
+
+    const frameId = requestAnimationFrame(syncHeight)
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId)
+      }
+    }
+  }, [agentId, input, textareaRef])
+
+  return (
+    <textarea
+      ref={textareaRef}
+      rows={2}
+      placeholder={t('agentUi.sendMessage')}
+      aria-label={t('agentUi.sendMessage')}
+      value={input}
+      onChange={(event) => setDraft(agentId, event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          onSubmit()
+        }
+      }}
+      disabled={disabled}
+      className="w-full resize-none bg-transparent px-3 py-2 text-xs leading-relaxed outline-none placeholder:text-muted-foreground"
+      data-testid="agent-message-input"
+    />
+  )
+})
+
+interface AgentComposerSendButtonProps {
+  agentId: string
+  hasAttachments: boolean
+  isRunning: boolean
+  onStop: () => void
+  onSend: () => void
+}
+
+const AgentComposerSendButton = memo(function AgentComposerSendButton({
+  agentId,
+  hasAttachments,
+  isRunning,
+  onStop,
+  onSend,
+}: AgentComposerSendButtonProps) {
+  const { t } = useTranslation()
+  const hasDraftText = useAgentStore((state) => Boolean((state.drafts[agentId] ?? '').trim()))
+  const isDisabled = !isRunning && !hasDraftText && !hasAttachments
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          size="icon"
+          variant={isRunning ? 'destructive' : 'default'}
+          className={cn(
+            'h-7 w-7 shrink-0 rounded-xl transition-transform active:scale-95 shadow-xs',
+            isDisabled ? 'opacity-40' : 'opacity-100',
+          )}
+          onClick={isRunning ? onStop : onSend}
+          disabled={isDisabled}
+          aria-label={isRunning ? t('codeEditor.stopDebug') : t('agentUi.send')}
+          data-testid={isRunning ? 'agent-stop' : 'agent-send'}
+        >
+          {isRunning ? (
+            <Square className="h-3 w-3 fill-current" />
+          ) : (
+            <ArrowUp className="h-3.5 w-3.5 stroke-[2.5]" />
+          )}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="whitespace-nowrap rounded-xl border bg-popover px-3 py-1 text-center text-[11px] font-medium text-popover-foreground shadow-md">
+        {isRunning ? t('codeEditor.stopDebug') : t('agentUi.send')}
+      </TooltipContent>
+    </Tooltip>
+  )
+})
 
 interface AgentChatProps {
   agentId: string | null
@@ -147,14 +242,12 @@ export function AgentChat({
   const agents = useAgentStore((state) => state.agents)
   const currentAgent = agents.find((a) => a.id === agentId)
 
-  const input = useAgentStore((state) => agentId ? state.drafts[agentId] ?? '' : '')
   const attachments = useAgentStore(
     (state) => agentId ? state.attachmentDrafts[agentId] ?? EMPTY_AGENT_ATTACHMENTS : EMPTY_AGENT_ATTACHMENTS,
   )
   const setDraft = useAgentStore((state) => state.setDraft)
   const addDraftAttachments = useAgentStore((state) => state.addDraftAttachments)
   const removeDraftAttachment = useAgentStore((state) => state.removeDraftAttachment)
-  const clearDraftAttachments = useAgentStore((state) => state.clearDraftAttachments)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const dragDepthRef = useRef(0)
@@ -169,28 +262,26 @@ export function AgentChat({
     showHistory && agentId ? state.messages[agentId]?.length ?? 0 : 0,
   )
 
-  useEffect(() => {
-    const textarea = textareaRef.current
-    if (!textarea) return
-    textarea.style.height = '0px'
-    textarea.style.height = `${Math.max(40, Math.min(textarea.scrollHeight, 160))}px`
-  }, [input])
+  const handleSend = useCallback(() => {
+    if (!agentId || isRunning) return
+    const store = useAgentStore.getState()
+    const currentInput = store.drafts[agentId] ?? ''
+    const currentAttachments = store.attachmentDrafts[agentId] ?? EMPTY_AGENT_ATTACHMENTS
+    const trimmed = currentInput.trim()
+    if (!trimmed && currentAttachments.length === 0) return
+    onSend(trimmed, currentAttachments)
+    store.setDraft(agentId, '')
+    store.clearDraftAttachments(agentId)
+  }, [agentId, isRunning, onSend])
 
-  const handleSend = () => {
-    if ((!input.trim() && attachments.length === 0) || !agentId || isRunning) return
-    onSend(input.trim(), attachments)
-    setDraft(agentId, '')
-    clearDraftAttachments(agentId)
-  }
-
-  const handleStarterPrompt = (id: string) => {
+  const handleStarterPrompt = useCallback((id: string) => {
     if (!agentId || isRunning) return
     const item = STARTER_PROMPTS_LOOKUP.get(id)
     if (!item) return
     const text = (item.defaultText as Record<string, string>)[language] ?? item.defaultText.en
     setDraft(agentId, text)
     textareaRef.current?.focus()
-  }
+  }, [agentId, isRunning, language, setDraft])
 
   const handlePickFiles = async () => {
     if (!agentId || isPickingFiles) return
@@ -330,22 +421,11 @@ export function AgentChat({
             )}
 
             {/* Input Textarea */}
-            <textarea
-              ref={textareaRef}
-              rows={2}
-              placeholder={t('agentUi.sendMessage')}
-              aria-label={t('agentUi.sendMessage')}
-              value={input}
-              onChange={(event) => agentId && setDraft(agentId, event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  handleSend()
-                }
-              }}
+            <AgentComposerInput
+              agentId={agentId}
               disabled={isRunning}
-              className="w-full resize-none bg-transparent px-3 py-2 text-xs leading-relaxed outline-none placeholder:text-muted-foreground"
-              data-testid="agent-message-input"
+              textareaRef={textareaRef}
+              onSubmit={handleSend}
             />
 
             {/* Composer Bottom Toolbar - Row 1: Model + Reasoning */}
@@ -427,33 +507,13 @@ export function AgentChat({
               {/* Action Button (Send / Stop) + Conversation Cache Pill */}
               <div className="flex shrink-0 items-center gap-1.5">
                 <SessionCachePill agentId={agentId} />
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      size="icon"
-                      variant={isRunning ? 'destructive' : 'default'}
-                      className={cn(
-                        'h-7 w-7 shrink-0 rounded-xl transition-transform active:scale-95 shadow-xs',
-                        !isRunning && (!input.trim() && attachments.length === 0)
-                          ? 'opacity-40'
-                          : 'opacity-100',
-                      )}
-                      onClick={isRunning ? onStop : handleSend}
-                      disabled={!isRunning && !input.trim() && attachments.length === 0}
-                      aria-label={isRunning ? t('codeEditor.stopDebug') : t('agentUi.send')}
-                      data-testid={isRunning ? 'agent-stop' : 'agent-send'}
-                    >
-                      {isRunning ? (
-                        <Square className="h-3 w-3 fill-current" />
-                      ) : (
-                        <ArrowUp className="h-3.5 w-3.5 stroke-[2.5]" />
-                      )}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" className="whitespace-nowrap rounded-xl border bg-popover px-3 py-1 text-center text-[11px] font-medium text-popover-foreground shadow-md">
-                    {isRunning ? t('codeEditor.stopDebug') : t('agentUi.send')}
-                  </TooltipContent>
-                </Tooltip>
+                <AgentComposerSendButton
+                  agentId={agentId}
+                  hasAttachments={attachments.length > 0}
+                  isRunning={isRunning}
+                  onStop={onStop}
+                  onSend={handleSend}
+                />
               </div>
             </div>
           </div>

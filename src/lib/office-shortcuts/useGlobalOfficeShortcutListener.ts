@@ -5,6 +5,7 @@ import {
   getActiveShortcutContext,
   getChordOverrides,
   initChordOverridesFromStorage,
+  invokeOfficeAction,
 } from './registry'
 import type { OfficeActionId } from './types'
 
@@ -63,17 +64,6 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
     if (!enabled) return
 
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target
-      if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
-        return
-      }
-      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
-        return
-      }
-      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
-        return
-      }
-
       // Never touch keys while an IME composition is active (keyCode 229 is the
       // legacy signal on platforms that predate event.isComposing): otherwise
       // chord matching would hijack IME interactions such as Ctrl+Space.
@@ -86,6 +76,17 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         return
       }
 
+      const target = event.target
+      if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
+        return
+      }
+      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
+        return
+      }
+      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
+        return
+      }
+
       // Do not hijack native editing/formatting chords from non-editor inputs
       // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
       if (isEditableElement(target) && !target.closest('[data-notepad-surface]')) {
@@ -94,9 +95,14 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
           chordOverrides: getChordOverrides(),
           filterByContext: true,
         })
-        if (resolved && NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+        if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
           return
         }
+        if (invokeOfficeAction(resolved.actionId)) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+        return
       }
 
       const result = dispatchOfficeShortcut(event)

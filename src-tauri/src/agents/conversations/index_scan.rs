@@ -11,7 +11,12 @@ pub(super) fn directory_ids_match_index(
     let mut disk_ids = HashSet::with_capacity(indexed.len());
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path();
@@ -34,6 +39,47 @@ pub(super) fn directory_ids_match_index(
     Ok(indexed.iter().all(|summary| disk_ids.contains(&summary.id)))
 }
 
+fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        #[cfg(windows)]
+        Err(mut last_error)
+            if last_error.kind() == std::io::ErrorKind::PermissionDenied
+                || last_error.raw_os_error() == Some(32) =>
+        {
+            // On Windows NTFS, opening a file that is concurrently being unlinked
+            // (STATUS_DELETE_PENDING) returns ERROR_ACCESS_DENIED (os error 5),
+            // and a concurrent atomic replace can briefly return ERROR_SHARING_VIOLATION (32).
+            // Retry briefly so deleted files resolve to NotFound while genuine permanent
+            // ACL permission errors are still propagated.
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                match fs::read(path) {
+                    Ok(data) => return Ok(Some(data)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(32) =>
+                    {
+                        last_error = error;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if matches!(
+                fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ) {
+                Ok(None)
+            } else {
+                Err(last_error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn scan_conversation_records(
     root: &Path,
     notices: &RecoveryNotices,
@@ -41,7 +87,12 @@ pub(super) fn scan_conversation_records(
     let mut summaries = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path();
@@ -56,7 +107,9 @@ pub(super) fn scan_conversation_records(
         if validate_conversation_id(id).is_err() {
             continue;
         }
-        let data = fs::read(&path)?;
+        let Some(data) = read_if_present(&path)? else {
+            continue;
+        };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
             Ok(file) if file.conversation.summary.id == id => {
                 summaries.push(file.conversation.summary)
