@@ -117,6 +117,21 @@ export function editedPdfName(path: string): string {
   return /\.pdf$/i.test(name) ? name.replace(/\.pdf$/i, '-edited.pdf') : `${name}-edited.pdf`
 }
 
+export function exportedPdfName(path: string): string {
+  const name = path.split(/[/\\]/).pop() || 'document.pdf'
+  const stem = name.replace(/\.pdf$/i, '') || 'document'
+  return `${stem}-pages.pdf`
+}
+
+export function exportedImageName(path: string, pageIndices: readonly number[]): string {
+  const name = path.split(/[/\\]/).pop() || 'document.pdf'
+  const stem = name.replace(/\.pdf$/i, '') || 'document'
+  if (pageIndices.length === 1) {
+    return `${stem}-page-${pageIndices[0]! + 1}.png`
+  }
+  return `${stem}-pages-png.zip`
+}
+
 export function errorMessage(error: unknown): string {
   return platformErrorMessage(error)
 }

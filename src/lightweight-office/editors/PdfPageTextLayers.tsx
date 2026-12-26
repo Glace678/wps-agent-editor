@@ -1,4 +1,4 @@
-import { Trash2 } from 'lucide-react'
+import { RefreshCw, Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { PdfNormalizedRect, PdfPageImage, PdfTextLine, PdfTextParagraph } from '../pdf/mupdf-protocol'
 
@@ -50,13 +50,15 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
   )
 }
 
-export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, onSelect, onDelete }: {
+export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
   pageIndex: number
   images: PdfPageImage[]
   selectedIndex: number | null
   deleteLabel: string
+  replaceLabel?: string
   onSelect: (index: number, rect: PdfPageImage) => void
   onDelete: () => void
+  onReplace?: () => void
 }) {
   return (
     <div
@@ -92,23 +94,44 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
             }}
           >
             {isSelectedImg && (
-              <button
-                type="button"
-                data-testid="pdf-page-image-delete-btn"
-                title={deleteLabel}
-                className="absolute -right-2 -top-2 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
-                onPointerDown={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                }}
-                onClick={(event) => {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  onDelete()
-                }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              <div className="absolute -right-2 -top-2 z-20 flex items-center gap-1">
+                {onReplace && (
+                  <button
+                    type="button"
+                    data-testid="pdf-page-image-replace-btn"
+                    title={replaceLabel}
+                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90"
+                    onPointerDown={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                    }}
+                    onClick={(event) => {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      onReplace()
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="pdf-page-image-delete-btn"
+                  title={deleteLabel}
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
+                  onPointerDown={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                  }}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    onDelete()
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         )

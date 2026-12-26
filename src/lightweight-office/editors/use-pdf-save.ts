@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import JSZip from 'jszip'
 import { desktopApi } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
 import { useEditorStore } from '@/stores/editor.store'
@@ -6,8 +7,17 @@ import type { FileStatInfo } from '@/types/file'
 import type { LanguageCode } from '@/lib/i18n'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { pdfMessage } from '../pdf/pdf-messages'
-import { editedPdfName, errorMessage, samePath } from '../pdf/pdf-viewer-utils'
+import { editedPdfName, errorMessage, exportedImageName, exportedPdfName, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
+
+export type PdfExportFormat = 'pdf' | 'png'
+
+export interface PdfExportOptions {
+  format: PdfExportFormat
+  pageIndices: number[]
+}
+
+const EXPORT_PNG_TARGET_WIDTH = 1600
 
 interface PdfSaveInputs {
   filePath: string
@@ -134,5 +144,123 @@ export function usePdfSave({
       console.warn('[PdfViewer] Inline save did not complete:', cause)
     })
   }, [saveDocument])
-  return { saving: savingClient !== null && savingClient === clientRef.current, saveInlineText }
+
+  const saveAsDocument = useCallback(async () => {
+    const client = clientRef.current
+    if (!client || savingOwner.current === client) {
+      throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
+    }
+    const current = () => clientRef.current === client
+    savingOwner.current = client
+    setSavingClient(client)
+    try {
+      discardFreshAnnotations()
+      blurActiveTextEditor()
+      flushBodyDrafts()
+      await mutationQueueRef.current
+      if (!current()) throw staleDocument()
+      if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+      const chosen = await desktopApi.files.selectSaveFile(editedPdfName(filePath))
+      if (!current()) throw staleDocument()
+      const targetPath = chosen?.path ?? null
+      if (!targetPath) throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+      const result = await client.save()
+      if (!current()) throw staleDocument()
+      await desktopApi.documents.saveBinary(targetPath, new Uint8Array(result.data))
+      if (!samePath(targetPath, filePath)) {
+        if (!samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
+          releaseDocumentGrant(targetPath)
+        }
+        return
+      }
+      if (!current()) return
+      try {
+        const stat = await desktopApi.files.stat(filePath)
+        if (current()) baselineRef.current = stat
+      } catch (cause) {
+        console.warn('[PdfViewer] Post-save stat failed:', cause)
+      }
+    } catch (cause) {
+      if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
+        window.alert(errorMessage(cause))
+      }
+      throw cause
+    } finally {
+      if (savingOwner.current === client) {
+        savingOwner.current = null
+        setSavingClient(null)
+      }
+    }
+  }, [baselineRef, blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, language, mutationQueueRef])
+
+  const exportDocument = useCallback(async ({ format, pageIndices }: PdfExportOptions) => {
+    const client = clientRef.current
+    if (!client || savingOwner.current === client) {
+      throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to export or a save is already in progress')
+    }
+    const uniquePages = [...new Set(pageIndices)].filter((index) => Number.isInteger(index) && index >= 0)
+    if (uniquePages.length === 0) {
+      throw new MuPdfClientError('invalid-page', 'At least one PDF page must be selected for export')
+    }
+    const current = () => clientRef.current === client
+    savingOwner.current = client
+    setSavingClient(client)
+    try {
+      discardFreshAnnotations()
+      blurActiveTextEditor()
+      flushBodyDrafts()
+      await mutationQueueRef.current
+      if (!current()) throw staleDocument()
+      if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+
+      const defaultName = format === 'pdf'
+        ? exportedPdfName(filePath)
+        : exportedImageName(filePath, uniquePages)
+      const chosen = await desktopApi.files.selectSaveFile(defaultName)
+      if (!current()) throw staleDocument()
+      const targetPath = chosen?.path ?? null
+      if (!targetPath) throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
+
+      let outputBytes: Uint8Array
+      if (format === 'pdf') {
+        const extracted = await client.extractPages(uniquePages)
+        if (!current()) throw staleDocument()
+        outputBytes = new Uint8Array(extracted.data)
+      } else if (uniquePages.length === 1) {
+        const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, { priority: 'low' })
+        if (!current()) throw staleDocument()
+        outputBytes = new Uint8Array(rendered.png)
+      } else {
+        const zip = new JSZip()
+        for (const pageIndex of uniquePages) {
+          const rendered = await client.render(pageIndex, EXPORT_PNG_TARGET_WIDTH, 0, { priority: 'low' })
+          if (!current()) throw staleDocument()
+          zip.file(`page-${pageIndex + 1}.png`, new Uint8Array(rendered.png))
+        }
+        outputBytes = await zip.generateAsync({ type: 'uint8array' })
+      }
+      if (!current()) throw staleDocument()
+      await desktopApi.documents.saveBinary(targetPath, outputBytes)
+      if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
+        releaseDocumentGrant(targetPath)
+      }
+    } catch (cause) {
+      if (current() && !(cause instanceof MuPdfClientError && ['export-cancelled', 'save-cancelled'].includes(cause.code))) {
+        window.alert(errorMessage(cause))
+      }
+      throw cause
+    } finally {
+      if (savingOwner.current === client) {
+        savingOwner.current = null
+        setSavingClient(null)
+      }
+    }
+  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, language, mutationQueueRef])
+
+  return {
+    saving: savingClient !== null && savingClient === clientRef.current,
+    saveInlineText,
+    saveAsDocument,
+    exportDocument,
+  }
 }

@@ -88,6 +88,7 @@ export interface PdfOpenResult {
 
 export interface PdfMutationResult {
   annotations: PdfAnnotationRecord[]
+  pages?: PdfPageInfo[]
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
@@ -207,6 +208,55 @@ export type PdfWorkerRequest =
       documentId: string
       pageIndex: number
       rect: PdfNormalizedRect
+    }
+  | {
+      type: 'replacePageImage'
+      requestId: string
+      documentId: string
+      pageIndex: number
+      rect: PdfNormalizedRect
+      annotation: PdfImageAnnotationRecord
+      imageData: ArrayBuffer
+    }
+  | {
+      type: 'rotatePages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
+      delta: 90 | 180 | 270
+    }
+  | {
+      type: 'insertBlankPage'
+      requestId: string
+      documentId: string
+      index: number
+      width?: number
+      height?: number
+    }
+  | {
+      type: 'deletePages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
+    }
+  | {
+      type: 'reorderPages'
+      requestId: string
+      documentId: string
+      order: number[]
+    }
+  | {
+      type: 'mergePdf'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+      insertAt?: number
+    }
+  | {
+      type: 'extractPages'
+      requestId: string
+      documentId: string
+      pageIndices: number[]
     }
   | {
       type: 'undo' | 'redo' | 'save' | 'close'
@@ -332,15 +382,22 @@ function annotation(value: unknown): boolean {
     && (value.font.style === 'normal' || value.font.style === 'italic' || value.font.style === 'oblique')
 }
 
+function validPageInfo(page: unknown): boolean {
+  return record(page)
+    && Number.isInteger(page.index)
+    && Number.isFinite(page.width)
+    && Number.isFinite(page.height)
+}
+
 export function isPdfMutationResult(value: unknown): value is PdfMutationResult {
   return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
     && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
+    && (value.pages === undefined || (Array.isArray(value.pages) && value.pages.every(validPageInfo)))
 }
 
 function openResult(value: unknown): boolean {
   return record(value) && ['encrypted', 'hasSignatures', 'canAnnotate', 'needsPassword'].every((key) => typeof value[key] === 'boolean')
-    && Array.isArray(value.pages) && value.pages.every((page: unknown) => record(page)
-      && Number.isInteger(page.index) && Number.isFinite(page.width) && Number.isFinite(page.height))
+    && Array.isArray(value.pages) && value.pages.every(validPageInfo)
     && isPdfMutationResult(value)
 }
 
@@ -356,7 +413,9 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'authenticate': return record(value) && (value.authenticated === false || (value.authenticated === true && openResult(value.document)))
     case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
       && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
-    case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+    case 'save':
+    case 'extractPages':
+      return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>
