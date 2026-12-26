@@ -234,11 +234,13 @@ async function testStopVsFailureRacePersistsPartialOutput(): Promise<void> {
         throw new Error('stream aborted on backend')
       },
       isStopLatched: () => stopLatch.isLatched(runId) || useAgentStore.getState().isStopping,
+      isCancelAlreadyFinished: () => stopLatch.isAlreadyFinished(runId),
       awaitPendingCancel: async () => {
         if (cancelMode === 'rejects') {
           throw new Error('cancel IPC failed')
         }
         // Simulates agents_cancel returning { alreadyFinished: true }
+        stopLatch.markAlreadyFinished(runId)
       },
       flushPendingStreamDeltas: () => {},
       completeAssistantStream: store.completeAssistantStream,
@@ -275,6 +277,75 @@ async function testStopVsFailureRacePersistsPartialOutput(): Promise<void> {
     assert.equal(state.taskStatusTone, 'stopped')
     assert.equal(state.taskStatusRetryable, false)
   }
+}
+
+async function testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const stopLatch = createStopIntentLatch()
+  const agentId = 'writer'
+  const runId = 'run-already-finished-success'
+  store.addMessage(agentId, {
+    id: 'user-already-finished',
+    role: 'user',
+    content: 'Finish before cancel',
+    timestamp: 3_500,
+  })
+  store.setIsRunning(true)
+  store.setActiveRunId(runId)
+  store.setTaskStatus(t('agentUi.processing'), 'running')
+
+  const persistedSnapshots: ConversationMessage[][] = []
+  const history = [...(useAgentStore.getState().messages[agentId] || [])]
+
+  const outcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId: 'conv-already-finished',
+    runId,
+    history,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => {
+      // User clicks Stop, cancel returns { alreadyFinished: true }, and chat resolves.
+      stopLatch.latch(runId)
+      store.setIsStopping(true)
+      stopLatch.markAlreadyFinished(runId)
+      return {
+        response: 'Completed right before stop',
+        toolCalls: [],
+      }
+    },
+    isStopLatched: () => stopLatch.isLatched(runId) || useAgentStore.getState().isStopping,
+    isCancelAlreadyFinished: () => stopLatch.isAlreadyFinished(runId),
+    awaitPendingCancel: async () => {},
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: store.completeAssistantStream,
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async (_cid, msgs) => {
+      persistedSnapshots.push(persistedMessages(msgs))
+    },
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+
+  stopLatch.clear(runId)
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+  store.setIsStopping(false)
+
+  assert.equal(outcome.kind, 'succeeded', 'alreadyFinished cancel with resolved chat must commit the completed turn')
+  const messages = useAgentStore.getState().messages[agentId] || []
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].content, 'Completed right before stop')
+  assert.equal(persistedSnapshots.length, 1)
+  assert.deepEqual(
+    persistedSnapshots[0].map((m) => [m.role, m.content]),
+    [
+      ['user', 'Finish before cancel'],
+      ['assistant', 'Completed right before stop'],
+    ],
+  )
+  assert.equal(useAgentStore.getState().taskStatusTone, 'success')
 }
 
 async function testTaskStatusToneRendering(): Promise<void> {
@@ -429,6 +500,7 @@ async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
   await testStopVsFailureRacePersistsPartialOutput()
+  await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()
   testColonAgentIdStreamKeyParsingAndConcurrentBubbles()
   console.log('PASS agent turn settlement & stream key parsing tests')

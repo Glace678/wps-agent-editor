@@ -29,6 +29,8 @@ export type TurnSettlementOutcome =
 export interface StopIntentLatch {
   latch: (runId: string) => void
   isLatched: (runId: string) => boolean
+  markAlreadyFinished: (runId: string) => void
+  isAlreadyFinished: (runId: string) => boolean
   clear: (runId: string) => void
 }
 
@@ -69,6 +71,7 @@ export function parseStreamOperationKey(
 
 export function createStopIntentLatch(): StopIntentLatch {
   const latched = new Set<string>()
+  const alreadyFinished = new Set<string>()
   return {
     latch(runId: string) {
       if (runId) latched.add(runId)
@@ -76,8 +79,15 @@ export function createStopIntentLatch(): StopIntentLatch {
     isLatched(runId: string) {
       return Boolean(runId && latched.has(runId))
     },
+    markAlreadyFinished(runId: string) {
+      if (runId) alreadyFinished.add(runId)
+    },
+    isAlreadyFinished(runId: string) {
+      return Boolean(runId && alreadyFinished.has(runId))
+    },
     clear(runId: string) {
       latched.delete(runId)
+      alreadyFinished.delete(runId)
     },
   }
 }
@@ -129,6 +139,7 @@ export interface SingleAgentTurnSettlementParams {
     cacheUsage?: ChatMessage['cacheUsage']
   }>
   isStopLatched: () => boolean
+  isCancelAlreadyFinished?: () => boolean
   awaitPendingCancel?: () => Promise<void>
   flushPendingStreamDeltas: () => void
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
@@ -153,18 +164,16 @@ export async function settleSingleAgentTurn(
   let outcome: TurnSettlementOutcome
   try {
     const result = await params.executeChat()
-    outcome = params.isStopLatched()
-      ? { kind: 'stopped' }
-      : {
-          kind: 'succeeded',
-          toolCalls: result.toolCalls.length,
-          message: {
-            role: 'assistant',
-            content: result.response,
-            cacheUsage: result.cacheUsage,
-            timestamp: Date.now(),
-          },
-        }
+    outcome = {
+      kind: 'succeeded',
+      toolCalls: result.toolCalls.length,
+      message: {
+        role: 'assistant',
+        content: result.response,
+        cacheUsage: result.cacheUsage,
+        timestamp: Date.now(),
+      },
+    }
   } catch (err) {
     if (params.isStopLatched()) {
       outcome = { kind: 'stopped' }
@@ -185,9 +194,13 @@ export async function settleSingleAgentTurn(
     await params.awaitPendingCancel().catch(() => {})
   }
 
-  // Stop intent latched while awaiting completion or cancellation takes precedence.
+  // Stop intent takes precedence over failure, and over completion unless the
+  // backend explicitly reported `alreadyFinished` (meaning the turn completed
+  // before cancellation could take effect).
   if (params.isStopLatched()) {
-    outcome = { kind: 'stopped' }
+    if (outcome.kind !== 'succeeded' || !params.isCancelAlreadyFinished?.()) {
+      outcome = { kind: 'stopped' }
+    }
   }
 
   if (outcome.kind === 'stopped') {

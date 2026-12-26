@@ -352,6 +352,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           return result
         },
         isStopLatched: () => stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping,
+        isCancelAlreadyFinished: () => stopLatchRef.current.isAlreadyFinished(runId),
         awaitPendingCancel: async () => {
           if (pendingCancelRef.current?.runId === runId) {
             await pendingCancelRef.current.promise
@@ -502,7 +503,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       }
       // wps_06 B2: a stopped run may return partial results; missing peers
       // are settled as cancelled by the finally block.
-      if (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping) {
+      const stoppedBeforeCompletion = (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping)
+        && !stopLatchRef.current.isAlreadyFinished(runId)
+      if (stoppedBeforeCompletion) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
       } else {
         setTaskStatus(t('agentUi.collaborationCompleted', { count: results.length }), 'success')
@@ -553,7 +556,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     flushPendingStreamDeltas()
     setIsStopping(true)
     setTaskStatus(t('agentUi.processing'), 'running')
-    const cancelPromise = desktopApi.agents.cancel(targetRunId).then(() => undefined).catch((error) => {
+    const cancelPromise = desktopApi.agents.cancel(targetRunId).then((result) => {
+      if (result?.alreadyFinished) {
+        stopLatchRef.current.markAlreadyFinished(targetRunId)
+      }
+    }).catch((error) => {
       console.error('[AgentSidebar] cancel request failed:', error)
     }).finally(() => {
       if (pendingCancelRef.current?.runId === targetRunId) {
