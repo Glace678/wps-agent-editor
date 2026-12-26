@@ -14,7 +14,7 @@ use crate::{
         OutputUtf8,
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -25,8 +25,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -75,11 +74,50 @@ pub struct DebugStartResult {
 }
 
 enum DebugControl {
-    Node(Sender<NodeRequest>),
+    Node(tokio::sync::mpsc::UnboundedSender<NodeRequest>),
     Python {
         stdin: Arc<Mutex<ChildStdin>>,
         parser: Box<Mutex<PdbParser>>,
     },
+}
+
+#[derive(Default)]
+struct ChildExitState {
+    exited: bool,
+    stopped: bool,
+    wait_error: Option<String>,
+}
+
+#[derive(Default)]
+struct ChildExitNotifier {
+    state: Mutex<ChildExitState>,
+    condvar: Condvar,
+}
+
+impl ChildExitNotifier {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn notify_exited(&self) {
+        let mut state = self.state.lock();
+        state.exited = true;
+        self.condvar.notify_all();
+    }
+
+    fn notify_stopped(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.condvar.notify_all();
+    }
+
+    fn notify_error(&self, error: String) {
+        let mut state = self.state.lock();
+        if state.wait_error.is_none() {
+            state.wait_error = Some(error);
+        }
+        self.condvar.notify_all();
+    }
 }
 
 struct DebugChild {
@@ -106,6 +144,7 @@ struct DebugSession {
     _temp_dir: Option<TempDir>,
     events: Channel<Value>,
     child: Mutex<DebugChild>,
+    child_exit: Arc<ChildExitNotifier>,
     pid: u32,
     control: DebugControl,
     /// Monotonic stop latch: once `true`, never reset back to `false`.
@@ -279,7 +318,10 @@ fn try_reap_child(session: &DebugSession) -> std::io::Result<Option<Option<i32>>
             guard.exited = true;
             guard.exit_code = status.code();
             session.stopping.store(true, Ordering::SeqCst);
-            Ok(Some(guard.exit_code))
+            let exit_code = guard.exit_code;
+            drop(guard);
+            session.child_exit.notify_exited();
+            Ok(Some(exit_code))
         }
         None => Ok(None),
     }
@@ -296,7 +338,10 @@ fn terminate_child(session: &DebugSession) -> Option<i32> {
         Ok(Some(status)) => {
             guard.exited = true;
             guard.exit_code = status.code();
-            return guard.exit_code;
+            let exit_code = guard.exit_code;
+            drop(guard);
+            session.child_exit.notify_exited();
+            return exit_code;
         }
         Ok(None) => {}
         Err(error) => {
@@ -321,7 +366,13 @@ fn terminate_child(session: &DebugSession) -> Option<i32> {
         guard.exited = true;
         guard.exit_code = status.code();
     }
-    guard.exit_code
+    let exited = guard.exited;
+    let exit_code = guard.exit_code;
+    drop(guard);
+    if exited {
+        session.child_exit.notify_exited();
+    }
+    exit_code
 }
 
 fn stop_session(session: &DebugSession) {
@@ -338,6 +389,7 @@ fn stop_session(session: &DebugSession) {
         }
     }
     let code = terminate_child(session);
+    session.child_exit.notify_stopped();
     emit_exit_once(session, code);
 }
 

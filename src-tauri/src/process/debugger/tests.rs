@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::Receiver;
 
 #[test]
 fn inspector_stderr_reads_only_its_remaining_budget_and_one_probe() {
@@ -153,7 +154,7 @@ fn spawn_test_child() -> Child {
 fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
     let child = spawn_test_child();
     let pid = child.id();
-    let (sender, _receiver) = mpsc::channel();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     Arc::new(DebugSession {
         id: id.to_owned(),
         window_label: window_label.to_owned(),
@@ -162,6 +163,7 @@ fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
         _temp_dir: None,
         events: Channel::new(|_| Ok(())),
         child: Mutex::new(DebugChild::new(child)),
+        child_exit: Arc::new(ChildExitNotifier::new()),
         pid,
         control: DebugControl::Node(sender),
         stopping: AtomicBool::new(false),
@@ -276,6 +278,7 @@ fn test_session_with_channel(
         _temp_dir: None,
         events,
         child: Mutex::new(DebugChild::new(child)),
+        child_exit: Arc::new(ChildExitNotifier::new()),
         pid,
         control,
         stopping: AtomicBool::new(false),
@@ -381,7 +384,7 @@ fn startup_emits_started_before_buffered_python_and_node_output() {
     //    must be buffered and flushed strictly after `started`, before stdout.
     let (node_channel, node_events) = capturing_channel();
     let node_child = spawn_exiting_child();
-    let (node_tx, _node_rx) = mpsc::channel();
+    let (node_tx, _node_rx) = tokio::sync::mpsc::unbounded_channel();
     let node_session = test_session_with_channel(
         "test-start-node",
         "node-order",
@@ -448,7 +451,7 @@ fn startup_emits_started_before_buffered_python_and_node_output() {
 fn exit_waits_for_readers_to_drain_final_output_before_eof() {
     let (channel, events) = capturing_channel();
     let child = spawn_exiting_child();
-    let (tx, _rx) = mpsc::channel();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let session = test_session_with_channel(
         "test-exit-drain",
         "drain-session",
@@ -514,7 +517,7 @@ fn rapid_chunks_coalesce_in_output_reader_and_node_stderr_reader() {
         "coalesce-out",
         spawn_exiting_child(),
         out_channel,
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(tokio::sync::mpsc::unbounded_channel().0),
     );
     let out_reader = ChunkedReader {
         chunks: chunks.clone().into(),
@@ -585,7 +588,7 @@ fn readers_exit_immediately_after_channel_send_error_while_pipe_stays_open() {
         "send-err-out",
         spawn_exiting_child(),
         channel,
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(tokio::sync::mpsc::unbounded_channel().0),
     );
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let pipe = OpenPipeReader {
@@ -678,7 +681,7 @@ fn emit_event_and_emit_raw_stringify_unsafe_ints_only() {
         "ints-session",
         spawn_exiting_child(),
         channel.clone(),
-        DebugControl::Node(mpsc::channel().0),
+        DebugControl::Node(tokio::sync::mpsc::unbounded_channel().0),
     );
 
     let payload = json!({
@@ -710,4 +713,331 @@ fn emit_event_and_emit_raw_stringify_unsafe_ints_only() {
         );
         assert_eq!(item["nested"]["smallNeg"], json!(-7));
     }
+}
+
+#[test]
+fn child_monitor_wakes_immediately_on_explicit_stop() {
+    let (channel, events) = capturing_channel();
+    let child = spawn_test_child();
+    let session = test_session_with_channel(
+        "test-monitor-stop",
+        "monitor-stop",
+        child,
+        channel,
+        DebugControl::Node(tokio::sync::mpsc::unbounded_channel().0),
+    );
+    let monitor =
+        spawn_child_monitor_with_max_age(session.clone(), Vec::new(), Duration::from_secs(60))
+            .unwrap();
+
+    // Child sleeps 5s; monitor must stay parked until stop_session runs.
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!monitor.is_finished());
+
+    let started = Instant::now();
+    stop_session(&session);
+    monitor.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "child monitor took too long to exit after stop: {:?}",
+        started.elapsed()
+    );
+    let recorded = events.lock();
+    assert!(
+        recorded.iter().any(|event| event["event"] == "exit"),
+        "expected exit event after stop: {recorded:?}"
+    );
+}
+
+#[test]
+fn child_monitor_expires_session_at_max_age() {
+    let (channel, events) = capturing_channel();
+    let child = spawn_test_child();
+    let session = test_session_with_channel(
+        "test-monitor-expiry",
+        "monitor-expiry",
+        child,
+        channel,
+        DebugControl::Node(tokio::sync::mpsc::unbounded_channel().0),
+    );
+    let started = Instant::now();
+    let monitor =
+        spawn_child_monitor_with_max_age(session.clone(), Vec::new(), Duration::from_millis(60))
+            .unwrap();
+    monitor.join().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(1000),
+        "expected session expiry near 60ms, observed {elapsed:?}"
+    );
+    let recorded = events.lock();
+    assert!(
+        recorded.iter().any(|event| {
+            event["event"] == "error" && event["messageKey"] == "debugger.sessionExpired"
+        }),
+        "expected debugger.sessionExpired error event: {recorded:?}"
+    );
+    assert_eq!(recorded.last().unwrap()["event"], "exit");
+}
+
+#[test]
+fn node_inspector_handles_paused_commands_evaluate_and_stop() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/session");
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+
+        let read_method = |ws: &mut WebSocket<TcpStream>| -> Value {
+            loop {
+                match ws.read().unwrap() {
+                    Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    Message::Ping(data) => {
+                        let _ = ws.send(Message::Pong(data));
+                    }
+                    other => panic!("unexpected ws message: {other:?}"),
+                }
+            }
+        };
+
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.enable");
+        assert_eq!(read_method(&mut ws)["method"], "Runtime.enable");
+        assert_eq!(
+            read_method(&mut ws)["method"],
+            "Runtime.runIfWaitingForDebugger"
+        );
+
+        // 1. Startup pause is auto-resumed by the inspector loop.
+        ws.send(Message::Text(
+            json!({
+                "method": "Debugger.paused",
+                "params": {
+                    "reason": "Break on start",
+                    "callFrames": [{
+                        "callFrameId": "startup-frame",
+                        "functionName": "",
+                        "url": "file:///tmp/sample.js",
+                        "location": { "lineNumber": 0, "columnNumber": 0 }
+                    }]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.resume");
+
+        // 2. Breakpoint pause emits `paused` and parks idle until commands arrive.
+        ws.send(Message::Text(
+            json!({
+                "method": "Debugger.paused",
+                "params": {
+                    "reason": "breakpoint",
+                    "callFrames": [{
+                        "callFrameId": "frame-1",
+                        "functionName": "main",
+                        "url": "file:///tmp/sample.js",
+                        "location": { "lineNumber": 2, "columnNumber": 0 }
+                    }]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
+
+        // Expect Evaluate on call frame while paused.
+        let eval_req = read_method(&mut ws);
+        assert_eq!(eval_req["method"], "Debugger.evaluateOnCallFrame");
+        assert_eq!(eval_req["params"]["callFrameId"], "frame-1");
+        assert_eq!(eval_req["params"]["expression"], "1 + 1");
+        let eval_cmd_id = eval_req["id"].as_u64().unwrap();
+        ws.send(Message::Text(
+            json!({
+                "id": eval_cmd_id,
+                "result": { "result": { "type": "number", "value": 2 } }
+            })
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
+
+        // Expect Continue, StepOver, StepInto, StepOut in order.
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.resume");
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.stepOver");
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.stepInto");
+        assert_eq!(read_method(&mut ws)["method"], "Debugger.stepOut");
+
+        // Expect close frame on Stop.
+        loop {
+            match ws.read() {
+                Ok(Message::Close(_)) | Err(WebSocketError::ConnectionClosed) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let socket = connect_inspector(&ws_url).unwrap();
+    let (channel, events) = capturing_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = test_session_with_channel(
+        "test-node-cmd",
+        "node-cmd",
+        spawn_test_child(),
+        channel,
+        DebugControl::Node(tx.clone()),
+    );
+    let loop_handle = spawn_node_loop_with_max_age(
+        session.clone(),
+        socket,
+        rx,
+        Vec::new(),
+        Vec::new(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+
+    // Wait for the `paused` event to be emitted.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if events.lock().iter().any(|e| e["event"] == "paused") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(events.lock().iter().any(|e| e["event"] == "paused"));
+
+    // Send Evaluate while paused and verify result arrives promptly.
+    tx.send(NodeRequest::Evaluate {
+        expression: "1 + 1".into(),
+        id: "eval-1".into(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if events
+            .lock()
+            .iter()
+            .any(|e| e["event"] == "eval-result" && e["id"] == "eval-1" && e["result"] == "2")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(events
+        .lock()
+        .iter()
+        .any(|e| e["event"] == "eval-result" && e["id"] == "eval-1" && e["result"] == "2"));
+
+    // Send stepping commands and then Stop.
+    tx.send(NodeRequest::Command(DebugCommand::Continue))
+        .unwrap();
+    tx.send(NodeRequest::Command(DebugCommand::StepOver))
+        .unwrap();
+    tx.send(NodeRequest::Command(DebugCommand::StepInto))
+        .unwrap();
+    tx.send(NodeRequest::Command(DebugCommand::StepOut))
+        .unwrap();
+    tx.send(NodeRequest::Stop).unwrap();
+
+    loop_handle.join().unwrap();
+    server.join().unwrap();
+    stop_session(&session);
+}
+
+#[test]
+fn node_inspector_handles_child_exit_and_max_age_expiry() {
+    // 1. Child exits while inspector socket stays open and idle.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/exit");
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ws = tungstenite::accept(stream).unwrap();
+        let _ = hold_rx.recv();
+    });
+
+    let socket = connect_inspector(&ws_url).unwrap();
+    let (channel, events) = capturing_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = test_session_with_channel(
+        "test-node-exit",
+        "node-exit",
+        spawn_exiting_child(),
+        channel,
+        DebugControl::Node(tx),
+    );
+    let loop_handle = spawn_node_loop_with_max_age(
+        session.clone(),
+        socket,
+        rx,
+        Vec::new(),
+        Vec::new(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    loop_handle.join().unwrap();
+    let _ = hold_tx.send(());
+    server.join().unwrap();
+    assert!(
+        events.lock().iter().any(|e| e["event"] == "exit"),
+        "expected exit event on child exit: {:?}",
+        events.lock()
+    );
+
+    // 2. MAX_SESSION_AGE expiry while child is alive and socket is idle.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/expire");
+    let (hold_tx2, hold_rx2) = mpsc::channel::<()>();
+    let server2 = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ws = tungstenite::accept(stream).unwrap();
+        let _ = hold_rx2.recv();
+    });
+
+    let socket2 = connect_inspector(&ws_url).unwrap();
+    let (channel2, events2) = capturing_channel();
+    let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
+    let session2 = test_session_with_channel(
+        "test-node-expire",
+        "node-expire",
+        spawn_test_child(),
+        channel2,
+        DebugControl::Node(tx2),
+    );
+    let started = Instant::now();
+    let loop_handle2 = spawn_node_loop_with_max_age(
+        session2.clone(),
+        socket2,
+        rx2,
+        Vec::new(),
+        Vec::new(),
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    loop_handle2.join().unwrap();
+    let elapsed = started.elapsed();
+    let _ = hold_tx2.send(());
+    server2.join().unwrap();
+
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(1000),
+        "expected node session expiry near 60ms, observed {elapsed:?}"
+    );
+    let recorded2 = events2.lock();
+    assert!(
+        recorded2
+            .iter()
+            .any(|e| e["event"] == "error" && e["messageKey"] == "debugger.sessionExpired"),
+        "expected debugger.sessionExpired event: {recorded2:?}"
+    );
+    assert_eq!(recorded2.last().unwrap()["event"], "exit");
 }

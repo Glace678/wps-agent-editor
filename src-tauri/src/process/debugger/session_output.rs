@@ -207,33 +207,199 @@ pub(super) fn spawn_output_reader(
     }
 }
 
+#[cfg(unix)]
+fn wait_for_child_exit_blocking(pid: u32) -> std::io::Result<()> {
+    let id = pid as libc::id_t;
+    loop {
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut siginfo as *mut libc::siginfo_t,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // ECHILD means the child was already reaped (e.g. by terminate_child).
+            Some(libc::ECHILD) => return Ok(()),
+            _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn duplicate_child_handle(
+    child: &Child,
+) -> std::io::Result<windows_sys::Win32::Foundation::HANDLE> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut dup: HANDLE = 0;
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(
+            process,
+            child.as_raw_handle() as HANDLE,
+            process,
+            &mut dup,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(dup)
+}
+
+#[cfg(windows)]
+fn wait_for_child_handle_blocking(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+    let result = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let outcome = if result == WAIT_FAILED {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    unsafe { CloseHandle(handle) };
+    outcome
+}
+
+/// Spawn a dedicated OS-blocking waiter that signals `on_exit` once the debug
+/// child terminates without reaping it (preserving PID-reuse safety).
+pub(super) fn spawn_child_exit_waiter(
+    session: Arc<DebugSession>,
+    on_exit: impl FnOnce(std::io::Result<()>) + Send + 'static,
+) -> std::io::Result<()> {
+    let session_id = session.id.clone();
+    #[cfg(unix)]
+    {
+        let pid = session.pid;
+        std::thread::Builder::new()
+            .name(format!("debug-child-wait-{session_id}"))
+            .spawn(move || {
+                let result = wait_for_child_exit_blocking(pid);
+                on_exit(result);
+            })?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let dup_handle = {
+            let guard = session.child.lock();
+            if guard.exited {
+                drop(guard);
+                on_exit(Ok(()));
+                return Ok(());
+            }
+            duplicate_child_handle(&guard.child)?
+        };
+        std::thread::Builder::new()
+            .name(format!("debug-child-wait-{session_id}"))
+            .spawn(move || {
+                let result = wait_for_child_handle_blocking(dup_handle);
+                on_exit(result);
+            })?;
+        Ok(())
+    }
+}
+
 pub(super) fn spawn_child_monitor(
     session: Arc<DebugSession>,
     readers: Vec<JoinHandle<()>>,
+) -> Option<JoinHandle<()>> {
+    spawn_child_monitor_with_max_age(session, readers, MAX_SESSION_AGE)
+}
+
+pub(super) fn spawn_child_monitor_with_max_age(
+    session: Arc<DebugSession>,
+    readers: Vec<JoinHandle<()>>,
+    max_age: Duration,
 ) -> Option<JoinHandle<()>> {
     let session_id = session.id.clone();
     // wps_10 D1: monitor spawn failures must not be swallowed.
     match std::thread::Builder::new()
         .name(format!("debug-monitor-{session_id}"))
-        .spawn(move || loop {
-            match try_reap_child(&session) {
-                Ok(Some(code)) => {
+        .spawn(move || {
+            let deadline = session.started + max_age;
+            let notifier = session.child_exit.clone();
+            let waiter_notifier = notifier.clone();
+            if let Err(error) = spawn_child_exit_waiter(session.clone(), move |result| match result
+            {
+                Ok(()) => waiter_notifier.notify_exited(),
+                Err(wait_error) => waiter_notifier.notify_error(wait_error.to_string()),
+            }) {
+                log::error!(
+                    "failed to start debug child exit waiter for session {}: {error}",
+                    session.id
+                );
+                emit_event(
+                    &session,
+                    json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
+                );
+                remove_session(&session);
+                return;
+            }
+
+            loop {
+                match try_reap_child(&session) {
+                    Ok(Some(code)) => {
+                        join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                        emit_exit_once(&session, code);
+                        remove_session(&session);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        // wps_10 D1: keep the OS error in the backend log.
+                        log::warn!(
+                            "debug child try_wait failed for session {}: {error}",
+                            session.id
+                        );
+                        // wps_10 D2: raw error text no longer crosses into the UI;
+                        // it resolves a stable messageKey client-side.
+                        emit_event(
+                            &session,
+                            json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
+                        );
+                        remove_session(&session);
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    emit_event(
+                        &session,
+                        json!({ "event": "error", "messageKey": "debugger.sessionExpired" }),
+                    );
+                    let code = if !session.stopping.swap(true, Ordering::SeqCst) {
+                        terminate_child(&session)
+                    } else {
+                        try_reap_child(&session).ok().flatten().flatten()
+                    };
                     join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
                     emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
                 }
-                Ok(None) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(error) => {
-                    // wps_10 D1: keep the OS error in the backend log.
+                let mut state = notifier.state.lock();
+                if let Some(wait_error) = state.wait_error.take() {
+                    drop(state);
                     log::warn!(
-                        "debug child try_wait failed for session {}: {error}",
+                        "debug child exit wait failed for session {}: {wait_error}",
                         session.id
                     );
-                    // wps_10 D2: raw error text no longer crosses into the UI;
-                    // it resolves a stable messageKey client-side.
                     emit_event(
                         &session,
                         json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
@@ -241,21 +407,14 @@ pub(super) fn spawn_child_monitor(
                     remove_session(&session);
                     return;
                 }
-            }
-            if session.started.elapsed() >= MAX_SESSION_AGE {
-                emit_event(
-                    &session,
-                    json!({ "event": "error", "messageKey": "debugger.sessionExpired" }),
-                );
-                let code = if !session.stopping.swap(true, Ordering::SeqCst) {
-                    terminate_child(&session)
+                if !state.exited && !state.stopped {
+                    notifier.condvar.wait_until(&mut state, deadline);
                 } else {
-                    try_reap_child(&session).ok().flatten().flatten()
-                };
-                join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
-                emit_exit_once(&session, code);
-                remove_session(&session);
-                return;
+                    // Clear latches before looping so if the child is still
+                    // finalizing we wait on the next event rather than spinning.
+                    state.exited = false;
+                    state.stopped = false;
+                }
             }
         }) {
         Ok(handle) => Some(handle),
