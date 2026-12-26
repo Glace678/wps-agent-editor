@@ -104,6 +104,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-terminal-resize-scheduling.mjs',
   'test-use-popover-scroll-focus.mjs',
+  'test-window-events-lifecycle.ts',
   'test-word-agent-ops.ts',
   'test-word-dom-observers.mjs',
   'test-word-font-size-input.ts',

@@ -1,4 +1,5 @@
 import { getCacheIdleTtlMs } from './memory-tier'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from './window-events'
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
@@ -86,16 +87,15 @@ export function installCacheVisibilityLifecycle(
     }
   }
 
-  const onVisibilityChange = () => {
-    if (typeof document === 'undefined') return
-    if (document.visibilityState === 'hidden') {
-      cancelHiddenTimer()
+  const onVisibilityOrOcclusionChange = () => {
+    if (isWindowEffectivelyHidden()) {
+      if (hiddenTimer !== null) return
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
       } else {
         hiddenTimer = setTimeout(() => {
           hiddenTimer = null
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          if (isWindowEffectivelyHidden()) {
             clearAllRegisteredCaches()
           }
         }, hiddenEvictDelayMs)
@@ -109,8 +109,11 @@ export function installCacheVisibilityLifecycle(
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onVisibilityChange)
+    document.addEventListener('visibilitychange', onVisibilityOrOcclusionChange)
   }
+  const unsubscribeOccluded = subscribeWindowOccluded(() => {
+    onVisibilityOrOcclusionChange()
+  })
 
   const sweepTimer = setInterval(() => {
     const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
@@ -123,8 +126,9 @@ export function installCacheVisibilityLifecycle(
   return () => {
     cancelHiddenTimer()
     clearInterval(sweepTimer)
+    unsubscribeOccluded()
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-      document.removeEventListener('visibilitychange', onVisibilityChange)
+      document.removeEventListener('visibilitychange', onVisibilityOrOcclusionChange)
     }
   }
 }

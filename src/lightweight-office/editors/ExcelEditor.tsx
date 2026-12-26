@@ -28,6 +28,7 @@ import { attachExcelToolbarPopupBoundary } from '../utils/excel-toolbar-popup-bo
 import { useExcelToolbarColors } from './use-excel-toolbar-colors'
 import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
+import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
 
 configureFortuneRendering()
@@ -545,9 +546,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       mql.addEventListener('change', updateDprAndRedraw)
     }
 
+    const unsubscribeScale = subscribeWindowScaleFactor(() => {
+      updateDprAndRedraw()
+    })
+
     attach()
     return () => {
       disposed = true
+      unsubscribeScale()
       mql?.removeEventListener('change', updateDprAndRedraw)
     }
   }, [])
