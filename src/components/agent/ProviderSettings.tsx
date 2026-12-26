@@ -531,9 +531,10 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           <div
             role="separator"
             aria-orientation="vertical"
+            tabIndex={0}
             data-testid="provider-list-resizer"
             onPointerDown={startListResize}
-            className="group flex w-1.5 shrink-0 cursor-col-resize touch-none items-stretch justify-center outline-none"
+            className="group flex w-1.5 shrink-0 cursor-col-resize touch-none items-stretch justify-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <div className="w-0.5 bg-border transition-colors group-hover:bg-primary/40 group-active:bg-primary/60 group-data-[resizing=true]:bg-primary/60" />
           </div>

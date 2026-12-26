@@ -10,18 +10,48 @@
         margin: 0;
         background-color: hsl(0 0% 100%);
         color: hsl(220 13% 18%);
+        color-scheme: light;
+      }
+      html.dark, html.dark body {
+        background-color: hsl(220 13% 12%);
+        color: hsl(220 14% 90%);
+        color-scheme: dark;
       }
       @media (prefers-color-scheme: dark) {
         html:not(.light) {
           background-color: hsl(220 13% 12%);
           color: hsl(220 14% 90%);
+          color-scheme: dark;
         }
         html:not(.light) body {
           background-color: hsl(220 13% 12%);
           color: hsl(220 14% 90%);
+          color-scheme: dark;
         }
       }
     </style>
+    <script>
+      (function () {
+        try {
+          var pref = null;
+          try {
+            pref = window.localStorage.getItem('app-theme');
+          } catch (_) {
+            pref = null;
+          }
+          var isDark =
+            pref === 'dark' ||
+            (pref !== 'light' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.classList.toggle('light', !isDark);
+        } catch (_) {
+          // Never block renderer startup if storage or matchMedia is restricted.
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

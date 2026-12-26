@@ -213,11 +213,17 @@ body .sd-tooltip-arrow {
 
 /* 悬浮按钮移除多余阴影，消除"两层白色阴影"感：仅保留纯色背景高亮 */
 .word-editor-panel .superdoc-toolbar .sd-toolbar-button:hover,
-.word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus,
-.word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus-visible {
+.word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus {
   box-shadow: none !important;
   text-shadow: none !important;
   outline: none !important;
+}
+
+.word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus-visible {
+  box-shadow: none !important;
+  text-shadow: none !important;
+  outline: 2px solid #0f6cbd !important;
+  outline-offset: 1px !important;
 }
 
 /* 按钮组分隔线间距收紧 */
@@ -1881,9 +1887,13 @@ body .link-input-ctn .go-to-anchor a:hover {
   border-color: #60a5fa !important;
 }
 
-.dark .word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus,
-.dark .word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus-visible {
+.dark .word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus {
   outline: none !important;
+}
+
+.dark .word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus-visible {
+  outline: 2px solid #60a5fa !important;
+  outline-offset: 1px !important;
 }
 
 /* 分割按钮样式 */
@@ -2217,5 +2227,47 @@ body .link-input-ctn .go-to-anchor a:hover {
 
   .word-editor-panel .superdoc-page * {
     visibility: visible !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button {
+    border: 1px solid ButtonText !important;
+    color: ButtonText !important;
+  }
+
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button.sd-active,
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button.sd-selected,
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button[data-active='true'],
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button[aria-expanded='true'] {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+    color: HighlightText !important;
+    border-color: Highlight !important;
+  }
+
+  .word-editor-panel .superdoc-toolbar .sd-font-combobox,
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-item-ctn:has(.button-text-input--font-size) .sd-toolbar-split-field {
+    border: 1px solid ButtonText !important;
+    color: CanvasText !important;
+  }
+
+  .word-table-picker__cell {
+    border: 1px solid CanvasText !important;
+  }
+
+  .word-table-picker__cell[data-selected='true'] {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+    border-color: Highlight !important;
+  }
+
+  .word-editor-panel .superdoc-toolbar .sd-toolbar-button:focus-visible,
+  .sd-button-icon:focus-visible,
+  .toolbar-dropdown-option:focus-visible,
+  .toolbar-table-actions__item:focus-visible,
+  .word-table-picker__cell:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
   }
 }

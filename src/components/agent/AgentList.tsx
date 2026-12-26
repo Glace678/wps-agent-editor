@@ -68,7 +68,7 @@ export function AgentList({
           <button
             type="button"
             className={cn(
-              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none',
+              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring',
               isOpen
                 ? 'border-primary/40 bg-accent/60 shadow-xs'
                 : 'border-border/60 bg-card/80 hover:border-border hover:bg-accent/40',
@@ -168,7 +168,7 @@ export function AgentList({
                     role="option"
                     aria-selected={isActive}
                     className={cn(
-                      'group flex w-full items-start gap-2 rounded-lg p-2 text-left transition-all outline-none',
+                      'group flex w-full items-start gap-2 rounded-lg p-2 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
                       isActive
                         ? 'bg-accent/80 text-foreground'
                         : 'text-muted-foreground hover:bg-accent/40 hover:text-foreground',
