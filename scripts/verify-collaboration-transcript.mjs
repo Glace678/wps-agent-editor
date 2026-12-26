@@ -484,6 +484,55 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'scoped error event settles only the failed peer and keeps sibling typing and streaming intact',
+    events: [
+      { type: 'run-start', runId: 'p2', content: '并行分析' },
+      { type: 'task-created', runId: 'p2', agentId: 'root', agentName: '主管' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:root:inv3:0', agentId: 'root', agentName: '主管' },
+      { type: 'agent-stream', runId: 'p2', operationId: 'stream:root:inv3:0', agentId: 'root', agentName: '主管', content: '主管正在输出' },
+      { type: 'error', runId: 'p2', agentId: 'a', agentName: '阿A', error: 'peer A timeout' },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typingAgents = items.filter((i) => i.kind === 'typing').map((i) => i.agent.agentId)
+      const rootBubbles = speechOf(items, 'root')
+      const errorLine = items.find((i) => i.kind === 'system' && i.messageKey === 'error')
+      return [
+        [!typingAgents.includes('a'), 'failed peer A typing indicator is cleared'],
+        [typingAgents.includes('b'), 'healthy sibling B typing indicator remains active'],
+        [rootBubbles.length === 1 && rootBubbles[0].streaming === true, 'healthy sibling root streaming bubble remains streaming'],
+        [errorLine !== undefined && errorLine.tone === 'error' && errorLine.params.error === 'peer A timeout', 'scoped error line surfaces peer failure message'],
+      ]
+    },
+  },
+
+  {
+    name: 'run-level error without agentId settles all typing indicators and streaming bubbles',
+    events: [
+      { type: 'run-start', runId: 'p3', content: '并行分析' },
+      { type: 'agent-start', runId: 'p3', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p3', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-stream', runId: 'p3', operationId: 'stream:b:inv2:0', agentId: 'b', agentName: '阿B', content: '阿B半句' },
+      { type: 'error', runId: 'p3', error: 'fatal run error' },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typing = items.filter((i) => i.kind === 'typing')
+      const bBubbles = speechOf(items, 'b')
+      const errorLine = items.find((i) => i.kind === 'system' && i.messageKey === 'error')
+      return [
+        [typing.length === 0, 'all typing indicators are cleared on run-level error'],
+        [bBubbles.length === 1 && bBubbles[0].streaming === false, 'all streaming bubbles are finalized on run-level error'],
+        [errorLine !== undefined && errorLine.params.error === 'fatal run error', 'run-level error line is emitted'],
+      ]
+    },
+  },
 ]
 
 let failures = 0

@@ -44,6 +44,10 @@ pub async fn run_multi_agent_task(
             "Multi-agent tasks require at least two distinct enabled Agents",
         ));
     }
+    let is_directed = collaboration_is_directed(request.mode);
+    if !is_directed {
+        validate_parallel_roster(&selected)?;
+    }
     let root_id = request
         .root_agent_id
         .as_deref()
@@ -56,7 +60,7 @@ pub async fn run_multi_agent_task(
         .cloned()
         .ok_or_else(|| AppError::invalid("rootAgentId must identify a selected Agent"))?;
 
-    if collaboration_is_directed(request.mode) {
+    if is_directed {
         return run_directed_agent_task(context, task, selected, root).await;
     }
 
@@ -69,16 +73,16 @@ pub async fn run_multi_agent_task(
     created.content = Some(task.clone());
     runtime.emit_event(window, &created)?;
 
-    let mut futures = FuturesUnordered::new();
-    for (index, agent) in selected.iter().cloned().enumerate() {
-        let mut assigned = AgentCollaborationEvent::new(run_id, "task-assigned").for_agent(&agent);
-        assigned.content = Some(task.clone());
-        runtime.emit_event(window, &assigned)?;
-        let prompt = format!(
-            "Work independently on this shared task from your assigned role. Return a complete contribution; use document tools only when the task requires a real edit.\n\n{task}"
-        );
-        futures.push(async move {
-            let result = run_agent_chat(
+    let outcomes = execute_parallel_peers(
+        runtime,
+        window.label(),
+        run_id,
+        &task,
+        &selected,
+        cancellation,
+        MAX_PARALLEL_CONCURRENCY,
+        |agent, prompt| async move {
+            run_agent_chat(
                 AgentExecutionContext {
                     runtime,
                     provider_store,
@@ -99,15 +103,10 @@ pub async fn run_multi_agent_task(
                     delegation: None,
                 },
             )
-            .await;
-            (index, result)
-        });
-    }
-
-    let mut outcomes = Vec::with_capacity(selected.len());
-    while let Some(outcome) = futures.next().await {
-        outcomes.push(outcome);
-    }
+            .await
+        },
+    )
+    .await;
 
     // wps_06 B2: a single peer failure no longer cancels the whole run and
     // discards finished contributions. Failures (including peers stopped by
@@ -186,8 +185,10 @@ pub async fn run_multi_agent_task(
     )
     .await;
     let (results, terminal_event) = finalize_parallel_synthesis(
+        runtime,
+        window.label(),
         run_id,
-        &root.id,
+        &root,
         results,
         failures,
         synthesis_result,
@@ -195,6 +196,94 @@ pub async fn run_multi_agent_task(
     )?;
     runtime.emit_event(window, &terminal_event)?;
     Ok(results)
+}
+
+fn validate_parallel_roster(selected: &[AgentConfig]) -> AppResult<()> {
+    if selected.len() < 2 {
+        return Err(AppError::invalid(
+            "Multi-agent tasks require at least two distinct enabled Agents",
+        ));
+    }
+    if selected.len() > MAX_PARALLEL_AGENTS {
+        return Err(AppError::invalid(format!(
+            "Parallel multi-agent tasks support at most {MAX_PARALLEL_AGENTS} Agents"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_parallel_peers<F, Fut>(
+    runtime: &AgentRuntime,
+    window_label: &str,
+    run_id: &str,
+    task: &str,
+    selected: &[AgentConfig],
+    cancellation: &CancellationToken,
+    max_concurrency: usize,
+    run_peer: F,
+) -> Vec<(usize, AppResult<AgentTaskResult>)>
+where
+    F: Fn(AgentConfig, String) -> Fut + Copy,
+    Fut: std::future::Future<Output = AppResult<AgentTaskResult>>,
+{
+    let concurrency = max_concurrency.max(1);
+    let active_peers = selected.len().min(concurrency).max(1);
+    runtime.set_stream_peer_count(run_id, active_peers);
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut futures = FuturesUnordered::new();
+    for (index, agent) in selected.iter().cloned().enumerate() {
+        let semaphore = Arc::clone(&semaphore);
+        let task = task.to_owned();
+        futures.push(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    return (index, Err(provider::cancelled_error()));
+                }
+                permit = semaphore.acquire_owned() => {
+                    match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return (index, Err(provider::cancelled_error())),
+                    }
+                }
+            };
+            let mut assigned =
+                AgentCollaborationEvent::new(run_id, "task-assigned").for_agent(&agent);
+            assigned.content = Some(task.clone());
+            if let Err(error) = runtime.emit_event_for_window(window_label, &assigned) {
+                return (index, Err(error));
+            }
+            let prompt = format!(
+                "Work independently on this shared task from your assigned role. Return a complete contribution; use document tools only when the task requires a real edit.\n\n{task}"
+            );
+            let result = run_peer(agent, prompt).await;
+            (index, result)
+        });
+    }
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    while let Some((index, result)) = futures.next().await {
+        if let Err(ref error) = result {
+            if error.code != codes::CANCELLED && !cancellation.is_cancelled() {
+                let agent = &selected[index];
+                let mut event = AgentCollaborationEvent::new(run_id, "error").for_agent(agent);
+                event.error = Some(error.message.clone());
+                if let Err(emit_error) = runtime.emit_event_for_window(window_label, &event) {
+                    log::warn!(
+                        "Failed to emit scoped peer error event for agent {} in run {run_id}: {}",
+                        agent.id,
+                        emit_error.message
+                    );
+                }
+            }
+        }
+        outcomes.push((index, result));
+    }
+
+    runtime.set_stream_peer_count(run_id, 1);
+    outcomes
 }
 
 fn collect_parallel_outcomes(
@@ -248,9 +337,12 @@ fn build_parallel_terminal_event(
     Ok(event)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_parallel_synthesis(
+    runtime: &AgentRuntime,
+    window_label: &str,
     run_id: &str,
-    root_id: &str,
+    root: &AgentConfig,
     mut results: Vec<AgentTaskResult>,
     mut failures: Vec<(String, String)>,
     synthesis_result: AppResult<AgentTaskResult>,
@@ -267,12 +359,56 @@ fn finalize_parallel_synthesis(
             Ok((results, complete))
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
-            failures.push((root_id.to_owned(), error.message));
+            failures.push((root.id.clone(), error.message));
             let cancelled =
                 build_parallel_terminal_event(run_id, "run-cancelled", &results, &failures)?;
             Ok((results, cancelled))
         }
-        Err(error) => Err(error),
+        Err(mut error) => {
+            let synthesis_error_message = error.message.clone();
+            let mut all_failures = failures.clone();
+            all_failures.push((root.id.clone(), synthesis_error_message.clone()));
+
+            if !failures.is_empty() {
+                let peer_summary = failures
+                    .iter()
+                    .map(|(agent_id, message)| format!("{agent_id}: {message}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                error.message =
+                    format!("{synthesis_error_message} (earlier peer failures: {peer_summary})");
+                let peer_failures_json = failures
+                    .iter()
+                    .map(|(agent_id, message)| {
+                        json!({
+                            "agentId": agent_id,
+                            "error": truncate_chars(message, 1024),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut detail_map = Map::new();
+                detail_map.insert("synthesisError".to_owned(), json!(synthesis_error_message));
+                detail_map.insert("peerFailures".to_owned(), Value::Array(peer_failures_json));
+                if let Some(existing_details) = error.details.take() {
+                    detail_map.insert("causeDetails".to_owned(), existing_details);
+                }
+                error = error.with_details(Value::Object(detail_map));
+            }
+
+            let mut scoped_event = AgentCollaborationEvent::new(run_id, "error").for_agent(root);
+            scoped_event.error = Some(error.message.clone());
+            if let Ok(content) = build_run_complete_content(&results, &[], &all_failures) {
+                scoped_event.content = Some(content);
+            }
+            if let Err(emit_error) = runtime.emit_event_for_window(window_label, &scoped_event) {
+                log::warn!(
+                    "Failed to emit scoped synthesis error event for agent {} in run {run_id}: {}",
+                    root.id,
+                    emit_error.message
+                );
+            }
+            Err(error)
+        }
     }
 }
 
@@ -360,6 +496,7 @@ mod tests {
 
     #[test]
     fn synthesis_cancellation_preserves_completed_peer_results() {
+        let runtime = AgentRuntime::default();
         let root = test_agent("root", "Root");
         let peer_a = test_agent("peer-a", "Peer A");
         let completed = vec![
@@ -370,8 +507,10 @@ mod tests {
         let cancel_message = cancel_error.message.clone();
 
         let (returned, event) = finalize_parallel_synthesis(
+            &runtime,
+            "main",
             "run-2",
-            &root.id,
+            &root,
             completed,
             Vec::new(),
             Err(cancel_error),
@@ -394,14 +533,17 @@ mod tests {
 
     #[test]
     fn synthesis_non_cancelled_error_still_propagates() {
+        let runtime = AgentRuntime::default();
         let root = test_agent("root", "Root");
         let peer_a = test_agent("peer-a", "Peer A");
         let completed = vec![test_result(&peer_a, "peer-a contribution")];
         let provider_error = AppError::new(codes::PROVIDER_ERROR, "upstream 500");
 
         let err = finalize_parallel_synthesis(
+            &runtime,
+            "main",
             "run-3",
-            &root.id,
+            &root,
             completed,
             Vec::new(),
             Err(provider_error),
@@ -411,5 +553,250 @@ mod tests {
 
         assert_eq!(err.code, codes::PROVIDER_ERROR);
         assert_eq!(err.message, "upstream 500");
+    }
+
+    #[test]
+    fn parallel_roster_validation_enforces_min_and_max_bounds() {
+        let one = vec![test_agent("a1", "A1")];
+        assert_eq!(
+            validate_parallel_roster(&one).unwrap_err().code,
+            codes::INVALID_ARGUMENT
+        );
+
+        let at_max: Vec<AgentConfig> = (0..MAX_PARALLEL_AGENTS)
+            .map(|i| test_agent(&format!("a{i}"), &format!("Agent {i}")))
+            .collect();
+        assert!(validate_parallel_roster(&at_max).is_ok());
+
+        let over_max: Vec<AgentConfig> = (0..=MAX_PARALLEL_AGENTS)
+            .map(|i| test_agent(&format!("a{i}"), &format!("Agent {i}")))
+            .collect();
+        let err = validate_parallel_roster(&over_max).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+        assert!(err.message.contains(&MAX_PARALLEL_AGENTS.to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_peers_enforce_semaphore_concurrency_and_lazy_assignment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tauri::ipc::InvokeResponseBody;
+
+        let runtime = AgentRuntime::default();
+        let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        let channel = Channel::new(move |body| {
+            let parsed = match body {
+                InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
+                InvokeResponseBody::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            delivered_clone.lock().push(parsed);
+            Ok(())
+        });
+
+        let (run_id, cancellation) = runtime
+            .begin_run("run-parallel-sem", "main", channel)
+            .unwrap();
+        let selected: Vec<AgentConfig> = (0..10)
+            .map(|i| test_agent(&format!("peer-{i}"), &format!("Peer {i}")))
+            .collect();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let wave_counter = Arc::new(AtomicUsize::new(0));
+        let first_wave_barrier = Arc::new(tokio::sync::Barrier::new(MAX_PARALLEL_CONCURRENCY));
+        let wave_release = Arc::new(tokio::sync::Notify::new());
+        let assigned_during_first_wave = Arc::new(AtomicUsize::new(0));
+        let in_flight_ref = &in_flight;
+        let peak_ref = &peak_in_flight;
+        let wave_counter_ref = &wave_counter;
+        let barrier_ref = &first_wave_barrier;
+        let release_ref = &wave_release;
+        let delivered_ref = &delivered;
+        let assigned_wave_ref = &assigned_during_first_wave;
+
+        let outcomes = execute_parallel_peers(
+            &runtime,
+            "main",
+            &run_id,
+            "shared task",
+            &selected,
+            &cancellation,
+            MAX_PARALLEL_CONCURRENCY,
+            |agent, _prompt| async move {
+                let current = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_ref.fetch_max(current, Ordering::SeqCst);
+                if wave_counter_ref.fetch_add(1, Ordering::SeqCst) < MAX_PARALLEL_CONCURRENCY {
+                    let wait_res = barrier_ref.wait().await;
+                    if wait_res.is_leader() {
+                        // Give the forwarder a moment to deliver any queued frames while
+                        // all MAX_PARALLEL_CONCURRENCY permits are held.
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let count = delivered_ref
+                            .lock()
+                            .iter()
+                            .filter(|frame| frame["type"] == "task-assigned")
+                            .count();
+                        assigned_wave_ref.store(count, Ordering::SeqCst);
+                        release_ref.notify_waiters();
+                    } else {
+                        release_ref.notified().await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                in_flight_ref.fetch_sub(1, Ordering::SeqCst);
+                Ok(test_result(&agent, "done"))
+            },
+        )
+        .await;
+
+        runtime.finish_run(&run_id).await;
+
+        assert_eq!(outcomes.len(), 10);
+        assert!(outcomes.iter().all(|(_, res)| res.is_ok()));
+        assert_eq!(
+            peak_in_flight.load(Ordering::SeqCst),
+            MAX_PARALLEL_CONCURRENCY
+        );
+        assert!(
+            assigned_during_first_wave.load(Ordering::SeqCst) <= MAX_PARALLEL_CONCURRENCY,
+            "expected lazy task-assigned emission (<= {MAX_PARALLEL_CONCURRENCY} during first wave), got {}",
+            assigned_during_first_wave.load(Ordering::SeqCst)
+        );
+
+        let frames = delivered.lock().clone();
+        let assigned_count = frames
+            .iter()
+            .filter(|frame| frame["type"] == "task-assigned")
+            .count();
+        assert_eq!(assigned_count, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_peer_failure_emits_scoped_error_without_cancelling_siblings() {
+        use tauri::ipc::InvokeResponseBody;
+
+        let runtime = AgentRuntime::default();
+        let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        let channel = Channel::new(move |body| {
+            let parsed = match body {
+                InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
+                InvokeResponseBody::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            delivered_clone.lock().push(parsed);
+            Ok(())
+        });
+
+        let (run_id, cancellation) = runtime.begin_run("run-peer-err", "main", channel).unwrap();
+        let selected = vec![
+            test_agent("peer-ok", "Peer OK"),
+            test_agent("peer-fail", "Peer Fail"),
+            test_agent("peer-cancel", "Peer Cancel"),
+        ];
+
+        let outcomes = execute_parallel_peers(
+            &runtime,
+            "main",
+            &run_id,
+            "shared task",
+            &selected,
+            &cancellation,
+            MAX_PARALLEL_CONCURRENCY,
+            |agent, _prompt| async move {
+                match agent.id.as_str() {
+                    "peer-fail" => Err(AppError::new(codes::PROVIDER_ERROR, "upstream 502")),
+                    "peer-cancel" => Err(provider::cancelled_error()),
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(test_result(&agent, "healthy output"))
+                    }
+                }
+            },
+        )
+        .await;
+
+        runtime.finish_run(&run_id).await;
+
+        let (completed, failures) = collect_parallel_outcomes(&selected, outcomes);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].agent_id, "peer-ok");
+        assert_eq!(failures.len(), 2);
+
+        let frames = delivered.lock().clone();
+        let error_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "error")
+            .collect();
+        // Only the non-cancelled failure emits a scoped error event.
+        assert_eq!(error_frames.len(), 1);
+        assert_eq!(error_frames[0]["agentId"], "peer-fail");
+        assert_eq!(error_frames[0]["agentName"], "Peer Fail");
+        assert_eq!(error_frames[0]["error"], "upstream 502");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synthesis_failure_preserves_peer_failures_and_emits_scoped_error() {
+        use tauri::ipc::InvokeResponseBody;
+
+        let runtime = AgentRuntime::default();
+        let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        let channel = Channel::new(move |body| {
+            let parsed = match body {
+                InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
+                InvokeResponseBody::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            delivered_clone.lock().push(parsed);
+            Ok(())
+        });
+
+        let (run_id, _) = runtime.begin_run("run-synth-err", "main", channel).unwrap();
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let completed = vec![test_result(&peer_a, "peer-a contribution")];
+        let earlier_failures = vec![("peer-b".to_owned(), "provider timeout".to_owned())];
+        let synthesis_err = AppError::new(codes::PROVIDER_ERROR, "synthesis 503");
+
+        let err = finalize_parallel_synthesis(
+            &runtime,
+            "main",
+            &run_id,
+            &root,
+            completed,
+            earlier_failures,
+            Err(synthesis_err),
+            false,
+        )
+        .unwrap_err();
+
+        runtime.finish_run(&run_id).await;
+
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert!(err.message.contains("synthesis 503"));
+        assert!(err.message.contains("peer-b"));
+        assert!(err.message.contains("provider timeout"));
+        let details = err.details.as_ref().expect("details should be populated");
+        assert_eq!(details["synthesisError"], "synthesis 503");
+        let peer_failures = details["peerFailures"].as_array().unwrap();
+        assert_eq!(peer_failures.len(), 1);
+        assert_eq!(peer_failures[0]["agentId"], "peer-b");
+        assert_eq!(peer_failures[0]["error"], "provider timeout");
+
+        let frames = delivered.lock().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "error");
+        assert_eq!(frames[0]["agentId"], "root");
+        assert_eq!(frames[0]["agentName"], "Root");
+        assert!(frames[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("synthesis 503"));
+        assert!(frames[0]["error"].as_str().unwrap().contains("peer-b"));
+        let content: Value = serde_json::from_str(frames[0]["content"].as_str().unwrap()).unwrap();
+        let event_failures = content["failures"].as_array().unwrap();
+        assert_eq!(event_failures.len(), 2);
+        assert_eq!(event_failures[0]["agentId"], "peer-b");
+        assert_eq!(event_failures[1]["agentId"], "root");
     }
 }

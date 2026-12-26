@@ -19,6 +19,33 @@ async fn active_run_ids_are_unique_until_finished() {
     assert!(runtime.begin_run("run-1", "main", channel()).is_ok());
 }
 
+#[tokio::test]
+async fn begin_run_enforces_max_active_runs_cap() {
+    let runtime = AgentRuntime::default();
+    let channel = || Channel::new(|_| Ok(()));
+
+    for index in 0..MAX_ACTIVE_RUNS {
+        let id = format!("run-cap-{index}");
+        assert!(runtime.begin_run(&id, "main", channel()).is_ok());
+    }
+
+    let err = runtime
+        .begin_run("run-cap-overflow", "main", channel())
+        .unwrap_err();
+    assert_eq!(err.code, codes::SESSION_LIMIT);
+
+    // Finishing one run immediately restores a slot.
+    runtime.finish_run("run-cap-0").await;
+    assert!(runtime
+        .begin_run("run-cap-overflow", "main", channel())
+        .is_ok());
+
+    for index in 1..MAX_ACTIVE_RUNS {
+        runtime.finish_run(&format!("run-cap-{index}")).await;
+    }
+    runtime.finish_run("run-cap-overflow").await;
+}
+
 fn decode_channel_event(body: tauri::ipc::InvokeResponseBody) -> Value {
     match body {
         tauri::ipc::InvokeResponseBody::Json(json) => {
