@@ -70,7 +70,7 @@ pub(super) async fn run_directed_agent_task(
 
     let mut complete = AgentCollaborationEvent::new(run_id, "run-complete");
     complete.content = Some(complete_content);
-    runtime.emit_event(window, &complete)?;
+    runtime.emit_terminal_event(window, &complete).await?;
     Ok(results)
 }
 

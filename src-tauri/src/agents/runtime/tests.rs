@@ -55,6 +55,7 @@ async fn finish_run_drains_queued_events_and_terminal_frame_before_returning() {
     let terminal_error = AppError::internal("provider failed");
     runtime
         .emit_error_for_window("main", &run_id, &terminal_error)
+        .await
         .unwrap();
 
     runtime.finish_run(&run_id).await;
@@ -600,4 +601,207 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
 
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_events_wait_across_brief_stall_and_deliver_in_order() {
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let channel = Channel::new(move |body| {
+        if first_event.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-terminal-brief-stall", "main", channel)
+        .unwrap();
+
+    // First frame enters the stalled IPC callback.
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime.emit_event_for_window("main", &start).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    // Fill all 128 control queue slots while the forwarder is blocked.
+    for index in 0..CONTROL_QUEUE_CAPACITY {
+        let mut doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+        doc_event.message = Some(format!("cursor-{index}"));
+        runtime.emit_event_for_window("main", &doc_event).unwrap();
+    }
+
+    // Non-terminal emission remains non-blocking and fails immediately.
+    let overflow_non_terminal = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+    assert_eq!(
+        runtime
+            .emit_event_for_window("main", &overflow_non_terminal)
+            .unwrap_err()
+            .code,
+        codes::EVENT_BACKPRESSURE
+    );
+
+    // Unblock the channel after a brief pause while terminal events await slots.
+    let gate_release = Arc::clone(&gate);
+    let unblocker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (lock, cvar) = &*gate_release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+
+    let terminal_error = AppError::internal("transient stall error");
+    runtime
+        .emit_error_for_window("main", &run_id, &terminal_error)
+        .await
+        .expect("error terminal event should wait across brief stall");
+    runtime
+        .emit_cancelled_for_window("main", &run_id)
+        .await
+        .expect("run-cancelled terminal event should wait across brief stall");
+    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    runtime
+        .emit_terminal_event_for_window("main", &complete)
+        .await
+        .expect("run-complete terminal event should wait across brief stall");
+
+    unblocker.await.unwrap();
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    assert_eq!(frames.len(), 1 + CONTROL_QUEUE_CAPACITY + 3);
+    let tail_types: Vec<&str> = frames[frames.len() - 3..]
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(tail_types, vec!["error", "run-cancelled", "run-complete"]);
+    assert_eq!(
+        frames[frames.len() - 3]
+            .get("error")
+            .and_then(Value::as_str),
+        Some("transient stall error")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_event_times_out_on_permanent_stall_and_finish_run_aborts_cleanly() {
+    let runtime = AgentRuntime::default();
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let channel = Channel::new(move |_| {
+        if first_event.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-terminal-permanent-stall", "main", channel)
+        .unwrap();
+
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime.emit_event_for_window("main", &start).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    for _ in 0..CONTROL_QUEUE_CAPACITY {
+        let doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+        runtime.emit_event_for_window("main", &doc_event).unwrap();
+    }
+
+    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    let send_started = std::time::Instant::now();
+    let err = runtime
+        .emit_terminal_event_for_window_with_timeout("main", &complete, Duration::from_millis(60))
+        .await
+        .expect_err("terminal event should time out on permanently stalled channel");
+    assert_eq!(err.code, codes::EVENT_BACKPRESSURE);
+    assert!(send_started.elapsed() >= Duration::from_millis(50));
+    assert!(send_started.elapsed() < Duration::from_secs(1));
+
+    let finish_started = std::time::Instant::now();
+    runtime
+        .finish_run_with_timeout(&run_id, Duration::from_millis(60))
+        .await;
+    assert!(finish_started.elapsed() < Duration::from_secs(1));
+
+    // Release the test condvar gate after finish_run returns so the aborted
+    // worker callback exits cleanly during test teardown.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_event_returns_expired_immediately_when_channel_disconnects() {
+    let runtime = AgentRuntime::default();
+    let channel = Channel::new(|_| {
+        Err(tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "webview channel closed",
+        )))
+    });
+
+    let (run_id, cancellation) = runtime
+        .begin_run("run-terminal-disconnect", "main", channel)
+        .unwrap();
+
+    let control_tx = runtime
+        .active_runs
+        .lock()
+        .get(&run_id)
+        .expect("run should exist")
+        .control_tx
+        .clone();
+
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime.emit_event_for_window("main", &start).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), cancellation.cancelled())
+        .await
+        .expect("forwarder should cancel run on Channel::send error");
+    tokio::time::timeout(Duration::from_secs(1), control_tx.closed())
+        .await
+        .expect("forwarder should drop control_rx after exiting");
+
+    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    let started = std::time::Instant::now();
+    let err = runtime
+        .emit_terminal_event_for_window_with_timeout("main", &complete, Duration::from_secs(5))
+        .await
+        .expect_err("terminal event should fail immediately when channel is disconnected");
+    assert_eq!(err.code, codes::AGENT_RUN_EXPIRED);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "disconnected channel should not wait for send timeout; elapsed={:?}",
+        started.elapsed()
+    );
+
+    runtime.finish_run(&run_id).await;
 }

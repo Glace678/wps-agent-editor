@@ -143,7 +143,7 @@ pub async fn run_agent_chat(
             complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
             complete.content = Some(response_text);
             complete.cache_usage = Some(total_usage);
-            runtime.emit_event(window, &complete)?;
+            runtime.emit_terminal_event(window, &complete).await?;
             return Ok(result);
         }
         if calls.len() > MAX_TOOLS_PER_ROUND
@@ -257,7 +257,7 @@ pub async fn run_agent_chat(
     complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
     complete.content = Some(response_text);
     complete.cache_usage = Some(total_usage);
-    runtime.emit_event(window, &complete)?;
+    runtime.emit_terminal_event(window, &complete).await?;
     Ok(result)
 }
 
