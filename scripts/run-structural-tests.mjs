@@ -99,6 +99,7 @@ export const STRUCTURAL_TESTS = [
   'test-resizable-layout-drag-race.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-session-cache-rate.ts',
+  'test-superdoc-cjk-line-breaking.mjs',
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',

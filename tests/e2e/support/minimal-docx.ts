@@ -285,3 +285,56 @@ export async function createOutlineNavigationDocx(pageCount = 20): Promise<Uint8
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createCjkWrappingDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  // Narrow page (width = 5040 twips = 3.5in = 336px, margins = 720 twips = 0.5in = 48px each => content width = 240px)
+  // so wrapping boundaries are predictable and clearly visible.
+  const mixedParagraph =
+    'Mixed Latin prefix words before 一段用于验证中英文混排按字符边界折行而不是整体掉到下一行留下大段空白的长中文短语，并且包含英文单词superdoc和后续中文内容。'
+  const kinsokuParagraph =
+    '禁则测试段落一二三四五六七八九十，继续测试句号和引号组合。”接着测试左括号（括号内的中文说明文字）以及书名号《文档排版规范》的换行效果。'
+  const noKinsokuParagraph =
+    '关闭禁则测试一二三四五六七八九十，继续测试句号和引号组合。”接着测试左括号（括号内的中文说明文字）以及书名号《文档排版规范》的换行效果。'
+  const surrogateParagraph =
+    '代理对完整性测试😀🎉🚀𠀀𠀁𠀂测试Emoji与扩展B汉字𠀃𠀄😀🎉🚀在窄栏折行时绝不能被拆分成孤立代理项。'
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>${mixedParagraph}</w:t></w:r></w:p>
+        <w:p><w:pPr><w:kinsoku w:val="1"/></w:pPr><w:r><w:t>${kinsokuParagraph}</w:t></w:r></w:p>
+        <w:p><w:pPr><w:kinsoku w:val="0"/></w:pPr><w:r><w:t>${noKinsokuParagraph}</w:t></w:r></w:p>
+        <w:p><w:r><w:t>${surrogateParagraph}</w:t></w:r></w:p>
+        <w:sectPr>
+          <w:pgSz w:w="5040" w:h="10080"/>
+          <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
