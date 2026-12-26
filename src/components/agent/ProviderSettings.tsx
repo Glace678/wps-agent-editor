@@ -241,7 +241,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     return () => {
       cancelled = true
     }
-  }, [language, load])
+  }, [load])
 
   const orderedProviders = useMemo(
     () => orderProvidersForSettings(providers, authStatus),
