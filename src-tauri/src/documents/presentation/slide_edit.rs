@@ -11,15 +11,17 @@ pub(super) fn insert_cloned_slide(
     blank: bool,
     text: Option<&PresentationSlideText>,
 ) -> AppResult<usize> {
+    let new_path = next_slide_path(package)?;
     let xml = if blank {
         let title = text.map_or("", |slide| slide.title.as_str());
         let body = text.map_or("", |slide| slide.body.as_str());
         new_text_slide(title, body)?
     } else {
+        let source_len = package.part_len(template_path)?;
+        package.check_part_budget(&new_path, source_len)?;
         package.part(template_path)?.to_vec()
     };
-    let new_path = next_slide_path(package)?;
-    package.set_part(new_path.clone(), xml);
+    package.try_set_part(new_path.clone(), xml)?;
     let template_rels = relationships_part_name(template_path);
     let new_rels = relationships_part_name(&new_path);
     if let Some(rels) = package
@@ -31,7 +33,7 @@ pub(super) fn insert_cloned_slide(
         } else {
             clone_slide_notes(package, template_path, &new_path, &rels)?
         };
-        package.set_part(new_rels, rels);
+        package.try_set_part(new_rels, rels)?;
     }
     register_slide(package, after, &new_path)
 }
@@ -43,6 +45,7 @@ fn clone_slide_notes(
     slide_rels: &[u8],
 ) -> AppResult<Vec<u8>> {
     let mut targets = HashMap::new();
+    let mut cloned_targets: HashMap<String, String> = HashMap::new();
     let mut content_overrides = Vec::new();
     for relationship in parse_relationships(slide_rels)? {
         if !is_internal_target_mode(relationship.target_mode.as_deref())? {
@@ -54,8 +57,18 @@ fn clone_slide_notes(
             continue;
         }
         let source_part = resolve_relationship_target(source_slide, &relationship.target)?;
-        let part_xml = package.part(&source_part)?.to_vec();
+        let source_key = source_part.to_ascii_lowercase();
+        if let Some(existing_destination) = cloned_targets.get(&source_key) {
+            targets.insert(
+                relationship.id,
+                relative_target(destination_slide, existing_destination)?,
+            );
+            continue;
+        }
         let destination = next_collision_path(package, &source_part, &HashMap::new())?;
+        let source_len = package.part_len(&source_part)?;
+        package.check_part_budget(&destination, source_len)?;
+        let part_xml = package.part(&source_part)?.to_vec();
         if let Some(part_rels) = package
             .optional_part(&relationships_part_name(&source_part))?
             .map(ToOwned::to_owned)
@@ -74,13 +87,14 @@ fn clone_slide_notes(
                 }
             }
             let rewritten = modify_relationships(&part_rels, &HashSet::new(), &backlinks, &[])?;
-            package.set_part(relationships_part_name(&destination), rewritten);
+            package.try_set_part(relationships_part_name(&destination), rewritten)?;
         }
         let content_types = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
         if let Some(content_type) = content_types.for_part(&source_part) {
             content_overrides.push((destination.clone(), content_type.to_owned()));
         }
-        package.set_part(destination.clone(), part_xml);
+        package.try_set_part(destination.clone(), part_xml)?;
+        cloned_targets.insert(source_key, destination.clone());
         targets.insert(
             relationship.id,
             relative_target(destination_slide, &destination)?,
@@ -92,7 +106,7 @@ fn clone_slide_notes(
     if !content_overrides.is_empty() {
         let content_types =
             modify_content_types(package.part(CONTENT_TYPES_PART)?, &[], &content_overrides)?;
-        package.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
+        package.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     }
     modify_relationships(slide_rels, &HashSet::new(), &targets, &[])
 }
@@ -213,9 +227,9 @@ fn register_slide(
         &[],
         &[(new_path.to_owned(), SLIDE_CONTENT_TYPE.to_owned())],
     )?;
-    package.set_part(PRESENTATION_PART.to_owned(), presentation);
-    package.set_part(PRESENTATION_RELS_PART.to_owned(), rels);
-    package.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
+    package.try_set_part(PRESENTATION_PART.to_owned(), presentation)?;
+    package.try_set_part(PRESENTATION_RELS_PART.to_owned(), rels)?;
+    package.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     Ok(insert_at)
 }
 
@@ -262,9 +276,9 @@ pub(super) fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult
         &removed_content_types,
         &[],
     )?;
-    package.set_part(PRESENTATION_PART.to_owned(), presentation);
-    package.set_part(PRESENTATION_RELS_PART.to_owned(), rels);
-    package.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
+    package.try_set_part(PRESENTATION_PART.to_owned(), presentation)?;
+    package.try_set_part(PRESENTATION_RELS_PART.to_owned(), rels)?;
+    package.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     package.remove_part(&slide_path);
     package.remove_part(&relationships_part_name(&slide_path));
     for exclusive_part in &exclusive_parts_to_remove {
@@ -380,7 +394,7 @@ pub(super) fn import_slide(
             &[],
             &content_overrides,
         )?;
-        destination.set_part(CONTENT_TYPES_PART.to_owned(), content_types);
+        destination.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     }
     if let Some(notes_master_path) = notes_master_to_register {
         register_notes_master(destination, &notes_master_path)?;
@@ -410,8 +424,10 @@ fn copy_part_graph(
     if destination.contains(destination_part) {
         return Ok(());
     }
+    let source_len = source.part_len(source_part)?;
+    destination.check_part_budget(destination_part, source_len)?;
     let data = source.part(source_part)?.to_vec();
-    destination.set_part(destination_part.to_owned(), data);
+    destination.try_set_part(destination_part.to_owned(), data)?;
     if !destination_part.ends_with(".rels") {
         if let Some(content_type) = source_types.for_part(source_part) {
             content_overrides.push((destination_part.to_owned(), content_type.to_owned()));
@@ -476,7 +492,7 @@ fn copy_part_graph(
         }
     }
     let rewritten = modify_relationships(source_rels, &HashSet::new(), &target_updates, &[])?;
-    destination.set_part(relationships_part_name(destination_part), rewritten);
+    destination.try_set_part(relationships_part_name(destination_part), rewritten)?;
     Ok(())
 }
 
@@ -512,8 +528,8 @@ fn register_notes_master(package: &mut Package<'_>, notes_master_path: &str) -> 
     )?;
     let xml = package.part(PRESENTATION_PART)?;
     let presentation = insert_notes_master_id_lst(xml, &relationship_id)?;
-    package.set_part(PRESENTATION_PART.to_owned(), presentation);
-    package.set_part(PRESENTATION_RELS_PART.to_owned(), rels);
+    package.try_set_part(PRESENTATION_PART.to_owned(), presentation)?;
+    package.try_set_part(PRESENTATION_RELS_PART.to_owned(), rels)?;
     Ok(())
 }
 
@@ -1325,5 +1341,181 @@ mod tests {
             vec!["notesMasterIdLst", "sldIdLst", "extLst"]
         );
         assert_no_dangling_internal_relationships(&reused_minimal);
+    }
+
+    #[test]
+    fn duplicate_slide_deduplicates_repeated_notes_relationships() {
+        let base_deck = build_deck(1, true, false, false, true, false);
+        let mut setup_pkg = Package::open(&base_deck).unwrap();
+        let extra_notes_rels = [
+            ("rId30", "../notesSlides/notesSlide1.xml"),
+            ("rId31", "../notesSlides/notesSlide1.xml"),
+            ("rId32", "../notesSlides/notesSlide1.xml"),
+            ("rId33", "../notesSlides/notesSlide1.xml"),
+        ]
+        .into_iter()
+        .map(|(id, target)| Relationship {
+            id: id.to_owned(),
+            relationship_type: format!("{OFFICE_RELATIONSHIPS_NS}/notesSlide"),
+            target: target.to_owned(),
+            target_mode: None,
+        })
+        .collect::<Vec<_>>();
+        let updated_slide1_rels = modify_relationships(
+            setup_pkg.part("ppt/slides/_rels/slide1.xml.rels").unwrap(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &extra_notes_rels,
+        )
+        .unwrap();
+        setup_pkg.set_part(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            updated_slide1_rels,
+        );
+        let repeated_deck = setup_pkg.finish().unwrap();
+
+        let mut pkg = Package::open(&repeated_deck).unwrap();
+        let new_index =
+            insert_cloned_slide(&mut pkg, Some(0), "ppt/slides/slide1.xml", false, None).unwrap();
+        assert_eq!(new_index, 1);
+
+        let added_notes_parts: Vec<&str> = pkg
+            .additions
+            .values()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| name.starts_with("ppt/notesSlides/") && name.ends_with(".xml"))
+            .collect();
+        assert_eq!(
+            added_notes_parts.len(),
+            1,
+            "5 repeated /notesSlide relationships must clone only 1 notes part, got {added_notes_parts:?}"
+        );
+        let cloned_notes_path = added_notes_parts[0].to_owned();
+        assert_ne!(cloned_notes_path, "ppt/notesSlides/notesSlide1.xml");
+
+        let duplicated = pkg.finish().unwrap();
+        let reopened = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&reopened).unwrap();
+        assert_eq!(slides.len(), 2);
+
+        let duplicated_rels =
+            parse_relationships(reopened.part(&relationships_part_name(&slides[1])).unwrap())
+                .unwrap();
+        let notes_rels: Vec<&Relationship> = duplicated_rels
+            .iter()
+            .filter(|rel| rel.relationship_type.ends_with("/notesSlide"))
+            .collect();
+        assert_eq!(notes_rels.len(), 5);
+        for rel in notes_rels {
+            let resolved = resolve_relationship_target(&slides[1], &rel.target).unwrap();
+            assert_eq!(resolved, cloned_notes_path);
+        }
+
+        let cloned_notes_rels = parse_relationships(
+            reopened
+                .part(&relationships_part_name(&cloned_notes_path))
+                .unwrap(),
+        )
+        .unwrap();
+        let slide_backlink = cloned_notes_rels
+            .iter()
+            .find(|rel| is_slide_relationship(&rel.relationship_type))
+            .expect("cloned notes part should retain its slide backlink");
+        assert_eq!(
+            resolve_relationship_target(&cloned_notes_path, &slide_backlink.target).unwrap(),
+            slides[1]
+        );
+        assert_no_dangling_internal_relationships(&duplicated);
+    }
+
+    #[test]
+    fn duplicate_slide_preserves_single_notes_duplication() {
+        let deck = build_deck(1, true, false, false, true, false);
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&pkg).unwrap();
+        assert_eq!(slides.len(), 2);
+
+        let notes_target = |slide: &str| -> String {
+            let rels =
+                parse_relationships(pkg.part(&relationships_part_name(slide)).unwrap()).unwrap();
+            let rel = rels
+                .into_iter()
+                .find(|r| r.relationship_type.ends_with("/notesSlide"))
+                .expect("slide should have notesSlide relationship");
+            resolve_relationship_target(slide, &rel.target).unwrap()
+        };
+        let first_notes = notes_target(&slides[0]);
+        let second_notes = notes_target(&slides[1]);
+        assert_eq!(first_notes, "ppt/notesSlides/notesSlide1.xml");
+        assert_ne!(first_notes, second_notes);
+        assert_eq!(
+            pkg.part(&first_notes).unwrap(),
+            pkg.part(&second_notes).unwrap()
+        );
+        assert_no_dangling_internal_relationships(&duplicated);
+    }
+
+    #[test]
+    fn clone_slide_notes_rejects_over_budget_clone_before_allocation() {
+        let deck = build_deck(1, true, false, false, true, false);
+        let mut pkg = Package::open(&deck).unwrap();
+        let slide1_rels = pkg
+            .part("ppt/slides/_rels/slide1.xml.rels")
+            .unwrap()
+            .to_vec();
+        let notes_len = pkg.part_len("ppt/notesSlides/notesSlide1.xml").unwrap();
+        assert!(notes_len > 16);
+
+        let current_total: u64 = pkg
+            .active_names()
+            .map(|name| pkg.part_len(name).unwrap())
+            .sum();
+        let mut remaining = MAX_EXPANDED_BYTES - current_total - (notes_len - 1);
+        let mut filler_idx = 0_usize;
+        while remaining > 0 {
+            let chunk = remaining.min(MAX_PART_BYTES);
+            let name = format!("ppt/media/budget_filler_{filler_idx}.bin");
+            pkg.original.insert(
+                name.to_ascii_lowercase(),
+                OriginalEntry {
+                    name,
+                    index: 1000 + filler_idx,
+                    declared_size: chunk,
+                    bytes: OnceCell::new(),
+                },
+            );
+            remaining -= chunk;
+            filler_idx += 1;
+        }
+
+        let err = clone_slide_notes(
+            &mut pkg,
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide2.xml",
+            &slide1_rels,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(pkg.additions.is_empty());
+        assert!(
+            pkg.original
+                .get("ppt/notesslides/notesslide1.xml")
+                .unwrap()
+                .bytes
+                .get()
+                .is_none(),
+            "over-budget notes part must be rejected before inflation or cloning"
+        );
     }
 }
