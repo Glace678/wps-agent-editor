@@ -357,3 +357,166 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
     }
     assert!(notices.lock().is_empty());
 }
+
+#[test]
+fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-recover-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    // Second save populates `{id}.json.bak` with v1 before replacing `{id}.json` with v2.
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+
+    // Corrupt primary record while leaving valid `.bak` intact.
+    fs::write(&record_path, b"{corrupt-json").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(recovered.messages.len(), 1);
+    assert_eq!(recovered.messages[0].content, "v1 message");
+
+    // Primary record should be atomically restored from the validated backup.
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+
+    // Subsequent read succeeds directly from the restored primary even without `.bak`.
+    fs::remove_file(&backup_path).unwrap();
+    let reloaded = store.get(id).unwrap();
+    assert_eq!(reloaded.summary.title, "First Version");
+    assert_eq!(reloaded.messages[0].content, "v1 message");
+}
+
+#[test]
+fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-future-version";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let future_payload = serde_json::json!({
+        "version": DATA_SCHEMA_VERSION + 1,
+        "conversation": {}
+    })
+    .to_string();
+    fs::write(&record_path, &future_payload).unwrap();
+
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+    // Primary file must not be overwritten with the older backup.
+    assert_eq!(fs::read_to_string(&record_path).unwrap(), future_payload);
+}
+
+#[test]
+fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-missing-primary";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    fs::remove_file(root.join(format!("{id}.json"))).unwrap();
+    assert!(root.join(format!("{id}.json.bak")).is_file());
+
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::NOT_FOUND);
+}
+
+#[test]
+fn get_returns_corrupt_when_both_primary_and_backup_are_corrupt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+    let id = "conv-both-corrupt";
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::write(&record_path, b"broken-primary").unwrap();
+    fs::write(&backup_path, b"broken-backup").unwrap();
+
+    let store = ConversationStore::new(root, temp.path()).unwrap();
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::CONVERSATION_CORRUPT);
+    assert_eq!(fs::read(&record_path).unwrap(), b"broken-primary");
+}

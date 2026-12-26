@@ -345,29 +345,64 @@ impl ConversationStore {
     pub fn get(&self, id: &str) -> AppResult<ConversationRecord> {
         validate_conversation_id(id)?;
         let path = self.record_path(id);
-        let data = fs::read(&path)?;
-        match decode_versioned_json::<ConversationFile>(&data, "conversation") {
-            Ok(file) => Ok(file.conversation),
-            Err(error) if error.code == "unsupported-data-version" => Err(error),
-            Err(error) => {
-                push_recovery_notice(
-                    &self.notices,
-                    "conversation record",
-                    "record-corrupt",
-                    &path,
-                    format!("Could not read conversation {id}: {error}"),
-                );
-                Err(AppError::new(
-                    crate::error::codes::CONVERSATION_CORRUPT,
-                    "The conversation record is damaged and was left unchanged",
-                )
-                .with_details(serde_json::json!({
-                    "id": id,
-                    "path": path.to_string_lossy(),
-                    "cause": error.code,
-                })))
+        let primary_error: AppError = match fs::read(&path) {
+            Ok(data) => match decode_versioned_json::<ConversationFile>(&data, "conversation") {
+                Ok(file) => return Ok(file.conversation),
+                Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                    return Err(error);
+                }
+                Err(error) => error,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            Err(error) => error.into(),
+        };
+
+        let backup = path.with_file_name(format!("{id}.json.bak"));
+        if let Ok(backup_bytes) = fs::read(&backup) {
+            match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
+                Ok(file) if file.conversation.summary.id == id => {
+                    if let Err(restore_error) =
+                        crate::files::atomic::write_atomic(&path, &backup_bytes)
+                    {
+                        log::warn!(
+                            "Could not restore conversation {id} from {}: {restore_error}",
+                            backup.display()
+                        );
+                    }
+                    push_recovery_notice(
+                        &self.notices,
+                        "conversation record",
+                        "restored-backup",
+                        &path,
+                        format!("Restored conversation {id} from a validated backup"),
+                    );
+                    return Ok(file.conversation);
+                }
+                Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                    return Err(error);
+                }
+                Ok(_) | Err(_) => {}
             }
         }
+
+        push_recovery_notice(
+            &self.notices,
+            "conversation record",
+            "record-corrupt",
+            &path,
+            format!("Could not read conversation {id}: {primary_error}"),
+        );
+        Err(AppError::new(
+            crate::error::codes::CONVERSATION_CORRUPT,
+            "The conversation record is damaged and was left unchanged",
+        )
+        .with_details(serde_json::json!({
+            "id": id,
+            "path": path.to_string_lossy(),
+            "cause": primary_error.code,
+        })))
     }
 
     pub fn save(&self, mut request: ConversationSaveRequest) -> AppResult<ConversationRecord> {
