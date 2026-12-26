@@ -10,7 +10,7 @@ use usage::*;
 use crate::{
     error::{codes, AppError, AppResult},
     providers::{
-        catalog::{builtin_provider, has_unresolved_url_template},
+        catalog::{catalog_provider, has_unresolved_url_template},
         sse_limits::{SseEvent, SseFrames, RESPONSE_HEADERS_TIMEOUT, SSE_IDLE_TIMEOUT},
         store::{ProviderProtocol, ProviderStore},
     },
@@ -236,12 +236,12 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             protocol: custom.protocol,
             is_local: false,
         }
-    } else if let Some(builtin) = builtin_provider(provider_id) {
+    } else if let Some(catalog) = catalog_provider(provider_id) {
         ResolvedProvider {
-            id: builtin.id.clone(),
-            api: builtin.api.clone(),
-            protocol: builtin.protocol.clone(),
-            is_local: builtin.is_local,
+            id: catalog.id,
+            api: catalog.api,
+            protocol: catalog.protocol,
+            is_local: catalog.is_local,
         }
     } else {
         return Err(AppError::new(

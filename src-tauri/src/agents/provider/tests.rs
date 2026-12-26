@@ -687,6 +687,36 @@ fn resolves_builtin_catalog_providers_beyond_initial_five() {
     }
 }
 
+#[test]
+fn resolves_cached_remote_only_provider_without_unknown_provider_error() {
+    use crate::providers::catalog::{builtin, builtin_providers, remote_catalog_cache};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+    let mut merged = builtin_providers();
+    merged.push(builtin(
+        "remote-acme-ai",
+        "Acme AI",
+        "https://api.acme-ai.example/v1",
+        ProviderProtocol::OpenaiCompatible,
+        false,
+    ));
+    remote_catalog_cache().store(merged);
+
+    let resolved = resolve_provider(&store, "remote-acme-ai")
+        .expect("cached remote-only provider must resolve");
+    assert_eq!(resolved.id, "remote-acme-ai");
+    assert_eq!(resolved.api, "https://api.acme-ai.example/v1");
+    assert!(matches!(
+        resolved.protocol,
+        ProviderProtocol::OpenaiCompatible
+    ));
+
+    let missing = resolve_provider(&store, "definitely-missing-provider").unwrap_err();
+    assert_eq!(missing.code, codes::UNKNOWN_PROVIDER);
+}
+
 #[tokio::test]
 async fn retries_transient_429_and_downgrades_400_stream_options() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

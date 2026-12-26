@@ -1,10 +1,13 @@
 use crate::{
     error::{AppError, AppResult},
     providers::{
-        catalog::{builtin_provider, builtin_providers, has_unresolved_url_template},
+        catalog::{
+            builtin_provider, builtin_providers, has_unresolved_url_template, remote_catalog_cache,
+            CatalogCache,
+        },
         store::{
             is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
-            ProviderDefinition, ProviderModel, ProviderProtocol,
+            ProviderDefinition, ProviderModel, ProviderProtocol, ProviderStore,
         },
     },
     state::AppState,
@@ -70,23 +73,40 @@ pub async fn providers_list(
     force_refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ProviderDefinition>> {
+    providers_list_with_cache(
+        force_refresh,
+        &state.providers,
+        remote_catalog_cache(),
+        || fetch_models_dev(&state.providers.client),
+    )
+    .await
+}
+
+async fn providers_list_with_cache<F, Fut>(
+    force_refresh: Option<bool>,
+    store: &ProviderStore,
+    cache: &CatalogCache,
+    fetch_remote: F,
+) -> AppResult<Vec<ProviderDefinition>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<ProviderDefinition>>>,
+{
     let mut providers = if force_refresh.unwrap_or(false) {
-        match fetch_models_dev(&state.providers.client).await {
-            Ok(providers) if !providers.is_empty() => merge_with_builtins(providers),
-            _ => builtin_providers(),
-        }
+        cache
+            .refresh_with(|| async move {
+                match fetch_remote().await {
+                    Ok(remote) if !remote.is_empty() => Some(merge_with_builtins(remote)),
+                    _ => None,
+                }
+            })
+            .await
     } else {
-        builtin_providers()
+        cache.providers_or_builtin()
     };
-    providers.extend(
-        state
-            .providers
-            .custom_list()
-            .into_iter()
-            .map(custom_definition),
-    );
+    providers.extend(store.custom_list().into_iter().map(custom_definition));
     for provider in &mut providers {
-        apply_base_url_override(provider, state.providers.base_url(&provider.id));
+        apply_base_url_override(provider, store.base_url(&provider.id));
     }
     Ok(providers)
 }
@@ -96,15 +116,27 @@ pub async fn providers_get(
     provider_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<Option<ProviderDefinition>> {
-    let mut provider = if let Some(custom) = state.providers.custom_get(&provider_id) {
+    Ok(providers_get_with_cache(
+        &provider_id,
+        &state.providers,
+        remote_catalog_cache(),
+    ))
+}
+
+fn providers_get_with_cache(
+    provider_id: &str,
+    store: &ProviderStore,
+    cache: &CatalogCache,
+) -> Option<ProviderDefinition> {
+    let mut provider = if let Some(custom) = store.custom_get(provider_id) {
         Some(custom_definition(custom))
     } else {
-        builtin_provider(&provider_id).cloned()
+        cache.provider(provider_id)
     };
     if let Some(ref mut definition) = provider {
-        apply_base_url_override(definition, state.providers.base_url(&definition.id));
+        apply_base_url_override(definition, store.base_url(&definition.id));
     }
-    Ok(provider)
+    provider
 }
 
 #[tauri::command]
@@ -1073,6 +1105,144 @@ mod tests {
         assert!(
             !received_request.load(Ordering::SeqCst),
             "Bedrock custom test must not issue any HTTP request"
+        );
+    }
+
+    #[tokio::test]
+    async fn providers_list_and_get_retain_remote_only_provider_across_reloads_and_failures() {
+        use crate::providers::catalog::REMOTE_CATALOG_TTL;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ProviderStore::new(temp.path().to_path_buf()).expect("provider store");
+        let cache = CatalogCache::new(Duration::ZERO);
+
+        // Cold cache + failed refresh falls back to BUILTIN_CATALOG.
+        let cold_fallback = providers_list_with_cache(Some(true), &store, &cache, || async {
+            Err(AppError::new(
+                crate::error::codes::CONNECTION_FAILED,
+                "offline",
+            ))
+        })
+        .await
+        .expect("cold fallback succeeds");
+        assert!(cold_fallback.iter().any(|p| p.id == "openai"));
+        assert!(cold_fallback.iter().all(|p| p.id != "remote-acme-ai"));
+
+        // Successful refresh caches remote-only provider.
+        let refreshed = providers_list_with_cache(Some(true), &store, &cache, || async {
+            Ok(vec![builtin(
+                "remote-acme-ai",
+                "Acme AI",
+                "https://api.acme-ai.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            )])
+        })
+        .await
+        .expect("refresh succeeds");
+        assert!(refreshed.iter().any(|p| p.id == "remote-acme-ai"));
+
+        // Subsequent providers_list(Some(false)) and providers_get return the cached remote provider.
+        let cached_list = providers_list_with_cache(Some(false), &store, &cache, || async {
+            panic!("force_refresh=false must not fetch remotely")
+        })
+        .await
+        .expect("cached list succeeds");
+        assert!(cached_list.iter().any(|p| p.id == "remote-acme-ai"));
+
+        let fetched_one = providers_get_with_cache("remote-acme-ai", &store, &cache)
+            .expect("providers_get must find cached remote-only provider");
+        assert_eq!(fetched_one.api, "https://api.acme-ai.example/v1");
+
+        // A failed subsequent refresh preserves the warm snapshot instead of wiping it.
+        let after_failure = providers_list_with_cache(Some(true), &store, &cache, || async {
+            Err(AppError::new(
+                crate::error::codes::CONNECTION_FAILED,
+                "upstream timeout",
+            ))
+        })
+        .await
+        .expect("failed refresh preserves cache");
+        assert!(after_failure.iter().any(|p| p.id == "remote-acme-ai"));
+        assert!(providers_get_with_cache("remote-acme-ai", &store, &cache).is_some());
+
+        // Sanity check default TTL constant is 15 minutes.
+        assert_eq!(REMOTE_CATALOG_TTL, Duration::from_secs(15 * 60));
+    }
+
+    #[tokio::test]
+    async fn providers_list_singleflight_coalesces_8_concurrent_callers_and_passes_5_trial_ab() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(ProviderStore::new(temp.path().to_path_buf()).expect("store"));
+
+        const TRIALS: usize = 5;
+        const CONCURRENCY: usize = 8;
+
+        let mut singleflight_total_fetches = 0usize;
+        let mut singleflight_durations_ms = Vec::with_capacity(TRIALS);
+
+        for _ in 0..TRIALS {
+            let cache = Arc::new(CatalogCache::new(Duration::from_secs(15 * 60)));
+            let trial_fetches = Arc::new(AtomicUsize::new(0));
+            let started = Instant::now();
+            let mut handles = Vec::with_capacity(CONCURRENCY);
+
+            for _ in 0..CONCURRENCY {
+                let store = Arc::clone(&store);
+                let cache = Arc::clone(&cache);
+                let trial_fetches = Arc::clone(&trial_fetches);
+                handles.push(tokio::spawn(async move {
+                    providers_list_with_cache(Some(true), &store, &cache, || async move {
+                        trial_fetches.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Ok(vec![builtin(
+                            "remote-acme-ai",
+                            "Acme AI",
+                            "https://api.acme-ai.example/v1",
+                            ProviderProtocol::OpenaiCompatible,
+                            false,
+                        )])
+                    })
+                    .await
+                    .expect("concurrent providers_list succeeds")
+                }));
+            }
+
+            let mut expected_len = None;
+            for handle in handles {
+                let list = handle.await.expect("task joined");
+                assert!(list.iter().any(|p| p.id == "remote-acme-ai"));
+                match expected_len {
+                    None => expected_len = Some(list.len()),
+                    Some(len) => assert_eq!(list.len(), len),
+                }
+            }
+
+            let fetches = trial_fetches.load(Ordering::SeqCst);
+            assert_eq!(fetches, 1, "8 concurrent callers must coalesce to 1 fetch");
+            singleflight_total_fetches += fetches;
+            singleflight_durations_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Baseline comparison: 5 trials * 8 uncoalesced callers = 40 fetches.
+        let uncoalesced_total_fetches = TRIALS * CONCURRENCY;
+        assert_eq!(singleflight_total_fetches, TRIALS);
+        assert_eq!(uncoalesced_total_fetches, 40);
+        let reduction_pct =
+            (1.0 - (singleflight_total_fetches as f64 / uncoalesced_total_fetches as f64)) * 100.0;
+        assert!((reduction_pct - 87.5).abs() < f64::EPSILON);
+
+        singleflight_durations_ms.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = singleflight_durations_ms[TRIALS / 2];
+        let p95_ms = *singleflight_durations_ms.last().unwrap();
+        eprintln!(
+            "PROBE_R1_AB_RESULT trials={TRIALS} concurrency={CONCURRENCY} uncoalesced_fetches={uncoalesced_total_fetches} singleflight_fetches={singleflight_total_fetches} reduction_pct={reduction_pct:.1}% median_ms={median_ms:.2} p95_ms={p95_ms:.2}"
         );
     }
 }
