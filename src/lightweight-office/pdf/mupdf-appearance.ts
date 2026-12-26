@@ -91,69 +91,80 @@ function resolveStyledBaseFont(
   return bestFont ?? primary
 }
 
-function glyphAdvance(font: InstanceType<typeof mupdf.Font>, text: string, fontSize: number): number {
+export function glyphAdvance(font: InstanceType<typeof mupdf.Font>, text: string, fontSize: number): number {
   let width = 0
   for (const character of text) {
     const glyph = font.encodeCharacter(character)
-    width += Math.max(font.advanceGlyph(glyph), 0.25) * fontSize
+    const adv = font.advanceGlyph(glyph)
+    width += (Number.isFinite(adv) && adv >= 0 ? adv : 0.25) * fontSize
   }
   return width
 }
 
-function wrapText(
-  measureChar: (character: string) => number,
+export function wrapText(
+  measureChar: (character: string, index: number) => number,
   text: string,
   maxWidth: number,
   firstLineIndent = 0,
   wrapWords = false,
   track = 0,
 ): string[] {
-  const measureString = (value: string) => {
-    let width = 0
-    let count = 0
-    for (const ch of value) {
-      width += measureChar(ch)
-      count += 1
-    }
-    if (track !== 0 && count > 1) width += track * (count - 1)
-    return width
-  }
   const lines: string[] = []
-  for (const paragraph of text.replaceAll('\r\n', '\n').split('\n')) {
+  const paragraphs = text.replaceAll('\r\n', '\n').split('\n')
+  let baseIndex = 0
+  for (const paragraph of paragraphs) {
     if (!paragraph) {
       lines.push('')
+      baseIndex += 1
       continue
     }
-    let line = ''
-    // F10: maintain the current line's width incrementally instead of
-    // re-measuring the whole candidate per character (was O(n^2) calls into
-    // encodeCharacter/advanceGlyph on long paragraphs).
+    const paraChars = Array.from(paragraph)
+    // Cache per-code-point widths so word-break re-measurement stays linear in
+    // paragraph length and uses each character's exact span-aware advance.
+    const widths: number[] = new Array(paraChars.length)
+    let lineStart = 0
+    let lineLength = 0
     let lineWidth = 0
-    for (const character of paragraph) {
-      const charWidth = measureChar(character)
-      const nextDelta = line ? charWidth + track : charWidth
+    for (let i = 0; i < paraChars.length; i += 1) {
+      const character = paraChars[i]
+      const charWidth = measureChar(character, baseIndex + i)
+      widths[i] = charWidth
+      const nextDelta = lineLength > 0 ? charWidth + track : charWidth
       const availableWidth = Math.max(1, maxWidth - (lines.length === 0 ? firstLineIndent : 0))
-      if (line && lineWidth + nextDelta > availableWidth + PDF_TEXT_WRAP_TOLERANCE) {
-        const candidate = line + character
-        const breakAt = wrapWords ? candidate.lastIndexOf(' ') : -1
-        if (breakAt > 0) {
-          lines.push(candidate.slice(0, breakAt))
-          line = candidate.slice(breakAt + 1)
-          // The new `line` is the trailing word only; each character is
-          // re-measured at most once across successive word breaks, so the
-          // whole wrap stays linear in the paragraph length.
-          lineWidth = measureString(line)
+      if (lineLength > 0 && lineWidth + nextDelta > availableWidth + PDF_TEXT_WRAP_TOLERANCE) {
+        let breakAt = -1
+        if (wrapWords) {
+          for (let j = i; j > lineStart; j -= 1) {
+            if (paraChars[j] === ' ') {
+              breakAt = j
+              break
+            }
+          }
+        }
+        if (breakAt > lineStart) {
+          lines.push(paraChars.slice(lineStart, breakAt).join(''))
+          lineStart = breakAt + 1
+          lineLength = i - breakAt
+          lineWidth = 0
+          for (let j = lineStart; j <= i; j += 1) {
+            lineWidth += widths[j]
+          }
+          if (track !== 0 && lineLength > 1) {
+            lineWidth += track * (lineLength - 1)
+          }
         } else {
-          lines.push(line)
-          line = character
+          lines.push(paraChars.slice(lineStart, i).join(''))
+          lineStart = i
+          lineLength = 1
           lineWidth = charWidth
         }
       } else {
-        line += character
+        lineLength += 1
         lineWidth += nextDelta
       }
     }
-    lines.push(line)
+    lines.push(paraChars.slice(lineStart).join(''))
+    baseIndex += paraChars.length + 1
   }
   return lines
 }
@@ -194,21 +205,26 @@ export function applyTextAppearance(
   const logicalParas = record.text.replaceAll('\r\n', '\n').split('\n')
   const rawLines: string[] = []
   const visualSpans: PdfTextSpan[][] = []
-  const sliceLineSpans = (para: string, spans: PdfTextSpan[] | undefined, wrapped: string[]) => {
-    if (!spans?.length) {
-      wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color, bold: baseBold, italic: baseItalic }]))
-      return
-    }
-    const charMeta: Array<{ color: string; bold: boolean; italic: boolean; spaceWidthPt?: number }> = []
+  type CharStyleMeta = { color: string; bold: boolean; italic: boolean; spaceWidthPt?: number }
+  const buildParaCharMeta = (spans: PdfTextSpan[] | undefined): CharStyleMeta[] | undefined => {
+    if (!spans?.length) return undefined
+    const charMeta: CharStyleMeta[] = []
     for (const sp of spans) {
       const c = sp.color ?? record.color
       const b = sp.bold ?? baseBold
       const it = sp.italic ?? baseItalic
-      if (sp.spaceWidthPt && sp.text === ' ') {
+      if (sp.spaceWidthPt && Number.isFinite(sp.spaceWidthPt) && sp.spaceWidthPt > 0 && sp.text === ' ') {
         charMeta.push({ color: c, bold: b, italic: it, spaceWidthPt: sp.spaceWidthPt })
       } else {
         for (const _ of sp.text) charMeta.push({ color: c, bold: b, italic: it })
       }
+    }
+    return charMeta
+  }
+  const sliceLineSpans = (para: string, charMeta: CharStyleMeta[] | undefined, wrapped: string[]) => {
+    if (!charMeta?.length) {
+      wrapped.forEach((line) => visualSpans.push([{ text: line, color: record.color, bold: baseBold, italic: baseItalic }]))
+      return
     }
     const paraChars = Array.from(para)
     const findCodePointStart = (lineChars: string[], from: number): number => {
@@ -327,8 +343,15 @@ export function applyTextAppearance(
       }
     }
   } else {
-    const measureWrapChar = (ch: string) => glyphAdvance(resolveCharFont(ch, baseBold, baseItalic), ch, fontSize)
     logicalParas.forEach((para, idx) => {
+      const charMeta = buildParaCharMeta(record.lineSpans?.[idx])
+      const measureWrapChar = (ch: string, charIndex: number) => {
+        const meta = charMeta?.[charIndex]
+        if (meta?.spaceWidthPt && ch === ' ') return meta.spaceWidthPt
+        const bold = meta ? meta.bold : baseBold
+        const italic = meta ? meta.italic : baseItalic
+        return glyphAdvance(resolveCharFont(ch, bold, italic), ch, fontSize)
+      }
       const wrapped = wrapText(
         measureWrapChar,
         para,
@@ -338,7 +361,7 @@ export function applyTextAppearance(
         track,
       )
       wrapped.forEach((line) => rawLines.push(line))
-      sliceLineSpans(para, record.lineSpans?.[idx], wrapped)
+      sliceLineSpans(para, charMeta, wrapped)
     })
   }
   if (rawLines.length > 0) {
