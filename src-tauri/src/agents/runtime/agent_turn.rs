@@ -1,5 +1,73 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_agent_turn(
+    runtime: &AgentRuntime,
+    files: &FileServices,
+    window_label: &str,
+    run_id: &str,
+    cancellation: &CancellationToken,
+    agent: &AgentConfig,
+    messages: Vec<ChatMessage>,
+    conversation_id: &str,
+    allow_document_tools: bool,
+    delegation: Option<&DelegationCapability<'_>>,
+) -> AppResult<(String, Vec<ProviderMessage>)> {
+    let messages = portable_chat_context(messages);
+    validate_agent(agent)?;
+    validate_messages(&messages)?;
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+    // Unique per invocation: a peer can be delegated to more than once, and the
+    // UI merges stream frames by operation id, so streams must not be shared
+    // across separate invocations of the same agent.
+    let invocation_token = Uuid::new_v4().simple().to_string()[..8].to_owned();
+    // Agents already at the depth limit execute as leaves: the delegation tool
+    // is neither advertised nor accepted for them.
+    let delegation_protocol = match delegation {
+        Some(capability) if capability.chain.len() < MAX_DELEGATION_DEPTH => Some(
+            delegation_protocol_text(capability.peers, &agent.id, capability.chain.len()),
+        ),
+        _ => None,
+    };
+    let mut provider_messages = build_provider_messages(
+        runtime,
+        files,
+        window_label,
+        agent,
+        messages,
+        conversation_id,
+        delegation_protocol.as_deref(),
+        cancellation,
+    )
+    .await?;
+    if !allow_document_tools {
+        // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
+        // front of the prompt so synthesis passes reuse the warm prefix cache.
+        let insert_index = provider_messages
+            .iter()
+            .take_while(|message| message.role == "system")
+            .count();
+        provider_messages.insert(
+            insert_index,
+            ProviderMessage::new(
+                "system",
+                "This is a synthesis pass. Return prose only and do not emit any tool block.",
+            ),
+        );
+    }
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+
+    runtime.emit_event_for_window(
+        window_label,
+        &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
+    )?;
+    Ok((invocation_token, provider_messages))
+}
+
 pub async fn run_agent_chat(
     context: AgentExecutionContext<'_>,
     input: AgentChatInput<'_>,
@@ -19,52 +87,20 @@ pub async fn run_agent_chat(
         allow_document_tools,
         delegation,
     } = input;
-    let messages = portable_chat_context(messages);
-    validate_agent(agent)?;
-    validate_messages(&messages)?;
-    // Unique per invocation: a peer can be delegated to more than once, and the
-    // UI merges stream frames by operation id, so streams must not be shared
-    // across separate invocations of the same agent.
-    let invocation_token = Uuid::new_v4().simple().to_string();
-    let invocation_token = &invocation_token[..8];
-    // Agents already at the depth limit execute as leaves: the delegation tool
-    // is neither advertised nor accepted for them.
-    let delegation_protocol = match &delegation {
-        Some(capability) if capability.chain.len() < MAX_DELEGATION_DEPTH => Some(
-            delegation_protocol_text(capability.peers, &agent.id, capability.chain.len()),
-        ),
-        _ => None,
-    };
-    let mut provider_messages = build_provider_messages(
+    let (invocation_token, mut provider_messages) = prepare_agent_turn(
         runtime,
         files,
         window.label(),
+        run_id,
+        cancellation,
         agent,
         messages,
         &conversation_id,
-        delegation_protocol.as_deref(),
+        allow_document_tools,
+        delegation.as_ref(),
     )
     .await?;
-    if !allow_document_tools {
-        // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
-        // front of the prompt so synthesis passes reuse the warm prefix cache.
-        let insert_index = provider_messages
-            .iter()
-            .take_while(|message| message.role == "system")
-            .count();
-        provider_messages.insert(
-            insert_index,
-            ProviderMessage::new(
-                "system",
-                "This is a synthesis pass. Return prose only and do not emit any tool block.",
-            ),
-        );
-    }
-
-    runtime.emit_event(
-        window,
-        &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
-    )?;
+    let invocation_token = invocation_token.as_str();
 
     let mut executed_tools = Vec::new();
     let mut total_usage = AgentCacheUsage::default();

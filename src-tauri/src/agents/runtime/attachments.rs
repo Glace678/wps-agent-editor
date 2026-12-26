@@ -21,7 +21,11 @@ async fn render_attachment_at_path(
     path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
     maximum_chars: usize,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
     if !matches!(
         attachment.source.as_str(),
         "browse" | "recent" | "tab" | "picker"
@@ -59,7 +63,7 @@ async fn render_attachment_at_path(
                 &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -77,7 +81,7 @@ async fn render_attachment_at_path(
                 )
             })
         });
-        let extracted = await_attachment_extraction(task, None).await?;
+        let extracted = await_attachment_extraction(task, None, cancellation).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -88,15 +92,27 @@ async fn render_attachment_at_path(
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {
             "doc" | "odt" => (
-                crate::documents::converter::prepare_word(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_word(path) => result?,
+                },
                 "docx",
             ),
             "ppt" | "odp" => (
-                crate::documents::converter::prepare_presentation(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_presentation(path) => result?,
+                },
                 "pptx",
             ),
             "xls" => (
-                crate::documents::converter::prepare_spreadsheet(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_spreadsheet(path) => result?,
+                },
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
@@ -111,7 +127,7 @@ async fn render_attachment_at_path(
                 &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -127,10 +143,20 @@ async fn render_attachment_at_path(
     }
 
     let limit = MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars).max(1);
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = tokio::fs::File::open(path) => result?,
+    };
     let mut reader = BufReader::new(file).take((limit.saturating_mul(4) + 1) as u64);
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await?;
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = reader.read_to_end(&mut bytes) => {
+            result?;
+        }
+    }
     if !looks_like_text(&bytes) {
         return Ok(format!(
             "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">The selected file is not recognized as text.</attachment>",
@@ -151,28 +177,46 @@ async fn render_attachment_at_path(
 pub(super) async fn await_attachment_extraction(
     task: tokio::task::JoinHandle<AppResult<String>>,
     cancel: Option<Arc<AtomicBool>>,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
-    await_attachment_extraction_with_timeout(task, cancel, MAX_ATTACHMENT_EXTRACTION_TIME).await
+    await_attachment_extraction_with_timeout(
+        task,
+        cancel,
+        MAX_ATTACHMENT_EXTRACTION_TIME,
+        cancellation,
+    )
+    .await
 }
 
 async fn await_attachment_extraction_with_timeout(
     mut task: tokio::task::JoinHandle<AppResult<String>>,
     cancel: Option<Arc<AtomicBool>>,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
-    match tokio::time::timeout(timeout, &mut task).await {
-        Ok(result) => result.map_err(|error| {
-            AppError::internal(format!("Attachment extraction task failed: {error}"))
-        })?,
-        Err(_) => {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
             if let Some(cancel) = cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
             task.abort();
-            Err(AppError::new(
-                crate::error::codes::ATTACHMENT_TIMEOUT,
-                "Attachment text extraction exceeded 20 seconds",
-            ))
+            Err(provider::cancelled_error())
+        }
+        timed = tokio::time::timeout(timeout, &mut task) => match timed {
+            Ok(result) => result.map_err(|error| {
+                AppError::internal(format!("Attachment extraction task failed: {error}"))
+            })?,
+            Err(_) => {
+                if let Some(cancel) = cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                task.abort();
+                Err(AppError::new(
+                    crate::error::codes::ATTACHMENT_TIMEOUT,
+                    "Attachment text extraction exceeded 20 seconds",
+                ))
+            }
         }
     }
 }
@@ -1424,11 +1468,21 @@ impl AgentRuntime {
         message: &ChatMessage,
         files: &FileServices,
         maximum_chars: usize,
+        cancellation: &CancellationToken,
     ) -> AppResult<String> {
-        self.attachment_context_inner(owner, conversation_id, message, files, maximum_chars, || {})
-            .await
+        self.attachment_context_inner(
+            owner,
+            conversation_id,
+            message,
+            files,
+            maximum_chars,
+            cancellation,
+            || {},
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attachment_context_inner<F: FnMut()>(
         &self,
         owner: &str,
@@ -1436,6 +1490,7 @@ impl AgentRuntime {
         message: &ChatMessage,
         files: &FileServices,
         maximum_chars: usize,
+        cancellation: &CancellationToken,
         mut before_read_hook: F,
     ) -> AppResult<String> {
         let attachments = message.attachments.as_deref().unwrap_or(&[]);
@@ -1456,6 +1511,9 @@ impl AgentRuntime {
         let mut display_names = Vec::with_capacity(attachments.len());
         let mut file_fingerprints = Vec::with_capacity(attachments.len());
         for attachment in attachments {
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
+            }
             let path = files.access.resolve(
                 owner,
                 &attachment.path,
@@ -1498,6 +1556,9 @@ impl AgentRuntime {
         let mut omitted_start: Option<usize> = None;
 
         for (index, (attachment, path)) in attachments.iter().zip(&resolved_paths).enumerate() {
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
+            }
             let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
             let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
             let trailing_names = &display_names[index + 1..];
@@ -1527,7 +1588,8 @@ impl AgentRuntime {
                 omitted_start = Some(index);
                 break;
             }
-            let value = render_attachment_at_path(path, attachment, render_budget).await?;
+            let value =
+                render_attachment_at_path(path, attachment, render_budget, cancellation).await?;
             let value_chars = value.chars().count();
             if value_chars > render_budget {
                 omitted_start = Some(index);
@@ -1825,10 +1887,12 @@ mod tests {
             Ok("completed".to_owned())
         });
 
+        let cancellation = CancellationToken::new();
         let error = await_attachment_extraction_with_timeout(
             task,
             Some(Arc::clone(&cancel)),
             Duration::from_millis(25),
+            &cancellation,
         )
         .await
         .unwrap_err();
@@ -1930,9 +1994,17 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         let maximum_chars = 320;
         let context = runtime
-            .attachment_context(owner, "conv-omitted", &message, &files, maximum_chars)
+            .attachment_context(
+                owner,
+                "conv-omitted",
+                &message,
+                &files,
+                maximum_chars,
+                &cancellation,
+            )
             .await
             .unwrap();
 
@@ -1978,9 +2050,17 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         for maximum_chars in [120, 80, 50, 35, 22, 10] {
             let context = runtime
-                .attachment_context(owner, "conv-small", &message, &files, maximum_chars)
+                .attachment_context(
+                    owner,
+                    "conv-small",
+                    &message,
+                    &files,
+                    maximum_chars,
+                    &cancellation,
+                )
                 .await
                 .unwrap();
             assert!(
@@ -2018,11 +2098,21 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         let path_for_hook = file_path.clone();
         let _first = runtime
-            .attachment_context_inner(owner, "conv-toctou", &message, &files, 4096, move || {
-                std::fs::write(&path_for_hook, "updated content with different length").unwrap();
-            })
+            .attachment_context_inner(
+                owner,
+                "conv-toctou",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    std::fs::write(&path_for_hook, "updated content with different length")
+                        .unwrap();
+                },
+            )
             .await
             .unwrap();
 
@@ -2035,7 +2125,7 @@ mod tests {
         }
 
         let second = runtime
-            .attachment_context(owner, "conv-toctou", &message, &files, 4096)
+            .attachment_context(owner, "conv-toctou", &message, &files, 4096, &cancellation)
             .await
             .unwrap();
         assert!(
@@ -2052,5 +2142,107 @@ mod tests {
                 "stable read should populate attachment cache"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn attachment_context_returns_cancelled_when_token_is_pre_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, first) = test_attachment(&files, owner, temp.path(), "a.txt", "alpha");
+        let (_, second) = test_attachment(&files, owner, temp.path(), "b.txt", "beta");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize".to_owned(),
+            attachments: Some(vec![first, second]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let hook_called = Arc::new(AtomicBool::new(false));
+        let hook_called_for_closure = Arc::clone(&hook_called);
+
+        let error = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-pre-cancelled",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    hook_called_for_closure.store(true, Ordering::Relaxed);
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, crate::error::codes::CANCELLED);
+        assert!(
+            !hook_called.load(Ordering::Relaxed),
+            "pre-cancelled extraction must not reach file reading"
+        );
+        assert!(
+            runtime
+                .attachment_cache
+                .lock()
+                .get("conv-pre-cancelled")
+                .is_none(),
+            "pre-cancelled extraction must not populate attachment cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_attachment_extraction_propagates_cancellation_token() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
+        let steps_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_for_task = Arc::clone(&steps_completed);
+        let total_steps = 80usize;
+
+        let task = tokio::task::spawn_blocking(move || {
+            for _ in 0..total_steps {
+                if cancel_for_task.load(Ordering::Relaxed) {
+                    return Err(AppError::new(
+                        crate::error::codes::ATTACHMENT_TIMEOUT,
+                        "cancelled",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                steps_for_task.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok("completed".to_owned())
+        });
+
+        let cancellation = CancellationToken::new();
+        let token_for_trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            token_for_trigger.cancel();
+        });
+
+        let error = await_attachment_extraction_with_timeout(
+            task,
+            Some(Arc::clone(&cancel)),
+            Duration::from_secs(5),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.code, crate::error::codes::CANCELLED);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "cancellation token must set cooperative AtomicBool flag"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let completed = steps_completed.load(Ordering::Relaxed);
+        assert!(
+            completed < total_steps,
+            "expected cooperative cancellation before all {total_steps} steps, ran {completed}"
+        );
     }
 }
