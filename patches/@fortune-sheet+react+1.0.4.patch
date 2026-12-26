@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..e0bee4f 100644
+index c4486a2..25aed2f 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -3488,17 +3488,30 @@ var SheetOverlay = function SheetOverlay() {
@@ -269,13 +269,12 @@ index c4486a2..e0bee4f 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -283,7 +282,8 @@ index c4486a2..e0bee4f 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -385,7 +385,32 @@ index c4486a2..e0bee4f 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11127,17 +11244,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11089,12 +11206,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+           ensureSheetIndex(draftData, mergedSettings.generateSheetId);
+         });
+         draftCtx.luckysheetfile = newData;
++        var hydratedSheets = [];
+         newData.forEach(function (newDatum) {
+           var _draftCtx$luckysheetf;
+           var index = getSheetIndex(draftCtx, newDatum.id);
+           var sheet = (_draftCtx$luckysheetf = draftCtx.luckysheetfile) === null || _draftCtx$luckysheetf === void 0 ? void 0 : _draftCtx$luckysheetf[index];
+           var cellMatrixData = initSheetData(draftCtx, sheet, index);
+-          setFormulaCellInfoMap(draftCtx, sheet.calcChain, cellMatrixData || undefined);
++          hydratedSheets.push({
++            index: index,
++            cellMatrixData: cellMatrixData
++          });
++        });
++        hydratedSheets.forEach(function (entry) {
++          var _draftCtx$luckysheetf_p2;
++          var sheet = (_draftCtx$luckysheetf_p2 = draftCtx.luckysheetfile) === null || _draftCtx$luckysheetf_p2 === void 0 ? void 0 : _draftCtx$luckysheetf_p2[entry.index];
++          if (sheet) {
++            setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined);
++          }
+         });
+       }
+       if (mergedSettings.devicePixelRatio > 0) {
+@@ -11127,17 +11255,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -410,7 +435,7 @@ index c4486a2..e0bee4f 100644
            }];
          }
        }
-@@ -11249,7 +11370,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11381,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -424,7 +449,7 @@ index c4486a2..e0bee4f 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11405,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11416,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -439,7 +464,7 @@ index c4486a2..e0bee4f 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..d4a3517 100644
+index e404551..0c069b4 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -3499,17 +3499,30 @@ var SheetOverlay = function SheetOverlay() {
@@ -709,13 +734,12 @@ index e404551..d4a3517 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -723,7 +747,8 @@ index e404551..d4a3517 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -825,7 +850,32 @@ index e404551..d4a3517 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11138,17 +11255,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11100,12 +11217,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+           core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
+         });
+         draftCtx.luckysheetfile = newData;
++        var hydratedSheets = [];
+         newData.forEach(function (newDatum) {
+           var _draftCtx$luckysheetf;
+           var index = core.getSheetIndex(draftCtx, newDatum.id);
+           var sheet = (_draftCtx$luckysheetf = draftCtx.luckysheetfile) === null || _draftCtx$luckysheetf === void 0 ? void 0 : _draftCtx$luckysheetf[index];
+           var cellMatrixData = initSheetData(draftCtx, sheet, index);
+-          core.setFormulaCellInfoMap(draftCtx, sheet.calcChain, cellMatrixData || undefined);
++          hydratedSheets.push({
++            index: index,
++            cellMatrixData: cellMatrixData
++          });
++        });
++        hydratedSheets.forEach(function (entry) {
++          var _draftCtx$luckysheetf_p2;
++          var sheet = (_draftCtx$luckysheetf_p2 = draftCtx.luckysheetfile) === null || _draftCtx$luckysheetf_p2 === void 0 ? void 0 : _draftCtx$luckysheetf_p2[entry.index];
++          if (sheet) {
++            core.setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined);
++          }
+         });
+       }
+       if (mergedSettings.devicePixelRatio > 0) {
+@@ -11138,17 +11266,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -850,7 +900,7 @@ index e404551..d4a3517 100644
            }];
          }
        }
-@@ -11260,7 +11381,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11392,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -864,7 +914,7 @@ index e404551..d4a3517 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11416,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11427,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

@@ -63,7 +63,9 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   const sheetNames = styledWorkbook.worksheets.map((styledSheet, index) =>
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
   return styledWorkbook.worksheets.map((styledSheet, order) => {
+    const sheetId = ensureSheetId(order)
     const celldata: NonNullable<Sheet['celldata']> = []
+    const calcChain: NonNullable<Sheet['calcChain']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
     // F2: single-pass traversal over includeEmpty rows/cells collects values,
@@ -183,6 +185,14 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             ...(ps ? { ps } : {}),
           },
         })
+        if (formula && formula.trim().length > 0) {
+          calcChain.push({
+            r,
+            c,
+            id: sheetId,
+            func: [true, cellValue, formula],
+          })
+        }
       })
     })
 
@@ -212,8 +222,9 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
 
     return {
       name: sheetNames[order],
-      id: ensureSheetId(order),
+      id: sheetId,
       celldata,
+      calcChain: calcChain.length > 0 ? calcChain : undefined,
       config: Object.keys(config).length > 0 ? config : undefined,
       frozen: collectFortuneFrozen(styledSheet),
       filter_select: collectFortuneAutoFilter(styledSheet),
