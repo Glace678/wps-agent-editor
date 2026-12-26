@@ -11,10 +11,17 @@ import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
+  getCachedProvider,
   getCachedProviderCatalog,
   invalidateProviderCatalog,
+  loadProviderById,
   loadProviderCatalog,
 } from '@/lib/provider-catalog-cache'
+import {
+  DEFAULT_AGENT_REASONING,
+  normalizeReasoningForProfile,
+  resolveAgentReasoningProfile,
+} from '@/lib/agent-reasoning'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
@@ -359,6 +366,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             role: 'assistant',
             content: result.response,
             cacheUsage: result.cacheUsage,
+            providerId: result.providerId,
+            model: result.model,
             timestamp: Date.now(),
           },
         }
@@ -524,6 +533,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             role: 'assistant',
             content: result.response,
             cacheUsage: result.cacheUsage,
+            providerId: result.providerId,
+            model: result.model,
           },
         )
       }
@@ -624,7 +635,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {
     if (!activeAgent) return
-    await handleSaveAgent({ ...activeAgent, providerId, model })
+    let provider = getCachedProvider(providerId)
+    if (!provider) {
+      try {
+        provider = await loadProviderById(providerId)
+      } catch {
+        provider = null
+      }
+    }
+    const reasoning = provider
+      ? normalizeReasoningForProfile(resolveAgentReasoningProfile(provider, model), activeAgent.reasoning)
+      : DEFAULT_AGENT_REASONING
+    await handleSaveAgent({ ...activeAgent, providerId, model, reasoning })
   }, [activeAgent, handleSaveAgent])
 
   const handleSelectReasoning = useCallback(async (reasoning: AgentReasoningSelection) => {

@@ -46,10 +46,20 @@ const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
   neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
 }
 
-const SessionCachePill = memo(function SessionCachePill({ agentId }: { agentId: string }) {
+const SessionCachePill = memo(function SessionCachePill({
+  agentId,
+  providerId,
+  model,
+}: {
+  agentId: string
+  providerId?: string
+  model?: string
+}) {
   const { t } = useTranslation()
   // Return a primitive key so stream deltas with no cacheUsage update never re-render this pill.
-  const summaryKey = useAgentStore((state) => summarizeSessionCacheKey(state.messages[agentId]))
+  const summaryKey = useAgentStore((state) =>
+    summarizeSessionCacheKey(state.messages[agentId], { providerId, model }),
+  )
   const metrics = parseSessionCacheSummary(summaryKey)
   if (!metrics) return null
 
@@ -506,7 +516,11 @@ export function AgentChat({
 
               {/* Action Button (Send / Stop) + Conversation Cache Pill */}
               <div className="flex shrink-0 items-center gap-1.5">
-                <SessionCachePill agentId={agentId} />
+                <SessionCachePill
+                  agentId={agentId}
+                  providerId={currentAgent?.providerId}
+                  model={currentAgent?.model}
+                />
                 <AgentComposerSendButton
                   agentId={agentId}
                   hasAttachments={attachments.length > 0}
