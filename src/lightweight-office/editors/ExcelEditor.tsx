@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
@@ -25,6 +25,7 @@ import { createFallbackSystemFontFaces, getCachedSystemFontFaces, loadSystemFont
 import { attachExcelLiveResize, type FortuneWorkbookApiLike } from '../utils/excel-live-resize'
 import { attachExcelFrameScroll } from '../utils/excel-frame-scroll'
 import { attachExcelToolbarPopupBoundary } from '../utils/excel-toolbar-popup-boundary'
+import { getCappedExcelDevicePixelRatio, releaseExcelCanvases } from '../utils/excel-viewport-lifecycle'
 import { useExcelToolbarColors } from './use-excel-toolbar-colors'
 import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
@@ -102,6 +103,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
   const [watchInitialEdits, setWatchInitialEdits] = useState(true)
   const [error, setError] = useState(false)
+  const [devicePixelRatio, setDevicePixelRatio] = useState(getCappedExcelDevicePixelRatio)
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
   // when async system font discovery finishes — zero remount, zero flicker.
@@ -522,6 +524,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
     const updateDprAndRedraw = () => {
       if (disposed) return
+      setDevicePixelRatio(getCappedExcelDevicePixelRatio())
       const api = workbookRef.current
       if (!api) {
         attach()
@@ -557,6 +560,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     const stop = startDprWatcher()
     return () => stop?.()
   }, [startDprWatcher])
+
+  useLayoutEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets) return
+    return () => {
+      releaseExcelCanvases(shell)
+    }
+  }, [filePath, reloadToken, workbookLanguage, sheets])
 
   // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
   // initSheetData populates `data` from `celldata`, so live sheets must be
@@ -612,6 +623,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         key={`${filePath}:${reloadToken}:${workbookLanguage}`}
         ref={handleWorkbookRef}
         data={workbookData}
+        devicePixelRatio={devicePixelRatio}
         onChange={handleChange}
         onOp={watchInitialEdits ? handleInitialOperations : undefined}
         lang={workbookLanguage}
