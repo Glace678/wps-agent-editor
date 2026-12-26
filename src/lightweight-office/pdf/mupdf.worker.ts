@@ -156,6 +156,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       request.pageIndex,
       request.targetWidth,
       request.rotation,
+      request.includeWaeAnnotations === true,
     )
     renderedPixelsSinceTrim += result.width * result.height
     renderCountSinceTrim += 1
@@ -310,6 +311,7 @@ function cancelQueuedRenders(
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'render' || existing.documentId !== documentId) continue
+    if (existing.includeWaeAnnotations) continue
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined

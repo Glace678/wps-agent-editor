@@ -40,6 +40,7 @@ const ExcelEditor = lazy(async () => {
 })
 
 const PdfViewer = lazy(async () => {
+  await import('./pdf-print.css')
   const module = await import('./editors/PdfViewer')
   return { default: module.PdfViewer }
 })
@@ -872,6 +873,7 @@ export function LightweightDocumentEditor() {
               onDirty={handleDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
+              onRegisterPrint={handleRegisterPrint}
             />
           </Suspense>
         </div>

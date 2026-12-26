@@ -29,6 +29,7 @@ import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage } from '../pdf/pdf-image-import'
+import { createPdfPrintController } from '../pdf-print'
 
 interface PdfViewerProps {
   filePath: string
@@ -36,6 +37,7 @@ interface PdfViewerProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
@@ -169,6 +171,7 @@ export function PdfViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterPrint,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
 
@@ -1600,6 +1603,29 @@ export function PdfViewer({
     preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
   })
 
+  // Dedicated PDF print pipeline: flush active inline drafts, render all pages
+  // sequentially at print DPI with active rotation and baked WAE annotations,
+  // and release all print blob URLs + container on afterprint.
+  useEffect(() => {
+    const controller = createPdfPrintController({
+      getClient: () => clientRef.current,
+      getPages: () => pagesRef.current,
+      getRotation: () => rotationRef.current,
+      getScrollElement: () => scrollRef.current,
+      flushBeforePrint: async () => {
+        discardFreshAnnotations()
+        blurActiveTextEditor()
+        flushBodyDrafts()
+        await mutationQueueRef.current
+      },
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, flushBodyDrafts, onRegisterPrint, reloadToken])
+
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
@@ -1653,8 +1679,9 @@ export function PdfViewer({
     : undefined
 
   return (
-    <div ref={rootRef} data-manages-document-zoom className="flex h-full min-h-0 flex-col">
-      <PdfToolbar
+    <div ref={rootRef} data-manages-document-zoom className="pdf-viewer-panel flex h-full min-h-0 flex-col">
+      <div data-pdf-print-hide className="shrink-0">
+        <PdfToolbar
         currentPage={currentPage}
         totalPages={pages.length}
         percent={displayPercent}
@@ -1728,6 +1755,7 @@ export function PdfViewer({
         onRedoEdit={redoEdit}
         onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
       />
+      </div>
 
       <input
         ref={fileInputRef}
@@ -1742,18 +1770,19 @@ export function PdfViewer({
       />
 
       {workerWarning && (
-        <p role="status" className="shrink-0 border-b px-3 py-1.5 text-xs">
+        <p role="status" data-pdf-print-hide className="shrink-0 border-b px-3 py-1.5 text-xs">
           {pdfMessage(language, workerWarning === 'fatal' ? 'workerDegraded' : 'workerEditsKept')}
         </p>
       )}
       {(hasSignatures || (!loading && pages.length > 0 && !canAnnotate)) && (
-        <div className="shrink-0 border-b border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-100">
+        <div data-pdf-print-hide className="shrink-0 border-b border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-100">
           {hasSignatures ? pdfMessage(language, 'signed') : pdfMessage(language, 'readOnly')}
         </div>
       )}
 
       <div
         ref={scrollRef}
+        data-pdf-scroll-container
         className="relative min-h-0 flex-1 overflow-auto bg-muted/30 p-4 [scrollbar-gutter:stable]"
       >
         {error ? (
@@ -1777,6 +1806,7 @@ export function PdfViewer({
           </div>
         ) : (
           <div
+            data-pdf-pages-list
             className={cn(
               'mx-auto gap-4',
               layout === 'two' ? 'grid grid-cols-2 items-start' : 'flex flex-col',
@@ -1948,6 +1978,7 @@ export function PdfViewer({
                                 {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((corner) => (
                                   <div
                                     key={corner}
+                                    data-pdf-resize-handle
                                     className="pdf-annot-resize-handle absolute z-10 h-2 w-2 rounded-sm border border-white bg-[#0f6cbd] shadow dark:bg-[#60a5fa]"
                                     data-corner={corner}
                                     style={RESIZE_HANDLE_STYLES[corner]}

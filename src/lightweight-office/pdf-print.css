@@ -1,0 +1,178 @@
+/* ==========================================================================
+   PDF Print Styles (coordinated with global @media print in src/index.css)
+   Scoped via [data-pdf-print-root] and .pdf-viewer-panel so Word, Notepad,
+   Excel, and Presentation print styles remain completely unaffected.
+   ========================================================================== */
+
+[data-pdf-print-root] {
+  display: none !important;
+}
+
+@media print {
+  /* ------------------------------------------------------------------------
+     Primary path: dedicated print-DPI container mounted by pdf-print.ts
+     ------------------------------------------------------------------------ */
+  html:has([data-pdf-print-root]),
+  body:has([data-pdf-print-root]) {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  /* Collapse the entire interactive app shell when the dedicated print tree is active */
+  body:has([data-pdf-print-root]) > *:not([data-pdf-print-root]) {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  [data-pdf-print-root] {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
+
+  [data-pdf-print-root] [data-pdf-print-page] {
+    display: flex !important;
+    visibility: visible !important;
+    align-items: center !important;
+    justify-content: center !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  [data-pdf-print-root] [data-pdf-print-page]:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  [data-pdf-print-root] [data-pdf-print-page] img {
+    display: block !important;
+    visibility: visible !important;
+    max-width: 100% !important;
+    max-height: 100vh !important;
+    width: auto !important;
+    height: auto !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    object-fit: contain !important;
+  }
+
+  /* ------------------------------------------------------------------------
+     Fallback path: native beforeprint or raw print-media emulation when
+     [data-pdf-print-root] has not been mounted yet.
+     ------------------------------------------------------------------------ */
+  html:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel),
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel),
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel) #root,
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel) *:has(.pdf-viewer-panel) {
+    display: block !important;
+    position: static !important;
+    contain: none !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    transform: none !important;
+  }
+
+  /* Collapse all non-PDF app chrome (menu bar, sidebar, tab bar, floating buttons) */
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel)
+    #root *:not(.pdf-viewer-panel):not(.pdf-viewer-panel *):not(:has(.pdf-viewer-panel)) {
+    display: none !important;
+  }
+
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-scroll-container],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-pages-list] {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    transform: none !important;
+  }
+
+  /* Hide PDF viewer toolbar, banners, placeholders, edit chrome, and resize handles */
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-print-hide],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-page-placeholder],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-resize-handle],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-page-image],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-text-line] {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] {
+    display: block !important;
+    visibility: visible !important;
+    position: relative !important;
+    margin: 0 auto !important;
+    box-shadow: none !important;
+    border: 0 !important;
+    background: #ffffff !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num]:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] img,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id] * {
+    visibility: visible !important;
+  }
+
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-annot-id] {
+    box-shadow: none !important;
+    outline: none !important;
+  }
+}
