@@ -183,7 +183,7 @@ interface PopupPosition {
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 8
 
-function useFixedToolbarPopup(width: number) {
+export function useFixedToolbarPopup(width: number) {
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopupPosition | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -204,7 +204,11 @@ function useFixedToolbarPopup(width: number) {
     const top = below + popupHeight <= window.innerHeight - VIEWPORT_PADDING
       ? below
       : Math.max(VIEWPORT_PADDING, above)
-    setPosition({ left, top, width: resolvedWidth })
+    setPosition((prev) => (
+      prev && prev.left === left && prev.top === top && prev.width === resolvedWidth
+        ? prev
+        : { left, top, width: resolvedWidth }
+    ))
   }, [width])
 
   const close = useCallback((restoreFocus = false) => {
@@ -241,17 +245,30 @@ function useFixedToolbarPopup(width: number) {
       close(true)
     }
 
+    let repositionFrame: number | null = null
+    const scheduleUpdatePosition = () => {
+      if (repositionFrame !== null) return
+      repositionFrame = requestAnimationFrame(() => {
+        repositionFrame = null
+        updatePosition()
+      })
+    }
+
     document.addEventListener('pointerdown', handlePointerDown, true)
     document.addEventListener('focusin', handleFocusIn, true)
     document.addEventListener('keydown', handleKeyDown, true)
-    window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
+    window.addEventListener('resize', scheduleUpdatePosition, { passive: true })
+    window.addEventListener('scroll', scheduleUpdatePosition, { capture: true, passive: true })
     return () => {
+      if (repositionFrame !== null) {
+        cancelAnimationFrame(repositionFrame)
+        repositionFrame = null
+      }
       document.removeEventListener('pointerdown', handlePointerDown, true)
       document.removeEventListener('focusin', handleFocusIn, true)
       document.removeEventListener('keydown', handleKeyDown, true)
-      window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
+      window.removeEventListener('resize', scheduleUpdatePosition)
+      window.removeEventListener('scroll', scheduleUpdatePosition, true)
     }
   }, [close, open, updatePosition])
 

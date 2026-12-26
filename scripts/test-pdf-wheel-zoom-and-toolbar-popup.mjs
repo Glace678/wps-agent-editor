@@ -1,0 +1,514 @@
+import assert from 'node:assert/strict'
+import { JSDOM } from 'jsdom'
+import { act, createElement, useRef } from 'react'
+import { usePdfViewShortcuts } from '../src/lightweight-office/editors/use-pdf-shortcuts.ts'
+import { useFixedToolbarPopup } from '../src/lightweight-office/components/PdfToolbar.tsx'
+
+function createRafController() {
+  let nextId = 1
+  const pending = new Map()
+  let scheduledCount = 0
+  let cancelledCount = 0
+
+  const requestAnimationFrame = (cb) => {
+    const id = nextId++
+    scheduledCount++
+    pending.set(id, cb)
+    return id
+  }
+
+  const cancelAnimationFrame = (id) => {
+    if (pending.delete(id)) {
+      cancelledCount++
+    }
+  }
+
+  const flushOnce = () => {
+    const batch = [...pending.entries()]
+    pending.clear()
+    for (const [, cb] of batch) {
+      cb(16)
+    }
+    return batch.length
+  }
+
+  const flush = (limit = 10) => {
+    let executed = 0
+    for (let pass = 0; pass < limit && pending.size > 0; pass++) {
+      executed += flushOnce()
+    }
+    return executed
+  }
+
+  const resetCounts = () => {
+    scheduledCount = 0
+    cancelledCount = 0
+  }
+
+  return {
+    requestAnimationFrame,
+    cancelAnimationFrame,
+    flush,
+    flushOnce,
+    resetCounts,
+    get pendingCount() { return pending.size },
+    get scheduledCount() { return scheduledCount },
+    get cancelledCount() { return cancelledCount },
+  }
+}
+
+function createDomEnv(html) {
+  const dom = new JSDOM(html, { url: 'http://localhost/' })
+  const raf = createRafController()
+  dom.window.requestAnimationFrame = raf.requestAnimationFrame
+  dom.window.cancelAnimationFrame = raf.cancelAnimationFrame
+  Object.defineProperty(dom.window, 'innerWidth', { value: 1280, configurable: true })
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true })
+
+  const env = {
+    window: dom.window,
+    document: dom.window.document,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    Event: dom.window.Event,
+    WheelEvent: dom.window.WheelEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    MouseEvent: dom.window.MouseEvent,
+    PointerEvent: dom.window.MouseEvent,
+    FocusEvent: dom.window.FocusEvent,
+    requestAnimationFrame: raf.requestAnimationFrame,
+    cancelAnimationFrame: raf.cancelAnimationFrame,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const saved = Object.entries(env).map(([key, value]) => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, desc]
+  })
+
+  const restore = () => {
+    for (const [key, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    dom.window.close()
+  }
+
+  return { dom, raf, restore }
+}
+
+async function withWheelHarness(fn) {
+  const { dom, raf, restore } = createDomEnv('<div id="host"></div>')
+  const { createRoot } = await import('react-dom/client')
+  const host = dom.window.document.getElementById('host')
+  const root = createRoot(host)
+
+  let zoomInCount = 0
+  let zoomOutCount = 0
+  let zoomResetCount = 0
+  const wheelListenerOptions = []
+
+  const origAddEventListener = dom.window.HTMLElement.prototype.addEventListener
+  dom.window.HTMLElement.prototype.addEventListener = function patchedAddEventListener(type, listener, options) {
+    if (type === 'wheel') {
+      wheelListenerOptions.push(options)
+    }
+    return origAddEventListener.call(this, type, listener, options)
+  }
+
+  let capturedRoot = null
+  const zoomInPdf = () => { zoomInCount++ }
+  const zoomOutPdf = () => { zoomOutCount++ }
+  const zoomResetPdf = () => { zoomResetCount++ }
+  const noop = () => {}
+
+  function TestPdfShortcuts() {
+    const rootRef = useRef(null)
+    usePdfViewShortcuts({
+      rootRef,
+      setLayoutMode: noop,
+      toggleFit: noop,
+      rotateBy: noop,
+      focusPageInput: noop,
+      zoomInPdf,
+      zoomOutPdf,
+      zoomResetPdf,
+    })
+    return createElement('div', {
+      id: 'pdf-root',
+      ref: (node) => {
+        rootRef.current = node
+        capturedRoot = node
+      },
+    })
+  }
+
+  let unmounted = false
+  const unmount = async () => {
+    if (!unmounted) {
+      unmounted = true
+      await act(async () => { root.unmount() })
+    }
+  }
+
+  try {
+    await act(async () => {
+      root.render(createElement(TestPdfShortcuts))
+    })
+    assert.ok(capturedRoot, 'pdf-root should be mounted')
+
+    await fn({
+      dom,
+      raf,
+      rootEl: capturedRoot,
+      wheelListenerOptions,
+      getZoomInCount: () => zoomInCount,
+      getZoomOutCount: () => zoomOutCount,
+      getZoomResetCount: () => zoomResetCount,
+      resetCounts: () => {
+        zoomInCount = 0
+        zoomOutCount = 0
+        zoomResetCount = 0
+        raf.resetCounts()
+      },
+      unmount,
+    })
+  } finally {
+    await unmount()
+    dom.window.HTMLElement.prototype.addEventListener = origAddEventListener
+    restore()
+  }
+}
+
+async function withPopupHarness(fn) {
+  const { dom, raf, restore } = createDomEnv(
+    '<div id="ancestor"><div id="host"></div></div><button id="outside" type="button">Outside</button>',
+  )
+  const { createRoot } = await import('react-dom/client')
+  const host = dom.window.document.getElementById('host')
+  const root = createRoot(host)
+
+  const windowListenerOptions = []
+  const origWinAdd = dom.window.addEventListener.bind(dom.window)
+  dom.window.addEventListener = (type, listener, options) => {
+    if (type === 'scroll' || type === 'resize') {
+      windowListenerOptions.push({ type, options })
+    }
+    return origWinAdd(type, listener, options)
+  }
+
+  let triggerRect = { left: 100, top: 80, bottom: 112, width: 120, height: 32, right: 220 }
+  const popupRect = { left: 0, top: 0, bottom: 200, width: 192, height: 200, right: 192 }
+  let triggerRectReads = 0
+  let popupRectReads = 0
+  let renderCount = 0
+  let api = null
+
+  function TestToolbarPopup() {
+    renderCount++
+    const popup = useFixedToolbarPopup(192)
+    api = popup
+
+    return createElement(
+      'div',
+      null,
+      createElement('button', {
+        id: 'trigger',
+        type: 'button',
+        ref: (node) => {
+          popup.triggerRef.current = node
+          if (node && !node.__patched) {
+            node.__patched = true
+            node.getBoundingClientRect = () => {
+              triggerRectReads++
+              return { ...triggerRect }
+            }
+          }
+        },
+      }, 'Trigger'),
+      popup.open && createElement('div', {
+        id: 'popup',
+        role: 'listbox',
+        ref: (node) => {
+          popup.popupRef.current = node
+          if (node && !node.__patched) {
+            node.__patched = true
+            node.getBoundingClientRect = () => {
+              popupRectReads++
+              return { ...popupRect }
+            }
+          }
+        },
+      }, 'Popup'),
+    )
+  }
+
+  let unmounted = false
+  const unmount = async () => {
+    if (!unmounted) {
+      unmounted = true
+      await act(async () => { root.unmount() })
+    }
+  }
+
+  try {
+    await act(async () => {
+      root.render(createElement(TestToolbarPopup))
+    })
+
+    const openPopup = async () => {
+      await act(async () => {
+        api.toggle()
+      })
+      await act(async () => {
+        raf.flush()
+      })
+    }
+
+    const resetMetrics = () => {
+      triggerRectReads = 0
+      popupRectReads = 0
+      renderCount = 0
+      raf.resetCounts()
+    }
+
+    await fn({
+      dom,
+      raf,
+      openPopup,
+      resetMetrics,
+      unmount,
+      windowListenerOptions,
+      getApi: () => api,
+      getTriggerRectReads: () => triggerRectReads,
+      getPopupRectReads: () => popupRectReads,
+      getTotalRectReads: () => triggerRectReads + popupRectReads,
+      getRenderCount: () => renderCount,
+      setTriggerRect: (next) => { triggerRect = { ...triggerRect, ...next } },
+    })
+  } finally {
+    await unmount()
+    restore()
+  }
+}
+
+let passed = 0
+let failed = 0
+
+async function runTest(name, fn) {
+  try {
+    await fn()
+    console.log(`PASS  ${name}`)
+    passed++
+  } catch (err) {
+    console.error(`FAIL  ${name}`)
+    console.error(err)
+    failed++
+    process.exitCode = 1
+  }
+}
+
+await runTest('usePdfViewShortcuts: 40-tick Ctrl+wheel burst coalesces to 1 commit per frame with synchronous preventDefault/stopPropagation', async () => {
+  await withWheelHarness(async (h) => {
+    assert.equal(h.wheelListenerOptions.length, 1, 'wheel listener should be registered once')
+    assert.deepEqual(h.wheelListenerOptions[0], { passive: false }, 'wheel listener must preserve passive: false')
+
+    let parentSawWheel = false
+    const host = h.dom.window.document.getElementById('host')
+    host.addEventListener('wheel', () => { parentSawWheel = true })
+
+    await act(async () => {
+      for (let i = 0; i < 40; i++) {
+        const event = new h.dom.window.WheelEvent('wheel', {
+          ctrlKey: true,
+          deltaY: -100,
+          bubbles: true,
+          cancelable: true,
+        })
+        h.rootEl.dispatchEvent(event)
+        assert.equal(event.defaultPrevented, true, `tick ${i} must synchronously call preventDefault()`)
+      }
+    })
+
+    assert.equal(parentSawWheel, false, 'Ctrl+wheel must synchronously call stopPropagation()')
+    assert.equal(h.getZoomInCount(), 0, 'zoomInPdf must wait for animation frame flush')
+    assert.equal(h.raf.scheduledCount, 1, '40 wheel ticks in one frame must schedule only 1 rAF')
+
+    await act(async () => {
+      h.raf.flushOnce()
+    })
+
+    assert.equal(h.getZoomInCount(), 1, '40-tick burst in one frame must coalesce to 1 zoomInPdf commit')
+    assert.equal(h.getZoomOutCount(), 0, 'negative deltaY burst must not call zoomOutPdf')
+
+    // 4 frames x 10 ticks = 40 ticks -> 4 commits (matching benchmark contract)
+    h.resetCounts()
+    for (let frame = 0; frame < 4; frame++) {
+      await act(async () => {
+        for (let tick = 0; tick < 10; tick++) {
+          h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', {
+            metaKey: true,
+            deltaY: 120,
+            bubbles: true,
+            cancelable: true,
+          }))
+        }
+      })
+      await act(async () => {
+        h.raf.flushOnce()
+      })
+    }
+
+    assert.equal(h.raf.scheduledCount, 4, '4 frames of ticks should schedule 4 rAFs')
+    assert.equal(h.getZoomOutCount(), 4, '40-tick burst across 4 frames must coalesce to 4 zoomOutPdf commits')
+  })
+})
+
+await runTest('usePdfViewShortcuts: ignores unmodified/zero-delta wheel events and opposing ticks summing to zero', async () => {
+  await withWheelHarness(async (h) => {
+    const plainWheel = new h.dom.window.WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true })
+    const zeroWheel = new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: 0, bubbles: true, cancelable: true })
+    await act(async () => {
+      h.rootEl.dispatchEvent(plainWheel)
+      h.rootEl.dispatchEvent(zeroWheel)
+    })
+    assert.equal(plainWheel.defaultPrevented, false, 'unmodified wheel must not be prevented')
+    assert.equal(zeroWheel.defaultPrevented, false, 'deltaY === 0 wheel must not be prevented')
+    assert.equal(h.raf.scheduledCount, 0, 'ignored wheel events must not schedule rAF')
+
+    // Opposing ticks cancelling out to 0 within a single frame
+    await act(async () => {
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true }))
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: 100, bubbles: true, cancelable: true }))
+    })
+    await act(async () => {
+      h.raf.flushOnce()
+    })
+    assert.equal(h.getZoomInCount(), 0, 'zero-sum ticks must not zoom in')
+    assert.equal(h.getZoomOutCount(), 0, 'zero-sum ticks must not zoom out')
+  })
+})
+
+await runTest('usePdfViewShortcuts: effect cleanup cancels pending wheel rAF and keyboard zoom shortcuts still work', async () => {
+  await withWheelHarness(async (h) => {
+    // Keyboard zoom shortcuts remain synchronous
+    await act(async () => {
+      h.dom.window.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { ctrlKey: true, key: '=', bubbles: true, cancelable: true }))
+      h.dom.window.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { ctrlKey: true, key: '-', bubbles: true, cancelable: true }))
+      h.dom.window.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { ctrlKey: true, key: '0', bubbles: true, cancelable: true }))
+    })
+    assert.equal(h.getZoomInCount(), 1, 'Ctrl+= must still invoke zoomInPdf')
+    assert.equal(h.getZoomOutCount(), 1, 'Ctrl+- must still invoke zoomOutPdf')
+    assert.equal(h.getZoomResetCount(), 1, 'Ctrl+0 must still invoke zoomResetPdf')
+
+    h.resetCounts()
+    await act(async () => {
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -120, bubbles: true, cancelable: true }))
+    })
+    assert.equal(h.raf.pendingCount, 1, 'wheel tick should schedule 1 pending rAF')
+
+    await h.unmount()
+    assert.equal(h.raf.pendingCount, 0, 'unmount must cancel pending wheel rAF')
+    assert.equal(h.raf.cancelledCount, 1, 'cancelAnimationFrame must be called on cleanup')
+
+    await act(async () => {
+      h.raf.flush()
+    })
+    assert.equal(h.getZoomInCount(), 0, 'cancelled wheel rAF must not invoke zoomInPdf after unmount')
+  })
+})
+
+await runTest('useFixedToolbarPopup: registers passive resize and capture-passive scroll listeners, coalesces 40 scrolls with zero redundant state commits when geometry is unchanged', async () => {
+  await withPopupHarness(async (h) => {
+    await h.openPopup()
+    const resizeReg = h.windowListenerOptions.find((entry) => entry.type === 'resize')
+    const scrollReg = h.windowListenerOptions.find((entry) => entry.type === 'scroll')
+    assert.deepEqual(resizeReg?.options, { passive: true }, 'resize listener must be passive')
+    assert.deepEqual(scrollReg?.options, { capture: true, passive: true }, 'scroll listener must be capture + passive')
+
+    const initialPosition = h.getApi().position
+    assert.ok(initialPosition, 'initial popup position should be computed')
+    h.resetMetrics()
+
+    const ancestor = h.dom.window.document.getElementById('ancestor')
+    await act(async () => {
+      for (let i = 0; i < 40; i++) {
+        ancestor.dispatchEvent(new h.dom.window.Event('scroll', { bubbles: false }))
+      }
+    })
+
+    assert.equal(h.getTotalRectReads(), 0, 'scroll events must defer getBoundingClientRect until rAF')
+    assert.equal(h.raf.scheduledCount, 1, '40 scroll events in one frame must coalesce to 1 rAF')
+
+    await act(async () => {
+      h.raf.flushOnce()
+    })
+
+    assert.equal(h.getTriggerRectReads(), 1, 'coalesced rAF should read trigger rect once')
+    assert.equal(h.getPopupRectReads(), 1, 'coalesced rAF should read popup rect once')
+    assert.equal(h.getRenderCount(), 0, 'unchanged coordinates must not trigger redundant React re-renders')
+    assert.equal(h.getApi().position, initialPosition, 'position object identity must be preserved when unchanged')
+  })
+})
+
+await runTest('useFixedToolbarPopup: coalesces scroll + resize into 1 update when geometry changes, cancels pending rAF on close/unmount, and preserves Escape/outside dismissal', async () => {
+  await withPopupHarness(async (h) => {
+    await h.openPopup()
+    h.resetMetrics()
+
+    const ancestor = h.dom.window.document.getElementById('ancestor')
+    h.setTriggerRect({ left: 180, top: 120, bottom: 152 })
+
+    await act(async () => {
+      for (let i = 0; i < 15; i++) {
+        ancestor.dispatchEvent(new h.dom.window.Event('scroll', { bubbles: false }))
+      }
+      h.dom.window.dispatchEvent(new h.dom.window.Event('resize'))
+    })
+
+    assert.equal(h.raf.scheduledCount, 1, 'scroll and resize in same frame must share 1 rAF')
+
+    await act(async () => {
+      h.raf.flushOnce()
+    })
+
+    assert.equal(h.getTotalRectReads(), 2, 'single coalesced update reads trigger and popup once')
+    assert.equal(h.getRenderCount(), 1, 'changed coordinates trigger exactly 1 re-render')
+    assert.deepEqual(h.getApi().position, { left: 180, top: 156, width: 192 })
+
+    // Closing popup cancels pending reposition frame
+    h.resetMetrics()
+    await act(async () => {
+      ancestor.dispatchEvent(new h.dom.window.Event('scroll', { bubbles: false }))
+    })
+    assert.equal(h.raf.pendingCount, 1, 'scroll should queue 1 reposition rAF')
+
+    await act(async () => {
+      h.dom.window.document.dispatchEvent(new h.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    assert.equal(h.getApi().open, false, 'Escape must still close popup')
+    assert.equal(h.raf.cancelledCount, 1, 'closing popup must cancel pending reposition rAF')
+
+    // Reopen, queue scroll rAF, and unmount
+    await h.openPopup()
+    h.resetMetrics()
+    await act(async () => {
+      ancestor.dispatchEvent(new h.dom.window.Event('scroll', { bubbles: false }))
+    })
+    assert.equal(h.raf.pendingCount, 1, 'scroll should queue 1 reposition rAF before unmount')
+
+    await h.unmount()
+    assert.equal(h.raf.pendingCount, 0, 'unmount must cancel pending reposition rAF')
+    await act(async () => {
+      h.raf.flush()
+    })
+    assert.equal(h.getTotalRectReads(), 0, 'cancelled reposition rAF must not read layout after unmount')
+  })
+})
+
+if (failed > 0 || process.exitCode) {
+  console.error(`\n${passed} passed, ${failed} failed`)
+  process.exit(1)
+}
+console.log(`\n${passed} passed`)
