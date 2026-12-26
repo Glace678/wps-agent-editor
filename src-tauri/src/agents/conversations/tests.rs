@@ -357,3 +357,233 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
     }
     assert!(notices.lock().is_empty());
 }
+
+struct CountingReader {
+    remaining: usize,
+    total_read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let count = buf.len().min(self.remaining);
+        buf[..count].fill(b'a');
+        self.remaining -= count;
+        self.total_read.fetch_add(count, Ordering::SeqCst);
+        Ok(count)
+    }
+}
+
+#[test]
+fn read_capped_reader_stops_at_limit_plus_one_bytes() {
+    let limit = 1024usize;
+    let total_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = CountingReader {
+        remaining: limit + 100_000,
+        total_read: Arc::clone(&total_read),
+    };
+    match read_capped_reader(reader, limit) {
+        Err(CappedReadError::TooLarge { read_bytes }) => {
+            assert_eq!(read_bytes, limit + 1);
+        }
+        other => panic!("expected TooLarge error, got {:?}", other.is_ok()),
+    }
+    assert_eq!(total_read.load(Ordering::SeqCst), limit + 1);
+}
+
+#[test]
+fn get_rejects_oversized_record_with_structured_error_without_reading_past_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "oversized-record";
+    let path = root.join(format!("{id}.json"));
+    fs::write(&path, vec![b'x'; 2048]).unwrap();
+
+    let err = store.get_with_limit(id, 512).unwrap_err();
+    assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+    let details = err.details.as_ref().expect("structured details expected");
+    assert_eq!(details["limitBytes"], 512);
+    assert_eq!(details["readBytes"], 513);
+}
+
+#[test]
+fn save_enforces_message_content_attachment_and_summary_caps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root, temp.path())
+        .unwrap()
+        .with_max_conversations(2);
+
+    // 1. Message count cap.
+    let too_many_messages: Vec<ConversationMessage> = (0..=MAX_MESSAGES_PER_CONVERSATION)
+        .map(|index| ConversationMessage {
+            role: ChatRole::User,
+            content: format!("m-{index}"),
+            attachments: None,
+            timestamp: None,
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-msgs".into(),
+            title: Some("Overflow".into()),
+            messages: too_many_messages,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(
+        err.details.as_ref().unwrap()["kind"],
+        "conversation-messages"
+    );
+
+    // 2. Per-message content length cap.
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-content".into(),
+            title: Some("Huge msg".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-content");
+
+    // 3. Per-message attachment count cap.
+    let too_many_attachments: Vec<ConversationAttachment> = (0..=MAX_ATTACHMENTS_PER_MESSAGE)
+        .map(|index| ConversationAttachment {
+            name: format!("file-{index}.txt"),
+            path: format!("file-{index}.txt"),
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-attachments".into(),
+            title: Some("Attachments".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "with attachments".into(),
+                attachments: Some(too_many_attachments),
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::TOO_MANY_ATTACHMENTS);
+
+    // 4. Normal saves succeed up to max_conversations, updates to existing still succeed,
+    //    and a new conversation beyond the cap is rejected cleanly.
+    for id in ["conv-1", "conv-2"] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(format!("Title {id}")),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "normal message".into(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+    }
+    assert_eq!(store.list().len(), 2);
+
+    // Updating an existing conversation at the cap must still succeed.
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-1".into(),
+            title: Some("Updated conv-1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "updated content".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    // Adding a 3rd distinct conversation exceeds max_conversations (2).
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "conv-3".into(),
+            title: Some("Third".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "should fail".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "conversation-count");
+    assert_eq!(store.list().len(), 2);
+}
+
+#[test]
+fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+    for id in ["alpha", "beta"] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(format!("Title {id}")),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+    }
+
+    let first = store.list();
+    let second = store.list();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+    let alpha_before = first
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .cloned()
+        .unwrap();
+
+    // Saving an unrelated conversation reuses the existing Arc for `alpha`.
+    store
+        .save(ConversationSaveRequest {
+            id: "gamma".into(),
+            title: Some("Title gamma".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "hello gamma".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let after_save = store.list();
+    assert!(!Arc::ptr_eq(&first, &after_save));
+    let alpha_after = after_save
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .unwrap();
+    assert!(Arc::ptr_eq(&alpha_before, alpha_after));
+
+    // Deleting `beta` also reuses the existing Arc for `alpha`.
+    assert!(store.delete("beta").unwrap());
+    let after_delete = store.list();
+    let alpha_after_delete = after_delete
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .unwrap();
+    assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
+}
