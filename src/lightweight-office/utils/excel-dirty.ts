@@ -153,12 +153,15 @@ function mixU32(state: HashState, value: number): void {
 
 function mixString(state: HashState, text: string): void {
   const len = text.length
-  mixU32(state, len)
+  let h1 = Math.imul(state.h1 ^ len, FNV_PRIME_1)
+  let h2 = Math.imul(state.h2 ^ ((len << 13) | (len >>> 19)), FNV_PRIME_2)
   for (let i = 0; i < len; i += 1) {
     const code = text.charCodeAt(i)
-    state.h1 = Math.imul(state.h1 ^ code, FNV_PRIME_1) >>> 0
-    state.h2 = Math.imul((state.h2 ^ (code + i)) >>> 0, FNV_PRIME_2) >>> 0
+    h1 = Math.imul(h1 ^ code, FNV_PRIME_1)
+    h2 = Math.imul(h2 ^ (code + i), FNV_PRIME_2)
   }
+  state.h1 = h1 >>> 0
+  state.h2 = h2 >>> 0
 }
 
 function mixNumber(state: HashState, value: number): void {
@@ -253,6 +256,102 @@ function hashSheetExtraValue(state: HashState, value: unknown): void {
   mixU32(state, sub.h2)
 }
 
+/**
+ * Fast path for standard `{ fa, t }` cell type descriptors.
+ * Streams the exact same sequence as `hashJsonValue` in sorted key order
+ * (`fa` < `t`) without allocating or sorting an `Object.keys` array.
+ */
+function hashCellType(state: HashState, ct: unknown): void {
+  if (ct === null || ct === undefined) {
+    mixU32(state, 0x10)
+    return
+  }
+  if (typeof ct !== 'object' || Array.isArray(ct)) {
+    hashJsonValue(state, ct)
+    return
+  }
+  const record = ct as Record<string, unknown>
+  let hasFa = false
+  let hasT = false
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue
+    if (key === 'fa') {
+      hasFa = true
+    } else if (key === 't') {
+      hasT = true
+    } else {
+      hashJsonValue(state, ct)
+      return
+    }
+  }
+  let h1 = Math.imul(state.h1 ^ 0x60, FNV_PRIME_1)
+  let h2 = Math.imul(state.h2 ^ (0x60 << 13), FNV_PRIME_2)
+  if (hasFa) {
+    const fa = record.fa
+    if (fa !== undefined) {
+      // Exact hashJsonValue wire sequence for key 'fa': 0x62, len=2, 'f'(102), 'a'(97)
+      h1 = Math.imul(h1 ^ 0x62, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ (0x62 << 13), FNV_PRIME_2)
+      h1 = Math.imul(h1 ^ 2, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ (2 << 13), FNV_PRIME_2)
+      h1 = Math.imul(h1 ^ 102, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ 102, FNV_PRIME_2)
+      h1 = Math.imul(h1 ^ 97, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ 98, FNV_PRIME_2)
+      if (typeof fa === 'string') {
+        const len = fa.length
+        h1 = Math.imul(h1 ^ 0x40, FNV_PRIME_1)
+        h2 = Math.imul(h2 ^ (0x40 << 13), FNV_PRIME_2)
+        h1 = Math.imul(h1 ^ len, FNV_PRIME_1)
+        h2 = Math.imul(h2 ^ ((len << 13) | (len >>> 19)), FNV_PRIME_2)
+        for (let i = 0; i < len; i += 1) {
+          const code = fa.charCodeAt(i)
+          h1 = Math.imul(h1 ^ code, FNV_PRIME_1)
+          h2 = Math.imul(h2 ^ (code + i), FNV_PRIME_2)
+        }
+      } else {
+        state.h1 = h1 >>> 0
+        state.h2 = h2 >>> 0
+        hashJsonValue(state, fa)
+        h1 = state.h1
+        h2 = state.h2
+      }
+    }
+  }
+  if (hasT) {
+    const t = record.t
+    if (t !== undefined) {
+      // Exact hashJsonValue wire sequence for key 't': 0x62, len=1, 't'(116)
+      h1 = Math.imul(h1 ^ 0x62, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ (0x62 << 13), FNV_PRIME_2)
+      h1 = Math.imul(h1 ^ 1, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ (1 << 13), FNV_PRIME_2)
+      h1 = Math.imul(h1 ^ 116, FNV_PRIME_1)
+      h2 = Math.imul(h2 ^ 116, FNV_PRIME_2)
+      if (typeof t === 'string') {
+        const len = t.length
+        h1 = Math.imul(h1 ^ 0x40, FNV_PRIME_1)
+        h2 = Math.imul(h2 ^ (0x40 << 13), FNV_PRIME_2)
+        h1 = Math.imul(h1 ^ len, FNV_PRIME_1)
+        h2 = Math.imul(h2 ^ ((len << 13) | (len >>> 19)), FNV_PRIME_2)
+        for (let i = 0; i < len; i += 1) {
+          const code = t.charCodeAt(i)
+          h1 = Math.imul(h1 ^ code, FNV_PRIME_1)
+          h2 = Math.imul(h2 ^ (code + i), FNV_PRIME_2)
+        }
+      } else {
+        state.h1 = h1 >>> 0
+        state.h2 = h2 >>> 0
+        hashJsonValue(state, t)
+        h1 = state.h1
+        h2 = state.h2
+      }
+    }
+  }
+  state.h1 = Math.imul(h1 ^ 0x61, FNV_PRIME_1) >>> 0
+  state.h2 = Math.imul(h2 ^ (0x61 << 13), FNV_PRIME_2) >>> 0
+}
+
 /** Hash the 21 document-content fields of one cell without allocating objects. */
 function hashCellContent(state: HashState, cell: Cell | null | undefined): void {
   if (cell == null) {
@@ -265,7 +364,7 @@ function hashCellContent(state: HashState, cell: Cell | null | undefined): void 
   hashJsonValue(state, c.bg ?? null)
   hashJsonValue(state, c.bl ?? null)
   hashJsonValue(state, c.cl ?? null)
-  hashJsonValue(state, c.ct ?? null)
+  hashCellType(state, c.ct)
   hashJsonValue(state, c.f ?? null)
   hashJsonValue(state, c.fc ?? null)
   hashJsonValue(state, c.ff ?? null)

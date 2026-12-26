@@ -1,12 +1,12 @@
 use super::*;
 use std::{collections::HashMap, sync::OnceLock};
 
-/// Per-`(provider_id, api)` bitmask of optional request features that a remote
-/// gateway rejected with HTTP 400, cached in memory so subsequent turns skip
-/// rejected fields immediately without paying an extra 400 roundtrip.
+/// Per-`(provider_id, api, model)` bitmask of optional request features that a
+/// remote gateway rejected with HTTP 400, cached in memory so subsequent turns
+/// skip rejected fields immediately without paying an extra 400 roundtrip.
 const FEAT_STREAM_OPTIONS: u32 = 1 << 0;
 const FEAT_REASONING_EFFORT: u32 = 1 << 1;
-const FEAT_THINKING: u32 = 1 << 2;
+pub(super) const FEAT_THINKING: u32 = 1 << 2;
 const FEAT_ENABLE_THINKING: u32 = 1 << 3;
 const FEAT_REASONING_OBJECT: u32 = 1 << 4;
 const FEAT_PROMPT_CACHE_KEY: u32 = 1 << 5;
@@ -17,32 +17,47 @@ const FEAT_REASONING_CONTENT: u32 = 1 << 9;
 const MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES: usize = 256;
 const MAX_400_DOWNGRADE_ATTEMPTS: usize = 5;
 
-fn unsupported_features_cache() -> &'static parking_lot::Mutex<HashMap<(String, String), u32>> {
-    static CACHE: OnceLock<parking_lot::Mutex<HashMap<(String, String), u32>>> = OnceLock::new();
+const RFC3986_UNRESERVED_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+
+type UnsupportedFeatureKey = (String, String, String);
+type UnsupportedFeatureCache = parking_lot::Mutex<HashMap<UnsupportedFeatureKey, u32>>;
+
+fn unsupported_features_cache() -> &'static UnsupportedFeatureCache {
+    static CACHE: OnceLock<UnsupportedFeatureCache> = OnceLock::new();
     CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
-pub(super) fn cached_unsupported_features(provider: &ResolvedProvider) -> u32 {
+fn unsupported_feature_cache_key(
+    provider: &ResolvedProvider,
+    model: &str,
+) -> UnsupportedFeatureKey {
+    (provider.id.clone(), provider.api.clone(), model.to_owned())
+}
+
+pub(super) fn cached_unsupported_features(provider: &ResolvedProvider, model: &str) -> u32 {
+    let key = unsupported_feature_cache_key(provider, model);
     unsupported_features_cache()
         .lock()
-        .get(&(provider.id.clone(), provider.api.clone()))
+        .get(&key)
         .copied()
         .unwrap_or(0)
 }
 
-fn record_unsupported_features(provider: &ResolvedProvider, flags: u32) {
+pub(super) fn record_unsupported_features(provider: &ResolvedProvider, model: &str, flags: u32) {
     if flags == 0 {
         return;
     }
+    let key = unsupported_feature_cache_key(provider, model);
     let mut cache = unsupported_features_cache().lock();
-    if cache.len() >= MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES
-        && !cache.contains_key(&(provider.id.clone(), provider.api.clone()))
-    {
+    if cache.len() >= MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES && !cache.contains_key(&key) {
         cache.clear();
     }
-    let entry = cache
-        .entry((provider.id.clone(), provider.api.clone()))
-        .or_insert(0);
+    let entry = cache.entry(key).or_insert(0);
     *entry |= flags;
 }
 
@@ -83,7 +98,10 @@ fn classify_openai_dialect(provider: &ResolvedProvider, model: &str) -> OpenAiRe
     if provider_lower.contains("minimax") || model_lower.contains("minimax") {
         return OpenAiReasoningDialect::MiniMax;
     }
-    if provider_lower.contains("qwen") || model_lower.contains("qwen") {
+    if provider_lower.contains("qwen")
+        || model_lower.contains("qwen")
+        || model_lower.contains("qwq")
+    {
         return OpenAiReasoningDialect::Qwen;
     }
     if provider_lower.contains("moonshot")
@@ -97,10 +115,7 @@ fn classify_openai_dialect(provider: &ResolvedProvider, model: &str) -> OpenAiRe
     {
         return OpenAiReasoningDialect::ThinkingToggle;
     }
-    if matches!(provider.protocol, ProviderProtocol::Openai) {
-        return OpenAiReasoningDialect::OpenAi;
-    }
-    OpenAiReasoningDialect::ThinkingToggle
+    OpenAiReasoningDialect::OpenAi
 }
 
 pub(super) fn is_official_openai_endpoint(provider: &ResolvedProvider) -> bool {
@@ -170,8 +185,9 @@ pub(super) async fn complete_openai(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider);
+    let mut unsupported = cached_unsupported_features(provider, model);
     let mut payload = None;
+    let mut last_error = None;
     for _attempt in 0..MAX_400_DOWNGRADE_ATTEMPTS {
         let body = openai_request_body(
             provider,
@@ -194,23 +210,30 @@ pub(super) async fn complete_openai(
                 let rejected = detect_rejected_openai_features(&error, &body, unsupported);
                 if rejected != 0 {
                     log::warn!(
-                        "provider {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
-                        provider.id
+                        "provider {} model {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
+                        provider.id,
+                        model
                     );
                     unsupported |= rejected;
-                    record_unsupported_features(provider, rejected);
+                    record_unsupported_features(provider, model, rejected);
+                    last_error = Some(error);
                     continue;
                 }
                 return Err(error);
             }
         }
     }
-    let payload = payload.ok_or_else(|| {
-        AppError::new(
-            codes::PROVIDER_HTTP_ERROR,
-            "Provider rejected the request after optional feature downgrades",
-        )
-    })?;
+    let payload = match payload {
+        Some(value) => value,
+        None => {
+            return Err(last_error.unwrap_or_else(|| {
+                AppError::new(
+                    codes::PROVIDER_HTTP_ERROR,
+                    "Provider rejected the request after optional feature downgrades",
+                )
+            }));
+        }
+    };
     let (text, reasoning_content, usage) = match payload {
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
@@ -366,7 +389,7 @@ pub(super) fn anthropic_request_body(
     anthropic_request_body_with_flags(model, reasoning, messages, 0)
 }
 
-fn anthropic_request_body_with_flags(
+pub(super) fn anthropic_request_body_with_flags(
     model: &str,
     reasoning: &Option<Value>,
     messages: &[ProviderMessage],
@@ -449,8 +472,9 @@ pub(super) async fn complete_anthropic(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider);
+    let mut unsupported = cached_unsupported_features(provider, model);
     let mut payload = None;
+    let mut last_error = None;
     for _attempt in 0..MAX_400_DOWNGRADE_ATTEMPTS {
         let body = anthropic_request_body_with_flags(model, reasoning, messages, unsupported);
         let request = store
@@ -468,23 +492,30 @@ pub(super) async fn complete_anthropic(
                 let rejected = detect_rejected_anthropic_features(&error, &body, unsupported);
                 if rejected != 0 {
                     log::warn!(
-                        "anthropic provider {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
-                        provider.id
+                        "anthropic provider {} model {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
+                        provider.id,
+                        model
                     );
                     unsupported |= rejected;
-                    record_unsupported_features(provider, rejected);
+                    record_unsupported_features(provider, model, rejected);
+                    last_error = Some(error);
                     continue;
                 }
                 return Err(error);
             }
         }
     }
-    let payload = payload.ok_or_else(|| {
-        AppError::new(
-            codes::PROVIDER_HTTP_ERROR,
-            "Anthropic provider rejected the request after optional feature downgrades",
-        )
-    })?;
+    let payload = match payload {
+        Some(value) => value,
+        None => {
+            return Err(last_error.unwrap_or_else(|| {
+                AppError::new(
+                    codes::PROVIDER_HTTP_ERROR,
+                    "Anthropic provider rejected the request after optional feature downgrades",
+                )
+            }));
+        }
+    };
     let (text, usage) = match payload {
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
@@ -563,6 +594,22 @@ fn google_request_body_with_flags(
     body
 }
 
+pub(super) fn google_stream_url(api: &str, model: &str) -> String {
+    let root = api.trim_end_matches('/');
+    let versioned = root.ends_with("/v1") || root.ends_with("/v1beta");
+    let mut normalized_model = model.trim();
+    while let Some(stripped) = normalized_model.strip_prefix("models/") {
+        normalized_model = stripped;
+    }
+    let encoded_model =
+        percent_encoding::utf8_percent_encode(normalized_model, RFC3986_UNRESERVED_ENCODE_SET);
+    if versioned {
+        format!("{root}/models/{encoded_model}:streamGenerateContent?alt=sse")
+    } else {
+        format!("{root}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse")
+    }
+}
+
 pub(super) async fn complete_google(
     store: &ProviderStore,
     provider: &ResolvedProvider,
@@ -571,15 +618,7 @@ pub(super) async fn complete_google(
     messages: &[ProviderMessage],
     context: &CompletionContext<'_>,
 ) -> AppResult<ProviderCompletion> {
-    let root = provider.api.trim_end_matches('/');
-    let versioned = root.ends_with("/v1") || root.ends_with("/v1beta");
-    let encoded_model =
-        percent_encoding::utf8_percent_encode(model, percent_encoding::NON_ALPHANUMERIC);
-    let url = if versioned {
-        format!("{root}/models/{encoded_model}:streamGenerateContent?alt=sse")
-    } else {
-        format!("{root}/v1beta/models/{encoded_model}:streamGenerateContent?alt=sse")
-    };
+    let url = google_stream_url(&provider.api, model);
     let api_key = store.api_key(&provider.id).await?;
     let observe = |_: &str, value: &Value| {
         if let Some(observer) = context.on_delta {
@@ -590,8 +629,9 @@ pub(super) async fn complete_google(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider);
+    let mut unsupported = cached_unsupported_features(provider, model);
     let mut payload = None;
+    let mut last_error = None;
     for _attempt in 0..2 {
         let body = google_request_body_with_flags(messages, reasoning, unsupported);
         let request = store
@@ -619,21 +659,28 @@ pub(super) async fn complete_google(
                             .contains("thinkingbudget")) =>
             {
                 log::warn!(
-                    "google provider {} rejected thinkingConfig with HTTP 400; retrying without it: {error}",
-                    provider.id
+                    "google provider {} model {} rejected thinkingConfig with HTTP 400; retrying without it: {error}",
+                    provider.id,
+                    model
                 );
                 unsupported |= FEAT_THINKING;
-                record_unsupported_features(provider, FEAT_THINKING);
+                record_unsupported_features(provider, model, FEAT_THINKING);
+                last_error = Some(error);
             }
             Err(error) => return Err(error),
         }
     }
-    let payload = payload.ok_or_else(|| {
-        AppError::new(
-            codes::PROVIDER_HTTP_ERROR,
-            "Google provider rejected the request after optional feature downgrades",
-        )
-    })?;
+    let payload = match payload {
+        Some(value) => value,
+        None => {
+            return Err(last_error.unwrap_or_else(|| {
+                AppError::new(
+                    codes::PROVIDER_HTTP_ERROR,
+                    "Google provider rejected the request after optional feature downgrades",
+                )
+            }));
+        }
+    };
     let (text, usage) = match payload {
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
@@ -655,6 +702,15 @@ pub(super) async fn complete_google(
         reasoning_content: None,
         usage,
     })
+}
+
+fn budget_to_openai_effort(tokens: u64) -> &'static str {
+    match tokens {
+        0 => "none",
+        1..=2048 => "low",
+        2049..=8192 => "medium",
+        _ => "high",
+    }
 }
 
 fn valid_effort(value: &Value) -> Option<&str> {
@@ -787,8 +843,13 @@ fn apply_openai_reasoning(
                         body["reasoning"] = json!({ "max_tokens": tokens });
                     }
                 }
-                OpenAiReasoningDialect::OpenAi
-                | OpenAiReasoningDialect::DeepSeek
+                OpenAiReasoningDialect::OpenAi => {
+                    if unsupported & FEAT_REASONING_EFFORT == 0 {
+                        body["reasoning_effort"] =
+                            Value::String(budget_to_openai_effort(tokens).to_owned());
+                    }
+                }
+                OpenAiReasoningDialect::DeepSeek
                 | OpenAiReasoningDialect::MiniMax
                 | OpenAiReasoningDialect::ThinkingToggle => {
                     if unsupported & FEAT_THINKING == 0 {
@@ -811,6 +872,10 @@ pub(super) fn openai_reasoning_effort(reasoning: &Option<Value>) -> Option<Strin
         "enabled" => Some("medium".to_owned()),
         "disabled" => Some("none".to_owned()),
         "effort" => valid_effort(value).map(str::to_owned),
+        "budget" => {
+            let tokens = uint(value.get("tokens")).unwrap_or(4096).min(262_144);
+            Some(budget_to_openai_effort(tokens).to_owned())
+        }
         _ => None,
     }
 }
@@ -820,6 +885,9 @@ fn apply_anthropic_reasoning(body: &mut Value, reasoning: &Option<Value>, unsupp
         return;
     };
     match value.get("kind").and_then(Value::as_str) {
+        Some("disabled") if unsupported & FEAT_THINKING == 0 => {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
         Some("enabled") if unsupported & FEAT_THINKING == 0 => {
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": 4096 });
             body["max_tokens"] = json!(8192);
@@ -832,11 +900,20 @@ fn apply_anthropic_reasoning(body: &mut Value, reasoning: &Option<Value>, unsupp
             body["max_tokens"] = json!(budget.saturating_add(8192));
         }
         Some("effort") => {
-            if let Some(effort) = value
-                .get("value")
-                .and_then(Value::as_str)
-                .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "max"))
-            {
+            if let Some(raw_effort) = value.get("value").and_then(Value::as_str) {
+                if raw_effort == "none" {
+                    if unsupported & FEAT_THINKING == 0 {
+                        body["thinking"] = json!({ "type": "disabled" });
+                    }
+                    return;
+                }
+                let effort = match raw_effort {
+                    "minimal" | "low" => "low",
+                    "medium" => "medium",
+                    "high" => "high",
+                    "xhigh" | "max" => "max",
+                    _ => return,
+                };
                 if unsupported & FEAT_THINKING == 0 {
                     body["thinking"] = json!({ "type": "adaptive" });
                 }
@@ -889,9 +966,25 @@ pub(super) fn provider_supports_prompt_cache_key(provider: &ResolvedProvider) ->
     is_official_openai_endpoint(provider) || provider.api.contains("opencode.ai")
 }
 
-fn is_http_400(error: &AppError) -> bool {
-    error.code == codes::PROVIDER_HTTP_ERROR
-        && (error.message.contains("HTTP 400") || error.message.contains("400 "))
+pub(super) fn is_http_400(error: &AppError) -> bool {
+    if error.code != codes::PROVIDER_HTTP_ERROR {
+        return false;
+    }
+    if let Some(status) = error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("status"))
+        .and_then(Value::as_u64)
+    {
+        return status == 400;
+    }
+    error
+        .message
+        .strip_prefix("Provider returned HTTP ")
+        .is_some_and(|rest| {
+            rest.strip_prefix("400")
+                .is_some_and(|after| after.is_empty() || after.starts_with([' ', ':']))
+        })
 }
 
 fn detect_rejected_openai_features(error: &AppError, body: &Value, already_disabled: u32) -> u32 {

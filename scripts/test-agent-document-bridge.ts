@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   documentBridge,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
 } from '../src/lightweight-office/agent/document-bridge'
+import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
+import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -764,13 +768,526 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyReadOnlyPresentationAdapter(): Promise<void> {
+  const slideSummaryText = [
+    '[Presentation: 2 slides]',
+    '--- Slide 1: Q4 Roadmap ---',
+    'Ship read-only presentation bridge',
+    '',
+    '--- Slide 2: Milestones ---',
+    'Verify read_document and mutation guard',
+  ].join('\n')
+
+  documentBridge.setPresentation(slideSummaryText, 'deck.pptx')
+  assert.equal(documentBridge.getState().kind, 'presentation')
+  assert.equal(documentBridge.getState().filePath, 'deck.pptx')
+
+  documentBridge.beginRun('pptx-run', 'deck.pptx')
+
+  const readRes = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-run',
+    operationId: 'pptx-read',
+  }) as { success: boolean; content?: string; error?: string }
+  assert.equal(readRes.success, true)
+  assert.equal(readRes.content, slideSummaryText)
+
+  const insertRes = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'pptx-run',
+    operationId: 'pptx-insert',
+    text: 'Should not mutate deck',
+  }) as { success: boolean; changed?: boolean; stale?: boolean; error?: string }
+  assert.equal(insertRes.success, false)
+  assert.equal(insertRes.changed, false)
+  assert.notEqual(insertRes.stale, true)
+  assert.equal(insertRes.error, 'READ_ONLY_PRESENTATION')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  const replaceRes = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'pptx-run',
+    search: 'Roadmap',
+    replace: 'Plan',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(replaceRes.success, false)
+  assert.equal(replaceRes.changed, false)
+  assert.equal(replaceRes.error, 'READ_ONLY_PRESENTATION')
+
+  const batchRes = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'pptx-run',
+    edits: [{ tool: 'insert_text', args: { text: 'Blocked' } }],
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(batchRes.success, false)
+  assert.equal(batchRes.changed, false)
+  assert.equal(batchRes.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.clear()
+  assert.equal(documentBridge.getState().kind, 'none')
+  assert.equal(documentBridge.getState().filePath, null)
+  assert.equal(documentBridge.getState().presentationText, '')
+
+  const staleAfterClose = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-run',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleAfterClose.success, false)
+  assert.equal(staleAfterClose.stale, true)
+  assert.equal(staleAfterClose.error, 'STALE_DOCUMENT_TARGET')
+
+  documentBridge.endRun('pptx-run')
+}
+
+async function verifyPlainTextSystemSourceAndRevisionConflicts(): Promise<void> {
+  const events: DocumentEvent[] = []
+  const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+
+  try {
+    documentBridge.setPlainText('Hello world', 'notes.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    documentBridge.beginRun('text-system-run', 'notes.txt')
+    const firstEdit = await documentBridge.execute({
+      action: 'insertText',
+      text: '!',
+      runId: 'text-system-run',
+      operationId: 'text-op-1',
+      baseRevision: 0,
+    }) as { success: boolean; revision: number }
+    assert.equal(firstEdit.success, true)
+    assert.equal(documentBridge.getState().plainText, 'Hello world!')
+    assert.equal(documentBridge.getState().revision, 1)
+
+    const eventsBeforeSave = events.length
+    documentBridge.setPlainText('Hello world!', 'notes.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 1)
+    assert.equal(
+      events.slice(eventsBeforeSave).some((e) => e.type === 'revision-changed'),
+      false,
+    )
+
+    const secondEdit = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'world',
+      replace: 'agent',
+      runId: 'text-system-run',
+      operationId: 'text-op-2',
+    }) as { success: boolean; revision: number }
+    assert.equal(secondEdit.success, true)
+    assert.equal(documentBridge.getState().plainText, 'Hello agent!')
+    assert.equal(documentBridge.getState().revision, 2)
+
+    documentBridge.setPlainText('Hello agent! (user typed)', 'notes.txt', 'user')
+    assert.equal(documentBridge.getState().revision, 3)
+
+    const conflictEdit = await documentBridge.execute({
+      action: 'insertText',
+      text: ' more',
+      runId: 'text-system-run',
+      operationId: 'text-op-conflict',
+    }) as { success: boolean; error?: string }
+    assert.equal(conflictEdit.success, false)
+    assert.match(conflictEdit.error ?? '', /Document revision conflict/)
+    assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'text-op-conflict'))
+
+    documentBridge.endRun('text-system-run')
+
+    documentBridge.setPlainText('Hello agent! (user typed)', 'notes-copy.txt', 'system')
+    assert.equal(documentBridge.getState().filePath, 'notes-copy.txt')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    const textEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/TextEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(tab\.text,\s*tab\.path \|\| tab\.name,\s*'system'\)/,
+      'restoreTab must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(value,\s*path \|\| 'Untitled\.txt',\s*'system'\)/,
+      'resetDocument must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(textRef\.current,\s*target,\s*'system'\)/,
+      'saveDocument must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainText\(textRef\.current,\s*filePath,\s*'system'\)/,
+      'file-load reuse must pass system source to documentBridge.setPlainText',
+    )
+    assert.match(
+      textEditorSource,
+      /subscribePlainText\(\(value\)\s*=>\s*\{[\s\S]*?applyText\(value,\s*cursor,\s*cursor,\s*true,\s*false\)/,
+      'subscribePlainText callback must not echo back into documentBridge.setPlainText',
+    )
+  } finally {
+    unsubscribeEvents()
+    documentBridge.clear()
+  }
+}
+
+async function verifyOperationAndRequestIdDeduplication(): Promise<void> {
+  const queue = new LiveOperationQueue()
+  let appliedCount = 0
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+
+  const firstPromise = queue.enqueue({ operationId: 'op-same-123' }, async () => {
+    appliedCount += 1
+    await firstGate
+    return { appliedCount }
+  })
+  const concurrentDupPromise = queue.enqueue({ operationId: 'op-same-123' }, async () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.strictEqual(concurrentDupPromise, firstPromise)
+  releaseFirst()
+  const [firstResult, concurrentDupResult] = await Promise.all([firstPromise, concurrentDupPromise])
+  assert.deepEqual(firstResult, { appliedCount: 1 })
+  assert.deepEqual(concurrentDupResult, { appliedCount: 1 })
+  assert.equal(appliedCount, 1)
+
+  const settledDupResult = await queue.enqueue({ operationId: 'op-same-123' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.deepEqual(settledDupResult, { appliedCount: 1 })
+  assert.equal(appliedCount, 1)
+
+  const distinctResult = await queue.enqueue({ operationId: 'op-distinct-456' }, () => {
+    appliedCount += 1
+    return { appliedCount }
+  })
+  assert.deepEqual(distinctResult, { appliedCount: 2 })
+
+  for (const ctx of [{ operationId: '' }, { operationId: '   ' }, {}]) {
+    await queue.enqueue(ctx, () => {
+      appliedCount += 1
+      return { appliedCount }
+    })
+  }
+  assert.equal(appliedCount, 5)
+
+  let flakyAttempts = 0
+  await assert.rejects(
+    queue.enqueue({ operationId: 'op-flaky' }, () => {
+      flakyAttempts += 1
+      throw new Error('TRANSIENT_FAILURE')
+    }),
+    /TRANSIENT_FAILURE/,
+  )
+  const retriedSameId = await queue.enqueue({ operationId: 'op-flaky' }, () => {
+    flakyAttempts += 1
+    return { ok: true, attempt: flakyAttempts }
+  })
+  assert.deepEqual(retriedSameId, { ok: true, attempt: 2 })
+
+  const terminalQueue = new LiveOperationQueue({ cacheRejections: true })
+  let terminalAttempts = 0
+  await assert.rejects(
+    terminalQueue.enqueue({ operationId: 'op-terminal-err' }, () => {
+      terminalAttempts += 1
+      throw new Error('TERMINAL_FAILURE')
+    }),
+    /TERMINAL_FAILURE/,
+  )
+  await assert.rejects(
+    terminalQueue.enqueue({ operationId: 'op-terminal-err' }, () => {
+      terminalAttempts += 1
+      return 'should-not-run'
+    }),
+    /TERMINAL_FAILURE/,
+  )
+  assert.equal(terminalAttempts, 1)
+
+  const lruQueue = new LiveOperationQueue()
+  let lruExecutions = 0
+  for (let i = 0; i < 128; i++) {
+    await lruQueue.enqueue({ operationId: `op-lru-${i}` }, () => {
+      lruExecutions += 1
+      return i
+    })
+  }
+  assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => 999), 0)
+  await lruQueue.enqueue({ operationId: 'op-lru-128' }, () => {
+    lruExecutions += 1
+    return 128
+  })
+  assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => 999), 0)
+  assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-1' }, () => 1001), 1001)
+
+  documentBridge.setPlainText('Initial', 'dedupe.txt', 'system')
+  const firstBridgeInsert = await documentBridge.execute({
+    action: 'insertText',
+    text: ' +once',
+    operationId: 'bridge-dedupe-op-1',
+  }) as { success: boolean; revision: number }
+  const dupBridgeInsert = await documentBridge.execute({
+    action: 'insertText',
+    text: ' +once',
+    operationId: 'bridge-dedupe-op-1',
+  }) as { success: boolean; revision: number }
+  assert.equal(firstBridgeInsert.success, true)
+  assert.deepEqual(dupBridgeInsert, firstBridgeInsert)
+  assert.equal(documentBridge.getState().plainText, 'Initial +once')
+
+  const readEmpty1 = await documentBridge.execute({ action: 'readDocument', operationId: '' }) as { content: string }
+  assert.equal(readEmpty1.content, 'Initial +once')
+  documentBridge.setPlainText('Updated', 'dedupe.txt', 'user')
+  const readEmpty2 = await documentBridge.execute({ action: 'readDocument', operationId: '' }) as { content: string }
+  assert.equal(readEmpty2.content, 'Updated')
+  documentBridge.clear()
+
+  let bridgeExecCount = 0
+  const sentAnswers: Array<{ requestId: string; result: unknown }> = []
+  let releaseBridgeExec!: () => void
+  const bridgeExecGate = new Promise<void>((resolve) => { releaseBridgeExec = resolve })
+
+  const handleCommand = createAgentCommandHandler({
+    maxCachedRequests: 2,
+    execute: async (command) => {
+      bridgeExecCount += 1
+      if (command.operationId === 'req-gate-op') {
+        await bridgeExecGate
+      }
+      return { success: true, count: bridgeExecCount, action: command.action }
+    },
+    sendDocumentResult: async (requestId, result) => {
+      sentAnswers.push({ requestId, result })
+    },
+  })
+
+  const p1 = handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  const p2 = handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  releaseBridgeExec()
+  await Promise.all([p1, p2])
+  assert.equal(bridgeExecCount, 1)
+  assert.equal(sentAnswers.length, 1)
+
+  await handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A', operationId: 'req-gate-op' } })
+  assert.equal(bridgeExecCount, 1)
+  assert.equal(sentAnswers.length, 2)
+
+  await handleCommand({ requestId: 'req-2', command: { action: 'insertText', text: 'B' } })
+  await handleCommand({ requestId: 'req-3', command: { action: 'insertText', text: 'C' } })
+  assert.equal(bridgeExecCount, 3)
+  await handleCommand({ requestId: 'req-1', command: { action: 'insertText', text: 'A' } })
+  assert.equal(bridgeExecCount, 4)
+}
+
+async function verifyRunGenerationAcrossTabBounceAndLazyLatch(): Promise<void> {
+  // R1a: Tab A -> Tab B -> reloaded Tab A invalidates runs bound to prior generation of Tab A.
+  documentBridge.setPlainText('Original Tab A', 'tab-a.txt', 'system')
+  documentBridge.beginRun('bounce-run', 'tab-a.txt')
+
+  const first = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'bounce-run',
+    search: 'Original',
+    replace: 'Edited',
+  }) as { success: boolean }
+  assert.equal(first.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Edited Tab A')
+
+  documentBridge.setPlainText('Tab B content', 'tab-b.txt', 'system')
+  documentBridge.setPlainText('Reloaded Tab A', 'tab-a.txt', 'system')
+
+  const second = await documentBridge.execute({
+    action: 'replaceText',
+    runId: 'bounce-run',
+    search: 'Reloaded',
+    replace: 'StaleOverwrite',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(second.success, false)
+  assert.equal(second.stale, true)
+  assert.equal(second.error, 'STALE_DOCUMENT_TARGET')
+  assert.equal(documentBridge.getState().plainText, 'Reloaded Tab A')
+  documentBridge.endRun('bounce-run')
+  documentBridge.clear()
+
+  // R1b: beginRun before the target tab finishes mounting must lazy-latch its generation
+  // once the target tab mounts, then still block subsequent bounce-reloads.
+  documentBridge.beginRun('early-mount-run', 'late-tab.txt')
+  documentBridge.setPlainText('Mounted content', 'late-tab.txt', 'system')
+  const latchedRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'early-mount-run',
+  }) as { success: boolean; content?: string }
+  assert.equal(latchedRead.success, true)
+  assert.equal(latchedRead.content, 'Mounted content')
+
+  documentBridge.setPlainText('Other tab', 'other.txt', 'system')
+  documentBridge.setPlainText('Reloaded late tab', 'late-tab.txt', 'system')
+  const bouncedAfterLatch = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'early-mount-run',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(bouncedAfterLatch.success, false)
+  assert.equal(bouncedAfterLatch.stale, true)
+  assert.equal(bouncedAfterLatch.error, 'STALE_DOCUMENT_TARGET')
+
+  documentBridge.endRun('early-mount-run')
+  documentBridge.clear()
+}
+
+function createMultilineCodeAdapter(initial: string): {
+  adapter: CodeEditorAdapter
+  getValue: () => string
+  getEditCount: () => number
+  getCursor: () => { lineNumber: number; column: number }
+} {
+  let value = initial
+  let editCount = 0
+  let cursor = { lineNumber: 1, column: 1 }
+
+  const positionToOffset = (text: string, lineNumber: number, column: number): number => {
+    const lines = text.split('\n')
+    let offset = 0
+    for (let i = 0; i < lineNumber - 1 && i < lines.length; i++) {
+      offset += lines[i].length + 1
+    }
+    return offset + (column - 1)
+  }
+
+  const adapter: CodeEditorAdapter = {
+    getValue: () => value,
+    getPosition: () => ({ ...cursor }),
+    getLineCount: () => value.split('\n').length,
+    getLineMaxColumn: (lineNumber: number) => {
+      const lines = value.split('\n')
+      return (lines[lineNumber - 1]?.length ?? 0) + 1
+    },
+    executeEdits: (_source, nextEdits) => {
+      editCount += 1
+      const ordered = [...nextEdits].sort((a, b) => {
+        if (b.range.startLineNumber !== a.range.startLineNumber) {
+          return b.range.startLineNumber - a.range.startLineNumber
+        }
+        return b.range.startColumn - a.range.startColumn
+      })
+      for (const edit of ordered) {
+        const start = positionToOffset(value, edit.range.startLineNumber, edit.range.startColumn)
+        const end = positionToOffset(value, edit.range.endLineNumber, edit.range.endColumn)
+        value = value.slice(0, start) + edit.text + value.slice(end)
+      }
+    },
+    setPosition: (position) => { cursor = { ...position } },
+    revealPositionInCenter: () => {},
+  }
+
+  return {
+    adapter,
+    getValue: () => value,
+    getEditCount: () => editCount,
+    getCursor: () => ({ ...cursor }),
+  }
+}
+
+async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
+  const initial = 'line one\nline two'
+  const mock = createMultilineCodeAdapter(initial)
+  documentBridge.setPlainText(initial, 'ranges.ts', 'system')
+  documentBridge.setCodeEditor(mock.adapter, 'ranges.ts')
+
+  for (const invalidCmd of [
+    { action: 'insertCodeText' as const, line: 9999, column: 1, text: 'oops' },
+    { action: 'insertCodeText' as const, line: 0, column: 1, text: 'oops' },
+    { action: 'insertCodeText' as const, line: 1, column: 99, text: 'oops' },
+    { action: 'deleteCodeRange' as const, line: 2, column: 3, endLine: 1, endColumn: 2 },
+    { action: 'replaceCodeRange' as const, line: 1, column: 6, endLine: 1, endColumn: 2, replace: 'X' },
+  ]) {
+    const res = await documentBridge.execute(invalidCmd) as { success: boolean; error?: string }
+    assert.equal(res.success, false)
+    assert.equal(res.error, 'INVALID_RANGE')
+  }
+
+  const unmatchedReplace = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'DOES_NOT_EXIST',
+    replace: 'NEW',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(unmatchedReplace.success, false)
+  assert.equal(unmatchedReplace.changed, false)
+  assert.equal(unmatchedReplace.error, 'MATCH_NOT_FOUND')
+  assert.equal(mock.getValue(), initial)
+  assert.equal(mock.getEditCount(), 0)
+  documentBridge.clear()
+
+  // Batch pre-validation rejects malformed batch before executing step 1.
+  documentBridge.setPlainText('Alpha Beta Gamma', 'batch.txt', 'system')
+  const invalidToolBatch = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'Alpha', replace: 'MUTATED_ALPHA' } },
+      { tool: 'not_a_real_tool', args: {} },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; results?: unknown[] }
+  assert.equal(invalidToolBatch.success, false)
+  assert.equal(invalidToolBatch.changed, false)
+  assert.equal(invalidToolBatch.failedIndex, 1)
+  assert.deepEqual(invalidToolBatch.results, [])
+  assert.equal(documentBridge.getState().plainText, 'Alpha Beta Gamma')
+
+  // Plain-text batch rolls back step 1 when step 2 fails at runtime.
+  const plainRollback = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'Alpha', replace: 'MUTATED_ALPHA' } },
+      { tool: 'replace_text', args: { search: 'NON_EXISTENT', replace: 'X' } },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+  assert.equal(plainRollback.success, false)
+  assert.equal(plainRollback.changed, false)
+  assert.equal(plainRollback.failedIndex, 1)
+  assert.equal(plainRollback.error, 'MATCH_NOT_FOUND')
+  assert.equal(documentBridge.getState().plainText, 'Alpha Beta Gamma')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  // Code editor batch rolls back step 1 and restores cursor when step 2 fails.
+  const initialCode = 'const a = 1\nconst b = 2'
+  const codeMock = createMultilineCodeAdapter(initialCode)
+  codeMock.adapter.setPosition({ lineNumber: 2, column: 3 })
+  documentBridge.setPlainText(initialCode, 'batch-code.ts', 'system')
+  documentBridge.setCodeEditor(codeMock.adapter, 'batch-code.ts')
+
+  const codeRollback = await documentBridge.execute({
+    action: 'batchEdits',
+    edits: [
+      { tool: 'replace_text', args: { search: 'const a = 1', replace: 'const a = 999' } },
+      { tool: 'replace_text', args: { search: 'NO_SUCH_SYMBOL', replace: 'nope' } },
+    ],
+  }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+  assert.equal(codeRollback.success, false)
+  assert.equal(codeRollback.changed, false)
+  assert.equal(codeRollback.failedIndex, 1)
+  assert.equal(codeRollback.error, 'MATCH_NOT_FOUND')
+  assert.equal(codeMock.getValue(), initialCode)
+  assert.equal(documentBridge.getState().plainText, initialCode)
+  assert.deepEqual(codeMock.getCursor(), { lineNumber: 2, column: 3 })
+  assert.equal(documentBridge.getState().revision, 0)
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
-  console.log('PASS visible Word, Excel, PDF, and code Agent document operations')
+  await verifyPlainTextSystemSourceAndRevisionConflicts()
+  await verifyOperationAndRequestIdDeduplication()
+  await verifyRunGenerationAcrossTabBounceAndLazyLatch()
+  await verifyCodeRangeValidationAndBatchRollback()
+  console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
 void main().catch((error) => {

@@ -287,15 +287,49 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         return;
     }
 
+    // 1. Preserve the opening user request and all system prompts while
+    // dropping the oldest intermediate tool rounds before the latest pair.
     while total_chars > max_chars {
         let protected_start = messages.len().saturating_sub(2);
-        let Some(drop_index) = messages[..protected_start]
+        let first_user_idx = messages[..protected_start]
             .iter()
-            .position(|message| message.role != "system")
+            .position(|message| message.role == "user");
+        let search_from = first_user_idx.map_or(0, |idx| idx + 1);
+        let Some(relative_drop) = messages
+            .get(search_from..protected_start)
+            .and_then(|slice| slice.iter().position(|message| message.role != "system"))
         else {
             break;
         };
+        let drop_index = search_from + relative_drop;
         let removed = messages.remove(drop_index);
+        total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
+        // If we dropped an intermediate assistant turn and its paired tool-result
+        // user turn is also before the protected tail, drop it together when still
+        // over budget to keep alternating rounds compact.
+        if total_chars > max_chars && removed.role == "assistant" {
+            let protected_start = messages.len().saturating_sub(2);
+            if drop_index < protected_start && messages[drop_index].role == "user" {
+                let paired = messages.remove(drop_index);
+                total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
+            }
+        }
+    }
+
+    // Never leave an assistant turn as the first non-system message (Anthropic
+    // and Gemini reject conversations that do not start with a user turn).
+    while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
+    {
+        if messages[first_non_system].role != "assistant" {
+            break;
+        }
+        let has_later_user = messages[first_non_system + 1..]
+            .iter()
+            .any(|message| message.role == "user");
+        if !has_later_user {
+            break;
+        }
+        let removed = messages.remove(first_non_system);
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
     }
 
@@ -303,32 +337,95 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         return;
     }
 
+    // 2. If still over budget after pruning intermediate rounds, trim the
+    // latest assistant turn (reasoning first, then content), then any earlier
+    // opening user prompt, and finally the latest user tool-result turn.
     let protected_start = messages.len().saturating_sub(2);
-    for message in &mut messages[protected_start..] {
+    for message in messages.iter_mut().skip(protected_start) {
         if total_chars <= max_chars {
             break;
         }
-        if message.role == "system" {
+        if message.role != "assistant" {
             continue;
         }
-        if let Some(reasoning) = message.reasoning_content.as_deref() {
-            let len = reasoning.chars().count();
-            let excess = total_chars.saturating_sub(max_chars);
-            let keep = len.saturating_sub(excess);
-            if keep == 0 {
-                message.reasoning_content = None;
-            } else {
-                message.reasoning_content = Some(truncate_chars(reasoning, keep));
+        trim_message_to_budget(message, &mut total_chars, max_chars);
+    }
+
+    if total_chars > max_chars {
+        for message in messages.iter_mut().take(protected_start) {
+            if total_chars <= max_chars {
+                break;
             }
-            total_chars = total_chars.saturating_sub(len - keep);
+            if message.role == "system" {
+                continue;
+            }
+            trim_message_to_budget(message, &mut total_chars, max_chars);
         }
-        if total_chars > max_chars {
-            let len = message.content.chars().count();
-            let excess = total_chars.saturating_sub(max_chars);
-            let keep = len.saturating_sub(excess);
-            message.content = truncate_chars(&message.content, keep);
-            total_chars = total_chars.saturating_sub(len - keep);
+    }
+
+    if total_chars > max_chars {
+        for message in messages.iter_mut().skip(protected_start) {
+            if total_chars <= max_chars {
+                break;
+            }
+            if message.role == "system" {
+                continue;
+            }
+            trim_message_to_budget(message, &mut total_chars, max_chars);
         }
+    }
+
+    // Drop any earlier opening non-system message that was trimmed completely
+    // empty, then re-enforce the no-leading-assistant invariant.
+    let protected_start = messages.len().saturating_sub(2);
+    let mut idx = 0usize;
+    while idx < protected_start.min(messages.len().saturating_sub(2)) {
+        if messages[idx].role != "system"
+            && messages[idx].content.is_empty()
+            && messages[idx].reasoning_content.is_none()
+        {
+            messages.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+    while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
+    {
+        if messages[first_non_system].role != "assistant" {
+            break;
+        }
+        let has_later_user = messages[first_non_system + 1..]
+            .iter()
+            .any(|message| message.role == "user");
+        if !has_later_user {
+            break;
+        }
+        messages.remove(first_non_system);
+    }
+}
+
+fn trim_message_to_budget(
+    message: &mut ProviderMessage,
+    total_chars: &mut usize,
+    max_chars: usize,
+) {
+    if let Some(reasoning) = message.reasoning_content.as_deref() {
+        let len = reasoning.chars().count();
+        let excess = total_chars.saturating_sub(max_chars);
+        let keep = len.saturating_sub(excess);
+        if keep == 0 {
+            message.reasoning_content = None;
+        } else {
+            message.reasoning_content = Some(truncate_chars(reasoning, keep));
+        }
+        *total_chars = total_chars.saturating_sub(len - keep);
+    }
+    if *total_chars > max_chars {
+        let len = message.content.chars().count();
+        let excess = total_chars.saturating_sub(max_chars);
+        let keep = len.saturating_sub(excess);
+        message.content = truncate_chars(&message.content, keep);
+        *total_chars = total_chars.saturating_sub(len - keep);
     }
 }
 
@@ -354,7 +451,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_request_budget_caps_multi_round_growth_and_preserves_system_and_latest_tool() {
+    fn provider_request_budget_caps_multi_round_growth_and_preserves_opening_user_and_latest_tool()
+    {
         let mut messages = vec![
             ProviderMessage::new("system", DOCUMENT_PROTOCOL),
             ProviderMessage::new("system", "You are a helpful document specialist."),
@@ -394,7 +492,51 @@ mod tests {
             messages[1].content,
             "You are a helpful document specialist."
         );
+        // Opening user prompt must be preserved and first non-system turn must
+        // stay `user` so Anthropic/Gemini never reject with a role-order 400.
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+        assert_eq!(
+            first_non_system.content,
+            "Review and update the quarterly report."
+        );
         assert_eq!(messages.last().unwrap().content, expected_latest_tool);
+    }
+
+    #[test]
+    fn provider_request_budget_never_leaves_leading_assistant_message() {
+        // Large opening user message followed by intermediate rounds and latest pair.
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "u".repeat(300)),
+            ProviderMessage::new("assistant", "a".repeat(200)),
+            ProviderMessage::new("user", "t0".repeat(50)),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "b".repeat(200),
+                reasoning_content: Some("r".repeat(100)),
+            },
+            ProviderMessage::new("user", "t".repeat(150)),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_chars <= 200);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, "sys-prompt");
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(
+            first_non_system.role, "user",
+            "first non-system message must be user for Anthropic/Gemini compatibility"
+        );
+        assert_eq!(messages.last().unwrap().content, "t".repeat(150));
     }
 
     #[test]
@@ -416,7 +558,12 @@ mod tests {
         assert!(after_chars <= 200);
         assert_eq!(messages[0].role, "system");
         assert_eq!(messages[0].content, "sys-prompt");
-        // Latest tool result (150 chars) still fits alongside sys-prompt (10 chars) + 40 chars of assistant.
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+        assert_eq!(first_non_system.content, "old-user-message");
         assert_eq!(messages.last().unwrap().content, "t".repeat(150));
     }
 }
