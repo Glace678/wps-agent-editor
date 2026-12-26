@@ -23,12 +23,12 @@ pub(super) fn parse_codex_rollout(
     let mut original_provider = None;
     let mut original_model = None;
     let mut candidates = Vec::new();
-    let mut line = String::new();
+    let mut buf = Vec::new();
     let mut ordinal = 0usize;
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -36,7 +36,7 @@ pub(super) fn parse_codex_rollout(
         }
         let current_ordinal = ordinal;
         ordinal += 1;
-        let value = match serde_json::from_str::<Value>(&line) {
+        let value = match serde_json::from_slice::<Value>(&buf) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -271,9 +271,16 @@ pub(super) fn read_codex_title_index(path: &Path) -> HashMap<String, String> {
     let Ok(file) = File::open(path) else {
         return HashMap::new();
     };
+    let mut reader = BufReader::new(file);
     let mut titles = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
         let Some(id) = value.get("id").and_then(Value::as_str) else {
@@ -670,5 +677,118 @@ mod tests {
         let expected = baseline_parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
         assert_eq!(actual.messages.len(), 6_000);
         assert_record_parity(&actual, &expected);
+    }
+
+    #[test]
+    fn parse_codex_rollout_skips_trailing_incomplete_utf8_without_newline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(format!(
+            "rollout-2026-04-28T16-37-00-{TEST_THREAD_ID}.jsonl"
+        ));
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", response_msg_line("user", "First turn")).unwrap();
+        writeln!(file, "{}", response_msg_line("assistant", "Second turn")).unwrap();
+        // Simulate a crash mid-character in a multi-byte UTF-8 sequence with no trailing newline.
+        file.write_all(
+            b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"\xE4\xB8",
+        )
+        .unwrap();
+        drop(file);
+
+        let record = parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+        let contents: Vec<(ChatRole, &str)> = record
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                (ChatRole::User, "First turn"),
+                (ChatRole::Assistant, "Second turn"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_codex_rollout_skips_mid_file_invalid_utf8_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(format!(
+            "rollout-2026-04-28T16-37-00-{TEST_THREAD_ID}.jsonl"
+        ));
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", response_msg_line("user", "Before corruption")).unwrap();
+        // Valid-looking JSON prefix containing invalid UTF-8 bytes.
+        file.write_all(
+            b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"ok-\xFF\xFE\"}}\n",
+        )
+        .unwrap();
+        // Raw invalid UTF-8 bytes.
+        file.write_all(b"\x80\xC0\xE4\xB8\n").unwrap();
+        writeln!(
+            file,
+            "{}",
+            response_msg_line("assistant", "After corruption")
+        )
+        .unwrap();
+        drop(file);
+
+        let record = parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+        let contents: Vec<(ChatRole, &str)> = record
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                (ChatRole::User, "Before corruption"),
+                (ChatRole::Assistant, "After corruption"),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_codex_title_index_skips_invalid_utf8_and_recovers_later_titles() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let id_first = "019dd33c-0a04-7843-9b8e-26a7040aeb63";
+        let id_second = "019dd33c-0a04-7843-9b8e-26a7040aeb64";
+
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_first, "thread_name": "First Title" })
+        )
+        .unwrap();
+        // Damaged mid-file line with valid JSON prefix and invalid UTF-8 bytes.
+        file.write_all(
+            b"{\"id\":\"019dd33c-0a04-7843-9b8e-26a7040aeb65\",\"thread_name\":\"bad-\xE4\xB8\"}\n",
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_second, "thread_name": "  Second Title  " })
+        )
+        .unwrap();
+        // Truncated final line without newline.
+        file.write_all(
+            b"{\"id\":\"019dd33c-0a04-7843-9b8e-26a7040aeb66\",\"thread_name\":\"\xF0\x9F",
+        )
+        .unwrap();
+        drop(file);
+
+        let titles = read_codex_title_index(&path);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(
+            titles.get(id_first).map(String::as_str),
+            Some("First Title")
+        );
+        assert_eq!(
+            titles.get(id_second).map(String::as_str),
+            Some("Second Title")
+        );
     }
 }
