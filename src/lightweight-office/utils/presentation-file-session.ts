@@ -1,10 +1,13 @@
 import type { PresentationEditOperation, PresentationEditRequest, PresentationEditResult } from '@/types/presentation'
 import { copyBinaryData, resolvePresentationSavePath } from './presentation-viewer-constants'
+import type { FileBaselineStat } from './save-conflict'
 
 /** One opening of one document. Even opening the same path again creates a different owner. */
 export class PresentationFileSession {
   bytes: ArrayBuffer | null = null
+  baselineStat: FileBaselineStat | null = null
   private target: string
+  private savedToTarget = false
   private generation = 0
   private active = false
   private edits = 0
@@ -14,12 +17,27 @@ export class PresentationFileSession {
     this.target = resolvePresentationSavePath(path)
   }
 
+  get targetPath(): string {
+    return this.target
+  }
+
+  get hasSavedTarget(): boolean {
+    return this.savedToTarget
+  }
+
+  setBaselineStat(stat: FileBaselineStat | null) {
+    this.baselineStat = stat ? { size: stat.size, modifiedAt: stat.modifiedAt } : null
+  }
+
   open() { this.active = true }
 
   close() {
     this.active = false
     this.generation++
     this.bytes = null
+    this.baselineStat = null
+    this.savedToTarget = false
+    this.target = resolvePresentationSavePath(this.path)
     this.edits = 0
     this.tail = Promise.resolve()
   }
@@ -71,6 +89,7 @@ export class PresentationFileSession {
     selectTarget: (suggestedPath: string) => Promise<string | null>,
     write: (path: string, buffer: ArrayBuffer) => Promise<void>,
     saved: (path: string) => void,
+    afterWrite?: (path: string) => Promise<FileBaselineStat | null | undefined>,
   ): Promise<string | null> {
     return this.enqueue(async (current) => {
       const buffer = this.bytes
@@ -80,6 +99,18 @@ export class PresentationFileSession {
       await write(path, buffer)
       if (!current()) return null
       this.target = path
+      this.savedToTarget = true
+      if (afterWrite) {
+        try {
+          const nextStat = await afterWrite(path)
+          if (!current()) return null
+          if (nextStat !== undefined) this.setBaselineStat(nextStat)
+        } catch {
+          if (!current()) return null
+          // Avoid keeping a stale baseline after a completed write.
+          this.baselineStat = null
+        }
+      }
       saved(path)
       return path
     })

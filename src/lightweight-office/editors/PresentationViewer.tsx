@@ -29,6 +29,7 @@ interface PresentationViewerProps {
   onDirty?: () => void
   onSaveSuccess?: () => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
 }
 
 interface PresentationOutlineSlide {
@@ -49,6 +50,7 @@ export function PresentationViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterSaveAs,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
   const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
@@ -101,10 +103,38 @@ export function PresentationViewer({
   })
 
   const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
+  const reloadDeck = useCallback(() => setRetryToken((token) => token + 1), [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
   const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
-    file, adoptEditedSlide, contentChanged, beforeSaveRef, onDirty, onSaveSuccess, onRegisterSave,
+    file,
+    adoptEditedSlide,
+    contentChanged,
+    beforeSaveRef,
+    reloadToken: retryToken,
+    onReload: reloadDeck,
+    onDirty,
+    onSaveSuccess,
+    onRegisterSave,
+    onRegisterSaveAs,
   })
+
+  useEffect(() => {
+    if (loading || loadError || !viewer || editDialogMode !== null) return
+    const root = rootRef.current
+    if (!root) return
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) {
+      if (root.contains(active)) return
+      if (isEditableTarget(active)) return
+      if (
+        active instanceof Element
+        && active.closest('[role="dialog"], [aria-modal="true"], [data-presentation-inline-edit]')
+      ) {
+        return
+      }
+    }
+    root.focus({ preventScroll: true })
+  }, [editDialogMode, loadError, loading, viewer])
 
   const getThumbnailPaneMaxWidth = useCallback(() => {
     const rootWidth = rootRef.current?.clientWidth ?? 0
@@ -442,11 +472,23 @@ export function PresentationViewer({
       if (editDialogMode !== null) return
       const root = rootRef.current
       if (!root) return
-      const isInside = root.contains(event.target as Node)
-      if (!isPresenting && !isInside) return
+      const target = event.target
+      const isInside = target instanceof Node && root.contains(target)
+      const isBodyOrDocument = (
+        target === document.body
+        || target === document.documentElement
+        || target === document
+        || target === window
+      )
+      if (!isPresenting && !isInside && !isBodyOrDocument) return
       if (
-        event.target instanceof HTMLElement
-        && event.target.closest('[data-presentation-thumbnail-resizer]')
+        !isInside
+        && isBodyOrDocument
+        && document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) return
+      if (
+        target instanceof HTMLElement
+        && target.closest('[data-presentation-thumbnail-resizer]')
       ) return
 
       if (event.key === 'Escape' && isPresenting) {
