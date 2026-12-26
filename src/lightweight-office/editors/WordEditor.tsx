@@ -48,6 +48,11 @@ import {
 } from '../components/WordDocumentLayout'
 import { resolvePresentationEditor } from '../components/WordPageStitch'
 import { createWordPrintController } from '../word-print'
+import {
+  exportWordDocumentForSave,
+  recordWordExportException,
+  type ActiveWordExport,
+} from '../word-save'
 import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
@@ -363,6 +368,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     && loadedDocument.reloadToken === reloadToken
     ? loadedDocument.file
     : null
+  const documentRef = useRef<File | null>(null)
+  documentRef.current = document
+  const activeExportRef = useRef<ActiveWordExport | null>(null)
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
@@ -792,6 +800,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       }
       clearViewSnapshotTimer()
       cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      activeExportRef.current = null
       instanceRef.current = null
       editorRef.current = null
       documentBridge.clear()
@@ -1074,8 +1083,14 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     onRegisterSave(async () => {
       const instance = instanceRef.current
       if (!instance) return
-      const blob = await instance.export({ triggerDownload: false })
-      if (instanceRef.current !== instance) return
+      const sourceDocument = documentRef.current
+      const blob = await exportWordDocumentForSave({
+        exportDocx: () => instance.export({ triggerDownload: false }),
+        tracker: activeExportRef,
+        sourceDocument,
+        isCurrent: () => instanceRef.current === instance,
+      })
+      if (!blob) return
 
       // F5: external-modification check runs before any overwrite or save
       // prompt. Reload discards local edits; save-as routes through the file
@@ -1327,6 +1342,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             }
           }}
           onException={(event) => {
+            recordWordExportException(activeExportRef, event.error)
             console.error('[WordEditor] editor exception:', event.error)
             setError(getExtension(filePath) === 'doc' ? 'legacy' : 'document')
           }}
