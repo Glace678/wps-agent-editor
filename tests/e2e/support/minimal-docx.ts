@@ -285,3 +285,116 @@ export async function createOutlineNavigationDocx(pageCount = 20): Promise<Uint8
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createMultilingualScriptFontsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('theme')?.file('theme1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+      <a:themeElements>
+        <a:fontScheme name="Office">
+          <a:majorFont>
+            <a:latin typeface="Calibri Light"/>
+            <a:ea typeface=""/>
+            <a:cs typeface=""/>
+            <a:font script="Hans" typeface="FangSong"/>
+            <a:font script="Arab" typeface="Tahoma"/>
+          </a:majorFont>
+          <a:minorFont>
+            <a:latin typeface="Calibri"/>
+            <a:ea typeface=""/>
+            <a:cs typeface=""/>
+            <a:font script="Hans" typeface="KaiTi"/>
+            <a:font script="Hant" typeface="PMingLiU"/>
+            <a:font script="Jpan" typeface="Yu Mincho"/>
+            <a:font script="Hang" typeface="Malgun Gothic"/>
+            <a:font script="Arab" typeface="Tahoma"/>
+            <a:font script="Hebr" typeface="David"/>
+          </a:minorFont>
+        </a:fontScheme>
+      </a:themeElements>
+    </a:theme>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr>
+          <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Arial"/>
+          <w:sz w:val="24"/>
+          <w:szCs w:val="24"/>
+        </w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Arial"/>
+            </w:rPr>
+            <w:t>Bilingual Latin and 中文，标点测试。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/>
+            </w:rPr>
+            <w:t>纯中文段落，包含全角标点《测试》。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/>
+            </w:rPr>
+            <w:t>Theme CJK 主题字体测试。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/></w:pPr>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Arial"/>
+              <w:rtl/>
+            </w:rPr>
+            <w:t>مرحبا بالعالم</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/></w:pPr>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:asciiTheme="minorHAnsi" w:cstheme="minorBidi"/>
+              <w:rtl/>
+            </w:rPr>
+            <w:t>שלום עולם</w:t>
+          </w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}

@@ -123,6 +123,15 @@ for (const chunk of converterChunks) {
     source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
     `superdoc IME composition guard missing from ${chunk}`,
   )
+  check(
+    source.includes('\\u3000-\\u303F')
+      && source.includes('function resolveThemeFontFamily(')
+      && source.includes('function resolveDocxFontSlots(')
+      && source.includes('function buildOrderedCssFontFamilyStack(')
+      && source.includes('function resolveDocxFontFamilyStack(')
+      && source.includes('function decodeFontFamilyFromTextStyleAttrs('),
+    `superdoc script-specific font preservation markers missing from ${chunk}`,
+  )
 }
 
 const wordAppChunks = readdirSync(chunksDir).filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name))
