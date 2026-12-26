@@ -287,6 +287,11 @@ impl AppError {
                 | codes::CONNECTION_FAILED
                 | codes::HTTP_ERROR
                 | codes::PROVIDER_HTTP_ERROR
+                | codes::PROVIDER_TIMEOUT
+                | codes::UPDATE_NETWORK_ERROR
+                | codes::PTY_WRITE_BUSY
+                | codes::PTY_WRITE_TIMEOUT
+                | codes::EVENT_BACKPRESSURE
         );
         Self {
             message_key: format!("errors.{code}"),
@@ -298,7 +303,7 @@ impl AppError {
     }
 
     pub fn with_details(mut self, details: Value) -> Self {
-        self.details = Some(details);
+        self.details = Some(crate::serde_util::stringify_unsafe_ints(details));
         self
     }
 
@@ -419,6 +424,64 @@ mod tests {
         assert_eq!(value["message"], "bad input");
         assert_eq!(value["retryable"], false);
         assert!(value.get("details").is_none());
+    }
+
+    #[test]
+    fn transient_ipc_codes_are_marked_retryable() {
+        for code in [
+            codes::TIMEOUT,
+            codes::CONNECTION_FAILED,
+            codes::HTTP_ERROR,
+            codes::PROVIDER_HTTP_ERROR,
+            codes::PROVIDER_TIMEOUT,
+            codes::UPDATE_NETWORK_ERROR,
+            codes::PTY_WRITE_BUSY,
+            codes::PTY_WRITE_TIMEOUT,
+            codes::EVENT_BACKPRESSURE,
+        ] {
+            let err = AppError::new(code, "transient failure");
+            assert!(err.retryable, "expected `{code}` to be marked retryable");
+        }
+
+        for code in [
+            codes::INVALID_ARGUMENT,
+            codes::NOT_FOUND,
+            codes::PERMISSION_DENIED,
+            codes::FILE_TOO_LARGE,
+        ] {
+            let err = AppError::new(code, "non-transient failure");
+            assert!(
+                !err.retryable,
+                "expected `{code}` to be marked non-retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn with_details_stringifies_unsafe_js_integers() {
+        let err =
+            AppError::new(codes::FILE_TOO_LARGE, "too large").with_details(serde_json::json!({
+                "actualBytes": 9_007_199_254_740_993u64,
+                "limitBytes": 104_857_600u64,
+                "negUnsafe": -9_007_199_254_740_993i64,
+                "maxSafe": crate::serde_util::MAX_SAFE_JS_INTEGER as u64,
+                "ratio": 1.5,
+                "retry": true,
+                "extra": null,
+                "note": "unchanged",
+            }));
+        let value = serde_json::to_value(&err).unwrap();
+        assert_eq!(value["details"]["actualBytes"], "9007199254740993");
+        assert_eq!(value["details"]["limitBytes"], 104_857_600u64);
+        assert_eq!(value["details"]["negUnsafe"], "-9007199254740993");
+        assert_eq!(
+            value["details"]["maxSafe"],
+            crate::serde_util::MAX_SAFE_JS_INTEGER as u64
+        );
+        assert_eq!(value["details"]["ratio"], 1.5);
+        assert_eq!(value["details"]["retry"], true);
+        assert!(value["details"]["extra"].is_null());
+        assert_eq!(value["details"]["note"], "unchanged");
     }
 
     #[test]

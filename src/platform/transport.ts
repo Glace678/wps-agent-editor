@@ -1,5 +1,6 @@
 import { Channel as TauriChannel, invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen as tauriListen } from '@tauri-apps/api/event'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import type {
   DesktopChannel,
   DesktopRuntime,
@@ -21,8 +22,22 @@ interface TauriBindings {
   channel?: new <T>(handler?: (message: T) => void) => DesktopChannel<T>
 }
 
+interface TauriInternalsMetadata {
+  currentWindow?: { label?: unknown }
+  currentWebview?: { label?: unknown }
+}
+
+interface TauriInternals {
+  metadata?: TauriInternalsMetadata
+}
+
 interface DesktopGlobal {
-  __TAURI_INTERNALS__?: object
+  __TAURI_INTERNALS__?: TauriInternals
+}
+
+function hasCurrentWebviewWindowMetadata(internals: TauriInternals | undefined): boolean {
+  return typeof internals?.metadata?.currentWindow?.label === 'string'
+    && typeof internals?.metadata?.currentWebview?.label === 'string'
 }
 
 let configuredBindings: TauriBindings | undefined
@@ -33,7 +48,8 @@ function desktopGlobal(): DesktopGlobal | undefined {
 
 function bindings(): TauriBindings | undefined {
   if (configuredBindings) return configuredBindings
-  if (!desktopGlobal()?.__TAURI_INTERNALS__) return undefined
+  const internals = desktopGlobal()?.__TAURI_INTERNALS__
+  if (!internals) return undefined
   return {
     invoke: <T>(command: string, args?: InvokeBody, options?: InvokeOptions) =>
       tauriInvoke<T>(
@@ -45,7 +61,9 @@ function bindings(): TauriBindings | undefined {
         options ? { headers: options.headers ?? {} } : undefined,
       ),
     listen: <T>(event: string, handler: (message: TauriEvent<T>) => void) =>
-      tauriListen<T>(event, handler),
+      hasCurrentWebviewWindowMetadata(internals)
+        ? getCurrentWebviewWindow().listen<T>(event, handler)
+        : tauriListen<T>(event, handler),
     channel: TauriChannel as unknown as TauriBindings['channel'],
   }
 }

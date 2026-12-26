@@ -59,8 +59,24 @@ export function usePopover({
   const popoverRef = useRef<HTMLElement | null>(null)
   const initialFocusRef = useRef<HTMLElement | null>(null)
   const optionsRef = useRef<HTMLElement | null>(null)
+  const repositionFrameRef = useRef<number | null>(null)
+  const restoreFocusFrameRef = useRef<number | null>(null)
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
+
+  const cancelPendingReposition = useCallback(() => {
+    if (repositionFrameRef.current !== null) {
+      cancelAnimationFrame(repositionFrameRef.current)
+      repositionFrameRef.current = null
+    }
+  }, [])
+
+  const cancelPendingFocusRestore = useCallback(() => {
+    if (restoreFocusFrameRef.current !== null) {
+      cancelAnimationFrame(restoreFocusFrameRef.current)
+      restoreFocusFrameRef.current = null
+    }
+  }, [])
 
   const reposition = useCallback(() => {
     const trigger = triggerRef.current
@@ -81,20 +97,55 @@ export function usePopover({
     const top = below + popoverHeight <= window.innerHeight - VIEWPORT_PADDING
       ? below
       : Math.max(VIEWPORT_PADDING, above)
-    setPosition({ left, top, width })
+    setPosition((prev) => (
+      prev && prev.left === left && prev.top === top && prev.width === width
+        ? prev
+        : { left, top, width }
+    ))
   }, [minWidth])
 
+  const scheduleReposition = useCallback(() => {
+    if (repositionFrameRef.current !== null) return
+    repositionFrameRef.current = requestAnimationFrame(() => {
+      repositionFrameRef.current = null
+      reposition()
+    })
+  }, [reposition])
+
   const close = useCallback((restoreFocus = false) => {
+    cancelPendingReposition()
+    cancelPendingFocusRestore()
     setOpen(false)
     setPosition(null)
-    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
-  }, [])
+    if (restoreFocus) {
+      restoreFocusFrameRef.current = requestAnimationFrame(() => {
+        restoreFocusFrameRef.current = null
+        const active = document.activeElement
+        if (
+          active
+          && active !== document.body
+          && active !== document.documentElement
+          && !popoverRef.current?.contains(active)
+          && !triggerRef.current?.contains(active)
+        ) {
+          return
+        }
+        triggerRef.current?.focus({ preventScroll: true })
+      })
+    }
+  }, [cancelPendingFocusRestore, cancelPendingReposition])
 
   const show = useCallback(() => {
     if (blocked?.()) return
+    cancelPendingFocusRestore()
     setPosition(null)
     setOpen(true)
-  }, [blocked])
+  }, [blocked, cancelPendingFocusRestore])
+
+  useEffect(() => () => {
+    cancelPendingReposition()
+    cancelPendingFocusRestore()
+  }, [cancelPendingFocusRestore, cancelPendingReposition])
 
   const focusOption = useCallback((index: number) => {
     const options = [
@@ -134,20 +185,25 @@ export function usePopover({
     const handleFocusIn = (event: FocusEvent) => {
       if (!isInside(event.target)) close()
     }
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return
+      scheduleReposition()
+    }
 
     document.addEventListener('pointerdown', handlePointerDown, true)
     document.addEventListener('keydown', handleKeyDown, true)
     document.addEventListener('focusin', handleFocusIn, true)
-    window.addEventListener('resize', reposition)
-    window.addEventListener('scroll', reposition, true)
+    window.addEventListener('resize', scheduleReposition)
+    window.addEventListener('scroll', handleScroll, true)
     return () => {
+      cancelPendingReposition()
       document.removeEventListener('pointerdown', handlePointerDown, true)
       document.removeEventListener('keydown', handleKeyDown, true)
       document.removeEventListener('focusin', handleFocusIn, true)
-      window.removeEventListener('resize', reposition)
-      window.removeEventListener('scroll', reposition, true)
+      window.removeEventListener('resize', scheduleReposition)
+      window.removeEventListener('scroll', handleScroll, true)
     }
-  }, [close, open, reposition])
+  }, [cancelPendingReposition, close, open, scheduleReposition])
 
   const onKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
     const options = [

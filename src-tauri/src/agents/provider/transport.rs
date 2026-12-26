@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const TRANSIENT_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [500, 1_500, 3_500];
 
 pub(super) fn is_transient_status(status: reqwest::StatusCode) -> bool {
@@ -11,16 +12,127 @@ pub(super) fn is_transient_status(status: reqwest::StatusCode) -> bool {
 }
 
 pub(super) fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    parse_retry_after_at(value, SystemTime::now())
+}
+
+pub(super) fn parse_retry_after_at(
+    value: Option<&reqwest::header::HeaderValue>,
+    now: SystemTime,
+) -> Option<Duration> {
     let raw = value?.to_str().ok()?.trim();
     if let Ok(seconds) = raw.parse::<u64>() {
         return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
     }
     if let Ok(seconds) = raw.parse::<f64>() {
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some(Duration::from_secs_f64(seconds).min(MAX_RETRY_AFTER));
+        if seconds.is_finite() && !seconds.is_sign_negative() {
+            let clamped = seconds.min(MAX_RETRY_AFTER.as_secs_f64());
+            return Duration::try_from_secs_f64(clamped).ok();
         }
+        return None;
     }
-    None
+    parse_http_date_retry_after(raw, now)
+}
+
+fn parse_http_date_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
+    let target_secs = parse_imf_fixdate(raw)?;
+    let target = if target_secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(target_secs as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(target_secs.unsigned_abs() as u64))
+    };
+    let delay = match target {
+        Some(target_time) => target_time.duration_since(now).unwrap_or(Duration::ZERO),
+        None if target_secs >= 0 => MAX_RETRY_AFTER,
+        None => Duration::ZERO,
+    };
+    Some(delay.min(MAX_RETRY_AFTER))
+}
+
+/// Parses an RFC 9110 IMF-fixdate timestamp (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`)
+/// into Unix epoch seconds.
+fn parse_imf_fixdate(raw: &str) -> Option<i128> {
+    let mut parts = raw.split(' ');
+    let weekday = parts.next()?;
+    let day_str = parts.next()?;
+    let month_str = parts.next()?;
+    let year_str = parts.next()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || tz != "GMT" {
+        return None;
+    }
+    if !matches!(
+        weekday,
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
+    ) {
+        return None;
+    }
+    let day = parse_ascii_digits(day_str, 2)?;
+    let month = match month_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_ascii_digits(year_str, 4)? as i64;
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let mut time_parts = time_str.split(':');
+    let hour = parse_ascii_digits(time_parts.next()?, 2)?;
+    let minute = parse_ascii_digits(time_parts.next()?, 2)?;
+    let second = parse_ascii_digits(time_parts.next()?, 2)?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(
+        i128::from(days) * 86_400
+            + i128::from(hour) * 3_600
+            + i128::from(minute) * 60
+            + i128::from(second),
+    )
+}
+
+fn parse_ascii_digits(input: &str, expected_len: usize) -> Option<u32> {
+    if input.len() != expected_len || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    input.parse::<u32>().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn transient_retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
@@ -137,6 +249,15 @@ pub(super) async fn send_provider_payload(
     };
 
     let status = response.status();
+    if !status.is_success() {
+        let body = read_error_body_prefix(response, cancellation).await?;
+        let detail = provider_error_message(&body);
+        return Err(AppError::new(
+            crate::error::codes::PROVIDER_HTTP_ERROR,
+            format!("Provider returned HTTP {status}: {detail}"),
+        )
+        .with_details(json!({ "status": status.as_u16() })));
+    }
     if response
         .headers()
         .get(CONTENT_LENGTH)
@@ -147,14 +268,6 @@ pub(super) async fn send_provider_payload(
         return Err(AppError::new(
             crate::error::codes::RESPONSE_TOO_LARGE,
             "Provider response exceeded the 2 MiB limit",
-        ));
-    }
-    if !status.is_success() {
-        let body = read_limited_body(response, cancellation).await?;
-        let detail = provider_error_message(&body);
-        return Err(AppError::new(
-            crate::error::codes::PROVIDER_HTTP_ERROR,
-            format!("Provider returned HTTP {status}: {detail}"),
         ));
     }
     let is_sse = response
@@ -232,7 +345,7 @@ pub(super) async fn send_provider_payload(
             }
             break;
         };
-        let chunk = chunk.map_err(|error| frame_error(std::io::Error::other(error)))?;
+        let chunk = chunk.map_err(AppError::from)?;
         let mut bytes = chunk.as_ref();
         while let Some(event) = frames.next(&mut bytes).map_err(frame_error)? {
             if !accept(event)? {
@@ -241,6 +354,28 @@ pub(super) async fn send_provider_payload(
         }
     }
     Ok(ProviderPayload::Events(events))
+}
+
+async fn read_error_body_prefix(
+    response: Response,
+    cancellation: &CancellationToken,
+) -> AppResult<Vec<u8>> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        let next = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(cancelled_error()),
+            next = stream.next() => next,
+            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => break,
+        };
+        let Some(chunk) = next else { break };
+        let Ok(chunk) = chunk else { break };
+        let remaining = MAX_ERROR_BODY_BYTES - body.len();
+        let take = chunk.len().min(remaining);
+        body.extend_from_slice(&chunk[..take]);
+    }
+    Ok(body)
 }
 
 async fn read_limited_body(
