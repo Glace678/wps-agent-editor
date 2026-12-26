@@ -339,6 +339,9 @@ export const en = {
     screenshotCopyFailed: 'Could not copy the screenshot to the clipboard',
     screenshotPreview: 'Screenshot preview',
     insertFunction: "Insert Function",
+    unsupportedChartsBanner: 'This workbook contains embedded Excel charts that are not supported. Saving will overwrite the file without charts — use Save As to keep a copy of the original.',
+    unsupportedChartsSaveConfirm: 'This workbook contains embedded Excel charts that are not supported. Overwriting the original file will permanently remove all charts. Continue anyway?',
+    dismissChartWarning: 'Dismiss warning',
   },
   agentUi: {
     addAttachment: 'Attach files',

@@ -341,6 +341,9 @@ export const de = {
     screenshotCopyFailed: 'Screenshot konnte nicht in die Zwischenablage kopiert werden',
     screenshotPreview: 'Screenshot-Vorschau',
     insertFunction: "Funktion einfügen",
+    unsupportedChartsBanner: 'Diese Arbeitsmappe enthält eingebettete Excel-Diagramme, die nicht unterstützt werden. Beim Speichern wird die Datei ohne Diagramme überschrieben — nutzen Sie „Speichern unter“, um das Original zu behalten.',
+    unsupportedChartsSaveConfirm: 'Diese Arbeitsmappe enthält eingebettete Excel-Diagramme, die nicht unterstützt werden. Durch das Überschreiben der Originaldatei werden alle Diagramme dauerhaft entfernt. Trotzdem fortfahren?',
+    dismissChartWarning: 'Warnung schließen',
   },
   agentUi: {
     addAttachment: 'Dateien anhängen',

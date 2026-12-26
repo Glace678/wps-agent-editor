@@ -341,6 +341,9 @@ export const ja = {
     screenshotCopyFailed: 'スクリーンショットをクリップボードにコピーできませんでした',
     screenshotPreview: 'スクリーンショットのプレビュー',
     insertFunction: "関数の挿入",
+    unsupportedChartsBanner: 'このブックには未対応の埋め込み Excel グラフが含まれています。上書き保存するとグラフは失われます。元のファイルを残すには「名前を付けて保存」を使用してください。',
+    unsupportedChartsSaveConfirm: 'このブックには未対応の埋め込み Excel グラフが含まれています。元のファイルを上書きするとすべてのグラフが完全に削除されます。このまま保存しますか？',
+    dismissChartWarning: '警告を閉じる',
   },
   agentUi: {
     addAttachment: 'ファイルを添付',

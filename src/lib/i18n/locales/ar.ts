@@ -341,6 +341,9 @@ export const ar = {
     screenshotCopyFailed: 'تعذر نسخ لقطة الشاشة إلى الحافظة',
     screenshotPreview: 'معاينة لقطة الشاشة',
     insertFunction: "إدراج دالة",
+    unsupportedChartsBanner: 'يحتوي هذا المصنف على مخططات Excel مضمنة غير مدعومة. سيؤدي الحفظ إلى استبدال الملف بدون المخططات — استخدم "حفظ باسم" للاحتفاظ بالنسخة الأصلية.',
+    unsupportedChartsSaveConfirm: 'يحتوي هذا المصنف على مخططات Excel مضمنة غير مدعومة. سيؤدي استبدال الملف الأصلي إلى إزالة جميع المخططات نهائيًا. هل تريد المتابعة على أي حال؟',
+    dismissChartWarning: 'إغلاق التحذير',
   },
   agentUi: {
     addAttachment: 'إرفاق ملفات',

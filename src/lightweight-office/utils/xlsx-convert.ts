@@ -24,10 +24,29 @@ import {
   collectFortuneConditionalFormats,
   patchDuplicateValueRulesInXlsxBuffer,
 } from './xlsx-conditional-format'
+import { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
 export { sheetsToCsvBuffer } from './xlsx-csv'
+export { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
+
+export interface XlsxImportResult extends XlsxChartDetectionResult {
+  sheets: Sheet[]
+}
+
+export async function xlsxBufferToSheetsWithMetadata(
+  buffer: ArrayBuffer,
+): Promise<XlsxImportResult> {
+  const [sheets, chartDetection] = await Promise.all([
+    xlsxBufferToSheets(buffer),
+    detectUnsupportedXlsxCharts(buffer),
+  ])
+  return {
+    sheets,
+    ...chartDetection,
+  }
+}
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()

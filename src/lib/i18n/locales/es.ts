@@ -341,6 +341,9 @@ export const es = {
     screenshotCopyFailed: 'No se pudo copiar la captura al portapapeles',
     screenshotPreview: 'Vista previa de la captura',
     insertFunction: "Insertar función",
+    unsupportedChartsBanner: 'Este libro contiene gráficos incrustados de Excel que no son compatibles. Guardar sobrescribirá el archivo sin los gráficos; usa Guardar como para conservar el original.',
+    unsupportedChartsSaveConfirm: 'Este libro contiene gráficos incrustados de Excel que no son compatibles. Sobrescribir el archivo original eliminará permanentemente todos los gráficos. ¿Continuar de todos modos?',
+    dismissChartWarning: 'Cerrar advertencia',
   },
   agentUi: {
     addAttachment: 'Adjuntar archivos',

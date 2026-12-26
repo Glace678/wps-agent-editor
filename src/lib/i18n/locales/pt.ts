@@ -341,6 +341,9 @@ export const pt = {
     screenshotCopyFailed: 'Não foi possível copiar a captura para a área de transferência',
     screenshotPreview: 'Prévia da captura de tela',
     insertFunction: "Inserir função",
+    unsupportedChartsBanner: 'Esta pasta de trabalho contém gráficos incorporados do Excel que não são suportados. Salvar substituirá o arquivo sem os gráficos — use Salvar como para manter uma cópia do original.',
+    unsupportedChartsSaveConfirm: 'Esta pasta de trabalho contém gráficos incorporados do Excel que não são suportados. Substituir o arquivo original removerá permanentemente todos os gráficos. Continuar mesmo assim?',
+    dismissChartWarning: 'Fechar aviso',
   },
   agentUi: {
     addAttachment: 'Anexar arquivos',
