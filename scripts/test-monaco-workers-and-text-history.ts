@@ -154,6 +154,11 @@ type MonacoDocModule = {
   retainMonacoModelRef: (uriKey: string) => number
   getActiveMonacoModelRefCount: (uriKey: string) => number
   getCachedCodeModelCount: () => number
+  clearCachedCodeModels: () => void
+  getCodeModelCacheInvalidationSnapshot: (cacheKey: string) => {
+    globalEpoch: number
+    pathEpoch: number
+  }
   releaseManagedMonacoModel: (opts: {
     model: unknown
     cacheKey: string
@@ -161,12 +166,19 @@ type MonacoDocModule = {
     nonUtf8: boolean
     stat: { size: number; modifiedAt: number } | null
     bytes: number
+    skipCache?: boolean
+    invalidationSnapshot?: { globalEpoch: number; pathEpoch: number }
   }) => 'retained' | 'cached' | 'disposed' | 'already-disposed'
+}
+
+type FileIoModule = {
+  invalidatePreparedFileCache: (filePath?: string) => void
 }
 
 const MONACO_ENV_PATH = '../src/lightweight-office/utils/code-monaco-environment'
 const MONACO_SETUP_PATH = '../src/lightweight-office/utils/code-monaco-setup'
 const MONACO_DOC_PATH = '../src/lightweight-office/editors/use-monaco-document'
+const FILE_IO_PATH = '../src/lightweight-office/utils/file-io'
 
 // ---------------------------------------------------------------------------
 // 1. Monaco worker tracking, idle teardown, cancellation, and recreation
@@ -333,6 +345,108 @@ async function testMonacoModelRefCountingAndDisposal(): Promise<void> {
   })
   assert.equal(outcomeC, 'disposed')
   assert.equal(modelC.isDisposed(), true)
+  assert.equal(mockModels.size, 0)
+
+  // Case D: Tab close calls invalidatePreparedFileCache(filePath) before unmount
+  // calls releaseManagedMonacoModel -> model must be disposed with 0 cached entries,
+  // while switching tabs without invalidation still caches the model.
+  const fileIo = (await import(FILE_IO_PATH)) as FileIoModule
+  const closedPath = '/workspace/closed-tab.ts'
+  const closedUri = `file://${closedPath}`
+  const closedSnapshot = docMod.getCodeModelCacheInvalidationSnapshot(closedPath)
+  const closedModel = makeMockModel(closedUri, 'export const closed = 1')
+  docMod.retainMonacoModelRef(closedUri)
+
+  fileIo.invalidatePreparedFileCache(closedPath)
+  const closedOutcome = docMod.releaseManagedMonacoModel({
+    model: closedModel as never,
+    cacheKey: closedPath,
+    dirty: false,
+    nonUtf8: false,
+    stat: { size: 23, modifiedAt: 400 },
+    bytes: 23,
+    invalidationSnapshot: closedSnapshot,
+  })
+  assert.equal(closedOutcome, 'disposed')
+  assert.equal(closedModel.isDisposed(), true)
+  assert.equal(docMod.getCachedCodeModelCount(), 0)
+  assert.equal(mockModels.size, 0)
+
+  // Reopening the same path captures the new invalidation epoch and resumes normal
+  // warm caching when switching away without invalidation.
+  const reopenedSnapshot = docMod.getCodeModelCacheInvalidationSnapshot(closedPath)
+  const reopenedModel = makeMockModel(closedUri, 'export const closed = 2')
+  docMod.retainMonacoModelRef(closedUri)
+  const switchedOutcome = docMod.releaseManagedMonacoModel({
+    model: reopenedModel as never,
+    cacheKey: closedPath,
+    dirty: false,
+    nonUtf8: false,
+    stat: { size: 23, modifiedAt: 401 },
+    bytes: 23,
+    invalidationSnapshot: reopenedSnapshot,
+  })
+  assert.equal(switchedOutcome, 'cached')
+  assert.equal(reopenedModel.isDisposed(), false)
+  assert.equal(docMod.getCachedCodeModelCount(), 1)
+  docMod.clearCachedCodeModels()
+  assert.equal(docMod.getCachedCodeModelCount(), 0)
+  assert.equal(mockModels.size, 0)
+
+  // Case E: Global cache invalidation (invalidatePreparedFileCache()) also skips
+  // recaching on unmount, and shared multi-tab models remain retained until last ref.
+  const globalPath = '/workspace/global-inv.ts'
+  const globalUri = `file://${globalPath}`
+  const globalSnapshot = docMod.getCodeModelCacheInvalidationSnapshot(globalPath)
+  const globalModel = makeMockModel(globalUri, 'export const g = true')
+  docMod.retainMonacoModelRef(globalUri)
+  docMod.retainMonacoModelRef(globalUri)
+
+  fileIo.invalidatePreparedFileCache()
+  const sharedRetained = docMod.releaseManagedMonacoModel({
+    model: globalModel as never,
+    cacheKey: globalPath,
+    dirty: false,
+    nonUtf8: false,
+    stat: { size: 21, modifiedAt: 500 },
+    bytes: 21,
+    invalidationSnapshot: globalSnapshot,
+  })
+  assert.equal(sharedRetained, 'retained')
+  assert.equal(globalModel.isDisposed(), false)
+  assert.equal(docMod.getCachedCodeModelCount(), 0)
+
+  const globalDisposed = docMod.releaseManagedMonacoModel({
+    model: globalModel as never,
+    cacheKey: globalPath,
+    dirty: false,
+    nonUtf8: false,
+    stat: { size: 21, modifiedAt: 500 },
+    bytes: 21,
+    invalidationSnapshot: globalSnapshot,
+  })
+  assert.equal(globalDisposed, 'disposed')
+  assert.equal(globalModel.isDisposed(), true)
+  assert.equal(docMod.getCachedCodeModelCount(), 0)
+  assert.equal(mockModels.size, 0)
+
+  // Case F: Explicit skipCache: true bypasses cache even without invalidation.
+  const skipPath = '/workspace/skip-cache.ts'
+  const skipUri = `file://${skipPath}`
+  const skipModel = makeMockModel(skipUri, 'export const skip = true')
+  docMod.retainMonacoModelRef(skipUri)
+  const skipOutcome = docMod.releaseManagedMonacoModel({
+    model: skipModel as never,
+    cacheKey: skipPath,
+    dirty: false,
+    nonUtf8: false,
+    stat: { size: 24, modifiedAt: 600 },
+    bytes: 24,
+    skipCache: true,
+  })
+  assert.equal(skipOutcome, 'disposed')
+  assert.equal(skipModel.isDisposed(), true)
+  assert.equal(docMod.getCachedCodeModelCount(), 0)
   assert.equal(mockModels.size, 0)
 }
 
