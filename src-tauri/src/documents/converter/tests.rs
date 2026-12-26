@@ -580,3 +580,228 @@ fn prepare_cache_enforces_tier_scaled_budgets() {
     assert_eq!(high_cache.entries.len(), 3);
     assert_eq!(high_cache.total_bytes, 18 * 1024 * 1024);
 }
+
+#[tokio::test]
+async fn prepare_cache_skips_insert_when_file_mutates_during_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("toctou.xlsx");
+    let v1 = vec![b'A'; 1024];
+    let v2 = vec![b'B'; 2048];
+    tokio::fs::write(&path, &v1).await.unwrap();
+
+    let path_for_work = path.clone();
+    let v2_for_work = v2.clone();
+    let first = prepare_cached(DocumentKind::Spreadsheet, &path, move || async move {
+        // Simulate an external write finishing between pre-read stat and cache insert.
+        tokio::fs::write(&path_for_work, &v2_for_work)
+            .await
+            .unwrap();
+        Ok(CachedPreparedDocument::Spreadsheet(Arc::from(v2_for_work)))
+    })
+    .await
+    .unwrap();
+    match first {
+        CachedPreparedDocument::Spreadsheet(bytes) => assert_eq!(bytes.as_ref(), v2.as_slice()),
+        _ => panic!("expected spreadsheet result"),
+    }
+
+    // Mid-read mutation must NOT populate PrepareCache under the pre-read 1,024-byte key.
+    assert_eq!(
+        cached_bytes_for_path(&path),
+        0,
+        "TOCTOU mismatch must not poison PrepareCache"
+    );
+
+    // Subsequent open reads the authoritative 2,048-byte file and caches it cleanly.
+    let second = prepare_spreadsheet(&path).await.unwrap();
+    assert_eq!(second, v2);
+    assert_eq!(cached_bytes_for_path(&path), v2.len());
+    evict_prepare_cache_path(&path);
+}
+
+#[tokio::test]
+async fn evict_prepare_cache_path_clears_all_document_kinds_for_target_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("shared.bin");
+    let other = temp.path().join("unrelated.xlsx");
+    tokio::fs::write(&target, b"target-bytes").await.unwrap();
+    tokio::fs::write(&other, b"other-bytes").await.unwrap();
+
+    let canonical_target = tokio::fs::canonicalize(&target).await.unwrap();
+    let canonical_other = tokio::fs::canonicalize(&other).await.unwrap();
+    {
+        let mut cache = prepare_cache().lock().unwrap();
+        cache.insert(
+            PrepareCacheKey {
+                kind: DocumentKind::Word,
+                path: canonical_target.clone(),
+                len: 12,
+                modified_nanos: 1,
+            },
+            CachedPreparedDocument::Word(PreparedWord {
+                data: Arc::from(vec![1u8; 4096]),
+                converted_from_legacy: false,
+                converter: None,
+                native_conversion_failed: false,
+                normalized_legacy_image_count: 0,
+                normalized_table_count: 0,
+                removed_underline_run_count: 0,
+            }),
+        );
+        cache.insert(
+            PrepareCacheKey {
+                kind: DocumentKind::Presentation,
+                path: canonical_target.clone(),
+                len: 12,
+                modified_nanos: 2,
+            },
+            CachedPreparedDocument::Presentation(PreparedPresentation {
+                data: Arc::from(vec![2u8; 8192]),
+                converted_from_legacy: false,
+                converter: None,
+                normalized_wmf_count: 0,
+            }),
+        );
+        cache.insert(
+            PrepareCacheKey {
+                kind: DocumentKind::Spreadsheet,
+                path: canonical_target.clone(),
+                len: 12,
+                modified_nanos: 3,
+            },
+            CachedPreparedDocument::Spreadsheet(Arc::from(vec![3u8; 16384])),
+        );
+        cache.insert(
+            PrepareCacheKey {
+                kind: DocumentKind::Spreadsheet,
+                path: canonical_other.clone(),
+                len: 11,
+                modified_nanos: 4,
+            },
+            CachedPreparedDocument::Spreadsheet(Arc::from(vec![4u8; 2048])),
+        );
+    }
+
+    assert_eq!(cached_bytes_for_path(&target), 4096 + 8192 + 16384);
+    assert_eq!(cached_bytes_for_path(&other), 2048);
+
+    evict_prepare_cache_path(&target);
+    assert_eq!(cached_bytes_for_path(&target), 0);
+    assert_eq!(cached_bytes_for_path(&other), 2048);
+
+    evict_prepare_cache_path(&other);
+    assert_eq!(cached_bytes_for_path(&other), 0);
+}
+
+#[tokio::test]
+async fn seed_word_cache_evicts_non_docx_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let pptx = temp.path().join("deck.pptx");
+    let xlsx = temp.path().join("sheet.xlsx");
+    let pptx_bytes = minimal_pptx_with_metafile("wmf", b"not-a-metafile");
+    let xlsx_bytes = b"PK\x03\x04fake-xlsx-payload".to_vec();
+    tokio::fs::write(&pptx, &pptx_bytes).await.unwrap();
+    tokio::fs::write(&xlsx, &xlsx_bytes).await.unwrap();
+
+    let _ = prepare_presentation_with_metadata(&pptx).await.unwrap();
+    let _ = prepare_spreadsheet(&xlsx).await.unwrap();
+    assert!(cached_bytes_for_path(&pptx) > 0);
+    assert!(cached_bytes_for_path(&xlsx) > 0);
+
+    seed_word_cache(&pptx, b"updated-pptx").await;
+    seed_word_cache(&xlsx, b"updated-xlsx").await;
+    assert_eq!(cached_bytes_for_path(&pptx), 0);
+    assert_eq!(cached_bytes_for_path(&xlsx), 0);
+}
+
+#[tokio::test]
+async fn prepare_cached_singleflight_coalesces_eight_concurrent_callers_and_cleans_up_on_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let conversions = Arc::new(AtomicUsize::new(0));
+
+    // 5 trials x 8 concurrent opens -> 5 conversions total (87.5% reduction vs 40).
+    for trial in 0..5 {
+        let path = temp.path().join(format!("singleflight-{trial}.xlsx"));
+        let payload = vec![(trial + 1) as u8; 4096];
+        tokio::fs::write(&path, &payload).await.unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let path = path.clone();
+            let payload = payload.clone();
+            let barrier = Arc::clone(&barrier);
+            let conversions = Arc::clone(&conversions);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                prepare_cached(DocumentKind::Spreadsheet, &path, move || async move {
+                    conversions.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok(CachedPreparedDocument::Spreadsheet(Arc::from(payload)))
+                })
+                .await
+            }));
+        }
+
+        let mut results = Vec::with_capacity(8);
+        for handle in handles {
+            let cached = handle.await.unwrap().unwrap();
+            match cached {
+                CachedPreparedDocument::Spreadsheet(bytes) => results.push(bytes),
+                _ => panic!("expected spreadsheet result"),
+            }
+        }
+        for bytes in &results {
+            assert_eq!(bytes.as_ref(), payload.as_slice());
+            assert!(Arc::ptr_eq(&results[0], bytes));
+        }
+        evict_prepare_cache_path(&path);
+    }
+
+    assert_eq!(
+        conversions.load(Ordering::SeqCst),
+        5,
+        "8 concurrent prepares per trial across 5 trials must execute 5 conversions total"
+    );
+
+    // Error propagation must remove the singleflight entry so subsequent retries succeed.
+    let err_path = temp.path().join("singleflight-error.xlsx");
+    tokio::fs::write(&err_path, b"retry-me").await.unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut err_handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let err_path = err_path.clone();
+        let barrier = Arc::clone(&barrier);
+        let attempts = Arc::clone(&attempts);
+        err_handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            prepare_cached(DocumentKind::Spreadsheet, &err_path, move || async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(AppError::internal("simulated conversion failure"))
+            })
+            .await
+        }));
+    }
+    for handle in err_handles {
+        let err = handle.await.unwrap().err().expect("expected shared error");
+        assert_eq!(err.code, codes::INTERNAL);
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let recovered = prepare_cached(DocumentKind::Spreadsheet, &err_path, || async {
+        Ok(CachedPreparedDocument::Spreadsheet(Arc::from(
+            b"recovered".as_slice(),
+        )))
+    })
+    .await
+    .unwrap();
+    match recovered {
+        CachedPreparedDocument::Spreadsheet(bytes) => assert_eq!(bytes.as_ref(), b"recovered"),
+        _ => panic!("expected spreadsheet result"),
+    }
+    evict_prepare_cache_path(&err_path);
+}

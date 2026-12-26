@@ -264,7 +264,7 @@ struct MetafileManifestItem {
     target: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PrepareCacheKey {
     kind: DocumentKind,
     path: PathBuf,
@@ -334,6 +334,23 @@ impl PrepareCache {
         }
     }
 
+    fn evict_all_kinds(&mut self, path: &Path) {
+        let raw_key = crate::files::path_key(path);
+        let canonical = std::fs::canonicalize(path).ok();
+        let canonical_key = canonical.as_deref().map(crate::files::path_key);
+        let mut index = 0;
+        while index < self.entries.len() {
+            let entry_key = crate::files::path_key(&self.entries[index].0.path);
+            if entry_key == raw_key || canonical_key.as_deref() == Some(entry_key.as_str()) {
+                if let Some((_, old)) = self.entries.remove(index) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
         self.evict_path(key.kind, &key.path);
         let size = value.byte_len();
@@ -353,6 +370,33 @@ impl PrepareCache {
     }
 }
 
+/// Evicts all `PrepareCache` entries associated with `path` across every
+/// `DocumentKind` (`Word`, `Presentation`, `Spreadsheet`).
+pub fn evict_prepare_cache_path(path: &Path) {
+    if let Ok(mut guard) = prepare_cache().lock() {
+        guard.evict_all_kinds(path);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn cached_bytes_for_path(path: &Path) -> usize {
+    let raw_key = crate::files::path_key(path);
+    let canonical = std::fs::canonicalize(path).ok();
+    let canonical_key = canonical.as_deref().map(crate::files::path_key);
+    let Ok(guard) = prepare_cache().lock() else {
+        return 0;
+    };
+    guard
+        .entries
+        .iter()
+        .filter(|(k, _)| {
+            let entry_key = crate::files::path_key(&k.path);
+            entry_key == raw_key || canonical_key.as_deref() == Some(entry_key.as_str())
+        })
+        .map(|(_, v)| v.byte_len())
+        .sum()
+}
+
 pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
     Ok(prepare_word_with_metadata(path).await?.data.to_vec())
 }
@@ -362,6 +406,7 @@ pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
 /// without re-running ZIP + XML normalization.
 pub async fn seed_word_cache(path: &Path, data: &[u8]) {
     if extension(path) != "docx" {
+        evict_prepare_cache_path(path);
         return;
     }
     let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
@@ -392,55 +437,50 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
 }
 
 pub async fn prepare_word_with_metadata(path: &Path) -> AppResult<PreparedWord> {
-    let cache_key = prepare_cache_key(DocumentKind::Word, path).await;
-    if let Some(ref key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            if let Some(CachedPreparedDocument::Word(hit)) = guard.get(key) {
-                return Ok(hit);
+    let cached = prepare_cached(DocumentKind::Word, path, || async {
+        let prepared = match extension(path).as_str() {
+            "docx" => {
+                let normalized = normalize_word(read_limited(path, "input").await?).await?;
+                PreparedWord {
+                    data: Arc::from(normalized.data),
+                    converted_from_legacy: false,
+                    converter: None,
+                    native_conversion_failed: false,
+                    normalized_legacy_image_count: normalized.normalized_legacy_image_count,
+                    normalized_table_count: normalized.normalized_table_count,
+                    removed_underline_run_count: normalized.removed_underline_run_count,
+                }
             }
-        }
-    }
+            "doc" | "odt" => {
+                let converted = convert(path, DOCX_TARGET).await?;
+                let converter = converted.converter.ok_or_else(|| {
+                    AppError::internal("Word converter backend has no renderer contract mapping")
+                })?;
+                let normalized = normalize_word(converted.data).await?;
+                PreparedWord {
+                    data: Arc::from(normalized.data),
+                    converted_from_legacy: true,
+                    converter: Some(converter),
+                    // Conversion failures are surfaced as structured errors; this
+                    // path never silently hands raw legacy bytes to SuperDoc.
+                    native_conversion_failed: false,
+                    normalized_legacy_image_count: normalized.normalized_legacy_image_count,
+                    normalized_table_count: normalized.normalized_table_count,
+                    removed_underline_run_count: normalized.removed_underline_run_count,
+                }
+            }
+            _ => return Err(AppError::invalid("Expected a DOC, DOCX, or ODT document")),
+        };
+        Ok(CachedPreparedDocument::Word(prepared))
+    })
+    .await?;
 
-    let prepared = match extension(path).as_str() {
-        "docx" => {
-            let normalized = normalize_word(read_limited(path, "input").await?).await?;
-            PreparedWord {
-                data: Arc::from(normalized.data),
-                converted_from_legacy: false,
-                converter: None,
-                native_conversion_failed: false,
-                normalized_legacy_image_count: normalized.normalized_legacy_image_count,
-                normalized_table_count: normalized.normalized_table_count,
-                removed_underline_run_count: normalized.removed_underline_run_count,
-            }
-        }
-        "doc" | "odt" => {
-            let converted = convert(path, DOCX_TARGET).await?;
-            let converter = converted.converter.ok_or_else(|| {
-                AppError::internal("Word converter backend has no renderer contract mapping")
-            })?;
-            let normalized = normalize_word(converted.data).await?;
-            PreparedWord {
-                data: Arc::from(normalized.data),
-                converted_from_legacy: true,
-                converter: Some(converter),
-                // Conversion failures are surfaced as structured errors; this
-                // path never silently hands raw legacy bytes to SuperDoc.
-                native_conversion_failed: false,
-                normalized_legacy_image_count: normalized.normalized_legacy_image_count,
-                normalized_table_count: normalized.normalized_table_count,
-                removed_underline_run_count: normalized.removed_underline_run_count,
-            }
-        }
-        _ => return Err(AppError::invalid("Expected a DOC, DOCX, or ODT document")),
-    };
-
-    if let Some(key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.insert(key, CachedPreparedDocument::Word(prepared.clone()));
-        }
+    match cached {
+        CachedPreparedDocument::Word(prepared) => Ok(prepared),
+        _ => Err(AppError::internal(
+            "PrepareCache returned unexpected document kind for word",
+        )),
     }
-    Ok(prepared)
 }
 
 pub async fn prepare_presentation(path: &Path) -> AppResult<Vec<u8>> {
@@ -464,54 +504,50 @@ pub(crate) async fn prepare_presentation_for_reuse(path: &Path) -> AppResult<Vec
 }
 
 pub async fn prepare_presentation_with_metadata(path: &Path) -> AppResult<PreparedPresentation> {
-    let cache_key = prepare_cache_key(DocumentKind::Presentation, path).await;
-    if let Some(ref key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            if let Some(CachedPreparedDocument::Presentation(hit)) = guard.get(key) {
-                return Ok(hit);
+    let cached = prepare_cached(DocumentKind::Presentation, path, || async {
+        let prepared = match extension(path).as_str() {
+            "pptx" => {
+                let (data, normalized_wmf_count) =
+                    normalize_presentation_media(read_limited(path, "input").await?).await?;
+                PreparedPresentation {
+                    data: Arc::from(data),
+                    converted_from_legacy: false,
+                    converter: None,
+                    normalized_wmf_count,
+                }
             }
-        }
-    }
+            "ppt" | "odp" => {
+                let converted = convert(path, PPTX_TARGET).await?;
+                let converter = converted.converter.ok_or_else(|| {
+                    AppError::internal(
+                        "Presentation converter backend has no renderer contract mapping",
+                    )
+                })?;
+                let (data, normalized_wmf_count) =
+                    normalize_presentation_media(converted.data).await?;
+                PreparedPresentation {
+                    data: Arc::from(data),
+                    converted_from_legacy: true,
+                    converter: Some(converter),
+                    normalized_wmf_count,
+                }
+            }
+            _ => {
+                return Err(AppError::invalid(
+                    "Expected a PPT, PPTX, or ODP presentation",
+                ))
+            }
+        };
+        Ok(CachedPreparedDocument::Presentation(prepared))
+    })
+    .await?;
 
-    let prepared = match extension(path).as_str() {
-        "pptx" => {
-            let (data, normalized_wmf_count) =
-                normalize_presentation_media(read_limited(path, "input").await?).await?;
-            PreparedPresentation {
-                data: Arc::from(data),
-                converted_from_legacy: false,
-                converter: None,
-                normalized_wmf_count,
-            }
-        }
-        "ppt" | "odp" => {
-            let converted = convert(path, PPTX_TARGET).await?;
-            let converter = converted.converter.ok_or_else(|| {
-                AppError::internal(
-                    "Presentation converter backend has no renderer contract mapping",
-                )
-            })?;
-            let (data, normalized_wmf_count) = normalize_presentation_media(converted.data).await?;
-            PreparedPresentation {
-                data: Arc::from(data),
-                converted_from_legacy: true,
-                converter: Some(converter),
-                normalized_wmf_count,
-            }
-        }
-        _ => {
-            return Err(AppError::invalid(
-                "Expected a PPT, PPTX, or ODP presentation",
-            ))
-        }
-    };
-
-    if let Some(key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.insert(key, CachedPreparedDocument::Presentation(prepared.clone()));
-        }
+    match cached {
+        CachedPreparedDocument::Presentation(prepared) => Ok(prepared),
+        _ => Err(AppError::internal(
+            "PrepareCache returned unexpected document kind for presentation",
+        )),
     }
-    Ok(prepared)
 }
 
 #[cfg(not(windows))]
@@ -635,28 +671,22 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
 /// Converts legacy/ODF workbooks to XLSX while preserving modern XLSX bytes unchanged.
 /// CSV stays on the renderer's text path and is intentionally not transcoded here.
 pub async fn prepare_spreadsheet(path: &Path) -> AppResult<Vec<u8>> {
-    let cache_key = prepare_cache_key(DocumentKind::Spreadsheet, path).await;
-    if let Some(ref key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            if let Some(CachedPreparedDocument::Spreadsheet(hit)) = guard.get(key) {
-                return Ok(hit.to_vec());
-            }
-        }
+    let cached = prepare_cached(DocumentKind::Spreadsheet, path, || async {
+        let data = match extension(path).as_str() {
+            "xlsx" => read_limited(path, "input").await?,
+            "xls" | "ods" => convert(path, XLSX_TARGET).await?.data,
+            _ => return Err(AppError::invalid("Expected an XLS, XLSX, or ODS workbook")),
+        };
+        Ok(CachedPreparedDocument::Spreadsheet(Arc::from(data)))
+    })
+    .await?;
+
+    match cached {
+        CachedPreparedDocument::Spreadsheet(bytes) => Ok(bytes.to_vec()),
+        _ => Err(AppError::internal(
+            "PrepareCache returned unexpected document kind for spreadsheet",
+        )),
     }
-    let data = match extension(path).as_str() {
-        "xlsx" => read_limited(path, "input").await?,
-        "xls" | "ods" => convert(path, XLSX_TARGET).await?.data,
-        _ => return Err(AppError::invalid("Expected an XLS, XLSX, or ODS workbook")),
-    };
-    if let Some(key) = cache_key {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.insert(
-                key,
-                CachedPreparedDocument::Spreadsheet(Arc::from(data.as_slice())),
-            );
-        }
-    }
-    Ok(data)
 }
 
 /// Reports only converters that can be used non-interactively by this module.

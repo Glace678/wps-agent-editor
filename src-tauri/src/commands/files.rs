@@ -547,16 +547,23 @@ pub async fn files_rename(
         return Ok(result);
     };
 
-    let recent = state.files.recent.rename(&old_path, &new_path).await?;
-    state
-        .files
-        .history
-        .move_history(&old_path, &new_path)
-        .await?;
+    let recent = finalize_rename(&state.files, &old_path, &new_path).await?;
     result.path = Some(granted.path);
     result.grant_id = Some(granted.grant_id);
     result.recent = Some(grant_recent_async(&window, recent).await?);
     Ok(result)
+}
+
+async fn finalize_rename(
+    files: &FileServices,
+    old_path: &Path,
+    new_path: &Path,
+) -> AppResult<Vec<crate::files::models::StoredRecentFile>> {
+    crate::documents::converter::evict_prepare_cache_path(old_path);
+    crate::documents::converter::evict_prepare_cache_path(new_path);
+    let recent = files.recent.rename(old_path, new_path).await?;
+    files.history.move_history(old_path, new_path).await?;
+    Ok(recent)
 }
 
 #[tauri::command]
@@ -580,12 +587,22 @@ pub async fn files_delete(
     .await?;
 
     if result.success {
-        let recent = state.files.recent.remove(&file).await?;
-        state.files.history.delete_history(&file).await?;
-        state.files.access.revoke_owner_path(window.label(), &file);
+        let recent = finalize_delete(window.label(), &state.files, &file).await?;
         result.recent = Some(grant_recent_async(&window, recent).await?);
     }
     Ok(result)
+}
+
+async fn finalize_delete(
+    owner: &str,
+    files: &FileServices,
+    file: &Path,
+) -> AppResult<Vec<crate::files::models::StoredRecentFile>> {
+    crate::documents::converter::evict_prepare_cache_path(file);
+    let recent = files.recent.remove(file).await?;
+    files.history.delete_history(file).await?;
+    files.access.revoke_owner_path(owner, file);
+    Ok(recent)
 }
 
 #[tauri::command]
@@ -749,7 +766,18 @@ pub async fn files_history_restore(
         .files
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let restored = state.files.history.restore(&file, &version_id).await?;
+    restore_file_version(&state.files, &file, &version_id).await
+}
+
+async fn restore_file_version(
+    files: &FileServices,
+    file: &Path,
+    version_id: &str,
+) -> AppResult<FileOperationResult> {
+    let restored = files.history.restore(file, version_id).await?;
+    if restored {
+        crate::documents::converter::evict_prepare_cache_path(file);
+    }
     Ok(if restored {
         FileOperationResult {
             success: true,
@@ -1238,5 +1266,83 @@ mod tests {
         let entries = list_result.unwrap().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "notes.txt");
+    }
+
+    #[tokio::test]
+    async fn file_mutations_evict_prepare_cache_on_rename_delete_and_history_restore() {
+        use crate::documents::converter::{
+            cached_bytes_for_path, prepare_presentation_with_metadata, prepare_spreadsheet,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        // 1. Rename evicts both old_path and new_path.
+        let old_file = workspace.join("before-rename.xlsx");
+        let new_file = workspace.join("after-rename.xlsx");
+        let old_payload = vec![b'1'; 2048];
+        let new_payload = vec![b'2'; 2048];
+        tokio::fs::write(&old_file, &old_payload).await.unwrap();
+        tokio::fs::write(&new_file, &new_payload).await.unwrap();
+        let old_canonical = tokio::fs::canonicalize(&old_file).await.unwrap();
+        let new_canonical = tokio::fs::canonicalize(&new_file).await.unwrap();
+        let _ = prepare_spreadsheet(&old_canonical).await.unwrap();
+        let _ = prepare_spreadsheet(&new_canonical).await.unwrap();
+        assert_eq!(cached_bytes_for_path(&old_canonical), old_payload.len());
+        assert_eq!(cached_bytes_for_path(&new_canonical), new_payload.len());
+
+        tokio::fs::rename(&old_canonical, &new_canonical)
+            .await
+            .unwrap();
+        finalize_rename(&services, &old_canonical, &new_canonical)
+            .await
+            .unwrap();
+        assert_eq!(cached_bytes_for_path(&old_canonical), 0);
+        assert_eq!(cached_bytes_for_path(&new_canonical), 0);
+
+        // 2. Delete evicts the deleted path.
+        let delete_file = workspace.join("to-delete.pptx");
+        let pptx_payload = vec![b'P'; 4096];
+        tokio::fs::write(&delete_file, &pptx_payload).await.unwrap();
+        let delete_canonical = tokio::fs::canonicalize(&delete_file).await.unwrap();
+        let _ = prepare_presentation_with_metadata(&delete_canonical)
+            .await
+            .unwrap();
+        assert_eq!(cached_bytes_for_path(&delete_canonical), pptx_payload.len());
+
+        tokio::fs::remove_file(&delete_canonical).await.unwrap();
+        finalize_delete("main", &services, &delete_canonical)
+            .await
+            .unwrap();
+        assert_eq!(cached_bytes_for_path(&delete_canonical), 0);
+
+        // 3. History restore evicts the restored path and subsequent open reads the restored bytes.
+        let history_file = workspace.join("versioned.xlsx");
+        let v1_payload = vec![b'V'; 1024];
+        let v2_payload = vec![b'W'; 3072];
+        tokio::fs::write(&history_file, &v1_payload).await.unwrap();
+        let history_canonical = tokio::fs::canonicalize(&history_file).await.unwrap();
+        services
+            .history
+            .write_with_snapshot(&history_canonical, &v2_payload)
+            .await
+            .unwrap();
+        let cached_v2 = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(cached_v2, v2_payload);
+        assert_eq!(cached_bytes_for_path(&history_canonical), v2_payload.len());
+
+        let versions = services.history.list(&history_canonical).await.unwrap();
+        assert!(!versions.is_empty(), "expected snapshot created before v2");
+        let restore_result = restore_file_version(&services, &history_canonical, &versions[0].id)
+            .await
+            .unwrap();
+        assert!(restore_result.success);
+        assert_eq!(cached_bytes_for_path(&history_canonical), 0);
+
+        let reopened = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(reopened, v1_payload);
+        crate::documents::converter::evict_prepare_cache_path(&history_canonical);
     }
 }
