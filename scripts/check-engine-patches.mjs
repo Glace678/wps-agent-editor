@@ -87,7 +87,10 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('const shouldUseSegmentPositioning = (hasExplicitPositioning, hasSegments, _isRtl) => hasExplicitPositioning && hasSegments;')
+      && source.includes('const clampRtlRight = (rawRight, width) => {')
+      && source.includes('const resolveRtlLineIndentOffset = () => {'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -120,8 +123,9 @@ check(
 for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
-    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
-    `superdoc IME composition guard missing from ${chunk}`,
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
+      && source.includes('case "left":\n\t\tcase "right": return value;'),
+    `superdoc IME composition guard or RTL visual alignment marker missing from ${chunk}`,
   )
 }
 
