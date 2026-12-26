@@ -1,6 +1,6 @@
 import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
-import type { Sheet } from '@fortune-sheet/core'
+import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
 import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
@@ -28,6 +28,39 @@ export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
 export { sheetsToCsvBuffer } from './xlsx-csv'
+
+const MS_PER_DAY = 86_400_000
+const EXCEL_EPOCH_OFFSET_DAYS = 25_569
+
+function dateToExcelSerial(date: Date): number {
+  let serial = date.getTime() / MS_PER_DAY + EXCEL_EPOCH_OFFSET_DAYS
+  if (serial < 61) serial -= 1
+  return serial
+}
+
+function formatImportedDisplayText(
+  numberFormat: string,
+  normalizedValue: unknown,
+  fallbackText: string,
+): string {
+  if (!numberFormat || numberFormat.toLowerCase() === 'general') {
+    return fallbackText
+  }
+  const formatInput = normalizedValue instanceof Date
+    ? dateToExcelSerial(normalizedValue)
+    : typeof normalizedValue === 'number'
+      ? normalizedValue
+      : undefined
+  if (formatInput === undefined || !Number.isFinite(formatInput)) {
+    return fallbackText
+  }
+  try {
+    const formatted = update(numberFormat, formatInput)
+    return typeof formatted === 'string' ? formatted : fallbackText
+  } catch {
+    return fallbackText
+  }
+}
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()
@@ -124,10 +157,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         if (value === undefined && formula === undefined) {
           // Blank cell: keep it only when its own formatting is visible or it carries a comment.
           if (visible) {
+            const blankCell = style.ct
+              ? { ...style, ct: { ...style.ct } }
+              : { ...style }
             celldata.push({
               r,
               c,
-              v: ps ? { ...style, ps } : { ...style },
+              v: ps ? { ...blankCell, ps } : blankCell,
             })
           } else if (ps) {
             celldata.push({ r, c, v: { ps } })
@@ -158,7 +194,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         const cellValue = isDate
           ? normalizedValue.toISOString().slice(0, -1)
           : normalizedValue
-        const displayText = cellValue === undefined
+        const rawDisplayText = cellValue === undefined
           ? undefined
           : (isDate || errorValue)
             ? String(cellValue)
@@ -169,17 +205,20 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
                 : richTextValue !== undefined
                   ? richTextValue
                   : (styledCell.text || String(cellValue))
+        const displayText = rawDisplayText === undefined
+          ? undefined
+          : formatImportedDisplayText(numberFormat, normalizedValue, rawDisplayText)
         celldata.push({
           r,
           c,
           v: {
+            ...style,
             v: cellValue,
             m: displayText,
             f: formula,
             ct: richTextRuns
               ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
               : { fa: numberFormat, t: cellType },
-            ...style,
             ...(ps ? { ps } : {}),
           },
         })

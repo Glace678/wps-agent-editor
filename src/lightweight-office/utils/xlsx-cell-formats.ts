@@ -255,6 +255,11 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
     else style.tr = '2'
   }
 
+  const numberFormat = cell.numFmt?.trim()
+  if (numberFormat && numberFormat.toLowerCase() !== 'general') {
+    style.ct = { fa: numberFormat, t: 'g' }
+  }
+
   return style
 }
 
@@ -527,7 +532,7 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
   }
 
   const rawNumberFormat = cell.ct?.fa?.trim()
-  const numberFormat = rawNumberFormat && rawNumberFormat !== 'General'
+  const numberFormat = rawNumberFormat && rawNumberFormat.toLowerCase() !== 'general'
     ? rawNumberFormat
     : undefined
 
@@ -561,5 +566,7 @@ export function hasVisibleExplicitStyle(style: Partial<Cell>): boolean {
     || style.tr !== undefined || style.rt !== undefined) return true
   if (style.ff !== undefined && style.ff !== DEFAULT_SPREADSHEET_FONT) return true
   if (style.fs !== undefined && style.fs !== DEFAULT_SPREADSHEET_FONT_SIZE) return true
+  const numberFormat = style.ct?.fa?.trim()
+  if (numberFormat && numberFormat.toLowerCase() !== 'general') return true
   return false
 }
