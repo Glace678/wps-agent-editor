@@ -7,10 +7,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
+import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
-import { readFileBuffer } from '../utils/file-io'
+import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
+import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
@@ -53,7 +55,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
   /** When embedded under the shell tab strip, tab shortcuts operate on outer document tabs. */
@@ -76,7 +78,12 @@ interface TextTab {
   selection: SelectionRange
   history: NotepadHistorySnapshot
   dirty: boolean
+  baselineStat: FileBaselineStat | null
 }
+
+type PendingSavePrompt =
+  | { action: 'close'; tab: TextTab }
+  | { action: 'new-draft'; tab: TextTab; kind: 'plain' | 'markdown' }
 
 // 「搜索选中内容」与「帮助」外链：抽为顶部具名常量，避免散落在组件体内。
 const BING_SEARCH_URL = 'https://www.bing.com/search?q='
@@ -152,7 +159,7 @@ export function TextEditor({
 
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
-  const [savePromptTab, setSavePromptTab] = useState<TextTab | null>(null)
+  const [savePrompt, setSavePrompt] = useState<PendingSavePrompt | null>(null)
 
   const { statusBar, toggleStatusBar, allowsSpellCheck, settings: preferences } = useNotepadPreferences()
   const { formattingEnabled, recentFilesEnabled, openFileBehavior, wordWrap, autoCorrect } = preferences
@@ -271,6 +278,7 @@ export function TextEditor({
     name: string,
     nextEncoding: TextEncoding,
     nextEnding: LineEnding,
+    baselineStat: FileBaselineStat | null = null,
   ) => {
     const tab: TextTab = {
       id: activeTabIdRef.current,
@@ -283,6 +291,7 @@ export function TextEditor({
       selection: { start: 0, end: 0 },
       history: initialNotepadHistory(value),
       dirty: false,
+      baselineStat,
     }
     const exists = tabsRef.current.some((candidate) => candidate.id === tab.id)
     replaceTabs(exists
@@ -386,7 +395,14 @@ export function TextEditor({
   }), [applyText])
 
   const resetDocument = useCallback(
-    (value: string, path: string | null, name: string, nextEncoding: TextEncoding, nextEnding: LineEnding) => {
+    (
+      value: string,
+      path: string | null,
+      name: string,
+      nextEncoding: TextEncoding,
+      nextEnding: LineEnding,
+      baselineStat: FileBaselineStat | null = null,
+    ) => {
       textRef.current = value
       savedTextRef.current = value
       currentPathRef.current = path
@@ -413,7 +429,7 @@ export function TextEditor({
       setIsDirty(false)
       syncHistoryState()
       documentBridge.setPlainText(value, path || 'Untitled.txt', 'system')
-      registerLoadedTab(value, path, name, nextEncoding, nextEnding)
+      registerLoadedTab(value, path, name, nextEncoding, nextEnding, baselineStat)
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
   )
@@ -441,7 +457,56 @@ export function TextEditor({
         const requested = tabsRef.current.find((tab) => tab.id === tabId)
         if (!requested) return false
         let target = requested.path
-        if (saveAs || !target) {
+        let needsSaveAs = saveAs || !target
+
+        if (!needsSaveAs && target) {
+          const decision = await checkSaveConflict({
+            filePath: target,
+            baseline: requested.baselineStat,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => window.confirm(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
+          if (!afterCheck || afterCheck.path !== requested.path) return false
+          if (decision === 'reload') {
+            invalidatePreparedFileCache(target)
+            const [reloadedStat, buffer] = await Promise.all([
+              readFileBaselineStat(target, (path) => desktopApi.files.stat(path)),
+              readFileBuffer(target),
+            ])
+            const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
+            if (!latestAfterReload || latestAfterReload.path !== requested.path) return false
+            const decoded = decodeTextFile(buffer)
+            const name = baseName(target)
+            if (activeTabIdRef.current === tabId) {
+              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat)
+              onSaveSuccess()
+            } else {
+              replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+                ? {
+                    ...tab,
+                    path: target,
+                    name,
+                    text: decoded.text,
+                    savedText: decoded.text,
+                    encoding: decoded.encoding,
+                    lineEnding: decoded.lineEnding,
+                    selection: { start: 0, end: 0 },
+                    history: initialNotepadHistory(decoded.text),
+                    dirty: false,
+                    baselineStat: reloadedStat,
+                  }
+                : tab))
+            }
+            return true
+          }
+          if (decision === 'save-as') {
+            needsSaveAs = true
+          }
+        }
+
+        if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
           target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
@@ -456,6 +521,8 @@ export function TextEditor({
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
         await desktopApi.documents.saveText(target, applyLineEnding(value, targetLineEnding), targetEncoding)
+        invalidatePreparedFileCache(target)
+        const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
         if (!latest || latest.path !== requested.path) return false
@@ -463,7 +530,16 @@ export function TextEditor({
         const dirty = (stillActive ? textRef.current : latest.text) !== value
         const name = baseName(target)
         replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
-          ? { ...tab, path: target, name, savedText: value, encoding: targetEncoding, lineEnding: targetLineEnding, dirty }
+          ? {
+              ...tab,
+              path: target,
+              name,
+              savedText: value,
+              encoding: targetEncoding,
+              lineEnding: targetLineEnding,
+              dirty,
+              baselineStat: nextBaseline,
+            }
           : tab))
         if (!stillActive) return !dirty
 
@@ -485,7 +561,7 @@ export function TextEditor({
             commitDocumentNavigation(target, name)
           } else {
             pendingDirtyPathRef.current = null
-            onSaveSuccess()
+            onSaveSuccess(target)
             setCurrentFile(target, name)
           }
         } else if (dirty) {
@@ -504,7 +580,7 @@ export function TextEditor({
       saveChainRef.current = result
       return result
     },
-    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, setCurrentFile, setIsDirty],
+    [filePath, onDirty, onSaveSuccess, rememberSavedFile, replaceTabs, resetDocument, setCurrentFile, setIsDirty, t],
   )
 
   const saveAllDocuments = useCallback(async () => {
@@ -539,6 +615,7 @@ export function TextEditor({
   useEffect(() => {
     setSaveIssue(null)
     setClipboardIssue(null)
+    setSavePrompt(null)
     if (tableHistoryTimerRef.current) {
       clearTimeout(tableHistoryTimerRef.current)
       tableHistoryTimerRef.current = null
@@ -605,11 +682,14 @@ export function TextEditor({
 
     async function load() {
       try {
-        const buffer = await readFileBuffer(filePath)
+        const [openStat, buffer] = await Promise.all([
+          readFileBaselineStat(filePath, (path) => desktopApi.files.stat(path)),
+          readFileBuffer(filePath),
+        ])
         if (cancelled) return
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
-        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding)
+        resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
         try {
           localStorage.setItem('notepad-last-file', filePath)
         } catch {
@@ -715,26 +795,56 @@ export function TextEditor({
   const undo = useCallback(() => visitHistory(-1), [visitHistory])
   const redo = useCallback(() => visitHistory(1), [visitHistory])
 
-  const newDocument = useCallback(() => {
-    commitCurrentTab()
+  const resetToFreshDraft = useCallback((kind: 'plain' | 'markdown') => {
+    if (!showTabBar) {
+      tabsRef.current = []
+    } else {
+      commitCurrentTab()
+    }
     const nextId = createTabId()
     activeTabIdRef.current = nextId
     setActiveTabId(nextId)
-    resetDocument('', null, t('notepad.untitled'), 'utf-8', 'crlf')
+    const name = kind === 'markdown' ? t('notepad.untitledMarkdown') : t('notepad.untitled')
+    resetDocument('', null, name, 'utf-8', 'crlf')
+    if (kind === 'markdown') {
+      setMarkdownView('syntax')
+    }
     setFindOpen(false)
     requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [commitCurrentTab, resetDocument, t])
+  }, [commitCurrentTab, resetDocument, setFindOpen, showTabBar, t])
+
+  const startNewDocument = useCallback((kind: 'plain' | 'markdown') => {
+    if (!showTabBar) {
+      commitCurrentTab()
+      const activeTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)
+      if (activeTab?.dirty || dirtyRef.current) {
+        const promptTab: TextTab = activeTab ?? {
+          id: activeTabIdRef.current,
+          path: currentPathRef.current,
+          name: displayNameRef.current,
+          text: textRef.current,
+          savedText: savedTextRef.current,
+          encoding: encodingRef.current,
+          lineEnding: lineEndingRef.current,
+          selection: { ...selectionRef.current },
+          history: history.snapshot,
+          dirty: true,
+          baselineStat: null,
+        }
+        setSavePrompt({ action: 'new-draft', tab: promptTab, kind })
+        return
+      }
+    }
+    resetToFreshDraft(kind)
+  }, [commitCurrentTab, history, resetToFreshDraft, showTabBar])
+
+  const newDocument = useCallback(() => {
+    startNewDocument('plain')
+  }, [startNewDocument])
 
   const newMarkdownDocument = useCallback(() => {
-    commitCurrentTab()
-    const nextId = createTabId()
-    activeTabIdRef.current = nextId
-    setActiveTabId(nextId)
-    resetDocument('', null, t('notepad.untitledMarkdown'), 'utf-8', 'crlf')
-    setMarkdownView('syntax')
-    setFindOpen(false)
-    requestAnimationFrame(() => textareaRef.current?.focus())
-  }, [commitCurrentTab, resetDocument, t])
+    startNewDocument('markdown')
+  }, [startNewDocument])
 
   const openDocument = useCallback(async () => {
     const selected = await desktopApi.files.selectFile('text')
@@ -793,36 +903,53 @@ export function TextEditor({
     if (index < 0) return
     const tab = currentTabs[index]
     if (tab.dirty && !force) {
-      setSavePromptTab(tab)
+      setSavePrompt({ action: 'close', tab })
       return
     }
     performCloseTab(tabId)
   }, [commitCurrentTab, performCloseTab])
 
   const closeDocument = useCallback(() => {
+    if (!showTabBar && onShellCloseTab) {
+      onShellCloseTab()
+      return
+    }
     closeTab(activeTabIdRef.current)
-  }, [closeTab])
+  }, [closeTab, onShellCloseTab, showTabBar])
 
   const handleDialogSave = useCallback(async () => {
-    if (!savePromptTab) return
-    const saved = await saveDocument(false, undefined, savePromptTab.id)
+    if (!savePrompt) return
+    const saved = await saveDocument(false, undefined, savePrompt.tab.id)
     if (!saved) return
-    performCloseTab(savePromptTab.id)
-    setSavePromptTab(null)
-  }, [performCloseTab, saveDocument, savePromptTab])
+    if (savePrompt.action === 'new-draft') {
+      resetToFreshDraft(savePrompt.kind)
+    } else {
+      performCloseTab(savePrompt.tab.id)
+    }
+    setSavePrompt(null)
+  }, [performCloseTab, resetToFreshDraft, saveDocument, savePrompt])
 
   const handleDialogDontSave = useCallback(() => {
-    if (savePromptTab) {
-      performCloseTab(savePromptTab.id)
+    if (savePrompt) {
+      if (savePrompt.action === 'new-draft') {
+        onSaveSuccess()
+        resetToFreshDraft(savePrompt.kind)
+      } else {
+        performCloseTab(savePrompt.tab.id)
+      }
     }
-    setSavePromptTab(null)
-  }, [performCloseTab, savePromptTab])
+    setSavePrompt(null)
+  }, [onSaveSuccess, performCloseTab, resetToFreshDraft, savePrompt])
 
   const handleDialogCancel = useCallback(() => {
-    setSavePromptTab(null)
+    setSavePrompt(null)
   }, [])
 
   const closeWindow = useCallback(() => {
+    if (!showTabBar) {
+      void desktopApi.app.close()
+      return
+    }
     commitCurrentTab()
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
     if (dirtyTabs.length > 0) {
@@ -831,9 +958,13 @@ export function TextEditor({
       if (!window.confirm(t('notepad.discardChanges', { names }))) return
     }
     void desktopApi.app.close()
-  }, [commitCurrentTab, language, t])
+  }, [commitCurrentTab, language, showTabBar, t])
 
   const exitApplication = useCallback(() => {
+    if (!showTabBar) {
+      void desktopApi.app.quit()
+      return
+    }
     commitCurrentTab()
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
     if (dirtyTabs.length > 0) {
@@ -842,7 +973,7 @@ export function TextEditor({
       if (!window.confirm(t('notepad.discardChanges', { names }))) return
     }
     void desktopApi.app.quit()
-  }, [commitCurrentTab, language, t])
+  }, [commitCurrentTab, language, showTabBar, t])
 
   const syncPlainPreviewToSource = useCallback((recordHistory: boolean) => {
     const root = previewRef.current
@@ -1693,6 +1824,7 @@ export function TextEditor({
   useOfficeShortcuts('text', officeHandlers, true)
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     // Office chords are handled by the shared global dispatcher.
     // Keep only notepad-local UI keys here.
     if (event.key === 'Escape') {
@@ -1824,7 +1956,7 @@ export function TextEditor({
         onSaveAll={() => void userSave(saveAllDocuments)}
         onPageSetup={() => setPageSetupOpen(true)}
         onPrint={printDocument}
-        onClose={closeDocument}
+        onClose={onShellCloseTab ?? closeDocument}
         onCloseWindow={closeWindow}
         onExit={exitApplication}
         onUndo={undo}
@@ -2073,10 +2205,10 @@ export function TextEditor({
           {...preferences}
         />
       )}
-      {savePromptTab && (
+      {savePrompt && (
         <SaveConfirmDialog
-          isOpen={Boolean(savePromptTab)}
-          fileName={savePromptTab.name}
+          isOpen={Boolean(savePrompt)}
+          fileName={savePrompt.tab.name}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}

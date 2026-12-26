@@ -40,9 +40,47 @@ export function sanitizeClipboardHtml(
 ): string {
   if (options?.sanitizeHtml) return options.sanitizeHtml(html)
   if (DOMPurify.isSupported) {
+    // Parity with NOTEPAD_PREVIEW_PURIFY_CONFIG (#167), while temporarily keeping
+    // inline `style` attributes so Turndown's styledSpan rule can extract bold /
+    // italic / underline / strikethrough before stripping all raw HTML attributes.
     return DOMPurify.sanitize(html, {
-      FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select'],
-      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
+      USE_PROFILES: { html: true },
+      ALLOW_DATA_ATTR: false,
+      FORBID_TAGS: [
+        'script',
+        'style',
+        'form',
+        'input',
+        'button',
+        'textarea',
+        'select',
+        'option',
+        'fieldset',
+        'legend',
+        'iframe',
+        'object',
+        'embed',
+        'base',
+        'link',
+        'meta',
+      ],
+      FORBID_ATTR: [
+        'srcdoc',
+        'formaction',
+        'onerror',
+        'onload',
+        'onclick',
+        'onmouseover',
+        'onmouseenter',
+        'onmouseleave',
+        'onfocus',
+        'onblur',
+        'onsubmit',
+        'oninput',
+        'onchange',
+        'onkeydown',
+        'onkeyup',
+      ],
     })
   }
   return stripUnsafeHtmlFallback(html)

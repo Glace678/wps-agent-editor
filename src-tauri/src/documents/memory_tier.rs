@@ -37,6 +37,10 @@ impl PrepareCacheBudget {
             },
         }
     }
+
+    pub const fn can_cache_entry(&self, byte_len: usize) -> bool {
+        byte_len <= self.max_entry_bytes && byte_len <= self.max_total_bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

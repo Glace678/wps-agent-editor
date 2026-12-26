@@ -23,6 +23,22 @@ const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
   lessThanOrEqual: 'lessThanOrEqualTo',
 }
 
+const DATE_DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
+  between: 'between',
+  notBetween: 'notBetween',
+  equal: 'equal',
+  notEqual: 'notEqualTo',
+  lessThan: 'earlierThan',
+  lessThanOrEqual: 'noLaterThan',
+  greaterThan: 'laterThan',
+  greaterThanOrEqual: 'noEarlierThan',
+}
+
+const EXCEL_DATE_SERIAL_RE = /^\d+(?:\.\d+)?$/
+const ISO_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})(?:[T\s].*)?$/
+const EXCEL_MIN_DATE_SERIAL = 1
+const EXCEL_MAX_DATE_SERIAL = 2_958_465
+
 // Per-sheet total entry budget so multi-rule or full-column/full-row sheets
 // never exhaust memory when expanded into Fortune's per-cell dataVerification map.
 export const MAX_DATA_VERIFICATION_CELLS = 50_000
@@ -295,6 +311,58 @@ function dvFormulaText(value: unknown): string {
   return text
 }
 
+/** Format a Date using UTC calendar fields so Excel dates never shift across time zones. */
+function formatUtcDateYmd(date: Date): string {
+  const year = String(date.getUTCFullYear()).padStart(4, '0')
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/** Convert an Excel 1900-epoch date serial number to a YYYY-MM-DD string. */
+function excelSerialToYmd(serial: number): string {
+  const ms = Math.round((serial - 25569) * 86_400_000)
+  const date = new Date(ms)
+  return Number.isFinite(date.getTime()) ? formatUtcDateYmd(date) : String(serial)
+}
+
+/** Normalize an Excel date validation bound to YYYY-MM-DD while leaving formulas intact. */
+function dvDateFormulaText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? formatUtcDateYmd(value) : ''
+  }
+  if (typeof value === 'number') {
+    if (
+      Number.isFinite(value)
+      && value >= EXCEL_MIN_DATE_SERIAL
+      && value <= EXCEL_MAX_DATE_SERIAL
+    ) {
+      return excelSerialToYmd(value)
+    }
+    return String(value)
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return ''
+    if (trimmed.startsWith('=')) return trimmed
+    if (EXCEL_DATE_SERIAL_RE.test(trimmed)) {
+      const serial = Number(trimmed)
+      if (
+        Number.isFinite(serial)
+        && serial >= EXCEL_MIN_DATE_SERIAL
+        && serial <= EXCEL_MAX_DATE_SERIAL
+      ) {
+        return excelSerialToYmd(serial)
+      }
+    }
+    const isoMatch = ISO_DATE_PREFIX_RE.exec(trimmed)
+    if (isoMatch) return isoMatch[1]
+    return dvFormulaText(value)
+  }
+  return dvFormulaText(value)
+}
+
 /** Build one frozen Fortune dataVerification entry from an ExcelJS validation. */
 function toFortuneDataVerificationEntry(
   dv: unknown,
@@ -305,13 +373,21 @@ function toFortuneDataVerificationEntry(
     formulae?: unknown[]
     showErrorMessage?: boolean
     showInputMessage?: boolean
+    promptTitle?: string
     prompt?: string
+    errorTitle?: string
+    error?: string
+    errorStyle?: string
   }
   if (!validation || !validation.type || !Array.isArray(validation.formulae)) return null
-  const operator = DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
-  const value1 = dvFormulaText(validation.formulae[0])
+  const isDate = validation.type === 'date'
+  const operator = isDate
+    ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
+    : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
+  const formatBound = isDate ? dvDateFormulaText : dvFormulaText
+  const value1 = formatBound(validation.formulae[0])
   const value2 = validation.formulae[1] !== undefined
-    ? dvFormulaText(validation.formulae[1])
+    ? formatBound(validation.formulae[1])
     : ''
 
   let type: string
@@ -351,6 +427,18 @@ function toFortuneDataVerificationEntry(
     hintShow: Boolean(validation.showInputMessage && validation.prompt),
   }
   if (entry.hintShow) entry.hintText = validation.prompt
+  if (typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0) {
+    entry.promptTitle = validation.promptTitle
+  }
+  if (typeof validation.errorTitle === 'string' && validation.errorTitle.length > 0) {
+    entry.errorTitle = validation.errorTitle
+  }
+  if (typeof validation.error === 'string' && validation.error.length > 0) {
+    entry.error = validation.error
+  }
+  if (typeof validation.errorStyle === 'string' && validation.errorStyle.length > 0) {
+    entry.errorStyle = validation.errorStyle
+  }
   return Object.freeze(entry)
 }
 
@@ -458,7 +546,7 @@ export function collectFortuneDataVerification(
   return entryCount > 0 ? (result as Sheet['dataVerification']) : undefined
 }
 
-/** Reverse of DV_OPERATOR_TO_FORTUNE for export. */
+/** Reverse of DV_OPERATOR_TO_FORTUNE and DATE_DV_OPERATOR_TO_FORTUNE for export. */
 const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> = {
   between: 'between',
   notBetween: 'notBetween',
@@ -468,6 +556,10 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   lessThan: 'lessThan',
   greaterOrEqualTo: 'greaterThanOrEqual',
   lessThanOrEqualTo: 'lessThanOrEqual',
+  earlierThan: 'lessThan',
+  noLaterThan: 'lessThanOrEqual',
+  laterThan: 'greaterThan',
+  noEarlierThan: 'greaterThanOrEqual',
 }
 
 const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
@@ -507,7 +599,19 @@ function toExcelDataValidation(
     allowBlank: true,
     showErrorMessage: entry.prohibitInput !== false,
     showInputMessage: entry.hintShow === true,
+    promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
+      ? entry.promptTitle
+      : undefined,
     prompt: typeof entry.hintText === 'string' ? entry.hintText : undefined,
+    errorTitle: typeof entry.errorTitle === 'string' && entry.errorTitle.length > 0
+      ? entry.errorTitle
+      : undefined,
+    error: typeof entry.error === 'string' && entry.error.length > 0
+      ? entry.error
+      : undefined,
+    errorStyle: typeof entry.errorStyle === 'string' && entry.errorStyle.length > 0
+      ? entry.errorStyle
+      : undefined,
   }
   const operator = FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between'
   switch (entry.type) {
@@ -555,7 +659,11 @@ function validationSignature(validation: DataValidation): string {
     validation.allowBlank ?? false,
     validation.showErrorMessage ?? false,
     validation.showInputMessage ?? false,
+    validation.promptTitle ?? '',
     validation.prompt ?? '',
+    validation.errorTitle ?? '',
+    validation.error ?? '',
+    validation.errorStyle ?? '',
     validation.formulae ?? [],
   ])
 }
