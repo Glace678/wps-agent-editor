@@ -1581,7 +1581,7 @@ export function PdfViewer({
     setRotation(value => ((value + degrees) % 360) as PdfRotation)
   }, [])
   const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
-  usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateBy, focusPageInput, zoomInPdf, zoomOutPdf, zoomResetPdf })
+  usePdfViewShortcuts({ rootRef, scrollRef, setLayoutMode, toggleFit, rotateBy, focusPageInput, zoomInPdf, zoomOutPdf, zoomResetPdf })
 
   const preserveViewForReload = useCallback(() => {
     const scroller = scrollRef.current
@@ -1754,7 +1754,8 @@ export function PdfViewer({
 
       <div
         ref={scrollRef}
-        className="relative min-h-0 flex-1 overflow-auto bg-muted/30 p-4 [scrollbar-gutter:stable]"
+        tabIndex={0}
+        className="relative min-h-0 flex-1 overflow-auto bg-muted/30 p-4 outline-none [scrollbar-gutter:stable]"
       >
         {error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-destructive">

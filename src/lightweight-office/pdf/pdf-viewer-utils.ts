@@ -37,11 +37,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export function isZoomInKey(event: KeyboardEvent): boolean {
-  return event.key === '+' || event.key === '=' || event.code === 'NumpadAdd'
+  return event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
 }
 
 export function isZoomOutKey(event: KeyboardEvent): boolean {
-  return event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract'
+  return event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
 }
 
 export function isZoomResetKey(event: KeyboardEvent): boolean {
