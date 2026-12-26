@@ -246,7 +246,8 @@ function testSourceContracts() {
     'SlideThumbnail must not allocate a per-slide IntersectionObserver',
   )
   assert.ok(
-    controlsSource.includes('handleRef.current?.dispose()') && controlsSource.includes('host.replaceChildren()'),
+    (controlsSource.includes('handleRef.current?.dispose()') || controlsSource.includes('current?.dispose()'))
+      && controlsSource.includes('host.replaceChildren()'),
     'SlideThumbnail must dispose handleRef and clear host children on scroll-out/unmount',
   )
 
@@ -272,8 +273,9 @@ function testSourceContracts() {
   assert.ok(readPresentationStart > 0 && preparePresentationStart > readPresentationStart)
   const readPresentationBody = fileIoSource.slice(readPresentationStart, preparePresentationStart)
   assert.ok(
-    !readPresentationBody.includes('.slice(0)'),
-    'readPresentationBuffer must avoid unnecessary buffer.slice(0) duplication',
+    readPresentationBody.includes('return clone ? { ...cached, buffer: cached.buffer.slice(0) } : cached')
+      && readPresentationBody.includes('return clone ? { ...presentationBuffer, buffer: buffer.slice(0) } : presentationBuffer'),
+    'readPresentationBuffer must avoid unnecessary buffer.slice(0) duplication unless clone is requested',
   )
 }
 

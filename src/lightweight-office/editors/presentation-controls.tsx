@@ -1,6 +1,6 @@
 import { PptxViewer, type SlideHandle } from '@aiden0z/pptx-renderer'
 import { Presentation } from 'lucide-react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { THUMBNAIL_RENDER_WIDTH } from '../utils/presentation-viewer-constants'
@@ -24,20 +24,15 @@ export function PresentationToolbarTooltip({ label, children }: { label: string;
   )
 }
 
-export type SlideThumbnailVisibilityObserver = (
-  element: Element,
-  onVisibilityChange: (visible: boolean) => void,
-) => () => void
-
-export function SlideThumbnail({
+export const SlideThumbnail = memo(function SlideThumbnail({
   viewer,
   index,
   active,
   label,
   aspectRatio,
   onSelect,
-  observeVisibility,
-  virtualized = true,
+  shouldRender = true,
+  registerElement,
 }: {
   viewer: PptxViewer
   index: number
@@ -45,71 +40,71 @@ export function SlideThumbnail({
   label: string
   aspectRatio: number
   onSelect: (index: number) => void
-  observeVisibility?: SlideThumbnailVisibilityObserver
-  virtualized?: boolean
+  shouldRender?: boolean
+  registerElement?: (index: number, element: HTMLButtonElement | null) => void
 }) {
-  const itemRef = useRef<HTMLButtonElement>(null)
-  const hostRef = useRef<HTMLDivElement>(null)
+  const itemRef = useRef<HTMLButtonElement | null>(null)
+  const hostRef = useRef<HTMLSpanElement>(null)
   const handleRef = useRef<SlideHandle | null>(null)
   const [renderFailed, setRenderFailed] = useState(false)
 
+  const setButtonRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      itemRef.current = node
+      registerElement?.(index, node)
+    },
+    [index, registerElement],
+  )
+
   useEffect(() => {
-    const item = itemRef.current
     const host = hostRef.current
-    if (!item || !host) return
+    if (!host) return
 
     let disposed = false
     const dispose = () => {
-      handleRef.current?.dispose()
-      handleRef.current = null
-      host.replaceChildren()
-    }
-    const render = () => {
-      if (disposed || handleRef.current) return
-      setRenderFailed(false)
-      const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
-      if (!handle) {
-        if (!disposed) setRenderFailed(true)
-        return
-      }
-      handleRef.current = handle
-      void handle.ready
-        .then(() => {
-          if (disposed || handleRef.current !== handle) return
-          normalizeRenderedPresentationSpaces(host)
-        })
-        .catch(() => {
-          if (disposed || handleRef.current !== handle) return
-          setRenderFailed(true)
-        })
-    }
-
-    if (observeVisibility) {
-      const unobserve = observeVisibility(item, (visible) => {
-        if (visible) render()
-        else dispose()
-      })
-      return () => {
-        disposed = true
-        unobserve()
-        dispose()
-      }
-    }
-
-    render()
-    return () => {
       disposed = true
-      dispose()
+      const current = handleRef.current
+      handleRef.current = null
+      try {
+        current?.dispose()
+      } finally {
+        host.replaceChildren()
+      }
     }
-  }, [aspectRatio, index, observeVisibility, viewer])
+
+    if (!shouldRender) {
+      dispose()
+      setRenderFailed(false)
+      return
+    }
+
+    setRenderFailed(false)
+    const handle = viewer.renderThumbnailToContainer(index, host, { width: THUMBNAIL_RENDER_WIDTH })
+    if (!handle) {
+      setRenderFailed(true)
+      return dispose
+    }
+    handleRef.current = handle
+    void handle.ready
+      .then(() => {
+        if (disposed || handleRef.current !== handle) return
+        normalizeRenderedPresentationSpaces(host)
+      })
+      .catch(() => {
+        if (disposed || handleRef.current !== handle) return
+        setRenderFailed(true)
+      })
+
+    return dispose
+  }, [aspectRatio, index, shouldRender, viewer])
 
   useEffect(() => {
-    if (!virtualized && active) itemRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [active, virtualized])
+    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [active])
 
   return (
     <button
-      ref={itemRef}
+      ref={setButtonRef}
       type="button"
       className={cn(
         'presentation-thumbnail group flex w-full items-start gap-1 border-l-2 py-2 pl-0.5 pr-1.5 text-left',
@@ -142,7 +137,7 @@ export function SlideThumbnail({
       </span>
     </button>
   )
-}
+})
 
 export function SlideOutlineItem({
   index,

@@ -1,19 +1,15 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type RefObject,
-  type UIEvent,
-} from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import type { PptxViewer } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
 import {
+  areNumberSetsEqual,
+  computeFallbackThumbnailWindow,
+  computeRetainedThumbnails,
+} from '../utils/presentation-thumbnail-lru'
+import {
   DEFAULT_THUMBNAIL_PANE_WIDTH,
+  THUMBNAIL_LRU_CAPACITY,
+  THUMBNAIL_OBSERVER_ROOT_MARGIN,
   THUMBNAIL_ROW_CHROME_WIDTH,
 } from '../utils/presentation-viewer-constants'
 import { SlideOutlineItem, SlideThumbnail } from './presentation-controls'
@@ -23,7 +19,6 @@ export type SidebarView = 'outline' | 'slides'
 export const DEFAULT_THUMBNAIL_OVERSCAN = 4
 const FALLBACK_VIEWPORT_HEIGHT = 600
 const THUMBNAIL_VERTICAL_PADDING_PX = 16
-const THUMBNAIL_PANEL_VERTICAL_PADDING_PX = 4
 const THUMBNAIL_HORIZONTAL_INNER_CHROME_PX = 32
 const MIN_THUMBNAIL_ITEM_HEIGHT_PX = 48
 
@@ -94,83 +89,119 @@ interface SlideNavigatorProps {
   currentSlide: number
   aspectRatio: number
   goToSlide: (index: number) => void
-  overscan?: number
+  maxRenderedThumbnails?: number
 }
 
 export function PresentationSlideNavigator({
   thumbnailPaneRef, thumbnailPaneStyle, sidebarView, setSidebarView, presentationOutline,
-  viewer, slideCount, currentSlide, aspectRatio, goToSlide, overscan = DEFAULT_THUMBNAIL_OVERSCAN,
+  viewer, slideCount, currentSlide, aspectRatio, goToSlide,
+  maxRenderedThumbnails = THUMBNAIL_LRU_CAPACITY,
 }: SlideNavigatorProps) {
   const { t } = useTranslation()
-  const slidesPanelRef = useRef<HTMLDivElement>(null)
-  const [scrollTop, setScrollTop] = useState(0)
-  const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT)
-  const [itemHeight, setItemHeight] = useState(() => estimateThumbnailItemHeight(0, aspectRatio))
-  const itemHeightRef = useRef(itemHeight)
-  itemHeightRef.current = itemHeight
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const observerRef = useRef<IntersectionObserver | null>(null)
+  const observedElementsRef = useRef<Map<number, HTMLButtonElement>>(new Map())
+  const elementToIndexRef = useRef<WeakMap<Element, number>>(new WeakMap())
+  const intersectingRef = useRef<Set<number>>(new Set())
+  const lruOrderRef = useRef<number[]>([])
+  const latestStateRef = useRef({ currentSlide, slideCount, maxRenderedThumbnails })
+  latestStateRef.current = { currentSlide, slideCount, maxRenderedThumbnails }
 
-  const measurePanel = useCallback(() => {
-    const panel = slidesPanelRef.current
-    if (!panel) return
-    if (panel.clientHeight > 0) {
-      setViewportHeight((prev) => (Math.abs(prev - panel.clientHeight) > 0.5 ? panel.clientHeight : prev))
-    }
-    const firstThumbnail = panel.querySelector<HTMLElement>('.presentation-thumbnail')
-    const measuredHeight = firstThumbnail?.getBoundingClientRect().height ?? 0
-    const nextItemHeight = measuredHeight >= MIN_THUMBNAIL_ITEM_HEIGHT_PX
-      ? measuredHeight
-      : estimateThumbnailItemHeight(panel.clientWidth, aspectRatio)
-    setItemHeight((prev) => (Math.abs(prev - nextItemHeight) > 0.5 ? nextItemHeight : prev))
-  }, [aspectRatio])
+  const [mountedSlides, setMountedSlides] = useState<ReadonlySet<number>>(() => new Set())
 
-  useLayoutEffect(() => {
-    if (sidebarView !== 'slides') return
-    measurePanel()
-  }, [aspectRatio, measurePanel, sidebarView, slideCount, viewer])
-
-  useEffect(() => {
-    if (sidebarView !== 'slides') return
-    const panel = slidesPanelRef.current
-    if (!panel || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measurePanel)
-    observer.observe(panel)
-    return () => observer.disconnect()
-  }, [measurePanel, sidebarView])
-
-  useEffect(() => {
-    if (sidebarView !== 'slides' || slideCount <= 0) return
-    const panel = slidesPanelRef.current
-    if (!panel) return
-    const rowHeight = itemHeightRef.current
-    const visibleHeight = panel.clientHeight > 0 ? panel.clientHeight : viewportHeight
-    const itemTop = THUMBNAIL_PANEL_VERTICAL_PADDING_PX + currentSlide * rowHeight
-    const itemBottom = itemTop + rowHeight
-    let nextScrollTop = panel.scrollTop
-    if (itemTop < panel.scrollTop) {
-      nextScrollTop = Math.max(0, itemTop - THUMBNAIL_PANEL_VERTICAL_PADDING_PX)
-    } else if (itemBottom > panel.scrollTop + visibleHeight) {
-      nextScrollTop = Math.max(0, itemBottom - visibleHeight + THUMBNAIL_PANEL_VERTICAL_PADDING_PX)
-    }
-    if (Math.abs(nextScrollTop - panel.scrollTop) > 0.5) {
-      panel.scrollTop = nextScrollTop
-      setScrollTop(nextScrollTop)
-    }
-  }, [currentSlide, sidebarView, slideCount, viewportHeight])
-
-  const onSlidesPanelScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
-    setScrollTop(event.currentTarget.scrollTop)
+  const syncMountedSlides = useCallback(() => {
+    const {
+      currentSlide: activeIndex,
+      slideCount: totalSlides,
+      maxRenderedThumbnails: capacity,
+    } = latestStateRef.current
+    const nextOrder = typeof IntersectionObserver === 'undefined'
+      ? computeFallbackThumbnailWindow(activeIndex, totalSlides, capacity)
+      : computeRetainedThumbnails(lruOrderRef.current, intersectingRef.current, activeIndex, totalSlides, capacity)
+    lruOrderRef.current = nextOrder
+    const nextSet = new Set(nextOrder)
+    setMountedSlides((prev) => (areNumberSetsEqual(prev, nextSet) ? prev : nextSet))
   }, [])
 
-  const virtualRange = useMemo(
-    () => computeVirtualizedSlideRange({
-      slideCount,
-      scrollTop,
-      viewportHeight,
-      itemHeight,
-      overscan,
-    }),
-    [itemHeight, overscan, scrollTop, slideCount, viewportHeight],
-  )
+  const registerThumbnailElement = useCallback((index: number, element: HTMLButtonElement | null) => {
+    const observer = observerRef.current
+    const previous = observedElementsRef.current.get(index)
+    if (previous && previous !== element) {
+      observer?.unobserve(previous)
+      observedElementsRef.current.delete(index)
+    }
+    if (element) {
+      observedElementsRef.current.set(index, element)
+      elementToIndexRef.current.set(element, index)
+      observer?.observe(element)
+    } else {
+      intersectingRef.current.delete(index)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (sidebarView !== 'slides' || !viewer) {
+      intersectingRef.current.clear()
+      lruOrderRef.current = []
+      setMountedSlides((prev) => (prev.size === 0 ? prev : new Set()))
+      return
+    }
+
+    const root = scrollContainerRef.current
+    if (!root) return
+
+    intersectingRef.current.clear()
+    lruOrderRef.current = []
+
+    if (typeof IntersectionObserver === 'undefined') {
+      syncMountedSlides()
+      return
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        let changed = false
+        for (const entry of entries) {
+          const index = elementToIndexRef.current.get(entry.target)
+          if (index === undefined) continue
+          if (entry.isIntersecting) {
+            if (!intersectingRef.current.has(index)) {
+              intersectingRef.current.add(index)
+              changed = true
+            }
+          } else if (intersectingRef.current.delete(index)) {
+            changed = true
+          }
+        }
+        if (changed) syncMountedSlides()
+      },
+      { root, rootMargin: THUMBNAIL_OBSERVER_ROOT_MARGIN },
+    )
+
+    observerRef.current = observer
+    for (const element of observedElementsRef.current.values()) {
+      observer.observe(element)
+    }
+    syncMountedSlides()
+
+    return () => {
+      observer.disconnect()
+      if (observerRef.current === observer) observerRef.current = null
+      intersectingRef.current.clear()
+    }
+  }, [sidebarView, syncMountedSlides, viewer])
+
+  useEffect(() => {
+    if (sidebarView !== 'slides' || !viewer) return
+    for (const index of intersectingRef.current) {
+      if (index < 0 || index >= slideCount) intersectingRef.current.delete(index)
+    }
+    syncMountedSlides()
+  }, [currentSlide, maxRenderedThumbnails, sidebarView, slideCount, syncMountedSlides, viewer])
+
+  const handleSelectSlide = useCallback((next: number) => {
+    void goToSlide(next)
+  }, [goToSlide])
 
   const onSidebarTabKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>) => {
     let nextView: SidebarView | null = null
@@ -184,11 +215,6 @@ export function PresentationSlideNavigator({
       ?.querySelector<HTMLButtonElement>(`[data-testid="presentation-${nextView}-tab"]`)
       ?.focus()
   }, [setSidebarView, thumbnailPaneRef])
-
-  const visibleIndices = useMemo(() => {
-    const count = Math.max(0, virtualRange.endIndex - virtualRange.startIndex)
-    return Array.from({ length: count }, (_, offset) => virtualRange.startIndex + offset)
-  }, [virtualRange.endIndex, virtualRange.startIndex])
 
   return (
     <aside
@@ -236,39 +262,28 @@ export function PresentationSlideNavigator({
 
       {sidebarView === 'slides' ? (
         <div
-          ref={slidesPanelRef}
+          ref={scrollContainerRef}
           id="presentation-slides-panel"
           className="presentation-sidebar-panel py-1"
           role="tabpanel"
           aria-labelledby="presentation-slides-tab"
           data-testid="presentation-thumbnails"
-          onScroll={onSlidesPanelScroll}
         >
-          {viewer && slideCount > 0 ? (
-            <div
-              className="relative w-full"
-              style={{ height: virtualRange.totalHeight }}
-              data-testid="presentation-thumbnails-virtual-track"
-            >
-              <div
-                className="absolute left-0 right-0"
-                style={{ top: virtualRange.offsetTop }}
-              >
-                {visibleIndices.map((index) => (
-                  <SlideThumbnail
-                    key={index}
-                    viewer={viewer}
-                    index={index}
-                    active={index === currentSlide}
-                    label={t('presentationViewer.slideLabel', { number: index + 1 })}
-                    aspectRatio={aspectRatio}
-                    onSelect={(next) => void goToSlide(next)}
-                    virtualized
-                  />
-                ))}
-              </div>
-            </div>
-          ) : null}
+          {viewer
+            ? Array.from({ length: slideCount }, (_, index) => (
+                <SlideThumbnail
+                  key={index}
+                  viewer={viewer}
+                  index={index}
+                  active={index === currentSlide}
+                  label={t('presentationViewer.slideLabel', { number: index + 1 })}
+                  aspectRatio={aspectRatio}
+                  onSelect={handleSelectSlide}
+                  shouldRender={mountedSlides.has(index)}
+                  registerElement={registerThumbnailElement}
+                />
+              ))
+            : null}
         </div>
       ) : (
         <div

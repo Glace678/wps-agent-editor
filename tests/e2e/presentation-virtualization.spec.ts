@@ -83,28 +83,16 @@ test('virtualizes 100-slide thumbnails, disposes scrolled-out handles, preserves
   await expect(id('presentation-viewer')).toHaveAttribute('data-presentation-state', 'ready', { timeout: 30_000 })
   await expect(id('presentation-thumbnail-1')).toBeVisible({ timeout: 30_000 })
 
-  // Verify mounted thumbnail count is bounded (far fewer than 100)
-  const initialThumbnails = page.locator('[data-testid^="presentation-thumbnail-"]')
-  const initialCount = await initialThumbnails.count()
-  expect(initialCount).toBeGreaterThan(2)
-  expect(initialCount).toBeLessThanOrEqual(25)
+  // Verify rendered thumbnail count is bounded (far fewer than 100)
+  const renderedThumbnails = id('presentation-thumbnails').locator('[data-pptx-thumbnail="true"]')
+  await expect(renderedThumbnails.first()).toBeVisible({ timeout: 30_000 })
+  const initialCount = await renderedThumbnails.count()
+  expect(initialCount).toBeGreaterThan(0)
+  expect(initialCount).toBeLessThanOrEqual(32)
 
   // Verify zero per-slide IntersectionObserver allocations (100 slides must not create 100 observers)
   const ioCount = await page.evaluate(() => (window as unknown as { __getIoCount: () => number }).__getIoCount())
   expect(ioCount).toBeLessThanOrEqual(1)
-
-  // Verify exact virtualized scroll height
-  const metricsAtTop = await id('presentation-thumbnails').evaluate((panel) => {
-    const track = panel.querySelector<HTMLElement>('[data-testid="presentation-thumbnails-virtual-track"]')
-    const first = panel.querySelector<HTMLElement>('.presentation-thumbnail')
-    return {
-      trackHeight: track ? track.getBoundingClientRect().height : 0,
-      rowHeight: first ? first.getBoundingClientRect().height : 0,
-      scrollHeight: panel.scrollHeight,
-    }
-  })
-  expect(metricsAtTop.rowHeight).toBeGreaterThan(40)
-  expect(Math.abs(metricsAtTop.trackHeight - slideCount * metricsAtTop.rowHeight)).toBeLessThan(slideCount * 2)
 
   // Scroll the thumbnail sidebar all the way to slide 100
   await id('presentation-thumbnails').evaluate((panel) => {
@@ -112,11 +100,11 @@ test('virtualizes 100-slide thumbnails, disposes scrolled-out handles, preserves
     panel.dispatchEvent(new Event('scroll'))
   })
   await expect(id('presentation-thumbnail-100')).toBeVisible({ timeout: 10_000 })
-  await expect(id('presentation-thumbnail-1')).toHaveCount(0)
+  await expect(id('presentation-thumbnail-100').locator('[data-pptx-thumbnail="true"]')).toHaveCount(1, { timeout: 10_000 })
 
-  const bottomCount = await initialThumbnails.count()
-  expect(bottomCount).toBeGreaterThan(2)
-  expect(bottomCount).toBeLessThanOrEqual(25)
+  const bottomCount = await renderedThumbnails.count()
+  expect(bottomCount).toBeGreaterThan(0)
+  expect(bottomCount).toBeLessThanOrEqual(32)
 
   // Click slide 100 and confirm stage updates
   await id('presentation-thumbnail-100').click()
@@ -127,7 +115,7 @@ test('virtualizes 100-slide thumbnails, disposes scrolled-out handles, preserves
     await page.screenshot({ path: process.env.WAE_CAPTURE_SCREENSHOT, fullPage: false })
   }
 
-  // Jump back to slide 1 via keyboard Home and verify virtualized active-slide scrollIntoView
+  // Jump back to slide 1 via keyboard Home and verify active-slide scrollIntoView
   await id('presentation-stage').click()
   await page.keyboard.press('Home')
   await expect(id('presentation-page-input')).toHaveValue('1')
@@ -139,8 +127,8 @@ test('virtualizes 100-slide thumbnails, disposes scrolled-out handles, preserves
     await page.keyboard.press('ArrowRight')
     await expect(id('presentation-page-input')).toHaveValue(String(slide))
   }
-  const afterStepCount = await initialThumbnails.count()
-  expect(afterStepCount).toBeLessThanOrEqual(25)
+  const afterStepCount = await renderedThumbnails.count()
+  expect(afterStepCount).toBeLessThanOrEqual(32)
 
   // Keyboard tab navigation between Slides and Outline tabs still works
   await id('presentation-slides-tab').focus()

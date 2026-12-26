@@ -1,9 +1,25 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
-pub(super) async fn render_attachment(
-    owner: &str,
+const CANCELLATION_CHECK_INTERVAL: usize = 256;
+const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
+const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
+const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
+
+fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_TIMEOUT,
+            "Attachment text extraction exceeded 20 seconds",
+        ));
+    }
+    Ok(())
+}
+
+async fn render_attachment_at_path(
+    path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
-    files: &FileServices,
     maximum_chars: usize,
 ) -> AppResult<String> {
     if !matches!(
@@ -12,14 +28,7 @@ pub(super) async fn render_attachment(
     ) {
         return Err(AppError::invalid("Unknown attachment source"));
     }
-    let path = files.access.resolve(
-        owner,
-        &attachment.path,
-        &attachment.grant_id,
-        false,
-        Some(false),
-    )?;
-    let metadata = tokio::fs::metadata(&path).await?;
+    let metadata = tokio::fs::metadata(path).await?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -38,30 +47,28 @@ pub(super) async fn render_attachment(
         .unwrap_or_default()
         .to_ascii_lowercase();
     if matches!(extension.as_str(), "docx" | "pptx" | "xlsx" | "ods") {
-        let path = path.clone();
+        let path = path.to_path_buf();
         let extension_for_task = extension.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text(&path, &extension_for_task, MAX_ATTACHMENT_CHARS_PER_FILE)
+            extract_zipped_document_text_with_cancel(
+                &path,
+                &extension_for_task,
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancel_for_task,
+            )
         });
-        let extracted = await_attachment_extraction(task).await?;
-        let content_limit = MAX_ATTACHMENT_CHARS_PER_FILE
-            .min(maximum_chars.saturating_sub(160))
-            .max(1);
-        let truncated = extracted.chars().count() > content_limit;
-        let text = truncate_chars(&extracted, content_limit);
-        return Ok(format!(
-            "<attachment name=\"{escaped_name}\" size=\"{}\"{}>\n{}\n</attachment>",
+        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
+        return Ok(format_extracted_attachment(
+            &escaped_name,
             metadata.len(),
-            if truncated {
-                " status=\"truncated\""
-            } else {
-                ""
-            },
-            escape_xml(&text)
+            &extracted,
+            maximum_chars,
         ));
     }
     if extension == "pdf" {
-        let path = path.clone();
+        let path = path.to_path_buf();
         let task = tokio::task::spawn_blocking(move || {
             pdf_extract::extract_text(path).map_err(|error| {
                 AppError::new(
@@ -70,7 +77,7 @@ pub(super) async fn render_attachment(
                 )
             })
         });
-        let extracted = await_attachment_extraction(task).await?;
+        let extracted = await_attachment_extraction(task, None).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -81,27 +88,30 @@ pub(super) async fn render_attachment(
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {
             "doc" | "odt" => (
-                crate::documents::converter::prepare_word(&path).await?,
+                crate::documents::converter::prepare_word(path).await?,
                 "docx",
             ),
             "ppt" | "odp" => (
-                crate::documents::converter::prepare_presentation(&path).await?,
+                crate::documents::converter::prepare_presentation(path).await?,
                 "pptx",
             ),
             "xls" => (
-                crate::documents::converter::prepare_spreadsheet(&path).await?,
+                crate::documents::converter::prepare_spreadsheet(path).await?,
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text_bytes(
+            extract_zipped_document_text_bytes_with_cancel(
                 &converted,
                 target_extension,
                 MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -116,10 +126,8 @@ pub(super) async fn render_attachment(
         ));
     }
 
-    let limit = MAX_ATTACHMENT_CHARS_PER_FILE
-        .min(maximum_chars.saturating_sub(160))
-        .max(1);
-    let file = tokio::fs::File::open(&path).await?;
+    let limit = MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars).max(1);
+    let file = tokio::fs::File::open(path).await?;
     let mut reader = BufReader::new(file).take((limit.saturating_mul(4) + 1) as u64);
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await?;
@@ -130,28 +138,36 @@ pub(super) async fn render_attachment(
         ));
     }
     let decoded = String::from_utf8_lossy(&bytes);
-    let text = truncate_chars(&decoded, limit);
-    let truncated = metadata.len() > bytes.len() as u64 || decoded.chars().count() > limit;
-    Ok(format!(
-        "<attachment name=\"{escaped_name}\" size=\"{}\"{}>\n{}\n</attachment>",
+    let read_truncated = metadata.len() > bytes.len() as u64;
+    Ok(format_attachment_body(
+        &escaped_name,
         metadata.len(),
-        if truncated {
-            " status=\"truncated\""
-        } else {
-            ""
-        },
-        escape_xml(&text)
+        &decoded,
+        read_truncated,
+        maximum_chars,
     ))
 }
 
 pub(super) async fn await_attachment_extraction(
-    mut task: tokio::task::JoinHandle<AppResult<String>>,
+    task: tokio::task::JoinHandle<AppResult<String>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> AppResult<String> {
-    match tokio::time::timeout(MAX_ATTACHMENT_EXTRACTION_TIME, &mut task).await {
+    await_attachment_extraction_with_timeout(task, cancel, MAX_ATTACHMENT_EXTRACTION_TIME).await
+}
+
+async fn await_attachment_extraction_with_timeout(
+    mut task: tokio::task::JoinHandle<AppResult<String>>,
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Duration,
+) -> AppResult<String> {
+    match tokio::time::timeout(timeout, &mut task).await {
         Ok(result) => result.map_err(|error| {
             AppError::internal(format!("Attachment extraction task failed: {error}"))
         })?,
         Err(_) => {
+            if let Some(cancel) = cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
             task.abort();
             Err(AppError::new(
                 crate::error::codes::ATTACHMENT_TIMEOUT,
@@ -167,44 +183,219 @@ pub(super) fn format_extracted_attachment(
     extracted: &str,
     maximum_chars: usize,
 ) -> String {
-    let content_limit = MAX_ATTACHMENT_CHARS_PER_FILE
-        .min(maximum_chars.saturating_sub(160))
-        .max(1);
-    let truncated = extracted.chars().count() > content_limit;
-    let text = truncate_chars(extracted, content_limit);
-    format!(
-        "<attachment name=\"{escaped_name}\" size=\"{size}\"{}>\n{}\n</attachment>",
-        if truncated {
-            " status=\"truncated\""
-        } else {
-            ""
-        },
-        escape_xml(&text)
-    )
+    format_attachment_body(escaped_name, size, extracted, false, maximum_chars)
 }
 
+fn truncate_escaped_xml(value: &str, max_escaped_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => {
+                if used + 1 > max_escaped_chars {
+                    return (out, true);
+                }
+                out.push(ch);
+                used += 1;
+                continue;
+            }
+        };
+        let len = escaped.len();
+        if used + len > max_escaped_chars {
+            return (out, true);
+        }
+        out.push_str(escaped);
+        used += len;
+    }
+    (out, false)
+}
+
+fn format_attachment_body(
+    escaped_name: &str,
+    size: u64,
+    body: &str,
+    already_truncated: bool,
+    maximum_chars: usize,
+) -> String {
+    let full_open = format!("<attachment name=\"{escaped_name}\" size=\"{size}\">\n");
+    let truncated_open =
+        format!("<attachment name=\"{escaped_name}\" size=\"{size}\" status=\"truncated\">\n");
+    let close = "\n</attachment>";
+
+    if !already_truncated {
+        let full_wrapper_chars = full_open.chars().count() + close.chars().count();
+        if maximum_chars >= full_wrapper_chars {
+            let max_body_chars =
+                MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars - full_wrapper_chars);
+            let (escaped, clipped) = truncate_escaped_xml(body, max_body_chars);
+            if !clipped {
+                return format!("{full_open}{escaped}{close}");
+            }
+        }
+    }
+
+    let truncated_wrapper_chars = truncated_open.chars().count() + close.chars().count();
+    let max_body_chars =
+        MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars.saturating_sub(truncated_wrapper_chars));
+    let (escaped, _) = truncate_escaped_xml(body, max_body_chars);
+    format!("{truncated_open}{escaped}{close}")
+}
+
+fn format_omitted_attachments_note(names: &[String], max_chars: usize) -> String {
+    if names.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let open = format!("<omitted_attachments count=\"{}\">", names.len());
+    let close = "</omitted_attachments>";
+    let wrapper_len = open.chars().count() + close.chars().count();
+    if max_chars < wrapper_len {
+        let self_closing = format!("<omitted_attachments count=\"{}\"/>", names.len());
+        if self_closing.chars().count() <= max_chars {
+            return self_closing;
+        }
+        let minimal = "<omitted_attachments/>";
+        if minimal.chars().count() <= max_chars {
+            return minimal.to_owned();
+        }
+        return String::new();
+    }
+
+    let body_budget = max_chars - wrapper_len;
+    let escaped_names: Vec<String> = names.iter().map(|name| escape_xml(name)).collect();
+    let full_list = escaped_names.join(", ");
+    if full_list.chars().count() <= body_budget {
+        return format!("{open}{full_list}{close}");
+    }
+
+    let mut body = String::new();
+    let mut included = 0usize;
+    for (index, escaped_name) in escaped_names.iter().enumerate() {
+        let remaining_after = escaped_names.len() - index - 1;
+        let suffix = if remaining_after > 0 {
+            format!(", +{remaining_after} more")
+        } else {
+            String::new()
+        };
+        let sep = if included > 0 { ", " } else { "" };
+        let candidate_len = body.chars().count()
+            + sep.chars().count()
+            + escaped_name.chars().count()
+            + suffix.chars().count();
+        if candidate_len <= body_budget {
+            body.push_str(sep);
+            body.push_str(escaped_name);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+    let omitted_from_list = escaped_names.len() - included;
+    if omitted_from_list > 0 {
+        let suffix = if included > 0 {
+            format!(", +{omitted_from_list} more")
+        } else {
+            format!("+{omitted_from_list} more")
+        };
+        if body.chars().count() + suffix.chars().count() <= body_budget {
+            body.push_str(&suffix);
+        } else if included == 0 {
+            let (clipped, _) = truncate_escaped_xml(&names[0], body_budget);
+            body.push_str(&clipped);
+        }
+    }
+    format!("{open}{body}{close}")
+}
+
+async fn file_fingerprint(path: &std::path::Path) -> AppResult<(u64, u128)> {
+    let metadata = tokio::fs::metadata(path).await?;
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Ok((metadata.len(), modified_nanos))
+}
+
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text(
     path: &PathBuf,
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
-    let file = std::fs::File::open(path)?;
-    extract_zipped_document_text_reader(file, extension, maximum_chars)
+    extract_zipped_document_text_with_cancel(
+        path,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
 }
 
+fn extract_zipped_document_text_with_cancel(
+    path: &PathBuf,
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
+    let file = std::fs::File::open(path)?;
+    extract_zipped_document_text_reader_with_cancel(file, extension, maximum_chars, cancel)
+}
+
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text_bytes(
     bytes: &[u8],
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
-    extract_zipped_document_text_reader(Cursor::new(bytes), extension, maximum_chars)
+    extract_zipped_document_text_bytes_with_cancel(
+        bytes,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
 }
 
+fn extract_zipped_document_text_bytes_with_cancel(
+    bytes: &[u8],
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    extract_zipped_document_text_reader_with_cancel(
+        Cursor::new(bytes),
+        extension,
+        maximum_chars,
+        cancel,
+    )
+}
+
+#[allow(dead_code)]
 pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
     reader: R,
     extension: &str,
     maximum_chars: usize,
 ) -> AppResult<String> {
+    extract_zipped_document_text_reader_with_cancel(
+        reader,
+        extension,
+        maximum_chars,
+        &AtomicBool::new(false),
+    )
+}
+
+fn extract_zipped_document_text_reader_with_cancel<R: Read + Seek>(
+    reader: R,
+    extension: &str,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
     let mut archive = zip::ZipArchive::new(reader).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_ATTACHMENT,
@@ -218,19 +409,28 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
         ));
     }
     if extension == "xlsx" {
-        return extract_xlsx_structured_reader(&mut archive, maximum_chars);
+        return extract_xlsx_structured_reader(&mut archive, maximum_chars, cancel);
     }
-    let mut selected = (0..archive.len())
-        .filter_map(|index| {
-            let name = archive.by_index(index).ok()?.name().replace('\\', "/");
-            selected_attachment_part(extension, &name).then_some((index, name))
-        })
-        .collect::<Vec<_>>();
+    let mut selected = Vec::new();
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        let Some(raw_name) = archive.name_for_index(index) else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        if selected_attachment_part(extension, &name) {
+            selected.push((index, name));
+        }
+    }
     selected.sort_by(|left, right| natural_part_order(&left.1, &right.1));
 
     let mut text = String::new();
+    let mut text_chars = 0usize;
     let mut total_uncompressed = 0u64;
     for (index, name) in selected {
+        check_extraction_cancelled(cancel)?;
         let mut entry = archive.by_index(index).map_err(|error| {
             AppError::new(
                 crate::error::codes::INVALID_ATTACHMENT,
@@ -250,18 +450,22 @@ pub(super) fn extract_zipped_document_text_reader<R: Read + Seek>(
             .by_ref()
             .take(entry_size.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        let part_text = extract_xml_text(&bytes)?;
+        let part_text = extract_xml_text_with_cancel(&bytes, cancel)?;
         if !part_text.is_empty() {
             if !text.is_empty() {
                 text.push_str("\n\n");
+                text_chars = text_chars.saturating_add(2);
             }
             if (extension == "pptx" && name.contains("/slides/slide"))
                 || (extension == "xlsx" && name.contains("/worksheets/"))
             {
-                text.push_str(&format!("[{}]\n", display_part_name(&name)));
+                let header = format!("[{}]\n", display_part_name(&name));
+                text_chars = text_chars.saturating_add(header.chars().count());
+                text.push_str(&header);
             }
+            text_chars = text_chars.saturating_add(part_text.chars().count());
             text.push_str(&part_text);
-            if text.chars().count() >= maximum_chars {
+            if text_chars >= maximum_chars {
                 break;
             }
         }
@@ -324,13 +528,23 @@ pub(super) fn display_part_name(name: &str) -> String {
         .to_owned()
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_xml_text(bytes: &[u8]) -> AppResult<String> {
+    extract_xml_text_with_cancel(bytes, &AtomicBool::new(false))
+}
+
+fn extract_xml_text_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> AppResult<String> {
     use quick_xml::{escape::unescape, events::Event, Reader};
 
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(true);
     let mut output = String::new();
+    let mut event_count = 0usize;
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Text(event)) => {
                 let decoded = event.decode().map_err(|error| {
@@ -592,7 +806,7 @@ fn normalize_xlsx_target(target: &str) -> String {
     segments.join("/").to_ascii_lowercase()
 }
 
-fn parse_xlsx_shared_strings(bytes: &[u8]) -> AppResult<Vec<String>> {
+fn parse_xlsx_shared_strings(bytes: &[u8], cancel: &AtomicBool) -> AppResult<Vec<String>> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_reader(bytes);
     let mut strings = Vec::new();
@@ -600,8 +814,13 @@ fn parse_xlsx_shared_strings(bytes: &[u8]) -> AppResult<Vec<String>> {
     let mut in_t = false;
     let mut phonetic_depth = 0usize;
     let mut current = String::new();
+    let mut event_count = 0usize;
 
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
                 b"si" => {
@@ -720,12 +939,16 @@ fn sanitize_markdown_cell(value: &str) -> String {
 fn parse_xlsx_worksheet(
     bytes: &[u8],
     shared_strings: &[String],
+    max_chars: usize,
+    cancel: &AtomicBool,
 ) -> AppResult<std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, String>>> {
     use quick_xml::{events::Event, Reader};
     use std::collections::BTreeMap;
 
     let mut reader = Reader::from_reader(bytes);
     let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut estimated_chars = 0usize;
+    let mut event_count = 0usize;
     let mut current_row_num = 0usize;
     let mut next_col_in_row = 0usize;
     let mut in_cell = false;
@@ -741,6 +964,10 @@ fn parse_xlsx_worksheet(
     let mut inline_buf = String::new();
 
     loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
         match reader.read_event() {
             Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
                 b"row" => {
@@ -832,11 +1059,32 @@ fn parse_xlsx_worksheet(
                     };
                     let sanitized = sanitize_markdown_cell(&formatted);
                     if !sanitized.is_empty() {
-                        rows.entry(cell_row)
-                            .or_default()
-                            .insert(cell_col, sanitized);
+                        let cell_chars = sanitized.chars().count();
+                        let row_entry = rows.entry(cell_row).or_default();
+                        let was_empty = row_entry.is_empty();
+                        let prev_chars = row_entry
+                            .insert(cell_col, sanitized)
+                            .map(|previous| previous.chars().count());
+                        if was_empty {
+                            // Minimum per-row overhead ("| 1 |\n" = 6 chars) is a strict lower
+                            // bound for both Markdown table mode and wide row mode.
+                            estimated_chars = estimated_chars.saturating_add(6);
+                        }
+                        match prev_chars {
+                            Some(prev) => {
+                                estimated_chars = estimated_chars
+                                    .saturating_sub(prev)
+                                    .saturating_add(cell_chars);
+                            }
+                            None => {
+                                // Minimum per-cell overhead (" {val} |" or "A1={val}" = 3 + cell_chars).
+                                estimated_chars =
+                                    estimated_chars.saturating_add(cell_chars.saturating_add(3));
+                            }
+                        }
                     }
                 }
+                b"row" if estimated_chars > max_chars => break,
                 _ => {}
             },
             Ok(Event::Text(ref e)) if in_cell => {
@@ -902,26 +1150,33 @@ fn parse_xlsx_worksheet(
 fn extract_xlsx_structured_reader<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     maximum_chars: usize,
+    cancel: &AtomicBool,
 ) -> AppResult<String> {
     use std::collections::BTreeSet;
 
+    check_extraction_cancelled(cancel)?;
     let mut by_lower_name: HashMap<String, (usize, String)> = HashMap::with_capacity(archive.len());
     for index in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(index) {
-            let normalized = entry.name().replace('\\', "/");
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        if let Some(name) = archive.name_for_index(index) {
+            let normalized = name.replace('\\', "/");
             by_lower_name.insert(normalized.to_ascii_lowercase(), (index, normalized));
         }
     }
 
     let mut total_uncompressed = 0u64;
     let shared_strings = if let Some(&(index, _)) = by_lower_name.get("xl/sharedstrings.xml") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
-        parse_xlsx_shared_strings(&bytes)?
+        parse_xlsx_shared_strings(&bytes, cancel)?
     } else {
         Vec::new()
     };
 
     let workbook_rels = if let Some(&(index, _)) = by_lower_name.get("xl/_rels/workbook.xml.rels") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
         parse_xlsx_workbook_rels(&bytes)?
     } else {
@@ -930,6 +1185,7 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
 
     let mut sheets_to_read: Vec<(String, usize)> = Vec::new();
     if let Some(&(index, _)) = by_lower_name.get("xl/workbook.xml") {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
         for (sheet_name, rel_id) in parse_xlsx_workbook_sheets(&bytes)? {
             if let Some(target_lower) = workbook_rels.get(&rel_id) {
@@ -956,16 +1212,29 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
     }
 
     let mut output = String::new();
+    let mut output_chars = 0usize;
+    let push_str = |buf: &mut String, count: &mut usize, value: &str| {
+        buf.push_str(value);
+        *count = count.saturating_add(value.chars().count());
+    };
+    let push_char = |buf: &mut String, count: &mut usize, ch: char| {
+        buf.push(ch);
+        *count = count.saturating_add(1);
+    };
+
     for (sheet_name, index) in sheets_to_read {
+        check_extraction_cancelled(cancel)?;
         let bytes = read_archive_entry_limited(archive, index, &mut total_uncompressed)?;
-        let rows = parse_xlsx_worksheet(&bytes, &shared_strings)?;
+        let remaining_chars = maximum_chars.saturating_sub(output_chars);
+        let rows = parse_xlsx_worksheet(&bytes, &shared_strings, remaining_chars, cancel)?;
         if rows.is_empty() {
             continue;
         }
         if !output.is_empty() {
-            output.push_str("\n\n");
+            push_str(&mut output, &mut output_chars, "\n\n");
         }
-        output.push_str(&format!("[Sheet: {sheet_name}]\n"));
+        let sheet_header = format!("[Sheet: {sheet_name}]\n");
+        push_str(&mut output, &mut output_chars, &sheet_header);
 
         let mut active_cols: BTreeSet<usize> = BTreeSet::new();
         for cells in rows.values() {
@@ -974,48 +1243,58 @@ fn extract_xlsx_structured_reader<R: Read + Seek>(
         let cols: Vec<usize> = active_cols.into_iter().collect();
 
         if cols.len() <= 26 {
-            output.push_str("| Row |");
+            push_str(&mut output, &mut output_chars, "| Row |");
             for &col in &cols {
-                output.push(' ');
-                output.push_str(&col_index_to_letters(col));
-                output.push_str(" |");
+                push_char(&mut output, &mut output_chars, ' ');
+                let letters = col_index_to_letters(col);
+                push_str(&mut output, &mut output_chars, &letters);
+                push_str(&mut output, &mut output_chars, " |");
             }
-            output.push_str("\n| --- |");
+            push_str(&mut output, &mut output_chars, "\n| --- |");
             for _ in &cols {
-                output.push_str(" --- |");
+                push_str(&mut output, &mut output_chars, " --- |");
             }
-            output.push('\n');
-            for (row_num, cells) in &rows {
-                output.push_str(&format!("| {row_num} |"));
-                for &col in &cols {
-                    output.push(' ');
-                    if let Some(val) = cells.get(&col) {
-                        output.push_str(val);
-                    }
-                    output.push_str(" |");
+            push_char(&mut output, &mut output_chars, '\n');
+            for (row_idx, (row_num, cells)) in rows.iter().enumerate() {
+                if row_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                    check_extraction_cancelled(cancel)?;
                 }
-                output.push('\n');
-                if output.chars().count() >= maximum_chars {
+                let row_prefix = format!("| {row_num} |");
+                push_str(&mut output, &mut output_chars, &row_prefix);
+                for &col in &cols {
+                    push_char(&mut output, &mut output_chars, ' ');
+                    if let Some(val) = cells.get(&col) {
+                        push_str(&mut output, &mut output_chars, val);
+                    }
+                    push_str(&mut output, &mut output_chars, " |");
+                }
+                push_char(&mut output, &mut output_chars, '\n');
+                if output_chars >= maximum_chars {
                     break;
                 }
             }
         } else {
-            for (row_num, cells) in &rows {
-                output.push_str(&format!("Row {row_num}: "));
+            for (row_idx, (row_num, cells)) in rows.iter().enumerate() {
+                if row_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                    check_extraction_cancelled(cancel)?;
+                }
+                let row_prefix = format!("Row {row_num}: ");
+                push_str(&mut output, &mut output_chars, &row_prefix);
                 for (pos, (&col, val)) in cells.iter().enumerate() {
                     if pos > 0 {
-                        output.push_str(" | ");
+                        push_str(&mut output, &mut output_chars, " | ");
                     }
-                    output.push_str(&format!("{}{row_num}={val}", col_index_to_letters(col)));
+                    let cell_text = format!("{}{row_num}={val}", col_index_to_letters(col));
+                    push_str(&mut output, &mut output_chars, &cell_text);
                 }
-                output.push('\n');
-                if output.chars().count() >= maximum_chars {
+                push_char(&mut output, &mut output_chars, '\n');
+                if output_chars >= maximum_chars {
                     break;
                 }
             }
         }
 
-        if output.chars().count() >= maximum_chars {
+        if output_chars >= maximum_chars {
             break;
         }
     }
@@ -1146,6 +1425,19 @@ impl AgentRuntime {
         files: &FileServices,
         maximum_chars: usize,
     ) -> AppResult<String> {
+        self.attachment_context_inner(owner, conversation_id, message, files, maximum_chars, || {})
+            .await
+    }
+
+    async fn attachment_context_inner<F: FnMut()>(
+        &self,
+        owner: &str,
+        conversation_id: &str,
+        message: &ChatMessage,
+        files: &FileServices,
+        maximum_chars: usize,
+        mut before_read_hook: F,
+    ) -> AppResult<String> {
         let attachments = message.attachments.as_deref().unwrap_or(&[]);
         if attachments.is_empty() || maximum_chars == 0 {
             return Ok(String::new());
@@ -1160,6 +1452,8 @@ impl AgentRuntime {
         // Validate every opaque grant even when rendered content is cached. This
         // prevents a revoked/cross-window grant from becoming a cache oracle, and
         // captures size + mtime so an edited file never serves stale cached text.
+        let mut resolved_paths = Vec::with_capacity(attachments.len());
+        let mut display_names = Vec::with_capacity(attachments.len());
         let mut file_fingerprints = Vec::with_capacity(attachments.len());
         for attachment in attachments {
             let path = files.access.resolve(
@@ -1170,14 +1464,15 @@ impl AgentRuntime {
                 Some(false),
             )?;
             ensure_file_can_be_opened(&path)?;
-            let metadata = tokio::fs::metadata(&path).await?;
-            let modified_nanos = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            file_fingerprints.push((metadata.len(), modified_nanos));
+            let fingerprint = file_fingerprint(&path).await?;
+            let display_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&attachment.name)
+                .to_owned();
+            resolved_paths.push(path);
+            display_names.push(display_name);
+            file_fingerprints.push(fingerprint);
         }
 
         // The effective render budget and file size/mtime are part of the cache
@@ -1189,36 +1484,117 @@ impl AgentRuntime {
                 session.touched_at = unix_millis();
                 if let Some(entry) = session.messages.get_mut(&signature) {
                     entry.used_at = unix_millis();
-                    return Ok(truncate_chars(&entry.text, maximum_chars));
+                    return Ok(entry.text.clone());
                 }
             }
         }
 
+        before_read_hook();
+
+        let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
+        let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
         let mut rendered = Vec::new();
-        let mut used = 0usize;
-        for attachment in attachments {
-            let remaining = maximum_chars.saturating_sub(used);
-            if remaining < 128 {
+        let mut used = header_chars;
+        let mut omitted_start: Option<usize> = None;
+
+        for (index, (attachment, path)) in attachments.iter().zip(&resolved_paths).enumerate() {
+            let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
+            let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
+            let trailing_names = &display_names[index + 1..];
+            let omission_reserve = if trailing_names.is_empty() {
+                0
+            } else {
+                let ideal_note = format_omitted_attachments_note(trailing_names, usize::MAX);
+                let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
+                if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+                    ideal_reserve
+                } else {
+                    let min_compact_note = format!(
+                        "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
+                        trailing_names.len(),
+                        trailing_names.len()
+                    );
+                    let min_reserve = sep_chars.saturating_add(min_compact_note.chars().count());
+                    if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+                        available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
+                    } else {
+                        ideal_reserve
+                    }
+                }
+            };
+            let render_budget = available.saturating_sub(omission_reserve);
+            if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
+                omitted_start = Some(index);
                 break;
             }
-            let value = render_attachment(owner, attachment, files, remaining).await?;
-            used = used.saturating_add(value.chars().count());
+            let value = render_attachment_at_path(path, attachment, render_budget).await?;
+            let value_chars = value.chars().count();
+            if value_chars > render_budget {
+                omitted_start = Some(index);
+                break;
+            }
+            used = used
+                .saturating_add(sep_for_this)
+                .saturating_add(value_chars);
             rendered.push(value);
         }
-        let context = if rendered.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "[User-selected local attachments]\n{}",
-                rendered.join("\n\n")
-            )
+
+        let context = match omitted_start {
+            None => {
+                if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{ATTACHMENT_CONTEXT_HEADER}{}",
+                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                    )
+                }
+            }
+            Some(start) => {
+                let omitted_names = &display_names[start..];
+                if rendered.is_empty() {
+                    let budget_with_header = maximum_chars.saturating_sub(header_chars);
+                    let note_with_header =
+                        format_omitted_attachments_note(omitted_names, budget_with_header);
+                    if !note_with_header.is_empty() {
+                        format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
+                    } else {
+                        format_omitted_attachments_note(omitted_names, maximum_chars)
+                    }
+                } else {
+                    let remaining_for_note =
+                        maximum_chars.saturating_sub(used.saturating_add(sep_chars));
+                    let note = format_omitted_attachments_note(omitted_names, remaining_for_note);
+                    if !note.is_empty() {
+                        rendered.push(note);
+                    }
+                    format!(
+                        "{ATTACHMENT_CONTEXT_HEADER}{}",
+                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                    )
+                }
+            }
         };
+        debug_assert!(context.chars().count() <= maximum_chars);
+
+        // Re-verify every file's (len, modified_nanos) fingerprint after reading.
+        // If any file changed mid-read, skip cache insertion so the next turn
+        // reads fresh content instead of serving a TOCTOU-mismatched entry.
+        let mut fingerprints_stable = true;
+        for (path, expected_fingerprint) in resolved_paths.iter().zip(&file_fingerprints) {
+            match file_fingerprint(path).await {
+                Ok(post_fingerprint) if post_fingerprint == *expected_fingerprint => {}
+                _ => {
+                    fingerprints_stable = false;
+                    break;
+                }
+            }
+        }
 
         // Cache only while this single conversation stays within its per-session
-        // entry count and byte budgets. A conversation that keeps producing new
-        // signatures must not grow the process memory without bound.
+        // entry count and byte budgets, and only when fingerprints stayed stable.
         let entry_bytes = signature.len() + context.len();
-        if entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+        if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
             let mut cache = self.attachment_cache.lock();
             if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS && !cache.contains_key(conversation_id)
             {
@@ -1263,7 +1639,7 @@ impl AgentRuntime {
                 }
             }
         }
-        Ok(truncate_chars(&context, maximum_chars))
+        Ok(context)
     }
 }
 
@@ -1347,5 +1723,334 @@ mod tests {
             extracted.contains("| 3 | Total | 250 [=SUM(B2:B2)] |"),
             "got:\n{extracted}"
         );
+    }
+
+    fn build_large_xlsx_sheet_xml(num_rows: usize, num_cols: usize) -> String {
+        let mut xml = String::with_capacity(num_rows * num_cols * 32);
+        xml.push_str(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for row in 1..=num_rows {
+            xml.push_str(&format!(r#"<row r="{row}">"#));
+            for col in 0..num_cols {
+                let col_letters = col_index_to_letters(col);
+                xml.push_str(&format!(
+                    r#"<c r="{col_letters}{row}" t="inlineStr"><is><t>R{row}C{col}_val</t></is></c>"#
+                ));
+            }
+            xml.push_str("</row>");
+        }
+        xml.push_str("</sheetData></worksheet>");
+        xml
+    }
+
+    fn build_large_xlsx_bytes(num_rows: usize, num_cols: usize) -> Vec<u8> {
+        use std::io::Write as _;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let sheet_xml = build_large_xlsx_sheet_xml(num_rows, num_cols);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        for (name, content) in [
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="LargeSheet" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_str()),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn xlsx_stream_budget_matches_unbounded_output_parity_on_large_workbook() {
+        let bytes = build_large_xlsx_bytes(2_000, 10);
+        let bounded =
+            extract_zipped_document_text_bytes(&bytes, "xlsx", MAX_ATTACHMENT_CHARS_PER_FILE)
+                .unwrap();
+        let unbounded = extract_zipped_document_text_bytes(&bytes, "xlsx", usize::MAX).unwrap();
+        let expected = truncate_chars(&unbounded, MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1));
+        assert_eq!(bounded, expected);
+        assert_eq!(
+            bounded.chars().count(),
+            MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1)
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_exits_early_under_24kib_cap() {
+        let sheet_xml = build_large_xlsx_sheet_xml(5_000, 10);
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &[],
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.len() < 500,
+            "expected early exit well before 5000 rows, parsed {} rows",
+            rows.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn await_attachment_extraction_cooperatively_cancels_spawn_blocking_task() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
+        let steps_completed = Arc::new(AtomicUsize::new(0));
+        let steps_for_task = Arc::clone(&steps_completed);
+        let total_steps = 40usize;
+
+        let task = tokio::task::spawn_blocking(move || {
+            for _ in 0..total_steps {
+                if cancel_for_task.load(Ordering::Relaxed) {
+                    return Err(AppError::new(
+                        crate::error::codes::ATTACHMENT_TIMEOUT,
+                        "Attachment text extraction exceeded 20 seconds",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                steps_for_task.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok("completed".to_owned())
+        });
+
+        let error = await_attachment_extraction_with_timeout(
+            task,
+            Some(Arc::clone(&cancel)),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+        assert!(cancel.load(Ordering::Relaxed));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let completed = steps_completed.load(Ordering::Relaxed);
+        assert!(
+            completed < total_steps,
+            "expected cooperative cancellation before all {total_steps} steps, ran {completed}"
+        );
+    }
+
+    #[test]
+    fn cancelled_extraction_helpers_return_attachment_timeout() {
+        let cancelled = AtomicBool::new(true);
+        let bytes = build_large_xlsx_bytes(10, 4);
+        assert_eq!(
+            extract_zipped_document_text_bytes_with_cancel(
+                &bytes,
+                "xlsx",
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancelled,
+            )
+            .unwrap_err()
+            .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        assert_eq!(
+            extract_xml_text_with_cancel(b"<root><t>hello</t></root>", &cancelled)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        assert_eq!(
+            parse_xlsx_shared_strings(b"<sst><si><t>a</t></si></sst>", &cancelled)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+        let sheet_xml = build_large_xlsx_sheet_xml(5, 2);
+        assert_eq!(
+            parse_xlsx_worksheet(
+                sheet_xml.as_bytes(),
+                &[],
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &cancelled,
+            )
+            .unwrap_err()
+            .code,
+            crate::error::codes::ATTACHMENT_TIMEOUT
+        );
+    }
+
+    fn test_attachment(
+        files: &FileServices,
+        owner: &str,
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+    ) -> (PathBuf, crate::agents::models::AgentAttachment) {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        let granted = files
+            .access
+            .grant_existing(
+                owner,
+                &path,
+                false,
+                crate::files::access::GrantSource::Attachment,
+            )
+            .unwrap();
+        (
+            path,
+            crate::agents::models::AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: name.to_owned(),
+                source: crate::agents::models::AttachmentSource::Picker,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn reports_omitted_trailing_attachments_with_balanced_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, first) = test_attachment(&files, owner, temp.path(), "first.txt", &"A".repeat(400));
+        let (_, second) =
+            test_attachment(&files, owner, temp.path(), "second.txt", &"B".repeat(400));
+        let (_, third) = test_attachment(&files, owner, temp.path(), "third.txt", &"C".repeat(400));
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "review these".to_owned(),
+            attachments: Some(vec![first, second, third]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let maximum_chars = 320;
+        let context = runtime
+            .attachment_context(owner, "conv-omitted", &message, &files, maximum_chars)
+            .await
+            .unwrap();
+
+        assert!(
+            context.chars().count() <= maximum_chars,
+            "context exceeded budget ({} > {maximum_chars}):\n{context}",
+            context.chars().count()
+        );
+        assert!(
+            context.contains("<attachment name=\"first.txt\""),
+            "got:\n{context}"
+        );
+        assert_eq!(
+            context.matches("<attachment ").count(),
+            context.matches("</attachment>").count(),
+            "unbalanced <attachment> tags:\n{context}"
+        );
+        assert!(
+            context.contains(
+                "<omitted_attachments count=\"2\">second.txt, third.txt</omitted_attachments>"
+            ),
+            "missing omission notice:\n{context}"
+        );
+        assert_eq!(
+            context.matches("<omitted_attachments").count(),
+            context.matches("</omitted_attachments>").count(),
+            "unbalanced <omitted_attachments> tags:\n{context}"
+        );
+    }
+
+    #[tokio::test]
+    async fn omission_note_fits_inside_small_budgets_with_balanced_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, first) = test_attachment(&files, owner, temp.path(), "alpha.txt", "hello");
+        let (_, second) = test_attachment(&files, owner, temp.path(), "beta.txt", "world");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize".to_owned(),
+            attachments: Some(vec![first, second]),
+        };
+
+        let runtime = AgentRuntime::default();
+        for maximum_chars in [120, 80, 50, 35, 22, 10] {
+            let context = runtime
+                .attachment_context(owner, "conv-small", &message, &files, maximum_chars)
+                .await
+                .unwrap();
+            assert!(
+                context.chars().count() <= maximum_chars,
+                "budget {maximum_chars} exceeded ({}):\n{context}",
+                context.chars().count()
+            );
+            if maximum_chars >= 22 {
+                assert!(
+                    context.contains("<omitted_attachments"),
+                    "expected omission note for budget {maximum_chars}, got:\n{context}"
+                );
+            }
+            if context.contains("<omitted_attachments ") && !context.contains("/>") {
+                assert!(
+                    context.contains("</omitted_attachments>"),
+                    "chopped closing tag for budget {maximum_chars}:\n{context}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_file_fingerprint_during_read_bypasses_cache_insertion() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (file_path, attachment) =
+            test_attachment(&files, owner, temp.path(), "live.txt", "initial content");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "inspect".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let path_for_hook = file_path.clone();
+        let _first = runtime
+            .attachment_context_inner(owner, "conv-toctou", &message, &files, 4096, move || {
+                std::fs::write(&path_for_hook, "updated content with different length").unwrap();
+            })
+            .await
+            .unwrap();
+
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert!(
+                cache.get("conv-toctou").is_none(),
+                "TOCTOU-mismatched read must not be inserted into attachment cache"
+            );
+        }
+
+        let second = runtime
+            .attachment_context(owner, "conv-toctou", &message, &files, 4096)
+            .await
+            .unwrap();
+        assert!(
+            second.contains("updated content with different length"),
+            "got:\n{second}"
+        );
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert_eq!(
+                cache
+                    .get("conv-toctou")
+                    .map(|session| session.messages.len()),
+                Some(1),
+                "stable read should populate attachment cache"
+            );
+        }
     }
 }
