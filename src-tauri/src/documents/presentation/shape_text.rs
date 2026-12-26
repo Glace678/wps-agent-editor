@@ -2,6 +2,69 @@ use super::*;
 use crate::documents::ids::NumericIds;
 use std::borrow::Cow;
 
+const MAX_CAPTURED_PARAGRAPH_EVENTS: usize = 65_536;
+
+struct XmlLoopGuard {
+    events: usize,
+    depth: usize,
+}
+
+impl XmlLoopGuard {
+    fn new() -> Self {
+        Self {
+            events: 0,
+            depth: 0,
+        }
+    }
+
+    fn observe(&mut self, event: &Event<'_>) -> AppResult<()> {
+        self.events = self
+            .events
+            .checked_add(1)
+            .ok_or_else(|| invalid_presentation("XML event count overflow"))?;
+        if self.events > MAX_XML_EVENTS {
+            return Err(invalid_presentation(format!(
+                "OOXML part contains more than {MAX_XML_EVENTS} XML events"
+            )));
+        }
+        match event {
+            Event::Start(_) => {
+                self.depth = self
+                    .depth
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_presentation("XML depth overflow"))?;
+                if self.depth > MAX_XML_DEPTH {
+                    return Err(invalid_presentation(format!(
+                        "OOXML part exceeds the {MAX_XML_DEPTH}-level XML depth limit"
+                    )));
+                }
+            }
+            Event::End(_) => {
+                self.depth = self.depth.saturating_sub(1);
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn record_captured_paragraph_event(count: &mut usize) -> AppResult<()> {
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| invalid_presentation("Captured paragraph event count overflow"))?;
+    if *count > MAX_CAPTURED_PARAGRAPH_EVENTS {
+        return Err(invalid_presentation(format!(
+            "OOXML text body contains more than {MAX_CAPTURED_PARAGRAPH_EVENTS} captured paragraph events"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NamespaceBinding {
     Prefixed(String),
@@ -92,9 +155,12 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     let mut presentation_default = false;
     let mut drawing_prefixed = None::<String>;
     let mut drawing_default = false;
+    let mut guard = XmlLoopGuard::new();
 
     loop {
-        match reader.read_event().map_err(xml_error)? {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
             Event::Start(root) | Event::Empty(root) => {
                 for attribute in root.attributes() {
                     let attribute = attribute.map_err(xml_error)?;
@@ -136,11 +202,6 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
                     }
                 }
                 break;
-            }
-            Event::DocType(_) => {
-                return Err(invalid_presentation(
-                    "DTD declarations are not allowed in OOXML",
-                ));
             }
             Event::Eof => break,
             _ => {}
@@ -194,8 +255,11 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     let mut in_text_body = false;
     let mut in_text = false;
     let mut paragraph_has_text = false;
+    let mut guard = XmlLoopGuard::new();
     loop {
-        match reader.read_event().map_err(xml_error)? {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
             Event::Start(event) => {
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
@@ -298,11 +362,6 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     }
                 }
             }
-            Event::DocType(_) => {
-                return Err(invalid_presentation(
-                    "DTD declarations are not allowed in OOXML",
-                ));
-            }
             Event::Eof => break,
             _ => {}
         }
@@ -358,10 +417,14 @@ pub(super) fn select_title_and_body(
 }
 
 fn slide_drawing_ids(xml: &[u8]) -> AppResult<NumericIds> {
+    ensure_xml_limit(xml)?;
     let mut ids = NumericIds::new(1, u32::MAX);
     let mut reader = Reader::from_reader(xml);
+    let mut guard = XmlLoopGuard::new();
     loop {
-        match reader.read_event().map_err(xml_error)? {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
             Event::Start(element) | Event::Empty(element)
                 if element.local_name().as_ref() == b"cNvPr" =>
             {
@@ -427,32 +490,35 @@ pub(super) fn rewrite_shape_text(
     let mut capturing_p_depth = 0_usize;
     let mut current_p: Vec<Event<'static>> = Vec::new();
     let mut captured_paragraphs: Vec<Vec<Event<'static>>> = Vec::new();
+    let mut captured_paragraph_events = 0_usize;
+    let mut guard = XmlLoopGuard::new();
     loop {
         let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
         if capturing_p_depth > 0 {
             match event {
                 Event::Start(start) => {
                     shape_depth += 1;
                     txbody_depth += 1;
                     capturing_p_depth += 1;
+                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
                     current_p.push(Event::Start(start.into_owned()));
                 }
                 Event::End(end) => {
                     shape_depth = shape_depth.saturating_sub(1);
                     txbody_depth = txbody_depth.saturating_sub(1);
                     capturing_p_depth -= 1;
+                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
                     current_p.push(Event::End(end.into_owned()));
                     if capturing_p_depth == 0 {
                         captured_paragraphs.push(std::mem::take(&mut current_p));
                     }
                 }
-                Event::DocType(_) => {
-                    return Err(invalid_presentation(
-                        "DTD declarations are not allowed in OOXML",
-                    ));
-                }
                 Event::Eof => return Err(invalid_presentation("Unexpected end of slide XML")),
-                other => current_p.push(other.into_owned()),
+                other => {
+                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
+                    current_p.push(other.into_owned());
+                }
             }
             continue;
         }
@@ -466,6 +532,7 @@ pub(super) fn rewrite_shape_text(
                     in_text_body = false;
                     txbody_depth = 0;
                     captured_paragraphs.clear();
+                    captured_paragraph_events = 0;
                     writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 } else {
                     if shape_depth > 0 {
@@ -479,6 +546,7 @@ pub(super) fn rewrite_shape_text(
                         if txbody_depth == 2 && name == b"p" {
                             capturing_p_depth = 1;
                             current_p.clear();
+                            record_captured_paragraph_event(&mut captured_paragraph_events)?;
                             current_p.push(Event::Start(event.into_owned()));
                             continue;
                         }
@@ -490,6 +558,7 @@ pub(super) fn rewrite_shape_text(
                         in_text_body = true;
                         txbody_depth = 1;
                         captured_paragraphs.clear();
+                        captured_paragraph_events = 0;
                     }
                     writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 }
@@ -501,6 +570,7 @@ pub(super) fn rewrite_shape_text(
                     shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
                 }
                 if in_text_body && txbody_depth == 1 && name == b"p" {
+                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
                     captured_paragraphs.push(vec![Event::Empty(event.into_owned())]);
                 } else if name == b"txBody"
                     && shape_id
@@ -541,6 +611,7 @@ pub(super) fn rewrite_shape_text(
                             &namespaces.drawing,
                         )?;
                         captured_paragraphs.clear();
+                        captured_paragraph_events = 0;
                         in_text_body = false;
                     }
                 }
@@ -551,11 +622,6 @@ pub(super) fn rewrite_shape_text(
                     }
                 }
                 writer.write_event(Event::End(event)).map_err(xml_error)?;
-            }
-            Event::DocType(_) => {
-                return Err(invalid_presentation(
-                    "DTD declarations are not allowed in OOXML",
-                ));
             }
             Event::Eof => break,
             other => writer.write_event(other).map_err(xml_error)?,
@@ -812,8 +878,11 @@ fn append_text_shape(
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + text.len() + 512));
     let mut inserted = false;
+    let mut guard = XmlLoopGuard::new();
     loop {
-        match reader.read_event().map_err(xml_error)? {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
             Event::End(event) if local_name(event.name().as_ref()) == b"spTree" => {
                 let height = if placeholder_type == "title" {
                     800_000
@@ -831,11 +900,6 @@ fn append_text_shape(
                 )?;
                 writer.write_event(Event::End(event)).map_err(xml_error)?;
                 inserted = true;
-            }
-            Event::DocType(_) => {
-                return Err(invalid_presentation(
-                    "DTD declarations are not allowed in OOXML",
-                ));
             }
             Event::Eof => break,
             event => writer.write_event(event).map_err(xml_error)?,
@@ -1119,5 +1183,157 @@ mod tests {
             shapes[1].text,
             "Line 1\nLine 2\nLine 3 & <raw>\n\nAfter leading br"
         );
+    }
+
+    #[test]
+    fn rejects_excessive_xml_depth_across_shape_text_loops() {
+        let depth = MAX_XML_DEPTH + 4;
+        let open_tags = "<x>".repeat(depth);
+        let close_tags = "</x>".repeat(depth);
+        let deep_slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree>{open_tags}{close_tags}</p:spTree></p:cSld></p:sld>"#
+        );
+
+        let err = parse_shapes(deep_slide.as_bytes()).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("depth"), "unexpected error: {err:?}");
+
+        let err = slide_drawing_ids(deep_slide.as_bytes())
+            .err()
+            .expect("expected depth error");
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("depth"), "unexpected error: {err:?}");
+
+        let err =
+            append_text_shape(deep_slide.as_bytes(), 10, "body", "Hello", 1_000_000).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("depth"), "unexpected error: {err:?}");
+
+        let deep_in_paragraph = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p>{open_tags}{close_tags}</a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let err = rewrite_shape_text(
+            deep_in_paragraph.as_bytes(),
+            &[("2".to_owned(), "Updated".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("depth"), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn rejects_excessive_xml_events_across_shape_text_loops() {
+        let padding = "<x/>".repeat(MAX_XML_EVENTS + 1);
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old</a:t></a:r></a:p></p:txBody></p:sp>{padding}</p:spTree></p:cSld></p:sld>"#
+        );
+        assert!(slide.len() <= MAX_XML_BYTES);
+
+        let err = parse_shapes(slide.as_bytes()).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("events"), "unexpected error: {err:?}");
+
+        let err = slide_drawing_ids(slide.as_bytes())
+            .err()
+            .expect("expected event limit error");
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("events"), "unexpected error: {err:?}");
+
+        let err = rewrite_shape_text(slide.as_bytes(), &[("2".to_owned(), "Updated".to_owned())])
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("events"), "unexpected error: {err:?}");
+
+        let err = append_text_shape(slide.as_bytes(), 10, "body", "Hello", 1_000_000).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("events"), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn slide_drawing_ids_rejects_doctype_and_oversized_xml() {
+        let doctype_xml = br#"<!DOCTYPE p:sld [<!ENTITY a "b">]><p:sld/>"#;
+        let err = slide_drawing_ids(doctype_xml)
+            .err()
+            .expect("expected DTD error");
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("DTD"), "unexpected error: {err:?}");
+
+        let oversized = vec![b' '; MAX_XML_BYTES + 1];
+        let err = slide_drawing_ids(&oversized)
+            .err()
+            .expect("expected XML size limit error");
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(err.message.contains("16 MiB"), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn rewrite_shape_text_bounds_captured_paragraph_events_and_resets_per_txbody() {
+        // Exceeding the buffer cap via empty <a:p/> elements inside one <p:txBody>.
+        let many_empty_paragraphs = "<a:p/>".repeat(65_537);
+        let slide_empty_p = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{many_empty_paragraphs}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let err = rewrite_shape_text(
+            slide_empty_p.as_bytes(),
+            &[("2".to_owned(), "Updated".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(
+            err.message.contains("captured paragraph events"),
+            "unexpected error: {err:?}"
+        );
+
+        // Exceeding the buffer cap via nested events inside a single <a:p>.
+        let many_brs = "<a:br/>".repeat(65_536);
+        let slide_nested_p = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p>{many_brs}</a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let err = rewrite_shape_text(
+            slide_nested_p.as_bytes(),
+            &[("2".to_owned(), "Updated".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PRESENTATION);
+        assert!(
+            err.message.contains("captured paragraph events"),
+            "unexpected error: {err:?}"
+        );
+
+        // Multi-shape slide where each <p:txBody> is below the cap (40_000 each, 80_000 total).
+        let per_shape_paragraphs = "<a:p/>".repeat(40_000);
+        let multi_shape_slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{per_shape_paragraphs}</p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{per_shape_paragraphs}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let rewritten = rewrite_shape_text(
+            multi_shape_slide.as_bytes(),
+            &[
+                ("2".to_owned(), "New Title".to_owned()),
+                ("3".to_owned(), "New Body".to_owned()),
+            ],
+        )
+        .unwrap();
+        let parsed = parse_shapes(&rewritten).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "New Title");
+        assert_eq!(parsed[1].text, "New Body");
+    }
+
+    #[test]
+    fn valid_slide_read_and_rewrite_round_trip_within_limits() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Initial Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let ids = slide_drawing_ids(slide.as_bytes()).unwrap();
+        let mut ids = ids;
+        assert_eq!(ids.allocate(), Some(3));
+
+        let updated =
+            update_slide_text(slide.as_bytes(), "Updated Title", "Appended Body").unwrap();
+        assert_valid_ns_xml(&updated);
+        let shapes = parse_shapes(&updated).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].text, "Updated Title");
+        assert_eq!(shapes[1].text, "Appended Body");
     }
 }
