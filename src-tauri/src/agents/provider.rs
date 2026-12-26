@@ -1,4 +1,5 @@
 mod requests;
+pub(crate) use requests::invalidate_unsupported_features_for_provider;
 use requests::*;
 mod transport;
 use transport::*;
@@ -63,6 +64,22 @@ pub(super) fn estimate_tokens(text: &str) -> usize {
     ascii_bytes.div_ceil(4).saturating_add(non_ascii_chars)
 }
 
+/// Returns `true` if a content block can legally carry Anthropic's
+/// `cache_control` breakpoint. Anthropic rejects `cache_control` on empty or
+/// whitespace-only text blocks with HTTP 400.
+pub(super) fn is_cache_control_eligible_block(block: &Value) -> bool {
+    let Some(obj) = block.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("text") || obj.contains_key("text") {
+        return obj
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+    }
+    true
+}
+
 /// Marks the trailing `count` Anthropic conversation entries with a cache
 /// breakpoint. A breakpoint caches the whole request prefix up to and including
 /// that block, which is what makes the next request's identical prefix a read.
@@ -72,9 +89,14 @@ fn mark_anthropic_conversation_breakpoints(messages: &mut [Value], count: usize)
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
-        // A breakpoint is honoured on the block the prefix ends at; marking the
-        // last block of the message is enough for the prefix to be cached.
-        if let Some(block) = blocks.last_mut().filter(|block| block.is_object()) {
+        // A breakpoint is honoured on the block the prefix ends at; pick the
+        // last eligible non-empty block so empty/whitespace text blocks never
+        // trigger an Anthropic HTTP 400.
+        if let Some(block) = blocks
+            .iter_mut()
+            .rev()
+            .find(|block| is_cache_control_eligible_block(block))
+        {
             block["cache_control"] = ephemeral_cache_control();
         }
     }

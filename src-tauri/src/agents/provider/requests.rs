@@ -1,21 +1,28 @@
 use super::*;
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
-/// Per-`(provider_id, api, model)` bitmask of optional request features that a
-/// remote gateway rejected with HTTP 400, cached in memory so subsequent turns
-/// skip rejected fields immediately without paying an extra 400 roundtrip.
+/// Per-`(provider_id, api, model, credential_fingerprint)` bitmask of optional
+/// request features that a remote gateway rejected with HTTP 400, cached in
+/// memory with a bounded LRU and per-flag TTL so subsequent turns skip rejected
+/// fields without permanently disabling features or leaking across accounts.
 const FEAT_STREAM_OPTIONS: u32 = 1 << 0;
 const FEAT_REASONING_EFFORT: u32 = 1 << 1;
 pub(super) const FEAT_THINKING: u32 = 1 << 2;
 const FEAT_ENABLE_THINKING: u32 = 1 << 3;
 const FEAT_REASONING_OBJECT: u32 = 1 << 4;
 const FEAT_PROMPT_CACHE_KEY: u32 = 1 << 5;
-const FEAT_CACHE_CONTROL: u32 = 1 << 6;
+pub(super) const FEAT_CACHE_CONTROL: u32 = 1 << 6;
 const FEAT_DEVELOPER_ROLE: u32 = 1 << 7;
 const FEAT_OUTPUT_CONFIG: u32 = 1 << 8;
 const FEAT_REASONING_CONTENT: u32 = 1 << 9;
-const MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES: usize = 256;
-const MAX_400_DOWNGRADE_ATTEMPTS: usize = 5;
+pub(super) const MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES: usize = 256;
+pub(super) const UNSUPPORTED_FEATURE_TTL: Duration = Duration::from_secs(15 * 60);
+const LOCAL_CREDENTIAL_FINGERPRINT: &str = "local";
+pub(super) const MAX_400_DOWNGRADE_ATTEMPTS: usize = 5;
 
 const RFC3986_UNRESERVED_ENCODE_SET: &percent_encoding::AsciiSet =
     &percent_encoding::NON_ALPHANUMERIC
@@ -24,41 +31,211 @@ const RFC3986_UNRESERVED_ENCODE_SET: &percent_encoding::AsciiSet =
         .remove(b'_')
         .remove(b'~');
 
-type UnsupportedFeatureKey = (String, String, String);
-type UnsupportedFeatureCache = parking_lot::Mutex<HashMap<UnsupportedFeatureKey, u32>>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct UnsupportedFeatureKey {
+    pub(super) provider_id: String,
+    pub(super) api: String,
+    pub(super) model: String,
+    pub(super) credential_fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+struct UnsupportedFeatureEntry {
+    flag_expirations: [Option<Instant>; 32],
+    last_used_seq: u64,
+}
+
+impl UnsupportedFeatureEntry {
+    fn new(last_used_seq: u64) -> Self {
+        Self {
+            flag_expirations: [None; 32],
+            last_used_seq,
+        }
+    }
+
+    fn record_flags(&mut self, flags: u32, expires_at: Instant) {
+        for (bit, slot) in self.flag_expirations.iter_mut().enumerate() {
+            if flags & (1u32 << bit) != 0 {
+                *slot = Some(expires_at);
+            }
+        }
+    }
+
+    fn prune_and_active_flags(&mut self, now: Instant) -> u32 {
+        let mut active = 0u32;
+        for (bit, slot) in self.flag_expirations.iter_mut().enumerate() {
+            if let Some(expires_at) = *slot {
+                if expires_at > now {
+                    active |= 1u32 << bit;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        active
+    }
+}
+
+pub(super) struct UnsupportedFeatureLruCache {
+    capacity: usize,
+    entries: HashMap<UnsupportedFeatureKey, UnsupportedFeatureEntry>,
+    clock_seq: u64,
+}
+
+impl UnsupportedFeatureLruCache {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            clock_seq: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.clock_seq = self.clock_seq.wrapping_add(1);
+        self.clock_seq
+    }
+
+    pub(super) fn get_at(&mut self, key: &UnsupportedFeatureKey, now: Instant) -> u32 {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return 0;
+        };
+        let active = entry.prune_and_active_flags(now);
+        if active == 0 {
+            self.entries.remove(key);
+            return 0;
+        }
+        let seq = self.next_seq();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used_seq = seq;
+        }
+        active
+    }
+
+    pub(super) fn record_at(
+        &mut self,
+        key: UnsupportedFeatureKey,
+        flags: u32,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if flags == 0 || self.capacity == 0 {
+            return;
+        }
+        let expires_at = now + ttl;
+        if self.entries.contains_key(&key) {
+            let seq = self.next_seq();
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.prune_and_active_flags(now);
+                entry.record_flags(flags, expires_at);
+                entry.last_used_seq = seq;
+            }
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            // Reclaim any already-expired entries before evicting a live one.
+            self.entries
+                .retain(|_, entry| entry.prune_and_active_flags(now) != 0);
+        }
+        if self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        let seq = self.next_seq();
+        let mut entry = UnsupportedFeatureEntry::new(seq);
+        entry.record_flags(flags, expires_at);
+        self.entries.insert(key, entry);
+    }
+
+    pub(super) fn invalidate_provider(&mut self, provider_id: &str) {
+        self.entries.retain(|key, _| key.provider_id != provider_id);
+    }
+}
+
+type UnsupportedFeatureCache = parking_lot::Mutex<UnsupportedFeatureLruCache>;
 
 fn unsupported_features_cache() -> &'static UnsupportedFeatureCache {
     static CACHE: OnceLock<UnsupportedFeatureCache> = OnceLock::new();
-    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| {
+        parking_lot::Mutex::new(UnsupportedFeatureLruCache::new(
+            MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES,
+        ))
+    })
 }
 
-fn unsupported_feature_cache_key(
+/// Computes a non-secret, one-way credential fingerprint for scoping downgrade
+/// cache entries across API key or account switches. Local providers without an
+/// API key share the `"local"` scope. Raw API keys are never stored or logged.
+pub(super) fn credential_fingerprint(api_key: Option<&str>) -> String {
+    let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return LOCAL_CREDENTIAL_FINGERPRINT.to_owned();
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"office-agentic-downgrade-cred-v1\0");
+    digest.update(key.as_bytes());
+    let full = hex::encode(digest.finalize());
+    full[..32].to_owned()
+}
+
+pub(super) fn unsupported_feature_cache_key(
     provider: &ResolvedProvider,
     model: &str,
+    credential_fingerprint: &str,
 ) -> UnsupportedFeatureKey {
-    (provider.id.clone(), provider.api.clone(), model.to_owned())
+    UnsupportedFeatureKey {
+        provider_id: provider.id.clone(),
+        api: provider.api.clone(),
+        model: model.to_owned(),
+        credential_fingerprint: credential_fingerprint.to_owned(),
+    }
 }
 
-pub(super) fn cached_unsupported_features(provider: &ResolvedProvider, model: &str) -> u32 {
-    let key = unsupported_feature_cache_key(provider, model);
+pub(super) fn cached_unsupported_features(
+    provider: &ResolvedProvider,
+    model: &str,
+    credential_fingerprint: &str,
+) -> u32 {
+    let key = unsupported_feature_cache_key(provider, model, credential_fingerprint);
     unsupported_features_cache()
         .lock()
-        .get(&key)
-        .copied()
-        .unwrap_or(0)
+        .get_at(&key, Instant::now())
 }
 
-pub(super) fn record_unsupported_features(provider: &ResolvedProvider, model: &str, flags: u32) {
+pub(super) fn record_unsupported_features(
+    provider: &ResolvedProvider,
+    model: &str,
+    credential_fingerprint: &str,
+    flags: u32,
+) {
     if flags == 0 {
         return;
     }
-    let key = unsupported_feature_cache_key(provider, model);
-    let mut cache = unsupported_features_cache().lock();
-    if cache.len() >= MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES && !cache.contains_key(&key) {
-        cache.clear();
-    }
-    let entry = cache.entry(key).or_insert(0);
-    *entry |= flags;
+    let key = unsupported_feature_cache_key(provider, model, credential_fingerprint);
+    unsupported_features_cache().lock().record_at(
+        key,
+        flags,
+        Instant::now(),
+        UNSUPPORTED_FEATURE_TTL,
+    );
+}
+
+/// Clears all cached unsupported-feature downgrade flags for `provider_id`.
+/// Called when credentials for a provider are updated or removed.
+pub(crate) fn invalidate_unsupported_features_for_provider(provider_id: &str) {
+    unsupported_features_cache()
+        .lock()
+        .invalidate_provider(provider_id);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +362,13 @@ pub(super) async fn complete_openai(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider, model);
+    let api_key = if provider.is_local {
+        None
+    } else {
+        Some(store.api_key(&provider.id).await?)
+    };
+    let cred_fp = credential_fingerprint(api_key.as_deref());
+    let mut unsupported = cached_unsupported_features(provider, model, &cred_fp);
     let mut payload = None;
     let mut last_error = None;
     for _attempt in 0..MAX_400_DOWNGRADE_ATTEMPTS {
@@ -198,8 +381,8 @@ pub(super) async fn complete_openai(
             unsupported,
         );
         let mut request = store.client.post(url.clone()).json(&body);
-        if !provider.is_local {
-            request = request.bearer_auth(store.api_key(&provider.id).await?);
+        if let Some(key) = api_key.as_deref() {
+            request = request.bearer_auth(key);
         }
         match send_provider_payload(request, context.cancellation, Some(&observe)).await {
             Ok(value) => {
@@ -208,14 +391,19 @@ pub(super) async fn complete_openai(
             }
             Err(error) => {
                 let rejected = detect_rejected_openai_features(&error, &body, unsupported);
-                if rejected != 0 {
+                if !rejected.is_empty() {
+                    let mask = rejected.all();
                     log::warn!(
-                        "provider {} model {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
+                        "provider {} model {} rejected optional field(s) (mask {mask:#x}, persistent {:#x}, transient {:#x}) with HTTP 400; downgrading and retrying: {error}",
                         provider.id,
-                        model
+                        model,
+                        rejected.persistent,
+                        rejected.transient
                     );
-                    unsupported |= rejected;
-                    record_unsupported_features(provider, model, rejected);
+                    unsupported |= mask;
+                    if rejected.persistent != 0 {
+                        record_unsupported_features(provider, model, &cred_fp, rejected.persistent);
+                    }
                     last_error = Some(error);
                     continue;
                 }
@@ -339,17 +527,20 @@ fn openai_outbound_messages(
             .map(|m| estimate_tokens(&m.content))
             .sum();
         if system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            if let Some(last_system) = outbound
+            if let Some(block) = outbound
                 .iter_mut()
                 .rev()
-                .find(|entry| entry["role"] == "system")
+                .filter(|entry| entry["role"] == "system")
+                .find_map(|entry| {
+                    entry["content"].as_array_mut().and_then(|blocks| {
+                        blocks
+                            .iter_mut()
+                            .rev()
+                            .find(|block| is_cache_control_eligible_block(block))
+                    })
+                })
             {
-                if let Some(block) = last_system["content"]
-                    .as_array_mut()
-                    .and_then(|blocks| blocks.last_mut())
-                {
-                    block["cache_control"] = ephemeral_cache_control();
-                }
+                block["cache_control"] = ephemeral_cache_control();
             }
         }
         let non_system_indices = outbound
@@ -361,10 +552,12 @@ fn openai_outbound_messages(
             .len()
             .saturating_sub(ANTHROPIC_CONVERSATION_BREAKPOINTS);
         for &idx in &non_system_indices[tail_start..] {
-            if let Some(block) = outbound[idx]["content"]
-                .as_array_mut()
-                .and_then(|blocks| blocks.last_mut())
-            {
+            if let Some(block) = outbound[idx]["content"].as_array_mut().and_then(|blocks| {
+                blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|block| is_cache_control_eligible_block(block))
+            }) {
                 block["cache_control"] = ephemeral_cache_control();
             }
         }
@@ -472,7 +665,8 @@ pub(super) async fn complete_anthropic(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider, model);
+    let cred_fp = credential_fingerprint(Some(api_key.as_str()));
+    let mut unsupported = cached_unsupported_features(provider, model, &cred_fp);
     let mut payload = None;
     let mut last_error = None;
     for _attempt in 0..MAX_400_DOWNGRADE_ATTEMPTS {
@@ -490,14 +684,19 @@ pub(super) async fn complete_anthropic(
             }
             Err(error) => {
                 let rejected = detect_rejected_anthropic_features(&error, &body, unsupported);
-                if rejected != 0 {
+                if !rejected.is_empty() {
+                    let mask = rejected.all();
                     log::warn!(
-                        "anthropic provider {} model {} rejected optional field(s) (mask {rejected:#x}) with HTTP 400; downgrading and retrying: {error}",
+                        "anthropic provider {} model {} rejected optional field(s) (mask {mask:#x}, persistent {:#x}, transient {:#x}) with HTTP 400; downgrading and retrying: {error}",
                         provider.id,
-                        model
+                        model,
+                        rejected.persistent,
+                        rejected.transient
                     );
-                    unsupported |= rejected;
-                    record_unsupported_features(provider, model, rejected);
+                    unsupported |= mask;
+                    if rejected.persistent != 0 {
+                        record_unsupported_features(provider, model, &cred_fp, rejected.persistent);
+                    }
                     last_error = Some(error);
                     continue;
                 }
@@ -629,7 +828,8 @@ pub(super) async fn complete_google(
         }
         Ok(())
     };
-    let mut unsupported = cached_unsupported_features(provider, model);
+    let cred_fp = credential_fingerprint(Some(api_key.as_str()));
+    let mut unsupported = cached_unsupported_features(provider, model, &cred_fp);
     let mut payload = None;
     let mut last_error = None;
     for _attempt in 0..2 {
@@ -664,7 +864,7 @@ pub(super) async fn complete_google(
                     model
                 );
                 unsupported |= FEAT_THINKING;
-                record_unsupported_features(provider, model, FEAT_THINKING);
+                record_unsupported_features(provider, model, &cred_fp, FEAT_THINKING);
                 last_error = Some(error);
             }
             Err(error) => return Err(error),
@@ -987,32 +1187,79 @@ pub(super) fn is_http_400(error: &AppError) -> bool {
         })
 }
 
-fn detect_rejected_openai_features(error: &AppError, body: &Value, already_disabled: u32) -> u32 {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RejectedFeatures {
+    /// Genuine capability downgrades that should be persisted in the shared
+    /// downgrade cache for the TTL window.
+    pub(super) persistent: u32,
+    /// Single-turn request-shape downgrades (such as empty-block or block-count
+    /// limit errors on `cache_control`) that should retry once without the
+    /// feature for this turn without poisoning the shared cache.
+    pub(super) transient: u32,
+}
+
+impl RejectedFeatures {
+    pub(super) fn all(self) -> u32 {
+        self.persistent | self.transient
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.all() == 0
+    }
+}
+
+/// Returns `true` when an HTTP 400 error mentioning `cache_control` reflects a
+/// per-request shape error (empty text block or block-count/breakpoint limit)
+/// rather than a gateway that does not support `cache_control` at all.
+fn is_transient_cache_control_error(lower: &str) -> bool {
+    let is_empty_block = lower.contains("empty text")
+        || lower.contains("empty content")
+        || lower.contains("empty block")
+        || lower.contains("non-empty")
+        || lower.contains("blank text");
+    let is_block_limit = lower.contains("maximum of")
+        || lower.contains("at most")
+        || lower.contains("too many")
+        || lower.contains("block limit")
+        || lower.contains("blocks with cache_control")
+        || lower.contains("cache_control blocks")
+        || lower.contains("breakpoint")
+        || (lower.contains("exceed") && lower.contains("block"))
+        || (lower.contains("limit") && lower.contains("block"));
+    is_empty_block || is_block_limit
+}
+
+pub(super) fn detect_rejected_openai_features(
+    error: &AppError,
+    body: &Value,
+    already_disabled: u32,
+) -> RejectedFeatures {
     if !is_http_400(error) {
-        return 0;
+        return RejectedFeatures::default();
     }
     let lower = error.message.to_ascii_lowercase();
-    let mut rejected = 0u32;
+    let mut persistent = 0u32;
+    let mut transient = 0u32;
 
     if body.get("stream_options").is_some() && lower.contains("stream_options") {
-        rejected |= FEAT_STREAM_OPTIONS;
+        persistent |= FEAT_STREAM_OPTIONS;
     }
     if body.get("reasoning_effort").is_some() && lower.contains("reasoning_effort") {
-        rejected |= FEAT_REASONING_EFFORT;
+        persistent |= FEAT_REASONING_EFFORT;
     }
     if (body.get("enable_thinking").is_some() || body.get("thinking_budget").is_some())
         && (lower.contains("enable_thinking") || lower.contains("thinking_budget"))
     {
-        rejected |= FEAT_ENABLE_THINKING;
+        persistent |= FEAT_ENABLE_THINKING;
     }
     if body.get("thinking").is_some() && lower.contains("thinking") {
-        rejected |= FEAT_THINKING;
+        persistent |= FEAT_THINKING;
     }
     if body.get("reasoning").is_some() && lower.contains("reasoning") {
-        rejected |= FEAT_REASONING_OBJECT;
+        persistent |= FEAT_REASONING_OBJECT;
     }
     if body.get("prompt_cache_key").is_some() && lower.contains("prompt_cache_key") {
-        rejected |= FEAT_PROMPT_CACHE_KEY;
+        persistent |= FEAT_PROMPT_CACHE_KEY;
     }
     let has_cache_control = body["messages"].as_array().is_some_and(|msgs| {
         msgs.iter().any(|m| {
@@ -1022,34 +1269,42 @@ fn detect_rejected_openai_features(error: &AppError, body: &Value, already_disab
         })
     });
     if has_cache_control && lower.contains("cache_control") {
-        rejected |= FEAT_CACHE_CONTROL;
+        if is_transient_cache_control_error(&lower) {
+            transient |= FEAT_CACHE_CONTROL;
+        } else {
+            persistent |= FEAT_CACHE_CONTROL;
+        }
     }
     let has_developer = body["messages"]
         .as_array()
         .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "developer"));
     if has_developer && lower.contains("developer") {
-        rejected |= FEAT_DEVELOPER_ROLE;
+        persistent |= FEAT_DEVELOPER_ROLE;
     }
     let has_reasoning_content = body["messages"]
         .as_array()
         .is_some_and(|msgs| msgs.iter().any(|m| m.get("reasoning_content").is_some()));
     if has_reasoning_content && lower.contains("reasoning_content") {
-        rejected |= FEAT_REASONING_CONTENT;
+        persistent |= FEAT_REASONING_CONTENT;
     }
 
-    rejected & !already_disabled
+    RejectedFeatures {
+        persistent: persistent & !already_disabled,
+        transient: transient & !already_disabled,
+    }
 }
 
-fn detect_rejected_anthropic_features(
+pub(super) fn detect_rejected_anthropic_features(
     error: &AppError,
     body: &Value,
     already_disabled: u32,
-) -> u32 {
+) -> RejectedFeatures {
     if !is_http_400(error) {
-        return 0;
+        return RejectedFeatures::default();
     }
     let lower = error.message.to_ascii_lowercase();
-    let mut rejected = 0u32;
+    let mut persistent = 0u32;
+    let mut transient = 0u32;
 
     let has_cache_control = body
         .get("system")
@@ -1063,15 +1318,22 @@ fn detect_rejected_anthropic_features(
             })
         });
     if has_cache_control && lower.contains("cache_control") {
-        rejected |= FEAT_CACHE_CONTROL;
+        if is_transient_cache_control_error(&lower) {
+            transient |= FEAT_CACHE_CONTROL;
+        } else {
+            persistent |= FEAT_CACHE_CONTROL;
+        }
     }
     if body.get("output_config").is_some()
         && (lower.contains("output_config") || lower.contains("effort"))
     {
-        rejected |= FEAT_OUTPUT_CONFIG;
+        persistent |= FEAT_OUTPUT_CONFIG;
     }
     if body.get("thinking").is_some() && lower.contains("thinking") {
-        rejected |= FEAT_THINKING;
+        persistent |= FEAT_THINKING;
     }
-    rejected & !already_disabled
+    RejectedFeatures {
+        persistent: persistent & !already_disabled,
+        transient: transient & !already_disabled,
+    }
 }

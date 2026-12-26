@@ -593,7 +593,8 @@ impl ProviderStore {
         }
         self.api_key_cache
             .write()
-            .insert(provider_id, cached_api_key);
+            .insert(provider_id.clone(), cached_api_key);
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider_id);
         Ok(())
     }
 
@@ -674,6 +675,7 @@ impl ProviderStore {
             return Err(error);
         }
         self.api_key_cache.write().remove(&provider_id);
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider_id);
         Ok(())
     }
 
