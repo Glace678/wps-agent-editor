@@ -809,7 +809,7 @@ export function PdfToolbar({
           {/* 旋转 */}
           <ToolButton
             name={t('pdfViewer.toolbarRotateLeft')}
-            shortcut="Ctrl+Shift+-"
+            shortcut="Ctrl+Alt+Shift+R"
             description={t('pdfViewer.toolbarRotateLeftDesc')}
             testId="pdf-rotate-left"
             onClick={onRotateLeft}
@@ -818,7 +818,7 @@ export function PdfToolbar({
           </ToolButton>
           <ToolButton
             name={t('pdfViewer.toolbarRotateRight')}
-            shortcut="Ctrl+Shift+="
+            shortcut="Ctrl+Shift+R"
             description={t('pdfViewer.toolbarRotateRightDesc')}
             testId="pdf-rotate-right"
             onClick={onRotateRight}

@@ -194,9 +194,9 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
 
-      const zoomInPressed = isZoomInKey(e)
-      const zoomOutPressed = !zoomInPressed && isZoomOutKey(e)
-      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && isZoomResetKey(e)
+      const zoomInPressed = e.key === '+' || (!e.shiftKey && isZoomInKey(e))
+      const zoomOutPressed = !zoomInPressed && !e.shiftKey && isZoomOutKey(e)
+      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && !e.shiftKey && isZoomResetKey(e)
       if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
 
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return

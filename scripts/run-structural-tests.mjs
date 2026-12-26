@@ -38,6 +38,7 @@ export const STRUCTURAL_TESTS = [
   'test-document-zoom-context.mjs',
   'test-editor-preload-scheduling.mjs',
   'test-editor-state-regressions.mjs',
+  'test-editor-zoom-standardization.ts',
   'test-engine-cache.mjs',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-dirty-fingerprint.mjs',
