@@ -1,4 +1,4 @@
-import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfBatchReplaceStep, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
 import { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 import { destroyObject } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
@@ -15,12 +15,22 @@ export function withOperation(
   if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
     throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
   }
+  const previousPosition = state.document.getJournal().position
   state.document.beginOperation(name)
   try {
     operation()
     state.document.endOperation()
+    if (state.savedJournalPosition !== null && previousPosition < state.savedJournalPosition) {
+      state.savedJournalPosition = null
+    }
   } catch (error) {
     state.document.abandonOperation()
+    if (
+      state.savedJournalPosition !== null
+      && state.document.getJournal().steps.length < state.savedJournalPosition
+    ) {
+      state.savedJournalPosition = null
+    }
     throw error
   }
 }
@@ -131,6 +141,9 @@ export function replaceBodyText(
   redactionRects: PdfNormalizedRect[] = [redactionRect],
   auxFonts?: PdfAuxFontPayload[],
 ): void {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
   // An explicit empty list would create no redactions (erasure skipped) yet still
   // insert the replacement FreeText, leaving the original and new text overlapping.
   // Fall back to the main rect so erasure always happens together with insertion.
@@ -183,6 +196,27 @@ export function replaceBodyText(
     }
   } finally {
     destroyObject(page)
+  }
+}
+
+export function batchReplaceText(
+  state: OpenDocumentState,
+  steps: PdfBatchReplaceStep[],
+): void {
+  for (const step of steps) {
+    if (step.kind === 'annotation') {
+      upsertTextAnnotation(state, step.annotation, step.fontData, step.auxFonts)
+    } else {
+      replaceBodyText(
+        state,
+        step.pageIndex,
+        step.redactionRect,
+        step.annotation,
+        step.fontData,
+        step.redactionRects,
+        step.auxFonts,
+      )
+    }
   }
 }
 

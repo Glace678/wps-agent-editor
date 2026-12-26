@@ -26,6 +26,7 @@ function createState(): OpenDocumentState {
     encrypted: false,
     authenticated: true,
     journalEnabled: true,
+    savedJournalPosition: 0,
     fonts: new Map(),
     fontDescriptors: new Map(),
   }

@@ -4,6 +4,7 @@ import type { MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
   PdfAuxFontPayload,
+  PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
   PdfMutationResult,
@@ -323,126 +324,144 @@ export function createPdfBridgeAdapter(
           }
         }
 
-        // Phase 2: Execute planned mutations sequentially and roll back via worker undo on failure or client swap.
-        let appliedSteps = 0
+        // Phase 2: Pre-resolve fonts for all planned steps and dispatch one atomic batchReplaceText operation.
         let totalReplaced = 0
         const updatedPages = new Set<number>()
         const mutatedBodyPages = new Set<number>()
 
-        const rollbackAppliedMutations = async (): Promise<boolean> => {
-          if (appliedSteps === 0) return true
-          let remaining = appliedSteps
-          let lastUndoResult: PdfMutationResult | null = null
-          while (remaining > 0) {
-            try {
-              if (ctx.clientRef.current === client) {
-                ctx.editEpochRef.current += 1
+        type PreparedStep =
+          | { kind: 'annotation'; record: PdfTextAnnotationRecord }
+          | {
+              kind: 'body'
+              pageIndex: number
+              redactionRect: PdfNormalizedRect
+              redactionRects: PdfNormalizedRect[]
+              record: PdfTextAnnotationRecord
+            }
+
+        const prepared: PreparedStep[] = []
+        for (const step of planned) {
+          totalReplaced += step.count
+          updatedPages.add(step.pageIndex + 1)
+          if (step.kind === 'annotation') {
+            const updated: PdfTextAnnotationRecord = { ...step.annot, text: step.next, lineSpans: undefined }
+            prepared.push({ kind: 'annotation', record: updated })
+          } else {
+            const { paragraph, pageIndex } = step
+            const fontSize = paragraph.fontSize && Number.isFinite(paragraph.fontSize) ? paragraph.fontSize : 12
+            const face = matchPdfBodyFont(ctx.eligibleFontFaces, paragraph)
+            const canonicalRect: PdfNormalizedRect = {
+              x: paragraph.x,
+              y: paragraph.y,
+              width: paragraph.width,
+              height: paragraph.height,
+            }
+            const redactionRects = paragraph.lines.map((line) => ({
+              x: line.x,
+              y: line.y,
+              width: line.width,
+              height: line.height,
+            }))
+            const record: PdfTextAnnotationRecord = {
+              id: crypto.randomUUID(),
+              type: 'text',
+              pageIndex,
+              rect: canonicalRect,
+              text: step.next,
+              font: fontDescriptor(face),
+              fontSize,
+              baseline: paragraph.baseline,
+              lineHeight: paragraph.lineHeight,
+              firstLineIndent: paragraph.firstLineIndent,
+              paragraph: paragraph.lines.length > 1,
+              align: paragraph.align ?? 'left',
+              fontMono: paragraph.fontMono,
+              underline: false,
+              color: paragraph.color ?? '#000000',
+            }
+            mutatedBodyPages.add(pageIndex)
+            prepared.push({
+              kind: 'body',
+              pageIndex,
+              redactionRect: canonicalRect,
+              redactionRects,
+              record,
+            })
+          }
+        }
+
+        const attachedFontIds = new Set<string>()
+        const resolveAndDispatch = (
+          index: number,
+          steps: PdfBatchReplaceStep[],
+        ): Promise<PdfMutationResult> => {
+          if (index >= prepared.length) {
+            if (ctx.clientRef.current !== client) {
+              return Promise.reject(new Error('PDF changed during edit'))
+            }
+            ctx.editEpochRef.current += 1
+            return client.batchReplaceText(steps)
+          }
+          const item = prepared[index]
+          const installsFonts = item.kind === 'annotation' || item.record.text.length > 0
+          return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
+            let fontData = primaryBytes
+            if (fontData && installsFonts) {
+              if (attachedFontIds.has(item.record.font.fontId)) {
+                fontData = undefined
+              } else {
+                attachedFontIds.add(item.record.font.fontId)
               }
-              lastUndoResult = await client.undo()
-              remaining -= 1
-            } catch {
-              break
             }
-          }
-          if (ctx.clientRef.current === client) {
-            if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
-            for (const pageIndex of mutatedBodyPages) {
-              refreshPage(client, pageIndex)
+            const auxFonts = rawAuxFonts?.map((aux) => {
+              if (aux.data && installsFonts) {
+                if (attachedFontIds.has(aux.descriptor.fontId)) {
+                  return { descriptor: aux.descriptor }
+                }
+                attachedFontIds.add(aux.descriptor.fontId)
+              }
+              return aux
+            })
+            if (item.kind === 'annotation') {
+              steps.push({
+                kind: 'annotation',
+                annotation: item.record,
+                fontData,
+                auxFonts,
+              })
+            } else {
+              steps.push({
+                kind: 'body',
+                pageIndex: item.pageIndex,
+                redactionRect: item.redactionRect,
+                redactionRects: item.redactionRects,
+                annotation: item.record,
+                fontData,
+                auxFonts,
+              })
             }
-          }
-          cachedExtractRef.current = null
-          return remaining === 0
+            return resolveAndDispatch(index + 1, steps)
+          })
         }
 
         try {
-          for (const step of planned) {
-            if (ctx.clientRef.current !== client) {
-              const rolledBack = await rollbackAppliedMutations()
-              return {
-                success: false,
-                changed: !rolledBack,
-                ...(appliedSteps > 0 ? { rolledBack } : {}),
-                error: 'PDF changed during edit',
-              }
-            }
-
-            if (step.kind === 'annotation') {
-              const updated: PdfTextAnnotationRecord = { ...step.annot, text: step.next, lineSpans: undefined }
-              ctx.editEpochRef.current += 1
-              const result = await ctx.upsertText(client, updated)
-              appliedSteps += 1
-              if (ctx.clientRef.current !== client) {
-                const rolledBack = await rollbackAppliedMutations()
-                return {
-                  success: false,
-                  changed: !rolledBack,
-                  rolledBack,
-                  error: 'PDF changed during edit',
-                }
-              }
-              ctx.applyMutationResult(result)
-              totalReplaced += step.count
-              updatedPages.add(step.pageIndex + 1)
-            } else {
-              const { paragraph, pageIndex } = step
-              const fontSize = paragraph.fontSize && Number.isFinite(paragraph.fontSize) ? paragraph.fontSize : 12
-              const face = matchPdfBodyFont(ctx.eligibleFontFaces, paragraph)
-              const canonicalRect: PdfNormalizedRect = {
-                x: paragraph.x,
-                y: paragraph.y,
-                width: paragraph.width,
-                height: paragraph.height,
-              }
-              const redactionRects = paragraph.lines.map((line) => ({
-                x: line.x,
-                y: line.y,
-                width: line.width,
-                height: line.height,
-              }))
-              const record: PdfTextAnnotationRecord = {
-                id: crypto.randomUUID(),
-                type: 'text',
-                pageIndex,
-                rect: canonicalRect,
-                text: step.next,
-                font: fontDescriptor(face),
-                fontSize,
-                baseline: paragraph.baseline,
-                lineHeight: paragraph.lineHeight,
-                firstLineIndent: paragraph.firstLineIndent,
-                paragraph: paragraph.lines.length > 1,
-                align: paragraph.align ?? 'left',
-                fontMono: paragraph.fontMono,
-                underline: false,
-                color: paragraph.color ?? '#000000',
-              }
-              ctx.editEpochRef.current += 1
-              const result = await ctx.withWorkerTextFonts(client, record, (fontData, auxFonts) => (
-                client.replaceBodyText(pageIndex, canonicalRect, record, fontData, redactionRects, auxFonts)
-              ))
-              appliedSteps += 1
-              mutatedBodyPages.add(pageIndex)
-              if (ctx.clientRef.current !== client) {
-                const rolledBack = await rollbackAppliedMutations()
-                return {
-                  success: false,
-                  changed: !rolledBack,
-                  rolledBack,
-                  error: 'PDF changed during edit',
-                }
-              }
-              ctx.applyMutationResult(result)
-              refreshPage(client, pageIndex)
-              totalReplaced += step.count
-              updatedPages.add(pageIndex + 1)
+          const result = await resolveAndDispatch(0, [])
+          if (ctx.clientRef.current !== client) {
+            return {
+              success: false,
+              changed: false,
+              error: 'PDF changed during edit',
             }
           }
+          ctx.applyMutationResult(result)
+          for (const pageIndex of mutatedBodyPages) {
+            refreshPage(client, pageIndex)
+          }
         } catch (cause) {
-          const rolledBack = await rollbackAppliedMutations()
+          cachedExtractRef.current = null
           return {
             success: false,
-            changed: !rolledBack,
-            ...(appliedSteps > 0 ? { rolledBack } : {}),
+            changed: false,
             error: cause instanceof Error ? cause.message : String(cause),
           }
         }

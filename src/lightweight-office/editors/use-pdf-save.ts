@@ -16,10 +16,7 @@ interface PdfSaveInputs {
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   dirtyRef: MutableRefObject<boolean>
   baselineRef: MutableRefObject<FileStatInfo | null>
-  editEpochRef: MutableRefObject<number>
-  queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
-  hasUncommittedText: () => boolean
   discardFreshAnnotations: () => void
   blurActiveTextEditor: () => void
   flushBodyDrafts: () => void
@@ -33,9 +30,31 @@ function staleDocument(): MuPdfClientError {
   return new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
 }
 
+export function enqueuePdfSaveStep<T>(
+  mutationQueueRef: MutableRefObject<Promise<void>>,
+  work: () => Promise<T>,
+): Promise<T> {
+  let resolveOuter!: (value: T) => void
+  let rejectOuter!: (reason: unknown) => void
+  const resultPromise = new Promise<T>((resolve, reject) => {
+    resolveOuter = resolve
+    rejectOuter = reject
+  })
+  const run = async () => {
+    try {
+      resolveOuter(await work())
+    } catch (cause) {
+      rejectOuter(cause)
+    }
+  }
+  const next = mutationQueueRef.current.then(run, run)
+  mutationQueueRef.current = next.catch(() => undefined)
+  return resultPromise
+}
+
 export function usePdfSave({
-  filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
-  mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
+  filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef,
+  mutationQueueRef, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
   preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
@@ -69,31 +88,36 @@ export function usePdfSave({
       if (target.action === 'reload') {
         dirtyRef.current = false
         onSaveSuccess()
+        preserveViewForReload()
         requestReload()
         return
       }
-      const epoch = editEpochRef.current
-      const result = await client.save()
-      if (!current()) throw staleDocument()
-      await desktopApi.documents.saveBinary(target.path, new Uint8Array(result.data))
-      if (!current()) return
       const sameTarget = samePath(target.path, filePath)
-      if (sameTarget) {
-        try {
-          const stat = await desktopApi.files.stat(filePath)
-          if (!current()) return
-          baselineRef.current = stat
-        } catch (cause) {
-          console.warn('[PdfViewer] Post-save stat failed:', cause)
+      const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
+        if (!current()) throw staleDocument()
+        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+        if (!dirtyRef.current) return { saved: false }
+        const result = await client.save()
+        if (!current()) throw staleDocument()
+        await desktopApi.documents.saveBinary(target.path, new Uint8Array(result.data))
+        if (!current()) return { saved: false }
+        if (sameTarget) {
+          try {
+            const stat = await desktopApi.files.stat(filePath)
+            if (!current()) return { saved: false }
+            baselineRef.current = stat
+          } catch (cause) {
+            console.warn('[PdfViewer] Post-save stat failed:', cause)
+          }
+          await client.markSaved()
+          if (!current()) return { saved: false }
         }
-      }
-      if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
-      dirtyRef.current = false
-      onSaveSuccess()
-      if (sameTarget) {
-        preserveViewForReload()
-        requestReload()
-      } else {
+        dirtyRef.current = false
+        onSaveSuccess()
+        return { saved: true }
+      })
+      if (!outcome.saved) return
+      if (!sameTarget) {
         // A durable save is not undone by a recent-file bookkeeping failure;
         // await open before switching and release its grant if this viewer already unmounted.
         try {
@@ -120,8 +144,8 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts, hasSignatures,
-    hasUncommittedText, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, queuedEditsRef, requestReload, setCurrentFile])
+  }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, filePath, flushBodyDrafts, hasSignatures,
+    language, mutationQueueRef, onSaveSuccess, preserveViewForReload, requestReload, setCurrentFile])
 
   useEffect(() => {
     onRegisterSave(saveDocument)

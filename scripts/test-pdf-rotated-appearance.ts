@@ -36,6 +36,7 @@ function createState(pdfBytes: Uint8Array): OpenDocumentState {
     encrypted: false,
     authenticated: true,
     journalEnabled: true,
+    savedJournalPosition: 0,
     fonts: new Map(),
     fontDescriptors: new Map(),
   }

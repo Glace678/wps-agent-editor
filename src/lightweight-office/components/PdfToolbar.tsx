@@ -405,11 +405,11 @@ export function PdfToolbar({
             <Pencil className={ICON} />
           </ToolButton>
 
-          {editMode && (
+          {(editMode || canUndoEdit || canRedoEdit) && (
             <>
               <Divider />
 
-              {/* 撤销/重做（编辑模式） */}
+              {/* 撤销/重做 */}
               <ToolButton
                 name={t('pdfViewer.toolbarUndo')}
                 shortcut="Ctrl+Z"
@@ -430,7 +430,11 @@ export function PdfToolbar({
               >
                 <Redo2 className={ICON} />
               </ToolButton>
+            </>
+          )}
 
+          {editMode && (
+            <>
               <Divider />
 
               {/* 工具：文本 */}

@@ -476,13 +476,16 @@ test('PDF editor portals its menus and persists edits through Ctrl+S', async ({ 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Persisted PDF annotation')
 
+  const readsBeforeSave = await page.evaluate(() => (
+    (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
+  ))
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_PDF_SAVE_COUNT__: number }).__WAE_PDF_SAVE_COUNT__
   ))).toBe(1)
-  await expect.poll(() => page.evaluate(() => (
+  expect(await page.evaluate(() => (
     (window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__
-  ))).toBeGreaterThanOrEqual(2)
+  ))).toBe(readsBeforeSave)
   await expect(page.locator('.pdf-annot-text')).toHaveText('Persisted PDF annotation')
 
   const saved = await page.evaluate(() => (
@@ -919,21 +922,22 @@ test('PDF body text selects the line once then allows character editing with the
   expect(await editor.locator('xpath=ancestor::*[@data-annot-id]').boundingBox()).toEqual(originalBox)
   await expect(editor).toHaveCSS('font-size', originalFontSize)
 
-  // Saving while the caret is still in the editor must commit the pending text.
+  // Saving while the caret is still in the editor must commit the pending text without reloading.
+  const readsBeforeSave = await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)
   await page.keyboard.press('Control+s')
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
-  await expect.poll(() => page.evaluate(() => (
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
   await expect(editor).toHaveText('Hella Word Text')
-  await page.getByTestId('pdf-edit-mode').click()
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
-  // Clicking the reopened editor places a collapsed caret inside it (branding
-  // change); the saved text content is already asserted above.
+  // Clicking the editor places a collapsed caret inside it; the saved text content is already asserted above.
   await expect.poll(() => editor.evaluate((element) => {
     const selection = window.getSelection()
     return !!selection && selection.isCollapsed && element.contains(selection.anchorNode)
@@ -947,10 +951,10 @@ test('PDF body text selects the line once then allows character editing with the
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(2)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
-  await expect.poll(() => page.evaluate(() => (
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(() => (
     window as unknown as { __WAE_PDF_READ_COUNT__: number }
-  ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(3)
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
   await expect(editor).toHaveText('Hello Word Text')
 })
 
@@ -1062,7 +1066,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
   await expect.poll(() => page.evaluate(() => (
     window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
   ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await expect(editor).toBeVisible()
   expect(await editor.innerText()).toBe(replacement)
   await pdfPage.screenshot({ path: testInfo.outputPath('paragraph-saved.png') })
@@ -1111,7 +1115,7 @@ test('PDF editor edits a whole multiline paragraph without changing neighboring 
     expect(saved.positions[index][2]).toBeCloseTo(12, 3)
   }
 
-  await page.getByTestId('pdf-edit-mode').click()
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await editor.click()
   await expect(editor).toHaveAttribute('contenteditable', 'true')
   // Re-entering edit mode and clicking places a collapsed caret inside the
@@ -1197,13 +1201,16 @@ for (const fontSize of [9, 2.5]) {
     await page.mouse.move(handleBox.x + handleBox.width / 2 + 40, handleBox.y + handleBox.height / 2, { steps: 3 })
     await page.mouse.up()
     await assertLayout()
+    const readsBeforeSave = await page.evaluate(() => (
+      window as unknown as { __WAE_PDF_READ_COUNT__: number }
+    ).__WAE_PDF_READ_COUNT__)
     await page.keyboard.press('Control+s')
     await expect.poll(() => page.evaluate(() => (
       window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
     ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
-    await expect.poll(() => page.evaluate(() => (
+    expect(await page.evaluate(() => (
       window as unknown as { __WAE_PDF_READ_COUNT__: number }
-    ).__WAE_PDF_READ_COUNT__)).toBeGreaterThanOrEqual(2)
+    ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
     await expect(editor).toBeVisible()
     await assertLayout()
     if (fontSize === 9) await pdfPage.screenshot({ path: testInfo.outputPath('saved-replacement.png') })
@@ -1545,4 +1552,233 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})
+
+test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI run continuity, and atomic batchReplaceText', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  const twoPageFixture = buildMultiPagePdfBase64(2, 'Alpha Item')
+  await installPdfDesktopMock(page, twoPageFixture)
+  await page.setViewportSize({ width: 1_100, height: 820 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  // Initially in Browse mode with zero edit history: Undo/Redo buttons are hidden.
+  await expect(page.getByTestId('pdf-edit-undo')).toHaveCount(0)
+  await expect(page.getByTestId('pdf-edit-redo')).toHaveCount(0)
+
+  const { bridgeUrl, storeUrl } = await page.evaluate(() => {
+    const names = performance.getEntriesByType('resource').map((entry) => entry.name)
+    const bridgeUrl = names.find((name) => name.includes('lightweight-office/agent/document-bridge.ts'))
+    const storeUrl = names.find((name) => name.includes('stores/editor.store.ts'))
+    if (!bridgeUrl || !storeUrl) {
+      throw new Error(`Could not resolve live module URLs: bridge=${bridgeUrl}, store=${storeUrl}`)
+    }
+    return { bridgeUrl, storeUrl }
+  })
+
+  await expect.poll(() => page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, { bridgeUrl })).toBe('pdf')
+
+  // Start an active AI run and perform an annotation insert + multi-match replaceText(all: true) in Browse mode.
+  const aiEdits = await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.beginRun('pdf-browse-run', '/mock/editable.pdf')
+    const inserted = await documentBridge.execute({
+      action: 'insertText',
+      runId: 'pdf-browse-run',
+      text: 'Alpha Note',
+      position: 'end',
+    })
+    const replaced = await documentBridge.execute({
+      action: 'replaceText',
+      runId: 'pdf-browse-run',
+      search: 'Alpha',
+      replace: 'Beta',
+      all: true,
+    })
+    const readAfter = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'pdf-browse-run',
+    })
+    return { inserted, replaced, readAfter }
+  }, { bridgeUrl })
+
+  expect((aiEdits.inserted as { success: boolean }).success).toBe(true)
+  expect((aiEdits.replaced as { success: boolean; replaced?: number }).success).toBe(true)
+  expect((aiEdits.replaced as { replaced?: number }).replaced).toBe(3)
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Item 1')
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Item 2')
+  expect((aiEdits.readAfter as { content?: string }).content).toContain('Beta Note')
+
+  // Still in Browse mode: Undo/Redo buttons are now visible, Undo is enabled, edit-only tools stay hidden.
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-undo')).toBeVisible()
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
+  await expect(page.getByTestId('pdf-edit-redo')).toBeVisible()
+  await expect(page.getByTestId('pdf-edit-redo')).toBeDisabled()
+  await expect(page.getByTestId('pdf-tool-text')).toHaveCount(0)
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Beta Item 2')
+
+  // Capture verification screenshot of Browse-mode Undo/Redo toolbar after AI edit.
+  await page.screenshot({ path: '/tmp/pdf-browse-undo-verified.png' })
+
+  const readViaBridge = (runId?: string) => page.evaluate(async ({ bridgeUrl, activeRunId }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return await documentBridge.execute({
+      action: 'readDocument',
+      ...(activeRunId ? { runId: activeRunId } : {}),
+    }) as {
+      success: boolean
+      stale?: boolean
+      error?: string
+      content?: string
+    }
+  }, { bridgeUrl, activeRunId: runId })
+
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.endRun('pdf-browse-run')
+  }, { bridgeUrl })
+
+  // One Ctrl+Z in Browse mode reverts ALL 3 matches from the atomic batchReplaceText.
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Alpha Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Alpha Item 2')
+  await expect(page.getByTestId('pdf-edit-redo')).toBeEnabled()
+  const afterBrowseUndo = await readViaBridge()
+  expect(afterBrowseUndo.success).toBe(true)
+  expect(afterBrowseUndo.content).toContain('Alpha Item 1')
+  expect(afterBrowseUndo.content).toContain('Alpha Item 2')
+  expect(afterBrowseUndo.content).toContain('Alpha Note')
+
+  // Ctrl+Y in Browse mode reapplies all 3 matches cleanly.
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect(page.locator('[data-page-num="2"]')).toContainText('Beta Item 2')
+  await expect(page.getByTestId('pdf-edit-redo')).toBeDisabled()
+  const afterBrowseRedo = await readViaBridge()
+  expect(afterBrowseRedo.content).toContain('Beta Note')
+
+  const readDirty = () => page.evaluate(async ({ storeUrl }) => {
+    const { useEditorStore } = await import(storeUrl) as typeof import('../../src/stores/editor.store')
+    return useEditorStore.getState().isDirty
+  }, { storeUrl })
+
+  expect(await readDirty()).toBe(true)
+
+  // Start an active AI run before in-place Ctrl+S to verify save does not invalidate the run target.
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.beginRun('pdf-inplace-save-run', '/mock/editable.pdf')
+  }, { bridgeUrl })
+
+  // In-place Ctrl+S: must NOT reload worker, must clear dirty, must keep Undo enabled and active AI run alive.
+  const readsBeforeSave = await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => (
+    window as unknown as { __WAE_PDF_SAVE_COUNT__: number }
+  ).__WAE_PDF_SAVE_COUNT__)).toBe(1)
+  await expect.poll(readDirty).toBe(false)
+  expect(await page.evaluate(() => (
+    window as unknown as { __WAE_PDF_READ_COUNT__: number }
+  ).__WAE_PDF_READ_COUNT__)).toBe(readsBeforeSave)
+  await expect(page.getByTestId('pdf-edit-undo')).toBeEnabled()
+
+  // Active AI run continues seamlessly across in-place save without STALE_DOCUMENT_TARGET.
+  const postSaveAiRead = await readViaBridge('pdf-inplace-save-run')
+  expect(postSaveAiRead.success).toBe(true)
+  expect(postSaveAiRead.stale).not.toBe(true)
+  expect(postSaveAiRead.error).toBeUndefined()
+  expect(postSaveAiRead.content).toContain('Beta Item 1')
+  expect(postSaveAiRead.content).toContain('Beta Note')
+
+  await page.evaluate(async ({ bridgeUrl }) => {
+    const { documentBridge } = await import(bridgeUrl) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    documentBridge.endRun('pdf-inplace-save-run')
+  }, { bridgeUrl })
+
+  // Post-save Ctrl+Z marks dirty again; Ctrl+Y back to saved journal position clears dirty.
+  await page.keyboard.press('Control+z')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Alpha Item 1')
+  await expect.poll(readDirty).toBe(true)
+
+  await page.keyboard.press('Control+y')
+  await expect(page.locator('[data-page-num="1"]')).toContainText('Beta Item 1')
+  await expect.poll(readDirty).toBe(false)
+
+  // Direct worker check: simulated mid-batch failure rolls back via abandonOperation and leaves canRedo === false.
+  const workerRollback = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const source = Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0)).buffer
+    const client = new MuPdfWorkerClient(`batch-rollback-${crypto.randomUUID()}`)
+    try {
+      await client.open(source)
+      let errorCode = ''
+      try {
+        await client.batchReplaceText([
+          {
+            kind: 'annotation',
+            annotation: {
+              id: crypto.randomUUID(),
+              type: 'text',
+              pageIndex: 0,
+              rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.1 },
+              text: 'Should be abandoned',
+              font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+              fontSize: 12,
+              underline: false,
+              color: '#000000',
+            },
+          },
+          {
+            kind: 'body',
+            pageIndex: 99,
+            redactionRect: { x: 0.1, y: 0.2, width: 0.4, height: 0.1 },
+            annotation: {
+              id: crypto.randomUUID(),
+              type: 'text',
+              pageIndex: 99,
+              rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.1 },
+              text: 'Out of range page',
+              font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+              fontSize: 12,
+              underline: false,
+              color: '#000000',
+            },
+          },
+        ])
+      } catch (err) {
+        errorCode = (err as { code?: string })?.code ?? String(err)
+      }
+      const after = await client.undo()
+      return {
+        errorCode,
+        annotationCount: after.annotations.length,
+        canUndo: after.canUndo,
+        canRedo: after.canRedo,
+        dirty: after.dirty,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: twoPageFixture,
+  })
+
+  expect(workerRollback.errorCode).toBe('invalid-page')
+  expect(workerRollback.annotationCount).toBe(0)
+  expect(workerRollback.canUndo).toBe(false)
+  expect(workerRollback.canRedo).toBe(false)
+  expect(workerRollback.dirty).toBe(false)
+  expect(pageErrors).toEqual([])
 })

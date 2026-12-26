@@ -98,6 +98,23 @@ export interface PdfAuxFontPayload {
   data?: ArrayBuffer
 }
 
+export type PdfBatchReplaceStep =
+  | {
+      kind: 'annotation'
+      annotation: PdfTextAnnotationRecord
+      fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
+    }
+  | {
+      kind: 'body'
+      pageIndex: number
+      redactionRect: PdfNormalizedRect
+      redactionRects?: PdfNormalizedRect[]
+      annotation: PdfTextAnnotationRecord
+      fontData?: ArrayBuffer
+      auxFonts?: PdfAuxFontPayload[]
+    }
+
 export interface PdfExtractTextOptions {
   startPage?: number
   endPage?: number
@@ -209,7 +226,13 @@ export type PdfWorkerRequest =
       rect: PdfNormalizedRect
     }
   | {
-      type: 'undo' | 'redo' | 'save' | 'close'
+      type: 'batchReplaceText'
+      requestId: string
+      documentId: string
+      steps: PdfBatchReplaceStep[]
+    }
+  | {
+      type: 'undo' | 'redo' | 'save' | 'markSaved' | 'close'
       requestId: string
       documentId: string
     }

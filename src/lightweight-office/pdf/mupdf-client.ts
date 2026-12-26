@@ -1,6 +1,7 @@
 import type {
   PdfAnnotationRecord,
   PdfAuxFontPayload,
+  PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
   PdfMutationResult,
@@ -621,6 +622,24 @@ export class MuPdfWorkerClient {
     )
   }
 
+  batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+    const seen = new Set<ArrayBuffer>()
+    const transfer: Transferable[] = []
+    const addBuffer = (buffer?: ArrayBuffer) => {
+      if (buffer && !seen.has(buffer)) {
+        seen.add(buffer)
+        transfer.push(buffer)
+      }
+    }
+    for (const step of steps) {
+      addBuffer(step.fontData)
+      if (step.auxFonts) {
+        for (const aux of step.auxFonts) addBuffer(aux.data)
+      }
+    }
+    return this.request({ type: 'batchReplaceText', steps }, transfer, true)
+  }
+
   upsertText(
     annotation: PdfTextAnnotationRecord,
     fontData?: ArrayBuffer,
@@ -668,6 +687,10 @@ export class MuPdfWorkerClient {
 
   save(): Promise<PdfSaveResult> {
     return this.request({ type: 'save' })
+  }
+
+  markSaved(): Promise<PdfMutationResult> {
+    return this.request({ type: 'markSaved' })
   }
 
   dispose(): void {

@@ -282,6 +282,8 @@ export function PdfViewer({
   const dragDetachRef = useRef<(() => void) | null>(null)
   const editStyleRef = useRef({ bold: false, italic: false, underline: false })
   const editModeRef = useRef(editMode)
+  const canUndoEditRef = useRef(canUndoEdit)
+  const canRedoEditRef = useRef(canRedoEdit)
   const currentToolRef = useRef(currentTool)
   const selectedAnnotIdRef = useRef<string | null>(null)
   const selectedPageImageRef = useRef<{ pageIndex: number; index: number; rect: PdfPageImage } | null>(null)
@@ -348,6 +350,8 @@ export function PdfViewer({
   currentPageRef.current = currentPage
   rotationRef.current = rotation
   editModeRef.current = editMode
+  canUndoEditRef.current = canUndoEdit
+  canRedoEditRef.current = canRedoEdit
   currentToolRef.current = currentTool
 
   const eligibleFontFaces = useMemo(
@@ -447,6 +451,8 @@ export function PdfViewer({
 
   const applyMutationResult = useCallback((result: PdfMutationResult) => {
     installAnnotations(result.annotations)
+    canUndoEditRef.current = result.canUndo
+    canRedoEditRef.current = result.canRedo
     setCanUndoEdit(result.canUndo)
     setCanRedoEdit(result.canRedo)
     setDirty(result.dirty)
@@ -535,7 +541,7 @@ export function PdfViewer({
     reconcile(result, type: PdfWorkerRequest['type']) {
       applyMutationResult(result)
       const client = clientRef.current
-      if (client && (type === 'replaceBodyText' || type === 'deletePageImage' || type === 'undo' || type === 'redo')) {
+      if (client && (type === 'replaceBodyText' || type === 'batchReplaceText' || type === 'deletePageImage' || type === 'undo' || type === 'redo')) {
         refreshPagesAfterHistory(client)
       }
     },
@@ -575,6 +581,8 @@ export function PdfViewer({
       setErrorCode(null)
       setCanAnnotate(false)
       setHasSignatures(false)
+      canUndoEditRef.current = false
+      canRedoEditRef.current = false
       setCanUndoEdit(false)
       setCanRedoEdit(false)
       setEditMode(false)
@@ -602,6 +610,8 @@ export function PdfViewer({
       installAnnotations(result.annotations)
       setCanAnnotate(result.canAnnotate)
       setHasSignatures(result.hasSignatures)
+      canUndoEditRef.current = result.canUndo
+      canRedoEditRef.current = result.canRedo
       setCanUndoEdit(result.canUndo)
       setCanRedoEdit(result.canRedo)
       const savedView = pendingReloadViewRef.current
@@ -1561,6 +1571,7 @@ export function PdfViewer({
   usePdfEditShortcuts({
     rootRef,
     enabled: () => editModeRef.current,
+    historyEnabled: () => editModeRef.current || canUndoEditRef.current || canRedoEditRef.current,
     hasSelection: () => Boolean(selectedAnnotIdRef.current || selectedPageImageRef.current),
     clearSelection: () => { setSelectedAnnotationId(null); selectPageImage(null); setCurrentTool(null) },
     removeSelectedAnnotation, toggleBold, toggleItalic, toggleUnderline, redoEdit, undoEdit,
@@ -1595,8 +1606,8 @@ export function PdfViewer({
   }, [filePath])
   const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
   const { saving, saveInlineText } = usePdfSave({
-    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
-    mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
+    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef,
+    mutationQueueRef, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
     preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
   })
 

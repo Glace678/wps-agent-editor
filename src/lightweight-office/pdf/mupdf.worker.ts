@@ -3,7 +3,7 @@ import { destroyObject } from './worker/handles'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
-import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -100,6 +100,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         encrypted: needsPassword || Boolean(encryption && encryption !== 'none'),
         authenticated: !needsPassword,
         journalEnabled: false,
+        savedJournalPosition: 0,
         fonts: new Map(),
         fontDescriptors: new Map(),
       }
@@ -216,6 +217,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       transfer: mutationTransfer(result),
     }
   }
+  if (request.type === 'batchReplaceText') {
+    withOperation(state, 'Replace PDF text', () => {
+      batchReplaceText(state, request.steps)
+    })
+    const result = mutationResult(state)
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
   if (request.type === 'createImage') {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
@@ -274,6 +285,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'save') {
     const result = saveDocument(state)
     return { result, transfer: [result.data] }
+  }
+  if (request.type === 'markSaved') {
+    if (state.journalEnabled) {
+      state.savedJournalPosition = state.document.getJournal().position
+    }
+    const result = mutationResult(state)
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
   }
 
   throw new PdfWorkerError('unsupported-request', 'Unsupported PDF worker request')
