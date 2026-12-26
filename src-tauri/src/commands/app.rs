@@ -775,21 +775,57 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
         .build()
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum NativeMenuRoute<'a> {
+    QuitApp,
+    CloseWindow,
+    Reload { force: bool },
+    ToggleFullscreen,
+    EmitMenuEvent(&'a str),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_native_menu_route(action: &str) -> NativeMenuRoute<'_> {
+    match action {
+        "quit-app" => NativeMenuRoute::QuitApp,
+        "close-window" => NativeMenuRoute::CloseWindow,
+        "reload" => NativeMenuRoute::Reload { force: false },
+        "toggle-fullscreen" => NativeMenuRoute::ToggleFullscreen,
+        other => NativeMenuRoute::EmitMenuEvent(other),
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
-    match action {
-        "quit-app" => {
+    match resolve_native_menu_route(action) {
+        NativeMenuRoute::QuitApp => {
             if let Some(state) = app.try_state::<AppState>() {
                 let _ = request_quit(app, &state);
             }
         }
-        "close-window" => {
-            let window = focused_window(app);
-            if let Some(window) = window {
+        NativeMenuRoute::CloseWindow => {
+            if let Some(window) = focused_window(app) {
                 let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
             }
         }
-        _ => {
+        NativeMenuRoute::Reload { force } => {
+            if let Some(window) = focused_window(app) {
+                let _ = window.emit_to(
+                    window.label(),
+                    RELOAD_REQUEST_EVENT,
+                    ReloadRequest { force },
+                );
+            }
+        }
+        NativeMenuRoute::ToggleFullscreen => {
+            if let Some(window) = focused_window(app) {
+                if let Ok(fullscreen) = window.is_fullscreen() {
+                    let _ = window.set_fullscreen(!fullscreen);
+                }
+            }
+        }
+        NativeMenuRoute::EmitMenuEvent(action) => {
             if let Some(window) = focused_window(app) {
                 let _ = window.emit_to(window.label(), &format!("menu:{action}"), ());
             }
@@ -940,5 +976,33 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn native_menu_routes_reload_and_toggle_fullscreen_without_menu_fallthrough() {
+        assert_eq!(
+            resolve_native_menu_route("reload"),
+            NativeMenuRoute::Reload { force: false }
+        );
+        assert_eq!(
+            resolve_native_menu_route("toggle-fullscreen"),
+            NativeMenuRoute::ToggleFullscreen
+        );
+        assert_eq!(
+            resolve_native_menu_route("quit-app"),
+            NativeMenuRoute::QuitApp
+        );
+        assert_eq!(
+            resolve_native_menu_route("close-window"),
+            NativeMenuRoute::CloseWindow
+        );
+        assert_eq!(
+            resolve_native_menu_route("save"),
+            NativeMenuRoute::EmitMenuEvent("save")
+        );
+        assert_eq!(
+            resolve_native_menu_route("open-terminal"),
+            NativeMenuRoute::EmitMenuEvent("open-terminal")
+        );
     }
 }

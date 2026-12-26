@@ -22,6 +22,7 @@ export const WEB_CANARY_STEPS = [
   'npm run test:agent-model-display',
   'npm run test:collaboration-transcript',
   'npm run test:document-zoom-wheel',
+  'npm run test:binary-doc-shortcuts',
   'npm run test:word-zoom-seamless',
   'npm run test:word-image-resize',
   'npm run test:word-table-borders',
