@@ -307,29 +307,33 @@ impl ConversationStore {
                 const MAX_RETRIES: usize = 2;
                 for _ in 0..=MAX_RETRIES {
                     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-                    let Ok(scanned) = scan_conversation_records(&store.root, &store.notices) else {
+                    let Ok(outcome) = scan_conversation_records_raw(&store.root) else {
                         return;
                     };
-                    if summaries_match(&store.summaries.read(), &scanned) {
+                    if outcome.corrupt.is_empty()
+                        && summaries_match(&store.summaries.read(), &outcome.summaries)
+                    {
                         return;
                     }
                     let _gate = store.write_gate.lock();
                     if store.write_epoch.load(Ordering::Acquire) != epoch_before {
                         continue;
                     }
-                    if summaries_match(&store.summaries.read(), &scanned) {
+                    quarantine_corrupt_records(&outcome.corrupt, &store.notices);
+                    if summaries_match(&store.summaries.read(), &outcome.summaries) {
                         return;
                     }
                     if atomic_write_json(
                         &store.index_path,
                         &ConversationIndexRef {
                             version: DATA_SCHEMA_VERSION,
-                            conversations: &scanned,
+                            conversations: &outcome.summaries,
                         },
                     )
                     .is_ok()
                     {
-                        let _old = std::mem::replace(&mut *store.summaries.write(), scanned);
+                        let _old =
+                            std::mem::replace(&mut *store.summaries.write(), outcome.summaries);
                     }
                     return;
                 }
@@ -469,32 +473,50 @@ impl ConversationStore {
         // save reading a stale summary snapshot.
         let _gate = self.write_gate.lock();
         let present = self.summaries.read().iter().any(|summary| summary.id == id);
-        if !present {
-            return Ok(false);
-        }
-        // Unlink the conversation file and its `.bak` backup before mutating
-        // in-memory summaries so a filesystem error leaves memory and disk
-        // consistent and deleted history is not retained on disk.
+
+        // Always attempt to unlink `{id}.json` and `{id}.json.bak` even when
+        // `id` is absent from `self.summaries` so orphaned or unindexed corrupt
+        // files can be cleaned up through `delete`.
         let path = self.record_path(id);
         let backup = path.with_file_name(format!("{id}.json.bak"));
+        let mut removed_any_file = false;
         for target in [&path, &backup] {
             match fs::remove_file(target) {
-                Ok(()) => {}
+                Ok(()) => removed_any_file = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    if removed_any_file {
+                        self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return Err(error.into());
+                }
             }
         }
+
+        if !present {
+            if !removed_any_file {
+                return Ok(false);
+            }
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            return Ok(true);
+        }
+
+        // The record files are already unlinked from disk; update in-memory
+        // summaries and advance `write_epoch` before propagating any index
+        // write error so memory never retains a ghost summary and background
+        // reconciliation detects the disk mutation.
         let mut candidate = self.summaries.read().clone();
         candidate.retain(|summary| summary.id != id);
-        atomic_write_json(
+        let write_result = atomic_write_json(
             &self.index_path,
             &ConversationIndexRef {
                 version: DATA_SCHEMA_VERSION,
                 conversations: &candidate,
             },
-        )?;
+        );
         let _old = std::mem::replace(&mut *self.summaries.write(), candidate);
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
+        write_result?;
         Ok(true)
     }
 
