@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -1052,6 +1052,7 @@ const app: AppApi = {
   close: () => appVoid(DESKTOP_COMMANDS.app.close),
   confirmClose: () => appVoid(DESKTOP_COMMANDS.app.closeConfirm),
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
+  ackQuit: () => appVoid(DESKTOP_COMMANDS.app.quitAck),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
   confirmReload: () => appVoid(DESKTOP_COMMANDS.app.reloadConfirm),

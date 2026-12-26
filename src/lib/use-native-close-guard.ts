@@ -53,6 +53,9 @@ export function useNativeCloseGuard(): void {
         beginFlow(() => desktopApi.app.confirmClose())
       }],
       [QUIT_REQUESTED_EVENT, () => {
+        void desktopApi.app.ackQuit().catch((error: unknown) => {
+          console.error('[close-guard] Failed to acknowledge quit request', error)
+        })
         beginFlow(
           () => desktopApi.app.confirmQuit(),
           () => desktopApi.app.cancelQuit(),

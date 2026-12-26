@@ -88,6 +88,7 @@ export const DESKTOP_COMMANDS = {
     close: 'app_window_close',
     closeConfirm: 'app_close_confirmed',
     quit: 'app_quit',
+    quitAck: 'app_quit_ack',
     quitConfirm: 'app_quit_confirmed',
     quitCancel: 'app_quit_cancelled',
     reloadConfirm: 'app_reload_confirmed',

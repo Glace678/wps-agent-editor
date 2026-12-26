@@ -317,6 +317,8 @@ export interface AppApi {
   quit: () => Promise<void>
   /** Dirty tabs resolved: allow this window to close (wps_10 A1). */
   confirmClose: () => Promise<void>
+  /** Acknowledge receipt of app:quit-requested before any save dialog opens. */
+  ackQuit: () => Promise<void>
   /** Dirty tabs resolved: ack the coordinated app quit (wps_10 A1). */
   confirmQuit: () => Promise<void>
   /** Cancel the coordinated app quit for every window (wps_10 A1). */

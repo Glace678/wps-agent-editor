@@ -209,6 +209,7 @@ pub fn run() {
             commands::app::app_window_close,
             commands::app::app_close_confirmed,
             commands::app::app_quit,
+            commands::app::app_quit_ack,
             commands::app::app_quit_confirmed,
             commands::app::app_quit_cancelled,
             commands::app::app_reload_confirmed,

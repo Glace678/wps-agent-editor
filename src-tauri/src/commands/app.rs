@@ -256,6 +256,18 @@ pub fn app_close_confirmed(
     Ok(success())
 }
 
+fn ensure_new_window_allowed(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+) -> AppResult<()> {
+    if guard.lock().is_quit_armed() {
+        return Err(AppError::new(
+            crate::error::codes::UNAVAILABLE,
+            "Cannot open a new window while the application is quitting",
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn app_window_new(
     app: tauri::AppHandle,
@@ -264,6 +276,7 @@ pub fn app_window_new(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    ensure_new_window_allowed(&state.window_guard)?;
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
         ensure_file_can_be_opened(std::path::Path::new(&path))?;
@@ -276,6 +289,10 @@ pub fn app_window_new(
             GrantSource::Startup,
         )?;
         state.enqueue_startup_file(&label, child_grant);
+        if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
+            state.revoke_window(&label);
+            return Err(error);
+        }
     }
     let result = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
         .title("Office Agentic")
@@ -394,6 +411,12 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
             handle.exit(0);
         }
     });
+    Ok(success())
+}
+
+#[tauri::command]
+pub fn app_quit_ack(window: WebviewWindow, state: State<'_, AppState>) -> AppResult<SuccessResult> {
+    state.window_guard.lock().ack_quit(window.label());
     Ok(success())
 }
 
@@ -907,6 +930,34 @@ mod tests {
             guard.lock().arm_quit(["main"]).is_some(),
             "quit guard must be disarmed after total emit failure"
         );
+    }
+
+    #[test]
+    fn new_window_is_blocked_while_quit_is_armed_and_allowed_after_cancel() {
+        let guard = Mutex::new(WindowGuard::default());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        let generation = guard
+            .lock()
+            .arm_quit(["main"])
+            .expect("single window arms quit");
+        let error = ensure_new_window_allowed(&guard)
+            .expect_err("new window must be rejected while quit is armed");
+        assert_eq!(error.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            error.message.contains("quitting"),
+            "unexpected error message: {}",
+            error.message
+        );
+
+        // Receipt ack disarms the dead-renderer timer but keeps the quit armed,
+        // so new window requests remain blocked until cancel or exit.
+        assert!(guard.lock().ack_quit("main"));
+        assert!(!guard.lock().quit_completely_unanswered(generation));
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        guard.lock().cancel_quit();
+        assert!(ensure_new_window_allowed(&guard).is_ok());
     }
 
     #[test]
