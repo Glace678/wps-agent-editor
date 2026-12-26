@@ -323,10 +323,67 @@ index ec3156b..5102246 100644
  	}
  	getFileExtension(fileName) {
 diff --git a/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs b/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
-index 939b56f..24af0bb 100644
+index 939b56f..6106ce6 100644
 --- a/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
 +++ b/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
-@@ -16644,7 +16644,7 @@ function resolveExistingTableEffectiveStyleId(explicitTableStyleId, translatedLi
+@@ -14440,14 +14440,9 @@ function decodeRunPropertiesFromMarks(marks = []) {
+ 					const ptValue = Number.parseFloat(String(attrs.letterSpacing));
+ 					if (!Number.isNaN(ptValue)) runProperties.letterSpacing = ptValue * 20;
+ 				}
+-				if (attrs.fontFamily != null) {
+-					const cleanValue = String(attrs.fontFamily).split(",")[0].trim();
+-					runProperties.fontFamily = {
+-						ascii: cleanValue,
+-						eastAsia: cleanValue,
+-						hAnsi: cleanValue,
+-						cs: cleanValue
+-					};
++				if (attrs.fontFamily != null || attrs.eastAsiaFontFamily != null || attrs.csFontFamily != null) {
++					const decodedFontFamily = decodeFontFamilyFromTextStyleAttrs(attrs, runProperties.fontFamily);
++					if (decodedFontFamily) runProperties.fontFamily = decodedFontFamily;
+ 				}
+ 				if (attrs.vertAlign != null) runProperties.vertAlign = attrs.vertAlign;
+ 				if (attrs.position != null) {
+@@ -14468,20 +14463,26 @@ const config$35 = {
+ 	attributes: []
+ };
+ const translator$4 = NodeTranslator.from(config$35);
+-const EAST_ASIAN_CHARACTER_REGEX = /[\u1100-\u11FF\u2E80-\u2EFF\u2F00-\u2FDF\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u31A0-\u31BF\u3400-\u4DBF\u4E00-\u9FFF\uA960-\uA97F\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
++const EAST_ASIAN_CHARACTER_REGEX = /[\u1100-\u11FF\u2E80-\u2EFF\u2F00-\u2FDF\u3000-\u303F\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u31A0-\u31BF\u3400-\u4DBF\u4E00-\u9FFF\uA960-\uA97F\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
+ var containsEastAsianCharacters = (text$2) => EAST_ASIAN_CHARACTER_REGEX.test(text$2);
++const COMPLEX_SCRIPT_CHARACTER_REGEX = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/u;
++var containsComplexScriptCharacters = (text$2) => COMPLEX_SCRIPT_CHARACTER_REGEX.test(text$2);
+ const resolveFontFamily$1 = (textStyleAttrs, text$2) => {
+-	if (!text$2) return textStyleAttrs;
+-	const eastAsiaFont = textStyleAttrs?.eastAsiaFontFamily;
+-	if (!(eastAsiaFont || textStyleAttrs?.csFontFamily)) return textStyleAttrs;
+-	const normalized = { ...textStyleAttrs };
+-	delete normalized.eastAsiaFontFamily;
+-	delete normalized.csFontFamily;
+-	if (!(typeof text$2 === "string" && containsEastAsianCharacters(text$2))) return normalized;
+-	return {
+-		...normalized,
+-		fontFamily: eastAsiaFont
+-	};
++	if (!textStyleAttrs || typeof textStyleAttrs !== "object") return textStyleAttrs;
++	const eastAsiaFont = textStyleAttrs.eastAsiaFontFamily;
++	const csFont = textStyleAttrs.csFontFamily;
++	if (!(eastAsiaFont || csFont)) return textStyleAttrs;
++	if (!textStyleAttrs.fontFamily && typeof text$2 === "string") {
++		if (eastAsiaFont && containsEastAsianCharacters(text$2)) return {
++			...textStyleAttrs,
++			fontFamily: eastAsiaFont
++		};
++		if (csFont && containsComplexScriptCharacters(text$2)) return {
++			...textStyleAttrs,
++			fontFamily: csFont
++		};
++	}
++	return { ...textStyleAttrs };
+ };
+ const cloneMark = (mark) => {
+ 	if (!mark || typeof mark !== "object") return mark;
+@@ -16644,7 +16645,7 @@ function resolveExistingTableEffectiveStyleId(explicitTableStyleId, translatedLi
  	};
  }
  function resolvePreferredNewTableStyleId(settingsDefaultTableStyleId, translatedLinkedStyles) {
@@ -335,7 +392,7 @@ index 939b56f..24af0bb 100644
  		styleId: settingsDefaultTableStyleId,
  		source: "settings-default"
  	};
-@@ -16681,13 +16681,6 @@ function resolveStyleDefinition(params, styleId) {
+@@ -16681,13 +16682,6 @@ function resolveStyleDefinition(params, styleId) {
  	const styles = params.translatedLinkedStyles?.styles;
  	const styleDef = styles?.[styleId];
  	if (!styles || !styleDef) return;
@@ -349,7 +406,367 @@ index 939b56f..24af0bb 100644
  	return {
  		styleId,
  		styleDef
-@@ -43218,7 +43211,7 @@ handlers$1.touchmove = (view) => {
+@@ -16867,20 +16861,231 @@ function resolveTableProperties(tableStyleId, translatedLinkedStyles) {
+ 		translatedNumbering: null
+ 	}, tableStyleId);
+ }
+-function resolveDocxFontFamily(attributes, docx, toCssFontFamily$1) {
+-	if (!attributes || typeof attributes !== "object") return null;
+-	const ascii = attributes["w:ascii"] ?? attributes["ascii"] ?? attributes["eastAsia"];
+-	let themeAscii = attributes["w:asciiTheme"] ?? attributes["asciiTheme"];
+-	if (!ascii && attributes.hint === "default" || !ascii && !themeAscii) themeAscii = "major";
+-	let resolved = ascii;
+-	if (docx && themeAscii) {
+-		const themeElements = docx["word/theme/theme1.xml"]?.elements;
+-		if (themeElements?.length) {
+-			const fontSchemeElements = ((((themeElements[0]?.elements)?.find((el) => el.name === "a:themeElements"))?.elements)?.find((el) => el.name === "a:fontScheme"))?.elements;
+-			const prefix = themeAscii.startsWith("minor") ? "minor" : "major";
+-			resolved = ((((fontSchemeElements?.find((el) => el.name === `a:${prefix}Font`))?.elements)?.find((el) => el.name === "a:latin"))?.attributes)?.typeface || resolved;
++const GENERIC_CSS_FONT_FAMILIES = new Set([
++	"serif",
++	"sans-serif",
++	"monospace",
++	"cursive",
++	"fantasy",
++	"system-ui",
++	"ui-serif",
++	"ui-sans-serif",
++	"ui-monospace",
++	"ui-rounded",
++	"emoji",
++	"math",
++	"fangsong"
++]);
++function pickNonEmptyFontValue(...values) {
++	for (const value of values) {
++		if (typeof value === "string") {
++			const trimmed = value.trim();
++			if (trimmed) return trimmed;
++		}
++	}
++	return null;
++}
++function cleanMarkFontFamilyName(value) {
++	if (value == null) return null;
++	const first = String(value).split(",")[0].trim().replace(/^['"]+|['"]+$/g, "").trim();
++	return first || null;
++}
++function decodeFontFamilyFromTextStyleAttrs(attrs, existingFontFamily) {
++	if (!attrs || typeof attrs !== "object") return existingFontFamily ?? null;
++	const primaryFont = cleanMarkFontFamilyName(attrs.fontFamily);
++	const eastAsiaFont = cleanMarkFontFamilyName(attrs.eastAsiaFontFamily);
++	const csFont = cleanMarkFontFamilyName(attrs.csFontFamily);
++	if (!primaryFont && !eastAsiaFont && !csFont) return existingFontFamily ?? null;
++	const rFonts = existingFontFamily && typeof existingFontFamily === "object" ? { ...existingFontFamily } : {};
++	if (primaryFont) {
++		rFonts.ascii = primaryFont;
++		rFonts.hAnsi = primaryFont;
++		if (!eastAsiaFont && !rFonts.eastAsia) rFonts.eastAsia = primaryFont;
++		if (!csFont && !rFonts.cs) rFonts.cs = primaryFont;
++	}
++	if (eastAsiaFont) rFonts.eastAsia = eastAsiaFont;
++	if (csFont) rFonts.cs = csFont;
++	return rFonts;
++}
++function splitCssFontStack(stack) {
++	if (typeof stack !== "string") return [];
++	const parts = [];
++	let current = "";
++	let quote = null;
++	for (let i = 0; i < stack.length; i++) {
++		const ch = stack[i];
++		if ((ch === "\"" || ch === "'") && stack[i - 1] !== "\\") {
++			if (quote === ch) quote = null;
++			else if (!quote) quote = ch;
++			current += ch;
++		} else if (ch === "," && !quote) {
++			const trimmed = current.trim();
++			if (trimmed) parts.push(trimmed);
++			current = "";
++		} else current += ch;
++	}
++	const tail = current.trim();
++	if (tail) parts.push(tail);
++	return parts;
++}
++function buildOrderedCssFontFamilyStack(families, docx, toCssFontFamily$1) {
++	if (!Array.isArray(families) || families.length === 0) return null;
++	const concretes = [];
++	const generics = [];
++	const seenConcrete = /* @__PURE__ */ new Set();
++	const seenGeneric = /* @__PURE__ */ new Set();
++	for (const entry of families) {
++		if (typeof entry !== "string") continue;
++		const trimmed = entry.trim();
++		if (!trimmed) continue;
++		const expanded = toCssFontFamily$1 ? toCssFontFamily$1(trimmed, docx ?? void 0) : trimmed;
++		for (const part of splitCssFontStack(expanded || trimmed)) {
++			const key = part.replace(/^['"]+|['"]+$/g, "").trim().toLowerCase();
++			if (!key) continue;
++			if (GENERIC_CSS_FONT_FAMILIES.has(key)) {
++				if (!seenGeneric.has(key)) {
++					seenGeneric.add(key);
++					generics.push(key);
++				}
++			} else if (!seenConcrete.has(key)) {
++				seenConcrete.add(key);
++				concretes.push(part);
++			}
++		}
++	}
++	const combined = [...concretes, ...generics];
++	return combined.length > 0 ? combined.join(", ") : null;
++}
++function resolveThemeScriptPreferences(docx) {
++	const eaOrder = ["Hans", "Hant", "Jpan", "Hang"];
++	const csOrder = ["Arab", "Hebr"];
++	const settingsElements = docx?.["word/settings.xml"]?.elements;
++	const settingsRoot = Array.isArray(settingsElements) ? settingsElements.find((el) => el?.name === "w:settings") ?? settingsElements[0] : null;
++	const themeFontLang = settingsRoot?.elements?.find((el) => el?.name === "w:themeFontLang")?.attributes;
++	if (themeFontLang) {
++		const eaLang = String(themeFontLang["w:eastAsia"] ?? themeFontLang["eastAsia"] ?? "").toLowerCase();
++		let preferredEa = null;
++		if (eaLang.startsWith("ja")) preferredEa = "Jpan";
++		else if (eaLang.startsWith("ko")) preferredEa = "Hang";
++		else if (eaLang.startsWith("zh-tw") || eaLang.startsWith("zh-hk") || eaLang.startsWith("zh-mo") || eaLang.includes("hant")) preferredEa = "Hant";
++		else if (eaLang.startsWith("zh")) preferredEa = "Hans";
++		if (preferredEa) {
++			const idx = eaOrder.indexOf(preferredEa);
++			if (idx > 0) {
++				eaOrder.splice(idx, 1);
++				eaOrder.unshift(preferredEa);
++			}
++		}
++		const bidiLang = String(themeFontLang["w:bidi"] ?? themeFontLang["bidi"] ?? "").toLowerCase();
++		if (bidiLang.startsWith("he") || bidiLang.startsWith("iw")) {
++			csOrder.splice(csOrder.indexOf("Hebr"), 1);
++			csOrder.unshift("Hebr");
++		}
++	}
++	return { eaOrder, csOrder };
++}
++function resolveThemeFontFamily(docx, themeRef, slot) {
++	if (!docx || !themeRef) return null;
++	const themeElements = docx["word/theme/theme1.xml"]?.elements;
++	if (!Array.isArray(themeElements) || !themeElements.length) return null;
++	const themeRoot = themeElements.find((el) => el?.name === "a:theme") ?? themeElements[0];
++	const fontSchemeElements = themeRoot?.elements?.find((el) => el?.name === "a:themeElements")?.elements?.find((el) => el?.name === "a:fontScheme")?.elements;
++	if (!Array.isArray(fontSchemeElements) || !fontSchemeElements.length) return null;
++	const refStr = String(themeRef);
++	const prefix = refStr.toLowerCase().startsWith("minor") ? "minor" : "major";
++	const fontGroup = fontSchemeElements.find((el) => el?.name === `a:${prefix}Font`)?.elements;
++	if (!Array.isArray(fontGroup) || !fontGroup.length) return null;
++	const effectiveSlot = slot || (/eastasia/i.test(refStr) ? "ea" : /bidi|cs/i.test(refStr) ? "cs" : "latin");
++	const readTypeface = (el) => pickNonEmptyFontValue(el?.attributes?.typeface);
++	if (effectiveSlot === "latin") return readTypeface(fontGroup.find((el) => el?.name === "a:latin"));
++	const { eaOrder, csOrder } = resolveThemeScriptPreferences(docx);
++	if (effectiveSlot === "ea") {
++		const directEa = readTypeface(fontGroup.find((el) => el?.name === "a:ea"));
++		if (directEa) return directEa;
++		for (const script of eaOrder) {
++			const scriptFont = readTypeface(fontGroup.find((el) => el?.name === "a:font" && el?.attributes?.script === script));
++			if (scriptFont) return scriptFont;
++		}
++		return null;
++	}
++	if (effectiveSlot === "cs") {
++		const directCs = readTypeface(fontGroup.find((el) => el?.name === "a:cs"));
++		if (directCs) return directCs;
++		for (const script of csOrder) {
++			const scriptFont = readTypeface(fontGroup.find((el) => el?.name === "a:font" && el?.attributes?.script === script));
++			if (scriptFont) return scriptFont;
+ 		}
++		return null;
++	}
++	return null;
++}
++function resolveDocxFontSlots(attributes, docx) {
++	if (!attributes) return {
++		latin: null,
++		eastAsia: null,
++		cs: null
++	};
++	if (typeof attributes === "string") {
++		const trimmed = attributes.trim();
++		return {
++			latin: trimmed || null,
++			eastAsia: null,
++			cs: null
++		};
+ 	}
++	if (typeof attributes !== "object") return {
++		latin: null,
++		eastAsia: null,
++		cs: null
++	};
++	const latinLiteral = pickNonEmptyFontValue(attributes["w:ascii"], attributes["ascii"], attributes["w:hAnsi"], attributes["hAnsi"]);
++	let latinTheme = pickNonEmptyFontValue(attributes["w:asciiTheme"], attributes["asciiTheme"], attributes["w:hAnsiTheme"], attributes["hAnsiTheme"]);
++	const eastAsiaLiteral = pickNonEmptyFontValue(attributes["w:eastAsia"], attributes["eastAsia"]);
++	const eastAsiaTheme = pickNonEmptyFontValue(attributes["w:eastAsiaTheme"], attributes["eastAsiaTheme"]);
++	const csLiteral = pickNonEmptyFontValue(attributes["w:cs"], attributes["cs"]);
++	const csTheme = pickNonEmptyFontValue(attributes["w:cstheme"], attributes["cstheme"], attributes["w:csTheme"], attributes["csTheme"]);
++	const hasAnyExplicitFont = Boolean(latinLiteral || latinTheme || eastAsiaLiteral || eastAsiaTheme || csLiteral || csTheme);
++	const hint = attributes["w:hint"] ?? attributes["hint"];
++	if (!hasAnyExplicitFont || !latinLiteral && !latinTheme && hint === "default") latinTheme = "major";
++	const latin = (docx && latinTheme ? resolveThemeFontFamily(docx, latinTheme, "latin") : null) || latinLiteral || null;
++	const eastAsia = (docx && eastAsiaTheme ? resolveThemeFontFamily(docx, eastAsiaTheme, "ea") : null) || eastAsiaLiteral || null;
++	const cs = (docx && csTheme ? resolveThemeFontFamily(docx, csTheme, "cs") : null) || csLiteral || null;
++	return {
++		latin,
++		eastAsia,
++		cs
++	};
++}
++function resolveDocxFontFamilyStack(attributes, docx, runProps, runText, toCssFontFamily$1) {
++	const slots = resolveDocxFontSlots(attributes, docx);
++	if (!slots.latin && !slots.eastAsia && !slots.cs) return null;
++	const hint = typeof attributes === "object" && attributes !== null ? attributes["w:hint"] ?? attributes["hint"] : void 0;
++	const hasText = typeof runText === "string" && runText.length > 0;
++	const hasEa = hasText && containsEastAsianCharacters(runText);
++	const hasCs = hasText && containsComplexScriptCharacters(runText);
++	const hasLatin = hasText && /[A-Za-z\u00C0-\u024F]/.test(runText);
++	let ordered;
++	if ((runProps?.rtl === true || runProps?.cs === true || hasCs && !hasLatin && !hasEa) && slots.cs) ordered = [
++		slots.cs,
++		slots.latin,
++		slots.eastAsia
++	];
++	else if ((hint === "eastAsia" || hasEa && !hasLatin && !hasCs) && slots.eastAsia) ordered = [
++		slots.eastAsia,
++		slots.latin,
++		slots.cs
++	];
++	else ordered = [
++		slots.latin,
++		slots.eastAsia,
++		slots.cs
++	];
++	return buildOrderedCssFontFamilyStack(ordered, docx, toCssFontFamily$1);
++}
++function resolveDocxFontFamily(attributes, docx, toCssFontFamily$1) {
++	if (!attributes || typeof attributes !== "object") return null;
++	const slots = resolveDocxFontSlots(attributes, docx);
++	const resolved = slots.latin || slots.eastAsia || slots.cs;
+ 	if (!resolved) return null;
+ 	if (toCssFontFamily$1) return toCssFontFamily$1(resolved, docx ?? void 0);
+ 	return resolved;
+@@ -17059,22 +17264,23 @@ function encodeMarksFromRPr(runProperties, docx) {
+ 			case "letterSpacing":
+ 				textStyleAttrs[key] = `${require_constants$1.twipsToPt(value)}pt`;
+ 				break;
+-			case "fontFamily":
+-				const fontFamily = resolveDocxFontFamily(value, docx, getToCssFontFamily());
++			case "fontFamily": {
++				const toCss = getToCssFontFamily();
++				const slots = typeof value === "object" && value !== null ? resolveDocxFontSlots(value, docx) : null;
++				const fontFamily = resolveDocxFontFamily(value, docx, toCss);
+ 				textStyleAttrs[key] = fontFamily;
+-				if (typeof value === "object" && value !== null) {
+-					const eastAsiaFamily = value["eastAsia"];
+-					if (eastAsiaFamily) {
+-						const eastAsiaCss = getFontFamilyValue$1({ "w:ascii": eastAsiaFamily }, docx);
+-						if (!fontFamily || eastAsiaCss !== textStyleAttrs.fontFamily) textStyleAttrs.eastAsiaFontFamily = eastAsiaCss;
++				if (slots) {
++					if (slots.eastAsia) {
++						const eastAsiaCss = toCss ? toCss(slots.eastAsia, docx ?? void 0) : getFontFamilyValue$1({ "w:ascii": slots.eastAsia }, docx);
++						if (eastAsiaCss && (!fontFamily || eastAsiaCss !== textStyleAttrs.fontFamily)) textStyleAttrs.eastAsiaFontFamily = eastAsiaCss;
+ 					}
+-					const csFamily = value["cs"];
+-					if (csFamily) {
+-						const csCss = getFontFamilyValue$1({ "w:ascii": csFamily }, docx);
+-						if (!fontFamily || csCss !== textStyleAttrs.fontFamily) textStyleAttrs.csFontFamily = csCss;
++					if (slots.cs) {
++						const csCss = toCss ? toCss(slots.cs, docx ?? void 0) : getFontFamilyValue$1({ "w:ascii": slots.cs }, docx);
++						if (csCss && (!fontFamily || csCss !== textStyleAttrs.fontFamily)) textStyleAttrs.csFontFamily = csCss;
+ 					}
+ 				}
+ 				break;
++			}
+ 			case "highlight":
+ 				const color = getHighLightValue$1(value);
+ 				if (color) {
+@@ -17274,13 +17480,14 @@ function encodeCSSFromRPr(runProperties, docx) {
+ 			}
+ 			case "fontFamily": {
+ 				if (!value) break;
+-				const fontFamily = resolveDocxFontFamily(value, docx, getToCssFontFamily());
+-				if (fontFamily) css["font-family"] = fontFamily;
+-				const eastAsiaFamily = typeof value === "object" && value !== null ? value["eastAsia"] : void 0;
+-				if (eastAsiaFamily) {
+-					const eastAsiaCss = getFontFamilyValue$1({ "w:ascii": eastAsiaFamily }, docx);
+-					if (eastAsiaCss && (!fontFamily || eastAsiaCss !== fontFamily)) css["font-family"] = css["font-family"] || eastAsiaCss;
+-				}
++				const toCss = getToCssFontFamily();
++				const slots = resolveDocxFontSlots(value, docx);
++				const fontStack = buildOrderedCssFontFamilyStack([
++					slots.latin,
++					slots.eastAsia,
++					slots.cs
++				], docx, toCss);
++				if (fontStack) css["font-family"] = fontStack;
+ 				break;
+ 			}
+ 			case "highlight": {
+@@ -17391,25 +17598,8 @@ function decodeRPrFromMarks(marks) {
+ 							break;
+ 						}
+ 						case "fontFamily":
+-							if (value != null) {
+-								const cleanValue = value.split(",")[0].trim();
+-								const result = {};
+-								[
+-									"ascii",
+-									"eastAsia",
+-									"hAnsi",
+-									"cs"
+-								].forEach((attr$1) => {
+-									result[attr$1] = cleanValue;
+-								});
+-								runProperties.fontFamily = result;
+-							}
+-							break;
+ 						case "eastAsiaFontFamily":
+-							if (value != null && runProperties.fontFamily) runProperties.fontFamily.eastAsia = value.split(",")[0].trim();
+-							break;
+ 						case "csFontFamily":
+-							if (value != null && runProperties.fontFamily) runProperties.fontFamily.cs = value.split(",")[0].trim();
+ 							break;
+ 						case "vertAlign":
+ 							if (value != null) runProperties.vertAlign = value;
+@@ -17425,27 +17615,17 @@ function decodeRPrFromMarks(marks) {
+ 							break;
+ 					}
+ 				});
++				if (mark.attrs.fontFamily != null || mark.attrs.eastAsiaFontFamily != null || mark.attrs.csFontFamily != null) {
++					const decodedFontFamily = decodeFontFamilyFromTextStyleAttrs(mark.attrs, runProperties.fontFamily);
++					if (decodedFontFamily) runProperties.fontFamily = decodedFontFamily;
++				}
+ 				break;
+ 		}
+ 	});
+ 	return runProperties;
+ }
+ function getFontFamilyValue$1(attributes, docx) {
+-	const ascii = attributes["w:ascii"] ?? attributes["ascii"];
+-	const themeAscii = attributes["w:asciiTheme"] ?? attributes["asciiTheme"];
+-	let resolved = ascii;
+-	if (docx && themeAscii) {
+-		const theme = docx["word/theme/theme1.xml"];
+-		if (theme?.elements?.length) {
+-			const { elements: topElements } = theme;
+-			const { elements } = topElements[0] || {};
+-			const fontScheme = (elements?.find((el) => el.name === "a:themeElements"))?.elements?.find((el) => el.name === "a:fontScheme");
+-			const prefix = themeAscii.startsWith("minor") ? "minor" : "major";
+-			resolved = ((fontScheme?.elements?.find((el) => el.name === `a:${prefix}Font`))?.elements?.find((el) => el.name === "a:latin"))?.attributes?.typeface || resolved;
+-		}
+-	}
+-	if (!resolved) return null;
+-	return SuperConverter.toCssFontFamily(resolved, docx);
++	return resolveDocxFontFamily(attributes, docx, SuperConverter.toCssFontFamily);
+ }
+ function getHighLightValue$1(attributes) {
+ 	const fill = normalizeHighlightHex(attributes?.["w:fill"]);
+@@ -43218,7 +43398,7 @@ handlers$1.touchmove = (view) => {
  };
  handlers$1.contextmenu = (view) => forceDOMFlush(view);
  function inOrNearComposition(view, event) {
@@ -358,7 +775,7 @@ index 939b56f..24af0bb 100644
  	if (safari && Math.abs(event.timeStamp - view.input.compositionEndedAt) < 500) {
  		view.input.compositionEndedAt = -2e8;
  		return true;
-@@ -46778,6 +46771,13 @@ const collectChangedRangesThroughTransactions = (transactions, docSize, options
+@@ -46778,6 +46958,13 @@ const collectChangedRangesThroughTransactions = (transactions, docSize, options
  	}
  	transactions.forEach((tr, index) => {
  		if (!tr.docChanged) return;
@@ -372,7 +789,16 @@ index 939b56f..24af0bb 100644
  		const perTransactionRanges = [];
  		tr.steps.forEach((step) => {
  			if (typeof step.from !== "number" || typeof step.to !== "number") return;
-@@ -46851,12 +46851,13 @@ var COMPANION_INLINE_KEYS = {
+@@ -46842,7 +47029,7 @@ function marksMatchExistingFontFamily(markFromMarks, existingFontFamily, encode$
+ 	if (!markFromMarks?.attrs) return false;
+ 	const markFromExisting = encode$82({ fontFamily: existingFontFamily }, docx)?.[0];
+ 	if (!markFromExisting?.attrs) return false;
+-	return markFromMarks.attrs.fontFamily === markFromExisting.attrs.fontFamily;
++	return markFromMarks.attrs.fontFamily === markFromExisting.attrs.fontFamily && (markFromMarks.attrs.eastAsiaFontFamily ?? null) === (markFromExisting.attrs.eastAsiaFontFamily ?? null) && (markFromMarks.attrs.csFontFamily ?? null) === (markFromExisting.attrs.csFontFamily ?? null);
+ }
+ var RUN_PROPERTY_PRESERVE_META_KEY = "sdPreserveRunPropertiesKeys";
+ var COMPANION_INLINE_KEYS = {
+@@ -46851,12 +47038,13 @@ var COMPANION_INLINE_KEYS = {
  	italicCs: "italic"
  };
  const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransaction(transactions, _oldState, newState) {
@@ -388,7 +814,7 @@ index 939b56f..24af0bb 100644
  		t.steps.forEach((step) => {
  			const jsonStep = step.toJSON?.();
  			if (jsonStep?.stepType !== "removeMark" || !jsonStep.mark?.type) return;
-@@ -46868,7 +46869,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
+@@ -46868,7 +47056,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
  	});
  	const preservedDerivedKeys = /* @__PURE__ */ new Set();
  	const preferExistingKeys = /* @__PURE__ */ new Set();
@@ -397,7 +823,7 @@ index 939b56f..24af0bb 100644
  		const entries = transaction.getMeta(RUN_PROPERTY_PRESERVE_META_KEY);
  		if (!Array.isArray(entries)) return;
  		entries.forEach((entry) => {
-@@ -46879,7 +46880,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
+@@ -46879,7 +47067,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
  			}
  		});
  	});
@@ -406,7 +832,7 @@ index 939b56f..24af0bb 100644
  	const runPositions = /* @__PURE__ */ new Set();
  	changedRanges.forEach(({ from, to }) => {
  		newState.doc.nodesBetween(from, to, (node, pos) => {
-@@ -48139,18 +48140,19 @@ function histTransaction(history$1, state, redo$1) {
+@@ -48139,18 +48327,19 @@ function histTransaction(history$1, state, redo$1) {
  		historyState: newHist
  	});
  }
@@ -432,7 +858,7 @@ index 939b56f..24af0bb 100644
  }
  function closeHistory(tr) {
  	return tr.setMeta(closeHistoryKey, true);
-@@ -75168,6 +75170,15 @@ function extractVerticalAlign(elements) {
+@@ -75168,6 +75357,15 @@ function extractVerticalAlign(elements) {
  	const val = vAlign.attributes["w:val"];
  	if (val === "top" || val === "center" || val === "bottom" || val === "both") return val;
  }
@@ -448,7 +874,7 @@ index 939b56f..24af0bb 100644
  function extractSectionData(para) {
  	const attrs = para.attrs ?? {};
  	let { headerPx, footerPx } = extractNormalizedMargins(attrs);
-@@ -75190,6 +75201,7 @@ function extractSectionData(para) {
+@@ -75190,6 +75388,7 @@ function extractSectionData(para) {
  	const numbering = extractPageNumbering(sectPrElements);
  	const columnsPx = extractColumns(sectPrElements);
  	const vAlign = extractVerticalAlign(sectPrElements);
@@ -456,7 +882,7 @@ index 939b56f..24af0bb 100644
  	return {
  		headerPx,
  		footerPx,
-@@ -75206,7 +75218,8 @@ function extractSectionData(para) {
+@@ -75206,7 +75405,8 @@ function extractSectionData(para) {
  		headerRefs,
  		footerRefs,
  		numbering,
@@ -466,7 +892,7 @@ index 939b56f..24af0bb 100644
  	};
  }
  function isSectPrElement$1(value) {
-@@ -75250,6 +75263,17 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
+@@ -75250,6 +75450,17 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
  		...section.vAlign && { vAlign: section.vAlign }
  	};
  }
@@ -484,7 +910,7 @@ index 939b56f..24af0bb 100644
  function shouldRequirePageBoundary(current, next) {
  	if (!next) return false;
  	if (current.orientation && next.orientation && current.orientation !== next.orientation) return true;
-@@ -75269,8 +75293,9 @@ function maybeEmitNextSectionBreakForNode(args) {
+@@ -75269,8 +75480,9 @@ function maybeEmitNextSectionBreakForNode(args) {
  	if (!nextSection) return;
  	if (sectionState.currentNodeIndex !== nextSection.startNodeIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -495,7 +921,7 @@ index 939b56f..24af0bb 100644
  }
  function emitPendingSectionBreakForParagraph(args) {
  	const { sectionState, nextBlockId, blocks, recordBlockKind } = args;
-@@ -75278,10 +75303,11 @@ function emitPendingSectionBreakForParagraph(args) {
+@@ -75278,10 +75490,11 @@ function emitPendingSectionBreakForParagraph(args) {
  	const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  	if (!nextSection || sectionState.currentParagraphIndex !== nextSection.startParagraphIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -508,7 +934,7 @@ index 939b56f..24af0bb 100644
  }
  var DEFAULT_HEADER_FOOTER_MARGIN_PX = 0;
  function shouldIgnoreSectionBreak(paragraph, index, total, hasBodySectPr) {
-@@ -75370,7 +75396,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75370,7 +75583,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  			headerRefs: sectionData.headerRefs,
  			footerRefs: sectionData.footerRefs,
  			numbering: sectionData.numbering,
@@ -518,7 +944,7 @@ index 939b56f..24af0bb 100644
  		};
  		ranges.push(range);
  		currentStart = item.index + 1;
-@@ -75428,7 +75455,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75428,7 +75642,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		headerRefs: bodySectionData.headerRefs,
  		footerRefs: bodySectionData.footerRefs,
  		numbering: bodySectionData.numbering,
@@ -528,7 +954,7 @@ index 939b56f..24af0bb 100644
  	};
  }
  function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex, nodeBounds) {
-@@ -75449,7 +75477,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
+@@ -75449,7 +75664,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
  		typeIsExplicit: false,
  		titlePg: false,
  		headerRefs: void 0,
@@ -538,7 +964,7 @@ index 939b56f..24af0bb 100644
  	};
  }
  function analyzeSectionRanges(doc$2, bodySectPr) {
-@@ -76821,8 +76850,8 @@ const normalizeAlignment = (value, isRtl = false) => {
+@@ -76821,8 +77037,8 @@ const normalizeAlignment = (value, isRtl = false) => {
  		default: return;
  	}
  };
@@ -549,7 +975,7 @@ index 939b56f..24af0bb 100644
  	const spacing = {};
  	let before = pickNumber(value.before);
  	let after = pickNumber(value.after);
-@@ -76831,14 +76860,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
+@@ -76831,14 +77047,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
  	const beforeAutospacing = value.beforeAutospacing;
  	const afterAutospacing = value.afterAutospacing;
  	const { value: line, unit: lineUnit } = normalizeLineValue(lineRaw, lineRule);
@@ -571,7 +997,7 @@ index 939b56f..24af0bb 100644
  	if (lineRule != null) spacing.lineRule = lineRule;
  	if (beforeAutospacing != null) spacing.beforeAutospacing = beforeAutospacing;
  	if (afterAutospacing != null) spacing.afterAutospacing = afterAutospacing;
-@@ -77259,7 +77293,7 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77259,7 +77480,7 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  	const directionContext = resolveParagraphDirection(resolvedParagraphProperties, sectionContext);
  	const normalizedDirection = directionContext.inlineDirection;
  	const isRtl = normalizedDirection === "rtl";
@@ -580,7 +1006,51 @@ index 939b56f..24af0bb 100644
  	const normalizedIndentBase = normalizeIndentTwipsToPx(resolveLogicalIndentToPhysical(resolvedParagraphProperties.indent, normalizedDirection));
  	const normalizedIndent = isRtl && normalizedIndentBase ? mirrorIndentForRtl(normalizedIndentBase) : normalizedIndentBase;
  	const normalizedTabStops = normalizeOoxmlTabs(resolvedParagraphProperties.tabStops);
-@@ -78536,7 +78570,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
+@@ -77315,10 +77536,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+ 		resolvedParagraphProperties
+ 	};
+ };
+-const computeRunAttrs = (runProps, converterContext, defaultFontSizePx = 12, defaultFontFamily = "Times New Roman") => {
++const computeRunAttrs = (runProps, converterContext, defaultFontSizePx = 12, defaultFontFamily = "Times New Roman", runText) => {
+ 	let fontFamily;
+-	if (converterContext) fontFamily = resolveDocxFontFamily(runProps.fontFamily, converterContext.docx) || defaultFontFamily;
+-	else fontFamily = runProps.fontFamily?.ascii || runProps.fontFamily?.hAnsi || runProps.fontFamily?.eastAsia || defaultFontFamily;
++	if (runProps.fontFamily) fontFamily = resolveDocxFontFamilyStack(runProps.fontFamily, converterContext?.docx, runProps, runText, SuperConverter.toCssFontFamily) || defaultFontFamily;
++	else fontFamily = defaultFontFamily;
+ 	const vertAlign = runProps.vertAlign;
+ 	const baselineShift = normalizeBaselineShift(runProps.position != null && Number.isFinite(runProps.position) ? runProps.position / 2 : void 0);
+ 	const fontSize = scaleFontSizeForVerticalText(runProps.fontSize ? ptToPx(runProps.fontSize / 2) : defaultFontSizePx, {
+@@ -77812,9 +78033,17 @@ var normalizeLengthPx = (value) => {
+ const applyTextStyleMark = (run$1, attrs, themeColors) => {
+ 	const resolvedColor = resolveColorFromAttributes(attrs, themeColors);
+ 	if (resolvedColor) run$1.color = resolvedColor;
+-	if (typeof attrs.fontFamily === "string" && attrs.fontFamily.trim()) {
+-		const sanitized = sanitizeFontFamily(attrs.fontFamily);
+-		if (sanitized) run$1.fontFamily = sanitized;
++	const primaryFont = typeof attrs.fontFamily === "string" && attrs.fontFamily.trim() ? sanitizeFontFamily(attrs.fontFamily) : void 0;
++	const eastAsiaFont = typeof attrs.eastAsiaFontFamily === "string" && attrs.eastAsiaFontFamily.trim() ? sanitizeFontFamily(attrs.eastAsiaFontFamily) : void 0;
++	const csFont = typeof attrs.csFontFamily === "string" && attrs.csFontFamily.trim() ? sanitizeFontFamily(attrs.csFontFamily) : void 0;
++	if (primaryFont || eastAsiaFont || csFont) {
++		const runText = typeof run$1.text === "string" ? run$1.text : "";
++		const hasEa = runText.length > 0 && containsEastAsianCharacters(runText);
++		const hasCs = runText.length > 0 && containsComplexScriptCharacters(runText);
++		const hasLatin = runText.length > 0 && /[A-Za-z\u00C0-\u024F]/.test(runText);
++		const ordered = hasCs && !hasLatin && !hasEa && csFont ? [csFont, primaryFont, eastAsiaFont] : hasEa && !hasLatin && !hasCs && eastAsiaFont ? [eastAsiaFont, primaryFont, csFont] : [primaryFont, eastAsiaFont, csFont];
++		const stacked = buildOrderedCssFontFamilyStack(ordered);
++		if (stacked) run$1.fontFamily = stacked;
+ 	}
+ 	const fontSizePx = normalizeLengthPx(attrs.fontSize);
+ 	if (fontSizePx !== void 0 && fontSizePx >= 1 && fontSizePx <= 1e3) run$1.fontSize = fontSizePx;
+@@ -77966,7 +78195,7 @@ var buildScriptContext = (runProperties) => {
+ };
+ const applyInlineRunProperties = (run$1, runProperties, converterContext, inlineRunProperties) => {
+ 	if (!runProperties) return run$1;
+-	const runAttrs = computeRunAttrs(runProperties, converterContext);
++	const runAttrs = computeRunAttrs(runProperties, converterContext, void 0, void 0, run$1?.text);
+ 	const merged = { ...run$1 };
+ 	for (const key of Object.keys(runAttrs)) if (runAttrs[key] !== void 0) merged[key] = runAttrs[key];
+ 	if (inlineRunProperties) {
+@@ -78536,7 +78765,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
  				sectionState: context.sectionState,
  				nextBlockId: context.nextBlockId,
  				blocks,
@@ -590,7 +1060,7 @@ index 939b56f..24af0bb 100644
  			});
  			const paragraphBlocks = paragraphConverter({
  				para: child,
-@@ -78617,10 +78652,11 @@ function handleParagraphContainerNode(node, context) {
+@@ -78617,10 +78847,11 @@ function handleParagraphContainerNode(node, context) {
  			const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  			if (nextSection && sectionState.currentParagraphIndex === nextSection.startParagraphIndex) {
  				const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -603,7 +1073,7 @@ index 939b56f..24af0bb 100644
  			}
  		}
  		paragraphToFlowBlocks$1({
-@@ -79030,7 +79066,8 @@ function handleDocumentPartObjectNode(node, context) {
+@@ -79030,7 +79261,8 @@ function handleDocumentPartObjectNode(node, context) {
  				sectionState,
  				nextBlockId,
  				blocks,
@@ -613,7 +1083,7 @@ index 939b56f..24af0bb 100644
  			});
  			const childBlocks = paragraphToFlowBlocks$1({
  				para: child,
-@@ -81597,6 +81634,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
+@@ -81597,6 +81829,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
  	updateGhostListMarkerOffsets(node, paragraphBlocks, context);
  	applyGhostListMarkerOffsets(node, paragraphBlocks, context);
  };
@@ -625,7 +1095,7 @@ index 939b56f..24af0bb 100644
  function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, trackedChangesConfig, bookmarks, hyperlinkConfig = DEFAULT_HYPERLINK_CONFIG, themeColors, converters: converters$1, converterContext, enableComments = true, stableBlockId, previousParagraphFont }) {
  	const baseBlockId = stableBlockId ?? nextBlockId("paragraph");
  	let inlineBlockCounter = 0;
-@@ -81634,7 +81676,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81634,7 +81871,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const emptyRun = {
  			text: "",
  			fontFamily: defaultFont,
@@ -634,7 +1104,7 @@ index 939b56f..24af0bb 100644
  		};
  		if (paragraphMarkTrackedChange) emptyRun.trackedChange = paragraphMarkTrackedChange;
  		if (paraPos) {
-@@ -81932,10 +81974,11 @@ function handleParagraphNode(node, context) {
+@@ -81932,10 +82169,11 @@ function handleParagraphNode(node, context) {
  		const nextSection = sectionRanges[currentSectionIndex + 1];
  		if (nextSection && currentParagraphIndex === nextSection.startParagraphIndex) {
  			const currentSection = sectionRanges[currentSectionIndex];
@@ -647,7 +1117,7 @@ index 939b56f..24af0bb 100644
  			converterContext.sectionDirection = resolveSectionDirectionFromSectPr$1(nextSection.sectPr);
  		}
  	}
-@@ -82129,6 +82172,7 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82129,6 +82367,7 @@ function toFlowBlocks(pmDoc, options) {
  	const firstSectPr = sectionRanges[0]?.sectPr ?? bodySectionProps;
  	converterContext.sectionDirection = converterContext.sectionDirection ?? resolveSectionDirectionFromSectPr(firstSectPr);
  	converterContext.sectionDirectionContext = resolveSectionDirection(firstSectPr);
@@ -655,7 +1125,7 @@ index 939b56f..24af0bb 100644
  	publishSectionMetadata(sectionRanges, options);
  	if (sectionRanges.length > 0 && sectionRanges[0]) {
  		const sectionBreak = createSectionBreakBlock(sectionRanges[0], nextBlockId, { isFirstSection: true });
-@@ -82168,7 +82212,8 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82168,7 +82407,8 @@ function toFlowBlocks(pmDoc, options) {
  			pushBlock: (block) => {
  				blocks.push(block);
  				recordBlockKind(block.kind);
@@ -665,7 +1135,7 @@ index 939b56f..24af0bb 100644
  		});
  		const handler$1 = nodeHandlers[node.type];
  		if (handler$1) handler$1(node, handlerContext);
-@@ -82189,6 +82234,21 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82189,6 +82429,21 @@ function toFlowBlocks(pmDoc, options) {
  		bookmarks: bookmarks.size
  	});
  	const mergedBlocks = mergeFusedParagraphs(mergeDropCapParagraphs(hydrateImageBlocks(blocks, options?.mediaFiles)));
@@ -688,10 +1158,67 @@ index 939b56f..24af0bb 100644
  	resolveSequenceFieldTokens(mergedBlocks);
  	flowBlockCache?.commit();
 diff --git a/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js b/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
-index 98d47d9..729123b 100644
+index 98d47d9..9408d44 100644
 --- a/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
 +++ b/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
-@@ -16395,7 +16395,7 @@ function resolveExistingTableEffectiveStyleId(explicitTableStyleId, translatedLi
+@@ -14395,14 +14395,9 @@ function decodeRunPropertiesFromMarks(marks = []) {
+ 					const ptValue = Number.parseFloat(String(attrs.letterSpacing));
+ 					if (!Number.isNaN(ptValue)) runProperties.letterSpacing = ptValue * 20;
+ 				}
+-				if (attrs.fontFamily != null) {
+-					const cleanValue = String(attrs.fontFamily).split(",")[0].trim();
+-					runProperties.fontFamily = {
+-						ascii: cleanValue,
+-						eastAsia: cleanValue,
+-						hAnsi: cleanValue,
+-						cs: cleanValue
+-					};
++				if (attrs.fontFamily != null || attrs.eastAsiaFontFamily != null || attrs.csFontFamily != null) {
++					const decodedFontFamily = decodeFontFamilyFromTextStyleAttrs(attrs, runProperties.fontFamily);
++					if (decodedFontFamily) runProperties.fontFamily = decodedFontFamily;
+ 				}
+ 				if (attrs.vertAlign != null) runProperties.vertAlign = attrs.vertAlign;
+ 				if (attrs.position != null) {
+@@ -14423,20 +14418,26 @@ const config$35 = {
+ 	attributes: []
+ };
+ const translator$4 = NodeTranslator.from(config$35);
+-const EAST_ASIAN_CHARACTER_REGEX = /[\u1100-\u11FF\u2E80-\u2EFF\u2F00-\u2FDF\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u31A0-\u31BF\u3400-\u4DBF\u4E00-\u9FFF\uA960-\uA97F\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
++const EAST_ASIAN_CHARACTER_REGEX = /[\u1100-\u11FF\u2E80-\u2EFF\u2F00-\u2FDF\u3000-\u303F\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u31A0-\u31BF\u3400-\u4DBF\u4E00-\u9FFF\uA960-\uA97F\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
+ var containsEastAsianCharacters = (text$2) => EAST_ASIAN_CHARACTER_REGEX.test(text$2);
++const COMPLEX_SCRIPT_CHARACTER_REGEX = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/u;
++var containsComplexScriptCharacters = (text$2) => COMPLEX_SCRIPT_CHARACTER_REGEX.test(text$2);
+ const resolveFontFamily$1 = (textStyleAttrs, text$2) => {
+-	if (!text$2) return textStyleAttrs;
+-	const eastAsiaFont = textStyleAttrs?.eastAsiaFontFamily;
+-	if (!(eastAsiaFont || textStyleAttrs?.csFontFamily)) return textStyleAttrs;
+-	const normalized = { ...textStyleAttrs };
+-	delete normalized.eastAsiaFontFamily;
+-	delete normalized.csFontFamily;
+-	if (!(typeof text$2 === "string" && containsEastAsianCharacters(text$2))) return normalized;
+-	return {
+-		...normalized,
+-		fontFamily: eastAsiaFont
+-	};
++	if (!textStyleAttrs || typeof textStyleAttrs !== "object") return textStyleAttrs;
++	const eastAsiaFont = textStyleAttrs.eastAsiaFontFamily;
++	const csFont = textStyleAttrs.csFontFamily;
++	if (!(eastAsiaFont || csFont)) return textStyleAttrs;
++	if (!textStyleAttrs.fontFamily && typeof text$2 === "string") {
++		if (eastAsiaFont && containsEastAsianCharacters(text$2)) return {
++			...textStyleAttrs,
++			fontFamily: eastAsiaFont
++		};
++		if (csFont && containsComplexScriptCharacters(text$2)) return {
++			...textStyleAttrs,
++			fontFamily: csFont
++		};
++	}
++	return { ...textStyleAttrs };
+ };
+ const cloneMark = (mark) => {
+ 	if (!mark || typeof mark !== "object") return mark;
+@@ -16395,7 +16396,7 @@ function resolveExistingTableEffectiveStyleId(explicitTableStyleId, translatedLi
  	};
  }
  function resolvePreferredNewTableStyleId(settingsDefaultTableStyleId, translatedLinkedStyles) {
@@ -700,7 +1227,7 @@ index 98d47d9..729123b 100644
  		styleId: settingsDefaultTableStyleId,
  		source: "settings-default"
  	};
-@@ -16432,13 +16432,6 @@ function resolveStyleDefinition(params, styleId) {
+@@ -16432,13 +16433,6 @@ function resolveStyleDefinition(params, styleId) {
  	const styles = params.translatedLinkedStyles?.styles;
  	const styleDef = styles?.[styleId];
  	if (!styles || !styleDef) return;
@@ -714,7 +1241,367 @@ index 98d47d9..729123b 100644
  	return {
  		styleId,
  		styleDef
-@@ -42963,7 +42956,7 @@ handlers$1.touchmove = (view) => {
+@@ -16618,20 +16612,231 @@ function resolveTableProperties(tableStyleId, translatedLinkedStyles) {
+ 		translatedNumbering: null
+ 	}, tableStyleId);
+ }
+-function resolveDocxFontFamily(attributes, docx, toCssFontFamily$1) {
+-	if (!attributes || typeof attributes !== "object") return null;
+-	const ascii = attributes["w:ascii"] ?? attributes["ascii"] ?? attributes["eastAsia"];
+-	let themeAscii = attributes["w:asciiTheme"] ?? attributes["asciiTheme"];
+-	if (!ascii && attributes.hint === "default" || !ascii && !themeAscii) themeAscii = "major";
+-	let resolved = ascii;
+-	if (docx && themeAscii) {
+-		const themeElements = docx["word/theme/theme1.xml"]?.elements;
+-		if (themeElements?.length) {
+-			const fontSchemeElements = ((((themeElements[0]?.elements)?.find((el) => el.name === "a:themeElements"))?.elements)?.find((el) => el.name === "a:fontScheme"))?.elements;
+-			const prefix = themeAscii.startsWith("minor") ? "minor" : "major";
+-			resolved = ((((fontSchemeElements?.find((el) => el.name === `a:${prefix}Font`))?.elements)?.find((el) => el.name === "a:latin"))?.attributes)?.typeface || resolved;
++const GENERIC_CSS_FONT_FAMILIES = new Set([
++	"serif",
++	"sans-serif",
++	"monospace",
++	"cursive",
++	"fantasy",
++	"system-ui",
++	"ui-serif",
++	"ui-sans-serif",
++	"ui-monospace",
++	"ui-rounded",
++	"emoji",
++	"math",
++	"fangsong"
++]);
++function pickNonEmptyFontValue(...values) {
++	for (const value of values) {
++		if (typeof value === "string") {
++			const trimmed = value.trim();
++			if (trimmed) return trimmed;
++		}
++	}
++	return null;
++}
++function cleanMarkFontFamilyName(value) {
++	if (value == null) return null;
++	const first = String(value).split(",")[0].trim().replace(/^['"]+|['"]+$/g, "").trim();
++	return first || null;
++}
++function decodeFontFamilyFromTextStyleAttrs(attrs, existingFontFamily) {
++	if (!attrs || typeof attrs !== "object") return existingFontFamily ?? null;
++	const primaryFont = cleanMarkFontFamilyName(attrs.fontFamily);
++	const eastAsiaFont = cleanMarkFontFamilyName(attrs.eastAsiaFontFamily);
++	const csFont = cleanMarkFontFamilyName(attrs.csFontFamily);
++	if (!primaryFont && !eastAsiaFont && !csFont) return existingFontFamily ?? null;
++	const rFonts = existingFontFamily && typeof existingFontFamily === "object" ? { ...existingFontFamily } : {};
++	if (primaryFont) {
++		rFonts.ascii = primaryFont;
++		rFonts.hAnsi = primaryFont;
++		if (!eastAsiaFont && !rFonts.eastAsia) rFonts.eastAsia = primaryFont;
++		if (!csFont && !rFonts.cs) rFonts.cs = primaryFont;
++	}
++	if (eastAsiaFont) rFonts.eastAsia = eastAsiaFont;
++	if (csFont) rFonts.cs = csFont;
++	return rFonts;
++}
++function splitCssFontStack(stack) {
++	if (typeof stack !== "string") return [];
++	const parts = [];
++	let current = "";
++	let quote = null;
++	for (let i = 0; i < stack.length; i++) {
++		const ch = stack[i];
++		if ((ch === "\"" || ch === "'") && stack[i - 1] !== "\\") {
++			if (quote === ch) quote = null;
++			else if (!quote) quote = ch;
++			current += ch;
++		} else if (ch === "," && !quote) {
++			const trimmed = current.trim();
++			if (trimmed) parts.push(trimmed);
++			current = "";
++		} else current += ch;
++	}
++	const tail = current.trim();
++	if (tail) parts.push(tail);
++	return parts;
++}
++function buildOrderedCssFontFamilyStack(families, docx, toCssFontFamily$1) {
++	if (!Array.isArray(families) || families.length === 0) return null;
++	const concretes = [];
++	const generics = [];
++	const seenConcrete = /* @__PURE__ */ new Set();
++	const seenGeneric = /* @__PURE__ */ new Set();
++	for (const entry of families) {
++		if (typeof entry !== "string") continue;
++		const trimmed = entry.trim();
++		if (!trimmed) continue;
++		const expanded = toCssFontFamily$1 ? toCssFontFamily$1(trimmed, docx ?? void 0) : trimmed;
++		for (const part of splitCssFontStack(expanded || trimmed)) {
++			const key = part.replace(/^['"]+|['"]+$/g, "").trim().toLowerCase();
++			if (!key) continue;
++			if (GENERIC_CSS_FONT_FAMILIES.has(key)) {
++				if (!seenGeneric.has(key)) {
++					seenGeneric.add(key);
++					generics.push(key);
++				}
++			} else if (!seenConcrete.has(key)) {
++				seenConcrete.add(key);
++				concretes.push(part);
++			}
++		}
++	}
++	const combined = [...concretes, ...generics];
++	return combined.length > 0 ? combined.join(", ") : null;
++}
++function resolveThemeScriptPreferences(docx) {
++	const eaOrder = ["Hans", "Hant", "Jpan", "Hang"];
++	const csOrder = ["Arab", "Hebr"];
++	const settingsElements = docx?.["word/settings.xml"]?.elements;
++	const settingsRoot = Array.isArray(settingsElements) ? settingsElements.find((el) => el?.name === "w:settings") ?? settingsElements[0] : null;
++	const themeFontLang = settingsRoot?.elements?.find((el) => el?.name === "w:themeFontLang")?.attributes;
++	if (themeFontLang) {
++		const eaLang = String(themeFontLang["w:eastAsia"] ?? themeFontLang["eastAsia"] ?? "").toLowerCase();
++		let preferredEa = null;
++		if (eaLang.startsWith("ja")) preferredEa = "Jpan";
++		else if (eaLang.startsWith("ko")) preferredEa = "Hang";
++		else if (eaLang.startsWith("zh-tw") || eaLang.startsWith("zh-hk") || eaLang.startsWith("zh-mo") || eaLang.includes("hant")) preferredEa = "Hant";
++		else if (eaLang.startsWith("zh")) preferredEa = "Hans";
++		if (preferredEa) {
++			const idx = eaOrder.indexOf(preferredEa);
++			if (idx > 0) {
++				eaOrder.splice(idx, 1);
++				eaOrder.unshift(preferredEa);
++			}
++		}
++		const bidiLang = String(themeFontLang["w:bidi"] ?? themeFontLang["bidi"] ?? "").toLowerCase();
++		if (bidiLang.startsWith("he") || bidiLang.startsWith("iw")) {
++			csOrder.splice(csOrder.indexOf("Hebr"), 1);
++			csOrder.unshift("Hebr");
++		}
++	}
++	return { eaOrder, csOrder };
++}
++function resolveThemeFontFamily(docx, themeRef, slot) {
++	if (!docx || !themeRef) return null;
++	const themeElements = docx["word/theme/theme1.xml"]?.elements;
++	if (!Array.isArray(themeElements) || !themeElements.length) return null;
++	const themeRoot = themeElements.find((el) => el?.name === "a:theme") ?? themeElements[0];
++	const fontSchemeElements = themeRoot?.elements?.find((el) => el?.name === "a:themeElements")?.elements?.find((el) => el?.name === "a:fontScheme")?.elements;
++	if (!Array.isArray(fontSchemeElements) || !fontSchemeElements.length) return null;
++	const refStr = String(themeRef);
++	const prefix = refStr.toLowerCase().startsWith("minor") ? "minor" : "major";
++	const fontGroup = fontSchemeElements.find((el) => el?.name === `a:${prefix}Font`)?.elements;
++	if (!Array.isArray(fontGroup) || !fontGroup.length) return null;
++	const effectiveSlot = slot || (/eastasia/i.test(refStr) ? "ea" : /bidi|cs/i.test(refStr) ? "cs" : "latin");
++	const readTypeface = (el) => pickNonEmptyFontValue(el?.attributes?.typeface);
++	if (effectiveSlot === "latin") return readTypeface(fontGroup.find((el) => el?.name === "a:latin"));
++	const { eaOrder, csOrder } = resolveThemeScriptPreferences(docx);
++	if (effectiveSlot === "ea") {
++		const directEa = readTypeface(fontGroup.find((el) => el?.name === "a:ea"));
++		if (directEa) return directEa;
++		for (const script of eaOrder) {
++			const scriptFont = readTypeface(fontGroup.find((el) => el?.name === "a:font" && el?.attributes?.script === script));
++			if (scriptFont) return scriptFont;
++		}
++		return null;
++	}
++	if (effectiveSlot === "cs") {
++		const directCs = readTypeface(fontGroup.find((el) => el?.name === "a:cs"));
++		if (directCs) return directCs;
++		for (const script of csOrder) {
++			const scriptFont = readTypeface(fontGroup.find((el) => el?.name === "a:font" && el?.attributes?.script === script));
++			if (scriptFont) return scriptFont;
+ 		}
++		return null;
++	}
++	return null;
++}
++function resolveDocxFontSlots(attributes, docx) {
++	if (!attributes) return {
++		latin: null,
++		eastAsia: null,
++		cs: null
++	};
++	if (typeof attributes === "string") {
++		const trimmed = attributes.trim();
++		return {
++			latin: trimmed || null,
++			eastAsia: null,
++			cs: null
++		};
+ 	}
++	if (typeof attributes !== "object") return {
++		latin: null,
++		eastAsia: null,
++		cs: null
++	};
++	const latinLiteral = pickNonEmptyFontValue(attributes["w:ascii"], attributes["ascii"], attributes["w:hAnsi"], attributes["hAnsi"]);
++	let latinTheme = pickNonEmptyFontValue(attributes["w:asciiTheme"], attributes["asciiTheme"], attributes["w:hAnsiTheme"], attributes["hAnsiTheme"]);
++	const eastAsiaLiteral = pickNonEmptyFontValue(attributes["w:eastAsia"], attributes["eastAsia"]);
++	const eastAsiaTheme = pickNonEmptyFontValue(attributes["w:eastAsiaTheme"], attributes["eastAsiaTheme"]);
++	const csLiteral = pickNonEmptyFontValue(attributes["w:cs"], attributes["cs"]);
++	const csTheme = pickNonEmptyFontValue(attributes["w:cstheme"], attributes["cstheme"], attributes["w:csTheme"], attributes["csTheme"]);
++	const hasAnyExplicitFont = Boolean(latinLiteral || latinTheme || eastAsiaLiteral || eastAsiaTheme || csLiteral || csTheme);
++	const hint = attributes["w:hint"] ?? attributes["hint"];
++	if (!hasAnyExplicitFont || !latinLiteral && !latinTheme && hint === "default") latinTheme = "major";
++	const latin = (docx && latinTheme ? resolveThemeFontFamily(docx, latinTheme, "latin") : null) || latinLiteral || null;
++	const eastAsia = (docx && eastAsiaTheme ? resolveThemeFontFamily(docx, eastAsiaTheme, "ea") : null) || eastAsiaLiteral || null;
++	const cs = (docx && csTheme ? resolveThemeFontFamily(docx, csTheme, "cs") : null) || csLiteral || null;
++	return {
++		latin,
++		eastAsia,
++		cs
++	};
++}
++function resolveDocxFontFamilyStack(attributes, docx, runProps, runText, toCssFontFamily$1) {
++	const slots = resolveDocxFontSlots(attributes, docx);
++	if (!slots.latin && !slots.eastAsia && !slots.cs) return null;
++	const hint = typeof attributes === "object" && attributes !== null ? attributes["w:hint"] ?? attributes["hint"] : void 0;
++	const hasText = typeof runText === "string" && runText.length > 0;
++	const hasEa = hasText && containsEastAsianCharacters(runText);
++	const hasCs = hasText && containsComplexScriptCharacters(runText);
++	const hasLatin = hasText && /[A-Za-z\u00C0-\u024F]/.test(runText);
++	let ordered;
++	if ((runProps?.rtl === true || runProps?.cs === true || hasCs && !hasLatin && !hasEa) && slots.cs) ordered = [
++		slots.cs,
++		slots.latin,
++		slots.eastAsia
++	];
++	else if ((hint === "eastAsia" || hasEa && !hasLatin && !hasCs) && slots.eastAsia) ordered = [
++		slots.eastAsia,
++		slots.latin,
++		slots.cs
++	];
++	else ordered = [
++		slots.latin,
++		slots.eastAsia,
++		slots.cs
++	];
++	return buildOrderedCssFontFamilyStack(ordered, docx, toCssFontFamily$1);
++}
++function resolveDocxFontFamily(attributes, docx, toCssFontFamily$1) {
++	if (!attributes || typeof attributes !== "object") return null;
++	const slots = resolveDocxFontSlots(attributes, docx);
++	const resolved = slots.latin || slots.eastAsia || slots.cs;
+ 	if (!resolved) return null;
+ 	if (toCssFontFamily$1) return toCssFontFamily$1(resolved, docx ?? void 0);
+ 	return resolved;
+@@ -16810,22 +17015,23 @@ function encodeMarksFromRPr(runProperties, docx) {
+ 			case "letterSpacing":
+ 				textStyleAttrs[key] = `${twipsToPt(value)}pt`;
+ 				break;
+-			case "fontFamily":
+-				const fontFamily = resolveDocxFontFamily(value, docx, getToCssFontFamily());
++			case "fontFamily": {
++				const toCss = getToCssFontFamily();
++				const slots = typeof value === "object" && value !== null ? resolveDocxFontSlots(value, docx) : null;
++				const fontFamily = resolveDocxFontFamily(value, docx, toCss);
+ 				textStyleAttrs[key] = fontFamily;
+-				if (typeof value === "object" && value !== null) {
+-					const eastAsiaFamily = value["eastAsia"];
+-					if (eastAsiaFamily) {
+-						const eastAsiaCss = getFontFamilyValue$1({ "w:ascii": eastAsiaFamily }, docx);
+-						if (!fontFamily || eastAsiaCss !== textStyleAttrs.fontFamily) textStyleAttrs.eastAsiaFontFamily = eastAsiaCss;
++				if (slots) {
++					if (slots.eastAsia) {
++						const eastAsiaCss = toCss ? toCss(slots.eastAsia, docx ?? void 0) : getFontFamilyValue$1({ "w:ascii": slots.eastAsia }, docx);
++						if (eastAsiaCss && (!fontFamily || eastAsiaCss !== textStyleAttrs.fontFamily)) textStyleAttrs.eastAsiaFontFamily = eastAsiaCss;
+ 					}
+-					const csFamily = value["cs"];
+-					if (csFamily) {
+-						const csCss = getFontFamilyValue$1({ "w:ascii": csFamily }, docx);
+-						if (!fontFamily || csCss !== textStyleAttrs.fontFamily) textStyleAttrs.csFontFamily = csCss;
++					if (slots.cs) {
++						const csCss = toCss ? toCss(slots.cs, docx ?? void 0) : getFontFamilyValue$1({ "w:ascii": slots.cs }, docx);
++						if (csCss && (!fontFamily || csCss !== textStyleAttrs.fontFamily)) textStyleAttrs.csFontFamily = csCss;
+ 					}
+ 				}
+ 				break;
++			}
+ 			case "highlight":
+ 				const color = getHighLightValue$1(value);
+ 				if (color) {
+@@ -17025,13 +17231,14 @@ function encodeCSSFromRPr(runProperties, docx) {
+ 			}
+ 			case "fontFamily": {
+ 				if (!value) break;
+-				const fontFamily = resolveDocxFontFamily(value, docx, getToCssFontFamily());
+-				if (fontFamily) css["font-family"] = fontFamily;
+-				const eastAsiaFamily = typeof value === "object" && value !== null ? value["eastAsia"] : void 0;
+-				if (eastAsiaFamily) {
+-					const eastAsiaCss = getFontFamilyValue$1({ "w:ascii": eastAsiaFamily }, docx);
+-					if (eastAsiaCss && (!fontFamily || eastAsiaCss !== fontFamily)) css["font-family"] = css["font-family"] || eastAsiaCss;
+-				}
++				const toCss = getToCssFontFamily();
++				const slots = resolveDocxFontSlots(value, docx);
++				const fontStack = buildOrderedCssFontFamilyStack([
++					slots.latin,
++					slots.eastAsia,
++					slots.cs
++				], docx, toCss);
++				if (fontStack) css["font-family"] = fontStack;
+ 				break;
+ 			}
+ 			case "highlight": {
+@@ -17142,25 +17349,8 @@ function decodeRPrFromMarks(marks) {
+ 							break;
+ 						}
+ 						case "fontFamily":
+-							if (value != null) {
+-								const cleanValue = value.split(",")[0].trim();
+-								const result = {};
+-								[
+-									"ascii",
+-									"eastAsia",
+-									"hAnsi",
+-									"cs"
+-								].forEach((attr$1) => {
+-									result[attr$1] = cleanValue;
+-								});
+-								runProperties.fontFamily = result;
+-							}
+-							break;
+ 						case "eastAsiaFontFamily":
+-							if (value != null && runProperties.fontFamily) runProperties.fontFamily.eastAsia = value.split(",")[0].trim();
+-							break;
+ 						case "csFontFamily":
+-							if (value != null && runProperties.fontFamily) runProperties.fontFamily.cs = value.split(",")[0].trim();
+ 							break;
+ 						case "vertAlign":
+ 							if (value != null) runProperties.vertAlign = value;
+@@ -17176,27 +17366,17 @@ function decodeRPrFromMarks(marks) {
+ 							break;
+ 					}
+ 				});
++				if (mark.attrs.fontFamily != null || mark.attrs.eastAsiaFontFamily != null || mark.attrs.csFontFamily != null) {
++					const decodedFontFamily = decodeFontFamilyFromTextStyleAttrs(mark.attrs, runProperties.fontFamily);
++					if (decodedFontFamily) runProperties.fontFamily = decodedFontFamily;
++				}
+ 				break;
+ 		}
+ 	});
+ 	return runProperties;
+ }
+ function getFontFamilyValue$1(attributes, docx) {
+-	const ascii = attributes["w:ascii"] ?? attributes["ascii"];
+-	const themeAscii = attributes["w:asciiTheme"] ?? attributes["asciiTheme"];
+-	let resolved = ascii;
+-	if (docx && themeAscii) {
+-		const theme = docx["word/theme/theme1.xml"];
+-		if (theme?.elements?.length) {
+-			const { elements: topElements } = theme;
+-			const { elements } = topElements[0] || {};
+-			const fontScheme = (elements?.find((el) => el.name === "a:themeElements"))?.elements?.find((el) => el.name === "a:fontScheme");
+-			const prefix = themeAscii.startsWith("minor") ? "minor" : "major";
+-			resolved = ((fontScheme?.elements?.find((el) => el.name === `a:${prefix}Font`))?.elements?.find((el) => el.name === "a:latin"))?.attributes?.typeface || resolved;
+-		}
+-	}
+-	if (!resolved) return null;
+-	return SuperConverter.toCssFontFamily(resolved, docx);
++	return resolveDocxFontFamily(attributes, docx, SuperConverter.toCssFontFamily);
+ }
+ function getHighLightValue$1(attributes) {
+ 	const fill = normalizeHighlightHex(attributes?.["w:fill"]);
+@@ -42963,7 +43143,7 @@ handlers$1.touchmove = (view) => {
  };
  handlers$1.contextmenu = (view) => forceDOMFlush(view);
  function inOrNearComposition(view, event) {
@@ -723,7 +1610,7 @@ index 98d47d9..729123b 100644
  	if (safari && Math.abs(event.timeStamp - view.input.compositionEndedAt) < 500) {
  		view.input.compositionEndedAt = -2e8;
  		return true;
-@@ -46523,6 +46516,13 @@ const collectChangedRangesThroughTransactions = (transactions, docSize, options
+@@ -46523,6 +46703,13 @@ const collectChangedRangesThroughTransactions = (transactions, docSize, options
  	}
  	transactions.forEach((tr, index) => {
  		if (!tr.docChanged) return;
@@ -737,7 +1624,16 @@ index 98d47d9..729123b 100644
  		const perTransactionRanges = [];
  		tr.steps.forEach((step) => {
  			if (typeof step.from !== "number" || typeof step.to !== "number") return;
-@@ -46596,12 +46596,13 @@ var COMPANION_INLINE_KEYS = {
+@@ -46587,7 +46774,7 @@ function marksMatchExistingFontFamily(markFromMarks, existingFontFamily, encode$
+ 	if (!markFromMarks?.attrs) return false;
+ 	const markFromExisting = encode$82({ fontFamily: existingFontFamily }, docx)?.[0];
+ 	if (!markFromExisting?.attrs) return false;
+-	return markFromMarks.attrs.fontFamily === markFromExisting.attrs.fontFamily;
++	return markFromMarks.attrs.fontFamily === markFromExisting.attrs.fontFamily && (markFromMarks.attrs.eastAsiaFontFamily ?? null) === (markFromExisting.attrs.eastAsiaFontFamily ?? null) && (markFromMarks.attrs.csFontFamily ?? null) === (markFromExisting.attrs.csFontFamily ?? null);
+ }
+ var RUN_PROPERTY_PRESERVE_META_KEY = "sdPreserveRunPropertiesKeys";
+ var COMPANION_INLINE_KEYS = {
+@@ -46596,12 +46783,13 @@ var COMPANION_INLINE_KEYS = {
  	italicCs: "italic"
  };
  const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransaction(transactions, _oldState, newState) {
@@ -753,7 +1649,7 @@ index 98d47d9..729123b 100644
  		t.steps.forEach((step) => {
  			const jsonStep = step.toJSON?.();
  			if (jsonStep?.stepType !== "removeMark" || !jsonStep.mark?.type) return;
-@@ -46613,7 +46614,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
+@@ -46613,7 +46801,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
  	});
  	const preservedDerivedKeys = /* @__PURE__ */ new Set();
  	const preferExistingKeys = /* @__PURE__ */ new Set();
@@ -762,7 +1658,7 @@ index 98d47d9..729123b 100644
  		const entries = transaction.getMeta(RUN_PROPERTY_PRESERVE_META_KEY);
  		if (!Array.isArray(entries)) return;
  		entries.forEach((entry) => {
-@@ -46624,7 +46625,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
+@@ -46624,7 +46812,7 @@ const calculateInlineRunPropertiesPlugin = (editor) => new Plugin({ appendTransa
  			}
  		});
  	});
@@ -771,7 +1667,7 @@ index 98d47d9..729123b 100644
  	const runPositions = /* @__PURE__ */ new Set();
  	changedRanges.forEach(({ from, to }) => {
  		newState.doc.nodesBetween(from, to, (node, pos) => {
-@@ -47884,18 +47885,19 @@ function histTransaction(history$1, state, redo$1) {
+@@ -47884,18 +48072,19 @@ function histTransaction(history$1, state, redo$1) {
  		historyState: newHist
  	});
  }
@@ -797,7 +1693,7 @@ index 98d47d9..729123b 100644
  }
  function closeHistory(tr) {
  	return tr.setMeta(closeHistoryKey, true);
-@@ -74903,6 +74905,15 @@ function extractVerticalAlign(elements) {
+@@ -74903,6 +75092,15 @@ function extractVerticalAlign(elements) {
  	const val = vAlign.attributes["w:val"];
  	if (val === "top" || val === "center" || val === "bottom" || val === "both") return val;
  }
@@ -813,7 +1709,7 @@ index 98d47d9..729123b 100644
  function extractSectionData(para) {
  	const attrs = para.attrs ?? {};
  	let { headerPx, footerPx } = extractNormalizedMargins(attrs);
-@@ -74925,6 +74936,7 @@ function extractSectionData(para) {
+@@ -74925,6 +75123,7 @@ function extractSectionData(para) {
  	const numbering = extractPageNumbering(sectPrElements);
  	const columnsPx = extractColumns(sectPrElements);
  	const vAlign = extractVerticalAlign(sectPrElements);
@@ -821,7 +1717,7 @@ index 98d47d9..729123b 100644
  	return {
  		headerPx,
  		footerPx,
-@@ -74941,7 +74953,8 @@ function extractSectionData(para) {
+@@ -74941,7 +75140,8 @@ function extractSectionData(para) {
  		headerRefs,
  		footerRefs,
  		numbering,
@@ -831,7 +1727,7 @@ index 98d47d9..729123b 100644
  	};
  }
  function isSectPrElement$1(value) {
-@@ -74985,6 +74998,17 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
+@@ -74985,6 +75185,17 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
  		...section.vAlign && { vAlign: section.vAlign }
  	};
  }
@@ -849,7 +1745,7 @@ index 98d47d9..729123b 100644
  function shouldRequirePageBoundary(current, next) {
  	if (!next) return false;
  	if (current.orientation && next.orientation && current.orientation !== next.orientation) return true;
-@@ -75004,8 +75028,9 @@ function maybeEmitNextSectionBreakForNode(args) {
+@@ -75004,8 +75215,9 @@ function maybeEmitNextSectionBreakForNode(args) {
  	if (!nextSection) return;
  	if (sectionState.currentNodeIndex !== nextSection.startNodeIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -860,7 +1756,7 @@ index 98d47d9..729123b 100644
  }
  function emitPendingSectionBreakForParagraph(args) {
  	const { sectionState, nextBlockId, blocks, recordBlockKind } = args;
-@@ -75013,10 +75038,11 @@ function emitPendingSectionBreakForParagraph(args) {
+@@ -75013,10 +75225,11 @@ function emitPendingSectionBreakForParagraph(args) {
  	const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  	if (!nextSection || sectionState.currentParagraphIndex !== nextSection.startParagraphIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -873,7 +1769,7 @@ index 98d47d9..729123b 100644
  }
  var DEFAULT_HEADER_FOOTER_MARGIN_PX = 0;
  function shouldIgnoreSectionBreak(paragraph, index, total, hasBodySectPr) {
-@@ -75105,7 +75131,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75105,7 +75318,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  			headerRefs: sectionData.headerRefs,
  			footerRefs: sectionData.footerRefs,
  			numbering: sectionData.numbering,
@@ -883,7 +1779,7 @@ index 98d47d9..729123b 100644
  		};
  		ranges.push(range);
  		currentStart = item.index + 1;
-@@ -75163,7 +75190,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75163,7 +75377,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		headerRefs: bodySectionData.headerRefs,
  		footerRefs: bodySectionData.footerRefs,
  		numbering: bodySectionData.numbering,
@@ -893,7 +1789,7 @@ index 98d47d9..729123b 100644
  	};
  }
  function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex, nodeBounds) {
-@@ -75184,7 +75212,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
+@@ -75184,7 +75399,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
  		typeIsExplicit: false,
  		titlePg: false,
  		headerRefs: void 0,
@@ -903,7 +1799,7 @@ index 98d47d9..729123b 100644
  	};
  }
  function analyzeSectionRanges(doc$2, bodySectPr) {
-@@ -76547,8 +76576,8 @@ const normalizeAlignment = (value, isRtl = false) => {
+@@ -76547,8 +76763,8 @@ const normalizeAlignment = (value, isRtl = false) => {
  		default: return;
  	}
  };
@@ -914,7 +1810,7 @@ index 98d47d9..729123b 100644
  	const spacing = {};
  	let before = pickNumber(value.before);
  	let after = pickNumber(value.after);
-@@ -76557,14 +76586,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
+@@ -76557,14 +76773,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
  	const beforeAutospacing = value.beforeAutospacing;
  	const afterAutospacing = value.afterAutospacing;
  	const { value: line, unit: lineUnit } = normalizeLineValue(lineRaw, lineRule);
@@ -936,7 +1832,7 @@ index 98d47d9..729123b 100644
  	if (lineRule != null) spacing.lineRule = lineRule;
  	if (beforeAutospacing != null) spacing.beforeAutospacing = beforeAutospacing;
  	if (afterAutospacing != null) spacing.afterAutospacing = afterAutospacing;
-@@ -76978,7 +77012,7 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -76978,7 +77199,7 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  	const directionContext = resolveParagraphDirection(resolvedParagraphProperties, sectionContext);
  	const normalizedDirection = directionContext.inlineDirection;
  	const isRtl = normalizedDirection === "rtl";
@@ -945,7 +1841,51 @@ index 98d47d9..729123b 100644
  	const normalizedIndentBase = normalizeIndentTwipsToPx(resolveLogicalIndentToPhysical(resolvedParagraphProperties.indent, normalizedDirection));
  	const normalizedIndent = isRtl && normalizedIndentBase ? mirrorIndentForRtl(normalizedIndentBase) : normalizedIndentBase;
  	const normalizedTabStops = normalizeOoxmlTabs(resolvedParagraphProperties.tabStops);
-@@ -78255,7 +78289,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
+@@ -77034,10 +77255,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+ 		resolvedParagraphProperties
+ 	};
+ };
+-const computeRunAttrs = (runProps, converterContext, defaultFontSizePx = 12, defaultFontFamily = "Times New Roman") => {
++const computeRunAttrs = (runProps, converterContext, defaultFontSizePx = 12, defaultFontFamily = "Times New Roman", runText) => {
+ 	let fontFamily;
+-	if (converterContext) fontFamily = resolveDocxFontFamily(runProps.fontFamily, converterContext.docx) || defaultFontFamily;
+-	else fontFamily = runProps.fontFamily?.ascii || runProps.fontFamily?.hAnsi || runProps.fontFamily?.eastAsia || defaultFontFamily;
++	if (runProps.fontFamily) fontFamily = resolveDocxFontFamilyStack(runProps.fontFamily, converterContext?.docx, runProps, runText, SuperConverter.toCssFontFamily) || defaultFontFamily;
++	else fontFamily = defaultFontFamily;
+ 	const vertAlign = runProps.vertAlign;
+ 	const baselineShift = normalizeBaselineShift(runProps.position != null && Number.isFinite(runProps.position) ? runProps.position / 2 : void 0);
+ 	const fontSize = scaleFontSizeForVerticalText(runProps.fontSize ? ptToPx(runProps.fontSize / 2) : defaultFontSizePx, {
+@@ -77531,9 +77752,17 @@ var normalizeLengthPx = (value) => {
+ const applyTextStyleMark = (run$1, attrs, themeColors) => {
+ 	const resolvedColor = resolveColorFromAttributes(attrs, themeColors);
+ 	if (resolvedColor) run$1.color = resolvedColor;
+-	if (typeof attrs.fontFamily === "string" && attrs.fontFamily.trim()) {
+-		const sanitized = sanitizeFontFamily(attrs.fontFamily);
+-		if (sanitized) run$1.fontFamily = sanitized;
++	const primaryFont = typeof attrs.fontFamily === "string" && attrs.fontFamily.trim() ? sanitizeFontFamily(attrs.fontFamily) : void 0;
++	const eastAsiaFont = typeof attrs.eastAsiaFontFamily === "string" && attrs.eastAsiaFontFamily.trim() ? sanitizeFontFamily(attrs.eastAsiaFontFamily) : void 0;
++	const csFont = typeof attrs.csFontFamily === "string" && attrs.csFontFamily.trim() ? sanitizeFontFamily(attrs.csFontFamily) : void 0;
++	if (primaryFont || eastAsiaFont || csFont) {
++		const runText = typeof run$1.text === "string" ? run$1.text : "";
++		const hasEa = runText.length > 0 && containsEastAsianCharacters(runText);
++		const hasCs = runText.length > 0 && containsComplexScriptCharacters(runText);
++		const hasLatin = runText.length > 0 && /[A-Za-z\u00C0-\u024F]/.test(runText);
++		const ordered = hasCs && !hasLatin && !hasEa && csFont ? [csFont, primaryFont, eastAsiaFont] : hasEa && !hasLatin && !hasCs && eastAsiaFont ? [eastAsiaFont, primaryFont, csFont] : [primaryFont, eastAsiaFont, csFont];
++		const stacked = buildOrderedCssFontFamilyStack(ordered);
++		if (stacked) run$1.fontFamily = stacked;
+ 	}
+ 	const fontSizePx = normalizeLengthPx(attrs.fontSize);
+ 	if (fontSizePx !== void 0 && fontSizePx >= 1 && fontSizePx <= 1e3) run$1.fontSize = fontSizePx;
+@@ -77685,7 +77914,7 @@ var buildScriptContext = (runProperties) => {
+ };
+ const applyInlineRunProperties = (run$1, runProperties, converterContext, inlineRunProperties) => {
+ 	if (!runProperties) return run$1;
+-	const runAttrs = computeRunAttrs(runProperties, converterContext);
++	const runAttrs = computeRunAttrs(runProperties, converterContext, void 0, void 0, run$1?.text);
+ 	const merged = { ...run$1 };
+ 	for (const key of Object.keys(runAttrs)) if (runAttrs[key] !== void 0) merged[key] = runAttrs[key];
+ 	if (inlineRunProperties) {
+@@ -78255,7 +78484,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
  				sectionState: context.sectionState,
  				nextBlockId: context.nextBlockId,
  				blocks,
@@ -955,7 +1895,7 @@ index 98d47d9..729123b 100644
  			});
  			const paragraphBlocks = paragraphConverter({
  				para: child,
-@@ -78336,10 +78371,11 @@ function handleParagraphContainerNode(node, context) {
+@@ -78336,10 +78566,11 @@ function handleParagraphContainerNode(node, context) {
  			const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  			if (nextSection && sectionState.currentParagraphIndex === nextSection.startParagraphIndex) {
  				const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -968,7 +1908,7 @@ index 98d47d9..729123b 100644
  			}
  		}
  		paragraphToFlowBlocks$1({
-@@ -78749,7 +78785,8 @@ function handleDocumentPartObjectNode(node, context) {
+@@ -78749,7 +78980,8 @@ function handleDocumentPartObjectNode(node, context) {
  				sectionState,
  				nextBlockId,
  				blocks,
@@ -978,7 +1918,7 @@ index 98d47d9..729123b 100644
  			});
  			const childBlocks = paragraphToFlowBlocks$1({
  				para: child,
-@@ -81313,6 +81350,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
+@@ -81313,6 +81545,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
  	updateGhostListMarkerOffsets(node, paragraphBlocks, context);
  	applyGhostListMarkerOffsets(node, paragraphBlocks, context);
  };
@@ -990,7 +1930,7 @@ index 98d47d9..729123b 100644
  function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, trackedChangesConfig, bookmarks, hyperlinkConfig = DEFAULT_HYPERLINK_CONFIG, themeColors, converters: converters$1, converterContext, enableComments = true, stableBlockId, previousParagraphFont }) {
  	const baseBlockId = stableBlockId ?? nextBlockId("paragraph");
  	let inlineBlockCounter = 0;
-@@ -81350,7 +81392,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81350,7 +81587,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const emptyRun = {
  			text: "",
  			fontFamily: defaultFont,
@@ -999,7 +1939,7 @@ index 98d47d9..729123b 100644
  		};
  		if (paragraphMarkTrackedChange) emptyRun.trackedChange = paragraphMarkTrackedChange;
  		if (paraPos) {
-@@ -81648,10 +81690,11 @@ function handleParagraphNode(node, context) {
+@@ -81648,10 +81885,11 @@ function handleParagraphNode(node, context) {
  		const nextSection = sectionRanges[currentSectionIndex + 1];
  		if (nextSection && currentParagraphIndex === nextSection.startParagraphIndex) {
  			const currentSection = sectionRanges[currentSectionIndex];
@@ -1012,7 +1952,7 @@ index 98d47d9..729123b 100644
  			converterContext.sectionDirection = resolveSectionDirectionFromSectPr$1(nextSection.sectPr);
  		}
  	}
-@@ -81845,6 +81888,7 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81845,6 +82083,7 @@ function toFlowBlocks(pmDoc, options) {
  	const firstSectPr = sectionRanges[0]?.sectPr ?? bodySectionProps;
  	converterContext.sectionDirection = converterContext.sectionDirection ?? resolveSectionDirectionFromSectPr(firstSectPr);
  	converterContext.sectionDirectionContext = resolveSectionDirection(firstSectPr);
@@ -1020,7 +1960,7 @@ index 98d47d9..729123b 100644
  	publishSectionMetadata(sectionRanges, options);
  	if (sectionRanges.length > 0 && sectionRanges[0]) {
  		const sectionBreak = createSectionBreakBlock(sectionRanges[0], nextBlockId, { isFirstSection: true });
-@@ -81884,7 +81928,8 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81884,7 +82123,8 @@ function toFlowBlocks(pmDoc, options) {
  			pushBlock: (block) => {
  				blocks.push(block);
  				recordBlockKind(block.kind);
@@ -1030,7 +1970,7 @@ index 98d47d9..729123b 100644
  		});
  		const handler$1 = nodeHandlers[node.type];
  		if (handler$1) handler$1(node, handlerContext);
-@@ -81905,6 +81950,21 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81905,6 +82145,21 @@ function toFlowBlocks(pmDoc, options) {
  		bookmarks: bookmarks.size
  	});
  	const mergedBlocks = mergeFusedParagraphs(mergeDropCapParagraphs(hydrateImageBlocks(blocks, options?.mediaFiles)));
