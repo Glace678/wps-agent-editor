@@ -313,11 +313,16 @@ async function testRuntimeIpcPayloads(): Promise<void> {
     args: { input: { baseUrl: 'https://api.anthropic.com', apiKey: 'example-key', protocol: 'anthropic' } },
   })
 
-  // app.confirmReload stops sending the ignored { request: { force } } payload.
+  // app.confirmReload forwards the force flag to app_reload_confirmed.
   await desktopApi.app.confirmReload(true)
   assert.deepEqual(invocations.at(-1), {
     command: 'app_reload_confirmed',
-    args: undefined,
+    args: { force: true },
+  })
+  await desktopApi.app.confirmReload(false)
+  assert.deepEqual(invocations.at(-1), {
+    command: 'app_reload_confirmed',
+    args: { force: false },
   })
 }
 

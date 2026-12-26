@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -1054,7 +1054,7 @@ const app: AppApi = {
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
-  confirmReload: () => appVoid(DESKTOP_COMMANDS.app.reloadConfirm),
+  confirmReload: (force?: boolean) => appVoid(DESKTOP_COMMANDS.app.reloadConfirm, { force: Boolean(force) }),
   checkForUpdate: async () => {
     const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.checkForUpdate)
     if (!isRecord(value)

@@ -637,6 +637,31 @@ async function verifyWindowScopedTransportListen(): Promise<void> {
   }
 }
 
+async function testConfirmReloadForwardsForceFlag(): Promise<void> {
+  const calls: Array<{ command: string; args: InvokeBody | undefined }> = []
+  configureTauriBindings({
+    channel: MockChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      calls.push({ command, args })
+      if (command === 'app_reload_confirmed') {
+        return { success: true } as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  await desktopApi.app.confirmReload(true)
+  await desktopApi.app.confirmReload(false)
+  await desktopApi.app.confirmReload()
+
+  assert.deepEqual(calls, [
+    { command: 'app_reload_confirmed', args: { force: true } },
+    { command: 'app_reload_confirmed', args: { force: false } },
+    { command: 'app_reload_confirmed', args: { force: false } },
+  ])
+}
+
 async function main(): Promise<void> {
   const restored = await desktopApi.files.loadSession()
   assert.deepEqual(restored.openFiles, ['C:\\workspace\\restored.txt'])
@@ -801,6 +826,7 @@ async function main(): Promise<void> {
   await testBoundedChannelDetachment()
   await testLongLivedChannelCleanup()
   await testCallbackErrorIsolationAndRegistrationRaces()
+  await testConfirmReloadForwardsForceFlag()
 
   // Keep the UI subscribed to the exact native debug session even while the
   // start response is in flight.

@@ -425,8 +425,55 @@ pub fn app_quit_cancelled(
     Ok(success())
 }
 
+const FORCE_RELOAD_QUERY_PARAM: &str = "_wae_reload";
+static FORCE_RELOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn build_force_reload_url(current: &url::Url, nonce: &str) -> Option<url::Url> {
+    if !matches!(current.scheme(), "http" | "https" | "tauri" | "asset")
+        || current.cannot_be_a_base()
+    {
+        return None;
+    }
+    let mut next = current.clone();
+    let kept_pairs: Vec<(String, String)> = current
+        .query_pairs()
+        .filter(|(key, _)| key != FORCE_RELOAD_QUERY_PARAM)
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    {
+        let mut query = next.query_pairs_mut();
+        query.clear();
+        for (key, value) in &kept_pairs {
+            query.append_pair(key, value);
+        }
+        query.append_pair(FORCE_RELOAD_QUERY_PARAM, nonce);
+    }
+    Some(next)
+}
+
 #[tauri::command]
-pub fn app_reload_confirmed(window: WebviewWindow) -> AppResult<SuccessResult> {
+pub fn app_reload_confirmed(
+    force: Option<bool>,
+    window: WebviewWindow,
+) -> AppResult<SuccessResult> {
+    if force.unwrap_or(false) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let seq = FORCE_RELOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = format!("{now_ms}-{seq}");
+        if let Ok(current_url) = window.url() {
+            if let Some(cache_busted_url) = build_force_reload_url(&current_url, &nonce) {
+                // Trigger a cache-bypassing document navigation without calling
+                // clear_all_browsing_data(), which would wipe localStorage and editor state.
+                window
+                    .navigate(cache_busted_url)
+                    .map_err(|error| AppError::internal(error.to_string()))?;
+                return Ok(success());
+            }
+        }
+    }
     window
         .reload()
         .map_err(|error| AppError::internal(error.to_string()))?;
@@ -465,17 +512,50 @@ pub fn app_i18n_set_language(
     Ok(success())
 }
 
-#[tauri::command]
-pub fn app_menu_perform(
-    action: String,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuActionDispatch<'a> {
+    Quit,
+    CloseWindow,
+    ToggleFullscreen,
+    Reload { force: bool },
+    ToggleDevTools,
+    ShowAbout,
+    EmitMenuEvent(&'a str),
+}
+
+fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
+    match action {
+        "quit" | "quit-app" => Some(MenuActionDispatch::Quit),
+        "close-window" => Some(MenuActionDispatch::CloseWindow),
+        "toggle-fullscreen" => Some(MenuActionDispatch::ToggleFullscreen),
+        "reload" => Some(MenuActionDispatch::Reload { force: false }),
+        "force-reload" => Some(MenuActionDispatch::Reload { force: true }),
+        "toggle-dev-tools" => Some(MenuActionDispatch::ToggleDevTools),
+        "show-about" => Some(MenuActionDispatch::ShowAbout),
+        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
+        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
+        | "open-terminal" | "run-multi-agent" => Some(MenuActionDispatch::EmitMenuEvent(action)),
+        _ => None,
+    }
+}
+
+fn perform_window_menu_action(
+    dispatch: MenuActionDispatch<'_>,
+    window: &WebviewWindow,
+    state: Option<&AppState>,
 ) -> AppResult<SuccessResult> {
-    match action.as_str() {
-        "quit" => {
-            return request_quit(window.app_handle(), &state);
+    match dispatch {
+        MenuActionDispatch::Quit => {
+            if let Some(state) = state {
+                return request_quit(window.app_handle(), state);
+            }
         }
-        "toggle-fullscreen" => {
+        MenuActionDispatch::CloseWindow => {
+            window
+                .emit_to(window.label(), CLOSE_REQUESTED_EVENT, ())
+                .map_err(|error| AppError::internal(error.to_string()))?;
+        }
+        MenuActionDispatch::ToggleFullscreen => {
             let fullscreen = window
                 .is_fullscreen()
                 .map_err(|error| AppError::internal(error.to_string()))?;
@@ -483,17 +563,15 @@ pub fn app_menu_perform(
                 .set_fullscreen(!fullscreen)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        "reload" | "force-reload" => {
+        MenuActionDispatch::Reload { force } => {
             // Ask the renderer first; the actual reload happens via
             // app_reload_confirmed once dirty tabs are resolved (wps_10 A1).
-            let request = ReloadRequest {
-                force: action == "force-reload",
-            };
+            let request = ReloadRequest { force };
             window
                 .emit_to(window.label(), RELOAD_REQUEST_EVENT, request)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        "toggle-dev-tools" => {
+        MenuActionDispatch::ToggleDevTools => {
             #[cfg(debug_assertions)]
             {
                 if window.is_devtools_open() {
@@ -509,17 +587,30 @@ pub fn app_menu_perform(
                 ));
             }
         }
-        "show-about" => show_about_dialog(&window, &state.language.read()),
-        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
-        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
-        | "open-terminal" | "run-multi-agent" => {
+        MenuActionDispatch::ShowAbout => {
+            if let Some(state) = state {
+                show_about_dialog(window, &state.language.read());
+            }
+        }
+        MenuActionDispatch::EmitMenuEvent(action) => {
             window
                 .emit_to(window.label(), &format!("menu:{action}"), ())
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        _ => return Err(AppError::invalid("Unsupported application menu action")),
     }
     Ok(success())
+}
+
+#[tauri::command]
+pub fn app_menu_perform(
+    action: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<SuccessResult> {
+    let Some(dispatch) = route_menu_action(&action) else {
+        return Err(AppError::invalid("Unsupported application menu action"));
+    };
+    perform_window_menu_action(dispatch, &window, Some(&state))
 }
 
 fn show_about_dialog(window: &WebviewWindow, language: &str) {
@@ -704,38 +795,121 @@ pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeMenuItemSpec {
+    id: &'static str,
+    label: &'static str,
+    accelerator: Option<&'static str>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "open-file",
+        label: "Open File…",
+        accelerator: Some("CmdOrCtrl+O"),
+    },
+    NativeMenuItemSpec {
+        id: "open-folder",
+        label: "Open Folder…",
+        accelerator: Some("CmdOrCtrl+Shift+O"),
+    },
+    NativeMenuItemSpec {
+        id: "save",
+        label: "Save",
+        accelerator: Some("CmdOrCtrl+S"),
+    },
+    NativeMenuItemSpec {
+        id: "print",
+        label: "Print…",
+        accelerator: Some("CmdOrCtrl+P"),
+    },
+];
+
+// Custom items (not the predefined close_window/quit): native handling must
+// route through request_quit / the close-requested event so dirty documents
+// are guarded on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W
+// so Cmd+W reaches the renderer shortcut catalog (`file.close`) to close the
+// active document tab instead of closing the whole window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "close-window",
+        label: "Close Window",
+        accelerator: Some("CmdOrCtrl+Shift+W"),
+    },
+    NativeMenuItemSpec {
+        id: "quit-app",
+        label: "Quit Office Agentic",
+        accelerator: Some("CmdOrCtrl+Q"),
+    },
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "reload",
+        label: "Reload",
+        accelerator: Some("CmdOrCtrl+R"),
+    },
+    NativeMenuItemSpec {
+        id: "force-reload",
+        label: "Force Reload",
+        accelerator: Some("CmdOrCtrl+Alt+Shift+R"),
+    },
+    NativeMenuItemSpec {
+        id: "open-terminal",
+        label: "Terminal",
+        accelerator: None,
+    },
+    NativeMenuItemSpec {
+        id: "toggle-fullscreen",
+        label: "Toggle Full Screen",
+        accelerator: Some("F11"),
+    },
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_AGENT_MENU_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "new-agent",
+        label: "New Agent",
+        accelerator: None,
+    },
+    NativeMenuItemSpec {
+        id: "run-multi-agent",
+        label: "Run Multi-Agent Task…",
+        accelerator: Some("CmdOrCtrl+Shift+A"),
+    },
+];
+
+#[cfg(target_os = "macos")]
+fn build_native_menu_item(
+    app: &tauri::AppHandle,
+    spec: NativeMenuItemSpec,
+) -> tauri::Result<tauri::menu::MenuItem<Wry>> {
+    let mut builder = MenuItemBuilder::with_id(spec.id, spec.label);
+    if let Some(accelerator) = spec.accelerator {
+        builder = builder.accelerator(accelerator);
+    }
+    builder.build(app)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<Wry>> {
-    let open_file = MenuItemBuilder::with_id("open-file", "Open File…")
-        .accelerator("CmdOrCtrl+O")
-        .build(app)?;
-    let open_folder = MenuItemBuilder::with_id("open-folder", "Open Folder…")
-        .accelerator("CmdOrCtrl+Shift+O")
-        .build(app)?;
-    let save = MenuItemBuilder::with_id("save", "Save")
-        .accelerator("CmdOrCtrl+S")
-        .build(app)?;
-    let print = MenuItemBuilder::with_id("print", "Print…")
-        .accelerator("CmdOrCtrl+P")
-        .build(app)?;
-    // Custom items (not the predefined close_window/quit): native handling must
-    // route through request_quit / the close-requested event so dirty documents
-    // are guarded on macOS too (wps_10 A1).
-    let close_window = MenuItemBuilder::with_id("close-window", "Close Window")
-        .accelerator("CmdOrCtrl+W")
-        .build(app)?;
-    let quit_app = MenuItemBuilder::with_id("quit-app", "Quit Office Agentic")
-        .accelerator("CmdOrCtrl+Q")
-        .build(app)?;
-    let file = SubmenuBuilder::new(app, "File")
-        .item(&open_file)
-        .item(&open_folder)
-        .item(&save)
-        .item(&print)
-        .separator()
-        .item(&close_window)
-        .item(&quit_app)
-        .build()?;
+    let mut file_builder = SubmenuBuilder::new(app, "File");
+    for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        file_builder = file_builder.item(&item);
+    }
+    file_builder = file_builder.separator();
+    for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        file_builder = file_builder.item(&item);
+    }
+    let file = file_builder.build()?;
+
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -745,26 +919,21 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
         .paste()
         .select_all()
         .build()?;
-    let reload = MenuItemBuilder::with_id("reload", "Reload")
-        .accelerator("CmdOrCtrl+R")
-        .build(app)?;
-    let fullscreen = MenuItemBuilder::with_id("toggle-fullscreen", "Toggle Full Screen")
-        .accelerator("F11")
-        .build(app)?;
-    let terminal = MenuItemBuilder::with_id("open-terminal", "Terminal").build(app)?;
-    let view = SubmenuBuilder::new(app, "View")
-        .item(&reload)
-        .item(&terminal)
-        .item(&fullscreen)
-        .build()?;
-    let new_agent = MenuItemBuilder::with_id("new-agent", "New Agent").build(app)?;
-    let run_multi_agent = MenuItemBuilder::with_id("run-multi-agent", "Run Multi-Agent Task…")
-        .accelerator("CmdOrCtrl+Shift+A")
-        .build(app)?;
-    let agent = SubmenuBuilder::new(app, "Agent")
-        .item(&new_agent)
-        .item(&run_multi_agent)
-        .build()?;
+
+    let mut view_builder = SubmenuBuilder::new(app, "View");
+    for &spec in MACOS_VIEW_MENU_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        view_builder = view_builder.item(&item);
+    }
+    let view = view_builder.build()?;
+
+    let mut agent_builder = SubmenuBuilder::new(app, "Agent");
+    for &spec in MACOS_AGENT_MENU_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        agent_builder = agent_builder.item(&item);
+    }
+    let agent = agent_builder.build()?;
+
     let help = SubmenuBuilder::new(app, "Help").about(None).build()?;
     MenuBuilder::new(app)
         .item(&file)
@@ -777,21 +946,24 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
 
 #[cfg(target_os = "macos")]
 pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
-    match action {
-        "quit-app" => {
+    let Some(dispatch) = route_menu_action(action) else {
+        return;
+    };
+    match dispatch {
+        MenuActionDispatch::Quit => {
             if let Some(state) = app.try_state::<AppState>() {
                 let _ = request_quit(app, &state);
             }
         }
-        "close-window" => {
-            let window = focused_window(app);
-            if let Some(window) = window {
+        MenuActionDispatch::CloseWindow => {
+            if let Some(window) = focused_window(app) {
                 let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
             }
         }
-        _ => {
+        other => {
             if let Some(window) = focused_window(app) {
-                let _ = window.emit_to(window.label(), &format!("menu:{action}"), ());
+                let state = app.try_state::<AppState>();
+                let _ = perform_window_menu_action(other, &window, state.as_deref());
             }
         }
     }
@@ -940,5 +1112,115 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn route_menu_action_shares_native_and_renderer_dispatch_rules() {
+        assert_eq!(route_menu_action("quit"), Some(MenuActionDispatch::Quit));
+        assert_eq!(
+            route_menu_action("quit-app"),
+            Some(MenuActionDispatch::Quit)
+        );
+        assert_eq!(
+            route_menu_action("close-window"),
+            Some(MenuActionDispatch::CloseWindow)
+        );
+        assert_eq!(
+            route_menu_action("toggle-fullscreen"),
+            Some(MenuActionDispatch::ToggleFullscreen)
+        );
+        assert_eq!(
+            route_menu_action("reload"),
+            Some(MenuActionDispatch::Reload { force: false })
+        );
+        assert_eq!(
+            route_menu_action("force-reload"),
+            Some(MenuActionDispatch::Reload { force: true })
+        );
+        assert_eq!(
+            route_menu_action("toggle-dev-tools"),
+            Some(MenuActionDispatch::ToggleDevTools)
+        );
+        assert_eq!(
+            route_menu_action("show-about"),
+            Some(MenuActionDispatch::ShowAbout)
+        );
+        assert_eq!(
+            route_menu_action("open-file"),
+            Some(MenuActionDispatch::EmitMenuEvent("open-file"))
+        );
+        assert_eq!(
+            route_menu_action("open-terminal"),
+            Some(MenuActionDispatch::EmitMenuEvent("open-terminal"))
+        );
+        assert_eq!(route_menu_action("unknown-menu-action"), None);
+    }
+
+    #[test]
+    fn macos_application_menu_rebinds_close_window_and_routes_view_actions_natively() {
+        let all_specs = MACOS_FILE_MENU_PRIMARY_ITEMS
+            .iter()
+            .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
+            .chain(MACOS_VIEW_MENU_ITEMS.iter())
+            .chain(MACOS_AGENT_MENU_ITEMS.iter());
+
+        for spec in all_specs.clone() {
+            assert_ne!(
+                spec.accelerator,
+                Some("CmdOrCtrl+W"),
+                "macOS menu item '{}' must not bind CmdOrCtrl+W so Cmd+W reaches renderer tab close",
+                spec.id
+            );
+            assert!(
+                route_menu_action(spec.id).is_some(),
+                "macOS menu item '{}' must be handled by route_menu_action",
+                spec.id
+            );
+        }
+
+        let close_window = MACOS_FILE_MENU_LIFECYCLE_ITEMS
+            .iter()
+            .find(|spec| spec.id == "close-window")
+            .expect("close-window menu item must exist");
+        assert_eq!(close_window.accelerator, Some("CmdOrCtrl+Shift+W"));
+
+        let view_ids: Vec<&str> = MACOS_VIEW_MENU_ITEMS.iter().map(|spec| spec.id).collect();
+        assert!(view_ids.contains(&"reload"));
+        assert!(view_ids.contains(&"force-reload"));
+        assert!(view_ids.contains(&"toggle-fullscreen"));
+        assert_eq!(
+            route_menu_action("reload"),
+            Some(MenuActionDispatch::Reload { force: false })
+        );
+        assert_eq!(
+            route_menu_action("force-reload"),
+            Some(MenuActionDispatch::Reload { force: true })
+        );
+        assert_eq!(
+            route_menu_action("toggle-fullscreen"),
+            Some(MenuActionDispatch::ToggleFullscreen)
+        );
+    }
+
+    #[test]
+    fn build_force_reload_url_busts_cache_without_duplicating_param_or_breaking_origin() {
+        let tauri_url = url::Url::parse("tauri://localhost/index.html").unwrap();
+        let busted = build_force_reload_url(&tauri_url, "123-1").unwrap();
+        assert_eq!(
+            busted.as_str(),
+            "tauri://localhost/index.html?_wae_reload=123-1"
+        );
+        assert!(crate::security::navigation_allowed(&busted, None));
+
+        let existing =
+            url::Url::parse("http://127.0.0.1:24321/?tab=1&_wae_reload=old#section").unwrap();
+        let replaced = build_force_reload_url(&existing, "456-2").unwrap();
+        assert_eq!(
+            replaced.as_str(),
+            "http://127.0.0.1:24321/?tab=1&_wae_reload=456-2#section"
+        );
+
+        let blank = url::Url::parse("about:blank").unwrap();
+        assert_eq!(build_force_reload_url(&blank, "789-3"), None);
     }
 }
