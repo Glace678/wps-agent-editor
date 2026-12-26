@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import React, { useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import {
+
+const require = createRequire(import.meta.url)
+const {
   DocumentZoom,
   invokeDocumentZoomCommand,
   useDocumentZoom,
-} from '../src/components/layout/modules/DocumentZoom.tsx'
-import {
+} = require('../src/components/layout/modules/DocumentZoom.tsx')
+const {
   DEFAULT_PDF_FIT_MODE,
   DEFAULT_PDF_LAYOUT,
   DEFAULT_PDF_VIEW_STATE_CAPACITY,
@@ -18,8 +21,8 @@ import {
   PdfViewStateCache,
   clampPdfPage,
   computeRestoredPdfPageTargets,
-} from '../src/lightweight-office/editors/pdf-view-state-cache.ts'
-import { usePdfViewport } from '../src/lightweight-office/editors/use-pdf-viewport.ts'
+} = require('../src/lightweight-office/editors/pdf-view-state-cache.ts')
+const { usePdfViewport } = require('../src/lightweight-office/editors/use-pdf-viewport.ts')
 
 const { act, createElement } = React
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -96,7 +99,6 @@ function testBoundedLruEvictionAndNormalization() {
   cache.set('/docs/c.pdf', makeSnapshot({ currentPage: 7, scrollTop: 2100, fitMode: 'width' }))
   assert.equal(cache.size, 3)
 
-  // Touch /docs/a.pdf so it becomes MRU; /docs/b.pdf becomes LRU.
   const hitA = cache.get('/docs//a.pdf')
   assert.ok(hitA, 'normalized path lookup must hit cached entry')
   assert.equal(hitA.currentPage, 5)
@@ -105,13 +107,11 @@ function testBoundedLruEvictionAndNormalization() {
   assert.equal(hitA.layout, 'two')
   assert.equal(hitA.zoom, 1)
 
-  // Defensive copy: mutating returned snapshot must not mutate cached entry.
   hitA.currentPage = 99
   hitA.zoom = 4
   assert.equal(cache.peek('/docs/a.pdf')?.currentPage, 5)
   assert.equal(cache.peek('/docs/a.pdf')?.zoom, 1)
 
-  // Inserting a 4th entry evicts /docs/b.pdf (LRU), keeping a, c, d.
   cache.set('/docs/d.pdf', makeSnapshot({ currentPage: 3 }))
   assert.equal(cache.size, 3)
   assert.equal(cache.get('/docs/b.pdf'), undefined, 'oldest unaccessed entry must be evicted')
@@ -119,14 +119,12 @@ function testBoundedLruEvictionAndNormalization() {
   assert.ok(cache.get('/docs/c.pdf'))
   assert.ok(cache.get('/docs/d.pdf'))
 
-  // Path normalization for Windows-style slashes and UNC paths.
   const pathCache = new PdfViewStateCache(10)
   pathCache.set('C:\\workspace\\\\pdfs\\report.pdf', makeSnapshot({ currentPage: 4, zoom: 1.25 }))
   assert.equal(pathCache.get('C:/workspace/pdfs/report.pdf')?.currentPage, 4)
   pathCache.set('\\\\server\\share\\deck.pdf', makeSnapshot({ currentPage: 8 }))
   assert.equal(pathCache.get('//server/share//deck.pdf')?.currentPage, 8)
 
-  // Value sanitization.
   pathCache.set('/docs/sanitize.pdf', makeSnapshot({
     currentPage: -3,
     scrollTop: -50,
@@ -140,7 +138,6 @@ function testBoundedLruEvictionAndNormalization() {
   assert.equal(sanitized.scrollLeft, 0)
   assert.equal(sanitized.zoom, 5)
 
-  // Default 64-entry capacity stays strictly bounded.
   const fullCache = new PdfViewStateCache()
   for (let i = 0; i < 80; i += 1) {
     fullCache.set(`/docs/file-${i}.pdf`, makeSnapshot({ currentPage: i + 1 }))
@@ -180,7 +177,6 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
   const rootHandle = createRoot(host)
   const cache = new PdfViewStateCache(8)
 
-  // Seed global document zoom (e.g. from a Word tab) to 120%.
   window.localStorage.setItem('officeagentic-document-zoom', '1.2')
 
   let api = null
@@ -227,14 +223,12 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
       )
     })
 
-    // Tab A starts at local defaults (100%, single, custom), NOT inheriting global 120%.
     assert.equal(globalZoomPercent, 120)
     assert.equal(api.zoom, 1)
     assert.equal(api.displayPercent, 100)
     assert.equal(api.layout, 'single')
     assert.equal(api.fitMode, 'custom')
 
-    // Configure Tab A: two-page layout, 100% zoom, page 5, 90deg rotation, scroll offset.
     await act(async () => {
       api.setLayoutMode('two')
     })
@@ -247,7 +241,6 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
       ...api.getViewportSnapshot(),
     })
 
-    // Switch to unseen Tab B: restoreViewport(undefined) resets layout/fitMode/zoom to defaults.
     await act(async () => {
       api.restoreViewport(cache.get('/docs/tab-b.pdf'))
     })
@@ -256,7 +249,6 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
     assert.equal(api.zoom, 1)
     assert.equal(api.displayPercent, 100)
 
-    // Zoom Tab B to 150% via top-level DocumentZoom override bridge (Ctrl+/menu command).
     await act(async () => {
       for (let i = 0; i < 5; i += 1) {
         assert.equal(invokeDocumentZoomCommand('zoomIn'), true)
@@ -265,11 +257,9 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
     assert.equal(api.zoom, 1.5)
     assert.equal(api.displayPercent, 150)
 
-    // Global DocumentZoom and localStorage must remain completely untouched.
     assert.equal(window.localStorage.getItem('officeagentic-document-zoom'), '1.2')
     assert.equal(globalZoomPercent, 120)
 
-    // Save Tab B and switch back to Tab A.
     cache.set('/docs/tab-b.pdf', {
       currentPage: 2,
       scrollTop: 640,
@@ -291,12 +281,10 @@ async function testPerFileViewportAndGlobalZoomIsolation() {
     assert.equal(api.zoom, 1)
     assert.equal(api.displayPercent, 100)
 
-    // Tab B's saved snapshot must remain 150% / single.
     const savedB = cache.peek('/docs/tab-b.pdf')
     assert.equal(savedB?.zoom, 1.5)
     assert.equal(savedB?.layout, 'single')
 
-    // Simulate switching to a non-PDF tab (unmount PdfViewer) and returning to Tab B (remount).
     await act(async () => {
       rootHandle.render(createElement(DocumentZoom, null, createElement(GlobalZoomProbe)))
     })

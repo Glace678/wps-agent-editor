@@ -62,6 +62,7 @@ export function usePdfViewport({
     if (!el) return
     const measure = () => {
       const width = el.clientWidth, height = el.clientHeight
+      if (width <= 0 || height <= 0) return
       setBox(previous => previous.width === width && previous.height === height ? previous : { width, height })
     }
     measure()
@@ -162,15 +163,16 @@ export function usePdfViewport({
     [zoomInPdf, zoomOutPdf, zoomResetPdf],
   )
 
-  const goToPage = useCallback((value: number) => {
+  const goToPage = useCallback((raw: number) => {
+    if (pages.length === 0) return
+    const pageNumber = Math.min(Math.max(Math.round(raw), 1), pages.length)
     const el = scrollRef.current
-    if (!el || !pages.length) return
-    const pageNumber = Math.min(Math.max(Math.round(value) || 1, 1), pages.length)
+    if (!el) return
     const page = el.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
     if (!page) return
     const top = page.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
-    el.scrollTo({ top: Math.max(0, top - PAGE_GAP) })
     currentPageRef.current = pageNumber
+    el.scrollTo({ top: Math.max(0, top - PAGE_GAP) })
     setCurrentPage(pageNumber)
   }, [currentPageRef, pages.length, scrollRef, setCurrentPage])
 
