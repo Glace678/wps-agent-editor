@@ -10,6 +10,7 @@ import {
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
+import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
 import { documentBridge } from '../agent/document-bridge'
 import { onPreparedFileCacheInvalidate, readFileBytes } from '../utils/file-io'
 import { CODE_FONT_LINE_HEIGHT_RATIO, CODE_FONT_SIZE_DEFAULT, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
@@ -479,14 +480,22 @@ export function useMonacoDocument({
     void mount()
 
     let wheelAccumulator = 0
+    let wheelDirection: -1 | 0 | 1 = 0
     const onWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return
       event.preventDefault()
       event.stopPropagation()
-      wheelAccumulator += event.deltaY
-      const steps = Math.trunc(wheelAccumulator / 100)
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
+      const direction = Math.sign(delta) as -1 | 1
+      if (wheelDirection !== 0 && wheelDirection !== direction) {
+        wheelAccumulator = 0
+      }
+      wheelDirection = direction
+      wheelAccumulator += delta
+      const { steps, remainder } = consumeWheelZoomSteps(wheelAccumulator)
+      wheelAccumulator = remainder
       if (steps === 0) return
-      wheelAccumulator -= steps * 100
       changeFontSize(-steps)
     }
     host.addEventListener('wheel', onWheel, { passive: false, capture: true })

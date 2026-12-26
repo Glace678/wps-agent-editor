@@ -19,7 +19,7 @@ import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
 import './code-debug.css'
 import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
-import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
+import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, computeCodeEditorFontMetrics, DEBUGGER_EXTENSIONS, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { useMonacoDocument } from './use-monaco-document'
@@ -548,6 +548,19 @@ export function CodeEditor({
   })
 
   useEffect(() => {
+    const editor = editorRef.current
+    if (!editor || loadState !== 'ready') return
+    const { fontSize: nextFontSize, lineHeight } = computeCodeEditorFontMetrics(
+      fontSize / CODE_FONT_SIZE_DEFAULT,
+    )
+    editor.updateOptions({
+      fontSize: nextFontSize,
+      lineHeight,
+    })
+    editor.layout()
+  }, [fontSize, loadState])
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
       const target = event.target
@@ -644,12 +657,6 @@ export function CodeEditor({
 
   const editorZoom = fontSize / CODE_FONT_SIZE_DEFAULT
   const zoomPercent = Math.round(editorZoom * 100)
-  const editorHostStyle: CSSProperties = {
-    width: `${100 / editorZoom}%`,
-    height: `${100 / editorZoom}%`,
-    transform: `scale(${editorZoom})`,
-    transformOrigin: 'left top',
-  }
 
   const debugTooltipClass = 'h-7 w-7'
 
@@ -814,15 +821,14 @@ export function CodeEditor({
         <div className="relative min-h-0 flex-1">
           <div
             ref={editorHostRef}
-            className="absolute left-0 top-0"
+            className="absolute inset-0 h-full w-full"
             data-testid="monaco-editor-host"
             data-code-zoom={editorZoom}
-            style={editorHostStyle}
           />
           {agentCursor && (
             <div
               className="pointer-events-none absolute z-20"
-              style={{ left: agentCursor.x * editorZoom, top: agentCursor.y * editorZoom }}
+              style={{ left: agentCursor.x, top: agentCursor.y }}
               data-testid="agent-live-cursor"
             >
               <MousePointer2 className="absolute -left-1 -top-1 h-4 w-4 fill-fuchsia-500 text-fuchsia-700 drop-shadow" />
