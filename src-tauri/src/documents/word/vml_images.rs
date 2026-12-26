@@ -10,6 +10,9 @@ pub(super) fn normalize_vml_images(
         let XmlNode::Element(element) = node else {
             continue;
         };
+        if element.is("mc:Fallback") {
+            continue;
+        }
         if matches!(element.name(), b"w:pict" | b"w:object") {
             if let Some(candidate) = simple_vml_image(element, image_relationship_ids) {
                 let replacement = drawing_element(candidate, drawing_ids.allocate()?)?;
@@ -50,7 +53,6 @@ fn simple_vml_image<'a>(
             "alt",
             "stroked",
             "filled",
-            "o:ole",
             "o:preferrelative",
             "coordsize",
         ],
@@ -125,11 +127,17 @@ fn shape_children_are_safe(shape: &XmlElement) -> bool {
                     && attributes_allowed(
                         element,
                         &["on", "color", "color2", "focussize", "opacity"],
-                    ) => {}
+                    )
+                    && element
+                        .attribute("on")
+                        .is_some_and(|value| matches!(value, "f" | "false" | "0")) => {}
             XmlNode::Element(element)
                 if element.is("v:stroke")
                     && element.is_empty_element()
-                    && attributes_allowed(element, &["on", "color", "weight", "opacity"]) => {}
+                    && attributes_allowed(element, &["on", "color", "weight", "opacity"])
+                    && element
+                        .attribute("on")
+                        .is_some_and(|value| matches!(value, "f" | "false" | "0")) => {}
             XmlNode::Element(element)
                 if element.is("w10:wrap")
                     && element.is_empty_element()
@@ -148,57 +156,8 @@ fn shape_children_are_safe(shape: &XmlElement) -> bool {
 }
 
 fn object_children_are_safe(object: &XmlElement) -> bool {
-    let mut shape_count = 0_usize;
-    let mut ole_count = 0_usize;
-    for child in &object.children {
-        match child {
-            XmlNode::Element(element) if element.is("v:shape") => shape_count += 1,
-            XmlNode::Element(element) if element.is("o:OLEObject") => {
-                ole_count += 1;
-                if !ole_object_is_safe(element) {
-                    return false;
-                }
-            }
-            XmlNode::Raw(event) if raw_event_is_whitespace(event) => {}
-            XmlNode::Element(_) | XmlNode::Raw(_) => return false,
-        }
-    }
-    shape_count == 1 && ole_count <= 1
-}
-
-fn ole_object_is_safe(object: &XmlElement) -> bool {
-    if !attributes_allowed(
-        object,
-        &[
-            "Type",
-            "ProgID",
-            "ShapeID",
-            "DrawAspect",
-            "ObjectID",
-            "r:id",
-        ],
-    ) {
-        return false;
-    }
-    if object
-        .attribute("Type")
-        .is_some_and(|value| value != "Embed")
-        || object
-            .attribute("DrawAspect")
-            .is_some_and(|value| value != "Content")
-    {
-        return false;
-    }
-    object.children.iter().all(|child| match child {
-        XmlNode::Element(element) if element.is("o:LockedField") => {
-            if !attributes_allowed(element, &[]) {
-                return false;
-            }
-            element_text(element).is_some_and(|value| matches!(value.as_str(), "true" | "false"))
-        }
-        XmlNode::Raw(event) if raw_event_is_whitespace(event) => true,
-        _ => false,
-    })
+    attributes_allowed(object, &["w:dxaOrig", "w:dyaOrig"])
+        && only_element_and_whitespace(&object.children, "v:shape")
 }
 
 fn parse_simple_image_style(style: &str) -> Option<(u64, u64)> {
@@ -229,15 +188,15 @@ fn css_length_to_emu(value: &str) -> Option<u64> {
     }
     let unit = value[split..].trim().to_ascii_lowercase();
     let multiplier = match unit.as_str() {
-        "" | "pt" => 12_700_f64,
+        "pt" => 12_700_f64,
         "in" => 914_400_f64,
         "cm" => 360_000_f64,
         "mm" => 36_000_f64,
-        "px" => 9_525_f64,
+        "" | "px" => 9_525_f64,
         _ => return None,
     };
     let emu = number * multiplier;
-    (emu.is_finite() && emu >= 1.0 && emu <= u32::MAX as f64).then(|| emu.round() as u64)
+    (emu.is_finite() && emu >= 1.0 && emu <= i32::MAX as f64).then(|| emu.round() as u64)
 }
 
 fn drawing_element(candidate: VmlImage<'_>, document_property_id: u32) -> AppResult<XmlElement> {
