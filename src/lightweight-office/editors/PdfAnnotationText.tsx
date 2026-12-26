@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
-import { renderLineSpansHtml } from '../pdf/pdf-inline-edit-dom'
+import { extractClipboardPlainText, renderLineSpansHtml } from '../pdf/pdf-inline-edit-dom'
 import { hasHeterogeneousSpans, measureSpaceWidthPt, pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
 import { PDF_TEXT_WRAP_TOLERANCE } from '../pdf/pdf-text-paragraphs'
 import type { PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
@@ -14,6 +14,32 @@ interface AnnotationTextProps {
   onInput: (id: string) => void
   onSave: () => void
   onFinish: (record: PdfTextAnnotationRecord, node: HTMLElement, next: EventTarget | null, cancelled: boolean) => boolean | void
+}
+
+function insertPlainTextAtSelection(target: HTMLElement, text: string): void {
+  if (!text) return
+  try {
+    if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) {
+      return
+    }
+  } catch {
+    // Fall back to Selection/Range insertion when execCommand is unavailable.
+  }
+  const selection = window.getSelection()
+  if (selection && selection.rangeCount > 0) {
+    const range = selection.getRangeAt(0)
+    if (target.contains(range.commonAncestorContainer)) {
+      range.deleteContents()
+      const textNode = document.createTextNode(text)
+      range.insertNode(textNode)
+      range.setStartAfter(textNode)
+      range.collapse(true)
+      selection.removeAllRanges()
+      selection.addRange(range)
+      return
+    }
+  }
+  target.appendChild(document.createTextNode(text))
 }
 
 /** Own the editable DOM node: keep it stable across selection, style changes and save shortcuts. */
@@ -85,6 +111,20 @@ export function PdfAnnotationText({
         }}
         onInput={(event) => {
           // 用户一旦改过内容就不再算“新建未输入”，失焦时按实际内容提交/删除
+          if (event.currentTarget.innerText !== annotation.text) {
+            onInput(annotation.id)
+          }
+        }}
+        onPaste={(event) => {
+          event.preventDefault()
+          const plainText = extractClipboardPlainText(
+            event.clipboardData,
+            annotation.color,
+            annotation.font.weight >= 700,
+            annotation.font.style !== 'normal',
+          )
+          if (!plainText) return
+          insertPlainTextAtSelection(event.currentTarget, plainText)
           if (event.currentTarget.innerText !== annotation.text) {
             onInput(annotation.id)
           }
