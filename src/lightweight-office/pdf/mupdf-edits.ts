@@ -6,6 +6,69 @@ import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeRect } from './mupdf-geometry'
 import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
 import { applyTextAppearance } from './mupdf-appearance'
+import { removeTargetedPageImage } from './mupdf-image-delete'
+
+/**
+ * Temporarily detach all pre-existing `/Annots` entries on a page while running
+ * `action` (e.g. `applyRedactions`), then restore them in their original order
+ * inside the same `withOperation` journal transaction. Preserves `/AP` streams,
+ * `WAE` metadata dictionaries, indirect object IDs, and unrelated `Redact`
+ * annotations without re-rasterization.
+ */
+function withStashedPageAnnotations(
+  state: OpenDocumentState,
+  pageIndex: number,
+  action: (page: InstanceType<typeof mupdf.PDFPage>) => void,
+): void {
+  const stashed: InstanceType<typeof mupdf.PDFObject>[] = []
+  const pageObj = state.document.findPage(pageIndex)
+  try {
+    const existingAnnots = pageObj.get('Annots')
+    try {
+      if (existingAnnots.isArray()) {
+        for (let i = 0; i < existingAnnots.length; i += 1) {
+          stashed.push(existingAnnots.get(i))
+        }
+      }
+    } finally {
+      destroyObject(existingAnnots)
+    }
+    if (stashed.length > 0) {
+      pageObj.delete('Annots')
+    }
+  } catch (error) {
+    for (const item of stashed) destroyObject(item)
+    throw error
+  } finally {
+    destroyObject(pageObj)
+  }
+
+  try {
+    // Load a fresh PDFPage after detaching /Annots so MuPDF's C-side
+    // page->annots list contains zero pre-existing annotations during redaction.
+    const workPage = state.document.loadPage(pageIndex)
+    try {
+      action(workPage)
+    } finally {
+      destroyObject(workPage)
+    }
+  } finally {
+    if (stashed.length > 0) {
+      const restorePageObj = state.document.findPage(pageIndex)
+      const restored = state.document.newArray()
+      try {
+        for (const item of stashed) {
+          restored.push(item)
+        }
+        restorePageObj.put('Annots', restored)
+      } finally {
+        destroyObject(restored)
+        destroyObject(restorePageObj)
+        for (const item of stashed) destroyObject(item)
+      }
+    }
+  }
+}
 
 export function withOperation(
   state: OpenDocumentState,
@@ -134,17 +197,22 @@ export function replaceBodyText(
   // An explicit empty list would create no redactions (erasure skipped) yet still
   // insert the replacement FreeText, leaving the original and new text overlapping.
   // Fall back to the main rect so erasure always happens together with insertion.
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
   const rects = redactionRects.length > 0 ? redactionRects : [redactionRect]
-  const page = state.document.loadPage(pageIndex)
-  try {
+
+  // Stash pre-existing /Annots around applyRedactions so overlapping WAE notes,
+  // stamps, and unrelated pending Redact annotations are never disturbed.
+  withStashedPageAnnotations(state, pageIndex, (workPage) => {
     const redactions: InstanceType<typeof mupdf.PDFAnnotation>[] = []
     try {
       // Redact each source line, so gaps/indents in a paragraph cannot erase nearby text.
       for (const rect of rects) {
-        const sourceRect = denormalizeRect(page, rect)
+        const sourceRect = denormalizeRect(workPage, rect)
         const lineHeight = sourceRect[3] - sourceRect[1]
         const padding = Math.min(1, Math.max(0.2, lineHeight * 0.12))
-        const redaction = page.createAnnotation('Redact')
+        const redaction = workPage.createAnnotation('Redact')
         redactions.push(redaction)
         redaction.setRect([
           sourceRect[0] - padding, sourceRect[1] - padding,
@@ -153,7 +221,7 @@ export function replaceBodyText(
         redaction.update()
       }
       // black_boxes=false：不绘制填充块；图片/矢量保持原样（NONE）；只移除文字。
-      page.applyRedactions(
+      workPage.applyRedactions(
         false,
         mupdf.PDFPage.REDACT_IMAGE_NONE,
         mupdf.PDFPage.REDACT_LINE_ART_NONE,
@@ -163,15 +231,20 @@ export function replaceBodyText(
       // applyRedactions 会一并删除 Redact 注释本身；这里兜底释放引用。
       for (const redaction of redactions) {
         try {
-          page.deleteAnnotation(redaction)
+          workPage.deleteAnnotation(redaction)
         } catch {
           // 注释已被 applyRedactions 移除。
         }
         destroyObject(redaction)
       }
     }
+  })
 
-    if (record.text) {
+  if (record.text) {
+    // Load a fresh PDFPage after /Annots restoration so the new FreeText
+    // appends cleanly to the restored annotation list.
+    const page = state.document.loadPage(pageIndex)
+    try {
       const annotation = page.createAnnotation('FreeText')
       try {
         annotation.setName(`WAE:${record.id}`)
@@ -180,9 +253,9 @@ export function replaceBodyText(
       } finally {
         destroyObject(annotation)
       }
+    } finally {
+      destroyObject(page)
     }
-  } finally {
-    destroyObject(page)
   }
 }
 
@@ -205,28 +278,5 @@ export function deletePageImage(
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
   }
-  const page = state.document.loadPage(pageIndex)
-  try {
-    const sourceRect = denormalizeRect(page, rect)
-    const redaction = page.createAnnotation('Redact')
-    try {
-      redaction.setRect(sourceRect)
-      redaction.update()
-      page.applyRedactions(
-        false,
-        mupdf.PDFPage.REDACT_IMAGE_REMOVE,
-        mupdf.PDFPage.REDACT_LINE_ART_NONE,
-        mupdf.PDFPage.REDACT_TEXT_NONE,
-      )
-    } finally {
-      try {
-        page.deleteAnnotation(redaction)
-      } catch {
-        // Redact annotation already removed by applyRedactions.
-      }
-      destroyObject(redaction)
-    }
-  } finally {
-    destroyObject(page)
-  }
+  removeTargetedPageImage(state, pageIndex, rect, withStashedPageAnnotations)
 }
