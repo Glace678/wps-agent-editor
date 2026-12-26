@@ -234,6 +234,46 @@ export function createPdfBridgeAdapter(
   }
 
   return {
+    isReady(): boolean {
+      return Boolean(getOptions().clientRef.current)
+    },
+
+    canEdit(): boolean {
+      const ctx = getOptions()
+      return Boolean(ctx.clientRef.current && ctx.canAnnotate)
+    },
+
+    async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
+      if (!Number.isInteger(count) || count <= 0) return true
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.undo !== 'function') return false
+
+      const res = await enqueueAgentMutation(ctx, client, async () => {
+        let remaining = count
+        let lastUndoResult: PdfMutationResult | null = null
+        while (remaining > 0) {
+          if (ctx.clientRef.current !== client) break
+          try {
+            ctx.editEpochRef.current += 1
+            lastUndoResult = await client.undo()
+            remaining -= 1
+          } catch {
+            break
+          }
+        }
+        if (ctx.clientRef.current === client) {
+          if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+          for (const pageIndex of new Set(mutatedBodyPages)) {
+            refreshPage(client, pageIndex)
+          }
+        }
+        cachedExtractRef.current = null
+        return { success: remaining === 0, changed: remaining !== 0 }
+      })
+      return res.success
+    },
+
     async readDocument(readOptions?: PdfExtractTextOptions): Promise<string> {
       const { clientRef, editEpochRef } = getOptions()
       const client = clientRef.current
@@ -453,6 +493,8 @@ export function createPdfBridgeAdapter(
           changed: true,
           replaced: totalReplaced,
           updatedPages: [...updatedPages].sort((a, b) => a - b),
+          appliedSteps,
+          mutatedBodyPages: [...mutatedBodyPages].sort((a, b) => a - b),
         }
       })
     },
@@ -497,7 +539,7 @@ export function createPdfBridgeAdapter(
         if (ctx.clientRef.current !== client) return { success: false, changed: false, error: 'PDF changed during edit' }
         ctx.applyMutationResult(result)
         cachedExtractRef.current = null
-        return { success: true, changed: true, page: pageIndex + 1 }
+        return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
       })
     },
   }

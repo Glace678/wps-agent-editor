@@ -530,6 +530,112 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
   }
 }
 
+export interface ExcelCellRollbackEntry {
+  row: number
+  col: number
+  sheetId?: string
+  previousValue: unknown
+}
+
+export function validateExcelBatchCommand(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+): string | null {
+  if (command.action === 'setCellValue') {
+    const resolved = resolveSingleWrite(workbook, command)
+    return 'error' in resolved ? resolved.error : null
+  }
+  if (command.action === 'setCells') {
+    const items = Array.isArray(command.cells) ? command.cells : []
+    if (items.length === 0) {
+      return 'set_cells requires a non-empty cells array'
+    }
+    for (let i = 0; i < items.length; i++) {
+      const resolved = resolveSingleWrite(
+        workbook,
+        {
+          ...items[i],
+          allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
+        },
+        command.sheet,
+      )
+      if ('error' in resolved) {
+        return `Cell #${i + 1}: ${resolved.error}`
+      }
+    }
+    return null
+  }
+  return null
+}
+
+export function captureExcelCommandRollbackEntries(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+): ExcelCellRollbackEntry[] | null {
+  if (typeof workbook.setCellValue !== 'function') return null
+  if (command.action === 'setCellValue') {
+    const resolved = resolveSingleWrite(workbook, command)
+    if ('error' in resolved) return []
+    return [{
+      row: resolved.row,
+      col: resolved.col,
+      sheetId: resolved.sheetId,
+      previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+    }]
+  }
+  if (command.action === 'setCells') {
+    const items = Array.isArray(command.cells) ? command.cells : []
+    if (items.length === 0) return []
+    const entries: ExcelCellRollbackEntry[] = []
+    for (let i = 0; i < items.length; i++) {
+      const resolved = resolveSingleWrite(
+        workbook,
+        {
+          ...items[i],
+          allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
+        },
+        command.sheet,
+      )
+      if ('error' in resolved) return []
+      entries.push({
+        row: resolved.row,
+        col: resolved.col,
+        sheetId: resolved.sheetId,
+        previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+      })
+    }
+    return entries
+  }
+  return []
+}
+
+export function rollbackExcelCellWrites(
+  workbook: WorkbookInstance,
+  entries: ExcelCellRollbackEntry[],
+): boolean {
+  if (entries.length === 0) return true
+  if (typeof workbook.setCellValue !== 'function') return false
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    try {
+      applyCellWrite(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
+    } catch {
+      return false
+    }
+  }
+  if (typeof workbook.calculateFormula === 'function') {
+    const sheetIds = new Set(entries.map((e) => e.sheetId))
+    for (const id of sheetIds) {
+      try {
+        workbook.calculateFormula(id)
+      } catch {
+        /* ignore recalculation errors on mock instances */
+      }
+    }
+  }
+  return true
+}
+
 export function setExcelCellValue(
   workbook: WorkbookInstance,
   command: AgentEditCommand,

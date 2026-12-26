@@ -8,6 +8,9 @@ import {
 } from '../src/lightweight-office/agent/document-bridge'
 import { LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import { createPdfBridgeAdapter, type UsePdfBridgeAdapterOptions } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import type { PdfMutationResult, PdfTextAnnotationRecord, PdfTextLayer } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
@@ -1276,6 +1279,634 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
+  // 1. Plain-text batch: silent rollback emits zero subscribePlainText notifications,
+  // and multi-step success emits exactly one atomic notification.
+  {
+    const notifications: string[] = []
+    documentBridge.setPlainText('alpha beta', 'silent-batch.txt', 'system')
+    const unsub = documentBridge.subscribePlainText((text) => notifications.push(text))
+    try {
+      const failedPlain = await documentBridge.execute({
+        action: 'batchEdits',
+        edits: [
+          { tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } },
+          { tool: 'replace_text', args: { search: 'NON_EXISTENT', replace: 'X' } },
+        ],
+      }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
+      assert.equal(failedPlain.success, false)
+      assert.equal(failedPlain.changed, false)
+      assert.equal(failedPlain.rolledBack, true)
+      assert.equal(failedPlain.appliedCount, 0)
+      assert.equal(failedPlain.failedIndex, 1)
+      assert.equal(documentBridge.getState().plainText, 'alpha beta')
+      assert.equal(documentBridge.getState().revision, 0)
+      assert.deepEqual(notifications, [], 'rolled-back plain-text batch must emit zero listener notifications')
+
+      const okPlain = await documentBridge.execute({
+        action: 'batchEdits',
+        edits: [
+          { tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } },
+          { tool: 'replace_text', args: { search: 'beta', replace: 'BETA' } },
+        ],
+      }) as { success: boolean; changed?: boolean; appliedCount?: number }
+      assert.equal(okPlain.success, true)
+      assert.equal(okPlain.changed, true)
+      assert.equal(okPlain.appliedCount, 2)
+      assert.equal(documentBridge.getState().plainText, 'ALPHA BETA')
+      assert.equal(documentBridge.getState().revision, 1)
+      assert.deepEqual(notifications, ['ALPHA BETA'], 'successful plain-text batch must emit a single atomic notification')
+    } finally {
+      unsub()
+      documentBridge.clear()
+    }
+  }
+
+  // 2. Excel: semantic pre-validation before step 1, mid-batch rollback with formula recalc,
+  // and partial-rollback fallback when inverse write fails.
+  {
+    const sheetData: any[][] = [
+      [{ v: 'orig-A1', m: 'orig-A1' }, { v: 10, m: '10', f: '=SUM(C1:C1)' }, { v: 10, m: '10' }],
+      [{ v: 'anchor', m: 'anchor' }, null, { v: 'C2', m: 'C2' }],
+    ]
+    const sheets = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        data: sheetData,
+        config: {
+          merge: { '1_0': { r: 1, c: 0, rs: 1, cs: 2 } }, // A2:B2 merged, B2 is covered
+        },
+      },
+    ]
+    let setCalls = 0
+    let recalcCalls = 0
+    let failOnWriteCall: number | null = null
+    let failOnRollbackWrite = false
+
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        setCalls += 1
+        if (failOnWriteCall !== null && setCalls === failOnWriteCall) {
+          throw new Error('SIMULATED_WRITE_ERROR')
+        }
+        if (failOnRollbackWrite && v === 'orig-A1') {
+          throw new Error('SIMULATED_ROLLBACK_ERROR')
+        }
+        while (sheetData.length <= r) sheetData.push([])
+        if (v === null) {
+          sheetData[r][c] = null
+        } else if (typeof v === 'string' && v.startsWith('=')) {
+          sheetData[r][c] = { f: v, v: 42, m: '42' }
+        } else {
+          sheetData[r][c] = { v, m: String(v) }
+        }
+      },
+      calculateFormula: () => { recalcCalls += 1 },
+    }
+
+    documentBridge.setExcel(workbook as never, 'prevalidate-rollback.xlsx')
+
+    // (a) Formula guard in step 2 fails during pre-validation before step 1 mutates A1.
+    const formulaPreFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'SHOULD_NOT_WRITE' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'OVERWRITE_FORMULA' } },
+      ],
+    }) as { success: boolean; changed?: boolean; appliedCount?: number; failedIndex?: number; error?: string; results?: unknown[] }
+    assert.equal(formulaPreFail.success, false)
+    assert.equal(formulaPreFail.changed, false)
+    assert.equal(formulaPreFail.appliedCount, 0)
+    assert.equal(formulaPreFail.failedIndex, 1)
+    assert.match(formulaPreFail.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.deepEqual(formulaPreFail.results, [])
+    assert.equal(setCalls, 0)
+    assert.equal(sheetData[0][0].v, 'orig-A1')
+
+    // (b) Merged-cell violation in step 2 fails during pre-validation before step 1 mutates A1.
+    const mergePreFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'SHOULD_NOT_WRITE' } },
+        { tool: 'set_cells', args: { cells: [{ ref: 'B2', value: 'COVERED' }] } },
+      ],
+    }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string; results?: unknown[] }
+    assert.equal(mergePreFail.success, false)
+    assert.equal(mergePreFail.changed, false)
+    assert.equal(mergePreFail.failedIndex, 1)
+    assert.match(mergePreFail.error ?? '', /MERGED_CELL_COVERED/)
+    assert.deepEqual(mergePreFail.results, [])
+    assert.equal(setCalls, 0)
+
+    // (c) Invalid ref and missing sheet fail during pre-validation.
+    const badRefFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'NO' } },
+        { tool: 'set_cell_value', args: { ref: 'NOT_A_CELL', value: 'BAD' } },
+      ],
+    }) as { success: boolean; error?: string; failedIndex?: number }
+    assert.equal(badRefFail.success, false)
+    assert.equal(badRefFail.failedIndex, 1)
+    assert.match(badRefFail.error ?? '', /INVALID_CELL_REF/)
+    assert.equal(setCalls, 0)
+
+    const badSheetFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'NO' } },
+        { tool: 'set_cell_value', args: { ref: 'MissingSheet!A1', value: 'BAD' } },
+      ],
+    }) as { success: boolean; error?: string; failedIndex?: number }
+    assert.equal(badSheetFail.success, false)
+    assert.equal(badSheetFail.failedIndex, 1)
+    assert.match(badSheetFail.error ?? '', /SHEET_NOT_FOUND/)
+    assert.equal(setCalls, 0)
+
+    // (d) Mid-batch failure (step 1 writes formula to A1, step 2 tries to overwrite A1 without allowOverwriteFormula)
+    // rolls back A1 to 'orig-A1' and recalculates formulas without advancing revision.
+    recalcCalls = 0
+    const excelRollback = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'plain-overwrite' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number; error?: string }
+    assert.equal(excelRollback.success, false)
+    assert.equal(excelRollback.changed, false)
+    assert.equal(excelRollback.rolledBack, true)
+    assert.equal(excelRollback.appliedCount, 0)
+    assert.equal(excelRollback.failedIndex, 1)
+    assert.match(excelRollback.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(sheetData[0][0].v, 'orig-A1')
+    assert.equal(sheetData[0][0].f, undefined)
+    assert.ok(recalcCalls >= 2, 'rollback must trigger formula recalculation')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // (e) Mid-batch runtime throw on step 2 rolls back step 1 cleanly.
+    setCalls = 0
+    failOnWriteCall = 2
+    const excelThrowRollback = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'MUTATED_A1' } },
+        { tool: 'set_cell_value', args: { ref: 'C1', value: 999 } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    failOnWriteCall = null
+    assert.equal(excelThrowRollback.success, false)
+    assert.equal(excelThrowRollback.changed, false)
+    assert.equal(excelThrowRollback.rolledBack, true)
+    assert.equal(excelThrowRollback.appliedCount, 0)
+    assert.equal(sheetData[0][0].v, 'orig-A1')
+    assert.equal(sheetData[0][2].v, 10)
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // (f) Partial-rollback fallback: if inverse write fails, report rolledBack: false, changed: true, advance revision.
+    setCalls = 0
+    failOnWriteCall = 2
+    failOnRollbackWrite = true
+    const excelPartialFallback = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'DIVERGED_A1' } },
+        { tool: 'set_cell_value', args: { ref: 'C1', value: 999 } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; revision?: number }
+    failOnWriteCall = null
+    failOnRollbackWrite = false
+    assert.equal(excelPartialFallback.success, false)
+    assert.equal(excelPartialFallback.changed, true)
+    assert.equal(excelPartialFallback.rolledBack, false)
+    assert.equal(excelPartialFallback.appliedCount, 1)
+    assert.equal(excelPartialFallback.revision, 1)
+    assert.equal(documentBridge.getState().revision, 1)
+
+    documentBridge.clear()
+  }
+
+  // 3. Word: semantic pre-validation, mid-batch rollback via editor.commands.undo() + selection restore,
+  // and inverse ProseMirror steps fallback.
+  {
+    const makeWordDoc = (paragraphs: string[]) => {
+      const blocks = paragraphs.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paragraphs.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+
+    const historyStack: string[][] = []
+    let paragraphs = ['First paragraph', 'Second paragraph']
+    let selection = { from: 2, to: 7 }
+    const restoredSelections: Array<{ from: number; to: number }> = []
+    let undoCalls = 0
+    let undoShouldFail = false
+
+    const wordEditor = {
+      state: {
+        get doc() { return makeWordDoc(paragraphs) },
+        get selection() { return selection },
+        get tr() {
+          return {
+            setMeta() { return this },
+            insertText() { return this },
+            delete() { return this },
+          }
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        insertContentAt(_pos: number, html: string) {
+          historyStack.push([...paragraphs])
+          const plain = html.replace(/<[^>]+>/g, '')
+          paragraphs = [...paragraphs, plain]
+          selection = { from: 1, to: 1 }
+        },
+        insertContent(html: string) {
+          historyStack.push([...paragraphs])
+          const plain = html.replace(/<[^>]+>/g, '')
+          paragraphs = [...paragraphs, plain]
+          selection = { from: 1, to: 1 }
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          selection = { ...sel }
+          restoredSelections.push({ ...sel })
+        },
+        undo() {
+          undoCalls += 1
+          if (undoShouldFail || historyStack.length === 0) return false
+          paragraphs = historyStack.pop()!
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'word-rollback.docx')
+
+    // (a) Word pre-validation rejects out-of-bounds blockIndex / afterBlock / tableIndex before step 1 runs.
+    const wordPreFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'SHOULD_NOT_INSERT', position: 'end' } },
+        { tool: 'delete_block', args: { blockIndex: 99 } },
+      ],
+    }) as { success: boolean; changed?: boolean; appliedCount?: number; failedIndex?: number; error?: string; results?: unknown[] }
+    assert.equal(wordPreFail.success, false)
+    assert.equal(wordPreFail.changed, false)
+    assert.equal(wordPreFail.appliedCount, 0)
+    assert.equal(wordPreFail.failedIndex, 1)
+    assert.match(wordPreFail.error ?? '', /BLOCK_NOT_FOUND/)
+    assert.deepEqual(wordPreFail.results, [])
+    assert.deepEqual(paragraphs, ['First paragraph', 'Second paragraph'])
+
+    const wordTablePreFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'SHOULD_NOT_INSERT', position: 'end' } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 1, col: 1, text: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; failedIndex?: number; error?: string }
+    assert.equal(wordTablePreFail.success, false)
+    assert.equal(wordTablePreFail.changed, false)
+    assert.equal(wordTablePreFail.failedIndex, 1)
+    assert.match(wordTablePreFail.error ?? '', /TABLE_NOT_FOUND/)
+    assert.deepEqual(paragraphs, ['First paragraph', 'Second paragraph'])
+
+    // (b) Word R4 mid-batch rollback removes STEP1_NOTE via editor.commands.undo() and restores selection.
+    restoredSelections.length = 0
+    undoCalls = 0
+    const wordRollback = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PHRASE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
+    assert.equal(wordRollback.success, false)
+    assert.equal(wordRollback.changed, false)
+    assert.equal(wordRollback.rolledBack, true)
+    assert.equal(wordRollback.appliedCount, 0)
+    assert.equal(wordRollback.failedIndex, 1)
+    assert.equal(undoCalls, 1)
+    assert.deepEqual(paragraphs, ['First paragraph', 'Second paragraph'])
+    assert.deepEqual(selection, { from: 2, to: 7 })
+    assert.ok(restoredSelections.length >= 1)
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // (c) Partial-rollback fallback when editor.commands.undo() returns false.
+    undoShouldFail = true
+    const wordUndoFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'STUCK_NOTE', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PHRASE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    undoShouldFail = false
+    assert.equal(wordUndoFail.success, false)
+    assert.equal(wordUndoFail.changed, true)
+    assert.equal(wordUndoFail.rolledBack, false)
+    assert.equal(wordUndoFail.appliedCount, 1)
+    assert.equal(documentBridge.getState().revision, 1)
+
+    // (d) Inverse ProseMirror steps fallback when editor.commands.undo is unavailable.
+    let invParagraphs = ['Hello world']
+    const appliedInverseSteps: unknown[] = []
+    const pmOnlyEditor = {
+      state: {
+        get doc() { return makeWordDoc(invParagraphs) },
+        selection: { from: 1, to: 1 },
+        get tr() {
+          const steps: any[] = []
+          const docs: any[] = []
+          const pendingOps: Array<() => void> = []
+          return {
+            steps,
+            docs,
+            setMeta() { return this },
+            insertText(text: string) {
+              const prev = [...invParagraphs]
+              docs.push(makeWordDoc(prev))
+              steps.push({
+                invert: () => ({ restore: prev }),
+              })
+              pendingOps.push(() => {
+                invParagraphs = [invParagraphs[0].replace('Hello', text)]
+              })
+              return this
+            },
+            step(invStep: { restore: string[] }) {
+              appliedInverseSteps.push(invStep)
+              pendingOps.push(() => {
+                invParagraphs = [...invStep.restore]
+              })
+              return this
+            },
+            _commit() {
+              for (const fn of pendingOps) fn()
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _commit?: () => void }) {
+          tr._commit?.()
+        },
+      },
+      commands: {
+        setTextSelection() {},
+      },
+    }
+    documentBridge.setWord({ activeEditor: pmOnlyEditor } as never, 'word-pm-inverse.docx')
+    const pmRollback = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Hello', replace: 'Hi' } },
+        { tool: 'replace_text', args: { search: 'MISSING_NEEDLE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    assert.equal(pmRollback.success, false)
+    assert.equal(pmRollback.changed, false)
+    assert.equal(pmRollback.rolledBack, true)
+    assert.equal(pmRollback.appliedCount, 0)
+    assert.equal(appliedInverseSteps.length, 1)
+    assert.deepEqual(invParagraphs, ['Hello world'])
+    assert.equal(documentBridge.getState().revision, 0)
+
+    documentBridge.clear()
+  }
+
+  // 4. PDF: semantic pre-validation, mid-batch rollback via real createPdfBridgeAdapter (annotation + body),
+  // and degraded-worker fallback.
+  {
+    const createPdfHarness = (config: {
+      canAnnotate?: boolean
+      ready?: boolean
+      bodyText?: string
+      failUndo?: boolean
+    } = {}) => {
+      let annotations: PdfTextAnnotationRecord[] = []
+      let bodyText = config.bodyText ?? 'Original PDF body text'
+      const undoStack: Array<{ annotations: PdfTextAnnotationRecord[]; bodyText: string }> = []
+      let undoCalls = 0
+      const forcedRerenderRef = { current: new Set<number>() }
+      const bodyEditedPagesRef = { current: new Set<number>() }
+      const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+      const editEpochRef = { current: 0 }
+      const queuedEditsRef = { current: 0 }
+      const mutationQueueRef = { current: Promise.resolve() }
+      const annotationsRef = { current: annotations as Array<PdfTextAnnotationRecord> }
+
+      const makeMutationResult = (): PdfMutationResult => ({
+        annotations: [...annotations],
+        canUndo: undoStack.length > 0,
+        canRedo: false,
+        dirty: undoStack.length > 0,
+      })
+
+      const client = {
+        extractText: async () => [bodyText, ...annotations.map((a) => a.text)].join('\n'),
+        loadTextLayer: async (pageIndex: number): Promise<PdfTextLayer> => ({
+          pageIndex,
+          lines: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.05, text: bodyText, fontSize: 12 }],
+          paragraphs: [{
+            x: 0.1,
+            y: 0.1,
+            width: 0.5,
+            height: 0.05,
+            text: bodyText,
+            fontSize: 12,
+            lines: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.05, text: bodyText, fontSize: 12 }],
+          }],
+          images: [],
+        }),
+        invalidateTextLayer: () => {},
+        replaceBodyText: async (_pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) => {
+          undoStack.push({ annotations: [...annotations], bodyText })
+          bodyText = record.text
+          return makeMutationResult()
+        },
+        undo: async () => {
+          undoCalls += 1
+          if (config.failUndo) throw new Error('DEGRADED_PDF_WORKER')
+          const prev = undoStack.pop()
+          if (prev) {
+            annotations = prev.annotations
+            bodyText = prev.bodyText
+          }
+          return makeMutationResult()
+        },
+      } as unknown as MuPdfWorkerClient
+
+      const clientRef = { current: config.ready === false ? null : client }
+      const fallbackFace = {
+        fontId: 'builtin:Helvetica',
+        familyName: 'Helvetica',
+        displayName: 'Helvetica',
+        faceName: 'Regular',
+        faceIndex: 0,
+        weight: 400,
+        style: 'normal' as const,
+        stretch: 100,
+        embedding: 'installable' as const,
+        subsetAllowed: true,
+        outlineEmbeddingAllowed: true,
+      }
+      const options: UsePdfBridgeAdapterOptions = {
+        filePath: 'batch-rollback.pdf',
+        pages: [{ index: 0, width: 612, height: 792 }],
+        canAnnotate: config.canAnnotate ?? true,
+        clientRef,
+        pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+        currentPageRef: { current: 1 },
+        annotationsRef: annotationsRef as UsePdfBridgeAdapterOptions['annotationsRef'],
+        editEpochRef,
+        queuedEditsRef,
+        mutationQueueRef,
+        bodyEditedPagesRef,
+        forcedRerenderRef,
+        textLayersRef,
+        setTextLayerVersion: () => {},
+        setRenderDispatchTick: () => {},
+        applyMutationResult: (res) => {
+          annotations = res.annotations.filter((a): a is PdfTextAnnotationRecord => a.type === 'text')
+          annotationsRef.current = annotations
+        },
+        eligibleFontFaces: [fallbackFace],
+        selectFontFace: () => fallbackFace,
+        upsertText: async (_c, record) => {
+          undoStack.push({ annotations: [...annotations], bodyText })
+          const idx = annotations.findIndex((a) => a.id === record.id)
+          if (idx >= 0) annotations[idx] = record
+          else annotations = [...annotations, record]
+          return makeMutationResult()
+        },
+        withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      }
+      return {
+        adapter: createPdfBridgeAdapter(() => options),
+        getAnnotations: () => annotations,
+        getBodyText: () => bodyText,
+        getUndoCalls: () => undoCalls,
+        forcedRerenderRef,
+      }
+    }
+
+    // (a) Pre-validation blocks read-only and unready PDF before step 1 runs.
+    const roPdf = createPdfHarness({ canAnnotate: false })
+    documentBridge.setPdfAdapter(roPdf.adapter, 'readonly.pdf')
+    const roRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'insert_text', args: { text: 'STEP1_NOTE' } }],
+    }) as { success: boolean; changed?: boolean; appliedCount?: number; error?: string; results?: unknown[] }
+    assert.equal(roRes.success, false)
+    assert.equal(roRes.changed, false)
+    assert.equal(roRes.appliedCount, 0)
+    assert.match(roRes.error ?? '', /read-only/)
+    assert.deepEqual(roRes.results, [])
+    assert.equal(roPdf.getAnnotations().length, 0)
+
+    const unreadyPdf = createPdfHarness({ ready: false })
+    documentBridge.setPdfAdapter(unreadyPdf.adapter, 'unready.pdf')
+    const unreadyRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'insert_text', args: { text: 'STEP1_NOTE' } }],
+    }) as { success: boolean; changed?: boolean; error?: string; results?: unknown[] }
+    assert.equal(unreadyRes.success, false)
+    assert.equal(unreadyRes.changed, false)
+    assert.match(unreadyRes.error ?? '', /not ready/)
+    assert.deepEqual(unreadyRes.results, [])
+
+    // (b) R4 scenario on PDF: step 1 insert_text('STEP1_NOTE'), step 2 replace_text misses -> rolled back cleanly.
+    const pdfR4 = createPdfHarness()
+    documentBridge.setPdfAdapter(pdfR4.adapter, 'r4.pdf')
+    const pdfR4Res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
+    assert.equal(pdfR4Res.success, false)
+    assert.equal(pdfR4Res.changed, false)
+    assert.equal(pdfR4Res.rolledBack, true)
+    assert.equal(pdfR4Res.appliedCount, 0)
+    assert.equal(pdfR4Res.failedIndex, 1)
+    assert.equal(pdfR4.getUndoCalls(), 1)
+    assert.equal(pdfR4.getAnnotations().length, 0, 'STEP1_NOTE must be removed on PDF rollback')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // (c) Body-page PDF rollback refreshes mutated body page 0.
+    const pdfBody = createPdfHarness({ bodyText: 'Contract Alpha clause' })
+    documentBridge.setPdfAdapter(pdfBody.adapter, 'body.pdf')
+    const pdfBodyRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta' } },
+        { tool: 'replace_text', args: { search: 'MISSING_CLAUSE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    assert.equal(pdfBodyRes.success, false)
+    assert.equal(pdfBodyRes.changed, false)
+    assert.equal(pdfBodyRes.rolledBack, true)
+    assert.equal(pdfBodyRes.appliedCount, 0)
+    assert.equal(pdfBody.getBodyText(), 'Contract Alpha clause')
+    assert.ok(pdfBody.forcedRerenderRef.current.has(0), 'body page 0 must be refreshed on rollback')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // (d) Degraded PDF worker fallback when client.undo() throws.
+    const pdfDegraded = createPdfHarness({ failUndo: true })
+    documentBridge.setPdfAdapter(pdfDegraded.adapter, 'degraded.pdf')
+    const pdfDegradedRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'STUCK_PDF_NOTE', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    assert.equal(pdfDegradedRes.success, false)
+    assert.equal(pdfDegradedRes.changed, true)
+    assert.equal(pdfDegradedRes.rolledBack, false)
+    assert.equal(pdfDegradedRes.appliedCount, 1)
+    assert.equal(documentBridge.getState().revision, 1)
+
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1287,6 +1918,7 @@ async function main(): Promise<void> {
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()
   await verifyCodeRangeValidationAndBatchRollback()
+  await verifyBatchPrevalidationAndPerFormatRollback()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

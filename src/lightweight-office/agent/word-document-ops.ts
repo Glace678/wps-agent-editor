@@ -1028,7 +1028,9 @@ export function replaceWordTextEnhanced(
   for (const match of [...selected].sort((a, b) => b.from - a.from)) {
     applyMarkPreservingReplacement(editor, transaction, match, replace)
   }
+  const inverseSteps = extractInverseSteps(transaction)
   editor.view.dispatch(transaction)
+  recordDispatchedWordStep(inverseSteps)
 
   // Read back updated blocks for verification receipt.
   const afterBlocks = isStructuredPmDoc(editor.state.doc) ? collectWordBlocks(editor.state.doc) : []
@@ -1045,6 +1047,7 @@ export function replaceWordTextEnhanced(
     success: true,
     replaced: selected.length,
     changed: true,
+    appliedSteps: 1,
     matchMode,
     offset: selected[0].from,
     updatedBlocks,
@@ -1147,7 +1150,8 @@ export function insertWordContentEnhanced(
       }
       const insertPos = Math.min(target.nodePos + target.nodeSize, doc?.content?.size ?? target.nodePos + target.nodeSize)
       editor.commands.insertContentAt(insertPos, html)
-      return { success: true, changed: true, position: `after:P${idx}`, offset: insertPos }
+      recordDispatchedWordStep(null)
+      return { success: true, changed: true, appliedSteps: 1, position: `after:P${idx}`, offset: insertPos }
     }
 
     if (typeof command.beforeBlock === 'number' && Number.isFinite(command.beforeBlock)) {
@@ -1158,26 +1162,31 @@ export function insertWordContentEnhanced(
       }
       const insertPos = Math.max(0, target.nodePos)
       editor.commands.insertContentAt(insertPos, html)
-      return { success: true, changed: true, position: `before:P${idx}`, offset: insertPos }
+      recordDispatchedWordStep(null)
+      return { success: true, changed: true, appliedSteps: 1, position: `before:P${idx}`, offset: insertPos }
     }
 
     if (position === 'end') {
       const endPos = doc?.content?.size ?? 0
       editor.commands.insertContentAt(endPos, html)
-      return { success: true, changed: true, position: 'end', offset: endPos }
+      recordDispatchedWordStep(null)
+      return { success: true, changed: true, appliedSteps: 1, position: 'end', offset: endPos }
     }
 
     if (position === 'start') {
       editor.commands.insertContentAt(0, html)
-      return { success: true, changed: true, position: 'start', offset: 0 }
+      recordDispatchedWordStep(null)
+      return { success: true, changed: true, appliedSteps: 1, position: 'start', offset: 0 }
     }
 
     // position === 'cursor'
     editor.commands.insertContent(html)
+    recordDispatchedWordStep(null)
     const selFrom = editor.state?.selection?.from
     return {
       success: true,
       changed: true,
+      appliedSteps: 1,
       position: 'cursor',
       offset: typeof selFrom === 'number' ? selFrom : undefined,
     }
@@ -1223,6 +1232,229 @@ function restoreWordSelection(editor: any, snapshot: SelectionSnapshot | null): 
   if (typeof editor?.commands?.setTextSelection === 'function') {
     editor.commands.setTextSelection(clampWordSelection(editor, snapshot))
   }
+}
+
+export interface WordBatchRollbackTracker {
+  initialSelection: SelectionSnapshot | null
+  appliedSteps: number
+  inverseStepBatches: unknown[][]
+  allStepsInvertible: boolean
+}
+
+let activeWordBatchTracker: WordBatchRollbackTracker | null = null
+
+function extractInverseSteps(tr: any): unknown[] | null {
+  if (!Array.isArray(tr?.steps) || !Array.isArray(tr?.docs) || tr.steps.length === 0) {
+    return null
+  }
+  const inverted: unknown[] = []
+  for (let i = tr.steps.length - 1; i >= 0; i--) {
+    const step = tr.steps[i]
+    const docBefore = tr.docs[i]
+    if (typeof step?.invert !== 'function' || !docBefore) {
+      return null
+    }
+    inverted.push(step.invert(docBefore))
+  }
+  return inverted
+}
+
+function recordDispatchedWordStep(inverseSteps: unknown[] | null): void {
+  if (!activeWordBatchTracker) return
+  activeWordBatchTracker.appliedSteps += 1
+  if (inverseSteps && inverseSteps.length > 0 && activeWordBatchTracker.allStepsInvertible) {
+    activeWordBatchTracker.inverseStepBatches.push(inverseSteps)
+  } else {
+    activeWordBatchTracker.allStepsInvertible = false
+  }
+}
+
+export function beginWordBatchTracking(editor: any): WordBatchRollbackTracker {
+  const tracker: WordBatchRollbackTracker = {
+    initialSelection: snapshotWordSelection(editor),
+    appliedSteps: 0,
+    inverseStepBatches: [],
+    allStepsInvertible: true,
+  }
+  activeWordBatchTracker = tracker
+  return tracker
+}
+
+export function endWordBatchTracking(tracker: WordBatchRollbackTracker): void {
+  if (activeWordBatchTracker === tracker) {
+    activeWordBatchTracker = null
+  }
+}
+
+export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker): boolean {
+  if (tracker.appliedSteps <= 0) return true
+  if (!editor) return false
+
+  if (typeof editor.commands?.undo === 'function') {
+    try {
+      for (let i = 0; i < tracker.appliedSteps; i++) {
+        const undone = editor.commands.undo()
+        if (undone === false) {
+          return false
+        }
+      }
+      restoreWordSelection(editor, tracker.initialSelection)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (
+    tracker.allStepsInvertible
+    && tracker.inverseStepBatches.length > 0
+    && typeof editor.state?.tr?.step === 'function'
+    && typeof editor.view?.dispatch === 'function'
+  ) {
+    try {
+      const tr = editor.state.tr
+      tr.setMeta?.(AGENT_EDIT_META_KEY, true)
+      for (let i = tracker.inverseStepBatches.length - 1; i >= 0; i--) {
+        for (const invStep of tracker.inverseStepBatches[i]) {
+          tr.step(invStep)
+        }
+      }
+      editor.view.dispatch(tr)
+      restoreWordSelection(editor, tracker.initialSelection)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
+
+const WORD_TABLE_COMMAND_MAP: Record<string, string> = {
+  add_row: 'addRowAfter',
+  add_row_after: 'addRowAfter',
+  add_row_before: 'addRowBefore',
+  delete_row: 'deleteRow',
+  add_col: 'addColumnAfter',
+  add_col_after: 'addColumnAfter',
+  add_col_before: 'addColumnBefore',
+  add_column: 'addColumnAfter',
+  add_column_after: 'addColumnAfter',
+  add_column_before: 'addColumnBefore',
+  delete_col: 'deleteColumn',
+  delete_column: 'deleteColumn',
+  delete_table: 'deleteTable',
+}
+
+export function validateWordBatchCommand(
+  editor: any,
+  command: AgentEditCommand,
+): string | null {
+  if (!editor?.state?.doc) {
+    return 'Word editor not ready'
+  }
+  if ((command.action === 'replaceText' || command.action === 'deleteBlock') && !editor.view) {
+    return 'Word editor not ready'
+  }
+
+  const blocks = collectWordBlocks(editor.state.doc)
+
+  if (command.action === 'insertText' || command.action === 'appendParagraph') {
+    if (command.afterBlock !== undefined) {
+      if (typeof command.afterBlock !== 'number' || !Number.isFinite(command.afterBlock)) {
+        return `BLOCK_NOT_FOUND: block ${String(command.afterBlock)} out of range (1..${blocks.length})`
+      }
+      const idx = Math.floor(command.afterBlock)
+      if (!blocks.some((b) => b.blockIndex === idx)) {
+        return `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})`
+      }
+    }
+    if (command.beforeBlock !== undefined) {
+      if (typeof command.beforeBlock !== 'number' || !Number.isFinite(command.beforeBlock)) {
+        return `BLOCK_NOT_FOUND: block ${String(command.beforeBlock)} out of range (1..${blocks.length})`
+      }
+      const idx = Math.floor(command.beforeBlock)
+      if (!blocks.some((b) => b.blockIndex === idx)) {
+        return `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})`
+      }
+    }
+    return null
+  }
+
+  if (command.action === 'deleteBlock') {
+    const idx = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+      ? Math.floor(command.blockIndex)
+      : -1
+    if (!blocks.some((b) => b.blockIndex === idx)) {
+      return `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})`
+    }
+    return null
+  }
+
+  if (command.action === 'formatText' || command.action === 'replaceText') {
+    if (command.blockIndex !== undefined) {
+      if (typeof command.blockIndex !== 'number' || !Number.isFinite(command.blockIndex)) {
+        return `BLOCK_NOT_FOUND: block ${String(command.blockIndex)} out of range (1..${blocks.length})`
+      }
+      const idx = Math.floor(command.blockIndex)
+      if (!blocks.some((b) => b.blockIndex === idx)) {
+        return `BLOCK_NOT_FOUND: block ${idx} out of range (1..${blocks.length})`
+      }
+    }
+    return null
+  }
+
+  if (command.action === 'editTable') {
+    const op = String(command.operation ?? '').trim().toLowerCase()
+    if (op === 'insert' || op === 'create' || op === 'insert_table') {
+      if (command.afterBlock !== undefined) {
+        if (typeof command.afterBlock !== 'number' || !Number.isFinite(command.afterBlock)) {
+          return `BLOCK_NOT_FOUND: block ${String(command.afterBlock)}`
+        }
+        const idx = Math.floor(command.afterBlock)
+        if (!blocks.some((b) => b.blockIndex === idx)) {
+          return `BLOCK_NOT_FOUND: block ${idx}`
+        }
+      }
+      return null
+    }
+
+    const tables = blocks.filter((b) => b.kind === 'table')
+    const tableIdx = typeof command.tableIndex === 'number' && Number.isFinite(command.tableIndex)
+      ? Math.floor(command.tableIndex)
+      : 1
+    const table = tables.find((t) => t.tableIndex === tableIdx)
+    if (!table || !table.cells) {
+      return `TABLE_NOT_FOUND: table T${tableIdx} does not exist (document has ${tables.length} tables)`
+    }
+
+    if (op === 'set_cell' || op === 'setcell' || op === 'update_cell') {
+      if (!editor.view) return 'Word editor not ready'
+      const targetRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1
+      const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1
+      const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
+      if (!cell) {
+        return `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+      }
+      return null
+    }
+
+    const cmdName = WORD_TABLE_COMMAND_MAP[op]
+    if (!cmdName || typeof editor.commands?.[cmdName] !== 'function') {
+      return `Unsupported edit_table operation: ${command.operation}`
+    }
+    if (command.row !== undefined || command.col !== undefined) {
+      const targetRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
+      const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
+      const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
+      if (!cell) {
+        return `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+      }
+    }
+    return null
+  }
+
+  return null
 }
 
 export function formatWordTextEnhanced(
@@ -1301,6 +1533,7 @@ export function formatWordTextEnhanced(
   let chain = useChain ? initialChain : null
   let selectionMutated = false
   let selectionRestoredInChain = false
+  let directMutatingSteps = 0
 
   const hasCmd = (cmdName: string): boolean =>
     useChain ? typeof chain?.[cmdName] === 'function' : typeof cmds[cmdName] === 'function'
@@ -1312,6 +1545,10 @@ export function formatWordTextEnhanced(
       if (next) chain = next
     } else {
       cmds[cmdName](...args)
+      if (cmdName !== 'setTextSelection') {
+        directMutatingSteps += 1
+        recordDispatchedWordStep(null)
+      }
     }
     return true
   }
@@ -1402,11 +1639,13 @@ export function formatWordTextEnhanced(
       }
       selectionMutated = true
       chain.run()
+      recordDispatchedWordStep(null)
     }
 
     return {
       success: true,
       changed: true,
+      appliedSteps: useChain ? 1 : directMutatingSteps,
       applied,
       blockIndex: targetBlockIndex,
       offset: from,
@@ -1475,7 +1714,8 @@ export function editWordTableEnhanced(
 
     if (!hasHeaders && dataRows === 0 && typeof editor.commands?.insertTable === 'function' && insertPos === null) {
       editor.commands.insertTable({ rows, cols })
-      return { success: true, changed: true, operation: 'insert', rows, cols }
+      recordDispatchedWordStep(null)
+      return { success: true, changed: true, appliedSteps: 1, operation: 'insert', rows, cols }
     }
 
     const html = buildSafeTableHtml(rows, cols, command.headers, command.data)
@@ -1486,7 +1726,8 @@ export function editWordTableEnhanced(
     } else {
       return { success: false, error: 'Word editor does not support table insertion' }
     }
-    return { success: true, changed: true, operation: 'insert', rows, cols, offset: insertPos ?? undefined }
+    recordDispatchedWordStep(null)
+    return { success: true, changed: true, appliedSteps: 1, operation: 'insert', rows, cols, offset: insertPos ?? undefined }
   }
 
   const tables = blocks.filter((b) => b.kind === 'table')
@@ -1520,10 +1761,13 @@ export function editWordTableEnhanced(
     const replaceFrom = cell.runs.length > 0 ? cell.runs[0].from : Math.min(cell.contentFrom + 1, cell.contentTo)
     const replaceTo = cell.runs.length > 0 ? cell.runs[cell.runs.length - 1].to : replaceFrom
     tr.insertText(newText, replaceFrom, replaceTo)
+    const inverseSteps = extractInverseSteps(tr)
     editor.view.dispatch(tr)
+    recordDispatchedWordStep(inverseSteps)
     return {
       success: true,
       changed: true,
+      appliedSteps: 1,
       operation: 'set_cell',
       tableIndex: tableIdx,
       row: targetRow,
@@ -1534,22 +1778,7 @@ export function editWordTableEnhanced(
     }
   }
 
-  const commandMap: Record<string, string> = {
-    add_row: 'addRowAfter',
-    add_row_after: 'addRowAfter',
-    add_row_before: 'addRowBefore',
-    delete_row: 'deleteRow',
-    add_col: 'addColumnAfter',
-    add_col_after: 'addColumnAfter',
-    add_col_before: 'addColumnBefore',
-    add_column: 'addColumnAfter',
-    add_column_after: 'addColumnAfter',
-    add_column_before: 'addColumnBefore',
-    delete_col: 'deleteColumn',
-    delete_column: 'deleteColumn',
-    delete_table: 'deleteTable',
-  }
-  const cmdName = commandMap[op]
+  const cmdName = WORD_TABLE_COMMAND_MAP[op]
   if (!cmdName || typeof editor.commands?.[cmdName] !== 'function') {
     return { success: false, changed: false, error: `Unsupported edit_table operation: ${command.operation}` }
   }
@@ -1567,9 +1796,11 @@ export function editWordTableEnhanced(
       selectionMutated = true
     }
     editor.commands[cmdName]()
+    recordDispatchedWordStep(null)
     return {
       success: true,
       changed: true,
+      appliedSteps: 1,
       operation: op,
       tableIndex: tableIdx,
       offset: anchorCell?.contentFrom,
@@ -1612,10 +1843,13 @@ export function deleteWordBlockEnhanced(
   } else {
     tr.delete(target.nodePos, target.nodePos + target.nodeSize)
   }
+  const inverseSteps = extractInverseSteps(tr)
   editor.view.dispatch(tr)
+  recordDispatchedWordStep(inverseSteps)
   return {
     success: true,
     changed: true,
+    appliedSteps: 1,
     deletedBlock: idx,
     deletedText: target.text.slice(0, 160),
     offset: target.nodePos,
