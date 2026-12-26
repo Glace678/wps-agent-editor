@@ -37,7 +37,11 @@ import {
   parseCellAddress,
   uniqueSheetName,
 } from '../src/lightweight-office/utils/xlsx-coordinates'
-import { extractFallbackXlsxComments } from '../src/lightweight-office/utils/xlsx-comments'
+import {
+  extractFallbackXlsxComments,
+  extractXlsxCommentMetadata,
+} from '../src/lightweight-office/utils/xlsx-comments'
+import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty'
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
@@ -1346,6 +1350,148 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
   assert.equal((await extractFallbackXlsxComments(asArrayBuffer(new TextEncoder().encode('not-a-zip-comments')))).size, 0)
 }
 
+async function assertCommentVisibilityRoundtripAndDirtyTracking(): Promise<void> {
+  // 1. Export + reopen preserves pinned visibility (`isShow: true`) while keeping hidden comments (`isShow: false`) hidden,
+  //    including blank-only comment cells and multi-sheet workbooks where earlier sheets have no comments.
+  const sheets: Sheet[] = [
+    {
+      name: 'NoComments',
+      id: 'no-comments',
+      order: 0,
+      status: 1,
+      row: 84,
+      column: 60,
+      celldata: [{ r: 0, c: 0, v: { v: 'Plain', m: 'Plain' } }],
+    },
+    {
+      name: 'CommentVis',
+      id: 'comment-vis',
+      order: 1,
+      status: 0,
+      row: 84,
+      column: 60,
+      celldata: [
+        {
+          r: 0,
+          c: 0,
+          v: {
+            v: 'Pinned',
+            m: 'Pinned',
+            ps: { left: null, top: null, width: null, height: null, value: 'Visible note', isShow: true },
+          },
+        },
+        {
+          r: 1,
+          c: 0,
+          v: {
+            v: 'Hidden',
+            m: 'Hidden',
+            ps: { left: null, top: null, width: null, height: null, value: 'Hidden note', isShow: false },
+          },
+        },
+        {
+          r: 2,
+          c: 2,
+          v: {
+            ps: { left: null, top: null, width: null, height: null, value: 'Blank pinned note', isShow: true },
+          },
+        },
+      ],
+    },
+  ]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sheets)
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const vmlXml = await exportedZip.file('xl/drawings/vmlDrawing2.vml')!.async('string')
+  assert.match(vmlXml, /visibility:visible/i)
+  assert.match(vmlXml, /<x:Visible\/>/i)
+
+  const reopened = await xlsxBufferToSheets(exportedBuf)
+  const visSheet = reopened[1]
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.ps?.value, 'Visible note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v?.ps?.value, 'Hidden note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v?.ps?.isShow, false)
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)?.v?.ps?.value, 'Blank pinned note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)?.v?.ps?.isShow, true)
+
+  // 2. Import VML edge cases: <x:Visible/> only, CSS visibility:visible only, <x:Visible>False</x:Visible>, and missing VML.
+  const vmlWb = new ExcelJS.Workbook()
+  const vmlWs = vmlWb.addWorksheet('VmlEdge')
+  vmlWs.getCell('A1').value = 'TagOnly'
+  vmlWs.getCell('A1').note = 'visible via x:Visible'
+  vmlWs.getCell('A2').value = 'StyleOnly'
+  vmlWs.getCell('A2').note = 'visible via style'
+  vmlWs.getCell('A3').value = 'ExplicitFalse'
+  vmlWs.getCell('A3').note = 'explicitly hidden'
+  const vmlBuf = asArrayBuffer((await vmlWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+
+  const customVmlZip = await JSZip.loadAsync(vmlBuf)
+  const origVml = await customVmlZip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+  const patchedVml = origVml
+    // A1 (row 0, col 0): keep visibility:hidden in style, add <x:Visible/>
+    .replace(
+      /(<x:Row>0<\/x:Row><x:Column>0<\/x:Column>)(<\/x:ClientData>)/,
+      '$1<x:Visible/>$2',
+    )
+    // A2 (row 1, col 0): change style to visibility:visible without <x:Visible/>
+    .replace(
+      /(<v:shape\b[^>]*?visibility:)hidden([^>]*>(?:(?!<\/v:shape>)[\s\S])*?<x:Row>1<\/x:Row><x:Column>0<\/x:Column>)/,
+      '$1visible$2',
+    )
+    // A3 (row 2, col 0): explicit <x:Visible>False</x:Visible>
+    .replace(
+      /(<x:Row>2<\/x:Row><x:Column>0<\/x:Column>)(<\/x:ClientData>)/,
+      '$1<x:Visible>False</x:Visible>$2',
+    )
+  customVmlZip.file('xl/drawings/vmlDrawing1.vml', patchedVml)
+  const [vmlImported] = await xlsxBufferToSheets(
+    Uint8Array.from(await customVmlZip.generateAsync({ type: 'uint8array' })).buffer,
+  )
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 1 && c.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 2 && c.c === 0)?.v?.ps?.isShow, false)
+
+  // Missing VML drawing defaults gracefully to isShow: false (both valid no-VML XLSX and dangling VML rel).
+  const danglingVmlZip = await JSZip.loadAsync(vmlBuf)
+  danglingVmlZip.remove('xl/drawings/vmlDrawing1.vml')
+  const danglingVmlBuf = Uint8Array.from(await danglingVmlZip.generateAsync({ type: 'uint8array' })).buffer
+  const danglingMeta = await extractXlsxCommentMetadata(danglingVmlBuf)
+  assert.equal(danglingMeta.visibleCommentsBySheet.size, 0)
+  assert.equal(danglingMeta.fallbackCommentsBySheet.get(0)?.[0]?.isShow, false)
+
+  const noVmlZip = await JSZip.loadAsync(vmlBuf)
+  noVmlZip.remove('xl/drawings/vmlDrawing1.vml')
+  const sheet1Rels = await noVmlZip.file('xl/worksheets/_rels/sheet1.xml.rels')!.async('string')
+  noVmlZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    sheet1Rels.replace(/<Relationship\b[^>]*vmlDrawing[^>]*\/>/i, ''),
+  )
+  const sheet1Xml = await noVmlZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  noVmlZip.file(
+    'xl/worksheets/sheet1.xml',
+    sheet1Xml.replace(/<legacyDrawing\b[^>]*\/>/i, ''),
+  )
+  const [noVmlImported] = await xlsxBufferToSheets(
+    Uint8Array.from(await noVmlZip.generateAsync({ type: 'uint8array' })).buffer,
+  )
+  assert.equal(noVmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.value, 'visible via x:Visible')
+  assert.equal(noVmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.isShow, false)
+
+  // 3. Toggling ps.isShow must change fingerprintExcelSheets.
+  const fpPinned = fingerprintExcelSheets(reopened)
+  const toggled = reopened.map((s, idx) => (idx !== 1
+    ? s
+    : {
+        ...s,
+        celldata: s.celldata?.map((cell) => (cell.r === 0 && cell.c === 0 && cell.v?.ps
+          ? { ...cell, v: { ...cell.v, ps: { ...cell.v.ps, isShow: false } } }
+          : cell)),
+      }))
+  const fpUnpinned = fingerprintExcelSheets(toggled)
+  assert.notEqual(fpPinned, fpUnpinned)
+}
+
 async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
   const workbook = new ExcelJS.Workbook()
   const ws = workbook.addWorksheet('CfEdgeCases')
@@ -1804,6 +1950,7 @@ async function main() {
   await assertRenderBudgetAndSheetNameApostrophes()
   await assertBoundedValidationAndRangeCoalescing()
   await assertBlankCellCommentsFallback()
+  await assertCommentVisibilityRoundtripAndDirtyTracking()
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()

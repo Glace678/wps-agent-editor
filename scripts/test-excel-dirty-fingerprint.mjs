@@ -126,7 +126,8 @@ test('freeze, sheet visibility, conditional formats and note text are document c
   }
   const note = { value: 'Original', left: 1, top: 1, width: 100, height: 70, isShow: false }
   const sheetWithNote = (ps) => [{ ...baseSheet, data: undefined, celldata: [{ r: 0, c: 0, v: { ps } }] }]
-  assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, isShow: true })), true)
+  assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, left: 20, top: 30, width: 150, height: 90 })), true)
+  assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, isShow: true })), false)
   assert.equal(excelSheetsContentEqual(sheetWithNote(note), sheetWithNote({ ...note, value: 'Changed' })), false)
 })
 

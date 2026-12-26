@@ -9,8 +9,9 @@ import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
 import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
-  extractFallbackXlsxComments,
   extractFortuneCellComment,
+  extractXlsxCommentMetadata,
+  patchVisibleCommentsInXlsxBuffer,
 } from './xlsx-comments'
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
@@ -56,7 +57,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
-  const fallbackCommentsBySheet = await extractFallbackXlsxComments(buffer)
+  const {
+    fallbackCommentsBySheet,
+    visibleCommentsBySheet,
+  } = await extractXlsxCommentMetadata(buffer)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -66,6 +70,7 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     const celldata: NonNullable<Sheet['celldata']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
+    const visibleCommentCoords = visibleCommentsBySheet.get(order)
     // F2: single-pass traversal over includeEmpty rows/cells collects values,
     // styles, hyperlinks, comments, and borders together without 3x scans.
     const rowlen: Record<string, number> = {}
@@ -89,7 +94,10 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
         )
         if (borderEntry) borderInfo.push(borderEntry)
 
-        const ps = extractFortuneCellComment(styledCell)
+        const ps = extractFortuneCellComment(
+          styledCell,
+          visibleCommentCoords?.has(`${r}_${c}`) ?? false,
+        )
         const rawValue = styledCell.value
         const isObjectValue = rawValue !== null && typeof rawValue === 'object'
         let formula: string | undefined
@@ -248,6 +256,7 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       } satisfies Sheet]
 
   const usedNames = new Set<string>()
+  const visibleCommentsBySheetId = new Map<number, Set<string>>()
   for (const [index, sheet] of sourceSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
@@ -278,7 +287,14 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
-      applyFortuneCellComment(excelCell, entry.v)
+      if (applyFortuneCellComment(excelCell, entry.v) && entry.v?.ps?.isShow === true) {
+        let visibleCoords = visibleCommentsBySheetId.get(worksheet.id)
+        if (!visibleCoords) {
+          visibleCoords = new Set<string>()
+          visibleCommentsBySheetId.set(worksheet.id, visibleCoords)
+        }
+        visibleCoords.add(coordKey)
+      }
       wroteContent = true
     }
 
@@ -312,8 +328,12 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  return patchDuplicateValueRulesInXlsxBuffer(
+  const patchedCfBuffer = await patchDuplicateValueRulesInXlsxBuffer(
     workbook,
     asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
+  )
+  return patchVisibleCommentsInXlsxBuffer(
+    visibleCommentsBySheetId,
+    patchedCfBuffer,
   )
 }

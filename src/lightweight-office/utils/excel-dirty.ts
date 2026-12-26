@@ -373,8 +373,10 @@ function hashCellContent(state: HashState, cell: Cell | null | undefined): void 
   hashJsonValue(state, c.it ?? null)
   hashJsonValue(state, c.m ?? null)
   hashJsonValue(state, c.mc ?? null)
-  // The exporter persists note text, not popover position or visibility.
-  hashJsonValue(state, (c.ps as Cell['ps'])?.value ?? null)
+  // The exporter persists note text and pinned visibility (`isShow`), not popover position.
+  const ps = c.ps as Cell['ps']
+  hashJsonValue(state, ps?.value ?? null)
+  if (Boolean(ps?.isShow)) mixU32(state, 0x82)
   hashJsonValue(state, c.qp ?? null)
   hashJsonValue(state, c.rt ?? null)
   hashJsonValue(state, c.tb ?? null)
