@@ -436,10 +436,14 @@ async fn word_prepare_cache_hits_and_invalidates_on_change() {
 
     let first = prepare_word_with_metadata(&path).await.unwrap();
     assert_eq!(first.data.as_ref(), first_bytes.as_slice());
+    assert!(first.data.is_shared());
     let second = prepare_word_with_metadata(&path).await.unwrap();
     assert_eq!(second.data.as_ref(), first_bytes.as_slice());
     // Zero-copy Arc<[u8]> hit shares the exact underlying buffer allocation.
-    assert!(Arc::ptr_eq(&first.data, &second.data));
+    assert!(Arc::ptr_eq(
+        first.data.as_shared().expect("cacheable word payload"),
+        second.data.as_shared().expect("cached word payload"),
+    ));
 
     let updated_bytes = build_docx("beta-longer-content");
     tokio::fs::write(&path, &updated_bytes).await.unwrap();
@@ -516,7 +520,7 @@ async fn repeated_docx_saves_retain_at_most_one_prepare_cache_entry_per_kind_and
         cache.insert(
             key,
             CachedPreparedDocument::Word(PreparedWord {
-                data,
+                data: PreparedPayload::Shared(data),
                 converted_from_legacy: false,
                 converter: None,
                 native_conversion_failed: false,
@@ -579,4 +583,68 @@ fn prepare_cache_enforces_tier_scaled_budgets() {
     }
     assert_eq!(high_cache.entries.len(), 3);
     assert_eq!(high_cache.total_bytes, 18 * 1024 * 1024);
+}
+
+#[test]
+fn cache_or_own_payload_keeps_uncacheable_buffers_owned_and_evicts_stale_entries() {
+    let budget = PrepareCacheBudget::for_tier(current_memory_tier());
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("oversized-check.docx");
+
+    // Seed a small cacheable entry first.
+    let small_key = PrepareCacheKey {
+        kind: DocumentKind::Word,
+        path: path.clone(),
+        len: 16,
+        modified_nanos: 1,
+    };
+    let small_payload = cache_or_own_payload(Some(small_key), vec![1u8; 16], |shared| {
+        CachedPreparedDocument::Word(PreparedWord {
+            data: PreparedPayload::Shared(shared),
+            converted_from_legacy: false,
+            converter: None,
+            native_conversion_failed: false,
+            normalized_legacy_image_count: 0,
+            normalized_table_count: 0,
+            removed_underline_run_count: 0,
+        })
+    });
+    assert!(small_payload.is_shared());
+
+    // An oversized payload exceeding max_entry_bytes stays Owned (zero Arc::from copy)
+    // and evicts the stale smaller entry for the same (kind, path).
+    let huge_len = budget.max_entry_bytes + 1;
+    let huge_key = PrepareCacheKey {
+        kind: DocumentKind::Word,
+        path: path.clone(),
+        len: huge_len as u64,
+        modified_nanos: 2,
+    };
+    let huge_vec = vec![2u8; huge_len];
+    let original_ptr = huge_vec.as_ptr();
+    let huge_payload = cache_or_own_payload(Some(huge_key), huge_vec, |_| {
+        panic!("oversized payload must not build a cached Arc entry");
+    });
+    assert!(huge_payload.is_owned());
+    assert_eq!(huge_payload.as_slice().as_ptr(), original_ptr);
+
+    // Passing None cache_key also keeps the buffer owned without copying.
+    let unkeyed_vec = vec![3u8; 32];
+    let unkeyed_ptr = unkeyed_vec.as_ptr();
+    let unkeyed_payload = cache_or_own_payload(None, unkeyed_vec, |_| {
+        panic!("unkeyed payload must not build a cached Arc entry");
+    });
+    assert!(unkeyed_payload.is_owned());
+    assert_eq!(unkeyed_payload.as_slice().as_ptr(), unkeyed_ptr);
+
+    let target_key = crate::files::path_key(&path);
+    let guard = prepare_cache().lock().unwrap();
+    assert!(
+        !guard
+            .entries
+            .iter()
+            .any(|(k, _)| k.kind == DocumentKind::Word
+                && crate::files::path_key(&k.path) == target_key),
+        "oversized prepare must evict stale cache entries for the same path"
+    );
 }

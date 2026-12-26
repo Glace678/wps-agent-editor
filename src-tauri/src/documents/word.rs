@@ -21,6 +21,7 @@ use quick_xml::{
     Reader, Writer,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     io::{Cursor, Read, Write},
     path::{Component, Path},
@@ -60,9 +61,24 @@ pub struct WordNormalization {
     pub removed_underline_run_count: usize,
 }
 
+/// Serialized XML produced directly from a validated `XmlDocument` tree within
+/// `MAX_XML_BYTES`, allowing `Package::finish` to skip redundant DOM re-parsing.
+#[derive(Debug)]
+struct ValidatedXml(Vec<u8>);
+
+impl ValidatedXml {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Debug, Default)]
 struct XmlNormalization {
-    data: Vec<u8>,
+    data: Option<ValidatedXml>,
     legacy_images: usize,
     tables: usize,
     underline_runs: usize,
@@ -92,7 +108,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
 
     let mut drawing_ids = DrawingIds::for_package(&package)?;
     let empty_image_rels = HashSet::new();
-    let mut replacements = BTreeMap::new();
+    let mut replacements: BTreeMap<String, ValidatedXml> = BTreeMap::new();
     let mut normalized_legacy_image_count = 0_usize;
     let mut normalized_table_count = 0_usize;
     let mut removed_underline_run_count = 0_usize;
@@ -119,10 +135,9 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
             image_relationship_ids,
             drawing_ids.as_mut(),
         )?;
-        if normalized.legacy_images == 0 && normalized.tables == 0 && normalized.underline_runs == 0
-        {
+        let Some(normalized_xml) = normalized.data else {
             continue;
-        }
+        };
         normalized_legacy_image_count = normalized_legacy_image_count
             .checked_add(normalized.legacy_images)
             .ok_or_else(|| invalid_word("Legacy image normalization count overflow"))?;
@@ -132,10 +147,15 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
         removed_underline_run_count = removed_underline_run_count
             .checked_add(normalized.underline_runs)
             .ok_or_else(|| invalid_word("Underline normalization count overflow"))?;
-        replacements.insert(part_name, normalized.data);
+        replacements.insert(part_name, normalized_xml);
     }
 
+    // Release temporary inventory state before building the output ZIP archive.
+    drop(drawing_ids);
+    drop(empty_image_rels);
+
     let data = if replacements.is_empty() {
+        drop(package);
         source
     } else {
         package.finish(replacements)?
@@ -148,10 +168,69 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
     })
 }
 
+/// Streaming sink that scans word content XML for VML markup tags (`<v:`,
+/// `<w:pict`, `<o:`) in O(1) stack memory while `Package::open` validates part
+/// CRCs and expanded sizes.
+struct VmlScanSink {
+    found_vml: bool,
+    tail: [u8; 6],
+    tail_len: usize,
+}
+
+impl VmlScanSink {
+    fn new() -> Self {
+        Self {
+            found_vml: false,
+            tail: [0; 6],
+            tail_len: 0,
+        }
+    }
+}
+
+impl Write for VmlScanSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.found_vml && !buf.is_empty() {
+            if self.tail_len > 0 {
+                let take = buf.len().min(6);
+                let mut boundary = [0u8; 12];
+                boundary[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+                boundary[self.tail_len..self.tail_len + take].copy_from_slice(&buf[..take]);
+                if drawing_ids::contains_vml_markup_bytes(&boundary[..self.tail_len + take]) {
+                    self.found_vml = true;
+                }
+            }
+            if !self.found_vml && drawing_ids::contains_vml_markup_bytes(buf) {
+                self.found_vml = true;
+            }
+            if !self.found_vml {
+                if buf.len() >= 6 {
+                    self.tail.copy_from_slice(&buf[buf.len() - 6..]);
+                    self.tail_len = 6;
+                } else {
+                    let keep = (self.tail_len + buf.len()).min(6);
+                    let drop_from_tail = (self.tail_len + buf.len()).saturating_sub(6);
+                    let remaining_tail = self.tail_len - drop_from_tail;
+                    if remaining_tail > 0 && drop_from_tail > 0 {
+                        self.tail.copy_within(drop_from_tail..self.tail_len, 0);
+                    }
+                    self.tail[remaining_tail..remaining_tail + buf.len()].copy_from_slice(buf);
+                    self.tail_len = keep;
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Package<'a> {
-    source: &'a [u8],
+    archive: RefCell<ZipArchive<Cursor<&'a [u8]>>>,
     names: HashSet<String>,
-    cached_parts: HashMap<String, Vec<u8>>,
+    part_indices: HashMap<String, usize>,
+    has_vml_markup: bool,
 }
 
 impl<'a> Package<'a> {
@@ -167,7 +246,8 @@ impl<'a> Package<'a> {
 
         let mut names = HashSet::with_capacity(archive.len());
         let mut folded_names = HashSet::with_capacity(archive.len());
-        let mut cached_parts = HashMap::new();
+        let mut part_indices = HashMap::with_capacity(archive.len());
+        let mut has_vml_markup = false;
         let mut total = 0_u64;
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(zip_error)?;
@@ -201,45 +281,36 @@ impl<'a> Package<'a> {
             }
             if !file.is_dir() {
                 let declared_size = file.size();
-                if processed_xml {
-                    let limit = MAX_XML_BYTES as u64;
-                    let mut bytes = Vec::with_capacity(declared_size.min(limit) as usize);
-                    file.by_ref()
-                        .take(limit + 1)
-                        .read_to_end(&mut bytes)
+                let limit = if processed_xml {
+                    MAX_XML_BYTES as u64
+                } else {
+                    MAX_PART_BYTES
+                };
+                let expanded = if is_word_content_part(&name) && !has_vml_markup {
+                    let mut sink = VmlScanSink::new();
+                    let expanded = std::io::copy(&mut file.by_ref().take(limit + 1), &mut sink)
                         .map_err(|error| {
                             invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
                         })?;
-                    let expanded = bytes.len() as u64;
-                    if expanded > limit {
-                        return Err(limit_error("expanded-part", expanded, limit)
-                            .with_details(serde_json::json!({ "part": name })));
-                    }
-                    if expanded != declared_size {
-                        return Err(invalid_word(format!(
-                            "Expanded size does not match ZIP metadata for part: {name}"
-                        )));
-                    }
-                    cached_parts.insert(name, bytes);
+                    has_vml_markup |= sink.found_vml;
+                    expanded
                 } else {
-                    let expanded = std::io::copy(
-                        &mut file.by_ref().take(MAX_PART_BYTES + 1),
-                        &mut std::io::sink(),
-                    )
-                    .map_err(|error| {
-                        invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
-                    })?;
-                    if expanded > MAX_PART_BYTES {
-                        return Err(limit_error("expanded-part", expanded, MAX_PART_BYTES)
-                            .with_details(serde_json::json!({ "part": name })));
-                    }
-                    if expanded != declared_size {
-                        return Err(invalid_word(format!(
-                            "Expanded size does not match ZIP metadata for part: {name}"
-                        )));
-                    }
+                    std::io::copy(&mut file.by_ref().take(limit + 1), &mut std::io::sink())
+                        .map_err(|error| {
+                            invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                        })?
+                };
+                if expanded > limit {
+                    return Err(limit_error("expanded-part", expanded, limit)
+                        .with_details(serde_json::json!({ "part": name })));
+                }
+                if expanded != declared_size {
+                    return Err(invalid_word(format!(
+                        "Expanded size does not match ZIP metadata for part: {name}"
+                    )));
                 }
             }
+            part_indices.insert(name, index);
         }
 
         for required in ["[Content_Types].xml", "word/document.xml"] {
@@ -250,9 +321,10 @@ impl<'a> Package<'a> {
             }
         }
         Ok(Self {
-            source,
+            archive: RefCell::new(archive),
             names,
-            cached_parts,
+            part_indices,
+            has_vml_markup,
         })
     }
 
@@ -272,15 +344,14 @@ impl<'a> Package<'a> {
             .ok_or_else(|| invalid_word(format!("Required OOXML part is missing: {name}")))
     }
 
+    /// Lazily inflates a single part into a move-once buffer without retaining
+    /// eager XML caches or cloning cached bytes across reads.
     fn optional_part(&self, name: &str) -> AppResult<Option<Vec<u8>>> {
-        if let Some(cached) = self.cached_parts.get(name) {
-            return Ok(Some(cached.clone()));
-        }
-        if !self.names.contains(name) {
+        let Some(&index) = self.part_indices.get(name) else {
             return Ok(None);
-        }
-        let mut archive = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
-        let mut file = archive.by_name(name).map_err(zip_error)?;
+        };
+        let mut archive = self.archive.borrow_mut();
+        let mut file = archive.by_index(index).map_err(zip_error)?;
         let limit = if is_processed_xml_part(name) {
             MAX_XML_BYTES as u64
         } else {
@@ -344,27 +415,24 @@ impl<'a> Package<'a> {
         Ok(ids)
     }
 
-    fn finish(&self, mut replacements: BTreeMap<String, Vec<u8>>) -> AppResult<Vec<u8>> {
-        for (name, bytes) in &replacements {
+    fn finish(self, mut replacements: BTreeMap<String, ValidatedXml>) -> AppResult<Vec<u8>> {
+        for (name, xml) in &replacements {
             if !self.names.contains(name) {
                 return Err(invalid_word(format!(
                     "Cannot replace missing OOXML part: {name}"
                 )));
             }
-            if bytes.len() > MAX_XML_BYTES {
+            if xml.len() > MAX_XML_BYTES {
                 return Err(limit_error(
                     "normalized-xml",
-                    bytes.len() as u64,
+                    xml.len() as u64,
                     MAX_XML_BYTES as u64,
                 ));
             }
-            // Validate every completed replacement before starting the ZIP
-            // transaction. A malformed intermediate XML document never escapes.
-            XmlDocument::parse(bytes)?;
         }
 
         let replaced_names: Vec<String> = replacements.keys().cloned().collect();
-        let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
+        let mut source = self.archive.into_inner();
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(source.comment().to_vec().into_boxed_slice());
         for index in 0..source.len() {
@@ -381,13 +449,16 @@ impl<'a> Package<'a> {
                             .unix_permissions(permissions),
                     )
                     .map_err(zip_error)?;
-                writer.write_all(&data).map_err(AppError::from)?;
+                writer.write_all(data.as_bytes()).map_err(AppError::from)?;
+                // Drop each replacement buffer as soon as it is compressed into the output ZIP.
+                drop(data);
             } else {
                 // Unknown parts and all relationship parts retain their original
                 // compressed payload and metadata.
                 writer.raw_copy_file(file).map_err(zip_error)?;
             }
         }
+        drop(source);
         if !replacements.is_empty() {
             return Err(invalid_word("Not every normalized OOXML part was written"));
         }
@@ -626,6 +697,10 @@ impl XmlDocument {
             }
         }
         visit(&self.nodes, visitor);
+    }
+
+    fn serialize_validated(&self) -> AppResult<ValidatedXml> {
+        self.serialize().map(ValidatedXml)
     }
 
     fn serialize(&self) -> AppResult<Vec<u8>> {
