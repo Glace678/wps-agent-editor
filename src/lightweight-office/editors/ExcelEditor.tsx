@@ -25,6 +25,11 @@ import { createFallbackSystemFontFaces, getCachedSystemFontFaces, loadSystemFont
 import { attachExcelLiveResize, type FortuneWorkbookApiLike } from '../utils/excel-live-resize'
 import { attachExcelFrameScroll } from '../utils/excel-frame-scroll'
 import { attachExcelToolbarPopupBoundary } from '../utils/excel-toolbar-popup-boundary'
+import {
+  resolveExcelShortcutCommand,
+  shouldIgnoreExcelShortcutEvent,
+  type ExcelShortcutCommand,
+} from '../utils/excel-shortcut-dispatch'
 import { useExcelToolbarColors } from './use-excel-toolbar-colors'
 import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
@@ -75,6 +80,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const workbookRef = useRef<(WorkbookInstance & {
     setToolbarWidth?: (width: number | null) => void
     syncViewportSize?: (forceRedraw?: boolean) => void
+    isEditingCell?: () => boolean
+    runToolbarCommand?: (command: ExcelShortcutCommand) => boolean
   }) | null>(null)
   const savePathRef = useRef(filePath)
   // File stat captured at open/save; compared before overwriting to detect
@@ -402,6 +409,27 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     const shell = shellRef.current
     if (!shell || !sheets || !fontLibraryReady) return
     return attachExcelToolbarPopupBoundary(shell)
+  }, [sheets, fontLibraryReady])
+
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) return
+
+    const handleExcelShortcutKeyDown = (event: KeyboardEvent) => {
+      const api = workbookRef.current
+      if (!api?.runToolbarCommand) return
+      if (shouldIgnoreExcelShortcutEvent(shell, event, api.isEditingCell?.())) return
+      const command = resolveExcelShortcutCommand(event)
+      if (!command) return
+      if (!api.runToolbarCommand(command)) return
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    shell.addEventListener('keydown', handleExcelShortcutKeyDown, true)
+    return () => {
+      shell.removeEventListener('keydown', handleExcelShortcutKeyDown, true)
+    }
   }, [sheets, fontLibraryReady])
 
   useExcelToolbarColors({

@@ -1,0 +1,514 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..96d5e68 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -76942,12 +76942,14 @@ function handleControlPlusArrowKey(ctx, e, shiftPressed) {
+ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo, handleRedo) {
+   var flowdata = getFlowdata(ctx);
+   if (!flowdata) return;
++  var handled = false;
+   if (e.shiftKey) {
+     var _ctx$luckysheet_selec4;
+     ctx.luckysheet_shiftpositon = _.cloneDeep((_ctx$luckysheet_selec4 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec4 === void 0 ? void 0 : _ctx$luckysheet_selec4[ctx.luckysheet_select_save.length - 1]);
+     ctx.luckysheet_shiftkeydown = true;
+     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+       handleControlPlusArrowKey(ctx, e, true);
++      handled = true;
+     } else if (_.includes([";", '"', ":", "'"], e.key)) {
+       var _ctx$luckysheet_selec5;
+       var last = (_ctx$luckysheet_selec5 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec5 === void 0 ? void 0 : _ctx$luckysheet_selec5[ctx.luckysheet_select_save.length - 1];
+@@ -76960,6 +76962,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+       var value = getNowDateTime(2);
+       cellInput.innerText = value;
+       handleFormulaInput(ctx, fxInput, cellInput, e.keyCode);
++      handled = true;
+     } else if (e.code === "KeyZ") {
+       handleRedo();
+       e.stopPropagation();
+@@ -76967,16 +76970,20 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     }
+   } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+     handleControlPlusArrowKey(ctx, e, false);
++    handled = true;
+   } else if (e.code === "KeyB") {
+     handleBold(ctx, cellInput);
++    handled = true;
+   } else if (e.code === "KeyC") {
+     handleCopy(ctx);
+     e.stopPropagation();
+     return;
+   } else if (e.code === "KeyF") {
+     ctx.showSearch = true;
++    handled = true;
+   } else if (e.code === "KeyH") {
+     ctx.showReplace = true;
++    handled = true;
+   } else if (e.code === "KeyV") {
+     var _ctx$luckysheet_selec6, _ctx$luckysheet_selec7;
+     if (((_ctx$luckysheet_selec6 = (_ctx$luckysheet_selec7 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec7 === void 0 ? void 0 : _ctx$luckysheet_selec7.length) !== null && _ctx$luckysheet_selec6 !== void 0 ? _ctx$luckysheet_selec6 : 0) > 1) {
+@@ -77022,6 +77029,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     return;
+   } else if (e.code === "KeyA") {
+     selectAll(ctx);
++    handled = true;
+   } else if (e.code === "KeyD") {
+     if (!ctx.luckysheet_select_save || ctx.luckysheet_select_save.length === 0) {
+       return;
+@@ -77089,7 +77097,9 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     }
+     jfrefreshgrid(ctx, null, undefined);
+   }
+-  e.preventDefault();
++  if (handled) {
++    e.preventDefault();
++  }
+ }
+ function handleShiftWithArrowKey(ctx, e) {
+   var _ctx$luckysheet_selec8;
+@@ -77134,6 +77144,151 @@ function handleArrowKey(ctx, e) {
+       break;
+   }
+ }
++function toggleFormulaRefAnchor(colDollar, col, rowDollar, row) {
++  if (!colDollar && !rowDollar) return "$".concat(col, "$").concat(row);
++  if (colDollar && rowDollar) return "".concat(col, "$").concat(row);
++  if (!colDollar && rowDollar) return "$".concat(col).concat(row);
++  return "".concat(col).concat(row);
++}
++function cycleFormulaReferenceAnchorText(formula, selStart, selEnd) {
++  if (!formula || formula.charAt(0) !== "=") return null;
++  var tokens = [];
++  var inString = false;
++  var refRe = /(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d*)/g;
++  var i = 0;
++  while (i < formula.length) {
++    if (formula.charAt(i) === '"') {
++      inString = !inString;
++      i += 1;
++      continue;
++    }
++    if (inString) {
++      i += 1;
++      continue;
++    }
++    var nextQuote = formula.indexOf('"', i);
++    var segEnd = nextQuote === -1 ? formula.length : nextQuote;
++    var segment = formula.slice(i, segEnd);
++    refRe.lastIndex = 0;
++    var match;
++    while ((match = refRe.exec(segment)) !== null) {
++      var start = i + match.index;
++      var end = start + match[0].length;
++      var prevChar = start > 0 ? formula.charAt(start - 1) : "";
++      var nextChar = end < formula.length ? formula.charAt(end) : "";
++      if (prevChar && /[A-Za-z0-9_]/.test(prevChar)) continue;
++      if (nextChar && /[A-Za-z0-9_!(]/.test(nextChar)) continue;
++      tokens.push({
++        start: start,
++        end: end,
++        replacement: toggleFormulaRefAnchor(match[1], match[2], match[3], match[4])
++      });
++    }
++    i = segEnd;
++  }
++  if (tokens.length === 0) return null;
++  var startOffset = Math.max(0, Math.min(selStart, formula.length));
++  var endOffset = Math.max(startOffset, Math.min(selEnd, formula.length));
++  if (startOffset === endOffset) {
++    var target = null;
++    for (var t = 0; t < tokens.length; t += 1) {
++      if (tokens[t].start <= startOffset && startOffset <= tokens[t].end) {
++        target = tokens[t];
++        break;
++      }
++    }
++    if (!target) return null;
++    var nextText = formula.slice(0, target.start) + target.replacement + formula.slice(target.end);
++    var nextCaret = target.start + target.replacement.length;
++    return {
++      text: nextText,
++      selectionStart: nextCaret,
++      selectionEnd: nextCaret
++    };
++  }
++  var overlapping = tokens.filter(function (tok) {
++    return tok.end > startOffset && tok.start < endOffset;
++  });
++  if (overlapping.length === 0) return null;
++  var updated = formula;
++  var delta = 0;
++  for (var j = overlapping.length - 1; j >= 0; j -= 1) {
++    var tok = overlapping[j];
++    updated = updated.slice(0, tok.start) + tok.replacement + updated.slice(tok.end);
++    delta += tok.replacement.length - (tok.end - tok.start);
++  }
++  return {
++    text: updated,
++    selectionStart: startOffset,
++    selectionEnd: Math.max(startOffset, endOffset + delta)
++  };
++}
++function setEditorSelectionOffsets(editor, startOffset, endOffset) {
++  if (typeof window === "undefined" || !window.getSelection || typeof document === "undefined") return;
++  var selection = window.getSelection();
++  if (!selection) return;
++  var findPoint = function findPoint(targetOffset) {
++    var walker = document.createTreeWalker(editor, 4);
++    var consumed = 0;
++    var lastNode = null;
++    var node = walker.nextNode();
++    while (node) {
++      var len = node.nodeValue ? node.nodeValue.length : 0;
++      if (targetOffset <= consumed + len) {
++        return { node: node, offset: Math.max(0, targetOffset - consumed) };
++      }
++      consumed += len;
++      lastNode = node;
++      node = walker.nextNode();
++    }
++    if (lastNode) {
++      return { node: lastNode, offset: lastNode.nodeValue ? lastNode.nodeValue.length : 0 };
++    }
++    return { node: editor, offset: editor.childNodes.length };
++  };
++  var startPoint = findPoint(startOffset);
++  var endPoint = findPoint(endOffset);
++  var range = document.createRange();
++  range.setStart(startPoint.node, startPoint.offset);
++  range.setEnd(endPoint.node, endPoint.offset);
++  selection.removeAllRanges();
++  selection.addRange(range);
++}
++var handledF4Events = typeof WeakSet === "function" ? new WeakSet() : null;
++function cycleFormulaReferenceAnchorInEditor(ctx, activeEditor, otherEditor) {
++  if (!activeEditor) return false;
++  var text = activeEditor.innerText != null ? activeEditor.innerText : activeEditor.textContent || "";
++  if (!text || text.charAt(0) !== "=") return false;
++  var selStart = text.length;
++  var selEnd = text.length;
++  if (typeof window !== "undefined" && window.getSelection && typeof document !== "undefined") {
++    var sel = window.getSelection();
++    if (sel && sel.rangeCount > 0) {
++      var range = sel.getRangeAt(0);
++      if (activeEditor.contains(range.startContainer) && activeEditor.contains(range.endContainer)) {
++        var preStart = document.createRange();
++        preStart.selectNodeContents(activeEditor);
++        preStart.setEnd(range.startContainer, range.startOffset);
++        selStart = preStart.toString().length;
++        var preEnd = document.createRange();
++        preEnd.selectNodeContents(activeEditor);
++        preEnd.setEnd(range.endContainer, range.endOffset);
++        selEnd = preEnd.toString().length;
++      }
++    }
++  }
++  var cycled = cycleFormulaReferenceAnchorText(text, selStart, selEnd);
++  if (!cycled) return false;
++  var html = functionHTMLGenerate(cycled.text);
++  activeEditor.innerHTML = html;
++  if (otherEditor) {
++    otherEditor.innerHTML = html;
++  }
++  cancelFunctionrangeSelected(ctx);
++  createRangeHightlight(ctx, html);
++  setEditorSelectionOffsets(activeEditor, cycled.selectionStart, cycled.selectionEnd);
++  return true;
++}
+ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, handleRedo, canvas) {
+   ctx.luckysheet_select_status = false;
+   var kcode = e.keyCode;
+@@ -77145,7 +77300,7 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+     ctx.luckysheet_selection_range = [];
+   }
+   var allowEdit = isAllowEdit(ctx);
+-  if (ctx.luckysheetCellUpdate.length > 0 && kstr !== "Enter" && kstr !== "Tab" && kstr !== "ArrowUp" && kstr !== "ArrowDown" && kstr !== "ArrowLeft" && kstr !== "ArrowRight") {
++  if (ctx.luckysheetCellUpdate.length > 0 && kstr !== "Enter" && kstr !== "Tab" && kstr !== "F4" && kstr !== "ArrowUp" && kstr !== "ArrowDown" && kstr !== "ArrowLeft" && kstr !== "ArrowRight") {
+     return;
+   }
+   if (e.ctrlKey && e.shiftKey && kstr === "F") {
+@@ -77182,7 +77337,7 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+       moveHighlightCell(ctx, "right", 1, "rangeOfSelect");
+     }
+     e.preventDefault();
+-  } else if (kstr === "F2") {
++  } else if (kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+     var _ctx$luckysheet_selec9;
+     if (!allowEdit) return;
+     if (ctx.luckysheetCellUpdate.length > 0) {
+@@ -77194,8 +77349,18 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+     var col_index = last.column_focus;
+     ctx.luckysheetCellUpdate = [row_index, col_index];
+     e.preventDefault();
+-  } else if (kstr === "F4" && ctx.luckysheetCellUpdate.length > 0) {
++  } else if (kstr === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing && kcode !== 229 && ctx.luckysheetCellUpdate.length > 0) {
++    if (!handledF4Events || !handledF4Events.has(e)) {
++      if (handledF4Events) handledF4Events.add(e);
++      var activeEl = typeof document !== "undefined" ? document.activeElement : null;
++      var isFxActive = Boolean(fxInput && activeEl && (activeEl === fxInput || fxInput.contains(activeEl)));
++      var activeEditor = isFxActive ? fxInput : cellInput;
++      var otherEditor = isFxActive ? cellInput : fxInput;
++      cycleFormulaReferenceAnchorInEditor(ctx, activeEditor, otherEditor);
++    }
+     e.preventDefault();
++    e.stopPropagation();
++    return;
+   } else if (kstr === "Escape" && ctx.luckysheetCellUpdate.length > 0) {
+     cancelNormalSelected(ctx);
+     moveHighlightCell(ctx, "down", 0, "rangeOfSelect");
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..9a80a3a 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -76952,12 +76952,14 @@ function handleControlPlusArrowKey(ctx, e, shiftPressed) {
+ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo, handleRedo) {
+   var flowdata = getFlowdata(ctx);
+   if (!flowdata) return;
++  var handled = false;
+   if (e.shiftKey) {
+     var _ctx$luckysheet_selec4;
+     ctx.luckysheet_shiftpositon = ___default['default'].cloneDeep((_ctx$luckysheet_selec4 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec4 === void 0 ? void 0 : _ctx$luckysheet_selec4[ctx.luckysheet_select_save.length - 1]);
+     ctx.luckysheet_shiftkeydown = true;
+     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+       handleControlPlusArrowKey(ctx, e, true);
++      handled = true;
+     } else if (___default['default'].includes([";", '"', ":", "'"], e.key)) {
+       var _ctx$luckysheet_selec5;
+       var last = (_ctx$luckysheet_selec5 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec5 === void 0 ? void 0 : _ctx$luckysheet_selec5[ctx.luckysheet_select_save.length - 1];
+@@ -76970,6 +76972,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+       var value = getNowDateTime(2);
+       cellInput.innerText = value;
+       handleFormulaInput(ctx, fxInput, cellInput, e.keyCode);
++      handled = true;
+     } else if (e.code === "KeyZ") {
+       handleRedo();
+       e.stopPropagation();
+@@ -76977,16 +76980,20 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     }
+   } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+     handleControlPlusArrowKey(ctx, e, false);
++    handled = true;
+   } else if (e.code === "KeyB") {
+     handleBold(ctx, cellInput);
++    handled = true;
+   } else if (e.code === "KeyC") {
+     handleCopy(ctx);
+     e.stopPropagation();
+     return;
+   } else if (e.code === "KeyF") {
+     ctx.showSearch = true;
++    handled = true;
+   } else if (e.code === "KeyH") {
+     ctx.showReplace = true;
++    handled = true;
+   } else if (e.code === "KeyV") {
+     var _ctx$luckysheet_selec6, _ctx$luckysheet_selec7;
+     if (((_ctx$luckysheet_selec6 = (_ctx$luckysheet_selec7 = ctx.luckysheet_select_save) === null || _ctx$luckysheet_selec7 === void 0 ? void 0 : _ctx$luckysheet_selec7.length) !== null && _ctx$luckysheet_selec6 !== void 0 ? _ctx$luckysheet_selec6 : 0) > 1) {
+@@ -77032,6 +77039,7 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     return;
+   } else if (e.code === "KeyA") {
+     selectAll(ctx);
++    handled = true;
+   } else if (e.code === "KeyD") {
+     if (!ctx.luckysheet_select_save || ctx.luckysheet_select_save.length === 0) {
+       return;
+@@ -77099,7 +77107,9 @@ function handleWithCtrlOrMetaKey(ctx, cache, e, cellInput, fxInput, handleUndo,
+     }
+     jfrefreshgrid(ctx, null, undefined);
+   }
+-  e.preventDefault();
++  if (handled) {
++    e.preventDefault();
++  }
+ }
+ function handleShiftWithArrowKey(ctx, e) {
+   var _ctx$luckysheet_selec8;
+@@ -77144,6 +77154,151 @@ function handleArrowKey(ctx, e) {
+       break;
+   }
+ }
++function toggleFormulaRefAnchor(colDollar, col, rowDollar, row) {
++  if (!colDollar && !rowDollar) return "$".concat(col, "$").concat(row);
++  if (colDollar && rowDollar) return "".concat(col, "$").concat(row);
++  if (!colDollar && rowDollar) return "$".concat(col).concat(row);
++  return "".concat(col).concat(row);
++}
++function cycleFormulaReferenceAnchorText(formula, selStart, selEnd) {
++  if (!formula || formula.charAt(0) !== "=") return null;
++  var tokens = [];
++  var inString = false;
++  var refRe = /(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d*)/g;
++  var i = 0;
++  while (i < formula.length) {
++    if (formula.charAt(i) === '"') {
++      inString = !inString;
++      i += 1;
++      continue;
++    }
++    if (inString) {
++      i += 1;
++      continue;
++    }
++    var nextQuote = formula.indexOf('"', i);
++    var segEnd = nextQuote === -1 ? formula.length : nextQuote;
++    var segment = formula.slice(i, segEnd);
++    refRe.lastIndex = 0;
++    var match;
++    while ((match = refRe.exec(segment)) !== null) {
++      var start = i + match.index;
++      var end = start + match[0].length;
++      var prevChar = start > 0 ? formula.charAt(start - 1) : "";
++      var nextChar = end < formula.length ? formula.charAt(end) : "";
++      if (prevChar && /[A-Za-z0-9_]/.test(prevChar)) continue;
++      if (nextChar && /[A-Za-z0-9_!(]/.test(nextChar)) continue;
++      tokens.push({
++        start: start,
++        end: end,
++        replacement: toggleFormulaRefAnchor(match[1], match[2], match[3], match[4])
++      });
++    }
++    i = segEnd;
++  }
++  if (tokens.length === 0) return null;
++  var startOffset = Math.max(0, Math.min(selStart, formula.length));
++  var endOffset = Math.max(startOffset, Math.min(selEnd, formula.length));
++  if (startOffset === endOffset) {
++    var target = null;
++    for (var t = 0; t < tokens.length; t += 1) {
++      if (tokens[t].start <= startOffset && startOffset <= tokens[t].end) {
++        target = tokens[t];
++        break;
++      }
++    }
++    if (!target) return null;
++    var nextText = formula.slice(0, target.start) + target.replacement + formula.slice(target.end);
++    var nextCaret = target.start + target.replacement.length;
++    return {
++      text: nextText,
++      selectionStart: nextCaret,
++      selectionEnd: nextCaret
++    };
++  }
++  var overlapping = tokens.filter(function (tok) {
++    return tok.end > startOffset && tok.start < endOffset;
++  });
++  if (overlapping.length === 0) return null;
++  var updated = formula;
++  var delta = 0;
++  for (var j = overlapping.length - 1; j >= 0; j -= 1) {
++    var tok = overlapping[j];
++    updated = updated.slice(0, tok.start) + tok.replacement + updated.slice(tok.end);
++    delta += tok.replacement.length - (tok.end - tok.start);
++  }
++  return {
++    text: updated,
++    selectionStart: startOffset,
++    selectionEnd: Math.max(startOffset, endOffset + delta)
++  };
++}
++function setEditorSelectionOffsets(editor, startOffset, endOffset) {
++  if (typeof window === "undefined" || !window.getSelection || typeof document === "undefined") return;
++  var selection = window.getSelection();
++  if (!selection) return;
++  var findPoint = function findPoint(targetOffset) {
++    var walker = document.createTreeWalker(editor, 4);
++    var consumed = 0;
++    var lastNode = null;
++    var node = walker.nextNode();
++    while (node) {
++      var len = node.nodeValue ? node.nodeValue.length : 0;
++      if (targetOffset <= consumed + len) {
++        return { node: node, offset: Math.max(0, targetOffset - consumed) };
++      }
++      consumed += len;
++      lastNode = node;
++      node = walker.nextNode();
++    }
++    if (lastNode) {
++      return { node: lastNode, offset: lastNode.nodeValue ? lastNode.nodeValue.length : 0 };
++    }
++    return { node: editor, offset: editor.childNodes.length };
++  };
++  var startPoint = findPoint(startOffset);
++  var endPoint = findPoint(endOffset);
++  var range = document.createRange();
++  range.setStart(startPoint.node, startPoint.offset);
++  range.setEnd(endPoint.node, endPoint.offset);
++  selection.removeAllRanges();
++  selection.addRange(range);
++}
++var handledF4Events = typeof WeakSet === "function" ? new WeakSet() : null;
++function cycleFormulaReferenceAnchorInEditor(ctx, activeEditor, otherEditor) {
++  if (!activeEditor) return false;
++  var text = activeEditor.innerText != null ? activeEditor.innerText : activeEditor.textContent || "";
++  if (!text || text.charAt(0) !== "=") return false;
++  var selStart = text.length;
++  var selEnd = text.length;
++  if (typeof window !== "undefined" && window.getSelection && typeof document !== "undefined") {
++    var sel = window.getSelection();
++    if (sel && sel.rangeCount > 0) {
++      var range = sel.getRangeAt(0);
++      if (activeEditor.contains(range.startContainer) && activeEditor.contains(range.endContainer)) {
++        var preStart = document.createRange();
++        preStart.selectNodeContents(activeEditor);
++        preStart.setEnd(range.startContainer, range.startOffset);
++        selStart = preStart.toString().length;
++        var preEnd = document.createRange();
++        preEnd.selectNodeContents(activeEditor);
++        preEnd.setEnd(range.endContainer, range.endOffset);
++        selEnd = preEnd.toString().length;
++      }
++    }
++  }
++  var cycled = cycleFormulaReferenceAnchorText(text, selStart, selEnd);
++  if (!cycled) return false;
++  var html = functionHTMLGenerate(cycled.text);
++  activeEditor.innerHTML = html;
++  if (otherEditor) {
++    otherEditor.innerHTML = html;
++  }
++  cancelFunctionrangeSelected(ctx);
++  createRangeHightlight(ctx, html);
++  setEditorSelectionOffsets(activeEditor, cycled.selectionStart, cycled.selectionEnd);
++  return true;
++}
+ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, handleRedo, canvas) {
+   ctx.luckysheet_select_status = false;
+   var kcode = e.keyCode;
+@@ -77155,7 +77310,7 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+     ctx.luckysheet_selection_range = [];
+   }
+   var allowEdit = isAllowEdit(ctx);
+-  if (ctx.luckysheetCellUpdate.length > 0 && kstr !== "Enter" && kstr !== "Tab" && kstr !== "ArrowUp" && kstr !== "ArrowDown" && kstr !== "ArrowLeft" && kstr !== "ArrowRight") {
++  if (ctx.luckysheetCellUpdate.length > 0 && kstr !== "Enter" && kstr !== "Tab" && kstr !== "F4" && kstr !== "ArrowUp" && kstr !== "ArrowDown" && kstr !== "ArrowLeft" && kstr !== "ArrowRight") {
+     return;
+   }
+   if (e.ctrlKey && e.shiftKey && kstr === "F") {
+@@ -77192,7 +77347,7 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+       moveHighlightCell(ctx, "right", 1, "rangeOfSelect");
+     }
+     e.preventDefault();
+-  } else if (kstr === "F2") {
++  } else if (kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+     var _ctx$luckysheet_selec9;
+     if (!allowEdit) return;
+     if (ctx.luckysheetCellUpdate.length > 0) {
+@@ -77204,8 +77359,18 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+     var col_index = last.column_focus;
+     ctx.luckysheetCellUpdate = [row_index, col_index];
+     e.preventDefault();
+-  } else if (kstr === "F4" && ctx.luckysheetCellUpdate.length > 0) {
++  } else if (kstr === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing && kcode !== 229 && ctx.luckysheetCellUpdate.length > 0) {
++    if (!handledF4Events || !handledF4Events.has(e)) {
++      if (handledF4Events) handledF4Events.add(e);
++      var activeEl = typeof document !== "undefined" ? document.activeElement : null;
++      var isFxActive = Boolean(fxInput && activeEl && (activeEl === fxInput || fxInput.contains(activeEl)));
++      var activeEditor = isFxActive ? fxInput : cellInput;
++      var otherEditor = isFxActive ? cellInput : fxInput;
++      cycleFormulaReferenceAnchorInEditor(ctx, activeEditor, otherEditor);
++    }
+     e.preventDefault();
++    e.stopPropagation();
++    return;
+   } else if (kstr === "Escape" && ctx.luckysheetCellUpdate.length > 0) {
+     cancelNormalSelected(ctx);
+     moveHighlightCell(ctx, "down", 0, "rangeOfSelect");
