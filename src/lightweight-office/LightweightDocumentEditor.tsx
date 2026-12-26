@@ -520,10 +520,50 @@ export function LightweightDocumentEditor() {
   }, [currentFile, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
-  const handleSaveSuccess = useCallback(() => {
+  const handleSaveSuccess = useCallback((savedPath?: string) => {
     if (currentFile) invalidatePreparedFileCache(currentFile)
+    if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
+      invalidatePreparedFileCache(savedPath)
+      const sourceTab = currentFile
+        ? tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+        : undefined
+      const existingTargetTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, savedPath))
+
+      if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {
+        if (sourceTab) draftRevisions.current.delete(sourceTab.id)
+        const nextTabs = tabsRef.current
+          .filter((tab) => tab.id !== sourceTab?.id)
+          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: false } : tab)
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+        activateTab(existingTargetTab.id)
+      } else if (sourceTab) {
+        const nextName = savedPath.split(/[/\\]/).pop() || savedPath
+        const nextKind = getDocKind(savedPath)
+        const nextTabs = tabsRef.current.map((tab) => (
+          tab.id === sourceTab.id
+            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: false }
+            : tab
+        ))
+        tabsRef.current = nextTabs
+        setTabs(nextTabs)
+      }
+
+      if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {
+        releaseDocumentGrant(currentFile)
+      }
+
+      const activePath = useEditorStore.getState().currentFile
+      if (
+        activePath
+        && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
+      ) {
+        setIsDirty(false)
+      }
+      return
+    }
     updateDirty(false)
-  }, [currentFile, updateDirty])
+  }, [activateTab, currentFile, setIsDirty, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0

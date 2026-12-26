@@ -13,6 +13,7 @@ import {
   normalizeWheelZoomDelta,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isSamePath } from '@/lib/path'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { documentBridge } from '../agent/document-bridge'
@@ -62,7 +63,7 @@ interface WordEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
 }
@@ -1121,21 +1122,21 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       await saveFileBuffer(target, bytes)
       if (instanceRef.current !== instance) return
       savePathRef.current = target
-      // 从 .doc 打开后保存为 .docx，并切换当前路径
-      if (target !== filePath) {
-        setCurrentFile(target)
-      } else {
-        // Our write becomes the new conflict baseline. Never fail an already
-        // completed save if the follow-up stat call fails.
-        try {
-          const nextStat = await desktopApi.files.stat(target)
-          if (instanceRef.current === instance) baselineStatRef.current = nextStat
-        } catch (err) {
-          console.warn('[WordEditor] post-save stat failed:', err)
-          if (instanceRef.current === instance) baselineStatRef.current = null
-        }
+      // Our write becomes the new conflict baseline. Never fail an already
+      // completed save if the follow-up stat call fails.
+      try {
+        const nextStat = await desktopApi.files.stat(target)
+        if (instanceRef.current === instance) baselineStatRef.current = nextStat
+      } catch (err) {
+        console.warn('[WordEditor] post-save stat failed:', err)
+        if (instanceRef.current === instance) baselineStatRef.current = null
       }
-      if (instanceRef.current === instance) onSaveSuccess()
+      if (instanceRef.current !== instance) return
+      onSaveSuccess(target)
+      // 从 .doc/.odt 打开后保存为 .docx，或另存为新路径后切换当前路径
+      if (!isSamePath(target, filePath)) {
+        setCurrentFile(target)
+      }
     })
     return () => onRegisterSave(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
