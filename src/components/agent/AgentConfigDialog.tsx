@@ -1,5 +1,6 @@
 import { desktopApi } from '@/platform'
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { AgentConfig } from '@/types/agent'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
 import { Button } from '@/components/ui/button'
@@ -140,7 +141,7 @@ export function AgentConfigDialog({
     }
   }
 
-  return (
+  const modal = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div
         className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl"
@@ -253,4 +254,8 @@ export function AgentConfigDialog({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(modal, document.body)
+    : modal
 }

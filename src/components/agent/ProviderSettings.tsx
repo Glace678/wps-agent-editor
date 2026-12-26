@@ -7,6 +7,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { Key } from 'lucide-react'
 import type {
   AuthStatus,
@@ -487,7 +488,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     apiDocumentation: t('providerSettings.apiDocumentation'),
   }), [selectedEnvVariables, t])
 
-  return (
+  const modal = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       role="presentation"
@@ -593,4 +594,8 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(modal, document.body)
+    : modal
 }

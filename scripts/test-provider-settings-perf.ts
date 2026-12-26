@@ -355,8 +355,9 @@ async function main() {
 
   // 3. Regression assertion 2: Zero ProviderListPanel re-renders across 10 baseURL
   //    and 10 apiKey keystrokes.
-  const baseUrlInput = container.querySelector('[data-testid="provider-base-url"]') as HTMLInputElement | null
-  const apiKeyInput = container.querySelector('[data-testid="provider-api-key"]') as HTMLInputElement | null
+  const modalRoot = dom.window.document.body
+  const baseUrlInput = modalRoot.querySelector('[data-testid="provider-base-url"]') as HTMLInputElement | null
+  const apiKeyInput = modalRoot.querySelector('[data-testid="provider-api-key"]') as HTMLInputElement | null
   assert.ok(baseUrlInput, 'provider-base-url input must be rendered')
   assert.ok(apiKeyInput, 'provider-api-key input must be rendered')
 
@@ -388,7 +389,7 @@ async function main() {
 
   // 4. Behavioral edge cases: Save Base URL, Reset Base URL, Save API Key, and switch selectedId.
   savedBaseURLCalls = []
-  const saveBaseUrlBtn = container.querySelector('[data-testid="provider-save-base-url"]') as HTMLButtonElement | null
+  const saveBaseUrlBtn = modalRoot.querySelector('[data-testid="provider-save-base-url"]') as HTMLButtonElement | null
   assert.ok(saveBaseUrlBtn, 'save base URL button must exist')
   await act(async () => {
     saveBaseUrlBtn.click()
@@ -397,26 +398,26 @@ async function main() {
   assert.equal(savedBaseURLCalls.length, 1, 'saving base URL should invoke desktopApi.providers.setBaseURL')
   assert.equal(savedBaseURLCalls[0].url, `${baseDraftPrefix}9`)
   assert.ok(
-    container.querySelector('[data-testid="provider-base-url-saved"]'),
+    modalRoot.querySelector('[data-testid="provider-base-url-saved"]'),
     'saved indicator should remain visible after saving base URL',
   )
 
   // Reset Base URL should clear saved indicator and restore defaultApi.
-  const resetBaseUrlBtn = container.querySelector('[data-testid="provider-reset-base-url"]') as HTMLButtonElement | null
+  const resetBaseUrlBtn = modalRoot.querySelector('[data-testid="provider-reset-base-url"]') as HTMLButtonElement | null
   assert.ok(resetBaseUrlBtn, 'reset base URL button must exist')
   await act(async () => {
     resetBaseUrlBtn.click()
     await flushMicrotasks(10)
   })
   assert.equal(
-    Boolean(container.querySelector('[data-testid="provider-base-url-saved"]')),
+    Boolean(modalRoot.querySelector('[data-testid="provider-base-url-saved"]')),
     false,
     'saved indicator should clear after resetting base URL',
   )
 
   // Save API key should submit draft and clear local apiKey input.
   savedKeyCalls = []
-  const saveKeyBtn = container.querySelector('[data-testid="provider-save-key"]') as HTMLButtonElement | null
+  const saveKeyBtn = modalRoot.querySelector('[data-testid="provider-save-key"]') as HTMLButtonElement | null
   assert.ok(saveKeyBtn, 'save key button must exist')
   await act(async () => {
     saveKeyBtn.click()
@@ -432,7 +433,7 @@ async function main() {
     setNativeInputValue(apiKeyInput, 'test-unsaved-draft')
   })
   const secondProvider = benchmarkCatalog[1]
-  const secondOption = container.querySelector(`[data-testid="provider-option-${secondProvider.id}"]`) as HTMLElement | null
+  const secondOption = modalRoot.querySelector(`[data-testid="provider-option-${secondProvider.id}"]`) as HTMLElement | null
   assert.ok(secondOption, 'second provider option must exist')
   await act(async () => {
     secondOption.click()
