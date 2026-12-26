@@ -1,7 +1,7 @@
 import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
+import { mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
 import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
@@ -15,6 +15,7 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
     && request.type !== 'loadTextLayer'
     && request.type !== 'extractText'
+    && request.type !== 'renderStampPreview'
     && request.type !== 'warmup'
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
@@ -24,7 +25,8 @@ function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
   if (request.type === 'extractText') return 4
-  return 5
+  if (request.type === 'renderStampPreview') return 5
+  return 6
 }
 
 function scheduleMacrotask(callback: () => void): void {
@@ -188,6 +190,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
     return { result: textLayerForPage(state, request.pageIndex) }
   }
+  if (request.type === 'renderStampPreview') {
+    const result = renderStampPreview(state, request.annotationId, request.pageIndex)
+    return { result, transfer: [result.previewPng] }
+  }
   if (request.type === 'upsertText') {
     withOperation(state, 'Edit PDF text', () => {
       upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
@@ -265,7 +271,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state, { previewImageIds: 'all' })
+    const result = mutationResult(state)
     return {
       result,
       transfer: mutationTransfer(result),

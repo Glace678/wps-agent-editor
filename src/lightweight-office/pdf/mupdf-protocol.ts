@@ -102,6 +102,7 @@ export interface PdfExtractTextOptions {
   startPage?: number
   endPage?: number
   search?: string
+  signal?: AbortSignal
 }
 
 export type PdfWorkerRequest =
@@ -146,6 +147,13 @@ export type PdfWorkerRequest =
       documentId: string
       pageIndex: number
       priority?: 'high' | 'low'
+    }
+  | {
+      type: 'renderStampPreview'
+      requestId: string
+      documentId: string
+      annotationId: string
+      pageIndex?: number
     }
   | {
       type: 'cancelRenders'
@@ -219,6 +227,11 @@ export interface PdfRenderResult {
   width: number
   height: number
   png: ArrayBuffer
+}
+
+export interface PdfStampPreviewResult {
+  annotationId: string
+  previewPng: ArrayBuffer
 }
 
 export interface PdfSaveResult {
@@ -358,6 +371,8 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
+    case 'renderStampPreview': return record(value) && typeof value.annotationId === 'string'
+      && hasHeader(value.previewPng, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))

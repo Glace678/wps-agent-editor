@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
-import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
+import { EXTRACT_TEXT_CHUNK_PAGES, MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
+import { extractText as unchunkedExtractText } from '../src/lightweight-office/pdf/mupdf-content.ts'
+import { INITIAL_EAGER_STAMP_PREVIEW_PAGES } from '../src/lightweight-office/pdf/mupdf-annotations.ts'
+import {
+  MAX_STAMP_PREVIEW_URLS,
+  evictStampPreviewLru,
+  setStampPreviewLru,
+  touchStampPreviewLru,
+} from '../src/lightweight-office/editors/pdf-stamp-preview-cache.ts'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles.ts'
 import { standaloneBuffer } from '../src/lightweight-office/pdf/pdf-viewer-utils.ts'
 import {
@@ -267,7 +275,8 @@ async function testIncrementalStampPreviewsAndPasswordRetry() {
     assert.equal(recB3.previewPng, undefined, 'untouched stamp B omits previewPng')
     assert.equal(lastTransferCount, 1)
 
-    // Deleting Stamp B transfers zero previews; undoing restores Stamp B with its previewPng.
+    // Deleting Stamp B transfers zero previews; undoing restores Stamp B metadata
+    // without re-rasterizing Stamps, and renderStampPreview lazily restores its PNG.
     lastTransferCount = 0
     await deadline(client.deleteAnnotation(stampB.id), 'delete stamp B')
     assert.equal(lastTransferCount, 0, 'deleteAnnotation must transfer zero Stamp previewPng buffers')
@@ -275,8 +284,170 @@ async function testIncrementalStampPreviewsAndPasswordRetry() {
     lastTransferCount = 0
     const afterUndo = await deadline(client.undo(), 'undo delete stamp B')
     const restoredB = afterUndo.annotations.find((a) => a.id === stampB.id)
-    assert.ok(restoredB?.previewPng instanceof ArrayBuffer, 'undo must restore previewPng for resurrected stamp B')
-    assert.ok(lastTransferCount >= 1)
+    assert.ok(restoredB, 'undo must restore resurrected stamp B metadata')
+    assert.equal(restoredB.previewPng, undefined, 'undo must not eagerly rasterize stamp B with previewImageIds: all')
+    assert.equal(lastTransferCount, 0, 'undo must transfer zero Stamp previewPng buffers')
+
+    lastTransferCount = 0
+    const lazyPreviewB = await deadline(
+      client.renderStampPreview(stampB.id, stampB.pageIndex),
+      'lazy renderStampPreview for resurrected stamp B',
+    )
+    assert.equal(lazyPreviewB.annotationId, stampB.id)
+    assert.ok(lazyPreviewB.previewPng instanceof ArrayBuffer, 'renderStampPreview must return PNG ArrayBuffer')
+    assert.equal(lastTransferCount, 1, 'renderStampPreview must transfer PNG buffer zero-copy')
+
+    // Redo also transfers zero Stamp previewPng buffers.
+    lastTransferCount = 0
+    const afterRedo = await deadline(client.redo(), 'redo delete stamp B')
+    assert.equal(lastTransferCount, 0, 'redo must transfer zero Stamp previewPng buffers')
+    assert.equal(afterRedo.annotations.some((a) => a.id === stampB.id), false)
+
+    // openResult caps eager Stamp previews to initial visible pages (pageIndex < 3).
+    const fivePageBytes = withPdfHandles((own) => {
+      const pdf = own(new mupdf.PDFDocument())
+      for (let i = 0; i < 5; i += 1) {
+        const page = own(pdf.addPage([0, 0, 300, 400], 0, {}, ''))
+        pdf.insertPage(-1, page)
+      }
+      return Uint8Array.from(own(pdf.saveToBuffer('')).asUint8Array())
+    })
+    await deadline(client.open(fivePageBytes.slice().buffer), 'open 5-page PDF for eager cap test')
+    const visibleStampId = crypto.randomUUID()
+    const offscreenStampId = crypto.randomUUID()
+    await deadline(client.createImage({
+      id: visibleStampId,
+      type: 'image',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    }, png1x1.buffer.slice(0)), 'create visible stamp on page 0')
+    await deadline(client.createImage({
+      id: offscreenStampId,
+      type: 'image',
+      pageIndex: INITIAL_EAGER_STAMP_PREVIEW_PAGES + 1,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    }, png1x1.buffer.slice(0)), 'create off-screen stamp on page 4')
+    const savedFivePage = await deadline(client.save(), 'save 5-page PDF with visible and offscreen stamps')
+    lastTransferCount = 0
+    const reopenedFivePage = await deadline(client.open(savedFivePage.data), 'reopen 5-page PDF')
+    const reopenedVisible = reopenedFivePage.annotations.find((a) => a.id === visibleStampId)
+    const reopenedOffscreen = reopenedFivePage.annotations.find((a) => a.id === offscreenStampId)
+    assert.ok(reopenedVisible?.previewPng instanceof ArrayBuffer, 'initial visible page stamp gets eager preview on open')
+    assert.equal(reopenedOffscreen?.previewPng, undefined, 'off-screen stamp must not be eagerly rasterized on open')
+    assert.equal(lastTransferCount, 1, 'open() must transfer only initial visible stamp preview')
+    const lazyOffscreen = await deadline(
+      client.renderStampPreview(offscreenStampId, INITIAL_EAGER_STAMP_PREVIEW_PAGES + 1),
+      'lazy renderStampPreview for off-screen stamp',
+    )
+    assert.equal(lazyOffscreen.annotationId, offscreenStampId)
+    assert.ok(lazyOffscreen.previewPng instanceof ArrayBuffer)
+
+    // Chunked extractText parity (full, ranged, search), AbortSignal cancellation, and render preemption.
+    const pageCount25 = 25
+    const multiPage25 = withPdfHandles((own) => {
+      const outBuf = own(new mupdf.Buffer())
+      const writer = own(new mupdf.DocumentWriter(outBuf, 'pdf', 'compress'))
+      const helv = own(new mupdf.Font('Helvetica'))
+      for (let i = 0; i < pageCount25; i += 1) {
+        const dev = writer.beginPage([0, 0, 400, 500])
+        const txt = own(new mupdf.Text())
+        const marker = (i + 1) % 7 === 0 ? 'NEEDLE_TOKEN' : 'REGULAR_BODY'
+        txt.showString(helv, [12, 0, 0, -12, 40, 60], `ChunkPage ${i + 1} ${marker}`)
+        dev.fillText(txt, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+        writer.endPage()
+      }
+      writer.close()
+      return Uint8Array.from(outBuf.asUint8Array())
+    })
+    await deadline(client.open(multiPage25.slice().buffer), 'open 25-page PDF for chunked extractText')
+    // Build direct unchunked reference via mupdf-content.ts on an identical document state.
+    const refDoc = new mupdf.PDFDocument(multiPage25.slice().buffer)
+    refDoc.enableJournal()
+    const refState = {
+      documentId: 'ref',
+      document: refDoc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: true,
+      fonts: new Map(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      WorkerPort.latest.requests.length = 0
+      const chunkedFull = await deadline(client.extractText(), 'chunked full extractText')
+      const extractReqs = WorkerPort.latest.requests.filter((r) => r.type === 'extractText')
+      assert.equal(
+        extractReqs.length,
+        Math.ceil(pageCount25 / EXTRACT_TEXT_CHUNK_PAGES),
+        '25-page full extractText must dispatch ceil(25/10)=3 chunks',
+      )
+      assert.equal(chunkedFull, unchunkedExtractText(refState), 'chunked full extractText must match unchunked output exactly')
+
+      const chunkedRange = await deadline(client.extractText({ startPage: 4, endPage: 19 }), 'chunked ranged extractText')
+      assert.equal(
+        chunkedRange,
+        unchunkedExtractText(refState, { startPage: 4, endPage: 19 }),
+        'chunked ranged extractText must match unchunked output exactly',
+      )
+
+      const chunkedSearch = await deadline(client.extractText({ search: 'needle_token' }), 'chunked search extractText')
+      assert.equal(
+        chunkedSearch,
+        unchunkedExtractText(refState, { search: 'needle_token' }),
+        'chunked search extractText must match unchunked output exactly',
+      )
+
+      const chunkedSearchZero = await deadline(client.extractText({ search: 'no_such_token' }), 'chunked zero-match search')
+      assert.equal(
+        chunkedSearchZero,
+        unchunkedExtractText(refState, { search: 'no_such_token' }),
+        'chunked zero-match search must match unchunked output exactly',
+      )
+    } finally {
+      refDoc.destroy()
+    }
+
+    // AbortSignal cancels chunked extractText cleanly between chunks.
+    const controller = new AbortController()
+    let seenExtractChunks = 0
+    const origReceive = WorkerPort.receive
+    WorkerPort.receive = (req) => {
+      if (req.type === 'extractText') {
+        seenExtractChunks += 1
+        if (seenExtractChunks === 1) {
+          controller.abort()
+        }
+      }
+      origReceive?.(req)
+    }
+    try {
+      await assert.rejects(
+        deadline(client.extractText({ signal: controller.signal }), 'aborted extractText'),
+        (err) => err instanceof MuPdfClientError && err.code === 'extract-text-aborted',
+      )
+      assert.equal(seenExtractChunks, 1, 'aborted extractText must stop after first chunk')
+    } finally {
+      WorkerPort.receive = origReceive
+    }
+
+    // High-priority render overtakes remaining extractText chunks.
+    const completionOrder = []
+    const extractPromise = client.extractText().then((text) => {
+      completionOrder.push('extractText-done')
+      return text
+    })
+    const highRenderPromise = client.render(0, 320, 0, { priority: 'high', epoch: 1 }).then((res) => {
+      completionOrder.push('high-render-done')
+      return res
+    })
+    await deadline(Promise.all([extractPromise, highRenderPromise]), 'render overtaking extractText chunks')
+    assert.equal(
+      completionOrder[0],
+      'high-render-done',
+      `high-priority render must complete before 25-page chunked extractText, got ${completionOrder.join(' -> ')}`,
+    )
 
     // Encrypted PDF opened with zero-copy buffer passes wrong-password + right-password retry.
     const fixturePassword = crypto.randomUUID()
@@ -360,12 +531,54 @@ async function testFontCacheCleanupAndBufferSafety() {
   assert.equal(getCachedSystemFontStats().totalBytes, 0)
 }
 
+async function testBoundedStampPreviewLru() {
+  assert.equal(MAX_STAMP_PREVIEW_URLS, 24)
+  const revoked = []
+  const originalRevoke = URL.revokeObjectURL
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  try {
+    const cache = new Map()
+    // Insert 30 Stamp previews while keeping stamp-0 and stamp-1 protected (visible).
+    const protectedIds = new Set(['stamp-0', 'stamp-1'])
+    for (let i = 0; i < 30; i += 1) {
+      setStampPreviewLru(cache, `stamp-${i}`, `blob:http://127.0.0.1/stamp-${i}`, protectedIds)
+      assert.ok(cache.size <= MAX_STAMP_PREVIEW_URLS, `cache size ${cache.size} must stay <= ${MAX_STAMP_PREVIEW_URLS}`)
+    }
+    assert.equal(cache.size, MAX_STAMP_PREVIEW_URLS)
+    assert.ok(cache.has('stamp-0'), 'visible stamp-0 must be protected from LRU eviction')
+    assert.ok(cache.has('stamp-1'), 'visible stamp-1 must be protected from LRU eviction')
+    assert.ok(!cache.has('stamp-2'), 'oldest unprotected off-screen stamp-2 must be evicted')
+    assert.ok(!cache.has('stamp-7'), 'unprotected off-screen stamp-7 must be evicted')
+    assert.ok(cache.has('stamp-29'), 'most recently added stamp-29 must stay cached')
+
+    // Touching stamp-8 moves it to MRU so stamp-9 is evicted next.
+    assert.equal(touchStampPreviewLru(cache, 'stamp-8'), 'blob:http://127.0.0.1/stamp-8')
+    setStampPreviewLru(cache, 'stamp-30', 'blob:http://127.0.0.1/stamp-30', protectedIds)
+    assert.ok(cache.has('stamp-8'), 'touched MRU stamp-8 must stay cached')
+    assert.ok(!cache.has('stamp-9'), 'next oldest unprotected stamp-9 must be evicted')
+
+    // Standalone eviction when protected set shrinks.
+    assert.equal(evictStampPreviewLru(cache, new Set(['stamp-30']), 10), true)
+    assert.equal(cache.size, 10)
+    assert.ok(cache.has('stamp-30'))
+
+    // Evicted Blob URLs are revoked asynchronously via scheduleBlobUrlRevoke.
+    assert.equal(revoked.length, 0, 'evicted Stamp Blob URLs must not revoke synchronously')
+    await new Promise((resolve) => realTimeout(resolve, 350))
+    assert.ok(revoked.includes('blob:http://127.0.0.1/stamp-2'), 'evicted stamp-2 Blob URL was revoked')
+    assert.ok(revoked.includes('blob:http://127.0.0.1/stamp-9'), 'evicted stamp-9 Blob URL was revoked')
+  } finally {
+    URL.revokeObjectURL = originalRevoke
+  }
+}
+
 async function main() {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
   try {
     await testRgbaByteBudgetedLruEviction()
     testOffscreenPageImageVirtualization()
+    await testBoundedStampPreviewLru()
     await testIncrementalStampPreviewsAndPasswordRetry()
     await testFontCacheCleanupAndBufferSafety()
   } finally {

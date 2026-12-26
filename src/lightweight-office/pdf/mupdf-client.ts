@@ -8,6 +8,7 @@ import type {
   PdfRenderResult,
   PdfRotation,
   PdfSaveResult,
+  PdfStampPreviewResult,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfWorkerRequest,
@@ -36,6 +37,97 @@ export interface LateMutation {
 // 取宽裕值，只兜“worker 无响应”，不误杀大文档渲染。
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const WARM_WORKER_IDLE_TTL_MS = 60_000
+export const EXTRACT_TEXT_CHUNK_PAGES = 10
+
+function parseExtractTextChunk(
+  chunk: string,
+  searchQuery: string,
+): { body: string; matchCount: number; flagSuffix: string } {
+  let header: string
+  let body: string
+  if (searchQuery) {
+    const searchPrefix = `[PDF Search "${searchQuery}": `
+    const sep = chunk.indexOf(']\n\n', searchPrefix.length)
+    if (sep >= 0) {
+      header = chunk.slice(0, sep + 1)
+      body = chunk.slice(sep + 3)
+    } else {
+      header = chunk
+      body = ''
+    }
+    const afterPrefix = header.slice(searchPrefix.length)
+    const countMatch = /^(\d+)\s+matching page\(s\)/.exec(afterPrefix)
+    const flagMatch = /( \| [^\]]+)?\]$/.exec(afterPrefix)
+    return {
+      body,
+      matchCount: countMatch ? Number(countMatch[1]) : 0,
+      flagSuffix: flagMatch?.[1] ?? '',
+    }
+  }
+  const sep = chunk.indexOf('\n\n')
+  if (sep >= 0) {
+    header = chunk.slice(0, sep)
+    body = chunk.slice(sep + 2)
+  } else {
+    header = chunk
+    body = ''
+  }
+  const flagMatch = /( \| [^\]]+)?\]$/.exec(header)
+  return {
+    body,
+    matchCount: 0,
+    flagSuffix: flagMatch?.[1] ?? '',
+  }
+}
+
+function stitchExtractTextChunks(
+  chunks: readonly string[],
+  startPage: number,
+  endPage: number,
+  totalPages: number,
+  searchQuery: string,
+): string {
+  let totalMatches = 0
+  let flagSuffix = ''
+  const bodies: string[] = []
+  for (let i = 0; i < chunks.length; i += 1) {
+    const parsed = parseExtractTextChunk(chunks[i], searchQuery)
+    if (i === 0) flagSuffix = parsed.flagSuffix
+    totalMatches += parsed.matchCount
+    if (parsed.body.length > 0) bodies.push(parsed.body)
+  }
+  if (searchQuery) {
+    const header = `[PDF Search "${searchQuery}": ${totalMatches} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
+    return bodies.length > 0 ? `${header}\n\n${bodies.join('\n\n')}` : header
+  }
+  const rangeLabel = startPage === 1 && endPage === totalPages
+    ? `${totalPages} page${totalPages === 1 ? '' : 's'}`
+    : `pages ${startPage}-${endPage} of ${totalPages}`
+  return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${bodies.join('\n\n')}`
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
 
 export interface WarmWorkerLimits {
   maxWasmBytes: number
@@ -155,6 +247,8 @@ export class MuPdfWorkerClient {
   private readonly workerStats: WorkerMemoryStats
   private readonly pooled: boolean
   private opened = false
+  private documentPageCount: number | null = null
+  private documentEpoch = 0
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -260,12 +354,17 @@ export class MuPdfWorkerClient {
       }
     }
     if (response.ok && type === 'open') {
-      const pages = (response.result as PdfOpenResult).pages
+      const open = response.result as PdfOpenResult
+      const pages = open.pages
       this.workerStats.cumulativePageCount += pages.length
+      if (!open.needsPassword) {
+        this.documentPageCount = pages.length
+      }
     } else if (response.ok && type === 'authenticate') {
       const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
       if (auth.authenticated && auth.document) {
         this.workerStats.cumulativePageCount += auth.document.pages.length
+        this.documentPageCount = auth.document.pages.length
       }
     }
     if (late) {
@@ -469,6 +568,8 @@ export class MuPdfWorkerClient {
     // A read posted after open belongs to that new operation, even while the
     // previous document's page promise has not settled. Worker requests are FIFO.
     this.opened = true
+    this.documentPageCount = null
+    this.documentEpoch += 1
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
@@ -497,12 +598,84 @@ export class MuPdfWorkerClient {
     })
   }
 
-  extractText(options?: PdfExtractTextOptions): Promise<string> {
-    return this.request({
-      type: 'extractText',
-      startPage: options?.startPage,
-      endPage: options?.endPage,
-      search: options?.search,
+  async extractText(options?: PdfExtractTextOptions): Promise<string> {
+    const signal = options?.signal
+    if (signal?.aborted) {
+      throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+    }
+    const startEpoch = this.documentEpoch
+    const totalPages = this.documentPageCount
+    if (totalPages === null || totalPages <= 0) {
+      return awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: options?.startPage,
+          endPage: options?.endPage,
+          search: options?.search,
+        }),
+        signal,
+      )
+    }
+    const startPage = Math.min(
+      Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
+      totalPages,
+    )
+    const endPage = Math.min(
+      Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+      totalPages,
+    )
+    if (endPage - startPage + 1 <= EXTRACT_TEXT_CHUNK_PAGES) {
+      return awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: options?.startPage,
+          endPage: options?.endPage,
+          search: options?.search,
+        }),
+        signal,
+      )
+    }
+    const searchQuery = options?.search?.trim() ?? ''
+    const chunks: string[] = []
+    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
+      if (signal?.aborted) {
+        throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+      }
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
+      const chunk = await awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: chunkStart,
+          endPage: chunkEnd,
+          search: options?.search,
+        }),
+        signal,
+      )
+      if (signal?.aborted) {
+        throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+      }
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      chunks.push(chunk)
+    }
+    return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
+  }
+
+  renderStampPreview(annotationId: string, pageIndex?: number): Promise<PdfStampPreviewResult> {
+    return this.request<PdfStampPreviewResult>({
+      type: 'renderStampPreview',
+      annotationId,
+      ...(pageIndex !== undefined ? { pageIndex } : {}),
     })
   }
 
@@ -673,6 +846,8 @@ export class MuPdfWorkerClient {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.documentPageCount = null
+    this.documentEpoch += 1
     const canRecycle = this.pooled
       && !this.workerFailed
       && !this.degraded
