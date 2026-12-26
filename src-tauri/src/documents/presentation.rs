@@ -35,20 +35,32 @@ use std::{
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+const PACKAGE_RELS_PART: &str = "_rels/.rels";
 const PRESENTATION_PART: &str = "ppt/presentation.xml";
 const PRESENTATION_RELS_PART: &str = "ppt/_rels/presentation.xml.rels";
 const SLIDE_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+const OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
 const SLIDE_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+const STRICT_SLIDE_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/slide";
 const PACKAGE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships";
 const PACKAGE_CONTENT_TYPES_NS: &str =
     "http://schemas.openxmlformats.org/package/2006/content-types";
 const PRESENTATION_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const STRICT_PRESENTATION_NS: &str = "http://purl.oclc.org/ooxml/presentationml/main";
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+#[cfg_attr(not(test), allow(dead_code))]
+const STRICT_DRAWING_NS: &str = "http://purl.oclc.org/ooxml/drawingml/main";
 const OFFICE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const STRICT_OFFICE_RELATIONSHIPS_NS: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships";
 /// 100 MiB input/archive cap. Local `usize` alias over the shared value so existing call
 /// sites (`source.len() > MAX_ARCHIVE_BYTES`) keep their name and type.
 const MAX_ARCHIVE_BYTES: usize = super::limits::MAX_DOCUMENT_INPUT_BYTES as usize;
@@ -236,6 +248,8 @@ struct Package<'a> {
     source: &'a [u8],
     archive: RefCell<Option<ZipArchive<Cursor<&'a [u8]>>>>,
     inflated_bytes: Cell<u64>,
+    presentation_part: String,
+    presentation_rels_part: String,
     /// Keyed by ASCII-lowercase part name; each entry preserves its canonical ZIP name.
     original: BTreeMap<String, OriginalEntry>,
     /// Keyed by ASCII-lowercase part name; canonical ZIP name is preserved in `original`.
@@ -790,8 +804,34 @@ impl ContentTypes {
     }
 }
 
+fn is_presentation_namespace(value: &str) -> bool {
+    matches!(value, PRESENTATION_NS | STRICT_PRESENTATION_NS)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_drawing_namespace(value: &str) -> bool {
+    matches!(value, DRAWING_NS | STRICT_DRAWING_NS)
+}
+
+fn is_office_relationships_namespace(value: &str) -> bool {
+    matches!(
+        value,
+        OFFICE_RELATIONSHIPS_NS | STRICT_OFFICE_RELATIONSHIPS_NS
+    )
+}
+
+fn is_office_document_relationship(value: &str) -> bool {
+    matches!(
+        value,
+        OFFICE_DOCUMENT_RELATIONSHIP_TYPE | STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE
+    )
+}
+
 fn is_slide_relationship(value: &str) -> bool {
-    value == SLIDE_RELATIONSHIP_TYPE || value.ends_with("/relationships/slide")
+    matches!(
+        value,
+        SLIDE_RELATIONSHIP_TYPE | STRICT_SLIDE_RELATIONSHIP_TYPE
+    ) || value.ends_with("/relationships/slide")
 }
 
 fn clamp_slide_index(index: isize, slide_count: usize) -> usize {

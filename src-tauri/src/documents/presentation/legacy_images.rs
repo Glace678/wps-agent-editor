@@ -9,9 +9,14 @@ pub(super) fn may_contain_legacy_metafile(source: &[u8]) -> bool {
 
 #[cfg(any(test, windows))]
 pub(super) fn is_legacy_metafile_path(name: &str) -> bool {
-    let Some(file_name) = name.strip_prefix("ppt/media/") else {
+    const PREFIX: &str = "ppt/media/";
+    let Some(prefix) = name.get(..PREFIX.len()) else {
         return false;
     };
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
+        return false;
+    }
+    let file_name = &name[PREFIX.len()..];
     !file_name.is_empty()
         && !file_name.contains('/')
         && Path::new(file_name)
@@ -80,4 +85,20 @@ pub(super) fn relationship_owner_path(relationship_part: &str) -> Option<String>
     let (parent, file_name) = relationship_part.rsplit_once("/_rels/")?;
     let owner_name = file_name.strip_suffix(".rels")?;
     (!owner_name.is_empty()).then(|| format!("{parent}/{owner_name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_legacy_metafile_path_matches_ascii_case_insensitively() {
+        assert!(is_legacy_metafile_path("ppt/media/image1.wmf"));
+        assert!(is_legacy_metafile_path("PPT/Media/image1.wmf"));
+        assert!(is_legacy_metafile_path("PPT/MEDIA/IMAGE2.EMF"));
+        assert!(!is_legacy_metafile_path("PPT/Media/nested/image1.wmf"));
+        assert!(!is_legacy_metafile_path("PPT/Media/image1.png"));
+        assert!(!is_legacy_metafile_path("PPT/Media/.wmf"));
+        assert!(!is_legacy_metafile_path("中文路径/image1.wmf"));
+    }
 }
