@@ -368,7 +368,6 @@ mod tests {
         let serialized_bytes = doc.serialize().expect("valid serialized xml");
         let serialized = String::from_utf8(serialized_bytes.clone()).expect("utf8 xml");
 
-        // Self-closing <w:tcPr/> and <w:tcPr .../> with newly inserted children must expand.
         assert!(
             !serialized.contains("<w:tcPr/>"),
             "self-closing <w:tcPr/> must be expanded when borders are inserted: {serialized}"
@@ -385,11 +384,9 @@ mod tests {
             serialized.contains("</w:tcPr>"),
             "expanded tcPr must have closing </w:tcPr> tag: {serialized}"
         );
-        // Untouched empty elements like <w:p/> and <w:gridCol/> remain self-closing.
         assert!(serialized.contains("<w:p/>"));
         assert!(serialized.contains("<w:gridCol/>"));
 
-        // Re-parse serialized XML to verify well-formedness and inspect DOM structure.
         let reparsed = XmlDocument::parse(&serialized_bytes).expect("serialized xml must reparse");
         let cells = descendants(reparsed.root(), "w:tc");
         assert_eq!(cells.len(), 3);

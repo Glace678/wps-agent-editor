@@ -97,13 +97,33 @@ pub(super) async fn execute_delegation(
     ))
     .await;
 
+    settle_delegation_result(
+        runtime,
+        window.label(),
+        run_id,
+        &target,
+        &capability.counters,
+        child_result,
+    )
+}
+
+/// Settles one child delegation outcome: records completed results, propagates
+/// cancellation, or records non-cancelled failures and emits a scoped `"error"`
+/// event before returning a recoverable `success:false` tool result.
+pub(super) fn settle_delegation_result(
+    runtime: &AgentRuntime,
+    window_label: &str,
+    run_id: &str,
+    target: &AgentConfig,
+    counters: &Mutex<DelegationCounters>,
+    child_result: AppResult<AgentTaskResult>,
+) -> AppResult<Value> {
     match child_result {
         Ok(result) => {
             let response = truncate_chars(&result.response, MAX_DELEGATION_RESULT_CHARS);
             // wps_06 E2: record every invocation separately instead of
             // merging sums with the last response.
-            capability
-                .counters
+            counters
                 .lock()
                 .results
                 .entry(result.agent_id.clone())
@@ -119,7 +139,16 @@ pub(super) async fn execute_delegation(
             }))
         }
         Err(error) if error.code == "cancelled" => Err(error),
-        Err(error) => Ok(fail(&error.message)),
+        Err(error) => {
+            counters
+                .lock()
+                .failures
+                .push((target.id.clone(), error.message.clone()));
+            let mut event = AgentCollaborationEvent::new(run_id, "error").for_agent(target);
+            event.error = Some(error.message.clone());
+            runtime.emit_event_for_window(window_label, &event)?;
+            Ok(json!({ "success": false, "error": error.message }))
+        }
     }
 }
 
