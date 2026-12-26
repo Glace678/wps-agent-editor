@@ -2,7 +2,7 @@ import { useEffect, useRef, type RefObject } from 'react'
 import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
 
 /** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
-function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
+export function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   if (target.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')) {
     return true
@@ -47,6 +47,7 @@ export function usePdfEditShortcuts(actions: EditKeys) {
   latest.current = actions
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented) return
       const actions = latest.current
       if (!actions.enabled()) return
       const root = actions.rootRef.current
@@ -65,11 +66,13 @@ export function usePdfEditShortcuts(actions: EditKeys) {
       if (event.key === 'Escape') { actions.clearSelection(); return }
       if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
         event.preventDefault()
+        event.stopImmediatePropagation()
         actions.removeSelectedAnnotation()
         return
       }
       if (!format && !history) return
       event.preventDefault()
+      event.stopImmediatePropagation()
       switch (key) {
         case 'b': actions.toggleBold(); break
         case 'i': actions.toggleItalic(); break

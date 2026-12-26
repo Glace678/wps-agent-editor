@@ -43,6 +43,9 @@ const MINIMAL_PDF_BASE64 = 'JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjgu
 async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): Promise<void> {
   await page.addInitScript((fixture) => {
     let callbackId = 0
+    let eventId = 0
+    const callbacks = new Map<number, (payload: unknown) => void>()
+    const eventCallbacks = new Map<string, Map<number, number>>()
     let currentPdf = Uint8Array.from(atob(fixture), (character) => character.charCodeAt(0))
     let modifiedAt = 1_788_825_600_000
     let readCount = 0
@@ -63,8 +66,23 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     }
 
     const handleInvoke = async (command: string, args?: unknown): Promise<unknown> => {
-      if (command === 'plugin:event|listen') return 1
-      if (command === 'plugin:event|unlisten') return null
+      if (command === 'plugin:event|listen') {
+        const record = (args ?? {}) as Record<string, unknown>
+        const event = String(record.event)
+        eventId += 1
+        const listeners = eventCallbacks.get(event) ?? new Map<number, number>()
+        listeners.set(eventId, Number(record.handler))
+        eventCallbacks.set(event, listeners)
+        return eventId
+      }
+      if (command === 'plugin:event|unlisten') {
+        const record = (args ?? {}) as Record<string, unknown>
+        const event = String(record.event)
+        const listeners = eventCallbacks.get(event)
+        listeners?.delete(Number(record.eventId))
+        if (listeners?.size === 0) eventCallbacks.delete(event)
+        return null
+      }
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
       if (command === 'files_session_load') {
         return {
@@ -127,13 +145,25 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     Object.assign(window, {
       __TAURI_INTERNALS__: {
         invoke,
-        transformCallback() {
+        transformCallback(callback?: (payload: unknown) => void) {
           callbackId += 1
+          if (typeof callback === 'function') callbacks.set(callbackId, callback)
           return callbackId
         },
-        unregisterCallback() {},
+        unregisterCallback(id: number) {
+          callbacks.delete(id)
+        },
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+      __WAE_EMIT_TAURI_EVENT__(event: string, payload: unknown = null) {
+        const listeners = eventCallbacks.get(event)
+        let delivered = 0
+        for (const [listenerEventId, listenerCallbackId] of listeners ?? []) {
+          callbacks.get(listenerCallbackId)?.({ event, id: listenerEventId, payload })
+          delivered += 1
+        }
+        return delivered
+      },
       __WAE_PDF_READ_COUNT__: 0,
       __WAE_PDF_SAVE_COUNT__: 0,
       __WAE_SAVED_PDF__: [],
@@ -1545,4 +1575,100 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})
+
+test('PDF editor routes top menu undo/redo and Office shortcut actions to MuPDF journal without double-firing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Hello Body Text'))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  const invokeOffice = (action: 'undo' | 'redo') =>
+    page.evaluate(async ({ id, shortcutsUrl }) => {
+      const mod = await import(shortcutsUrl) as typeof import('../../src/lib/office-shortcuts')
+      return mod.invokeOfficeAction(id)
+    }, { id: action, shortcutsUrl: sourceUrl('src/lib/office-shortcuts/index.ts') })
+
+  const emitMenuEvent = (event: 'menu:undo' | 'menu:redo') =>
+    page.evaluate((name) => {
+      const emit = (window as unknown as {
+        __WAE_EMIT_TAURI_EVENT__: (eventName: string, payload?: unknown) => number
+      }).__WAE_EMIT_TAURI_EVENT__
+      return emit(name, null)
+    }, event)
+
+  // View mode: PDF undo/redo handlers must not claim Office actions.
+  expect(await invokeOffice('undo')).toBe(false)
+  expect(await invokeOffice('redo')).toBe(false)
+
+  // Enter edit mode and edit original body text.
+  await page.getByTestId('pdf-edit-mode').click()
+  const bodyLine = page.locator('[data-pdf-body-paragraph]').first()
+  await expect(bodyLine).toBeAttached({ timeout: 20_000 })
+  await bodyLine.click()
+
+  const editor = page.locator('[data-annot-id] .pdf-annot-text').first()
+  await expect(editor).toHaveAttribute('contenteditable', 'true')
+  await expect(editor).toHaveText('Hello Body Text')
+  await editor.fill('Hello Menu Edit')
+
+  // While focus is inside a live contentEditable PDF text box, Office undo/redo
+  // must return false so native text undo/redo runs instead of discarding the box.
+  expect(await invokeOffice('undo')).toBe(false)
+  expect(await invokeOffice('redo')).toBe(false)
+  await expect(editor).toHaveAttribute('contenteditable', 'true')
+  await expect(editor).toHaveText('Hello Menu Edit')
+
+  // Commit the body text edit to the MuPDF journal.
+  await editor.press('Tab')
+  await expect.poll(async () => page.locator('[data-pdf-body-paragraph]').count()).toBe(0)
+  await expect(editor).toHaveText('Hello Menu Edit')
+
+  // Top menu Edit -> Undo (menu:undo) must undo the MuPDF journal mutation.
+  expect(await emitMenuEvent('menu:undo')).toBeGreaterThanOrEqual(1)
+  await expect(page.locator('[data-pdf-body-paragraph]').first()).toBeAttached({ timeout: 10_000 })
+  await expect(page.locator('[data-annot-id]')).toHaveCount(0)
+
+  // Top menu Edit -> Redo (menu:redo) must redo the MuPDF journal mutation.
+  expect(await emitMenuEvent('menu:redo')).toBeGreaterThanOrEqual(1)
+  await expect.poll(async () => page.locator('[data-pdf-body-paragraph]').count()).toBe(0)
+  await expect(editor).toHaveText('Hello Menu Edit')
+
+  // Direct invokeOfficeAction('undo' | 'redo') returns true outside editable inputs.
+  expect(await invokeOffice('undo')).toBe(true)
+  await expect(page.locator('[data-pdf-body-paragraph]').first()).toBeAttached({ timeout: 10_000 })
+  expect(await invokeOffice('redo')).toBe(true)
+  await expect.poll(async () => page.locator('[data-pdf-body-paragraph]').count()).toBe(0)
+  await expect(editor).toHaveText('Hello Menu Edit')
+
+  // Page number input focus must also defer to native input undo/redo.
+  const pageInput = page.locator('[data-testid="pdf-toolbar"] input').first()
+  await expect(pageInput).toBeVisible()
+  await pageInput.focus()
+  expect(await invokeOffice('undo')).toBe(false)
+  expect(await invokeOffice('redo')).toBe(false)
+  await pageInput.blur()
+
+  // Keyboard Ctrl+Z must undo exactly ONE journal step (no double-firing between
+  // useGlobalOfficeShortcutListener and usePdfEditShortcuts).
+  await page.locator('[data-annot-id]').first().click()
+  await editor.press('Escape')
+  await page.keyboard.press('Control+b')
+  await expect(page.getByTestId('pdf-edit-bold')).toHaveAttribute('aria-pressed', 'true')
+  await page.keyboard.press('Control+u')
+  await expect(page.getByTestId('pdf-edit-underline')).toHaveAttribute('aria-pressed', 'true')
+
+  await page.keyboard.press('Control+z')
+  await expect(page.getByTestId('pdf-edit-underline')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByTestId('pdf-edit-bold')).toHaveAttribute('aria-pressed', 'true')
+
+  await page.keyboard.press('Control+y')
+  await expect(page.getByTestId('pdf-edit-underline')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('pdf-edit-bold')).toHaveAttribute('aria-pressed', 'true')
+
+  expect(pageErrors).toEqual([])
 })
