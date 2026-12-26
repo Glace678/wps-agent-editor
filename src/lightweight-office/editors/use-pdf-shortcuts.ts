@@ -98,15 +98,33 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
   useEffect(() => {
     const element = rootRef.current
     if (!element) return
+    let pendingDeltaY = 0
+    let rafId: number | null = null
+    const flushWheelZoom = () => {
+      rafId = null
+      const deltaY = pendingDeltaY
+      pendingDeltaY = 0
+      if (deltaY < 0) zoomInPdf()
+      else if (deltaY > 0) zoomOutPdf()
+    }
     const onWheel = (event: WheelEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.deltaY === 0) return
       event.preventDefault()
       event.stopPropagation()
-      if (event.deltaY < 0) zoomInPdf()
-      else zoomOutPdf()
+      pendingDeltaY += event.deltaY
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushWheelZoom)
+      }
     }
     element.addEventListener('wheel', onWheel, { passive: false })
-    return () => element.removeEventListener('wheel', onWheel)
+    return () => {
+      element.removeEventListener('wheel', onWheel)
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      pendingDeltaY = 0
+    }
   }, [rootRef, zoomInPdf, zoomOutPdf])
 
   useEffect(() => {
