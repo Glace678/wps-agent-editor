@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
+import { memo, useLayoutEffect, useRef } from 'react'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -20,7 +20,7 @@ interface TranscriptProps {
   onSelectPrompt: (id: string) => void
 }
 
-export function AgentChatTranscript({ agentId, conversationId, agentName, agentRole, agentColor, isRunning, onSelectPrompt }: TranscriptProps) {
+export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, conversationId, agentName, agentRole, agentColor, isRunning, onSelectPrompt }: TranscriptProps) {
   const { t } = useTranslation()
   const messages = useAgentStore((state) => agentId ? state.messages[agentId] ?? emptyMessages : emptyMessages)
   const areaRef = useRef<HTMLDivElement>(null)
@@ -84,4 +84,4 @@ export function AgentChatTranscript({ agentId, conversationId, agentName, agentR
       </div>
     </ScrollArea>
   )
-}
+})

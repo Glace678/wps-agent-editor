@@ -42,21 +42,14 @@ export function extensionOf(path: string): string {
 }
 
 /**
- * Backslashes → forward slashes; repeated internal separators collapsed to one;
- * leading Windows UNC `//` preserved; trailing slashes stripped except on roots
- * (`/`, `C:/`, and `//server/share`).
+ * Backslashes → forward slashes; repeated interior separators collapsed to one.
+ * Leading UNC prefixes (`\\host` or `//host`) keep their leading `//` so UNC
+ * share paths never collide with POSIX root paths.
  */
 export function normalizePath(path: string): string {
-  const slashed = path.replace(/\\/g, '/')
-  if (/^\/\/[^/]/.test(slashed)) {
-    const rest = slashed.slice(2).replace(/\/{2,}/g, '/').replace(/\/+$/, '')
-    return `//${rest}`
-  }
-  const collapsed = slashed.replace(/\/{2,}/g, '/')
-  if (collapsed === '/' || /^[a-z]:\/$/i.test(collapsed)) {
-    return collapsed
-  }
-  return collapsed.replace(/\/+$/, '')
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]/.test(path)
+  const normalized = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  return isUnc ? `/${normalized}` : normalized
 }
 
 /**

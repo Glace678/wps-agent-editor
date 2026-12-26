@@ -445,10 +445,16 @@ export function applyTextAppearance(
     annotation.setModificationDate(new Date())
     annotation.update()
     writeMetadata(state, annotation, storedRecord)
+    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
+    const rawRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+    const translateMatrix = mupdf.Matrix.translate(rect[0], rect[1])
+    const appearanceMatrix = rawRotate % 360 !== 0
+      ? mupdf.Matrix.concat(mupdf.Matrix.rotate(rawRotate), translateMatrix)
+      : translateMatrix
     annotation.setAppearanceFromDisplayList(
       null,
       null,
-      mupdf.Matrix.translate(rect[0], rect[1]),
+      appearanceMatrix,
       displayList,
     )
   })

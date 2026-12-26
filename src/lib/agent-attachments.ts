@@ -31,14 +31,23 @@ export function dedupeAgentAttachments(
   incoming: AgentAttachment[],
 ): AgentAttachment[] {
   const result: AgentAttachment[] = []
-  const seen = new Set<string>()
+  const indexByKey = new Map<string, number>()
   for (const attachment of [...current, ...incoming]) {
-    if (!attachment.path) continue
+    if (!attachment.path || typeof attachment.grantId !== 'string' || !attachment.grantId.trim()) {
+      continue
+    }
     const key = pathKey(attachment.path)
-    if (seen.has(key)) continue
+    const existingIndex = indexByKey.get(key)
+    if (existingIndex !== undefined) {
+      result[existingIndex] = {
+        ...result[existingIndex],
+        grantId: attachment.grantId,
+      }
+      continue
+    }
+    if (result.length >= MAX_AGENT_ATTACHMENTS) continue
+    indexByKey.set(key, result.length)
     result.push(attachment)
-    seen.add(key)
-    if (result.length === MAX_AGENT_ATTACHMENTS) break
   }
   return result
 }

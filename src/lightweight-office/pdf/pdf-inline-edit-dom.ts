@@ -26,9 +26,11 @@ export function renderLineSpansHtml(
       if (!Array.isArray(spans)) return ''
       return spans.map((span) => {
         if (!span || typeof span.text !== 'string') return ''
-        const styles: string[] = [`color:${rgbCssToHex(span.color, safeBaseColor)}`]
-        if (span.bold) styles.push('font-weight:700')
-        if (span.italic) styles.push('font-style:italic')
+        const styles: string[] = [
+          `color:${rgbCssToHex(span.color, safeBaseColor)}`,
+          `font-weight:${span.bold ? '700' : '400'}`,
+          `font-style:${span.italic ? 'italic' : 'normal'}`,
+        ]
         let attrs = `style="${styles.join(';')}"`
         if (typeof span.spaceWidthPt === 'number' && Number.isFinite(span.spaceWidthPt) && span.spaceWidthPt > 0 && span.text === ' ') {
           const extraPx = Math.max(0, (span.spaceWidthPt - normalSpacePt) * fontScale)
@@ -136,7 +138,7 @@ export function extractEditedLineSpans(
       current.push(spaceWidthPt ? { text, color, bold, italic, spaceWidthPt } : { text, color, bold, italic })
     }
   }
-  const walk = (node: Node, color: string, bold: boolean, italic: boolean, spaceWidthPt?: number) => {
+  const walk = (node: Node, color: string, bold: boolean, italic: boolean, spaceWidthPt?: number, parentIsBlock = false) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const parts = (node.textContent ?? '').replace(/\r\n?/g, '\n').split('\n')
       parts.forEach((part, idx) => {
@@ -147,6 +149,7 @@ export function extractEditedLineSpans(
     }
     if (!(node instanceof HTMLElement)) return
     if (node.tagName === 'BR') {
+      if (parentIsBlock && !node.nextSibling) return
       lines.push([])
       return
     }
@@ -158,7 +161,7 @@ export function extractEditedLineSpans(
     const nextItalic = node.style.fontStyle ? node.style.fontStyle !== 'normal' : (node.tagName === 'I' || node.tagName === 'EM' ? true : italic)
     const rawSpacePt = node.dataset.spacePt ? Number.parseFloat(node.dataset.spacePt) : Number.NaN
     const nextSpacePt = Number.isFinite(rawSpacePt) && rawSpacePt > 0 ? rawSpacePt : undefined
-    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic, nextSpacePt)
+    for (const child of Array.from(node.childNodes)) walk(child, nextColor, nextBold, nextItalic, nextSpacePt, isBlock)
     if (isBlock && node.nextSibling) lines.push([])
   }
   walk(root, fallbackColor, fallbackBold, fallbackItalic)

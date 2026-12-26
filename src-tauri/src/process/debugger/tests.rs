@@ -209,3 +209,505 @@ fn remove_session_only_evicts_matching_arc_instance() {
     stop_session(&first);
     stop_session(&second);
 }
+
+fn capturing_channel() -> (Channel<Value>, Arc<Mutex<Vec<Value>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    let channel = Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(raw) = body {
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                sink.lock().push(value);
+            }
+        }
+        Ok(())
+    });
+    (channel, captured)
+}
+
+fn failing_channel() -> (Channel<Value>, Arc<std::sync::atomic::AtomicUsize>) {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let channel = Channel::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Err(tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "webview closed",
+        )))
+    });
+    (channel, attempts)
+}
+
+fn spawn_exiting_child() -> Child {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C", "exit 0"]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        command
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    reaper::configure_std_process_group(&mut command);
+    let child = command.spawn().unwrap();
+    reaper::bind_std_child(&child);
+    child
+}
+
+fn test_session_with_channel(
+    window_label: &str,
+    id: &str,
+    child: Child,
+    events: Channel<Value>,
+    control: DebugControl,
+) -> Arc<DebugSession> {
+    let pid = child.id();
+    Arc::new(DebugSession {
+        id: id.to_owned(),
+        window_label: window_label.to_owned(),
+        file_path: PathBuf::from("sample.js"),
+        inspector_path: PathBuf::from("sample.js"),
+        _temp_dir: None,
+        events,
+        child: Mutex::new(DebugChild::new(child)),
+        pid,
+        control,
+        stopping: AtomicBool::new(false),
+        exit_emitted: AtomicBool::new(false),
+        output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        started: Instant::now(),
+    })
+}
+
+struct ChunkedReader {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl Read for ChunkedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(mut front) = self.chunks.pop_front() else {
+            return Ok(0);
+        };
+        let n = front.len().min(buf.len());
+        buf[..n].copy_from_slice(&front[..n]);
+        if n < front.len() {
+            self.chunks.push_front(front.split_off(n));
+        }
+        Ok(n)
+    }
+}
+
+struct DelayedTailReader {
+    delay: Duration,
+    payload: Option<Vec<u8>>,
+}
+
+impl Read for DelayedTailReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(chunk) = self.payload.take() {
+            std::thread::sleep(self.delay);
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+struct OpenPipeReader {
+    initial: Option<Vec<u8>>,
+    release: Receiver<()>,
+}
+
+impl Read for OpenPipeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(chunk) = self.initial.take() {
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            return Ok(n);
+        }
+        let _ = self.release.recv();
+        Ok(0)
+    }
+}
+
+#[test]
+fn startup_emits_started_before_buffered_python_and_node_output() {
+    // 1. Python startup order: immediate buffered stdout + stderr must follow `started`.
+    let (py_channel, py_events) = capturing_channel();
+    let mut py_child = spawn_exiting_child();
+    let py_stdin = Arc::new(Mutex::new(py_child.stdin.take().unwrap()));
+    let py_session = test_session_with_channel(
+        "test-start-py",
+        "py-order",
+        py_child,
+        py_channel,
+        DebugControl::Python {
+            stdin: py_stdin,
+            parser: Box::new(Mutex::new(PdbParser::new(Vec::new()))),
+        },
+    );
+    let monitor = start_python_io(
+        py_session.clone(),
+        std::io::Cursor::new(b"> /tmp/a.py(1)<module>()\n(Pdb) ".to_vec()),
+        std::io::Cursor::new(b"immediate python stderr\n".to_vec()),
+    )
+    .expect("monitor handle");
+    monitor.join().unwrap();
+
+    let recorded = py_events.lock();
+    assert!(
+        !recorded.is_empty(),
+        "expected python startup events to be emitted"
+    );
+    assert_eq!(recorded[0]["event"], "started");
+    assert_eq!(recorded[0]["kind"], "python");
+    assert!(
+        recorded
+            .iter()
+            .skip(1)
+            .any(|e| e["event"] == "output" && e["kind"] == "stderr"),
+        "expected stderr output after started: {recorded:?}"
+    );
+    drop(recorded);
+
+    // 2. Node startup order: non-boilerplate stderr arriving before `started`
+    //    must be buffered and flushed strictly after `started`, before stdout.
+    let (node_channel, node_events) = capturing_channel();
+    let node_child = spawn_exiting_child();
+    let (node_tx, _node_rx) = mpsc::channel();
+    let node_session = test_session_with_channel(
+        "test-start-node",
+        "node-order",
+        node_child,
+        node_channel.clone(),
+        DebugControl::Node(node_tx),
+    );
+    let (url_tx, url_rx) = mpsc::sync_channel(1);
+    let gate = NodeStderrGate::new();
+    let stderr_input = b"early warning before url\nDebugger listening on ws://127.0.0.1:9229/test\nFor help, see: https://nodejs.org\nwarning after url\n".to_vec();
+    let stderr_handle = spawn_node_stderr_reader(
+        std::io::Cursor::new(stderr_input),
+        url_tx,
+        node_channel,
+        node_session.id.clone(),
+        node_session.window_label.clone(),
+        node_session.output_bytes.clone(),
+        gate.clone(),
+    )
+    .unwrap();
+
+    let url = url_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(url, "ws://127.0.0.1:9229/test");
+    // Wait for stderr reader to finish buffering before `started` is emitted.
+    stderr_handle.join().unwrap();
+    assert!(
+        node_events.lock().is_empty(),
+        "no stderr events may be emitted before `started`"
+    );
+
+    let started_ok = emit_event(&node_session, json!({ "event": "started", "kind": "node" }));
+    assert!(started_ok);
+    assert!(gate.flush_or_abort(&node_session, started_ok));
+    let stdout_handle = spawn_output_reader(
+        node_session.clone(),
+        std::io::Cursor::new(b"node stdout line\n".to_vec()),
+        "stdout",
+    )
+    .unwrap();
+    stdout_handle.join().unwrap();
+
+    let recorded = node_events.lock();
+    assert_eq!(recorded[0]["event"], "started");
+    assert_eq!(recorded[0]["kind"], "node");
+    let stderr_text: String = recorded
+        .iter()
+        .skip(1)
+        .filter(|e| e["event"] == "output" && e["kind"] == "stderr")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert!(stderr_text.contains("early warning before url\n"));
+    assert!(stderr_text.contains("warning after url\n"));
+    assert!(!stderr_text.contains("For help, see:"));
+    let stdout_text: String = recorded
+        .iter()
+        .skip(1)
+        .filter(|e| e["event"] == "output" && e["kind"] == "stdout")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(stdout_text, "node stdout line\n");
+}
+
+#[test]
+fn exit_waits_for_readers_to_drain_final_output_before_eof() {
+    let (channel, events) = capturing_channel();
+    let child = spawn_exiting_child();
+    let (tx, _rx) = mpsc::channel();
+    let session = test_session_with_channel(
+        "test-exit-drain",
+        "drain-session",
+        child,
+        channel,
+        DebugControl::Node(tx),
+    );
+    let reader = DelayedTailReader {
+        delay: Duration::from_millis(60),
+        payload: Some(b"final-tail-after-exit\n".to_vec()),
+    };
+    let reader_handle = spawn_output_reader(session.clone(), reader, "stdout").unwrap();
+    let monitor_handle = spawn_child_monitor(session.clone(), vec![reader_handle]).unwrap();
+    monitor_handle.join().unwrap();
+
+    let recorded = events.lock();
+    assert!(
+        recorded.len() >= 2,
+        "expected output and exit events, got {recorded:?}"
+    );
+    assert_eq!(
+        recorded.last().unwrap()["event"],
+        "exit",
+        "exit must be strictly the last event: {recorded:?}"
+    );
+    let output_text: String = recorded
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(output_text, "final-tail-after-exit\n");
+
+    // Also verify bounded timeout does not hang when a reader is wedged.
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let wedged = std::thread::spawn(move || {
+        let _ = release_rx.recv();
+    });
+    let started = Instant::now();
+    join_readers_with_timeout(vec![wedged], Duration::from_millis(40));
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "join_readers_with_timeout must respect bounded timeout"
+    );
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn rapid_chunks_coalesce_in_output_reader_and_node_stderr_reader() {
+    let chunk_count = 200;
+    let chunks: Vec<Vec<u8>> = (0..chunk_count)
+        .map(|i| format!("chunk-{i:09}\n").into_bytes())
+        .collect();
+    let expected: String = chunks
+        .iter()
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    assert_eq!(expected.len(), chunk_count * 16);
+
+    // 1. spawn_output_reader coalescing
+    let (out_channel, out_events) = capturing_channel();
+    let out_session = test_session_with_channel(
+        "test-coalesce-out",
+        "coalesce-out",
+        spawn_exiting_child(),
+        out_channel,
+        DebugControl::Node(mpsc::channel().0),
+    );
+    let out_reader = ChunkedReader {
+        chunks: chunks.clone().into(),
+    };
+    let out_handle = spawn_output_reader(out_session.clone(), out_reader, "stdout").unwrap();
+    out_handle.join().unwrap();
+
+    let out_frames: Vec<Value> = out_events
+        .lock()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .cloned()
+        .collect();
+    let combined_out: String = out_frames
+        .iter()
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(combined_out, expected);
+    assert!(
+        out_frames.len() < 20,
+        "expected 200 rapid 16-byte chunks to coalesce into far fewer frames, got {}",
+        out_frames.len()
+    );
+
+    // 2. Node stderr reader coalescing
+    let (err_channel, err_events) = capturing_channel();
+    let (url_tx, _url_rx) = mpsc::sync_channel(1);
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let err_reader = ChunkedReader {
+        chunks: chunks.into(),
+    };
+    let err_handle = spawn_node_stderr_reader(
+        err_reader,
+        url_tx,
+        err_channel,
+        "coalesce-err".into(),
+        "test-coalesce-err".into(),
+        counter,
+        NodeStderrGate::already_started(),
+    )
+    .unwrap();
+    err_handle.join().unwrap();
+
+    let err_frames: Vec<Value> = err_events
+        .lock()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .cloned()
+        .collect();
+    let combined_err: String = err_frames
+        .iter()
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(combined_err, expected);
+    assert!(
+        err_frames.len() < 20,
+        "expected 200 rapid 16-byte stderr lines to coalesce into far fewer frames, got {}",
+        err_frames.len()
+    );
+}
+
+#[test]
+fn readers_exit_immediately_after_channel_send_error_while_pipe_stays_open() {
+    // 1. spawn_output_reader
+    let (channel, attempts) = failing_channel();
+    let session = test_session_with_channel(
+        "test-send-err-out",
+        "send-err-out",
+        spawn_exiting_child(),
+        channel,
+        DebugControl::Node(mpsc::channel().0),
+    );
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let pipe = OpenPipeReader {
+        initial: Some(b"first output chunk\n".to_vec()),
+        release: release_rx,
+    };
+    let handle = spawn_output_reader(session.clone(), pipe, "stdout").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        handle.is_finished(),
+        "spawn_output_reader must exit after send error even while pipe remains open"
+    );
+    handle.join().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let _ = release_tx.send(());
+
+    // 2. Node stderr reader
+    let (err_channel, err_attempts) = failing_channel();
+    let (url_tx, _url_rx) = mpsc::sync_channel(1);
+    let (err_release_tx, err_release_rx) = mpsc::channel::<()>();
+    let err_pipe = OpenPipeReader {
+        initial: Some(b"first stderr line\n".to_vec()),
+        release: err_release_rx,
+    };
+    let err_handle = spawn_node_stderr_reader(
+        err_pipe,
+        url_tx,
+        err_channel,
+        "send-err-node".into(),
+        "test-send-err-node".into(),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        NodeStderrGate::already_started(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !err_handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        err_handle.is_finished(),
+        "node stderr reader must exit after send error even while pipe remains open"
+    );
+    err_handle.join().unwrap();
+    assert_eq!(err_attempts.load(Ordering::SeqCst), 1);
+    let _ = err_release_tx.send(());
+
+    // 3. spawn_pdb_reader
+    let (pdb_channel, pdb_attempts) = failing_channel();
+    let mut pdb_child = spawn_exiting_child();
+    let pdb_stdin = Arc::new(Mutex::new(pdb_child.stdin.take().unwrap()));
+    let mut parser = PdbParser::new(Vec::new());
+    parser.last_command = PdbLastCommand::Continue;
+    let pdb_session = test_session_with_channel(
+        "test-send-err-pdb",
+        "send-err-pdb",
+        pdb_child,
+        pdb_channel,
+        DebugControl::Python {
+            stdin: pdb_stdin,
+            parser: Box::new(Mutex::new(parser)),
+        },
+    );
+    let (pdb_release_tx, pdb_release_rx) = mpsc::channel::<()>();
+    let pdb_pipe = OpenPipeReader {
+        initial: Some(b"hello from python\n(Pdb) ".to_vec()),
+        release: pdb_release_rx,
+    };
+    let pdb_handle = spawn_pdb_reader(pdb_session.clone(), pdb_pipe).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !pdb_handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        pdb_handle.is_finished(),
+        "spawn_pdb_reader must exit after send error even while pipe remains open"
+    );
+    pdb_handle.join().unwrap();
+    assert_eq!(pdb_attempts.load(Ordering::SeqCst), 1);
+    let _ = pdb_release_tx.send(());
+}
+
+#[test]
+fn emit_event_and_emit_raw_stringify_unsafe_ints_only() {
+    let (channel, events) = capturing_channel();
+    let session = test_session_with_channel(
+        "test-ints-win",
+        "ints-session",
+        spawn_exiting_child(),
+        channel.clone(),
+        DebugControl::Node(mpsc::channel().0),
+    );
+
+    let payload = json!({
+        "event": "eval-result",
+        "id": "eval-1",
+        "u64Max": u64::MAX,
+        "aboveSafe": 9_007_199_254_740_993u64,
+        "maxSafe": 9_007_199_254_740_991u64,
+        "safe": 42,
+        "nested": { "minI64": i64::MIN, "smallNeg": -7 }
+    });
+
+    assert!(emit_event(&session, payload.clone()));
+    assert!(emit_raw(&channel, "raw-id", "raw-win", payload));
+
+    let recorded = events.lock();
+    assert_eq!(recorded.len(), 2);
+    for item in recorded.iter() {
+        assert_eq!(item["u64Max"], Value::String(u64::MAX.to_string()));
+        assert_eq!(
+            item["aboveSafe"],
+            Value::String("9007199254740993".to_owned())
+        );
+        assert_eq!(item["maxSafe"], json!(9_007_199_254_740_991u64));
+        assert_eq!(item["safe"], json!(42));
+        assert_eq!(
+            item["nested"]["minI64"],
+            Value::String(i64::MIN.to_string())
+        );
+        assert_eq!(item["nested"]["smallNeg"], json!(-7));
+    }
+}

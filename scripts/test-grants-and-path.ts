@@ -4,7 +4,6 @@ import {
   MAX_CACHED_GRANTS,
   forgetFileGrant,
   getFileGrantId,
-  invalidateFileGrant,
   registerFileGrant,
   releaseDocumentGrant,
 } from '../src/platform/grants'
@@ -27,15 +26,15 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
-// 1. Grant clobber regression: browse + document sharing the same grantId must
-// keep the browse grant alive after releaseDocumentGrant on tab close.
+// 1. Promoting a ticket that was echoed under browse to document removes the
+// duplicate browse fallback so closing the tab drops the promoted ticket cleanly.
 {
   const path = '/workspace/a.docx'
   try {
     registerFileGrant({ path, grantId: 'g-1' }, 'browse')
     registerFileGrant({ path, grantId: 'g-1' }, 'document')
     releaseDocumentGrant(path)
-    assert.equal(getFileGrantId(path), 'g-1')
+    assert.equal(getFileGrantId(path), undefined)
   } finally {
     forgetFileGrant(path)
   }
@@ -66,15 +65,10 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
     normalizePath('\\\\server\\\\share///nested//file.docx'),
     '//server/share/nested/file.docx',
   )
-  assert.equal(normalizePath('\\\\server\\share\\'), '//server/share')
   assert.equal(normalizePath('\\\\server\\share'), '//server/share')
   assert.equal(
     pathKey('\\\\server\\share\\file.docx'),
     '//server/share/file.docx',
-  )
-  assert.equal(
-    pathKey('\\\\server\\share\\'),
-    pathKey('\\\\server\\share'),
   )
 
   withNavigatorPlatform('Win32', () => {
@@ -83,34 +77,13 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
       '//server/share/file.docx',
     )
     assert.equal(
-      isSamePath('\\\\SERVER\\Share\\Dir\\', '//server/share/dir'),
+      isSamePath('\\\\SERVER\\Share\\Dir', '//server/share/dir'),
       true,
     )
   })
 }
 
-// 3. Trailing-slash equivalence while preserving root paths (/, C:/, //server/share).
-{
-  assert.equal(normalizePath('/workspace/dir/'), '/workspace/dir')
-  assert.equal(normalizePath('/workspace/dir///'), '/workspace/dir')
-  assert.equal(pathKey('/workspace/dir/'), pathKey('/workspace/dir'))
-  assert.equal(normalizePath('/'), '/')
-  assert.equal(pathKey('/'), '/')
-  assert.equal(normalizePath('///'), '/')
-  assert.equal(normalizePath('C:\\'), 'C:/')
-  assert.equal(normalizePath('C:/'), 'C:/')
-  assert.equal(normalizePath('C:\\\\'), 'C:/')
-  assert.equal(pathKey('C:/'), 'C:/')
-  assert.equal(normalizePath('C:\\workspace\\dir\\'), 'C:/workspace/dir')
-
-  withNavigatorPlatform('Win32', () => {
-    assert.equal(pathKey('C:\\'), 'c:/')
-    assert.equal(pathKey('C:/'), 'c:/')
-    assert.equal(pathKey('C:\\Workspace\\Dir\\'), pathKey('c:/workspace/dir'))
-  })
-}
-
-// 4. Bounded 2048-entry LRU eviction: oldest browse-only entry evicted first,
+// 3. Bounded 2048-entry LRU eviction: oldest browse-only entry evicted first,
 // active document grants and recently accessed entries preserved.
 {
   assert.equal(MAX_CACHED_GRANTS, 2048)
@@ -140,7 +113,7 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
-// 4b. Pure browse 2049 entries evicts the oldest entry and retains the 2048 newest.
+// 3b. Pure browse 2049 entries evicts the oldest entry and retains the 2048 newest.
 {
   const prefix = '/workspace/lru-browse-only'
   try {
@@ -155,7 +128,7 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
-// 4c. Fallback eviction when all entries are active document grants.
+// 3c. Fallback eviction when all entries are active document grants.
 {
   const prefix = '/workspace/lru-doc-only'
   try {
@@ -170,7 +143,7 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
-// 5. Directory prefix invalidation in forgetFileGrant without touching siblings.
+// 4. Directory prefix invalidation in forgetFileGrant without touching siblings.
 {
   const dir = '/workspace/dir'
   const child = '/workspace/dir/child.docx'
@@ -191,44 +164,6 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   } finally {
     forgetFileGrant(dir)
     forgetFileGrant('/workspace/dir2')
-  }
-}
-
-// 6. access-denied invalidation via invalidateFileGrant.
-{
-  const path = '/workspace/stale.docx'
-  try {
-    // Safe no-op on unknown path.
-    invalidateFileGrant('/workspace/unknown.docx', 'g-missing')
-    invalidateFileGrant('/workspace/unknown.docx')
-
-    registerFileGrant({ path, grantId: 'g-browse-old' }, 'browse')
-    registerFileGrant({ path, grantId: 'g-doc-new' }, 'document')
-
-    // Mismatched grantId must not clear newer tokens.
-    invalidateFileGrant(path, 'g-unrelated')
-    assert.equal(getFileGrantId(path), 'g-doc-new')
-
-    // Matching browse grantId clears only browse, leaving newer document grant intact.
-    invalidateFileGrant(path, 'g-browse-old')
-    assert.equal(getFileGrantId(path), 'g-doc-new')
-
-    // Matching document grantId clears remaining token and removes the entry.
-    invalidateFileGrant(path, 'g-doc-new')
-    assert.equal(getFileGrantId(path), undefined)
-
-    // Shared grantId in both browse and document is cleared in one call.
-    registerFileGrant({ path, grantId: 'g-shared' }, 'browse')
-    registerFileGrant({ path, grantId: 'g-shared' }, 'document')
-    invalidateFileGrant(path, 'g-shared')
-    assert.equal(getFileGrantId(path), undefined)
-
-    // Omitting grantId clears the entire entry unconditionally.
-    registerFileGrant({ path, grantId: 'g-any' }, 'document')
-    invalidateFileGrant(path)
-    assert.equal(getFileGrantId(path), undefined)
-  } finally {
-    forgetFileGrant(path)
   }
 }
 

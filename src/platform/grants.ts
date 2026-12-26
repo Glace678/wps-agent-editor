@@ -4,7 +4,6 @@ import { pathKey } from '@/lib/path'
 export type GrantUse = 'browse' | 'document'
 type PathGrants = Partial<Record<GrantUse, string>>
 
-// Matches MAX_CHILD_GRANTS_PER_OWNER in src-tauri/src/files/access.rs.
 export const MAX_CACHED_GRANTS = 2048
 
 const grantsByPath = new Map<string, PathGrants>()
@@ -42,6 +41,7 @@ export function registerFileGrant(grant: GrantedPath, use: GrantUse = 'browse'):
     touchGrant(key, grants)
     return
   }
+  if (use === 'document' && grants.browse === grant.grantId) delete grants.browse
   grants[use] = grant.grantId
   touchGrant(key, grants)
   evictIfNeeded()
@@ -66,8 +66,11 @@ export function releaseDocumentGrant(path: string): void {
 }
 
 export function forgetFileGrant(path: string): void {
-  const key = pathKey(path)
-  if (!key) return
+  const rawKey = pathKey(path)
+  if (!rawKey) return
+  const isRoot = rawKey === '/' || /^[a-z]:\/$/i.test(rawKey)
+  const key = isRoot ? rawKey : rawKey.replace(/\/+$/, '')
+  grantsByPath.delete(rawKey)
   grantsByPath.delete(key)
   if (key === '/') {
     for (const candidateKey of grantsByPath.keys()) {
@@ -82,20 +85,5 @@ export function forgetFileGrant(path: string): void {
     if (candidateKey.startsWith(prefix)) {
       grantsByPath.delete(candidateKey)
     }
-  }
-}
-
-export function invalidateFileGrant(path: string, grantId?: string): void {
-  const key = pathKey(path)
-  const grants = grantsByPath.get(key)
-  if (!grants) return
-  if (grantId === undefined) {
-    grantsByPath.delete(key)
-    return
-  }
-  if (grants.document === grantId) delete grants.document
-  if (grants.browse === grantId) delete grants.browse
-  if (!grants.document && !grants.browse) {
-    grantsByPath.delete(key)
   }
 }
