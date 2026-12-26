@@ -52,7 +52,6 @@
     "test:agent-document-bridge": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-document-bridge.ts",
     "test:agent-reasoning": "node --import tsx scripts/test-agent-reasoning.ts",
     "test:collaboration-transcript": "node scripts/verify-collaboration-transcript.mjs",
-    "test:document-zoom-context": "node --test scripts/test-document-zoom-context.mjs",
     "test:document-zoom-wheel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-document-zoom-wheel.ts",
     "test:word-image-resize": "node scripts/test-superdoc-image-resize.mjs",
     "test:word-table-borders": "node scripts/test-superdoc-table-borders.mjs",

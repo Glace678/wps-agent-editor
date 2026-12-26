@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
-import path from 'node:path'
 import { describe, it } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  DocumentZoom,
+  useDocumentZoom,
+  invokeDocumentZoomCommand,
+  registerDocumentZoomOverride,
+} from '../src/components/layout/modules/DocumentZoom.tsx'
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-process.env.TSX_TSCONFIG_PATH = path.join(rootDir, 'tsconfig.web.json')
-await import('tsx')
-
-const React = await import('react')
 const { act, createElement, memo } = React
-const { createRoot } = await import('react-dom/client')
 
 function installDomGlobals() {
   const dom = new JSDOM('<!doctype html><html><body><div id="app"></div><div id="app-2"></div></body></html>', {
@@ -59,13 +59,6 @@ function installDomGlobals() {
     },
   }
 }
-
-const {
-  DocumentZoom,
-  useDocumentZoom,
-  invokeDocumentZoomCommand,
-  registerDocumentZoomOverride,
-} = await import('../src/components/layout/modules/DocumentZoom.tsx')
 
 describe('DocumentZoom context memoization and handler guards', () => {
   it('does not re-render consumers when the 900ms zoom hint badge hides', async (t) => {
