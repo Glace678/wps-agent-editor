@@ -26,6 +26,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-store-state.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
+  'test-code-editor-zoom-and-animations.ts',
   'test-code-file-tab-visuals.ts',
   'test-collaboration-events-cap.ts',
   'test-collaboration-stream-batching.ts',

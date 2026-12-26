@@ -540,7 +540,7 @@ export function CodeEditor({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
-    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
+    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
   })
 
   useCodeBreakpointDecorations({
@@ -644,12 +644,6 @@ export function CodeEditor({
 
   const editorZoom = fontSize / CODE_FONT_SIZE_DEFAULT
   const zoomPercent = Math.round(editorZoom * 100)
-  const editorHostStyle: CSSProperties = {
-    width: `${100 / editorZoom}%`,
-    height: `${100 / editorZoom}%`,
-    transform: `scale(${editorZoom})`,
-    transformOrigin: 'left top',
-  }
 
   const debugTooltipClass = 'h-7 w-7'
 
@@ -814,15 +808,14 @@ export function CodeEditor({
         <div className="relative min-h-0 flex-1">
           <div
             ref={editorHostRef}
-            className="absolute left-0 top-0"
+            className="absolute inset-0"
             data-testid="monaco-editor-host"
             data-code-zoom={editorZoom}
-            style={editorHostStyle}
           />
           {agentCursor && (
             <div
               className="pointer-events-none absolute z-20"
-              style={{ left: agentCursor.x * editorZoom, top: agentCursor.y * editorZoom }}
+              style={{ left: agentCursor.x, top: agentCursor.y }}
               data-testid="agent-live-cursor"
             >
               <MousePointer2 className="absolute -left-1 -top-1 h-4 w-4 fill-fuchsia-500 text-fuchsia-700 drop-shadow" />
