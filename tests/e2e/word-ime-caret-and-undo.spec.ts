@@ -78,7 +78,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
   await page.waitForTimeout(400)
 
-  // Click into the first visible paragraph line to place the caret.
   const firstLine = await page.evaluate(() => {
     const line = document.querySelector<HTMLElement>('.superdoc-line')
     if (!line) return null
@@ -92,8 +91,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   await page.locator('.presentation-editor__selection-caret').first().waitFor({ timeout: 10_000 })
   await page.waitForTimeout(100)
 
-  // Verify hidden .ProseMirror host tracks caret during compositionstart and compositionupdate
-  // without causing horizontal scrollbars or becoming visually opaque.
   const imeMetrics = await page.evaluate(() => {
     const pm = document.querySelector<HTMLElement>('.ProseMirror')
     const wrapper = pm?.closest<HTMLElement>('.presentation-editor__hidden-host-wrapper') ?? null
@@ -146,7 +143,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   expect(imeMetrics.wrapperPointerEvents).toBe('none')
   expect(imeMetrics.hasHorizontalOverflow).toBe(false)
 
-  // Scroll the editor and verify compositionstart re-anchors the host to the scrolled caret viewport coordinates.
   const scrolledMetrics = await page.evaluate(() => {
     const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
     if (sc) sc.scrollTop = 120
@@ -171,7 +167,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
     expect(Math.abs(scrolledMetrics.hostRect.top - scrolledMetrics.caretRect.top)).toBeLessThanOrEqual(40)
   }
 
-  // Type an undoable edit so we can verify Ctrl+Z guard during composition vs normal Ctrl+Z.
   const marker = 'IMEGUARD'
   await page.keyboard.type(marker, { delay: 15 })
   await page.waitForTimeout(300)
@@ -179,7 +174,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   const textAfterType = await page.evaluate(() => document.querySelector('.ProseMirror')?.textContent ?? '')
   expect(textAfterType).toContain(marker)
 
-  // 1) Dispatching Ctrl+Z with isComposing: true must NOT preventDefault or undo.
   const composingCtrlZ = await page.evaluate(() => {
     const pm = document.querySelector<HTMLElement>('.ProseMirror')
     if (!pm) return null
@@ -201,7 +195,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   expect(composingCtrlZ?.defaultPrevented).toBe(false)
   expect(composingCtrlZ?.text).toContain(marker)
 
-  // 2) Dispatching Ctrl+Z between compositionstart and compositionend must NOT preventDefault or undo.
   const activeSessionCtrlZ = await page.evaluate(() => {
     const pm = document.querySelector<HTMLElement>('.ProseMirror')
     if (!pm) return null
@@ -225,7 +218,6 @@ test('anchors hidden ProseMirror host to caret during IME composition and guards
   expect(activeSessionCtrlZ?.defaultPrevented).toBe(false)
   expect(activeSessionCtrlZ?.text).toContain(marker)
 
-  // 3) Normal non-composing Ctrl+Z still undoes the last edit, and Ctrl+Y redoes it.
   await page.keyboard.press('Control+z')
   await page.waitForTimeout(300)
   const textAfterUndo = await page.evaluate(() => document.querySelector('.ProseMirror')?.textContent ?? '')

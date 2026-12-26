@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../lib/i18n'
+import { observeDocumentMutationRecords } from './dom-observer'
 
 const WORD_TOOLBAR_TEXT_KEYS = [
   'undo',
@@ -1296,44 +1297,85 @@ export function syncWordToolbarLanguage(
  * configured tooltip. Its tooltip and context menu are teleported to document.body,
  * so localize those unsupported fragments as they are mounted.
  */
-let activeI18nObserver: MutationObserver | null = null
+const I18N_SCOPE_SELECTOR =
+  '.sd-tooltip-content, .link-input-ctn, .context-menu, .toolbar-table-actions, .option-grid-ctn, .context-menu-item, .toolbar-table-actions__item, .none-option, .option-grid-ctn__subtitle'
+
+function isInsideProseMirrorSurface(node: Node | null): boolean {
+  let cur: Element | null =
+    node instanceof Element ? node : node?.parentElement ?? null
+  if (!cur) return false
+  if ((cur as HTMLElement).isContentEditable === true) return true
+  while (cur) {
+    if (
+      cur.classList?.contains('ProseMirror')
+      || cur.getAttribute?.('contenteditable') === 'true'
+    ) {
+      return true
+    }
+    cur = cur.parentElement
+  }
+  return false
+}
+
+let activeI18nCleanup: (() => void) | null = null
 
 export function installWordToolbarTooltipLocalization(language: LanguageCode): () => void {
   if (typeof document === 'undefined' || !document.body) return () => undefined
 
   localizeSuperdocElements(document.body, language)
-  // Singleton observer: disconnect any previous install's observer so repeated
-  // installs do not stack overlapping observers re-localizing the same nodes.
-  activeI18nObserver?.disconnect()
-  const observer = new MutationObserver((records) => {
-    for (const record of records) {
-      if (record.type === 'characterData') {
-        const parent = record.target.parentElement
-        if (parent) {
-          const scope =
-            parent.closest(
-              '.sd-tooltip-content, .link-input-ctn, .context-menu, .toolbar-table-actions, .option-grid-ctn, .context-menu-item, .toolbar-table-actions__item, .none-option, .option-grid-ctn__subtitle',
-            ) ?? parent
-          localizeSuperdocElements(scope, language)
+  // Singleton observer: disconnect any previous install's subscription so repeated
+  // installs do not stack overlapping callbacks re-localizing the same nodes.
+  activeI18nCleanup?.()
+
+  const pendingElements = new Set<Element>()
+  let disposed = false
+
+  const disposeObserver = observeDocumentMutationRecords(
+    (records) => {
+      if (disposed) return false
+      let queued = false
+      for (let i = 0; i < records.length; i += 1) {
+        const record = records[i]
+        if (record.type === 'characterData') {
+          const parent = record.target.parentElement
+          if (!parent || isInsideProseMirrorSurface(parent)) continue
+          pendingElements.add(parent)
+          queued = true
+          continue
         }
-        continue
-      }
-      for (const node of record.addedNodes) {
-        if (node instanceof Element) {
-          const scope = node.closest('.sd-tooltip-content, .link-input-ctn') ?? node
-          localizeSuperdocElements(scope, language)
+        if (isInsideProseMirrorSurface(record.target)) continue
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && !isInsideProseMirrorSurface(node)) {
+            pendingElements.add(node)
+            queued = true
+          }
         }
       }
-    }
-  })
-  activeI18nObserver = observer
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-    characterData: true,
-  })
-  return () => {
-    observer.disconnect()
-    if (activeI18nObserver === observer) activeI18nObserver = null
+      return queued
+    },
+    () => {
+      if (disposed || pendingElements.size === 0) return
+      const batch = [...pendingElements]
+      pendingElements.clear()
+      const scopes = new Set<Element>()
+      for (const el of batch) {
+        if (!el.isConnected) continue
+        scopes.add(el.closest(I18N_SCOPE_SELECTOR) ?? el)
+      }
+      for (const scope of scopes) {
+        localizeSuperdocElements(scope, language)
+      }
+    },
+    { characterData: true },
+  )
+
+  const cleanup = () => {
+    if (disposed) return
+    disposed = true
+    pendingElements.clear()
+    disposeObserver()
+    if (activeI18nCleanup === cleanup) activeI18nCleanup = null
   }
+  activeI18nCleanup = cleanup
+  return cleanup
 }

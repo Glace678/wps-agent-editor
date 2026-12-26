@@ -78,7 +78,7 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'documents_read_file') {
         readCount += 1
         ;(window as unknown as { __WAE_PDF_READ_COUNT__: number }).__WAE_PDF_READ_COUNT__ = readCount
-        return currentPdf
+        return currentPdf.slice()
       }
       if (command === 'documents_save_binary') {
         const bytes = binaryBytes(args)
@@ -117,7 +117,10 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     }
     const invoke = async (command: string, args?: unknown): Promise<unknown> => {
       const result = await handleInvoke(command, args)
-      mockResponses.push({ command, result })
+      mockResponses.push({
+        command,
+        result: result instanceof Uint8Array ? result.slice() : result,
+      })
       return result
     }
 
@@ -1269,3 +1272,277 @@ for (const fontSize of [9, 2.5]) {
     expect(savedLayout.changedBelowBox).toBe(0)
   })
 }
+
+function buildMultiPagePdfBase64(pageCount: number, prefix?: string): string {
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const kidRefs: string[] = []
+  for (let i = 0; i < pageCount; i += 1) {
+    const pageObjNum = objects.length + 1
+    const contentObjNum = pageObjNum + 1
+    kidRefs.push(`${pageObjNum} 0 R`)
+    const content = prefix
+      ? `BT /F1 14 Tf 40 340 Td (${`${prefix} ${i + 1}`.replace(/[()\\]/g, '\\$&')}) Tj ET`
+      : [
+          `BT /F1 16 Tf 36 360 Td (Page ${i + 1} Heading Marker) Tj ET`,
+          `BT /F1 11 Tf 36 320 Td (Dense scroll stress body line alpha for page ${i + 1}) Tj ET`,
+          `BT /F1 11 Tf 36 296 Td (Dense scroll stress body line beta for page ${i + 1}) Tj ET`,
+        ].join('\n')
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObjNum} 0 R >>`,
+    )
+    objects.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`)
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kidRefs.join(' ')}] /Count ${pageCount} >>`
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const bytes = new TextEncoder().encode(pdf)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
+test('MuPDF worker trims store during extractText, caps warm worker recycling, and clears warm pool on last PDF tab close', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Single Tab PDF'))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  // Wait for the PDF tab to finish opening and rendering so the worker is active.
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  // 1. Closing the last PDF tab must clear MuPdfWorkerClient.hasWarmWorker promptly.
+  const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[role="tab"] button').first()
+  await expect(tabCloseButton).toBeVisible()
+  await tabCloseButton.click()
+  await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0)
+
+  await expect.poll(async () => page.evaluate(async ({ clientUrl }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    return MuPdfWorkerClient.hasWarmWorker
+  }, { clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts') })).toBe(false)
+
+  // 2. Verify shrinkStore during multi-page extractText and memory/page/recycle caps in dispose().
+  const metrics = await page.evaluate(async ({
+    clientUrl,
+    smallFixture,
+    mediumFixture,
+    heavyPageFixture,
+  }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+
+    try {
+      // 2a. Multi-page extractText triggers periodic shrinkStore and keeps healthy worker warm.
+      const extractClient = MuPdfWorkerClient.acquire(`extract-${crypto.randomUUID()}`)
+      await extractClient.open(decode(mediumFixture))
+      const beforeShrinkCalls = extractClient.memoryStats.shrinkStoreCalls
+      const extractedText = await extractClient.extractText()
+      const afterShrinkCalls = extractClient.memoryStats.shrinkStoreCalls
+      const reportedWasmBytes = extractClient.memoryStats.wasmMemoryBytes
+      extractClient.dispose()
+      const warmAfterHealthySmall = MuPdfWorkerClient.hasWarmWorker
+
+      // 2b. Opening a heavy (>100 pages) PDF causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      const heavyPagesClient = MuPdfWorkerClient.acquire(`heavy-pages-${crypto.randomUUID()}`)
+      await heavyPagesClient.open(decode(heavyPageFixture))
+      const heavyPageCount = heavyPagesClient.memoryStats.cumulativePageCount
+      heavyPagesClient.dispose()
+      const warmAfterHeavyPages = MuPdfWorkerClient.hasWarmWorker
+
+      // 2c. Exceeding WASM memory threshold causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: 1024 * 1024 })
+      const wasmCapClient = MuPdfWorkerClient.acquire(`wasm-cap-${crypto.randomUUID()}`)
+      await wasmCapClient.open(decode(smallFixture))
+      const wasmBytesObserved = wasmCapClient.memoryStats.wasmMemoryBytes
+      wasmCapClient.dispose()
+      const warmAfterWasmCap = MuPdfWorkerClient.hasWarmWorker
+
+      // 2d. Exceeding recycle cap causes dispose() to terminate instead of parking.
+      MuPdfWorkerClient.clearWarmPool()
+      MuPdfWorkerClient.configureWarmPoolLimits({ maxRecycles: 2 })
+      const recycleStates: boolean[] = []
+      for (let i = 0; i < 3; i++) {
+        const client = MuPdfWorkerClient.acquire(`recycle-${i}-${crypto.randomUUID()}`)
+        await client.open(decode(smallFixture))
+        client.dispose()
+        recycleStates.push(MuPdfWorkerClient.hasWarmWorker)
+      }
+
+      return {
+        beforeShrinkCalls,
+        afterShrinkCalls,
+        reportedWasmBytes,
+        extractedHasFirst: extractedText.includes('TrimPage 1'),
+        extractedHasLast: extractedText.includes('TrimPage 25'),
+        warmAfterHealthySmall,
+        heavyPageCount,
+        warmAfterHeavyPages,
+        wasmBytesObserved,
+        warmAfterWasmCap,
+        recycleStates,
+      }
+    } finally {
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    smallFixture: buildTextPdfBase64('Small Invoice'),
+    mediumFixture: buildMultiPagePdfBase64(25, 'TrimPage'),
+    heavyPageFixture: buildMultiPagePdfBase64(105, 'HeavyPage'),
+  })
+
+  expect(metrics.extractedHasFirst).toBe(true)
+  expect(metrics.extractedHasLast).toBe(true)
+  expect(metrics.afterShrinkCalls - metrics.beforeShrinkCalls).toBeGreaterThanOrEqual(2)
+  expect(metrics.reportedWasmBytes).toBeGreaterThan(0)
+  expect(metrics.warmAfterHealthySmall).toBe(true)
+  expect(metrics.heavyPageCount).toBe(105)
+  expect(metrics.warmAfterHeavyPages).toBe(false)
+  expect(metrics.wasmBytesObserved).toBeGreaterThan(1024 * 1024)
+  expect(metrics.warmAfterWasmCap).toBe(false)
+  expect(metrics.recycleStates).toEqual([true, true, false])
+  expect(pageErrors).toEqual([])
+})
+
+test('rapid scroll bursts supersede off-screen renders and text layers without poisoning textLayerCache', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  const consoleErrors: string[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+
+  const fixture50 = buildMultiPagePdfBase64(50)
+  await installPdfDesktopMock(page, fixture50)
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+
+  // 1. Direct worker-client burst check: verify queued off-screen render & loadTextLayer jobs
+  // are evicted before WASM execution and revisiting a canceled page retries cleanly.
+  const workerBurst = await page.evaluate(async ({ clientUrl, fixture, stepTimeoutMs }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const source = Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0)).buffer
+    const client = new MuPdfWorkerClient(`scroll-burst-${crypto.randomUUID()}`)
+    let degradedCount = 0
+    client.onDegraded(() => { degradedCount += 1 })
+    const settledOrder: string[] = []
+    const canceledRenders: number[] = []
+    const canceledLayers: number[] = []
+    try {
+      await client.open(source)
+      // Simulate rapid scroll burst across 40 intermediate pages followed by landing on page 49.
+      const intermediatePromises: Promise<unknown>[] = []
+      for (let p = 0; p < 40; p += 1) {
+        intermediatePromises.push(
+          client.render(p, 480, 0, { priority: 'high', epoch: 1 })
+            .then(() => { settledOrder.push(`render:${p}`) })
+            .catch((err: { code?: string }) => {
+              if (err?.code === 'render-superseded') canceledRenders.push(p)
+              else throw err
+            }),
+        )
+        intermediatePromises.push(
+          client.loadTextLayer(p, 'high')
+            .then(() => { settledOrder.push(`layer:${p}`) })
+            .catch((err: { code?: string }) => {
+              if (err?.code === 'text-layer-cancelled') canceledLayers.push(p)
+              else throw err
+            }),
+        )
+      }
+      // Viewport settles on pages 48-49: cancel off-screen renders and text layers.
+      client.cancelRenders({ keepPages: [48, 49], minEpoch: 1 })
+      client.cancelTextLayers({ keepPages: [48, 49] })
+
+      const finalRender = client.render(49, 480, 0, { priority: 'high', epoch: 1 }).then((res) => {
+        settledOrder.push('render:49')
+        return res
+      })
+      const finalLayer = client.loadTextLayer(49, 'high').then((layer) => {
+        settledOrder.push('layer:49')
+        return layer
+      })
+
+      await Promise.race([
+        Promise.all([...intermediatePromises, finalRender, finalLayer]),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('scroll burst timed out')), stepTimeoutMs)),
+      ])
+
+      const finalLayerData = await finalLayer
+      // Revisit an intermediate page whose loadTextLayer was canceled: textLayerCache must not be poisoned.
+      const canceledPage = canceledLayers[canceledLayers.length - 1] ?? 20
+      const retriedLayer = await client.loadTextLayer(canceledPage, 'high')
+      return {
+        canceledRenderCount: canceledRenders.length,
+        canceledLayerCount: canceledLayers.length,
+        degradedCount,
+        isDegraded: client.isDegraded,
+        finalPageText: finalLayerData.lines.map((l) => l.text).join(' '),
+        retriedPage: retriedLayer.pageIndex,
+        retriedPageText: retriedLayer.lines.map((l) => l.text).join(' '),
+        settledOrder,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: fixture50,
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(workerBurst.canceledRenderCount).toBeGreaterThanOrEqual(35)
+  expect(workerBurst.canceledLayerCount).toBeGreaterThanOrEqual(35)
+  expect(workerBurst.degradedCount).toBe(0)
+  expect(workerBurst.isDegraded).toBe(false)
+  expect(workerBurst.finalPageText).toContain('Page 50 Heading Marker')
+  expect(workerBurst.retriedPageText).toContain(`Page ${workerBurst.retriedPage + 1} Heading Marker`)
+
+  // 2. Real PdfViewer UI rapid scroll across 50 pages: land on page 50, verify render & text layer,
+  // then scroll back to page 20 and verify its text layer loads cleanly.
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+  await page.evaluate(async () => {
+    const scroller = document.querySelector('[data-page-num="1"]')?.closest('.overflow-auto') as HTMLElement | null
+    if (!scroller) throw new Error('PDF scroller not found')
+    const maxScroll = scroller.scrollHeight - scroller.clientHeight
+    // Rapidly drag across 12 intermediate scroll stops down to the bottom (page 50).
+    for (let step = 1; step <= 12; step += 1) {
+      scroller.scrollTop = Math.round((maxScroll * step) / 12)
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+    }
+  })
+
+  await expect(page.locator('[data-page-num="50"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-text-layer-49')).toBeAttached({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-text-layer-49')).toContainText('Page 50 Heading Marker')
+
+  // Scroll back to an intermediate page (page 20) to verify textLayerCache is never poisoned.
+  await page.locator('[data-page-num="20"]').scrollIntoViewIfNeeded()
+  await expect(page.locator('[data-page-num="20"] img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-text-layer-19')).toBeAttached({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-text-layer-19')).toContainText('Page 20 Heading Marker')
+
+  expect(pageErrors).toEqual([])
+  expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})

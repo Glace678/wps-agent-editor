@@ -101,6 +101,7 @@ export const usePanelStore = create<PanelState>((set, get) => ({
     // Reuse the same finite-check + clamp as the restore path so the current
     // session never persists an out-of-range / non-finite height.
     const clamped = clampHeight(height)
+    if (clamped === get().height) return
     set({ height: clamped })
     persist(BOTTOM_PANEL_HEIGHT_KEY, String(clamped))
   },
