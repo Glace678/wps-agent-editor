@@ -108,6 +108,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-dom-observers.mjs',
   'test-word-font-size-input.ts',
   'test-word-memory-cleanup.ts',
+  'test-word-page-stitch-settle.mjs',
   'test-word-print-controller.ts',
   'test-word-toolbar-overflow.mjs',
 ]
@@ -129,6 +130,7 @@ const NEEDS_TSX = new Set([
   'test-presentation-inline-field.mjs',
   'test-use-popover-scroll-focus.mjs',
   'test-word-dom-observers.mjs',
+  'test-word-page-stitch-settle.mjs',
 ])
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const failed = []
