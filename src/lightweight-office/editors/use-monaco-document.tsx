@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import * as monaco from 'monaco-editor'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
@@ -12,7 +12,7 @@ import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
 import { documentBridge } from '../agent/document-bridge'
 import { onPreparedFileCacheInvalidate, readFileBytes } from '../utils/file-io'
-import { CODE_FONT_LINE_HEIGHT_RATIO, CODE_FONT_SIZE_DEFAULT, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
+import { CODE_FONT_LINE_HEIGHT_RATIO, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
@@ -211,6 +211,147 @@ function rememberViewState(filePath: string, state: monaco.editor.ICodeEditorVie
   }
 }
 
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
+
+export interface MonacoAnimationState {
+  reducedMotion: boolean
+  documentHidden: boolean
+  editorBlurred: boolean
+}
+
+export interface MonacoAnimationOptions {
+  smoothScrolling: boolean
+  cursorSmoothCaretAnimation: 'on' | 'off'
+  cursorBlinking: 'smooth' | 'solid'
+}
+
+export function computeCodeLineHeight(fontSize: number): number {
+  return Math.round(fontSize * CODE_FONT_LINE_HEIGHT_RATIO)
+}
+
+export function resolveMonacoAnimationOptions(state: MonacoAnimationState): MonacoAnimationOptions {
+  if (state.reducedMotion) {
+    return {
+      smoothScrolling: false,
+      cursorSmoothCaretAnimation: 'off',
+      cursorBlinking: 'solid',
+    }
+  }
+  return {
+    smoothScrolling: true,
+    cursorSmoothCaretAnimation: 'on',
+    cursorBlinking: state.documentHidden || state.editorBlurred ? 'solid' : 'smooth',
+  }
+}
+
+interface AnimationGuardEditor {
+  updateOptions: (options: monaco.editor.IEditorOptions) => void
+  onDidBlurEditorWidget?: (listener: () => void) => monaco.IDisposable
+  onDidFocusEditorWidget?: (listener: () => void) => monaco.IDisposable
+}
+
+interface AnimationGuardEnv {
+  win?: Pick<Window, 'matchMedia'> | null
+  doc?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> | null
+}
+
+function readReducedMotion(win: Pick<Window, 'matchMedia'> | null | undefined): {
+  matches: boolean
+  mediaQuery: MediaQueryList | null
+} {
+  if (!win || typeof win.matchMedia !== 'function') {
+    return { matches: false, mediaQuery: null }
+  }
+  const mediaQuery = win.matchMedia(REDUCED_MOTION_QUERY) ?? null
+  return { matches: Boolean(mediaQuery?.matches), mediaQuery }
+}
+
+function isDocumentHidden(
+  doc: Pick<Document, 'visibilityState'> | null | undefined,
+): boolean {
+  return doc?.visibilityState === 'hidden'
+}
+
+export function installMonacoAnimationGuards(
+  editor: AnimationGuardEditor,
+  initialOptions?: MonacoAnimationOptions,
+  env?: AnimationGuardEnv,
+): monaco.IDisposable {
+  const win = env && 'win' in env ? env.win : (typeof window !== 'undefined' ? window : null)
+  const doc = env && 'doc' in env ? env.doc : (typeof document !== 'undefined' ? document : null)
+  const { matches, mediaQuery } = readReducedMotion(win)
+  let reducedMotion = matches
+  let documentHidden = isDocumentHidden(doc)
+  let editorBlurred = false
+  let lastOptions: MonacoAnimationOptions = initialOptions ?? resolveMonacoAnimationOptions({
+    reducedMotion,
+    documentHidden,
+    editorBlurred,
+  })
+
+  const sync = () => {
+    const next = resolveMonacoAnimationOptions({
+      reducedMotion,
+      documentHidden,
+      editorBlurred,
+    })
+    if (
+      next.smoothScrolling === lastOptions.smoothScrolling
+      && next.cursorSmoothCaretAnimation === lastOptions.cursorSmoothCaretAnimation
+      && next.cursorBlinking === lastOptions.cursorBlinking
+    ) {
+      return
+    }
+    lastOptions = next
+    editor.updateOptions(next)
+  }
+
+  const onMotionChange = (event?: MediaQueryListEvent) => {
+    reducedMotion = typeof event?.matches === 'boolean'
+      ? event.matches
+      : Boolean(mediaQuery?.matches)
+    sync()
+  }
+
+  const onVisibilityChange = () => {
+    documentHidden = isDocumentHidden(doc)
+    sync()
+  }
+
+  if (mediaQuery) {
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', onMotionChange)
+    } else if (typeof mediaQuery.addListener === 'function') {
+      mediaQuery.addListener(onMotionChange)
+    }
+  }
+  doc?.addEventListener('visibilitychange', onVisibilityChange)
+
+  const blurDisposable = editor.onDidBlurEditorWidget?.(() => {
+    editorBlurred = true
+    sync()
+  })
+  const focusDisposable = editor.onDidFocusEditorWidget?.(() => {
+    editorBlurred = false
+    sync()
+  })
+
+  return {
+    dispose() {
+      if (mediaQuery) {
+        if (typeof mediaQuery.removeEventListener === 'function') {
+          mediaQuery.removeEventListener('change', onMotionChange)
+        } else if (typeof mediaQuery.removeListener === 'function') {
+          mediaQuery.removeListener(onMotionChange)
+        }
+      }
+      doc?.removeEventListener('visibilitychange', onVisibilityChange)
+      blurDisposable?.dispose()
+      focusDisposable?.dispose()
+    },
+  }
+}
+
 interface MonacoDocumentOptions {
   editorHostRef: React.RefObject<HTMLDivElement>
   language: CodeLanguageDefinition|null
@@ -235,6 +376,7 @@ interface MonacoDocumentOptions {
   restartDebugRef: React.MutableRefObject<() => Promise<void>>
   debugCommandRef: React.MutableRefObject<(command: DebugCommand) => void>
   onReadyRef: React.MutableRefObject<() => void>
+  fontSize: number
   changeFontSize: (delta: number) => void
 }
 
@@ -242,8 +384,19 @@ export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
-    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, changeFontSize
+    stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
 }: MonacoDocumentOptions) {
+  const fontSizeRef = useRef(fontSize)
+  fontSizeRef.current = fontSize
+
+  useEffect(() => {
+    const editor = editorRef.current
+    if (!editor) return
+    editor.updateOptions({
+      fontSize,
+      lineHeight: computeCodeLineHeight(fontSize),
+    })
+  }, [editorRef, fontSize])
   useEffect(() => {
     configureMonaco()
     const host = editorHostRef.current
@@ -372,14 +525,20 @@ export function useMonacoDocument({
 
         modelRef.current = model
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
+        const currentFontSize = fontSizeRef.current
+        const initialAnimationOptions = resolveMonacoAnimationOptions({
+          reducedMotion: readReducedMotion(typeof window !== 'undefined' ? window : null).matches,
+          documentHidden: isDocumentHidden(typeof document !== 'undefined' ? document : null),
+          editorBlurred: false,
+        })
         editor = monaco.editor.create(host, {
           model,
           theme: getDarkTheme() ? 'officeagentic-code-dark' : 'officeagentic-code-light',
           automaticLayout: true,
           contextmenu: false,
           fontFamily: 'Cascadia Code, Consolas, monospace',
-          fontSize: CODE_FONT_SIZE_DEFAULT,
-          lineHeight: Math.round(CODE_FONT_SIZE_DEFAULT * CODE_FONT_LINE_HEIGHT_RATIO),
+          fontSize: currentFontSize,
+          lineHeight: computeCodeLineHeight(currentFontSize),
           fontLigatures: true,
           minimap: { enabled: true, maxColumn: 100, renderCharacters: false },
           bracketPairColorization: { enabled: true, independentColorPoolPerBracketType: true },
@@ -387,9 +546,9 @@ export function useMonacoDocument({
           folding: true,
           glyphMargin: true,
           stickyScroll: { enabled: true },
-          smoothScrolling: true,
-          cursorSmoothCaretAnimation: 'on',
-          cursorBlinking: 'smooth',
+          smoothScrolling: initialAnimationOptions.smoothScrolling,
+          cursorSmoothCaretAnimation: initialAnimationOptions.cursorSmoothCaretAnimation,
+          cursorBlinking: initialAnimationOptions.cursorBlinking,
           scrollBeyondLastLine: false,
           renderWhitespace: 'selection',
           renderControlCharacters: true,
@@ -400,6 +559,7 @@ export function useMonacoDocument({
           wordWrap: 'off',
         })
         editorRef.current = editor
+        disposables.push(installMonacoAnimationGuards(editor, initialAnimationOptions))
         documentBridge.setCodeEditor({
           getValue: () => model.getValue(),
           getPosition: () => editor?.getPosition() ?? null,
