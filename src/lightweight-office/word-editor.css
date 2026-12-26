@@ -1555,22 +1555,24 @@ body .link-input-ctn .go-to-anchor a:hover {
   font-size: 13px;
 }
 
-/* Office-style eye-care tint applies to both the editable paper and projections. */
-.word-editor-panel[data-word-eye-care='true'] .superdoc-editor-container,
-.word-editor-panel[data-word-eye-care='true'] .superdoc__sub-document,
-.word-editor-panel[data-word-eye-care='true'] .word-alternate-view {
-  background: #b9d7bd !important;
-}
+/* Office-style eye-care tint applies to screen reading only, never printed output. */
+@media screen {
+  .word-editor-panel[data-word-eye-care='true'] .superdoc-editor-container,
+  .word-editor-panel[data-word-eye-care='true'] .superdoc__sub-document,
+  .word-editor-panel[data-word-eye-care='true'] .word-alternate-view {
+    background: #b9d7bd !important;
+  }
 
-.word-editor-panel[data-word-eye-care='true'] .superdoc-page,
-.word-editor-panel[data-word-eye-care='true'] .word-alternate-content,
-.word-editor-panel[data-word-eye-care='true'] .word-outline-surface {
-  color: #1e3322;
-  background: #cfe8d2 !important;
-}
+  .word-editor-panel[data-word-eye-care='true'] .superdoc-page,
+  .word-editor-panel[data-word-eye-care='true'] .word-alternate-content,
+  .word-editor-panel[data-word-eye-care='true'] .word-outline-surface {
+    color: #1e3322;
+    background: #cfe8d2 !important;
+  }
 
-.word-editor-panel[data-word-eye-care='true'] .word-outline-item {
-  border-bottom-color: #aecdb2;
+  .word-editor-panel[data-word-eye-care='true'] .word-outline-item {
+    border-bottom-color: #aecdb2;
+  }
 }
 
 @container (max-width: 430px) {
@@ -2144,7 +2146,8 @@ body .link-input-ctn .go-to-anchor a:hover {
     transform: none !important;
   }
 
-  /* Collapse all non-Word app chrome (menu bar, sidebar, tab bar, floating buttons) */
+  /* Collapse all non-Word app chrome (menu bar, sidebar, tab bar, floating buttons, and body portals/hidden hosts) */
+  body:has(.word-editor-panel) > *:not(.word-editor-panel):not(:has(.word-editor-panel)),
   body:has(.word-editor-panel) #root *:not(.word-editor-panel):not(.word-editor-panel *):not(:has(.word-editor-panel)) {
     display: none !important;
   }
@@ -2154,10 +2157,13 @@ body .link-input-ctn .go-to-anchor a:hover {
   .word-editor-panel .word-document-layout,
   .word-editor-panel .superdoc-wrapper,
   .word-editor-panel .superdoc-editor-container,
+  .word-editor-panel[data-word-eye-care='true'] .superdoc-editor-container,
   .word-editor-panel .superdoc,
   .word-editor-panel .superdoc__layers,
   .word-editor-panel .superdoc__document,
   .word-editor-panel .superdoc__sub-document,
+  .word-editor-panel .superdoc--contained .superdoc__sub-document,
+  .word-editor-panel[data-word-eye-care='true'] .superdoc__sub-document,
   .word-editor-panel .super-editor-container,
   .word-editor-panel .presentation-editor__viewport,
   .word-editor-panel .presentation-editor__pages,
@@ -2180,7 +2186,8 @@ body .link-input-ctn .go-to-anchor a:hover {
     transform: none !important;
   }
 
-  /* Hide Word editor chrome, overlays, toolbars, and status bars in print */
+  /* Hide Word editor chrome, overlays, toolbars, status bars, and non-page siblings in print */
+  .word-editor-panel *:not(.superdoc-page):not(.superdoc-page *):not(:has(.superdoc-page)),
   .word-editor-panel .superdoc-toolbar,
   .word-editor-panel .word-status-bar,
   .word-editor-panel .officeagentic-word-caret,
@@ -2198,7 +2205,8 @@ body .link-input-ctn .go-to-anchor a:hover {
   }
 
   /* Ensure every mounted SuperDoc page and its content are visible and paginated cleanly */
-  .word-editor-panel .superdoc-page {
+  .word-editor-panel .superdoc-page,
+  .word-editor-panel[data-word-eye-care='true'] .superdoc-page {
     visibility: visible !important;
     position: relative !important;
     margin: 0 auto !important;
