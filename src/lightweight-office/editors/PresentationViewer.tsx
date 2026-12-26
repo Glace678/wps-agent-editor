@@ -803,16 +803,29 @@ export function PresentationViewer({
                 <Presentation className="h-11 w-11 text-[#d24726]" />
                 <h2 className="text-[16px] font-semibold">{t('presentationViewer.openFailed')}</h2>
                 <p className="text-sm leading-6 text-muted-foreground">
-                  {loadError === 'legacy'
+                  {loadError === 'dependency-missing'
                     ? t('presentationViewer.legacyUnavailable')
-                    : t('presentationViewer.invalidPresentation')}
+                    : loadError === 'timeout'
+                      ? t('errors.timeout')
+                      : loadError === 'file-too-large'
+                        ? t('errors.file-too-large')
+                        : loadError === 'conversion-failed'
+                          ? t('errors.conversion-failed')
+                          : t('presentationViewer.invalidPresentation')}
                 </p>
                 <button
                   type="button"
                   className="presentation-command-button mt-1"
                   onClick={() => {
-                    file.bytes = null
-                    setRetryToken((value) => value + 1)
+                    void (async () => {
+                      file.bytes = null
+                      try {
+                        await desktopApi.process.probeDependencies()
+                      } catch (error) {
+                        console.warn('[PresentationViewer] Failed to refresh converter dependencies:', error)
+                      }
+                      setRetryToken((value) => value + 1)
+                    })()
                   }}
                 >
                   <RefreshCw className="h-4 w-4" />

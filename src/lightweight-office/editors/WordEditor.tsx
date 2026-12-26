@@ -21,6 +21,7 @@ import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { desktopApi } from '@/platform'
+import { AppError } from '@/platform/app-error'
 import {
   createFallbackSystemFontFaces,
   getCachedSystemFontFaces,
@@ -57,6 +58,28 @@ import {
   type WordViewSnapshot,
 } from '../components/WordViewStatusBar'
 import type { DocumentEvent } from '@/types/document'
+
+const LEGACY_WORD_EXTENSIONS = new Set(['doc', 'odt'])
+const CONVERTER_ERROR_CODES = new Set([
+  'dependency-missing',
+  'timeout',
+  'file-too-large',
+  'conversion-failed',
+])
+
+function isLegacyWordFile(filePath: string): boolean {
+  return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
+}
+
+function formatWordConverterErrorDetail(error: unknown): string {
+  const appError = AppError.from(error)
+  if (!CONVERTER_ERROR_CODES.has(appError.code)) return ''
+  return new AppError({
+    code: appError.code,
+    messageKey: appError.messageKey ?? `errors.${appError.code}`,
+    message: appError.message,
+  }).localizedMessage()
+}
 
 interface WordEditorProps {
   filePath: string
@@ -741,7 +764,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     async function load() {
-      const isLegacy = getExtension(filePath) === 'doc'
+      const isLegacy = isLegacyWordFile(filePath)
       try {
         setLoadingMode(isLegacy ? 'legacy' : 'word')
         // Capture the on-disk stat (F5 conflict detection) in parallel with preparing the Word bytes.
@@ -771,10 +794,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
         if (!cancelled) {
-          const isMissingConverter = err instanceof Error
-            && 'code' in err
-            && err.code === 'dependency-missing'
-          setErrorDetail(isMissingConverter && err instanceof Error ? err.message : '')
+          setErrorDetail(formatWordConverterErrorDetail(err))
           setError(isLegacy ? 'legacy' : 'document')
         }
       }
@@ -1328,7 +1348,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           }}
           onException={(event) => {
             console.error('[WordEditor] editor exception:', event.error)
-            setError(getExtension(filePath) === 'doc' ? 'legacy' : 'document')
+            setError(isLegacyWordFile(filePath) ? 'legacy' : 'document')
           }}
         />
         {viewMode !== 'page' && (

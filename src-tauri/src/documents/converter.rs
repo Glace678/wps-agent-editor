@@ -671,7 +671,7 @@ pub async fn probe_office_converters() -> Vec<OfficeConverterStatus> {
     };
     statuses.push(OfficeConverterStatus {
         id: "libreoffice",
-        available: libreoffice.is_some(),
+        available: libreoffice.is_some() && libreoffice_version.is_some(),
         path: libreoffice.as_deref().map(path_string),
         version: libreoffice_version,
         capabilities: vec![
