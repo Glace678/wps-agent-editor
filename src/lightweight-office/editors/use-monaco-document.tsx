@@ -36,6 +36,50 @@ const cachedCodeModels = new Map<string, CachedCodeModel>()
 let cachedCodeModelsBytes = 0
 const activeModelRefs = new Map<string, number>()
 
+const MAX_TRACKED_INVALIDATION_PATHS = 512
+let cacheInvalidationEpoch = 0
+let globalCacheInvalidationEpoch = 0
+const pathCacheInvalidationEpochs = new Map<string, number>()
+
+export interface CodeModelCacheInvalidationSnapshot {
+  globalEpoch: number
+  pathEpoch: number
+}
+
+export function getCodeModelCacheInvalidationSnapshot(
+  cacheKey: string,
+): CodeModelCacheInvalidationSnapshot {
+  return {
+    globalEpoch: globalCacheInvalidationEpoch,
+    pathEpoch: pathCacheInvalidationEpochs.get(cacheKey) ?? 0,
+  }
+}
+
+export function hasCodeModelCacheInvalidatedSince(
+  cacheKey: string,
+  snapshot: CodeModelCacheInvalidationSnapshot,
+): boolean {
+  if (globalCacheInvalidationEpoch !== snapshot.globalEpoch) return true
+  return (pathCacheInvalidationEpochs.get(cacheKey) ?? 0) !== snapshot.pathEpoch
+}
+
+function recordCodeModelCacheInvalidation(filePath?: string): void {
+  cacheInvalidationEpoch += 1
+  if (!filePath) {
+    globalCacheInvalidationEpoch = cacheInvalidationEpoch
+    pathCacheInvalidationEpochs.clear()
+    return
+  }
+  const key = pathKey(filePath)
+  pathCacheInvalidationEpochs.delete(key)
+  pathCacheInvalidationEpochs.set(key, cacheInvalidationEpoch)
+  while (pathCacheInvalidationEpochs.size > MAX_TRACKED_INVALIDATION_PATHS) {
+    const oldest = pathCacheInvalidationEpochs.keys().next().value
+    if (oldest === undefined) break
+    pathCacheInvalidationEpochs.delete(oldest)
+  }
+}
+
 function currentCodeModelCacheBudget() {
   return resolveCacheBudget(MONACO_MODEL_CACHE_BUDGETS)
 }
@@ -72,6 +116,8 @@ export interface ManagedMonacoModelReleaseOptions {
   nonUtf8: boolean
   stat: { size: number; modifiedAt: number } | null
   bytes: number
+  skipCache?: boolean
+  invalidationSnapshot?: CodeModelCacheInvalidationSnapshot
 }
 
 export function releaseManagedMonacoModel({
@@ -81,14 +127,20 @@ export function releaseManagedMonacoModel({
   nonUtf8,
   stat,
   bytes,
+  skipCache = false,
+  invalidationSnapshot,
 }: ManagedMonacoModelReleaseOptions): 'retained' | 'cached' | 'disposed' | 'already-disposed' {
   const uriKey = model.uri.toString()
   const remaining = releaseMonacoModelRef(uriKey)
   if (remaining > 0) return 'retained'
   if (model.isDisposed()) return 'already-disposed'
+  const invalidated = skipCache
+    || (invalidationSnapshot !== undefined
+      && hasCodeModelCacheInvalidatedSince(cacheKey, invalidationSnapshot))
   const budget = currentCodeModelCacheBudget()
   if (
-    !dirty
+    !invalidated
+    && !dirty
     && !nonUtf8
     && stat
     && bytes > 0
@@ -193,6 +245,7 @@ registerCacheEvictionParticipant({
 })
 
 onPreparedFileCacheInvalidate((filePath) => {
+  recordCodeModelCacheInvalidation(filePath)
   if (filePath) {
     evictCachedCodeModel(filePath)
     return
@@ -257,6 +310,7 @@ export function useMonacoDocument({
     let loadedStat: { size: number; modifiedAt: number } | null = null
     let loadedBytes = 0
     const cacheKey = pathKey(filePath)
+    const mountInvalidationSnapshot = getCodeModelCacheInvalidationSnapshot(cacheKey)
     unmountedRef.current = false
     const disposables: monaco.IDisposable[] = []
     const uri = monaco.Uri.file(filePath)
@@ -278,6 +332,7 @@ export function useMonacoDocument({
         nonUtf8: nonUtf8Ref.current,
         stat: loadedStat,
         bytes: loadedBytes,
+        invalidationSnapshot: mountInvalidationSnapshot,
       })
     }
     const unsubscribePlainText = documentBridge.subscribePlainText((value) => {
