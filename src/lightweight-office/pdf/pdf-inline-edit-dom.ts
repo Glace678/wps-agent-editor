@@ -21,6 +21,8 @@ export function renderLineSpansHtml(
   const lines = record.lineSpans
   if (!Array.isArray(lines) || lines.length === 0) return escapeHtml(record.text)
   const safeBaseColor = rgbCssToHex(record.color, '#000000')
+  const baseBold = record.font.weight >= 700
+  const baseItalic = record.font.style !== 'normal'
   return lines
     .map((spans) => {
       if (!Array.isArray(spans)) return ''
@@ -28,8 +30,8 @@ export function renderLineSpansHtml(
         if (!span || typeof span.text !== 'string') return ''
         const styles: string[] = [
           `color:${rgbCssToHex(span.color, safeBaseColor)}`,
-          `font-weight:${span.bold ? '700' : '400'}`,
-          `font-style:${span.italic ? 'italic' : 'normal'}`,
+          `font-weight:${(span.bold ?? baseBold) ? '700' : '400'}`,
+          `font-style:${(span.italic ?? baseItalic) ? 'italic' : 'normal'}`,
         ]
         let attrs = `style="${styles.join(';')}"`
         if (typeof span.spaceWidthPt === 'number' && Number.isFinite(span.spaceWidthPt) && span.spaceWidthPt > 0 && span.text === ' ') {
