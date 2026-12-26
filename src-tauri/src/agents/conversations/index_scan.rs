@@ -80,11 +80,19 @@ fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn scan_conversation_records(
-    root: &Path,
-    notices: &RecoveryNotices,
-) -> AppResult<Vec<ConversationSummary>> {
+pub(super) struct CorruptConversationRecord {
+    pub(super) path: PathBuf,
+    pub(super) reason: String,
+}
+
+pub(super) struct ScanOutcome {
+    pub(super) summaries: Vec<ConversationSummary>,
+    pub(super) corrupt: Vec<CorruptConversationRecord>,
+}
+
+pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcome> {
     let mut summaries = Vec::new();
+    let mut corrupt = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let file_type = match entry.file_type() {
@@ -114,25 +122,58 @@ pub(super) fn scan_conversation_records(
             Ok(file) if file.conversation.summary.id == id => {
                 summaries.push(file.conversation.summary)
             }
-            Ok(_) => push_recovery_notice(
+            Ok(_) => corrupt.push(CorruptConversationRecord {
+                path,
+                reason: "Conversation id does not match its file name".to_owned(),
+            }),
+            Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                return Err(error)
+            }
+            Err(error) => corrupt.push(CorruptConversationRecord {
+                path,
+                reason: error.to_string(),
+            }),
+        }
+    }
+    sort_summaries(&mut summaries);
+    Ok(ScanOutcome { summaries, corrupt })
+}
+
+pub(super) fn quarantine_corrupt_records(
+    corrupt: &[CorruptConversationRecord],
+    notices: &RecoveryNotices,
+) {
+    for record in corrupt {
+        match crate::state::quarantine(&record.path) {
+            Ok(quarantined) => push_recovery_notice(
                 notices,
                 "conversation record",
-                "record-corrupt",
-                &path,
-                "Conversation id does not match its file name",
+                "quarantined",
+                &quarantined,
+                format!("Isolated damaged conversation record: {}", record.reason),
             ),
-            Err(error) if error.code == "unsupported-data-version" => return Err(error),
+            Err(error) if error.code == crate::error::codes::NOT_FOUND => {}
             Err(error) => push_recovery_notice(
                 notices,
                 "conversation record",
                 "record-corrupt",
-                &path,
-                format!("Skipped a damaged conversation record: {error}"),
+                &record.path,
+                format!(
+                    "Skipped a damaged conversation record ({}): {error}",
+                    record.reason
+                ),
             ),
         }
     }
-    sort_summaries(&mut summaries);
-    Ok(summaries)
+}
+
+pub(super) fn scan_conversation_records(
+    root: &Path,
+    notices: &RecoveryNotices,
+) -> AppResult<Vec<ConversationSummary>> {
+    let outcome = scan_conversation_records_raw(root)?;
+    quarantine_corrupt_records(&outcome.corrupt, notices);
+    Ok(outcome.summaries)
 }
 
 pub(super) fn summaries_match(left: &[ConversationSummary], right: &[ConversationSummary]) -> bool {
