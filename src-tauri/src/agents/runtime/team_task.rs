@@ -104,40 +104,23 @@ pub async fn run_multi_agent_task(
         });
     }
 
-    let mut results: Vec<Option<AgentTaskResult>> = vec![None; selected.len()];
-    // wps_06 B2: a single peer failure no longer cancels the whole run and
-    // discards finished contributions. Failures are recorded and the
-    // synthesis runs on whatever succeeded; the shared token is cancelled
-    // only by the user's stop action.
-    let mut failures: Vec<(String, String)> = Vec::new();
-    while let Some((index, result)) = futures.next().await {
-        match result {
-            Ok(result) => results[index] = Some(result),
-            Err(error) => {
-                if error.code == "cancelled" {
-                    // Peer futures only see cancellations through the shared
-                    // token, which peer failures no longer trigger, so this
-                    // is the user's stop propagating to in-flight peers.
-                    continue;
-                }
-                let agent_id = selected[index].id.clone();
-                log::warn!(
-                    "agent {agent_id} failed during parallel run: {}",
-                    error.message
-                );
-                failures.push((agent_id, error.message));
-            }
-        }
+    let mut outcomes = Vec::with_capacity(selected.len());
+    while let Some(outcome) = futures.next().await {
+        outcomes.push(outcome);
     }
 
+    // wps_06 B2: a single peer failure no longer cancels the whole run and
+    // discards finished contributions. Failures (including peers stopped by
+    // user cancellation) are recorded and the synthesis runs on whatever
+    // succeeded; the shared token is cancelled only by the user's stop action.
+    let (completed, failures) = collect_parallel_outcomes(&selected, outcomes);
     let user_cancelled = cancellation.is_cancelled();
-    let completed = results.into_iter().flatten().collect::<Vec<_>>();
 
     if user_cancelled {
         // Deliver the contributions that finished before the stop instead of
         // dropping them; the missing peers are listed as failures.
-        let mut cancelled_event = AgentCollaborationEvent::new(run_id, "run-cancelled");
-        cancelled_event.content = Some(build_run_complete_content(&completed, &[], &failures)?);
+        let cancelled_event =
+            build_parallel_terminal_event(run_id, "run-cancelled", &completed, &failures)?;
         runtime.emit_event(window, &cancelled_event)?;
         return Ok(completed);
     }
@@ -154,7 +137,7 @@ pub async fn run_multi_agent_task(
         ));
     }
 
-    let mut results = completed;
+    let results = completed;
     let context = truncate_chars(
         &results
             .iter()
@@ -168,7 +151,7 @@ pub async fn run_multi_agent_task(
             .join("\n\n"),
         MAX_SHARED_CONTEXT_CHARS,
     );
-    for contributor in selected.iter().filter(|agent| agent.id != root.id) {
+    for contributor in parallel_handoff_targets(&selected, &results, &root.id) {
         let mut handoff = AgentCollaborationEvent::new(run_id, "handoff");
         handoff.from_agent_id = Some(contributor.id.clone());
         handoff.from_agent_name = Some(contributor.name.clone());
@@ -180,7 +163,7 @@ pub async fn run_multi_agent_task(
     let synthesis_prompt = format!(
         "You are the lead Agent. Synthesize the independent contributions below into one accurate final answer for the original task. Resolve disagreements explicitly, do not invent evidence, and do not edit the document in this pass.\n\nOriginal task:\n{task}\n\nContributions:\n{context}"
     );
-    let synthesis = run_agent_chat(
+    let synthesis_result = run_agent_chat(
         AgentExecutionContext {
             runtime,
             provider_store,
@@ -201,14 +184,232 @@ pub async fn run_multi_agent_task(
             delegation: None,
         },
     )
-    .await?;
-    // wps_06 E2: the synthesis is its own invocation, so append it as a
-    // separate per-invocation record instead of folding its usage into the
-    // root's work result while replacing the response text.
-    results.push(synthesis);
-
-    let mut complete = AgentCollaborationEvent::new(run_id, "run-complete");
-    complete.content = Some(build_run_complete_content(&results, &[], &failures)?);
-    runtime.emit_event(window, &complete)?;
+    .await;
+    let (results, terminal_event) = finalize_parallel_synthesis(
+        run_id,
+        &root.id,
+        results,
+        failures,
+        synthesis_result,
+        cancellation.is_cancelled(),
+    )?;
+    runtime.emit_event(window, &terminal_event)?;
     Ok(results)
+}
+
+fn collect_parallel_outcomes(
+    selected: &[AgentConfig],
+    outcomes: Vec<(usize, AppResult<AgentTaskResult>)>,
+) -> (Vec<AgentTaskResult>, Vec<(String, String)>) {
+    let mut results: Vec<Option<AgentTaskResult>> = vec![None; selected.len()];
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for (index, result) in outcomes {
+        match result {
+            Ok(result) => results[index] = Some(result),
+            Err(error) => {
+                let agent_id = selected[index].id.clone();
+                if error.code != codes::CANCELLED {
+                    log::warn!(
+                        "agent {agent_id} failed during parallel run: {}",
+                        error.message
+                    );
+                }
+                failures.push((agent_id, error.message));
+            }
+        }
+    }
+    let completed = results.into_iter().flatten().collect();
+    (completed, failures)
+}
+
+fn parallel_handoff_targets<'a>(
+    selected: &'a [AgentConfig],
+    results: &[AgentTaskResult],
+    root_id: &str,
+) -> Vec<&'a AgentConfig> {
+    let succeeded_ids: HashSet<&str> = results
+        .iter()
+        .map(|result| result.agent_id.as_str())
+        .collect();
+    selected
+        .iter()
+        .filter(|agent| agent.id != root_id && succeeded_ids.contains(agent.id.as_str()))
+        .collect()
+}
+
+fn build_parallel_terminal_event(
+    run_id: &str,
+    event_type: &str,
+    results: &[AgentTaskResult],
+    failures: &[(String, String)],
+) -> AppResult<AgentCollaborationEvent> {
+    let mut event = AgentCollaborationEvent::new(run_id, event_type);
+    event.content = Some(build_run_complete_content(results, &[], failures)?);
+    Ok(event)
+}
+
+fn finalize_parallel_synthesis(
+    run_id: &str,
+    root_id: &str,
+    mut results: Vec<AgentTaskResult>,
+    mut failures: Vec<(String, String)>,
+    synthesis_result: AppResult<AgentTaskResult>,
+    is_cancelled: bool,
+) -> AppResult<(Vec<AgentTaskResult>, AgentCollaborationEvent)> {
+    match synthesis_result {
+        Ok(synthesis) => {
+            // wps_06 E2: the synthesis is its own invocation, so append it as a
+            // separate per-invocation record instead of folding its usage into the
+            // root's work result while replacing the response text.
+            results.push(synthesis);
+            let complete =
+                build_parallel_terminal_event(run_id, "run-complete", &results, &failures)?;
+            Ok((results, complete))
+        }
+        Err(error) if error.code == codes::CANCELLED || is_cancelled => {
+            failures.push((root_id.to_owned(), error.message));
+            let cancelled =
+                build_parallel_terminal_event(run_id, "run-cancelled", &results, &failures)?;
+            Ok((results, cancelled))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_agent(id: &str, name: &str) -> AgentConfig {
+        AgentConfig {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            reasoning: None,
+            color: String::new(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    fn test_result(agent: &AgentConfig, response: &str) -> AgentTaskResult {
+        AgentTaskResult::from_agent(
+            agent,
+            format!("inv-{}", agent.id),
+            response.to_owned(),
+            Vec::new(),
+            AgentCacheUsage::default(),
+        )
+    }
+
+    #[test]
+    fn parallel_handoff_targets_only_include_succeeded_non_root_peers() {
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let peer_b = test_agent("peer-b", "Peer B");
+        let selected = vec![root.clone(), peer_a.clone(), peer_b.clone()];
+        let results = vec![
+            test_result(&root, "root contribution"),
+            test_result(&peer_a, "peer-a contribution"),
+        ];
+
+        let targets = parallel_handoff_targets(&selected, &results, &root.id);
+        let target_ids: Vec<&str> = targets.iter().map(|agent| agent.id.as_str()).collect();
+        assert_eq!(target_ids, vec!["peer-a"]);
+        assert!(!target_ids.contains(&"peer-b"));
+        assert!(!target_ids.contains(&"root"));
+    }
+
+    #[test]
+    fn parallel_cancellation_records_cancelled_peers_in_failures() {
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let peer_b = test_agent("peer-b", "Peer B");
+        let selected = vec![root.clone(), peer_a.clone(), peer_b.clone()];
+
+        let cancel_error = provider::cancelled_error();
+        let cancel_message = cancel_error.message.clone();
+        let (completed, failures) = collect_parallel_outcomes(
+            &selected,
+            vec![
+                (0, Ok(test_result(&root, "root contribution"))),
+                (1, Ok(test_result(&peer_a, "peer-a contribution"))),
+                (2, Err(cancel_error)),
+            ],
+        );
+
+        assert_eq!(completed.len(), 2);
+        assert_eq!(
+            failures,
+            vec![("peer-b".to_owned(), cancel_message.clone())]
+        );
+
+        let event =
+            build_parallel_terminal_event("run-1", "run-cancelled", &completed, &failures).unwrap();
+        assert_eq!(event.event_type, "run-cancelled");
+        let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+        let failure_entries = payload["failures"].as_array().unwrap();
+        assert_eq!(failure_entries.len(), 1);
+        assert_eq!(failure_entries[0]["agentId"], "peer-b");
+        assert_eq!(failure_entries[0]["error"], cancel_message);
+        assert_eq!(payload["results"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn synthesis_cancellation_preserves_completed_peer_results() {
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let completed = vec![
+            test_result(&root, "root contribution"),
+            test_result(&peer_a, "peer-a contribution"),
+        ];
+        let cancel_error = provider::cancelled_error();
+        let cancel_message = cancel_error.message.clone();
+
+        let (returned, event) = finalize_parallel_synthesis(
+            "run-2",
+            &root.id,
+            completed,
+            Vec::new(),
+            Err(cancel_error),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(event.event_type, "run-cancelled");
+        assert_eq!(returned.len(), 2);
+        assert_eq!(returned[0].agent_id, "root");
+        assert_eq!(returned[1].agent_id, "peer-a");
+
+        let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["results"].as_array().unwrap().len(), 2);
+        let failure_entries = payload["failures"].as_array().unwrap();
+        assert_eq!(failure_entries.len(), 1);
+        assert_eq!(failure_entries[0]["agentId"], "root");
+        assert_eq!(failure_entries[0]["error"], cancel_message);
+    }
+
+    #[test]
+    fn synthesis_non_cancelled_error_still_propagates() {
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let completed = vec![test_result(&peer_a, "peer-a contribution")];
+        let provider_error = AppError::new(codes::PROVIDER_ERROR, "upstream 500");
+
+        let err = finalize_parallel_synthesis(
+            "run-3",
+            &root.id,
+            completed,
+            Vec::new(),
+            Err(provider_error),
+            false,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert_eq!(err.message, "upstream 500");
+    }
 }

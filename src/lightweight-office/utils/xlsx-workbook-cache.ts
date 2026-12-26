@@ -1,11 +1,33 @@
-import type { Sheet } from '@fortune-sheet/core'
+import type { Cell, Sheet } from '@fortune-sheet/core'
+import {
+  resolveCacheBudget,
+  XLSX_WORKBOOK_CACHE_BUDGETS,
+} from '@/lib/memory-tier'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import { onPreparedFileCacheInvalidate } from './file-io'
 import type { FileBaselineStat } from './save-conflict'
 
-const MAX_CACHED_WORKBOOKS = 8
-const MAX_CACHE_BYTES = 30 * 1024 * 1024
-const MAX_SINGLE_WORKBOOK_BYTES = 15 * 1024 * 1024
 const ESTIMATED_BYTES_PER_CELL = 256
 const ESTIMATED_SHEET_BASE_BYTES = 4096
+const ESTIMATED_ROW_BASE_BYTES = 64
+const ESTIMATED_POINTER_BYTES = 8
+const ESTIMATED_RICH_TEXT_RUN_BASE_BYTES = 64
+const ESTIMATED_COMMENT_BASE_BYTES = 64
+const ESTIMATED_BYTES_PER_BORDER = 160
+const ESTIMATED_BYTES_PER_DATA_VERIFICATION = 384
+const ESTIMATED_BYTES_PER_MERGE = 128
+const ESTIMATED_BYTES_PER_CONDITION_FORMAT = 384
+const ESTIMATED_BYTES_PER_FILTER = 256
+const ESTIMATED_BYTES_PER_CALC_CHAIN = 128
+
+function currentWorkbookCacheBudget() {
+  const budget = resolveCacheBudget(XLSX_WORKBOOK_CACHE_BUDGETS)
+  return {
+    maxWorkbooks: budget.maxEntries,
+    maxCacheBytes: budget.maxBytes,
+    maxSingleWorkbookBytes: budget.maxEntryBytes ?? budget.maxBytes,
+  }
+}
 
 interface CachedWorkbookEntry {
   size: number
@@ -13,6 +35,7 @@ interface CachedWorkbookEntry {
   sheets: Sheet[]
   fingerprint?: string
   estimatedBytes: number
+  lastAccessedAt: number
 }
 
 export interface CachedWorkbookHit {
@@ -35,13 +58,92 @@ export function normalizeWorkbookCacheKey(filePath: string): string {
   return isWindowsPlatform() ? normalized.toLowerCase() : normalized
 }
 
+function utf16StringBytes(value: unknown): number {
+  return typeof value === 'string' ? value.length * 2 : 0
+}
+
+function countRecordEntries(value: unknown): number {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 0
+  return Object.keys(value).length
+}
+
+function estimateCellBytes(cell: Cell | null | undefined): number {
+  if (!cell) return 0
+  let bytes = ESTIMATED_BYTES_PER_CELL
+  bytes += utf16StringBytes(cell.v)
+  bytes += utf16StringBytes(cell.m)
+  bytes += utf16StringBytes(cell.f)
+
+  const ct = cell.ct as { fa?: unknown; s?: unknown } | undefined
+  if (ct) {
+    bytes += utf16StringBytes(ct.fa)
+    if (Array.isArray(ct.s)) {
+      for (const run of ct.s) {
+        if (!run || typeof run !== 'object') continue
+        const r = run as { v?: unknown; ff?: unknown; fc?: unknown }
+        bytes += ESTIMATED_RICH_TEXT_RUN_BASE_BYTES
+        bytes += utf16StringBytes(r.v)
+        bytes += utf16StringBytes(r.ff)
+        bytes += utf16StringBytes(r.fc)
+      }
+    }
+  }
+
+  const ps = cell.ps as { value?: unknown } | undefined
+  if (ps) {
+    bytes += ESTIMATED_COMMENT_BASE_BYTES + utf16StringBytes(ps.value)
+  }
+
+  return bytes
+}
+
 export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
   let bytes = 0
   for (const sheet of sheets) {
     bytes += ESTIMATED_SHEET_BASE_BYTES
-    bytes += (sheet.celldata?.length ?? 0) * ESTIMATED_BYTES_PER_CELL
+    bytes += utf16StringBytes(sheet.name)
+
+    let countedDenseCells = 0
+    if (Array.isArray(sheet.data) && sheet.data.length > 0) {
+      for (const row of sheet.data) {
+        if (!Array.isArray(row)) continue
+        bytes += ESTIMATED_ROW_BASE_BYTES + row.length * ESTIMATED_POINTER_BYTES
+        for (let c = 0; c < row.length; c += 1) {
+          const cell = row[c]
+          if (cell != null) {
+            countedDenseCells += 1
+            bytes += estimateCellBytes(cell)
+          }
+        }
+      }
+    }
+
+    if (countedDenseCells === 0 && Array.isArray(sheet.celldata)) {
+      for (const entry of sheet.celldata) {
+        bytes += entry?.v ? estimateCellBytes(entry.v) : ESTIMATED_BYTES_PER_CELL
+      }
+    }
+
     if (Array.isArray(sheet.config?.borderInfo)) {
-      bytes += sheet.config.borderInfo.length * 160
+      bytes += sheet.config.borderInfo.length * ESTIMATED_BYTES_PER_BORDER
+    }
+    bytes += countRecordEntries(sheet.config?.merge) * ESTIMATED_BYTES_PER_MERGE
+    bytes += countRecordEntries(sheet.dataVerification) * ESTIMATED_BYTES_PER_DATA_VERIFICATION
+    if (sheet.hyperlink && typeof sheet.hyperlink === 'object') {
+      for (const [key, link] of Object.entries(sheet.hyperlink)) {
+        bytes += key.length * 2 + 64
+        if (link && typeof link === 'object') {
+          const l = link as { linkAddress?: unknown; linkTooltip?: unknown }
+          bytes += utf16StringBytes(l.linkAddress) + utf16StringBytes(l.linkTooltip)
+        }
+      }
+    }
+    if (Array.isArray(sheet.luckysheet_conditionformat_save)) {
+      bytes += sheet.luckysheet_conditionformat_save.length * ESTIMATED_BYTES_PER_CONDITION_FORMAT
+    }
+    bytes += countRecordEntries(sheet.filter) * ESTIMATED_BYTES_PER_FILTER
+    if (Array.isArray(sheet.calcChain)) {
+      bytes += sheet.calcChain.length * ESTIMATED_BYTES_PER_CALC_CHAIN
     }
     if (Array.isArray(sheet.images)) {
       for (const image of sheet.images) {
@@ -61,10 +163,11 @@ function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
 }
 
 function evictOldestIfNeeded(incomingBytes: number): void {
+  const { maxWorkbooks, maxCacheBytes } = currentWorkbookCacheBudget()
   while (
     workbookCache.size > 0
-    && (workbookCache.size >= MAX_CACHED_WORKBOOKS
-      || totalCachedBytes + incomingBytes > MAX_CACHE_BYTES)
+    && (workbookCache.size >= maxWorkbooks
+      || totalCachedBytes + incomingBytes > maxCacheBytes)
   ) {
     const oldestKey = workbookCache.keys().next().value
     if (oldestKey === undefined) break
@@ -97,7 +200,8 @@ export function getCachedWorkbookEntry(
     totalCachedBytes = Math.max(0, totalCachedBytes - entry.estimatedBytes)
     return null
   }
-  // Refresh LRU recency.
+  // Refresh LRU recency and idle timestamp.
+  entry.lastAccessedAt = Date.now()
   workbookCache.delete(key)
   workbookCache.set(key, entry)
   return {
@@ -125,7 +229,11 @@ export function setCachedWorkbookSheets(
 ): void {
   if (!stat || stat.modifiedAt == null || sheets.length === 0) return
   const estimatedBytes = estimateWorkbookSheetsBytes(sheets)
-  if (estimatedBytes > MAX_SINGLE_WORKBOOK_BYTES) return
+  const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
+  if (estimatedBytes > maxSingleWorkbookBytes || estimatedBytes > maxCacheBytes) {
+    invalidateCachedWorkbookSheets(filePath)
+    return
+  }
 
   const key = normalizeWorkbookCacheKey(filePath)
   const previous = workbookCache.get(key)
@@ -141,6 +249,7 @@ export function setCachedWorkbookSheets(
     sheets: cloneSheetsSnapshot(sheets),
     fingerprint,
     estimatedBytes,
+    lastAccessedAt: Date.now(),
   })
   totalCachedBytes += estimatedBytes
 }
@@ -153,10 +262,36 @@ export function invalidateCachedWorkbookSheets(filePath: string): void {
   totalCachedBytes = Math.max(0, totalCachedBytes - existing.estimatedBytes)
 }
 
+export function evictIdleWorkbookSheetsCache(maxAgeMs: number, now: number = Date.now()): number {
+  let evicted = 0
+  for (const [key, entry] of [...workbookCache.entries()]) {
+    if (now - entry.lastAccessedAt >= maxAgeMs) {
+      workbookCache.delete(key)
+      totalCachedBytes = Math.max(0, totalCachedBytes - entry.estimatedBytes)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
 export function clearWorkbookSheetsCache(): void {
   workbookCache.clear()
   totalCachedBytes = 0
 }
+
+onPreparedFileCacheInvalidate((filePath) => {
+  if (filePath) {
+    invalidateCachedWorkbookSheets(filePath)
+    return
+  }
+  clearWorkbookSheetsCache()
+})
+
+registerCacheEvictionParticipant({
+  id: 'xlsxWorkbookCache',
+  evictIdle: evictIdleWorkbookSheetsCache,
+  clear: clearWorkbookSheetsCache,
+})
 
 export function getWorkbookSheetsCacheStats(): { entries: number; estimatedBytes: number } {
   return { entries: workbookCache.size, estimatedBytes: totalCachedBytes }
