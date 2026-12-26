@@ -6,6 +6,7 @@ const PORTABLE_LOW_WATERMARK_DEN: usize = 100;
 const MAX_BATCH_EDITS: usize = 64;
 const MAX_SET_CELLS: usize = 500;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_provider_messages(
     runtime: &AgentRuntime,
     files: &FileServices,
@@ -14,6 +15,7 @@ pub(super) async fn build_provider_messages(
     messages: Vec<ChatMessage>,
     conversation_id: &str,
     delegation_protocol: Option<&str>,
+    cancellation: &CancellationToken,
 ) -> AppResult<Vec<ProviderMessage>> {
     // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
     // very beginning of every turn (before any optional delegation roster or
@@ -27,8 +29,18 @@ pub(super) async fn build_provider_messages(
     }
     let mut attachment_budget = MAX_ATTACHMENT_CONTEXT_CHARS;
     for message in messages {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
         let context = runtime
-            .attachment_context(owner, conversation_id, &message, files, attachment_budget)
+            .attachment_context(
+                owner,
+                conversation_id,
+                &message,
+                files,
+                attachment_budget,
+                cancellation,
+            )
             .await?;
         attachment_budget = attachment_budget.saturating_sub(context.chars().count());
         let content = if context.is_empty() {

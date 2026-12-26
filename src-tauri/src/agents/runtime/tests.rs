@@ -601,3 +601,84 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+    let owner = "main";
+
+    let mut attachments = Vec::new();
+    for idx in 1..=3 {
+        let name = format!("doc-{idx}.txt");
+        let path = temp.path().join(&name);
+        std::fs::write(&path, format!("attachment body {idx}")).unwrap();
+        let granted = files
+            .access
+            .grant_existing(
+                owner,
+                &path,
+                false,
+                crate::files::access::GrantSource::Attachment,
+            )
+            .unwrap();
+        attachments.push(super::super::models::AgentAttachment {
+            path: granted.path,
+            grant_id: granted.grant_id,
+            name,
+            source: super::super::models::AttachmentSource::Picker,
+        });
+    }
+
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let channel = Channel::new(move |body| {
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, cancellation) = runtime
+        .begin_run("run-pre-cancelled", owner, channel)
+        .unwrap();
+    cancellation.cancel();
+
+    let agent = test_agent("agent-1", "Writer");
+    let message = ChatMessage {
+        role: ChatRole::User,
+        content: "summarize attachments".to_owned(),
+        attachments: Some(attachments),
+    };
+
+    let error = agent_turn::prepare_agent_turn(
+        &runtime,
+        &files,
+        owner,
+        &run_id,
+        &cancellation,
+        &agent,
+        vec![message],
+        "conv-pre-cancelled-turn",
+        true,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code, codes::CANCELLED);
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    assert!(
+        frames.is_empty(),
+        "pre-cancelled turn must not emit agent-start or any other event, got: {frames:?}"
+    );
+    assert!(
+        runtime
+            .attachment_cache
+            .lock()
+            .get("conv-pre-cancelled-turn")
+            .is_none(),
+        "pre-cancelled turn must not extract or cache attachments"
+    );
+}
