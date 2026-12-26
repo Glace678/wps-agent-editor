@@ -1,0 +1,206 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..d55a1a3 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -77238,7 +77238,6 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+   e.stopPropagation();
+ }
+ 
+-var mouseWheelUniqueTimeout;
+ var scrollLockTimeout;
+ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+   var _cache$searchDialog;
+@@ -77246,43 +77245,48 @@ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+   if (ctx.filterContextMenu != null) return;
+   var scrollLeft = scrollbarX.scrollLeft;
+   var scrollTop = scrollbarY.scrollTop;
+-  var visibledatacolumn_c = ctx.visibledatacolumn;
+   var visibledatarow_c = ctx.visibledatarow;
+-  clearTimeout(mouseWheelUniqueTimeout);
+   clearTimeout(scrollLockTimeout);
+-  if (cache.visibleColumnsUnique != null) {
+-    visibledatacolumn_c = cache.visibleColumnsUnique;
+-  } else {
+-    visibledatacolumn_c = _.uniq(visibledatacolumn_c);
+-    cache.visibleColumnsUnique = visibledatacolumn_c;
+-  }
+-  if (cache.visibleRowsUnique != null) {
+-    visibledatarow_c = cache.visibleRowsUnique;
+-  } else {
+-    visibledatarow_c = _.uniq(visibledatarow_c);
+-    cache.visibleRowsUnique = visibledatarow_c;
+-  }
+-  var row_st = _.sortedIndex(visibledatarow_c, scrollTop) + 1;
+-  var rowscroll = 0;
+-  var scrollNum = 1;
+   if (e.deltaY !== 0 && !cache.verticalScrollLock) {
+     cache.horizontalScrollLock = true;
+-    var row_ed;
+-    var step = Math.round(scrollNum / ctx.zoomRatio);
+-    step = step < 1 ? 1 : step;
+-    if (e.deltaY > 0) {
+-      row_ed = row_st + step;
+-      if (row_ed >= visibledatarow_c.length) {
+-        row_ed = visibledatarow_c.length - 1;
+-      }
+-    } else {
+-      row_ed = row_st - step;
+-      if (row_ed < 0) {
+-        row_ed = 0;
++    if (visibledatarow_c && visibledatarow_c.length > 0) {
++      var absDeltaY = Math.abs(e.deltaY);
++      var rawRows;
++      if (e.deltaMode === 1) {
++        rawRows = Math.round(absDeltaY);
++      } else if (e.deltaMode === 2) {
++        rawRows = Math.max(10, Math.round(absDeltaY * 15));
++      } else {
++        rawRows = Math.round(absDeltaY / 33);
++      }
++      var zoomRatio = ctx.zoomRatio || 1;
++      var step = Math.max(3, Math.round(Math.max(3, rawRows) / zoomRatio));
++      var startIdx = scrollTop <= 0 ? 0 : _.sortedIndex(visibledatarow_c, scrollTop);
++      var rowscroll = scrollTop;
++      var moved = 0;
++      if (e.deltaY > 0) {
++        var targetIdx = startIdx;
++        while (targetIdx < visibledatarow_c.length && moved < step) {
++          var nextPos = visibledatarow_c[targetIdx];
++          if (nextPos > rowscroll) {
++            rowscroll = nextPos;
++            moved += 1;
++          }
++          targetIdx += 1;
++        }
++      } else {
++        var upIdx = Math.min(startIdx, visibledatarow_c.length - 1);
++        while (upIdx >= 0 && moved < step) {
++          var prevRowPos = upIdx === 0 ? 0 : visibledatarow_c[upIdx - 1];
++          if (prevRowPos < rowscroll) {
++            rowscroll = prevRowPos;
++            moved += 1;
++          }
++          upIdx -= 1;
++        }
+       }
++      scrollbarY.scrollTop = rowscroll;
+     }
+-    rowscroll = row_ed === 0 ? 0 : visibledatarow_c[row_ed - 1];
+-    scrollbarY.scrollTop = rowscroll;
+   } else if (e.deltaX !== 0 && !cache.horizontalScrollLock) {
+     cache.verticalScrollLock = true;
+     if (e.deltaX > 0) {
+@@ -77292,10 +77296,6 @@ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+     }
+     scrollbarX.scrollLeft = scrollLeft;
+   }
+-  mouseWheelUniqueTimeout = setTimeout(function () {
+-    delete cache.visibleColumnsUnique;
+-    delete cache.visibleRowsUnique;
+-  }, 500);
+   scrollLockTimeout = setTimeout(function () {
+     delete cache.verticalScrollLock;
+     delete cache.horizontalScrollLock;
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..4b7e528 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -77248,7 +77248,6 @@ function handleGlobalKeyDown(ctx, cellInput, fxInput, e, cache, handleUndo, hand
+   e.stopPropagation();
+ }
+ 
+-var mouseWheelUniqueTimeout;
+ var scrollLockTimeout;
+ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+   var _cache$searchDialog;
+@@ -77256,43 +77255,48 @@ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+   if (ctx.filterContextMenu != null) return;
+   var scrollLeft = scrollbarX.scrollLeft;
+   var scrollTop = scrollbarY.scrollTop;
+-  var visibledatacolumn_c = ctx.visibledatacolumn;
+   var visibledatarow_c = ctx.visibledatarow;
+-  clearTimeout(mouseWheelUniqueTimeout);
+   clearTimeout(scrollLockTimeout);
+-  if (cache.visibleColumnsUnique != null) {
+-    visibledatacolumn_c = cache.visibleColumnsUnique;
+-  } else {
+-    visibledatacolumn_c = ___default['default'].uniq(visibledatacolumn_c);
+-    cache.visibleColumnsUnique = visibledatacolumn_c;
+-  }
+-  if (cache.visibleRowsUnique != null) {
+-    visibledatarow_c = cache.visibleRowsUnique;
+-  } else {
+-    visibledatarow_c = ___default['default'].uniq(visibledatarow_c);
+-    cache.visibleRowsUnique = visibledatarow_c;
+-  }
+-  var row_st = ___default['default'].sortedIndex(visibledatarow_c, scrollTop) + 1;
+-  var rowscroll = 0;
+-  var scrollNum = 1;
+   if (e.deltaY !== 0 && !cache.verticalScrollLock) {
+     cache.horizontalScrollLock = true;
+-    var row_ed;
+-    var step = Math.round(scrollNum / ctx.zoomRatio);
+-    step = step < 1 ? 1 : step;
+-    if (e.deltaY > 0) {
+-      row_ed = row_st + step;
+-      if (row_ed >= visibledatarow_c.length) {
+-        row_ed = visibledatarow_c.length - 1;
+-      }
+-    } else {
+-      row_ed = row_st - step;
+-      if (row_ed < 0) {
+-        row_ed = 0;
++    if (visibledatarow_c && visibledatarow_c.length > 0) {
++      var absDeltaY = Math.abs(e.deltaY);
++      var rawRows;
++      if (e.deltaMode === 1) {
++        rawRows = Math.round(absDeltaY);
++      } else if (e.deltaMode === 2) {
++        rawRows = Math.max(10, Math.round(absDeltaY * 15));
++      } else {
++        rawRows = Math.round(absDeltaY / 33);
++      }
++      var zoomRatio = ctx.zoomRatio || 1;
++      var step = Math.max(3, Math.round(Math.max(3, rawRows) / zoomRatio));
++      var startIdx = scrollTop <= 0 ? 0 : ___default['default'].sortedIndex(visibledatarow_c, scrollTop);
++      var rowscroll = scrollTop;
++      var moved = 0;
++      if (e.deltaY > 0) {
++        var targetIdx = startIdx;
++        while (targetIdx < visibledatarow_c.length && moved < step) {
++          var nextPos = visibledatarow_c[targetIdx];
++          if (nextPos > rowscroll) {
++            rowscroll = nextPos;
++            moved += 1;
++          }
++          targetIdx += 1;
++        }
++      } else {
++        var upIdx = Math.min(startIdx, visibledatarow_c.length - 1);
++        while (upIdx >= 0 && moved < step) {
++          var prevRowPos = upIdx === 0 ? 0 : visibledatarow_c[upIdx - 1];
++          if (prevRowPos < rowscroll) {
++            rowscroll = prevRowPos;
++            moved += 1;
++          }
++          upIdx -= 1;
++        }
+       }
++      scrollbarY.scrollTop = rowscroll;
+     }
+-    rowscroll = row_ed === 0 ? 0 : visibledatarow_c[row_ed - 1];
+-    scrollbarY.scrollTop = rowscroll;
+   } else if (e.deltaX !== 0 && !cache.horizontalScrollLock) {
+     cache.verticalScrollLock = true;
+     if (e.deltaX > 0) {
+@@ -77302,10 +77306,6 @@ function handleGlobalWheel(ctx, e, cache, scrollbarX, scrollbarY) {
+     }
+     scrollbarX.scrollLeft = scrollLeft;
+   }
+-  mouseWheelUniqueTimeout = setTimeout(function () {
+-    delete cache.visibleColumnsUnique;
+-    delete cache.visibleRowsUnique;
+-  }, 500);
+   scrollLockTimeout = setTimeout(function () {
+     delete cache.verticalScrollLock;
+     delete cache.horizontalScrollLock;

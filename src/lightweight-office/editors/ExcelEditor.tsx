@@ -100,7 +100,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const onReadyRef = useRef(onReady)
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
-  const [watchInitialEdits, setWatchInitialEdits] = useState(true)
+  const watchInitialEditsRef = useRef(true)
   const [error, setError] = useState(false)
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
@@ -194,7 +194,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   useEffect(() => {
     let cancelled = false
     setSheets(null)
-    setWatchInitialEdits(true)
+    watchInitialEditsRef.current = true
     setError(false)
     workbookRef.current = null
     readyRef.current = false
@@ -450,7 +450,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }, [scheduleDirtyCheck])
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
-    if (!suppressDirtyRef.current || dirtyReportedRef.current) return
+    if (!watchInitialEditsRef.current || !suppressDirtyRef.current || dirtyReportedRef.current) return
     // Fortune uses noHistory for workbook hydration. Regular keyboard/paste/
     // toolbar transactions report real content patches, not selection alone.
     if (!operations.some(({ id, path, op }) =>
@@ -497,7 +497,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       // dirty flag stays set until a successful save of the current snapshot.
       if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
       suppressDirtyRef.current = false
-      setWatchInitialEdits(false)
+      watchInitialEditsRef.current = false
     }, 500)
     onReadyRef.current()
   }, [cancelBaselineSettle, filePath])
@@ -613,7 +613,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         ref={handleWorkbookRef}
         data={workbookData}
         onChange={handleChange}
-        onOp={watchInitialEdits ? handleInitialOperations : undefined}
+        onOp={handleInitialOperations}
         lang={workbookLanguage}
         defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
       />
