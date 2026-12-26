@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { memo, useEffect, useMemo, useRef } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -44,18 +44,28 @@ interface CollaborationChatProps {
   onClose: () => void
 }
 
-function AgentAvatar({
+function sameAgentIdentity(left: AgentIdentity, right: AgentIdentity): boolean {
+  return left === right || (
+    left.agentId === right.agentId
+    && left.agentName === right.agentName
+    && left.providerId === right.providerId
+    && left.model === right.model
+    && left.color === right.color
+  )
+}
+
+const AgentAvatar = memo(function AgentAvatar({
   identity,
-  providers,
+  providersById,
   size = 'h-8 w-8',
 }: {
   identity: AgentIdentity
-  providers: ProviderDefinition[]
+  providersById: ReadonlyMap<string, ProviderDefinition>
   size?: string
 }) {
   // Custom providers carry `custom-<uuid>` ids: brand aliases (e.g. 豆包)
   // match against the provider's configured display name.
-  const providerName = providers.find((item) => item.id === identity.providerId)?.name
+  const providerName = (identity.providerId ? providersById.get(identity.providerId)?.name : undefined)
     ?? identity.agentName
   return (
     <ProviderLogo
@@ -65,9 +75,13 @@ function AgentAvatar({
       decorative
     />
   )
-}
+}, (prev, next) => (
+  prev.size === next.size
+  && prev.providersById === next.providersById
+  && sameAgentIdentity(prev.identity, next.identity)
+))
 
-function SpeakerHeader({
+const SpeakerHeader = memo(function SpeakerHeader({
   identity,
   providers,
 }: {
@@ -90,7 +104,165 @@ function SpeakerHeader({
       )}
     </div>
   )
-}
+}, (prev, next) => (
+  prev.providers === next.providers
+  && sameAgentIdentity(prev.identity, next.identity)
+))
+
+const TaskTranscriptRow = memo(function TaskTranscriptRow({ text }: { text: string }) {
+  return (
+    <div className="flex justify-end" data-testid="collaboration-task">
+      <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-xs bg-primary px-3 py-2 text-xs leading-relaxed text-primary-foreground shadow-xs">
+        {text}
+      </div>
+    </div>
+  )
+})
+
+const SystemTranscriptRow = memo(function SystemTranscriptRow({
+  tone,
+  text,
+}: {
+  tone: SystemTranscriptItem['tone']
+  text: string
+}) {
+  return (
+    <div className="flex justify-center">
+      <span
+        className={cn(
+          'inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-center text-[10px] leading-relaxed',
+          tone === 'success' && 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+          tone === 'warning' && 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
+          tone === 'error' && 'bg-destructive/10 text-destructive',
+          tone === 'info' && 'bg-muted text-muted-foreground',
+        )}
+      >
+        {tone === 'success' && <CheckCircle2 className="h-2.5 w-2.5 shrink-0" />}
+        {tone === 'warning' && <AlertTriangle className="h-2.5 w-2.5 shrink-0" />}
+        {tone === 'error' && <CircleAlert className="h-2.5 w-2.5 shrink-0" />}
+        <span className="break-words">{text}</span>
+      </span>
+    </div>
+  )
+})
+
+const DelegationTranscriptRow = memo(function DelegationTranscriptRow({
+  from,
+  to,
+  text,
+  delegationTag,
+  providersById,
+}: {
+  from: AgentIdentity
+  to: AgentIdentity
+  text: string
+  delegationTag: string
+  providersById: ReadonlyMap<string, ProviderDefinition>
+}) {
+  return (
+    <div className="flex items-start gap-2" data-testid="collaboration-delegation">
+      <span className="w-8 shrink-0" />
+      <div className="min-w-0 flex-1 rounded-xl border border-blue-500/25 bg-blue-500/5 px-2.5 py-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[10px]">
+          <AgentAvatar identity={from} providersById={providersById} size="h-4 w-4 rounded" />
+          <span className="max-w-[6rem] truncate font-medium text-foreground">
+            {from.agentName || from.agentId}
+          </span>
+          <ArrowRight className="h-3 w-3 shrink-0 text-blue-500" />
+          <AgentAvatar identity={to} providersById={providersById} size="h-4 w-4 rounded" />
+          <span className="max-w-[6rem] truncate font-medium text-foreground">
+            {to.agentName || to.agentId}
+          </span>
+          <span className="ml-auto shrink-0 rounded-full bg-blue-500/10 px-1.5 py-0.5 font-medium text-blue-600 dark:text-blue-400">
+            {delegationTag}
+          </span>
+        </div>
+        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-foreground/90">
+          {text}
+        </p>
+      </div>
+    </div>
+  )
+}, (prev, next) => (
+  prev.text === next.text
+  && prev.delegationTag === next.delegationTag
+  && prev.providersById === next.providersById
+  && sameAgentIdentity(prev.from, next.from)
+  && sameAgentIdentity(prev.to, next.to)
+))
+
+const TypingTranscriptRow = memo(function TypingTranscriptRow({
+  agent,
+  clusterHead,
+  providers,
+  providersById,
+}: {
+  agent: AgentIdentity
+  clusterHead: boolean
+  providers: ProviderDefinition[]
+  providersById: ReadonlyMap<string, ProviderDefinition>
+}) {
+  return (
+    <div className="flex items-start gap-2" data-testid="collaboration-typing">
+      {clusterHead
+        ? <AgentAvatar identity={agent} providersById={providersById} />
+        : <span className="w-8 shrink-0" />}
+      <div className="min-w-0">
+        {clusterHead && <SpeakerHeader identity={agent} providers={providers} />}
+        <div className="inline-flex items-center rounded-2xl rounded-tl-xs border border-border/80 bg-card px-3 py-2 text-xs shadow-xs">
+          <span className="inline-flex items-center text-muted-foreground">
+            <AnimatedEllipsis />
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+}, (prev, next) => (
+  prev.clusterHead === next.clusterHead
+  && prev.providers === next.providers
+  && prev.providersById === next.providersById
+  && sameAgentIdentity(prev.agent, next.agent)
+))
+
+const SpeechTranscriptRow = memo(function SpeechTranscriptRow({
+  agent,
+  text,
+  streaming,
+  clusterHead,
+  providers,
+  providersById,
+}: {
+  agent: AgentIdentity
+  text: string
+  streaming: boolean
+  clusterHead: boolean
+  providers: ProviderDefinition[]
+  providersById: ReadonlyMap<string, ProviderDefinition>
+}) {
+  return (
+    <div className="flex items-start gap-2" data-testid="collaboration-speech">
+      {clusterHead
+        ? <AgentAvatar identity={agent} providersById={providersById} />
+        : <span className="w-8 shrink-0" />}
+      <div className="min-w-0 max-w-[calc(100%-2.5rem)]">
+        {clusterHead && <SpeakerHeader identity={agent} providers={providers} />}
+        <div className="inline-block rounded-2xl rounded-tl-xs border border-border/80 bg-card px-3 py-2 text-xs leading-relaxed text-card-foreground shadow-xs">
+          <p className="whitespace-pre-wrap break-words">{text}</p>
+          {streaming && (
+            <AnimatedEllipsis className="text-muted-foreground" />
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}, (prev, next) => (
+  prev.text === next.text
+  && prev.streaming === next.streaming
+  && prev.clusterHead === next.clusterHead
+  && prev.providers === next.providers
+  && prev.providersById === next.providersById
+  && sameAgentIdentity(prev.agent, next.agent)
+))
 
 export function CollaborationChat({
   events,
@@ -104,6 +276,12 @@ export function CollaborationChat({
 }: CollaborationChatProps) {
   const { t } = useTranslation()
   const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollRafRef = useRef<number | null>(null)
+
+  const providersById = useMemo(
+    () => new Map(providers.map((provider) => [provider.id, provider])),
+    [providers],
+  )
 
   const items = useMemo(
     () => buildCollaborationTranscript(events, agents, mode),
@@ -130,8 +308,23 @@ export function CollaborationChat({
   ].filter(Boolean).join('\n')
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: 'end' })
+    if (typeof requestAnimationFrame !== 'function') {
+      bottomRef.current?.scrollIntoView({ block: 'end' })
+      return
+    }
+    if (scrollRafRef.current !== null) return
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null
+      bottomRef.current?.scrollIntoView({ block: 'end' })
+    })
   }, [items, isRunning])
+
+  useEffect(() => () => {
+    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = null
+    }
+  }, [])
 
   const systemText = (item: SystemTranscriptItem): string => {
     const p = item.params
@@ -249,98 +442,55 @@ export function CollaborationChat({
           <div className="space-y-3 px-3 py-3">
             {items.map((item) => {
               if (item.kind === 'task') {
-                return (
-                  <div key={item.key} className="flex justify-end" data-testid="collaboration-task">
-                    <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-xs bg-primary px-3 py-2 text-xs leading-relaxed text-primary-foreground shadow-xs">
-                      {item.text}
-                    </div>
-                  </div>
-                )
+                return <TaskTranscriptRow key={item.key} text={item.text} />
               }
 
               if (item.kind === 'system') {
-                const tone = item.tone
                 return (
-                  <div key={item.key} className="flex justify-center">
-                    <span
-                      className={cn(
-                        'inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-center text-[10px] leading-relaxed',
-                        tone === 'success' && 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-                        tone === 'warning' && 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
-                        tone === 'error' && 'bg-destructive/10 text-destructive',
-                        tone === 'info' && 'bg-muted text-muted-foreground',
-                      )}
-                    >
-                      {tone === 'success' && <CheckCircle2 className="h-2.5 w-2.5 shrink-0" />}
-                      {tone === 'warning' && <AlertTriangle className="h-2.5 w-2.5 shrink-0" />}
-                      {tone === 'error' && <CircleAlert className="h-2.5 w-2.5 shrink-0" />}
-                      <span className="break-words">{systemText(item)}</span>
-                    </span>
-                  </div>
+                  <SystemTranscriptRow
+                    key={item.key}
+                    tone={item.tone}
+                    text={systemText(item)}
+                  />
                 )
               }
 
               if (item.kind === 'delegation') {
                 return (
-                  <div key={item.key} className="flex items-start gap-2" data-testid="collaboration-delegation">
-                    <span className="w-8 shrink-0" />
-                    <div className="min-w-0 flex-1 rounded-xl border border-blue-500/25 bg-blue-500/5 px-2.5 py-2">
-                      <div className="flex min-w-0 items-center gap-1.5 text-[10px]">
-                        <AgentAvatar identity={item.from} providers={providers} size="h-4 w-4 rounded" />
-                        <span className="max-w-[6rem] truncate font-medium text-foreground">
-                          {item.from.agentName || item.from.agentId}
-                        </span>
-                        <ArrowRight className="h-3 w-3 shrink-0 text-blue-500" />
-                        <AgentAvatar identity={item.to} providers={providers} size="h-4 w-4 rounded" />
-                        <span className="max-w-[6rem] truncate font-medium text-foreground">
-                          {item.to.agentName || item.to.agentId}
-                        </span>
-                        <span className="ml-auto shrink-0 rounded-full bg-blue-500/10 px-1.5 py-0.5 font-medium text-blue-600 dark:text-blue-400">
-                          {t('agentUi.delegationTag')}
-                        </span>
-                      </div>
-                      <p className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-foreground/90">
-                        {item.text}
-                      </p>
-                    </div>
-                  </div>
+                  <DelegationTranscriptRow
+                    key={item.key}
+                    from={item.from}
+                    to={item.to}
+                    text={item.text}
+                    delegationTag={t('agentUi.delegationTag')}
+                    providersById={providersById}
+                  />
                 )
               }
 
               if (item.kind === 'typing') {
                 return (
-                  <div key={item.key} className="flex items-start gap-2" data-testid="collaboration-typing">
-                    {item.clusterHead
-                      ? <AgentAvatar identity={item.agent} providers={providers} />
-                      : <span className="w-8 shrink-0" />}
-                    <div className="min-w-0">
-                      {item.clusterHead && <SpeakerHeader identity={item.agent} providers={providers} />}
-                      <div className="inline-flex items-center rounded-2xl rounded-tl-xs border border-border/80 bg-card px-3 py-2 text-xs shadow-xs">
-                        <span className="inline-flex items-center text-muted-foreground">
-                          <AnimatedEllipsis />
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                  <TypingTranscriptRow
+                    key={item.key}
+                    agent={item.agent}
+                    clusterHead={item.clusterHead}
+                    providers={providers}
+                    providersById={providersById}
+                  />
                 )
               }
 
               // speech
               return (
-                <div key={item.key} className="flex items-start gap-2" data-testid="collaboration-speech">
-                  {item.clusterHead
-                    ? <AgentAvatar identity={item.agent} providers={providers} />
-                    : <span className="w-8 shrink-0" />}
-                  <div className="min-w-0 max-w-[calc(100%-2.5rem)]">
-                    {item.clusterHead && <SpeakerHeader identity={item.agent} providers={providers} />}
-                    <div className="inline-block rounded-2xl rounded-tl-xs border border-border/80 bg-card px-3 py-2 text-xs leading-relaxed text-card-foreground shadow-xs">
-                      <p className="whitespace-pre-wrap break-words">{item.text}</p>
-                      {item.streaming && (
-                        <AnimatedEllipsis className="text-muted-foreground" />
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <SpeechTranscriptRow
+                  key={item.key}
+                  agent={item.agent}
+                  text={item.text}
+                  streaming={item.streaming}
+                  clusterHead={item.clusterHead}
+                  providers={providers}
+                  providersById={providersById}
+                />
               )
             })}
             <div ref={bottomRef} />

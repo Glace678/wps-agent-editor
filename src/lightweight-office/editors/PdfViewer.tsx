@@ -24,6 +24,7 @@ import { PdfAnnotationText } from './PdfAnnotationText'
 import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave } from './use-pdf-save'
+import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
@@ -51,6 +52,46 @@ export interface RenderedPage {
   rotation: PdfRotation
   /** devicePixelRatio the bitmap was rasterized at (F14). */
   deviceScale: number
+  /** Rasterized bitmap dimensions in pixels (used for RGBA byte budgeting). */
+  width?: number
+  height?: number
+  /** Decoded RGBA memory footprint in bytes (width * height * 4). */
+  decodedBytes?: number
+}
+
+/**
+ * Compute the set of page indices allowed to mount live `<img>` elements:
+ * active viewport pages plus a bounded 1-page to 2-page overscan band.
+ */
+export function computeMountedPdfPages(
+  visiblePages: readonly number[],
+  renderTargets: readonly number[],
+  totalPages: number,
+  overscan = 2,
+): Set<number> {
+  const mounted = new Set<number>()
+  if (totalPages <= 0) return mounted
+  if (visiblePages.length > 0) {
+    let minPage = totalPages - 1
+    let maxPage = 0
+    for (const index of visiblePages) {
+      if (index >= 0 && index < totalPages) {
+        mounted.add(index)
+        if (index < minPage) minPage = index
+        if (index > maxPage) maxPage = index
+      }
+    }
+    if (mounted.size > 0) {
+      const start = Math.max(0, minPage - overscan)
+      const end = Math.min(totalPages - 1, maxPage + overscan)
+      for (let index = start; index <= end; index += 1) mounted.add(index)
+      return mounted
+    }
+  }
+  for (const index of renderTargets) {
+    if (index >= 0 && index < totalPages) mounted.add(index)
+  }
+  return mounted
 }
 
 export interface DragState {
@@ -189,8 +230,9 @@ export function PdfViewer({
   // (de-duped across effect re-runs) and per-page request sequences (stale
   // responses dropped).
   const renderTargetsRef = useRef<Set<number>>(new Set())
+  const latestRenderTargetsRef = useRef<number[]>([])
   const inFlightRendersRef = useRef<
-    Map<number, { width: number; rotation: PdfRotation; sequence: number }>
+    Map<number, { width: number; rotation: PdfRotation; sequence: number; priority?: 'high' | 'low' }>
   >(new Map())
   const renderSequenceRef = useRef<Map<number, number>>(new Map())
   // Previous render inputs, used to tell a real config change (which must
@@ -303,12 +345,10 @@ export function PdfViewer({
   useEffect(() => registerDocumentDirtyProbe(filePath, hasLocalEdits), [filePath, hasLocalEdits])
 
   pagesRef.current = pages
-  annotationsRef.current = annotations
   currentPageRef.current = currentPage
   rotationRef.current = rotation
   editModeRef.current = editMode
   currentToolRef.current = currentTool
-  selectedAnnotIdRef.current = selectedAnnotId
 
   const eligibleFontFaces = useMemo(
     () => [...PDF_BASE_FONTS, ...systemFontFaces.filter(isPdfEmbeddableFont)],
@@ -659,6 +699,16 @@ export function PdfViewer({
     forcedRerenderRef, renderSequenceRef, renderDispatchTick
   })
 
+  latestRenderTargetsRef.current = renderTargets
+
+  // Virtualize off-screen page `<img>` DOM nodes while keeping Stamp preview
+  // Blob URLs intact in previewUrlsRef so scrolling back or dragging always
+  // renders crisp Stamp previews without requiring a worker re-fetch.
+  const mountedPages = useMemo(
+    () => computeMountedPdfPages(visiblePages, renderTargets, pages.length),
+    [pages.length, renderTargets, visiblePages],
+  )
+
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
     const client = clientRef.current
@@ -668,6 +718,7 @@ export function PdfViewer({
     const targets = new Set(renderTargets)
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
     const cached = textLayersRef.current
+    const requestedPages = new Set<number>()
     let changed = false
     // Touch active targets as MRU and evict only beyond the 20-page LRU budget.
     for (const pageIndex of renderTargets) {
@@ -687,6 +738,7 @@ export function PdfViewer({
     }
     const requestLayer = (pageIndex: number, priority: 'high' | 'low') => {
       if (cached.has(pageIndex)) return
+      requestedPages.add(pageIndex)
       void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
           if (cancelled || clientRef.current !== client) return
@@ -701,6 +753,7 @@ export function PdfViewer({
           setTextLayerVersion((value) => value + 1)
         })
         .catch((cause) => {
+          if (cause instanceof MuPdfClientError && cause.code === 'text-layer-cancelled') return
           if (!cancelled && clientRef.current === client) {
             console.error('[PdfViewer] text layer failed:', pageIndex + 1, cause)
           }
@@ -723,6 +776,13 @@ export function PdfViewer({
     return () => {
       cancelled = true
       if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+      if (requestedPages.size > 0 && clientRef.current === client) {
+        const nextTargets = new Set(latestRenderTargetsRef.current)
+        const stalePages = [...requestedPages].filter((pageIndex) => !nextTargets.has(pageIndex))
+        if (stalePages.length > 0) {
+          client.cancelTextLayers?.({ pages: stalePages })
+        }
+      }
     }
   }, [pages.length, renderTargets, visiblePages])
 
@@ -736,6 +796,9 @@ export function PdfViewer({
     if (clientRef.current !== client) return
     queuedEditsRef.current++
     editEpochRef.current++
+    if (!documentBridge.isAgentMutating()) {
+      documentBridge.markUserEdit()
+    }
     const run = async () => {
       if (clientRef.current !== client) return
       try {
@@ -748,7 +811,7 @@ export function PdfViewer({
               (record) => record.id === selectedAnnotIdRef.current,
             )
             if (!selected) setSelectedAnnotationId(null)
-            else if (selected.type === 'text') syncTextEditState(selected)
+            else if (selected.type === 'text' && queuedEditsRef.current <= 1) syncTextEditState(selected)
           }
         }
       } catch (cause) {
@@ -1727,7 +1790,9 @@ export function PdfViewer({
               const canonicalHeight = rotation === 90 || rotation === 270 ? displayWidth : pageHeight
               // 缓存按当前 rotation 命中；旋转瞬间若新位图未就绪，直接复用
               // 已缓存的同页旧图（配合 CSS rotate 立即显示），避免卡顿。
-              const rendered = renderedPagesRef.current.get(pageIndex)
+              // 离屏页（视口 + 1~2 页缓冲带之外）卸载 <img>，保留定高占位容器以维持精确滚动几何。
+              const isPageMounted = mountedPages.has(pageIndex)
+              const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
               const textLayer = textLayersRef.current.get(pageIndex)
               const pageAnnotations = annotations.filter((record) => record.pageIndex === pageIndex)
               // F10: virtualize the transparent text layer's line nodes — a
@@ -1745,7 +1810,13 @@ export function PdfViewer({
                   className="relative w-full overflow-hidden bg-white shadow-md"
                   style={{ height: pageHeight }}
                 >
-                  {rendered ? (
+                  {!isPageMounted ? (
+                    <div
+                      data-pdf-page-placeholder={pageIndex + 1}
+                      className="h-full w-full"
+                      aria-hidden="true"
+                    />
+                  ) : rendered ? (
                     (() => {
                       const delta = (((rotation - rendered.rotation) % 360) + 360) % 360 as PdfRotation
                       return (
@@ -1826,7 +1897,7 @@ export function PdfViewer({
                       )}
                       {pageAnnotations.map((annotation) => {
                         const selected = selectedAnnotId === annotation.id
-                        const previewUrl = annotation.type === 'image'
+                        const previewUrl = annotation.type === 'image' && isPageMounted
                           ? previewUrlsRef.current.get(annotation.id)
                           : undefined
                         const fontScale = canonicalWidth / page.width

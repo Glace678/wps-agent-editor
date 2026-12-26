@@ -65,25 +65,52 @@ pub(super) async fn run_directed_agent_task(
         return Err(provider::cancelled_error());
     }
 
-    let recorded = counters.lock().results.clone();
+    let (results, complete_content) =
+        finalize_directed_run_summary(&selected, &root.id, root_result, &counters)?;
+
+    let mut complete = AgentCollaborationEvent::new(run_id, "run-complete");
+    complete.content = Some(complete_content);
+    runtime.emit_event(window, &complete)?;
+    Ok(results)
+}
+
+/// Partitions directed collaboration peers into completed `results`, recorded
+/// `failures`, and uninvoked `skipped` peers, returning the ordered results and
+/// serialized `run-complete` payload.
+pub(super) fn finalize_directed_run_summary(
+    selected: &[AgentConfig],
+    root_id: &str,
+    root_result: AgentTaskResult,
+    counters: &Mutex<DelegationCounters>,
+) -> AppResult<(Vec<AgentTaskResult>, String)> {
+    let (recorded, failures) = {
+        let counters = counters.lock();
+        (counters.results.clone(), counters.failures.clone())
+    };
     let mut results = Vec::with_capacity(selected.len());
     results.push(root_result);
-    for agent in selected.iter().filter(|agent| agent.id != root.id) {
+    for agent in selected.iter().filter(|agent| agent.id != root_id) {
         if let Some(invocations) = recorded.get(&agent.id) {
             // One returned record per invocation; duplicate agent ids are
             // expected and accurate (wps_06 E2).
             results.extend(invocations.iter().cloned());
         }
     }
+    let failed_ids = failures
+        .iter()
+        .map(|(agent_id, _)| agent_id.as_str())
+        .collect::<HashSet<_>>();
     let skipped = selected
         .iter()
-        .filter(|agent| agent.id != root.id && !recorded.contains_key(&agent.id))
+        .filter(|agent| {
+            agent.id != root_id
+                && !recorded.contains_key(&agent.id)
+                && !failed_ids.contains(agent.id.as_str())
+        })
         .collect::<Vec<_>>();
 
-    let mut complete = AgentCollaborationEvent::new(run_id, "run-complete");
-    complete.content = Some(build_run_complete_content(&results, &skipped, &[])?);
-    runtime.emit_event(window, &complete)?;
-    Ok(results)
+    let content = build_run_complete_content(&results, &skipped, &failures)?;
+    Ok((results, content))
 }
 
 /// Builds the diagnostic JSON carried by `run-complete`: one entry per

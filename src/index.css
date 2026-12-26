@@ -731,6 +731,9 @@
   background: rgb(96 165 250 / 12%);
 }
 
+/* Word document print visibility & pagination rules are scoped in
+ * src/lightweight-office/word-editor.css so Notepad / Excel / PPTX printing
+ * stays isolated. */
 @media print {
   body * {
     visibility: hidden !important;
