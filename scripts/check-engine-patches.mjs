@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@fortune-sheet+core+1.0.4.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
@@ -40,6 +41,10 @@ check(
 check(
   installedVersion('superdoc') === '1.44.0',
   'superdoc version drifted from 1.44.0; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@fortune-sheet', 'core')) === '1.0.4',
+  '@fortune-sheet/core version drifted from 1.0.4; regenerate its patch with patch-package',
 )
 check(
   installedVersion(path.join('@fortune-sheet', 'react')) === '1.0.4',
@@ -142,6 +147,20 @@ check(
     && standaloneWord.includes('rDn(UQ)') && standaloneWord.includes('disposeWpsOwnedPinia(n)'),
   'SuperDoc standalone distribution lacks closed-app or painter cleanup',
 )
+
+const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+for (const file of ['index.esm.js', 'index.js']) {
+  const target = path.join(fortuneCoreDist, file)
+  const content = existsSync(target) ? readText(target) : ''
+  check(
+    content.includes('function isSortHeaderRow(')
+      && content.includes('rowOffsets[i] = i - entries[i].origIndex;')
+      && content.includes('var formulaCells = [];')
+      && !content.includes('str == null && /[\\u4e00-\\u9fa5]+/g.test'),
+    `@fortune-sheet/core sort patch markers missing from dist/${file}`
+      + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
