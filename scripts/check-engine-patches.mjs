@@ -87,7 +87,11 @@ for (const chunk of layoutChunks) {
       && source.includes('scheduleVirtualWindowUpdate()')
       && source.includes('logicalViewportHeight')
       && source.includes('#syncHiddenHostToCaret')
-      && source.includes('.revokeMediaUrls('),
+      && source.includes('.revokeMediaUrls(')
+      && source.includes('function measureResolvedPageRefWidth(')
+      && source.includes('tocInstruction: { default: null }')
+      && !source.includes('&& !isTocEntry')
+      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -120,8 +124,10 @@ check(
 for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
-    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;'),
-    `superdoc IME composition guard missing from ${chunk}`,
+    source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
+      && source.includes('function extractTocInstructionFromSdtContent(')
+      && source.includes('function injectTocFieldInstructionIntoContent('),
+    `superdoc IME composition or TOC field preservation guard missing from ${chunk}`,
   )
 }
 
