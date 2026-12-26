@@ -352,6 +352,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
+  const pendingConflictReloadRef = useRef<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
@@ -730,6 +731,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
+    if (pendingConflictReloadRef.current !== filePath) {
+      pendingConflictReloadRef.current = null
+    }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
     if (modulesLanguageRef.current !== languageRef.current) {
@@ -771,6 +775,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
         if (!cancelled) {
+          if (pendingConflictReloadRef.current === filePath) {
+            pendingConflictReloadRef.current = null
+          }
           const isMissingConverter = err instanceof Error
             && 'code' in err
             && err.code === 'dependency-missing'
@@ -1089,7 +1096,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       })
       if (instanceRef.current !== instance) return
       if (decision === 'reload') {
-        onSaveSuccess()
+        pendingConflictReloadRef.current = filePath
         setReloadToken((value) => value + 1)
         return
       }
@@ -1244,6 +1251,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             setSuperdocInstance(event.superdoc)
             documentBridge.setWord(event.superdoc, savePathRef.current)
             isReadyRef.current = true
+            if (pendingConflictReloadRef.current === filePath) {
+              pendingConflictReloadRef.current = null
+              onSaveSuccess()
+            }
             onReady()
             // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
             if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
@@ -1328,6 +1339,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           }}
           onException={(event) => {
             console.error('[WordEditor] editor exception:', event.error)
+            if (pendingConflictReloadRef.current === filePath) {
+              pendingConflictReloadRef.current = null
+            }
             setError(getExtension(filePath) === 'doc' ? 'legacy' : 'document')
           }}
         />

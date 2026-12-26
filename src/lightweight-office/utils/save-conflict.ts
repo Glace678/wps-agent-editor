@@ -25,9 +25,9 @@ export async function checkSaveConflict(args: {
 }): Promise<SaveConflictDecision> {
   if (!args.baseline) return 'proceed'
   const latest = await args.stat(args.filePath)
+  if (!latest.exists) return 'save-as'
   if (
-    latest.exists
-    && latest.size === args.baseline.size
+    latest.size === args.baseline.size
     && latest.modifiedAt === args.baseline.modifiedAt
   ) {
     return 'proceed'

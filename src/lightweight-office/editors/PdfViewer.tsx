@@ -261,6 +261,7 @@ export function PdfViewer({
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
   const dirtyRef = useRef(false)
+  const pendingConflictReloadRef = useRef<string | null>(null)
   const queuedEditsRef = useRef(0)
   const editEpochRef = useRef(0)
 
@@ -540,7 +541,12 @@ export function PdfViewer({
       }
     },
     retry: () => setReloadToken(value => value + 1),
-    failed: (message, code) => { setLoading(false); setError(message); setErrorCode(code ?? null) },
+    failed: (message, code) => {
+      if (pendingConflictReloadRef.current === filePath) pendingConflictReloadRef.current = null
+      setLoading(false)
+      setError(message)
+      setErrorCode(code ?? null)
+    },
     reset() {
       dragDetachRef.current?.()
       dragDetachRef.current = null
@@ -557,7 +563,10 @@ export function PdfViewer({
       setTextLayerVersion((value) => value + 1)
       mutationQueueRef.current = Promise.resolve()
       baselineRef.current = null
-      dirtyRef.current = false
+      if (pendingConflictReloadRef.current !== filePath) {
+        pendingConflictReloadRef.current = null
+        dirtyRef.current = false
+      }
       queuedEditsRef.current = 0
       editEpochRef.current++
       previousDisplayWidthRef.current = 0
@@ -631,8 +640,13 @@ export function PdfViewer({
         setVisiblePages(result.pages.length > 0 ? [0] : [])
         setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
       }
-      baselineRef.current = stat
+      baselineRef.current = stat.exists ? stat : null
       setLoading(false)
+      if (pendingConflictReloadRef.current === filePath) {
+        pendingConflictReloadRef.current = null
+        dirtyRef.current = false
+        onSaveSuccess()
+      }
       onReady()
     },
   })
@@ -1595,7 +1609,7 @@ export function PdfViewer({
   }, [filePath])
   const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
   const { saving, saveInlineText } = usePdfSave({
-    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,
+    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef, editEpochRef, queuedEditsRef,
     mutationQueueRef, hasUncommittedText, discardFreshAnnotations, blurActiveTextEditor, flushBodyDrafts,
     preserveViewForReload, requestReload, onSaveSuccess, onRegisterSave,
   })
