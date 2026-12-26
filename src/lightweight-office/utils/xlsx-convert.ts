@@ -6,11 +6,24 @@ import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId
 import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
 import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
-import { applyFortuneCellComment, extractFortuneCellComment } from './xlsx-comments'
+import {
+  applyCommentsToCelldata,
+  applyFortuneCellComment,
+  extractFallbackXlsxComments,
+  extractFortuneCellComment,
+} from './xlsx-comments'
 import { applyFortuneSheetMerges, applyMergesToCelldata, collectFortuneAutoFilter, collectFortuneColumnConfig, collectFortuneFrozen, collectFortuneMerges, exportSheetLayout } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
-import { applyFortuneDataValidations, collectFortuneDataVerification } from './xlsx-validation'
-import { applyFortuneConditionalFormats, collectFortuneConditionalFormats } from './xlsx-conditional-format'
+import {
+  applyFortuneDataValidations,
+  collectFortuneDataVerification,
+  extractRawWorksheetDataValidations,
+} from './xlsx-validation'
+import {
+  applyFortuneConditionalFormats,
+  collectFortuneConditionalFormats,
+  patchDuplicateValueRulesInXlsxBuffer,
+} from './xlsx-conditional-format'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
@@ -26,9 +39,24 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
     Math.max(sheet.rowCount + 49, 84), Math.max(sheet.columnCount + 9, 60),
   ] as const))
 
+  const hasAnyDataValidation = styledWorkbook.worksheets.some((styledSheet) => {
+    const dvModel = (styledSheet as unknown as {
+      dataValidations?: { model?: Record<string, unknown> }
+    }).dataValidations?.model
+    if (!dvModel) return false
+    for (const key in dvModel) {
+      if (Object.prototype.hasOwnProperty.call(dvModel, key)) return true
+    }
+    return false
+  })
+  const rawValidationOverrides = hasAnyDataValidation
+    ? await extractRawWorksheetDataValidations(buffer)
+    : undefined
+
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
+  const fallbackCommentsBySheet = await extractFallbackXlsxComments(buffer)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -78,9 +106,13 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             }
           }
         }
-        const cachedValue = formula && isObjectValue
-          ? ('result' in rawValue ? (rawValue as { result?: unknown }).result : undefined)
-          : rawValue
+        let cachedValue: unknown = rawValue
+        if (formula && isObjectValue) {
+          const rawResult = 'result' in rawValue
+            ? (rawValue as { result?: unknown }).result
+            : undefined
+          cachedValue = rawResult !== undefined ? rawResult : styledCell.result
+        }
         const value = (
           typeof cachedValue === 'string'
           || typeof cachedValue === 'number'
@@ -154,6 +186,18 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       })
     })
 
+    const sheetRows = Math.max(styledSheet.rowCount + 49, 84)
+    const sheetCols = Math.max(styledSheet.columnCount + 9, 60)
+    const fallbackComments = fallbackCommentsBySheet.get(order)
+    if (fallbackComments && fallbackComments.length > 0) {
+      const boundedFallbackComments = fallbackComments.filter(
+        (comment) => comment.r >= 0 && comment.r < sheetRows && comment.c >= 0 && comment.c < sheetCols,
+      )
+      if (boundedFallbackComments.length > 0) {
+        applyCommentsToCelldata(celldata, boundedFallbackComments)
+      }
+    }
+
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),
     }
@@ -176,13 +220,16 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
       images: collectFortuneImages(styledWorkbook, styledSheet, config),
-      dataVerification: collectFortuneDataVerification(styledSheet),
+      dataVerification: collectFortuneDataVerification(
+        styledSheet,
+        rawValidationOverrides?.get(order),
+      ),
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
       order,
       status: order === 0 ? 1 : 0,
       hide: styledSheet.state === 'hidden' || styledSheet.state === 'veryHidden' ? 1 : 0,
-      row: Math.max(styledSheet.rowCount + 49, 84),
-      column: Math.max(styledSheet.columnCount + 9, 60),
+      row: sheetRows,
+      column: sheetCols,
     } satisfies Sheet
   })
 }
@@ -265,5 +312,8 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  return asArrayBuffer(buffer as ArrayBuffer | Uint8Array)
+  return patchDuplicateValueRulesInXlsxBuffer(
+    workbook,
+    asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
+  )
 }

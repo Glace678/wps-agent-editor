@@ -1,11 +1,25 @@
 use super::*;
 
 /// How the wait for a renderer document result ended (wps_06 B1).
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum DocumentResultFailure {
     Cancelled,
     ChannelClosed,
     /// Neither the deadline nor the following grace window produced an answer.
     TimedOut,
+}
+
+/// RAII guard that removes a pending document request on every exit path,
+/// including future drops, cancellations, and early errors.
+struct PendingDocumentGuard<'a> {
+    pending_documents: &'a Mutex<HashMap<String, PendingDocumentCommand>>,
+    request_id: String,
+}
+
+impl Drop for PendingDocumentGuard<'_> {
+    fn drop(&mut self) {
+        self.pending_documents.lock().remove(&self.request_id);
+    }
 }
 
 /// Waits for the renderer's document result. After the first timeout a grace
@@ -15,11 +29,15 @@ pub(super) async fn await_document_result(
     mut receiver: oneshot::Receiver<AppResult<Value>>,
     cancellation: &CancellationToken,
 ) -> Result<AppResult<Value>, DocumentResultFailure> {
+    if cancellation.is_cancelled() {
+        return Err(DocumentResultFailure::Cancelled);
+    }
     let mut answer_timeout = Box::pin(tokio::time::sleep(AgentRuntime::DOCUMENT_ANSWER_TIMEOUT));
     let mut grace: Option<BoxPinSleep> = None;
     loop {
         if let Some(grace_timeout) = grace.as_mut() {
             tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => return Err(DocumentResultFailure::Cancelled),
                 received = &mut receiver => {
                     return match received {
@@ -31,6 +49,7 @@ pub(super) async fn await_document_result(
             }
         } else {
             tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => return Err(DocumentResultFailure::Cancelled),
                 received = &mut receiver => {
                     return match received {
@@ -111,6 +130,49 @@ impl AgentRuntime {
     /// rather than judged a failure (wps_06 B1).
     pub(super) const DOCUMENT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
+    async fn acquire_document_lock(
+        &self,
+        window_label: &str,
+        cancellation: &CancellationToken,
+    ) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+        let lock = self.document_lock(window_label).await;
+        let queued = lock.lock_owned();
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(provider::cancelled_error()),
+            guard = &mut queued => Ok(guard),
+        }
+    }
+
+    fn register_pending_document(
+        &self,
+        request_id: String,
+        run_id: &str,
+        window_label: &str,
+    ) -> (
+        oneshot::Receiver<AppResult<Value>>,
+        PendingDocumentGuard<'_>,
+    ) {
+        let (sender, receiver) = oneshot::channel();
+        self.pending_documents.lock().insert(
+            request_id.clone(),
+            PendingDocumentCommand {
+                run_id: run_id.to_owned(),
+                window_label: window_label.to_owned(),
+                sender,
+            },
+        );
+        let guard = PendingDocumentGuard {
+            pending_documents: &self.pending_documents,
+            request_id,
+        };
+        (receiver, guard)
+    }
+
     pub(super) async fn execute_document_tool(
         &self,
         window: &WebviewWindow,
@@ -119,15 +181,14 @@ impl AgentRuntime {
         call: &ParsedToolCall,
         cancellation: &CancellationToken,
     ) -> AppResult<Value> {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
         // Queue behind any other agent's tool call on this document so
         // concurrent edits cannot interleave or lose updates (wps_06 C3).
-        let lock = self.document_lock(window.label()).await;
-        let queued = lock.lock();
-        tokio::pin!(queued);
-        let _document_guard = tokio::select! {
-            guard = &mut queued => guard,
-            _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-        };
+        let _document_guard = self
+            .acquire_document_lock(window.label(), cancellation)
+            .await?;
 
         let operation_id = Uuid::new_v4().to_string();
         let command = build_document_command(call, run_id, agent, &operation_id)?;
@@ -139,26 +200,19 @@ impl AgentRuntime {
         self.emit_event(window, &prepared)?;
 
         let request_id = Uuid::new_v4().to_string();
-        let (sender, receiver) = oneshot::channel();
-        self.pending_documents.lock().insert(
-            request_id.clone(),
-            PendingDocumentCommand {
-                run_id: run_id.to_owned(),
-                window_label: window.label().to_owned(),
-                sender,
-            },
-        );
+        let (receiver, _pending_guard) =
+            self.register_pending_document(request_id.clone(), run_id, window.label());
 
-        if let Err(error) = window.emit(
-            "lw:agent-command",
-            json!({ "requestId": request_id, "command": command }),
-        ) {
-            self.pending_documents.lock().remove(&request_id);
-            return Err(AppError::from(error));
-        }
+        window
+            .emit_to(
+                window.label(),
+                "lw:agent-command",
+                json!({ "requestId": request_id, "command": command }),
+            )
+            .map_err(AppError::from)?;
 
         let result = await_document_result(receiver, cancellation).await;
-        self.pending_documents.lock().remove(&request_id);
+        drop(_pending_guard);
 
         match result {
             Ok(Ok(result)) => {
@@ -232,6 +286,148 @@ impl AgentRuntime {
                     "error": "The document editor did not confirm the operation in time; the edit may already have been applied. Do NOT repeat the same edit. Use a read-only tool to inspect the current document state before taking any further action."
                 }))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    #[tokio::test]
+    async fn dropping_awaiting_document_futures_cleans_up_pending_documents() {
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        for i in 0..10 {
+            let request_id = format!("req-drop-{i}");
+            let fut = async {
+                let (receiver, _pending_guard) =
+                    runtime.register_pending_document(request_id.clone(), "run-1", "main");
+                assert!(runtime.pending_documents.lock().contains_key(&request_id));
+                let _ = await_document_result(receiver, &cancellation).await;
+            };
+            let mut fut = Box::pin(fut);
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(runtime.pending_documents.lock().len(), 1);
+            drop(fut);
+            assert!(
+                runtime.pending_documents.lock().is_empty(),
+                "pending_documents leaked entry after dropping awaiting future #{i}"
+            );
+        }
+
+        // Late renderer replies for a dropped request cleanly return DOCUMENT_REQUEST_EXPIRED.
+        let late = runtime.accept_document_result("req-drop-0", "main", json!({ "success": true }));
+        assert_eq!(late.unwrap_err().code, codes::DOCUMENT_REQUEST_EXPIRED);
+    }
+
+    #[tokio::test]
+    async fn pending_document_guard_drop_is_idempotent_after_accept_document_result() {
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let request_id = "req-accepted".to_owned();
+
+        let (receiver, pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+        runtime
+            .accept_document_result(&request_id, "main", json!({ "success": true }))
+            .unwrap();
+        assert!(runtime.pending_documents.lock().is_empty());
+
+        let result = await_document_result(receiver, &cancellation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({ "success": true }));
+
+        drop(pending_guard);
+        assert!(runtime.pending_documents.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_document_lock_never_acquires_lock() {
+        let runtime = AgentRuntime::default();
+        let mut false_acquisitions = 0usize;
+
+        for _ in 0..200 {
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+            match runtime.acquire_document_lock("main", &cancellation).await {
+                Ok(_guard) => false_acquisitions += 1,
+                Err(err) => assert_eq!(err.code, codes::CANCELLED),
+            }
+        }
+
+        assert_eq!(
+            false_acquisitions, 0,
+            "pre-cancelled token falsely acquired document_lock {false_acquisitions}/200 times"
+        );
+    }
+
+    #[tokio::test]
+    async fn biased_document_lock_prefers_cancellation_over_simultaneous_release() {
+        let runtime = AgentRuntime::default();
+        let mut false_acquisitions = 0usize;
+
+        for _ in 0..200 {
+            let lock = runtime.document_lock("main").await;
+            let holder = lock.lock_owned().await;
+            let cancellation = CancellationToken::new();
+
+            let mut acquire_fut = Box::pin(runtime.acquire_document_lock("main", &cancellation));
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(acquire_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            // Make both branches ready before the next poll.
+            drop(holder);
+            cancellation.cancel();
+
+            match acquire_fut.await {
+                Ok(_guard) => false_acquisitions += 1,
+                Err(err) => assert_eq!(err.code, codes::CANCELLED),
+            }
+        }
+
+        assert_eq!(
+            false_acquisitions, 0,
+            "simultaneous lock release and cancellation acquired lock {false_acquisitions}/200 times"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_document_result_deterministically_cancels_when_pre_cancelled_or_racing_result() {
+        // Case 1: Pre-cancelled token with an already-ready oneshot result.
+        for _ in 0..200 {
+            let (sender, receiver) = oneshot::channel();
+            sender.send(Ok(json!({ "success": true }))).unwrap();
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+
+            let result = await_document_result(receiver, &cancellation).await;
+            assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
+        }
+
+        // Case 2: Both cancellation and result become ready mid-wait inside the biased select.
+        for _ in 0..200 {
+            let (sender, receiver) = oneshot::channel();
+            let cancellation = CancellationToken::new();
+
+            let mut wait_fut = Box::pin(await_document_result(receiver, &cancellation));
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            sender.send(Ok(json!({ "success": true }))).unwrap();
+            cancellation.cancel();
+
+            let result = wait_fut.await;
+            assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
         }
     }
 }

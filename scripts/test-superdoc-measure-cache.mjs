@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { performance } from 'node:perf_hooks'
 import vm from 'node:vm'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -83,86 +82,42 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   assert.equal(hashRuns(makeTableBlock()), baseHash, `[${label}] identical tables must hash identically`)
 
   const resizedColumnWidths = makeTableBlock({ columnWidths: [200, 100] })
-  assert.notEqual(
-    hashRuns(resizedColumnWidths),
-    baseHash,
-    `[${label}] changing columnWidths must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(resizedColumnWidths), baseHash, `[${label}] changing columnWidths must produce a distinct hashRuns digest`)
 
   const colWidthsA = makeTableBlock({ columnWidths: undefined, colWidths: [100, 200] })
   const colWidthsB = makeTableBlock({ columnWidths: undefined, colWidths: [150, 150] })
-  assert.notEqual(
-    hashRuns(colWidthsA),
-    hashRuns(colWidthsB),
-    `[${label}] changing colWidths must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(colWidthsA), hashRuns(colWidthsB), `[${label}] changing colWidths must produce a distinct hashRuns digest`)
 
   const attrsColWidthsA = makeTableBlock({ columnWidths: undefined, attrs: { colWidths: [100, 200] } })
   const attrsColWidthsB = makeTableBlock({ columnWidths: undefined, attrs: { colWidths: [140, 160] } })
-  assert.notEqual(
-    hashRuns(attrsColWidthsA),
-    hashRuns(attrsColWidthsB),
-    `[${label}] changing attrs.colWidths must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(attrsColWidthsA), hashRuns(attrsColWidthsB), `[${label}] changing attrs.colWidths must produce a distinct hashRuns digest`)
 
   const mergedColSpan = makeTableBlock()
   mergedColSpan.rows[0].cells[0].colSpan = 2
-  assert.notEqual(
-    hashRuns(mergedColSpan),
-    baseHash,
-    `[${label}] changing colSpan must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(mergedColSpan), baseHash, `[${label}] changing colSpan must produce a distinct hashRuns digest`)
 
   const mergedRowSpan = makeTableBlock()
   mergedRowSpan.rows[0].cells[0].rowSpan = 2
-  assert.notEqual(
-    hashRuns(mergedRowSpan),
-    baseHash,
-    `[${label}] changing rowSpan must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(mergedRowSpan), baseHash, `[${label}] changing rowSpan must produce a distinct hashRuns digest`)
 
   const tallerRow = makeTableBlock()
   tallerRow.rows[0].attrs = { rowHeight: { value: 48, rule: 'atLeast' } }
-  assert.notEqual(
-    hashRuns(tallerRow),
-    baseHash,
-    `[${label}] changing rowHeight value must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(tallerRow), baseHash, `[${label}] changing rowHeight value must produce a distinct hashRuns digest`)
 
   const exactRow = makeTableBlock()
   exactRow.rows[0].attrs = { rowHeight: { value: 24, rule: 'exact' } }
-  assert.notEqual(
-    hashRuns(exactRow),
-    baseHash,
-    `[${label}] changing rowHeight rule must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(exactRow), baseHash, `[${label}] changing rowHeight rule must produce a distinct hashRuns digest`)
 
   const numericRowA = makeTableBlock()
   numericRowA.rows[0] = { rowHeight: 24, cells: baseTable.rows[0].cells }
   const numericRowB = makeTableBlock()
   numericRowB.rows[0] = { rowHeight: 36, cells: baseTable.rows[0].cells }
-  assert.notEqual(
-    hashRuns(numericRowA),
-    hashRuns(numericRowB),
-    `[${label}] changing numeric row.rowHeight must produce a distinct hashRuns digest`,
-  )
+  assert.notEqual(hashRuns(numericRowA), hashRuns(numericRowB), `[${label}] changing numeric row.rowHeight must produce a distinct hashRuns digest`)
 
   // Empty cells with span moved between columns must still produce distinct digests.
-  const emptySpanLeft = {
-    id: 'tbl-empty',
-    kind: 'table',
-    rows: [{ cells: [{ colSpan: 2, blocks: [] }, { blocks: [] }] }],
-  }
-  const emptySpanRight = {
-    id: 'tbl-empty',
-    kind: 'table',
-    rows: [{ cells: [{ blocks: [] }, { colSpan: 2, blocks: [] }] }],
-  }
-  assert.notEqual(
-    hashRuns(emptySpanLeft),
-    hashRuns(emptySpanRight),
-    `[${label}] moving colSpan across empty cells must produce a distinct hashRuns digest`,
-  )
+  const emptySpanLeft = { id: 'tbl-empty', kind: 'table', rows: [{ cells: [{ colSpan: 2, blocks: [] }, { blocks: [] }] }] }
+  const emptySpanRight = { id: 'tbl-empty', kind: 'table', rows: [{ cells: [{ blocks: [] }, { colSpan: 2, blocks: [] }] }] }
+  assert.notEqual(hashRuns(emptySpanLeft), hashRuns(emptySpanRight), `[${label}] moving colSpan across empty cells must produce a distinct hashRuns digest`)
 
   // MeasureCache must not serve stale table measurements after geometry changes.
   const tableCache = new MeasureCache()
@@ -186,11 +141,9 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   assert.equal(cache.keysByNodeId.get('p-1').size, 2)
   assert.equal(cache.keysByNodeId.get('p-2').size, 1)
 
-  // get() preserves index membership.
   assert.deepEqual(cache.get(p1, 400, 800, 'sigA'), { h: 20 })
   assert.equal(cache.keysByNodeId.get('p-1').size, 2)
 
-  // delete(key) removes from primary cache and cleans up empty sets in keysByNodeId.
   const p2Key = cache.composeKey(p2, 400, 800, 'sigA')
   assert.equal(cache.delete(p2Key), true)
   assert.equal(cache.delete(p2Key), false)
@@ -198,7 +151,6 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   assert.equal(cache.keysByNodeId.has('p-2'), false)
   assert.equal(cache.keysByNodeId.size, 1)
 
-  // invalidate() removes all keys for dirty nodeIds (including duplicate IDs) without touching others.
   cache.set(p2, 400, 800, { h: 22 }, 'sigA')
   cache.invalidate(['p-1', 'p-1', 'nonexistent'])
   assert.equal(cache.getSize(), 1)
@@ -207,7 +159,6 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   assert.equal(cache.getStats().invalidations, 2)
   assert.deepEqual(cache.get(p2, 400, 800, 'sigA'), { h: 22 })
 
-  // clear() empties both primary cache and keysByNodeId.
   cache.clear()
   assert.equal(cache.getSize(), 0)
   assert.equal(cache.keysByNodeId.size, 0)
@@ -220,103 +171,28 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   }
   assert.equal(small.getSize(), 5)
   assert.equal(small.getStats().evictions, 45)
-  assert.equal(
-    small.keysByNodeId.size,
-    5,
-    `[${label}] keysByNodeId must not retain evicted nodeIds`,
-  )
+  assert.equal(small.keysByNodeId.size, 5, `[${label}] keysByNodeId must not retain evicted nodeIds`)
   let totalIndexed = 0
   for (const keySet of small.keysByNodeId.values()) totalIndexed += keySet.size
   assert.equal(totalIndexed, small.getSize(), `[${label}] indexed key count must equal cache size`)
-}
 
-// 4. 7-trial A/B benchmark on 1k dirty IDs across 10k cache entries.
-const { MeasureCache } = extractHashRunsAndMeasureCache(esmSource, 1e4)
-const TOTAL_ENTRIES = 10_000
-const DIRTY_COUNT = 1_000
-const TRIALS = 7
-
-const blocks = Array.from({ length: TOTAL_ENTRIES }, (_, i) => ({
-  id: `node-${i}`,
-  kind: 'paragraph',
-  runs: [{ text: `p-${i}` }],
-}))
-const dirtyIds = Array.from({ length: DIRTY_COUNT }, (_, i) => `node-${i * 10}`)
-
-function populateCache() {
-  const c = new MeasureCache()
-  for (let i = 0; i < TOTAL_ENTRIES; i += 1) {
-    c.set(blocks[i], 600, 800, { h: 16 })
+  // 4. Bulk invalidation scales via keysByNodeId without scanning the primary cache map.
+  const bulk = new MeasureCache()
+  for (let i = 0; i < 2_000; i += 1) {
+    bulk.set({ id: `node-${i}`, kind: 'paragraph', runs: [{ text: `p-${i}` }] }, 600, 800, { h: 16 })
   }
-  return c
+  const dirtyIds = Array.from({ length: 200 }, (_, i) => `node-${i * 10}`)
+  const origKeys = bulk.cache.keys.bind(bulk.cache)
+  let primaryKeyScans = 0
+  bulk.cache.keys = () => {
+    primaryKeyScans += 1
+    return origKeys()
+  }
+  bulk.invalidate(dirtyIds)
+  assert.equal(primaryKeyScans, 0, `[${label}] invalidate() must use keysByNodeId without scanning cache.keys()`)
+  assert.equal(bulk.getSize(), 1_800)
+  assert.equal(bulk.keysByNodeId.size, 1_800)
+  assert.equal(bulk.getStats().invalidations, 200)
 }
 
-function legacyInvalidate(cacheMap, ids) {
-  let removed = 0
-  ids.forEach((id) => {
-    for (const key of cacheMap.keys()) {
-      if (key.startsWith(`${id}@`)) {
-        cacheMap.delete(key)
-        removed += 1
-      }
-    }
-  })
-  return removed
-}
-
-function percentile(sorted, p) {
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))
-  return sorted[idx]
-}
-
-const legacyTimes = []
-const indexedTimes = []
-
-// Warm up V8 JIT before collecting the 7 timed A/B trials.
-{
-  const warmLegacy = populateCache()
-  legacyInvalidate(warmLegacy.cache, dirtyIds)
-  const warmIndexed = populateCache()
-  warmIndexed.invalidate(dirtyIds)
-}
-
-for (let t = 0; t < TRIALS; t += 1) {
-  const cLegacy = populateCache()
-  const t0 = performance.now()
-  const legacyRemoved = legacyInvalidate(cLegacy.cache, dirtyIds)
-  legacyTimes.push(performance.now() - t0)
-  assert.equal(legacyRemoved, DIRTY_COUNT)
-
-  const cIndexed = populateCache()
-  const t1 = performance.now()
-  cIndexed.invalidate(dirtyIds)
-  indexedTimes.push(performance.now() - t1)
-  assert.equal(cIndexed.getSize(), TOTAL_ENTRIES - DIRTY_COUNT)
-  assert.equal(cIndexed.keysByNodeId.size, TOTAL_ENTRIES - DIRTY_COUNT)
-  assert.equal(cIndexed.getStats().invalidations, DIRTY_COUNT)
-}
-
-legacyTimes.sort((a, b) => a - b)
-indexedTimes.sort((a, b) => a - b)
-
-const legacyMedian = percentile(legacyTimes, 0.5)
-const legacyP95 = percentile(legacyTimes, 0.95)
-const indexedMedian = percentile(indexedTimes, 0.5)
-const indexedP95 = percentile(indexedTimes, 0.95)
-const perfBudgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || 1) || 1)
-const maxIndexedP95Ms = 2 * perfBudgetFactor
-
-assert.ok(
-  indexedP95 < maxIndexedP95Ms,
-  `Expected indexed MeasureCache.invalidate p95 < ${maxIndexedP95Ms}ms, got ${indexedP95.toFixed(3)}ms`,
-)
-assert.ok(
-  indexedMedian < legacyMedian * 0.05,
-  `Expected >95% speedup (legacy median ${legacyMedian.toFixed(2)}ms vs indexed ${indexedMedian.toFixed(3)}ms)`,
-)
-
-console.log(
-  `SuperDoc hashRuns + MeasureCache checks passed | 7-trial A/B (1k dirty / 10k entries): `
-    + `legacy median=${legacyMedian.toFixed(2)}ms p95=${legacyP95.toFixed(2)}ms -> `
-    + `indexed median=${indexedMedian.toFixed(3)}ms p95=${indexedP95.toFixed(3)}ms`,
-)
+console.log('SuperDoc hashRuns + MeasureCache checks passed')

@@ -18,6 +18,9 @@ interface PendingRequest {
   type: PdfWorkerRequest['type']
   mutation: boolean
   documentId: string
+  pageIndex?: number
+  epoch?: number
+  promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
 }
@@ -33,6 +36,54 @@ export interface LateMutation {
 // 取宽裕值，只兜“worker 无响应”，不误杀大文档渲染。
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const WARM_WORKER_IDLE_TTL_MS = 60_000
+
+export interface WarmWorkerLimits {
+  maxWasmBytes: number
+  maxCumulativeDocumentBytes: number
+  maxCumulativePages: number
+  maxRecycles: number
+}
+
+export interface WorkerMemoryStats {
+  wasmMemoryBytes: number
+  cumulativeDocumentBytes: number
+  cumulativePageCount: number
+  recycleCount: number
+  shrinkStoreCalls: number
+}
+
+const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
+  maxWasmBytes: 128 * 1024 * 1024,
+  maxCumulativeDocumentBytes: 32 * 1024 * 1024,
+  maxCumulativePages: 100,
+  maxRecycles: 8,
+}
+
+let warmWorkerLimits: WarmWorkerLimits = { ...DEFAULT_WARM_WORKER_LIMITS }
+
+const workerStatsMap = new WeakMap<Worker, WorkerMemoryStats>()
+
+function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
+  let stats = workerStatsMap.get(worker)
+  if (!stats) {
+    stats = {
+      wasmMemoryBytes: 0,
+      cumulativeDocumentBytes: 0,
+      cumulativePageCount: 0,
+      recycleCount: 0,
+      shrinkStoreCalls: 0,
+    }
+    workerStatsMap.set(worker, stats)
+  }
+  return stats
+}
+
+function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
+  return (stats.wasmMemoryBytes > 0 && stats.wasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
+    || stats.cumulativeDocumentBytes > warmWorkerLimits.maxCumulativeDocumentBytes
+    || stats.cumulativePageCount > warmWorkerLimits.maxCumulativePages
+    || stats.recycleCount >= warmWorkerLimits.maxRecycles
+}
 
 interface WarmWorkerEntry {
   worker: Worker
@@ -101,6 +152,7 @@ export class MuPdfClientError extends Error {
 
 export class MuPdfWorkerClient {
   private readonly worker: Worker
+  private readonly workerStats: WorkerMemoryStats
   private readonly pooled: boolean
   private opened = false
   private readonly pending = new Map<string, PendingRequest>()
@@ -132,6 +184,7 @@ export class MuPdfWorkerClient {
   constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
     this.pooled = options?.pooled === true
     this.worker = options?.worker ?? createMuPdfWorker(`wae-pdf-${documentId}`)
+    this.workerStats = getOrCreateWorkerStats(this.worker)
     this.worker.addEventListener('message', this.handleMessage)
     this.worker.addEventListener('error', this.handleWorkerError)
     this.worker.addEventListener('messageerror', this.handleMessageError)
@@ -168,6 +221,20 @@ export class MuPdfWorkerClient {
     return warmWorker !== null
   }
 
+  static get warmPoolLimits(): Readonly<WarmWorkerLimits> {
+    return { ...warmWorkerLimits }
+  }
+
+  static configureWarmPoolLimits(overrides: Partial<WarmWorkerLimits> | null): void {
+    warmWorkerLimits = overrides
+      ? { ...DEFAULT_WARM_WORKER_LIMITS, ...overrides }
+      : { ...DEFAULT_WARM_WORKER_LIMITS }
+  }
+
+  get memoryStats(): Readonly<WorkerMemoryStats> {
+    return { ...this.workerStats }
+  }
+
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
     const response = event.data
     if (!isPdfWorkerResponse(response)) {
@@ -182,6 +249,24 @@ export class MuPdfWorkerClient {
     if (response.ok && (!type || !validPdfResult(type, response.result))) {
       this.handleMessageError()
       return
+    }
+    if (response.ok && response.telemetry) {
+      const { wasmMemoryBytes, shrinkStoreCalls } = response.telemetry
+      if (typeof wasmMemoryBytes === 'number' && Number.isFinite(wasmMemoryBytes) && wasmMemoryBytes > 0) {
+        this.workerStats.wasmMemoryBytes = Math.max(this.workerStats.wasmMemoryBytes, wasmMemoryBytes)
+      }
+      if (typeof shrinkStoreCalls === 'number' && Number.isFinite(shrinkStoreCalls) && shrinkStoreCalls >= 0) {
+        this.workerStats.shrinkStoreCalls = Math.max(this.workerStats.shrinkStoreCalls, shrinkStoreCalls)
+      }
+    }
+    if (response.ok && type === 'open') {
+      const pages = (response.result as PdfOpenResult).pages
+      this.workerStats.cumulativePageCount += pages.length
+    } else if (response.ok && type === 'authenticate') {
+      const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
+      if (auth.authenticated && auth.document) {
+        this.workerStats.cumulativePageCount += auth.document.pages.length
+      }
     }
     if (late) {
       this.lateRequests.delete(response.requestId)
@@ -332,14 +417,24 @@ export class MuPdfWorkerClient {
     }
     const requestId = crypto.randomUUID()
     const payload = { ...request, requestId, documentId: this.documentId } as PdfWorkerRequest
-    return new Promise<TResult>((resolve, reject) => {
-      this.pending.set(requestId, {
+    const pageIndex = 'pageIndex' in request && typeof request.pageIndex === 'number'
+      ? request.pageIndex
+      : undefined
+    const epoch = 'epoch' in request && typeof request.epoch === 'number'
+      ? request.epoch
+      : undefined
+    let pendingEntry: PendingRequest | undefined
+    const promise = new Promise<TResult>((resolve, reject) => {
+      pendingEntry = {
         type: request.type,
         mutation,
         documentId: this.documentId,
+        pageIndex,
+        epoch,
         resolve: resolve as (value: unknown) => void,
         reject,
-      })
+      }
+      this.pending.set(requestId, pendingEntry)
       const timer = setTimeout(() => {
         if (!this.pending.has(requestId)) return
         this.pending.delete(requestId)
@@ -366,12 +461,15 @@ export class MuPdfWorkerClient {
         reject(error)
       }
     })
+    if (pendingEntry) pendingEntry.promise = promise
+    return promise
   }
 
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
     // A read posted after open belongs to that new operation, even while the
     // previous document's page promise has not settled. Worker requests are FIFO.
     this.opened = true
+    this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
@@ -426,6 +524,75 @@ export class MuPdfWorkerClient {
       if (this.textLayerCache.get(pageIndex) === promise) this.textLayerCache.delete(pageIndex)
     })
     return promise
+  }
+
+  /**
+   * Cancel queued/in-flight render requests outside the active viewport or older
+   * than minEpoch. Clears watchdog timers immediately without degrading the worker.
+   */
+  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    const minEpoch = options?.minEpoch
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'render' || pending.pageIndex === undefined) continue
+      const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
+      const staleEpoch = minEpoch !== undefined
+        && pending.epoch !== undefined
+        && pending.epoch < minEpoch
+      if (outsideViewport || staleEpoch) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        pending.reject(new MuPdfClientError('render-superseded', 'Superseded by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelRenders',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        keepPages: options?.keepPages,
+        minEpoch,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
+  /**
+   * Cancel queued/in-flight loadTextLayer requests on both client and worker.
+   * Clears timers immediately and removes canceled entries from textLayerCache
+   * so revisiting a page retries cleanly without degrading the worker.
+   */
+  cancelTextLayers(options?: { pages?: number[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'loadTextLayer' || pending.pageIndex === undefined) continue
+      const shouldCancel = (cancelSet !== null && cancelSet.has(pending.pageIndex))
+        || (keepSet !== null && !keepSet.has(pending.pageIndex))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        if (pending.promise && this.textLayerCache.get(pending.pageIndex) === pending.promise) {
+          this.textLayerCache.delete(pending.pageIndex)
+        }
+        pending.reject(new MuPdfClientError('text-layer-cancelled', 'Cancelled by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelTextLayers',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        pages: options?.pages,
+        keepPages: options?.keepPages,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
   }
 
   /** 正文行被替换后，该页文字层已失效，必须丢弃缓存以便重新提取。 */
@@ -513,6 +680,7 @@ export class MuPdfWorkerClient {
       && !this.hasUnsettledEdits
       && this.pending.size === 0
       && warmWorker === null
+      && !exceedsWarmWorkerCap(this.workerStats)
     this.worker.removeEventListener('message', this.handleMessage)
     this.worker.removeEventListener('error', this.handleWorkerError)
     this.worker.removeEventListener('messageerror', this.handleMessageError)
@@ -531,6 +699,7 @@ export class MuPdfWorkerClient {
             documentId: this.documentId,
           } satisfies PdfWorkerRequest)
         }
+        this.workerStats.recycleCount += 1
         parkWarmWorker(this.worker)
         return
       } catch {

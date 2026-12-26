@@ -16,7 +16,7 @@ assert.match(picker, /EXCEL_COLOR_PALETTE\.flatMap/, 'Word picker must render th
 assert.match(picker, /ExcelCircularColorPicker/, 'Word picker must expose the circular custom picker')
 assert.match(picker, /toolbar\.emitCommand\(\{ item, argument: color \}\)/, 'color writes must use SuperDoc toolbar commands')
 assert.match(picker, /argument: null/, 'reset must clear the text color through the toolbar command path')
-assert.match(picker, /MutationObserver/, 'teleported SuperDoc menus must be observed')
+assert.match(picker, /observeDocumentMutations/, 'teleported SuperDoc menus must be observed via shared observer')
 assert.match(css, /data-word-font-color-menu/, 'Word color menu needs a teleported-menu style boundary')
 assert.match(css, /grid-template-columns: repeat\(8, 22px\)/, 'Word palette must remain an 8-column grid')
 assert.match(editor, /installWordFontColorPicker/, 'WordEditor must install the color picker')

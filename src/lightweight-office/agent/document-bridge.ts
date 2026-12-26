@@ -29,7 +29,7 @@ import {
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter }
 
-export type DocKind = 'word' | 'excel' | 'pdf' | 'text' | 'none'
+export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
 export interface CodeEditorAdapter {
   getValue: () => string
   getPosition: () => { lineNumber: number; column: number } | null
@@ -51,6 +51,7 @@ interface BridgeState {
   codeEditor: CodeEditorAdapter | null
   pdfAdapter: PdfDocumentBridgeAdapter | null
   pdfText: string
+  presentationText: string
   plainText: string
   revision: number
 }
@@ -66,6 +67,7 @@ const state: BridgeState = {
   codeEditor: null,
   pdfAdapter: null,
   pdfText: '',
+  presentationText: '',
   plainText: '',
   revision: 0,
 }
@@ -75,7 +77,11 @@ const documentEventListeners = new Set<DocumentEventListener>()
 const operationQueue = new LiveOperationQueue()
 // Run targets outlive the editor adapter. Closing or switching the editor is
 // not permission to bind a running conversation to a different document.
-const runTargets = new Map<string, string | null>()
+interface RunTarget {
+  filePath: string | null
+  generation: number | null
+}
+const runTargets = new Map<string, RunTarget>()
 const runRevisions = new Map<string, number>()
 let documentGeneration = 0
 
@@ -186,6 +192,17 @@ export const documentBridge = {
     state.codeEditor = null
   },
 
+  setPresentation(text: string, filePath: string) {
+    changeIdentity('presentation', filePath)
+    state.kind = 'presentation'
+    state.filePath = filePath
+    state.presentationText = text
+    state.superdoc = null
+    state.workbook = null
+    state.codeEditor = null
+    state.pdfAdapter = null
+  },
+
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
     if (adapter === null) {
       if (!filePath || (state.filePath !== null && isSamePath(state.filePath, filePath))) {
@@ -256,6 +273,7 @@ export const documentBridge = {
     state.codeEditor = null
     state.pdfAdapter = null
     state.pdfText = ''
+    state.presentationText = ''
     state.plainText = ''
   },
 
@@ -264,7 +282,13 @@ export const documentBridge = {
   },
 
   beginRun(runId: string, filePath: string | null): void {
-    runTargets.set(runId, filePath)
+    const mountedSameFile = Boolean(
+      filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
+    )
+    runTargets.set(runId, {
+      filePath,
+      generation: mountedSameFile ? documentGeneration : null,
+    })
     runRevisions.delete(runId)
   },
 
@@ -285,12 +309,29 @@ export const documentBridge = {
   ): Promise<DocumentOperationResult | unknown> {
     const operationId = command.operationId ?? crypto.randomUUID()
     const operation = { ...command, operationId }
-    const generation = documentGeneration
     const runId = operation.runId
-    const target = runId && runTargets.has(runId) ? runTargets.get(runId) : state.filePath
-    const stillCurrent = () =>
-      generation === documentGeneration
-      && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
+    const boundTarget = runId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    const latchBoundGeneration = () => {
+      if (
+        boundTarget
+        && boundTarget.generation === null
+        && boundTarget.filePath !== null
+        && state.filePath !== null
+        && isSamePath(boundTarget.filePath, state.filePath)
+      ) {
+        boundTarget.generation = documentGeneration
+      }
+    }
+    latchBoundGeneration()
+    const generation = boundTarget ? (boundTarget.generation ?? documentGeneration) : documentGeneration
+    const target = boundTarget ? boundTarget.filePath : state.filePath
+    const stillCurrent = () => {
+      latchBoundGeneration()
+      const expectedGen = boundTarget ? boundTarget.generation : generation
+      return expectedGen !== null
+        && expectedGen === documentGeneration
+        && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
+    }
     const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
     return operationQueue.enqueue(
       { operationId, runId: command.runId },
@@ -358,7 +399,8 @@ export const documentBridge = {
           emitDocumentEvent('operation-rejected', operation, { message })
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
-          if (generation === documentGeneration) suppressUserRevision = false
+          const expectedGen = boundTarget ? boundTarget.generation : generation
+          if (expectedGen === documentGeneration) suppressUserRevision = false
           if (appliedMutation && stillCurrent()) {
             // Arm one-shot absorption for the echo update our own mutation fires.
             pendingAgentEcho = true
@@ -447,49 +489,176 @@ function normalizeBatchSubCommand(raw: Record<string, unknown>, parent: AgentEdi
   } as AgentEditCommand
 }
 
+function validateBatchSubCommand(sub: AgentEditCommand): string | null {
+  if (sub.action === 'replaceText') {
+    if (typeof sub.search !== 'string' || sub.search.length === 0) {
+      return 'Empty search'
+    }
+  }
+  if (
+    sub.action === 'insertCodeText'
+    || sub.action === 'replaceCodeRange'
+    || sub.action === 'deleteCodeRange'
+  ) {
+    if (!state.codeEditor) return 'Code editor not ready'
+    if (sub.line !== undefined || sub.column !== undefined) {
+      const line = finiteInt(sub.line)
+      const column = finiteInt(sub.column)
+      if (line === null || column === null || line < 1 || column < 1) {
+        return 'INVALID_RANGE'
+      }
+    }
+    if (sub.endLine !== undefined || sub.endColumn !== undefined) {
+      const endLine = finiteInt(sub.endLine)
+      const endColumn = finiteInt(sub.endColumn)
+      if (endLine === null || endColumn === null || endLine < 1 || endColumn < 1) {
+        return 'INVALID_RANGE'
+      }
+      if (sub.line !== undefined && sub.column !== undefined) {
+        const start = { lineNumber: finiteInt(sub.line)!, column: finiteInt(sub.column)! }
+        const end = { lineNumber: endLine, column: endColumn }
+        if (!positionsOrdered(start, end)) {
+          return 'INVALID_RANGE'
+        }
+      }
+    }
+  }
+  if (sub.action === 'formatText' && state.kind !== 'word') {
+    return 'format_text is only supported for Word documents'
+  }
+  if (sub.action === 'editTable' && state.kind !== 'word') {
+    return 'edit_table is only supported for Word documents'
+  }
+  if (sub.action === 'deleteBlock' && state.kind !== 'word') {
+    return 'delete_block is only supported for Word documents'
+  }
+  if ((sub.action === 'setCellValue' || sub.action === 'setCells') && !state.workbook) {
+    return 'Excel editor not ready'
+  }
+  if (
+    state.kind === 'excel'
+    && (sub.action === 'insertText' || sub.action === 'appendParagraph' || sub.action === 'replaceText')
+  ) {
+    return 'Use set_cell_value or set_cells to edit spreadsheets'
+  }
+  return null
+}
+
 async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOperationResult> {
   const items = Array.isArray(command.edits) ? command.edits : []
   if (items.length === 0) {
     return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
   }
-  const results: Array<Record<string, unknown>> = []
-  let anyChanged = false
-  let appliedCount = 0
-  let lastOffset: number | undefined
 
+  // Pre-validate every sub-command before mutating edit #1.
+  const subCommands: AgentEditCommand[] = []
   for (let i = 0; i < items.length; i++) {
     const rawItem = items[i]
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
       return {
         success: false,
-        changed: anyChanged,
-        appliedCount,
+        changed: false,
+        appliedCount: 0,
         failedIndex: i,
         error: `Edit #${i + 1} must be an object`,
-        results,
+        results: [],
       }
     }
     const sub = normalizeBatchSubCommand(rawItem, command)
     if (!sub || sub.action === 'batchEdits') {
       return {
         success: false,
-        changed: anyChanged,
-        appliedCount,
+        changed: false,
+        appliedCount: 0,
         failedIndex: i,
         error: `Edit #${i + 1} has unsupported action`,
+        results: [],
+      }
+    }
+    const validationError = validateBatchSubCommand(sub)
+    if (validationError) {
+      return {
+        success: false,
+        changed: false,
+        appliedCount: 0,
+        failedIndex: i,
+        error: validationError,
+        results: [],
+      }
+    }
+    subCommands.push(sub)
+  }
+
+  const canRollback = state.kind === 'text'
+  const codeEditorSnapshot = canRollback ? state.codeEditor : null
+  const plainTextSnapshot = canRollback ? state.plainText : null
+  const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
+  const codePositionSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getPosition() : null
+
+  const restoreSnapshot = (): boolean => {
+    if (!canRollback) return false
+    if (codeEditorSnapshot && codeValueSnapshot !== null) {
+      if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
+        const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
+        const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
+        codeEditorSnapshot.executeEdits('agent-rollback', [{
+          range: {
+            startLineNumber: 1,
+            startColumn: 1,
+            endLineNumber: lastLine,
+            endColumn: lastCol,
+          },
+          text: codeValueSnapshot,
+        }])
+      }
+      if (codePositionSnapshot) {
+        codeEditorSnapshot.setPosition(codePositionSnapshot)
+      }
+      state.plainText = codeEditorSnapshot.getValue()
+      notifyPlainTextListeners()
+      return true
+    }
+    if (plainTextSnapshot !== null) {
+      state.plainText = plainTextSnapshot
+      notifyPlainTextListeners()
+      return true
+    }
+    return false
+  }
+
+  const results: Array<Record<string, unknown>> = []
+  let anyChanged = false
+  let appliedCount = 0
+  let lastOffset: number | undefined
+
+  for (let i = 0; i < subCommands.length; i++) {
+    const sub = subCommands[i]
+    let res: unknown
+    try {
+      res = await executeVisibleCommand(sub)
+    } catch (error) {
+      const rolledBack = anyChanged ? restoreSnapshot() : false
+      return {
+        success: false,
+        changed: rolledBack ? false : anyChanged,
+        rolledBack,
+        appliedCount: rolledBack ? 0 : appliedCount,
+        failedIndex: i,
+        error: errorMessage(error),
         results,
       }
     }
-    const res = await executeVisibleCommand(sub)
     const normalized = (res && typeof res === 'object')
       ? res as DocumentOperationResult
       : { success: true, result: res } as DocumentOperationResult
     results.push({ index: i, action: sub.action, ...normalized })
     if (!normalized.success) {
+      const rolledBack = anyChanged ? restoreSnapshot() : false
       return {
         success: false,
-        changed: anyChanged,
-        appliedCount,
+        changed: rolledBack ? false : anyChanged,
+        rolledBack,
+        appliedCount: rolledBack ? 0 : appliedCount,
         failedIndex: i,
         error: normalized.error ?? `Edit #${i + 1} failed`,
         results,
@@ -514,6 +683,12 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
 }
 
 async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown> {
+  if (state.kind === 'presentation') {
+    if (command.action === 'readDocument') {
+      return readDocument(command)
+    }
+    return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
+  }
   if (command.action === 'batchEdits') {
     return executeBatchEdits(command)
   }
@@ -552,9 +727,6 @@ async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown
 function codePosition(command: AgentEditCommand): { lineNumber: number; column: number } {
   const editor = state.codeEditor
   if (!editor) return { lineNumber: 1, column: 1 }
-  if (typeof command.line === 'number' && typeof command.column === 'number') {
-    return { lineNumber: Math.max(1, command.line), column: Math.max(1, command.column) }
-  }
   if (command.position === 'start') return { lineNumber: 1, column: 1 }
   if (command.position === 'end') {
     const lineNumber = editor.getLineCount()
@@ -564,20 +736,23 @@ function codePosition(command: AgentEditCommand): { lineNumber: number; column: 
 }
 
 function finiteInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null
-  return Math.floor(value)
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null
+  return value
 }
 
-function clampCodePosition(
+function validateCodePosition(
   editor: CodeEditorAdapter,
-  line: number,
-  column: number,
-): { lineNumber: number; column: number } {
+  line: unknown,
+  column: unknown,
+): { lineNumber: number; column: number } | null {
+  const lineNumber = finiteInt(line)
+  const columnNumber = finiteInt(column)
+  if (lineNumber === null || columnNumber === null) return null
   const lineCount = Math.max(1, editor.getLineCount())
-  const clampedLine = Math.min(Math.max(1, Math.floor(line)), lineCount)
-  const maxColumn = Math.max(1, editor.getLineMaxColumn(clampedLine))
-  const clampedColumn = Math.min(Math.max(1, Math.floor(column)), maxColumn)
-  return { lineNumber: clampedLine, column: clampedColumn }
+  if (lineNumber < 1 || lineNumber > lineCount) return null
+  const maxColumn = Math.max(1, editor.getLineMaxColumn(lineNumber))
+  if (columnNumber < 1 || columnNumber > maxColumn) return null
+  return { lineNumber, column: columnNumber }
 }
 
 function positionsOrdered(
@@ -592,26 +767,31 @@ function positionsOrdered(
 
 function executeCodeCommand(command: AgentEditCommand): DocumentOperationResult {
   const editor = state.codeEditor
-  if (!editor) return { success: false, error: 'Code editor not ready' }
-  // Clamp both endpoints to finite, in-bounds integers so malformed agent ranges
-  // (negative, NaN, Infinity, overshoot, or end before start) cannot reach the
-  // adapter.
+  if (!editor) return { success: false, changed: false, error: 'Code editor not ready' }
+
+  let start: { lineNumber: number; column: number }
   if (command.line !== undefined || command.column !== undefined) {
-    if (finiteInt(command.line) === null || finiteInt(command.column) === null) {
-      return { success: false, error: 'Invalid code edit range: start must be finite integers' }
+    const validated = validateCodePosition(editor, command.line, command.column)
+    if (!validated) {
+      return { success: false, changed: false, error: 'INVALID_RANGE' }
     }
+    start = validated
+  } else {
+    const position = codePosition(command)
+    const validated = validateCodePosition(editor, position.lineNumber, position.column)
+    if (!validated) {
+      return { success: false, changed: false, error: 'INVALID_RANGE' }
+    }
+    start = validated
   }
-  const position = codePosition(command)
-  const start = clampCodePosition(editor, position.lineNumber, position.column)
+
   let end: { lineNumber: number; column: number }
   if (command.endLine !== undefined || command.endColumn !== undefined) {
-    const endLine = finiteInt(command.endLine)
-    const endColumn = finiteInt(command.endColumn)
-    if (endLine === null || endColumn === null) {
-      return { success: false, error: 'Invalid code edit range: end must be finite integers' }
+    const validatedEnd = validateCodePosition(editor, command.endLine, command.endColumn)
+    if (!validatedEnd || !positionsOrdered(start, validatedEnd)) {
+      return { success: false, changed: false, error: 'INVALID_RANGE' }
     }
-    end = clampCodePosition(editor, endLine, endColumn)
-    if (!positionsOrdered(start, end)) end = { ...start }
+    end = validatedEnd
   } else {
     end = { ...start }
   }
@@ -658,7 +838,7 @@ function executeCodeReplaceSearch(command: AgentEditCommand): DocumentOperationR
     if (!command.all) break
     offset = found + Math.max(1, search.length)
   }
-  if (matches.length === 0) return { success: true, changed: false, replaced: 0 }
+  if (matches.length === 0) return { success: false, changed: false, replaced: 0, error: 'MATCH_NOT_FOUND' }
   const edits = matches.map((start) => {
     const from = offsetToCodePosition(value, start)
     const to = offsetToCodePosition(value, start + search.length)
@@ -830,6 +1010,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
     return { success: true, content: state.pdfText }
   }
+  if (state.kind === 'presentation') return { success: true, content: state.presentationText }
   if (state.kind === 'text') return { success: true, content: state.plainText }
   return { success: false, error: 'No document open' }
 }

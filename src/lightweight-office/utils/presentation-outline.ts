@@ -99,6 +99,17 @@ export function buildPresentationOutline(presentation: PresentationData | null):
   }
 }
 
+export function formatPresentationBridgeText(presentation: PresentationData | null): string {
+  const slides = buildPresentationOutline(presentation)
+  if (slides.length === 0) return ''
+  const header = `[Presentation: ${slides.length} ${slides.length === 1 ? 'slide' : 'slides'}]`
+  const sections = slides.map((slide, index) => {
+    const heading = slide.title ? `--- Slide ${index + 1}: ${slide.title} ---` : `--- Slide ${index + 1} ---`
+    return slide.body ? `${heading}\n${slide.body}` : heading
+  })
+  return `${header}\n${sections.join('\n\n')}`
+}
+
 export function mainSlideElement(host: HTMLElement | null): HTMLElement | null {
   const wrapper = host?.firstElementChild
   const slide = wrapper?.firstElementChild

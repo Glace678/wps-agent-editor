@@ -22,7 +22,7 @@ pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
                 ))
             })?;
             if !is_slide_relationship(&relationship.relationship_type)
-                || relationship.target_mode.is_some()
+                || !is_internal_target_mode(relationship.target_mode.as_deref())?
             {
                 return Err(invalid_presentation(format!(
                     "Invalid slide relationship: {}",
@@ -173,7 +173,7 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
     ))
 }
 
-fn bound_namespace(namespace: ResolveResult<'_>, expected: &str) -> bool {
+pub(super) fn bound_namespace(namespace: ResolveResult<'_>, expected: &str) -> bool {
     matches!(namespace, ResolveResult::Bound(namespace) if namespace.as_ref() == expected.as_bytes())
 }
 
@@ -275,4 +275,81 @@ pub(super) fn parse_content_types(xml: &[u8]) -> AppResult<ContentTypes> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_pptx(slide_rel_attr: &str) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let entries: [(&str, String); 5] = [
+            (
+                CONTENT_TYPES_PART,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/></Types>"
+                ),
+            ),
+            (
+                "_rels/.rels",
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                PRESENTATION_PART,
+                format!(
+                    "<p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+                ),
+            ),
+            (
+                PRESENTATION_RELS_PART,
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"{slide_rel_attr}/></Relationships>"
+                ),
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                format!(
+                    "<p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                ),
+            ),
+        ];
+        for (name, content) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn slide_order_accepts_explicit_internal_target_mode() {
+        for attr in [
+            " TargetMode=\"Internal\"",
+            " TargetMode=\"internal\"",
+            " TargetMode=\"INTERNAL\"",
+        ] {
+            let pptx = build_minimal_pptx(attr);
+            let package = Package::open(&pptx).unwrap();
+            let slides = slide_order(&package).unwrap();
+            assert_eq!(slides, vec!["ppt/slides/slide1.xml".to_owned()]);
+        }
+    }
+
+    #[test]
+    fn slide_order_rejects_external_and_invalid_target_mode() {
+        for attr in [" TargetMode=\"External\"", " TargetMode=\"Bogus\""] {
+            let pptx = build_minimal_pptx(attr);
+            let package = Package::open(&pptx).unwrap();
+            assert!(
+                slide_order(&package).is_err(),
+                "expected error for slide relationship with{attr}"
+            );
+        }
+    }
 }

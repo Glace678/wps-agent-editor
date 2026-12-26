@@ -102,6 +102,17 @@ pub(super) fn relationships_part_name(part: &str) -> String {
         .replace('\\', "/")
 }
 
+pub(super) fn is_internal_target_mode(mode: Option<&str>) -> AppResult<bool> {
+    match mode {
+        None => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("internal") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("external") => Ok(false),
+        Some(value) => Err(invalid_presentation(format!(
+            "Unsupported relationship TargetMode: {value}"
+        ))),
+    }
+}
+
 pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> AppResult<String> {
     if target.contains('\\') || target.contains('?') || target.contains('#') {
         return Err(invalid_presentation(format!(

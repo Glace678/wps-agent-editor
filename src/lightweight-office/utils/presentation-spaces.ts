@@ -9,7 +9,7 @@ export function normalizeRenderedPresentationSpaces(root: HTMLElement): void {
 
   while (node) {
     const textNode = node as Text
-    const normalizedText = textNode.data.replace(RENDERER_PRESERVED_SPACE_PAIR, '  ')
+    const normalizedText = textNode.data.replace(RENDERER_PRESERVED_SPACE_PAIR, '  ')
     if (normalizedText !== textNode.data || LEADING_CJK_SPACE.test(normalizedText)) {
       textNodes.push({ node: textNode, normalizedText })
     }

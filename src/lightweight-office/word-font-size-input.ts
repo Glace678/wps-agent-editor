@@ -15,12 +15,15 @@ function isFontSizeInput(target: EventTarget | null): target is HTMLInputElement
   return target instanceof HTMLInputElement && target.classList.contains(SIZE_INPUT_CLASS)
 }
 
-function setInputNumericValue(input: HTMLInputElement, pt: number): void {
-  const next = String(pt)
+function setInputValue(input: HTMLInputElement, next: string): void {
   if (input.value === next) return
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
   setter?.call(input, next)
   input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function setInputNumericValue(input: HTMLInputElement, pt: number): void {
+  setInputValue(input, String(pt))
 }
 
 let installed = false
@@ -35,13 +38,23 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   // When SuperDoc itself handles Enter/Tab, focus still moves and our blur
   // fallback would fire a *second* submit. Remember a keyboard submit happened.
   let keyboardSubmitted = false
+  // Re-entrancy guard so our own synthetic Enter dispatched during blur is not
+  // intercepted by capture-phase onKeyDown and mistaken for a user Enter.
+  let dispatchingSyntheticEnter = false
 
   const onFocusIn = (event: FocusEvent) => {
-    if (isFontSizeInput(event.target)) valueAtFocus = event.target.value
+    if (!isFontSizeInput(event.target)) return
+    valueAtFocus = event.target.value
+    keyboardSubmitted = false
   }
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (dispatchingSyntheticEnter) return
     if (!isFontSizeInput(event.target)) return
+    if (event.key === 'Escape') {
+      if (valueAtFocus !== null) setInputValue(event.target, valueAtFocus)
+      return
+    }
     if (event.key === 'Enter' || event.key === 'Tab') {
       const chinesePt = resolveChineseFontSizePt(event.target.value)
       if (chinesePt !== null) setInputNumericValue(event.target, chinesePt)
@@ -61,18 +74,24 @@ export function installWordFontSizeApplyOnBlur(): () => void {
     if (startValue === null) return
 
     const raw = input.value.trim()
-    if (raw === startValue) return
+    if (raw === startValue.trim()) return
     const size = parseChineseOrNumericFontSize(raw, MIN_SIZE, MAX_SIZE)
     if (size === null) return
     setInputNumericValue(input, size)
 
-    input.dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'Enter',
-      code: 'Enter',
-      bubbles: true,
-      cancelable: true,
-      view: window,
-    }))
+    dispatchingSyntheticEnter = true
+    try {
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        view: window,
+      }))
+    } finally {
+      dispatchingSyntheticEnter = false
+      keyboardSubmitted = false
+    }
   }
 
   document.addEventListener('focusin', onFocusIn, true)
@@ -80,6 +99,9 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   document.addEventListener('keydown', onKeyDown, true)
   return () => {
     installed = false
+    valueAtFocus = null
+    keyboardSubmitted = false
+    dispatchingSyntheticEnter = false
     document.removeEventListener('focusin', onFocusIn, true)
     document.removeEventListener('focusout', onFocusOut, true)
     document.removeEventListener('keydown', onKeyDown, true)

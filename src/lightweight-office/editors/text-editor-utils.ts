@@ -142,10 +142,18 @@ export function lineEndingLabel(lineEnding: LineEnding): string {
 
 export function getCursorPosition(text: string, offset: number): { line: number; column: number } {
   const safeOffset = Math.max(0, Math.min(offset, text.length))
-  const before = text.slice(0, safeOffset)
-  const lastBreak = before.lastIndexOf('\n')
+  let line = 1
+  let lastBreak = -1
+  let searchFrom = 0
+  while (searchFrom < safeOffset) {
+    const nextBreak = text.indexOf('\n', searchFrom)
+    if (nextBreak === -1 || nextBreak >= safeOffset) break
+    line += 1
+    lastBreak = nextBreak
+    searchFrom = nextBreak + 1
+  }
   return {
-    line: before.split('\n').length,
+    line,
     column: safeOffset - lastBreak,
   }
 }

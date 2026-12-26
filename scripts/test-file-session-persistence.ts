@@ -110,4 +110,33 @@ try {
   else delete (globalThis as Record<string, unknown>).navigator
 }
 
+// UNC paths must preserve their leading // identity so they never collide with
+// POSIX paths, while still deduplicating mixed-case / mixed-slash UNC variants.
+useFileSessionStore.getState().hydrate({
+  mainDirectory: '\\\\fileserver\\shared',
+  currentDirectory: '\\\\fileserver\\shared\\docs',
+  recentDirectories: [
+    '\\\\FILESERVER\\Shared\\docs',
+    '//fileserver/shared//docs',
+    '/fileserver/shared/docs',
+  ],
+  openFiles: [
+    '\\\\fileserver\\shared\\budget.xlsx',
+    '\\\\FILESERVER\\Shared\\Budget.xlsx',
+    '//fileserver/shared//budget.xlsx',
+    '/fileserver/shared/budget.xlsx',
+  ],
+  activeFile: '//FILESERVER/Shared/Budget.xlsx',
+})
+session = selectFileSession(useFileSessionStore.getState())
+assert.deepEqual(session.recentDirectories, [
+  '\\\\FILESERVER\\Shared\\docs',
+  '/fileserver/shared/docs',
+])
+assert.deepEqual(session.openFiles, [
+  '\\\\fileserver\\shared\\budget.xlsx',
+  '/fileserver/shared/budget.xlsx',
+])
+assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
+
 console.log('PASS  file session hydration, directory history, tab order, and active file, deferred navigation, and draft-probe identity')

@@ -1,4 +1,3 @@
-import { useShallow } from 'zustand/react/shallow'
 import { isSamePath, parentDirectory } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { useEffect, useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
@@ -38,13 +37,8 @@ interface FileManagerProps {
 
 export function FileManager({ onCollapse }: FileManagerProps) {
   const { t } = useTranslation()
-  const {
-    setCurrentDir, setEntries, setRecentFiles, setSearchQuery, setSearchResults, setIsSearching,
-  } = useFileStore.getState()
-  const { currentDir, entries, recentFiles, searchQuery, searchResults, isSearching } = useFileStore(
-    useShallow(({ currentDir, entries, recentFiles, searchQuery, searchResults, isSearching }) =>
-      ({ currentDir, entries, recentFiles, searchQuery, searchResults, isSearching })),
-  )
+  const { setCurrentDir, setEntries, setRecentFiles } = useFileStore.getState()
+  const currentDir = useFileStore((state) => state.currentDir)
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const mainDirectory = useFileSessionStore((state) => state.mainDirectory)
@@ -53,7 +47,6 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const visitSessionDirectory = useFileSessionStore((state) => state.visitDirectory)
   const loadRequestRef = useRef(0)
   const openFileRequestRef = useRef(0)
-  const searchRequestRef = useRef(0)
   const initialBootstrapRef = useRef<Promise<{ homePath: string }> | null>(null)
   const [activeTab, setActiveTab] = useState<'browse' | 'recent'>('browse')
   const [systemHome, setSystemHome] = useState<string | null>(null)
@@ -173,37 +166,9 @@ export function FileManager({ onCollapse }: FileManagerProps) {
     }
   }, [loadDir, sessionHydrated, setRecentFiles, describeFileError])
 
-  useEffect(() => {
-    // 每次进入 effect 都使上一次进行中的搜索失效（含空查询分支）。
-    const requestId = ++searchRequestRef.current
-    if (!searchQuery.trim()) {
-      setSearchResults([])
-      setIsSearching(false)
-      return
-    }
-    setIsSearching(true)
-    const timer = setTimeout(async () => {
-      try {
-        const results = await desktopApi.files.search(currentDir, searchQuery)
-        if (requestId !== searchRequestRef.current) return
-        setSearchResults(results)
-        setOperationError(null)
-      } catch (error) {
-        if (requestId !== searchRequestRef.current) return
-        setSearchResults([])
-        setOperationError(describeFileError(error))
-      } finally {
-        if (requestId === searchRequestRef.current) setIsSearching(false)
-      }
-    }, 300)
-    return () => {
-      clearTimeout(timer)
-      if (requestId === searchRequestRef.current) {
-        searchRequestRef.current++
-        setIsSearching(false)
-      }
-    }
-  }, [searchQuery, currentDir, setSearchResults, setIsSearching, describeFileError])
+  const handleSearchError = useCallback((error: unknown | null) => {
+    setOperationError(error === null ? null : describeFileError(error))
+  }, [describeFileError])
 
   const goUp = useCallback(() => {
     const dir = useFileStore.getState().currentDir
@@ -401,11 +366,8 @@ export function FileManager({ onCollapse }: FileManagerProps) {
         </div>
 
       <FileSearch
-        query={searchQuery}
-        onQueryChange={setSearchQuery}
-        results={searchResults}
         onOpen={openFile}
-        isSearching={isSearching}
+        onSearchError={handleSearchError}
       />
 
       <Separator />
@@ -465,7 +427,6 @@ export function FileManager({ onCollapse }: FileManagerProps) {
           */}
           <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
             <FileTree
-              entries={entries}
               onOpenFile={openFile}
               onOpenDir={loadDir}
             />
@@ -481,7 +442,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
             在列表边缘裁切悬停高亮/描边。弹层本身已 portal 到 body。
           */}
           <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-            <RecentFiles files={recentFiles} onOpen={openFile} />
+            <RecentFiles onOpen={openFile} />
           </div>
         </TabsContent>
       </Tabs>

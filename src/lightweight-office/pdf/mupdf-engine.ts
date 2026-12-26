@@ -32,18 +32,57 @@ export class PdfWorkerError extends Error {
   }
 }
 
+const WASM_MODULE_HOOK_KEY = '$libmupdf_wasm_Module'
+
+interface MuPdfWasmModuleRef {
+  HEAPU8?: Uint8Array
+}
+
+let wasmModuleRef: MuPdfWasmModuleRef | null = null
+let shrinkStoreCallCount = 0
+
 export let mupdf: MuPdfApi
 
 export let emptyStore: () => void = () => undefined
+
+export let shrinkStore: (percent: number) => boolean = () => false
+
+export function trimStore(percent = 0): boolean {
+  shrinkStoreCallCount += 1
+  try {
+    return Boolean(shrinkStore(percent))
+  } catch (error) {
+    console.warn('Could not shrink the shared MuPDF store', error)
+    return false
+  }
+}
+
+export function getShrinkStoreCalls(): number {
+  return shrinkStoreCallCount
+}
+
+export function getWasmMemoryBytes(): number | null {
+  const bytes = wasmModuleRef?.HEAPU8?.buffer?.byteLength
+  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : null
+}
 
 let mupdfReady: Promise<void> | null = null
 
 export function initializeMuPdf(): Promise<void> {
   if (!mupdfReady) {
+    const scope = globalThis as Record<string, unknown>
+    const existingHook = scope[WASM_MODULE_HOOK_KEY]
+    if (existingHook && typeof existingHook === 'object') {
+      wasmModuleRef = existingHook as MuPdfWasmModuleRef
+    } else {
+      wasmModuleRef = {}
+      scope[WASM_MODULE_HOOK_KEY] = wasmModuleRef
+    }
     mupdfReady = import('mupdf')
       .then((module) => {
         mupdf = module.default
-        emptyStore = module.emptyStore
+        emptyStore = typeof module.emptyStore === 'function' ? module.emptyStore : () => undefined
+        shrinkStore = typeof module.shrinkStore === 'function' ? module.shrinkStore : () => false
       })
       .catch((error) => {
         // 一次性打包/CDN 失败不应永久污染：复位为未初始化状态，让下一请求重新 import。

@@ -8,8 +8,7 @@ pub(super) struct DrawingIds(NumericIds);
 impl DrawingIds {
     pub(super) fn for_package(package: &Package<'_>) -> AppResult<Option<Self>> {
         let has_vml = package.cached_parts.iter().any(|(name, bytes)| {
-            is_word_content_part(name)
-                && std::str::from_utf8(bytes).is_ok_and(|source| source.contains(VML_NS))
+            is_word_content_part(name) && std::str::from_utf8(bytes).is_ok_and(contains_vml_markup)
         });
         if !has_vml {
             return Ok(None);
@@ -97,4 +96,8 @@ impl DrawingIds {
             .allocate()
             .ok_or_else(|| invalid_word("Drawing document property ID space is exhausted"))
     }
+}
+
+fn contains_vml_markup(source: &str) -> bool {
+    source.contains("<v:") || source.contains("<w:pict") || source.contains("<o:")
 }

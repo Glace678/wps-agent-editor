@@ -214,3 +214,146 @@ fn delete_removes_record_and_backup_file() {
     assert!(!backup_path.exists());
     assert!(store.list().is_empty());
 }
+
+#[test]
+fn save_preserves_in_memory_summaries_when_index_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let existing_id = "conv-existing";
+    store
+        .save(ConversationSaveRequest {
+            id: existing_id.into(),
+            title: Some("Original".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    // Block atomic replacement of `index.json` cross-platform by replacing it with a directory.
+    let index_path = root.join("index.json");
+    fs::remove_file(&index_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+
+    let update_err = store
+        .save(ConversationSaveRequest {
+            id: existing_id.into(),
+            title: Some("Unsaved Update".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v1".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "v2".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+            ],
+        })
+        .unwrap_err();
+    assert!(!update_err.message.is_empty());
+
+    let insert_err = store
+        .save(ConversationSaveRequest {
+            id: "conv-unsaved-new".into(),
+            title: Some("Should Not Appear".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert!(!insert_err.message.is_empty());
+
+    let summaries = store.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, existing_id);
+    assert_eq!(summaries[0].title, "Original");
+    assert_eq!(summaries[0].message_count, 1);
+}
+
+#[test]
+fn scan_conversation_records_skips_concurrently_deleted_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+
+    let write_record_file = |id: &str, title: &str| {
+        let summary = ConversationSummary {
+            id: id.into(),
+            title: title.into(),
+            source: ConversationSource::Native,
+            created_at: 1,
+            updated_at: 2,
+            message_count: 1,
+            imported_message_count: 0,
+            source_thread_id: None,
+            project_path: None,
+            original_provider: None,
+            original_model: None,
+            archived: false,
+            source_size: 0,
+            source_modified_at: 0,
+        };
+        atomic_write_json(
+            &root.join(format!("{id}.json")),
+            &ConversationFile {
+                version: DATA_SCHEMA_VERSION,
+                conversation: ConversationRecord {
+                    summary,
+                    messages: vec![ConversationMessage {
+                        attachments: None,
+                        role: ChatRole::User,
+                        content: "x".repeat(4096),
+                        timestamp: None,
+                    }],
+                },
+            },
+        )
+        .unwrap();
+    };
+
+    let keep_id = "conv-keep";
+    write_record_file(keep_id, "Keep");
+
+    let ephemeral_ids: Vec<String> = (0..120).map(|i| format!("conv-vanish-{i:03}")).collect();
+    let notices = new_recovery_notices();
+
+    for _round in 0..8 {
+        for id in &ephemeral_ids {
+            write_record_file(id, id);
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let deleter_barrier = barrier.clone();
+        let deleter_root = root.clone();
+        let deleter_ids = ephemeral_ids.clone();
+        let handle = std::thread::spawn(move || {
+            deleter_barrier.wait();
+            for id in deleter_ids {
+                let _ = fs::remove_file(deleter_root.join(format!("{id}.json")));
+            }
+        });
+
+        barrier.wait();
+        let scanned = scan_conversation_records(&root, &notices)
+            .expect("scan_conversation_records must ignore concurrently deleted files");
+        handle.join().unwrap();
+
+        assert!(
+            scanned.iter().any(|summary| summary.id == keep_id),
+            "non-deleted conversation must remain in scanned results"
+        );
+    }
+    assert!(notices.lock().is_empty());
+}

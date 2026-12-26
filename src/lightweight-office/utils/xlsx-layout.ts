@@ -198,6 +198,7 @@ export function collectFortuneAutoFilter(
 export function collectFortuneColumnConfig(
   worksheet: ExcelJS.Worksheet,
 ): Pick<NonNullable<Sheet['config']>, 'columnlen' | 'colhidden'> {
+  if (!Array.isArray(worksheet.columns)) return {}
   const columnlen: Record<string, number> = {}
   const colhidden: Record<string, number> = {}
   worksheet.columns.forEach((column, index) => {

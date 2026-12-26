@@ -85,7 +85,7 @@ test('Tauri menu aligns core accelerators with Office defaults', () => {
 
 test('native menu emits directed Tauri events', () => {
   const src = read('src-tauri/src/commands/app.rs')
-  assert.match(src, /window\.emit\(&format!\("menu:\{action\}"\)/)
+  assert.match(src, /window\.emit_to\(\s*window\.label\(\),\s*&format!\("menu:\{action\}"\)/)
 })
 
 test('App listens for menu:save/print and invokes office actions', () => {

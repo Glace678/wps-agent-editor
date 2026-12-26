@@ -13,9 +13,33 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',')
 
+function isElementVisible(element: HTMLElement, container: HTMLElement): boolean {
+  if (element === document.activeElement) return true
+  const hiddenOrInert = element.closest('[hidden], [inert]')
+  if (hiddenOrInert && container.contains(hiddenOrInert)) {
+    return false
+  }
+  if (typeof element.checkVisibility === 'function') {
+    return element.checkVisibility({ checkVisibilityCSS: true })
+  }
+  const getComputedStyleFn = typeof window !== 'undefined' ? window.getComputedStyle : undefined
+  let node: HTMLElement | null = element
+  while (node) {
+    if (getComputedStyleFn) {
+      const style = getComputedStyleFn(node)
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false
+      }
+    }
+    if (node === container) break
+    node = node.parentElement
+  }
+  return true
+}
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (element) => element.offsetParent !== null || element === document.activeElement,
+    (element) => isElementVisible(element, container),
   )
 }
 
@@ -42,9 +66,9 @@ export function useModalDialog<T extends HTMLElement>(
 
     if (options.initialFocus === 'first') {
       const focusables = getFocusableElements(container)
-      ;(focusables[0] ?? container).focus()
+      ;(focusables[0] ?? container).focus({ preventScroll: true })
     } else {
-      container.focus()
+      container.focus({ preventScroll: true })
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -64,7 +88,7 @@ export function useModalDialog<T extends HTMLElement>(
       const focusables = getFocusableElements(container)
       if (focusables.length === 0) {
         event.preventDefault()
-        container.focus()
+        container.focus({ preventScroll: true })
         return
       }
       const first = focusables[0]!
@@ -84,7 +108,7 @@ export function useModalDialog<T extends HTMLElement>(
     container.addEventListener('keydown', onKeyDown)
     return () => {
       container.removeEventListener('keydown', onKeyDown)
-      if (previouslyFocused?.isConnected) previouslyFocused.focus()
+      if (previouslyFocused?.isConnected) previouslyFocused.focus({ preventScroll: true })
     }
     // Mount-once behavior; latest onClose is read through the ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps

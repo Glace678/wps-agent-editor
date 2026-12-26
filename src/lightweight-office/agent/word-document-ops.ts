@@ -1186,6 +1186,45 @@ export function insertWordContentEnhanced(
   }
 }
 
+interface SelectionSnapshot {
+  from: number
+  to: number
+}
+
+function snapshotWordSelection(editor: any): SelectionSnapshot | null {
+  const sel = editor?.state?.selection
+  if (
+    typeof sel?.from === 'number'
+    && Number.isFinite(sel.from)
+    && typeof sel?.to === 'number'
+    && Number.isFinite(sel.to)
+  ) {
+    return { from: sel.from, to: sel.to }
+  }
+  return null
+}
+
+function clampWordSelection(editor: any, snapshot: SelectionSnapshot): SelectionSnapshot {
+  const docSize = editor?.state?.doc?.content?.size
+  if (typeof docSize !== 'number' || !Number.isFinite(docSize)) {
+    return snapshot
+  }
+  if (docSize <= 0) {
+    return { from: 0, to: 0 }
+  }
+  return {
+    from: Math.max(1, Math.min(snapshot.from, docSize)),
+    to: Math.max(1, Math.min(snapshot.to, docSize)),
+  }
+}
+
+function restoreWordSelection(editor: any, snapshot: SelectionSnapshot | null): void {
+  if (!snapshot) return
+  if (typeof editor?.commands?.setTextSelection === 'function') {
+    editor.commands.setTextSelection(clampWordSelection(editor, snapshot))
+  }
+}
+
 export function formatWordTextEnhanced(
   editor: any,
   command: AgentEditCommand,
@@ -1253,85 +1292,132 @@ export function formatWordTextEnhanced(
     return { success: false, changed: false, error: 'No target range specified for format_text' }
   }
 
+  const prevSelection = snapshotWordSelection(editor)
   const applied: string[] = []
   const cmds = editor.commands ?? {}
+  const initialChain = typeof editor.chain === 'function' ? editor.chain() : null
+  const useChain = Boolean(initialChain && typeof initialChain.run === 'function')
 
-  // Position editor selection on target range if command-based formatting is used.
-  if (typeof cmds.setTextSelection === 'function') {
-    cmds.setTextSelection({ from, to })
-  }
+  let chain = useChain ? initialChain : null
+  let selectionMutated = false
+  let selectionRestoredInChain = false
 
-  const runToggle = (want: boolean | undefined, setCmd: string, unsetCmd: string, toggleCmd: string, markName: string) => {
-    if (want === undefined) return
-    if (want && typeof cmds[setCmd] === 'function') {
-      cmds[setCmd]()
-      applied.push(markName)
-    } else if (!want && typeof cmds[unsetCmd] === 'function') {
-      cmds[unsetCmd]()
-      applied.push(`unset:${markName}`)
-    } else if (typeof cmds[toggleCmd] === 'function') {
-      const active = typeof editor.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
-      if (active !== want) cmds[toggleCmd]()
-      applied.push(want ? markName : `unset:${markName}`)
-    }
-  }
+  const hasCmd = (cmdName: string): boolean =>
+    useChain ? typeof chain?.[cmdName] === 'function' : typeof cmds[cmdName] === 'function'
 
-  runToggle(command.bold, 'setBold', 'unsetBold', 'toggleBold', 'bold')
-  runToggle(command.italic, 'setItalic', 'unsetItalic', 'toggleItalic', 'italic')
-  runToggle(command.underline, 'setUnderline', 'unsetUnderline', 'toggleUnderline', 'underline')
-  runToggle(command.strike, 'setStrike', 'unsetStrike', 'toggleStrike', 'strike')
-
-  if (typeof command.color === 'string' && command.color.trim()) {
-    if (typeof cmds.setColor === 'function') {
-      cmds.setColor(command.color.trim())
-      applied.push(`color:${command.color.trim()}`)
+  const invoke = (cmdName: string, ...args: unknown[]): boolean => {
+    if (!hasCmd(cmdName)) return false
+    if (useChain) {
+      const next = chain[cmdName](...args)
+      if (next) chain = next
+    } else {
+      cmds[cmdName](...args)
     }
-  }
-  if (typeof command.highlight === 'string' && command.highlight.trim()) {
-    if (typeof cmds.setHighlight === 'function') {
-      cmds.setHighlight({ color: command.highlight.trim() })
-      applied.push(`highlight:${command.highlight.trim()}`)
-    }
-  }
-  if (typeof command.fontFamily === 'string' && command.fontFamily.trim()) {
-    if (typeof cmds.setFontFamily === 'function') {
-      cmds.setFontFamily(command.fontFamily.trim())
-      applied.push(`fontFamily:${command.fontFamily.trim()}`)
-    }
-  }
-  if (typeof command.fontSize === 'number' && Number.isFinite(command.fontSize) && command.fontSize > 0) {
-    if (typeof cmds.setFontSize === 'function') {
-      cmds.setFontSize(`${command.fontSize}pt`)
-      applied.push(`fontSize:${command.fontSize}pt`)
-    }
-  }
-  if (command.align && ['left', 'center', 'right', 'justify'].includes(command.align)) {
-    if (typeof cmds.setTextAlign === 'function') {
-      cmds.setTextAlign(command.align)
-      applied.push(`align:${command.align}`)
-    }
-  }
-  if (typeof command.headingLevel === 'number' && Number.isFinite(command.headingLevel)) {
-    const level = Math.floor(command.headingLevel)
-    if (level === 0 && typeof cmds.setParagraph === 'function') {
-      cmds.setParagraph()
-      applied.push('paragraph')
-    } else if (level >= 1 && level <= 6 && typeof cmds.setHeading === 'function') {
-      cmds.setHeading({ level })
-      applied.push(`heading:${level}`)
-    }
+    return true
   }
 
-  if (applied.length === 0) {
-    return { success: false, changed: false, error: 'No supported formatting attributes were applied' }
-  }
+  try {
+    if (useChain) {
+      if (hasCmd('setMeta')) {
+        invoke('setMeta', AGENT_EDIT_META_KEY, true)
+      } else if (hasCmd('command')) {
+        invoke('command', ({ tr }: { tr?: { setMeta?: (key: string, value: unknown) => unknown } }) => {
+          tr?.setMeta?.(AGENT_EDIT_META_KEY, true)
+          return true
+        })
+      }
+    }
 
-  return {
-    success: true,
-    changed: true,
-    applied,
-    blockIndex: targetBlockIndex,
-    offset: from,
+    // Position editor selection on target range if command-based formatting is used.
+    if (hasCmd('setTextSelection')) {
+      invoke('setTextSelection', { from, to })
+      if (!useChain) selectionMutated = true
+    } else if (useChain && typeof cmds.setTextSelection === 'function') {
+      cmds.setTextSelection({ from, to })
+      selectionMutated = true
+    }
+
+    const runToggle = (want: boolean | undefined, setCmd: string, unsetCmd: string, toggleCmd: string, markName: string) => {
+      if (want === undefined) return
+      if (want && hasCmd(setCmd)) {
+        invoke(setCmd)
+        applied.push(markName)
+      } else if (!want && hasCmd(unsetCmd)) {
+        invoke(unsetCmd)
+        applied.push(`unset:${markName}`)
+      } else if (hasCmd(toggleCmd)) {
+        const active = typeof editor.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
+        if (active !== want) invoke(toggleCmd)
+        applied.push(want ? markName : `unset:${markName}`)
+      }
+    }
+
+    runToggle(command.bold, 'setBold', 'unsetBold', 'toggleBold', 'bold')
+    runToggle(command.italic, 'setItalic', 'unsetItalic', 'toggleItalic', 'italic')
+    runToggle(command.underline, 'setUnderline', 'unsetUnderline', 'toggleUnderline', 'underline')
+    runToggle(command.strike, 'setStrike', 'unsetStrike', 'toggleStrike', 'strike')
+
+    if (typeof command.color === 'string' && command.color.trim()) {
+      if (invoke('setColor', command.color.trim())) {
+        applied.push(`color:${command.color.trim()}`)
+      }
+    }
+    if (typeof command.highlight === 'string' && command.highlight.trim()) {
+      if (invoke('setHighlight', { color: command.highlight.trim() })) {
+        applied.push(`highlight:${command.highlight.trim()}`)
+      }
+    }
+    if (typeof command.fontFamily === 'string' && command.fontFamily.trim()) {
+      if (invoke('setFontFamily', command.fontFamily.trim())) {
+        applied.push(`fontFamily:${command.fontFamily.trim()}`)
+      }
+    }
+    if (typeof command.fontSize === 'number' && Number.isFinite(command.fontSize) && command.fontSize > 0) {
+      if (invoke('setFontSize', `${command.fontSize}pt`)) {
+        applied.push(`fontSize:${command.fontSize}pt`)
+      }
+    }
+    if (command.align && ['left', 'center', 'right', 'justify'].includes(command.align)) {
+      if (invoke('setTextAlign', command.align)) {
+        applied.push(`align:${command.align}`)
+      }
+    }
+    if (typeof command.headingLevel === 'number' && Number.isFinite(command.headingLevel)) {
+      const level = Math.floor(command.headingLevel)
+      if (level === 0 && invoke('setParagraph')) {
+        applied.push('paragraph')
+      } else if (level >= 1 && level <= 6 && invoke('setHeading', { level })) {
+        applied.push(`heading:${level}`)
+      }
+    }
+
+    if (applied.length === 0) {
+      return { success: false, changed: false, error: 'No supported formatting attributes were applied' }
+    }
+
+    if (useChain) {
+      if (prevSelection && hasCmd('setTextSelection')) {
+        invoke('setTextSelection', clampWordSelection(editor, prevSelection))
+        selectionRestoredInChain = true
+      }
+      selectionMutated = true
+      chain.run()
+    }
+
+    return {
+      success: true,
+      changed: true,
+      applied,
+      blockIndex: targetBlockIndex,
+      offset: from,
+    }
+  } catch (err) {
+    selectionRestoredInChain = false
+    throw err
+  } finally {
+    if (selectionMutated && !selectionRestoredInChain) {
+      restoreWordSelection(editor, prevSelection)
+    }
   }
 }
 
@@ -1448,14 +1534,6 @@ export function editWordTableEnhanced(
     }
   }
 
-  // Structural table actions: move cursor to targeted cell (or first cell) and invoke command.
-  const anchorRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
-  const anchorCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
-  const anchorCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol) ?? table.cells[0]
-  if (anchorCell && typeof editor.commands?.setTextSelection === 'function') {
-    editor.commands.setTextSelection(Math.min(anchorCell.contentFrom + 1, anchorCell.contentTo))
-  }
-
   const commandMap: Record<string, string> = {
     add_row: 'addRowAfter',
     add_row_after: 'addRowAfter',
@@ -1472,7 +1550,22 @@ export function editWordTableEnhanced(
     delete_table: 'deleteTable',
   }
   const cmdName = commandMap[op]
-  if (cmdName && typeof editor.commands?.[cmdName] === 'function') {
+  if (!cmdName || typeof editor.commands?.[cmdName] !== 'function') {
+    return { success: false, changed: false, error: `Unsupported edit_table operation: ${command.operation}` }
+  }
+
+  // Structural table actions: move cursor to targeted cell (or first cell) and invoke command.
+  const prevSelection = snapshotWordSelection(editor)
+  const anchorRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
+  const anchorCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
+  const anchorCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol) ?? table.cells[0]
+  let selectionMutated = false
+  try {
+    if (anchorCell && typeof editor.commands?.setTextSelection === 'function') {
+      const anchorPos = Math.min(anchorCell.contentFrom + 1, anchorCell.contentTo)
+      editor.commands.setTextSelection({ from: anchorPos, to: anchorPos })
+      selectionMutated = true
+    }
     editor.commands[cmdName]()
     return {
       success: true,
@@ -1481,9 +1574,11 @@ export function editWordTableEnhanced(
       tableIndex: tableIdx,
       offset: anchorCell?.contentFrom,
     }
+  } finally {
+    if (selectionMutated) {
+      restoreWordSelection(editor, prevSelection)
+    }
   }
-
-  return { success: false, changed: false, error: `Unsupported edit_table operation: ${command.operation}` }
 }
 
 export function deleteWordBlockEnhanced(
