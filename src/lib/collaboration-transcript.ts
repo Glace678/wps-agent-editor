@@ -101,6 +101,18 @@ type InternalItem =
   | (SystemTranscriptItem & { hidden?: boolean })
 
 const TOOL_BLOCK = /```tool[\s\S]*?```/gi
+const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer):/
+
+/**
+ * Strips known event-phase prefixes (`start:`, `stream:`, `message:`,
+ * `question:`, `answer:`) from an `operationId` so events belonging to the
+ * same agent invocation and round share a single correlation key.
+ */
+export function normalizeInvocationKey(operationId?: string): string | undefined {
+  if (!operationId) return undefined
+  const normalized = operationId.replace(OPERATION_PHASE_PREFIX, '')
+  return normalized || undefined
+}
 
 /**
  * Model outputs contain raw ```tool fences (delegation/document calls). Strip
@@ -222,7 +234,7 @@ interface TranscriptContext {
     tone: SystemTranscriptItem['tone'],
     params?: Record<string, string>,
   ): void
-  settleTyping(agentId?: string): void
+  settleTyping(agentId?: string, operationId?: string): void
   settleAllTyping(): void
   /**
    * Finalizes every still-streaming speech bubble. Called when a run ends with
@@ -233,8 +245,13 @@ interface TranscriptContext {
   settleAllSpeech(): void
   pushTyping(event: AgentCollaborationEvent): void
   /** Creates a bubble or merges the text into the bubble keyed by operationId. */
-  upsertSpeech(event: AgentCollaborationEvent, text: string, streaming: boolean): void
+  upsertSpeech(
+    event: AgentCollaborationEvent,
+    text: string,
+    streaming: boolean,
+  ): string | undefined
   findSpeechForAgent(agentId: string): HiddenSpeech | undefined
+  findSpeechForEvent(event: AgentCollaborationEvent): HiddenSpeech | undefined
   speechKeyForOperation(operationId: string): string | undefined
   markSpeechSettled(key: string): void
   isSpeechSettled(key: string): boolean
@@ -251,8 +268,14 @@ function createTranscriptContext(
   mode: CollaborationMode,
 ): TranscriptContext {
   const items: InternalItem[] = []
+  const itemsByKey = new Map<string, InternalItem>()
   let uid = 0
   const nextKey = () => `item-${uid++}`
+
+  const pushItem = (item: InternalItem) => {
+    items.push(item)
+    itemsByKey.set(item.key, item)
+  }
 
   const speechByOperation = new Map<string, string>()
   const lastSpeechByAgent = new Map<string, string>()
@@ -262,15 +285,26 @@ function createTranscriptContext(
   // delegation rounds).
   const settledSpeech = new Set<string>()
   const typingByAgent = new Map<string, string>()
+  const typingByInvocation = new Map<string, string>()
 
   const identityOfRef: TranscriptContext['identityOfRef'] = (ref) =>
     resolveAgentIdentity(ref, agents)
 
-  const settleTyping = (agentId?: string) => {
+  const settleTyping = (agentId?: string, operationId?: string) => {
+    const invocationKey = normalizeInvocationKey(operationId)
+    if (invocationKey) {
+      const key = typingByInvocation.get(invocationKey)
+      if (key) {
+        const item = itemsByKey.get(key)
+        if (item) item.hidden = true
+        typingByInvocation.delete(invocationKey)
+        return
+      }
+    }
     if (!agentId) return
     const key = typingByAgent.get(agentId)
     if (!key) return
-    const item = items.find((entry) => entry.key === key)
+    const item = itemsByKey.get(key)
     if (item) item.hidden = true
     typingByAgent.delete(agentId)
   }
@@ -280,6 +314,7 @@ function createTranscriptContext(
       if (item.kind === 'typing') item.hidden = true
     }
     typingByAgent.clear()
+    typingByInvocation.clear()
   }
 
   // wps_06 A4: cancellation/error must end the run for speech bubbles too.
@@ -297,20 +332,25 @@ function createTranscriptContext(
     tone,
     params = {},
   ) => {
-    items.push({ kind: 'system', key: nextKey(), tone, messageKey, params })
+    pushItem({ kind: 'system', key: nextKey(), tone, messageKey, params })
   }
 
   const pushTyping: TranscriptContext['pushTyping'] = (event) => {
     if (!event.agentId) return
-    settleTyping(event.agentId)
+    const invocationKey = normalizeInvocationKey(event.operationId)
+    settleTyping(event.agentId, event.operationId)
     const key = nextKey()
-    items.push({
+    pushItem({
       kind: 'typing',
       key,
       agent: identityOfRef(event),
       clusterHead: true,
     })
-    typingByAgent.set(event.agentId, key)
+    if (invocationKey) {
+      typingByInvocation.set(invocationKey, key)
+    } else {
+      typingByAgent.set(event.agentId, key)
+    }
   }
 
   const upsertSpeech: TranscriptContext['upsertSpeech'] = (
@@ -319,19 +359,24 @@ function createTranscriptContext(
     streaming,
   ) => {
     const agent = identityOfRef(event)
-    if (!agent.agentId) return
-    settleTyping(agent.agentId)
-    const operationKey = event.operationId ? speechByOperation.get(event.operationId) : undefined
+    if (!agent.agentId) return undefined
+    settleTyping(agent.agentId, event.operationId)
+    const normalizedKey = normalizeInvocationKey(event.operationId)
+    const operationKey =
+      (normalizedKey ? speechByOperation.get(normalizedKey) : undefined)
+      ?? (event.operationId ? speechByOperation.get(event.operationId) : undefined)
     if (operationKey) {
-      const item = items.find((entry) => entry.key === operationKey)
+      const item = itemsByKey.get(operationKey)
       if (item && item.kind === 'speech') {
         item.text = text
         item.streaming = streaming
-        return
+        if (event.operationId) speechByOperation.set(event.operationId, item.key)
+        if (normalizedKey) speechByOperation.set(normalizedKey, item.key)
+        return item.key
       }
     }
     const key = nextKey()
-    items.push({
+    pushItem({
       kind: 'speech',
       key,
       agent,
@@ -340,23 +385,43 @@ function createTranscriptContext(
       clusterHead: true,
     })
     if (event.operationId) speechByOperation.set(event.operationId, key)
+    if (normalizedKey) speechByOperation.set(normalizedKey, key)
     lastSpeechByAgent.set(agent.agentId, key)
+    return key
   }
 
   const findSpeechForAgent = (agentId: string): HiddenSpeech | undefined => {
     const key = lastSpeechByAgent.get(agentId)
     if (key === undefined) return undefined
-    const item = items.find((entry) => entry.key === key)
+    const item = itemsByKey.get(key)
     return item?.kind === 'speech' ? item : undefined
+  }
+
+  const speechKeyForOperation = (operationId: string): string | undefined => {
+    const normalizedKey = normalizeInvocationKey(operationId)
+    return (normalizedKey ? speechByOperation.get(normalizedKey) : undefined)
+      ?? speechByOperation.get(operationId)
+  }
+
+  const findSpeechForEvent = (
+    event: AgentCollaborationEvent,
+  ): HiddenSpeech | undefined => {
+    const normalizedKey = normalizeInvocationKey(event.operationId)
+    if (normalizedKey) {
+      const key = speechByOperation.get(normalizedKey)
+        ?? (event.operationId ? speechByOperation.get(event.operationId) : undefined)
+      if (key === undefined) return undefined
+      const item = itemsByKey.get(key)
+      return item?.kind === 'speech' ? item : undefined
+    }
+    return event.agentId ? findSpeechForAgent(event.agentId) : undefined
   }
 
   return {
     mode,
     items,
     nextKey,
-    commitItem: (item) => {
-      items.push(item)
-    },
+    commitItem: pushItem,
     pushSystem,
     settleTyping,
     settleAllTyping,
@@ -364,7 +429,8 @@ function createTranscriptContext(
     pushTyping,
     upsertSpeech,
     findSpeechForAgent,
-    speechKeyForOperation: (operationId) => speechByOperation.get(operationId),
+    findSpeechForEvent,
+    speechKeyForOperation,
     markSpeechSettled: (key) => {
       settledSpeech.add(key)
     },
@@ -412,7 +478,7 @@ const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
   if (!event.content) return
   const visible = stripToolFences(event.content)
   const agentId = event.agentId
-  const activeSpeech = agentId ? ctx.findSpeechForAgent(agentId) : undefined
+  const activeSpeech = agentId ? ctx.findSpeechForEvent(event) : undefined
   const lastKey = activeSpeech?.key
   // Finalize the still-streaming bubble of the current turn only. When
   // no previous speech item exists (e.g. a tool-only message arriving
@@ -427,9 +493,9 @@ const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
     } else {
       // Tool-only turn: the delegation card / system line replaces it.
       // Only hide the prior bubble when we can tie it to THIS turn — via
-      // a shared operation id or a still-streaming bubble. If the last
-      // bubble belongs to an earlier, already-answered turn, leave it
-      // visible and just clear the typing row instead.
+      // a shared normalized invocation key or a still-streaming bubble. If
+      // the last bubble belongs to an earlier, already-answered turn, leave
+      // it visible and just clear the typing row instead.
       const belongsToCurrentTurn =
         (event.operationId !== undefined
           && ctx.speechKeyForOperation(event.operationId) === lastKey)
@@ -439,17 +505,16 @@ const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
         ctx.markSpeechSettled(lastKey)
       }
     }
-    ctx.settleTyping(agentId)
+    ctx.settleTyping(agentId, event.operationId)
     return
   }
   // A later finalized turn (or a message without preceding stream
   // frames) becomes its own bubble.
   if (visible && agentId) {
-    ctx.upsertSpeech(event, visible, false)
-    const fresh = ctx.findSpeechForAgent(agentId)
-    if (fresh) ctx.markSpeechSettled(fresh.key)
+    const freshKey = ctx.upsertSpeech(event, visible, false)
+    if (freshKey) ctx.markSpeechSettled(freshKey)
   }
-  ctx.settleTyping(agentId)
+  ctx.settleTyping(agentId, event.operationId)
 }
 
 const onAgentDelegated: TranscriptEventHandler = (event, ctx) => {

@@ -89,10 +89,7 @@ pub(super) fn start_python(
         stop_session(&session);
         return Err(error);
     }
-    spawn_pdb_reader(session.clone(), stdout);
-    spawn_output_reader(session.clone(), stderr, "stderr");
-    spawn_child_monitor(session.clone());
-    emit_event(&session, json!({ "event": "started", "kind": "python" }));
+    let _ = start_python_io(session, stdout, stderr);
     Ok(DebugStartResult {
         ok: true,
         kind: Some("python"),
@@ -101,10 +98,29 @@ pub(super) fn start_python(
     })
 }
 
-fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + 'static) {
+pub(super) fn start_python_io(
+    session: Arc<DebugSession>,
+    stdout: impl Read + Send + 'static,
+    stderr: impl Read + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    emit_event(&session, json!({ "event": "started", "kind": "python" }));
+    let mut readers = Vec::new();
+    if let Some(handle) = spawn_pdb_reader(session.clone(), stdout) {
+        readers.push(handle);
+    }
+    if let Some(handle) = spawn_output_reader(session.clone(), stderr, "stderr") {
+        readers.push(handle);
+    }
+    spawn_child_monitor(session, readers)
+}
+
+pub(super) fn spawn_pdb_reader(
+    session: Arc<DebugSession>,
+    mut stdout: impl Read + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
     let session_id = session.id.clone();
     // wps_10 D1: previously `.ok()` silently swallowed a failed thread spawn.
-    if let Err(error) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name(format!("pdb-reader-{session_id}"))
         .spawn(move || {
             let mut bytes = [0_u8; 4096];
@@ -131,9 +147,18 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                         let keep = count.min(OUTPUT_LIMIT_BYTES - previous);
                         let mut text = String::new();
                         decoder.append(&bytes[..keep], &mut text);
-                        process_pdb_chunk(&session, &text);
+                        if !process_pdb_chunk(&session, &text) {
+                            log::warn!(
+                                "pdb reader stopping after event channel send failure for session {}",
+                                session.id
+                            );
+                            if keep < count && !session.stopping.swap(true, Ordering::SeqCst) {
+                                let _ = terminate_child(&session);
+                            }
+                            break;
+                        }
                         if keep < count {
-                            emit_event(
+                            let _ = emit_event(
                                 &session,
                                 json!({ "event": "error", "messageKey": "debugger.outputLimit" }),
                             );
@@ -145,15 +170,18 @@ fn spawn_pdb_reader(session: Arc<DebugSession>, mut stdout: impl Read + Send + '
                     }
                 }
             }
-        })
-    {
-        log::error!("failed to start pdb reader thread for session {session_id}: {error}");
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::error!("failed to start pdb reader thread for session {session_id}: {error}");
+            None
+        }
     }
 }
 
-fn process_pdb_chunk(session: &Arc<DebugSession>, text: &str) {
+fn process_pdb_chunk(session: &Arc<DebugSession>, text: &str) -> bool {
     let DebugControl::Python { stdin, parser } = &session.control else {
-        return;
+        return true;
     };
     let mut commands = Vec::new();
     let mut events = Vec::new();
@@ -180,16 +208,20 @@ fn process_pdb_chunk(session: &Arc<DebugSession>, text: &str) {
         }
     }
     for event in events {
-        if event.get("event").and_then(Value::as_str) == Some("exit") {
+        let sent = if event.get("event").and_then(Value::as_str) == Some("exit") {
             let code = event
                 .get("code")
                 .and_then(Value::as_i64)
                 .map(|code| code as i32);
-            emit_exit_once(session, code);
+            emit_exit_once(session, code)
         } else {
-            emit_event(session, event);
+            emit_event(session, event)
+        };
+        if !sent {
+            return false;
         }
     }
+    true
 }
 
 pub(super) fn handle_pdb_prompt(parser: &mut PdbParser) -> (Vec<String>, Vec<Value>) {

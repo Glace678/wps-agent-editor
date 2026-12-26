@@ -1,6 +1,6 @@
 use super::SuccessResult;
 use crate::{
-    error::AppResult,
+    error::{AppError, AppResult},
     files::ensure_file_can_be_opened,
     process::{
         debugger::{DebugBreakpoint, DebugCommand, DebugStartResult},
@@ -197,14 +197,14 @@ pub async fn process_terminal_start(
         )?,
         None => state.files.home_dir().to_path_buf(),
     };
-    crate::process::terminal::start(
-        window,
-        on_event,
-        request.session_id,
-        cwd,
-        request.cols.unwrap_or(120),
-        request.rows.unwrap_or(30),
-    )
+    let cols = request.cols.unwrap_or(120);
+    let rows = request.rows.unwrap_or(30);
+    let session_id = request.session_id;
+    tokio::task::spawn_blocking(move || {
+        crate::process::terminal::start(window, on_event, session_id, cwd, cols, rows)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Terminal start task failed: {error}")))?
 }
 
 #[tauri::command]
@@ -212,7 +212,11 @@ pub async fn process_terminal_write(
     request: TerminalWriteRequest,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    crate::process::terminal::write(&window, &request.session_id, request.data)?;
+    tokio::task::spawn_blocking(move || {
+        crate::process::terminal::write(&window, &request.session_id, request.data)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Terminal write task failed: {error}")))??;
     Ok(SuccessResult { success: true })
 }
 
@@ -221,7 +225,11 @@ pub async fn process_terminal_resize(
     request: TerminalResizeRequest,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    crate::process::terminal::resize(&window, &request.session_id, request.cols, request.rows)?;
+    tokio::task::spawn_blocking(move || {
+        crate::process::terminal::resize(&window, &request.session_id, request.cols, request.rows)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Terminal resize task failed: {error}")))??;
     Ok(SuccessResult { success: true })
 }
 
@@ -230,7 +238,11 @@ pub async fn process_terminal_kill(
     session_id: String,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    Ok(SuccessResult {
-        success: crate::process::terminal::kill(window.label(), &session_id)?,
+    let window_label = window.label().to_owned();
+    let success = tokio::task::spawn_blocking(move || {
+        crate::process::terminal::kill(&window_label, &session_id)
     })
+    .await
+    .map_err(|error| AppError::internal(format!("Terminal kill task failed: {error}")))??;
+    Ok(SuccessResult { success })
 }

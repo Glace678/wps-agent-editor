@@ -397,6 +397,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
   type CachedCompositeBorder = {
     border: Partial<ExcelJS.Borders>
     borderOnlyByType: Map<ExcelJS.ValueType, Partial<ExcelJS.Style>>
+    styledByExisting: WeakMap<object, Map<ExcelJS.ValueType, Partial<ExcelJS.Style>>>
   }
 
   const sideByRef = new Map<FortuneBorderSide, CachedExcelSide | null>()
@@ -467,7 +468,11 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
             if (leftEntry) border.left = leftEntry.excel
             if (bottomEntry) border.bottom = bottomEntry.excel
             if (rightEntry) border.right = rightEntry.excel
-            cached = { border, borderOnlyByType: new Map() }
+            cached = {
+              border,
+              borderOnlyByType: new Map(),
+              styledByExisting: new WeakMap(),
+            }
             compositeCache.set(compositeKey, cached)
           }
           composite = cached
@@ -480,7 +485,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
       }
       if (!composite) continue
 
-      const { border, borderOnlyByType } = composite
+      const { border, borderOnlyByType, styledByExisting } = composite
       if (!row) row = worksheet.getRow(r + 1)
       const excelCell = row.getCell(c + 1)
       const existingStyle = excelCell.style
@@ -490,25 +495,34 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
           || existingStyle.alignment !== undefined
           || existingStyle.numFmt !== undefined
           || existingStyle.protection !== undefined)
+      const cellType = excelCell.type
 
       if (!hasOtherStyle) {
         // Share an immutable border-only style object per (border, cellType)
         // so ExcelJS StylesXform.weakMap hits in O(1) during serialization,
         // while also detaching merged slave cells from master.style.
-        const cellType = excelCell.type
         let sharedStyle = borderOnlyByType.get(cellType)
         if (!sharedStyle) {
           sharedStyle = { border }
           borderOnlyByType.set(cellType, sharedStyle)
         }
         excelCell.style = sharedStyle
-      } else if (excelCell.isMerged) {
-        // ExcelJS shares one `style` object across a merged master and its
-        // slave cells; clone `style` before attaching `border` so slave edge
-        // borders never overwrite master borders and master borders never leak.
-        excelCell.style = { ...existingStyle, border }
       } else {
-        excelCell.border = border
+        // Copy-on-write per (existingStyle, border, cellType) so attaching a
+        // border never mutates a workbook-shared style object (or a merged
+        // master/slave style) while still sharing identical styled+bordered
+        // combinations in O(1) for ExcelJS StylesXform.
+        let byType = styledByExisting.get(existingStyle)
+        if (!byType) {
+          byType = new Map()
+          styledByExisting.set(existingStyle, byType)
+        }
+        let combinedStyle = byType.get(cellType)
+        if (!combinedStyle) {
+          combinedStyle = { ...existingStyle, border }
+          byType.set(cellType, combinedStyle)
+        }
+        excelCell.style = combinedStyle
       }
     }
   }
