@@ -1,34 +1,46 @@
-import { desktopApi } from '@/platform'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AppError, desktopApi } from '@/platform'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, X } from 'lucide-react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
-import type { Op, Sheet } from '@fortune-sheet/core'
+import { defaultSettings, type Op, type Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
+import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
+import { parseA1Ref } from '../agent/excel-document-ops'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
-import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheets } from '../utils/xlsx-convert'
+import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheetsWithMetadata } from '../utils/xlsx-convert'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
   invalidateCachedWorkbookSheets,
+  normalizeWorkbookCacheKey,
   setCachedWorkbookSheets,
 } from '../utils/xlsx-workbook-cache'
 import { createFallbackSystemFontFaces, getCachedSystemFontFaces, loadSystemFontFaces, type SystemFontFace } from '../utils/system-fonts'
 import { attachExcelLiveResize, type FortuneWorkbookApiLike } from '../utils/excel-live-resize'
 import { attachExcelFrameScroll } from '../utils/excel-frame-scroll'
 import { attachExcelToolbarPopupBoundary } from '../utils/excel-toolbar-popup-boundary'
+import { getCappedExcelDevicePixelRatio, releaseExcelCanvases } from '../utils/excel-viewport-lifecycle'
+import {
+  resolveExcelShortcutCommand,
+  shouldIgnoreExcelShortcutEvent,
+  type ExcelShortcutCommand,
+} from '../utils/excel-shortcut-dispatch'
 import { useExcelToolbarColors } from './use-excel-toolbar-colors'
 import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
+import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
+import { createExcelPrintController } from '../excel-print'
 
 configureFortuneRendering()
 
@@ -38,9 +50,16 @@ interface ExcelEditorProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
 const DIRTY_CHECK_SETTLE_MS = 120
+
+// Fortune Sheet's default cellContextMenu exposes an unimplemented "chart"
+// entry with no handler in @fortune-sheet/react; omit it explicitly.
+const EXCEL_CELL_CONTEXT_MENU = (defaultSettings.cellContextMenu ?? []).filter(
+  (item) => item !== 'chart',
+)
 
 const INITIAL_CONTENT_ROOT_PATHS = new Set([
   'data',
@@ -68,21 +87,23 @@ const INITIAL_CONTENT_OPS = new Set([
 ])
 
 // --- color logic moved to utils/excel-color.ts ---
-export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave }: ExcelEditorProps) {
+export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: ExcelEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const shellRef = useRef<HTMLDivElement>(null)
   const workbookRef = useRef<(WorkbookInstance & {
     setToolbarWidth?: (width: number | null) => void
     syncViewportSize?: (forceRedraw?: boolean) => void
+    isEditingCell?: () => boolean
+    runToolbarCommand?: (command: ExcelShortcutCommand) => boolean
   }) | null>(null)
   const savePathRef = useRef(filePath)
   // File stat captured at open/save; compared before overwriting to detect
   // an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
+  const pendingConflictReloadRef = useRef<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
-  const mountedWorkbookRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   /** Ignore Fortune churn until the workbook has settled after open. */
@@ -98,10 +119,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const sheetsRef = useRef<Sheet[]>([])
   const onDirtyRef = useRef(onDirty)
   const onReadyRef = useRef(onReady)
+  const onSaveSuccessRef = useRef(onSaveSuccess)
   const translationRef = useRef(t)
   const [sheets, setSheets] = useState<Sheet[] | null>(null)
-  const [watchInitialEdits, setWatchInitialEdits] = useState(true)
-  const [error, setError] = useState(false)
+  const watchInitialEditsRef = useRef(true)
+  const [loadError, setLoadError] = useState<AppError | null>(null)
+  const [devicePixelRatio, setDevicePixelRatio] = useState(getCappedExcelDevicePixelRatio)
+  const [unsupportedChartCount, setUnsupportedChartCount] = useState(0)
+  const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
+  const hasUnsupportedChartsRef = useRef(false)
+  const hasUnsupportedCharts = unsupportedChartCount > 0
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
   // when async system font discovery finishes — zero remount, zero flicker.
@@ -114,6 +141,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   onDirtyRef.current = onDirty
   onReadyRef.current = onReady
+  onSaveSuccessRef.current = onSaveSuccess
   translationRef.current = t
 
   const cancelPendingDirtyCheck = useCallback(() => {
@@ -194,15 +222,20 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   useEffect(() => {
     let cancelled = false
     setSheets(null)
-    setWatchInitialEdits(true)
-    setError(false)
+    watchInitialEditsRef.current = true
+    setLoadError(null)
+    setUnsupportedChartCount(0)
+    setChartWarningDismissed(false)
+    hasUnsupportedChartsRef.current = false
     workbookRef.current = null
     readyRef.current = false
-    mountedWorkbookRef.current = false
     suppressDirtyRef.current = true
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
-    dirtyReportedRef.current = false
+    if (pendingConflictReloadRef.current !== filePath) {
+      pendingConflictReloadRef.current = null
+      dirtyReportedRef.current = false
+    }
     cancelPendingDirtyCheck()
     cancelBaselineSettle()
     baselineStatRef.current = null
@@ -241,10 +274,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           : null
         let loaded: Sheet[]
         let provisionalFingerprint: string
+        let chartCount = 0
         if (cachedHit) {
           prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
+          chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
         } else {
           let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
           prefetchedBuffer = null
@@ -253,9 +288,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             return
           }
           try {
-            loaded = sourceExtension === 'csv'
-              ? csvBufferToSheets(buffer)
-              : await xlsxBufferToSheets(buffer)
+            if (sourceExtension === 'csv') {
+              loaded = csvBufferToSheets(buffer)
+            } else {
+              const imported = await xlsxBufferToSheetsWithMetadata(buffer)
+              loaded = imported.sheets
+              chartCount = imported.unsupportedChartCount
+            }
           } finally {
             buffer = null
           }
@@ -264,9 +303,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           if (cancelled) return
           provisionalFingerprint = fingerprintExcelSheets(loaded)
           if (openStat.exists) {
-            setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint)
+            setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
+              hasUnsupportedCharts: chartCount > 0,
+              unsupportedChartCount: chartCount,
+            })
           }
         }
+        hasUnsupportedChartsRef.current = chartCount > 0
+        setUnsupportedChartCount(chartCount)
         sheetsRef.current = loaded
         lastContentSnapshotRef.current = loaded
         // Provisional baseline until Fortune expands the model after mount.
@@ -274,7 +318,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         setSheets(loaded)
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
-        if (!cancelled) setError(true)
+        if (!cancelled) {
+          if (pendingConflictReloadRef.current === filePath) {
+            pendingConflictReloadRef.current = null
+          }
+          setLoadError(AppError.from(err))
+        }
       }
     }
 
@@ -299,17 +348,19 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         if (!isCurrent() || !readyRef.current || !workbookRef.current) {
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
-        const decision = await checkSaveConflict({
-          filePath,
-          baseline: baselineStatRef.current,
-          stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
-          conflictMessage: t('appShell.externalSaveConflict'),
-        })
+        const decision = desktopApi.files.getGrantId(filePath)
+          ? await checkSaveConflict({
+              filePath,
+              baseline: baselineStatRef.current,
+              stat: (path) => desktopApi.files.stat(path),
+              confirm: (message) => window.confirm(message),
+              conflictMessage: t('appShell.externalSaveConflict'),
+            })
+          : 'proceed'
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         if (decision === 'reload') {
+          pendingConflictReloadRef.current = filePath
           cancelPendingDirtyCheck()
-          onSaveSuccess()
           setReloadToken((value) => value + 1)
           return
         }
@@ -320,6 +371,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           const selected = await desktopApi.files.selectSaveFile(defaultName)
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
           target = selected.path
+        }
+        const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
+        if (hasUnsupportedChartsRef.current && overwritesOriginal) {
+          const confirmed = window.confirm(t('excelEditor.unsupportedChartsSaveConfirm'))
+          if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
         }
         // Snapshot after confirmation. Edits to the same tab while serializing
         // or writing must remain dirty instead of being mistaken for saved.
@@ -341,6 +397,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         invalidateCachedWorkbookSheets(filePath)
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
+        if (overwritesOriginal && hasUnsupportedChartsRef.current) {
+          hasUnsupportedChartsRef.current = false
+          setUnsupportedChartCount(0)
+        }
         const previousBaselineStat = baselineStatRef.current
         try {
           const stat = await desktopApi.files.stat(target)
@@ -380,6 +440,31 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => onRegisterSave(null)
   }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, reloadToken, setCurrentFile, t])
 
+  useEffect(() => {
+    if (!sheets) {
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createExcelPrintController({
+      getActiveSheet: () => {
+        try {
+          const active = workbookRef.current?.getSheet?.()
+          if (active) return active
+        } catch {
+          // Fall back to the latest sheet snapshot if Fortune Sheet is mid-transition.
+        }
+        const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
+        if (!liveSheets?.length) return null
+        return liveSheets.find((sheet) => sheet.status === 1) ?? liveSheets[0] ?? null
+      },
+    })
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [onRegisterPrint, sheets])
+
   useEffect(() => registerDocumentDirtyProbe(filePath, () => {
     if (dirtyReportedRef.current) return true
     if (suppressDirtyRef.current) return false
@@ -411,6 +496,27 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     const shell = shellRef.current
     if (!shell || !sheets || !fontLibraryReady) return
     return attachExcelToolbarPopupBoundary(shell)
+  }, [sheets, fontLibraryReady])
+
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) return
+
+    const handleExcelShortcutKeyDown = (event: KeyboardEvent) => {
+      const api = workbookRef.current
+      if (!api?.runToolbarCommand) return
+      if (shouldIgnoreExcelShortcutEvent(shell, event, api.isEditingCell?.())) return
+      const command = resolveExcelShortcutCommand(event)
+      if (!command) return
+      if (!api.runToolbarCommand(command)) return
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    shell.addEventListener('keydown', handleExcelShortcutKeyDown, true)
+    return () => {
+      shell.removeEventListener('keydown', handleExcelShortcutKeyDown, true)
+    }
   }, [sheets, fontLibraryReady])
 
   useExcelToolbarColors({
@@ -448,7 +554,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     )
     lastContentSnapshotRef.current = data
     if (suppressDirtyRef.current) return
-    if (!contentReferencesUnchanged) {
+    if (!contentReferencesUnchanged && !documentBridge.isAgentMutating()) {
       // Notify the AI document bridge of genuine user content edits so
       // concurrent agent writes detect revision conflicts on spreadsheets.
       documentBridge.markUserEdit()
@@ -459,7 +565,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }, [scheduleDirtyCheck])
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
-    if (!suppressDirtyRef.current || dirtyReportedRef.current) return
+    if (!watchInitialEditsRef.current || !suppressDirtyRef.current) return
     // Fortune uses noHistory for workbook hydration. Regular keyboard/paste/
     // toolbar transactions report real content patches, not selection alone.
     if (!operations.some(({ id, path, op }) =>
@@ -467,29 +573,32 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       || INITIAL_CONTENT_OPS.has(op),
     )) return
 
-    documentBridge.markUserEdit()
-    // The engine emits operations inside its state updater. Keep the close
-    // probe authoritative immediately, but notify the shell after the updater
-    // returns instead of updating a separate React component from render.
-    dirtyReportedRef.current = true
-    const generation = loadGenerationRef.current
-    queueMicrotask(() => {
-      if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
-    })
+    if (!documentBridge.isAgentMutating()) {
+      documentBridge.markUserEdit()
+    }
+    if (!dirtyReportedRef.current) {
+      // The engine emits operations inside its state updater. Keep the close
+      // probe authoritative immediately, but notify the shell after the updater
+      // returns instead of updating a separate React component from render.
+      dirtyReportedRef.current = true
+      const generation = loadGenerationRef.current
+      queueMicrotask(() => {
+        if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
+      })
+    }
   }, [])
 
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
-    if (!api) {
-      mountedWorkbookRef.current = false
-      return
-    }
-    if (!mountedWorkbookRef.current) {
-      mountedWorkbookRef.current = true
-      documentBridge.setExcel(api, filePath)
-    }
+    if (!api) return
+    documentBridge.setExcel(api, filePath)
     if (readyRef.current) return
     readyRef.current = true
+    if (pendingConflictReloadRef.current === filePath) {
+      pendingConflictReloadRef.current = null
+      dirtyReportedRef.current = false
+      onSaveSuccessRef.current()
+    }
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
     // (Single rAF was too short �?click/selection still looked "dirty".)
     cancelBaselineSettle()
@@ -506,7 +615,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       // dirty flag stays set until a successful save of the current snapshot.
       if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
       suppressDirtyRef.current = false
-      setWatchInitialEdits(false)
+      watchInitialEditsRef.current = false
     }, 500)
     onReadyRef.current()
   }, [cancelBaselineSettle, filePath])
@@ -531,6 +640,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
     const updateDprAndRedraw = () => {
       if (disposed) return
+      setDevicePixelRatio(getCappedExcelDevicePixelRatio())
       const api = workbookRef.current
       if (!api) {
         attach()
@@ -554,9 +664,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       mql.addEventListener('change', updateDprAndRedraw)
     }
 
+    const unsubscribeScale = subscribeWindowScaleFactor(() => {
+      updateDprAndRedraw()
+    })
+
     attach()
     return () => {
       disposed = true
+      unsubscribeScale()
       mql?.removeEventListener('change', updateDprAndRedraw)
     }
   }, [])
@@ -566,6 +681,90 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     const stop = startDprWatcher()
     return () => stop?.()
   }, [startDprWatcher])
+
+  useLayoutEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets) return
+    return () => {
+      releaseExcelCanvases(shell)
+    }
+  }, [filePath, reloadToken, workbookLanguage, sheets])
+
+  useEffect(() => {
+    let pendingScrollFrame: number | null = null
+
+    const cancelPendingScroll = () => {
+      if (pendingScrollFrame === null) return
+      window.cancelAnimationFrame(pendingScrollFrame)
+      pendingScrollFrame = null
+    }
+
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
+      if (event.engine !== 'excel' || event.type !== 'operation-applied') return
+      const workbook = workbookRef.current
+      if (!workbook) return
+
+      const position = event.position
+      const range = event.range
+      const parsedRef = typeof position?.ref === 'string' ? parseA1Ref(position.ref) : null
+      const targetSheetName = position?.sheet ?? range?.start.sheet ?? parsedRef?.sheet
+      const startRow = range?.start.row ?? position?.row ?? parsedRef?.row
+      const startCol = range?.start.col ?? position?.col ?? parsedRef?.col
+      const endRow = range?.end?.row ?? startRow
+      const endCol = range?.end?.col ?? startCol
+      if (targetSheetName === undefined && (startRow === undefined || startCol === undefined)) return
+
+      try {
+        const allSheets = workbook.getAllSheets?.() ?? []
+        const targetSheet = targetSheetName
+          ? (allSheets.find((s) => s.name === targetSheetName)
+            ?? allSheets.find((s) => s.name?.toLowerCase() === targetSheetName.toLowerCase()))
+          : (allSheets.find((s) => Number(s.status) === 1) ?? allSheets[0])
+
+        let switchedSheet = false
+        if (targetSheet?.id && Number(targetSheet.status) !== 1 && typeof workbook.activateSheet === 'function') {
+          workbook.activateSheet({ id: targetSheet.id })
+          switchedSheet = true
+        }
+
+        if (typeof startRow === 'number' && typeof startCol === 'number') {
+          const r0 = Math.max(0, Math.min(startRow, endRow ?? startRow))
+          const r1 = Math.max(r0, endRow ?? startRow)
+          const c0 = Math.max(0, Math.min(startCol, endCol ?? startCol))
+          const c1 = Math.max(c0, endCol ?? startCol)
+          const sheetOpts = targetSheet?.id ? { id: targetSheet.id } : undefined
+          if (typeof workbook.setSelection === 'function') {
+            workbook.setSelection([{ row: [r0, r1], column: [c0, c1] }], sheetOpts)
+          }
+          if (typeof workbook.scroll === 'function') {
+            const scrollOptions = {
+              targetRow: Math.max(0, r0 - 2),
+              targetColumn: Math.max(0, c0 - 1),
+            }
+            cancelPendingScroll()
+            workbook.scroll(scrollOptions)
+            if (switchedSheet) {
+              pendingScrollFrame = window.requestAnimationFrame(() => {
+                pendingScrollFrame = null
+                try {
+                  workbookRef.current?.scroll?.(scrollOptions)
+                } catch {
+                  /* Best-effort post-sheet-switch scroll must not throw. */
+                }
+              })
+            }
+          }
+        }
+      } catch {
+        /* Best-effort Excel auto-locate must not disrupt documentBridge.execute. */
+      }
+    })
+
+    return () => {
+      cancelPendingScroll()
+      unsubscribe()
+    }
+  }, [])
 
   // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
   // initSheetData populates `data` from `celldata`, so live sheets must be
@@ -589,10 +788,36 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheets, workbookLanguage])
 
-  if (error) {
+  if (loadError) {
+    const loadErrorMessage = loadError.code === 'dependency-missing'
+      ? t('excelEditor.converterMissing')
+      : loadError.code === 'timeout'
+        ? t('excelEditor.conversionTimeout')
+        : loadError.code === 'file-too-large'
+          ? t('excelEditor.fileTooLarge')
+          : loadError.code === 'conversion-failed'
+            ? t('excelEditor.conversionFailed')
+            : t('excelEditor.cannotLoadGeneric')
     return (
-      <div className="flex flex-1 items-center justify-center p-6 text-sm text-destructive">
-        {t('excelEditor.cannotLoadGeneric')}
+      <div
+        className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm"
+        data-testid="excel-load-error"
+        data-error-code={loadError.code}
+      >
+        <p className="max-w-md text-destructive">
+          {loadErrorMessage}
+        </p>
+        <button
+          type="button"
+          className="inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+          data-testid="excel-load-retry"
+          onClick={() => {
+            setLoadError(null)
+            setReloadToken((value) => value + 1)
+          }}
+        >
+          {t('excelEditor.retry')}
+        </button>
       </div>
     )
   }
@@ -606,26 +831,52 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }
 
   return (
-    <div
-      ref={shellRef}
-      // No permanent transform/will-change here: a persistently composited
-      // layer is exempt from Chromium's device-pixel snapping, and at
-      // fractional DPR (Windows 125%/134%/150%) the whole worksheet canvas
-      // gets bilinearly resampled into soft, blurry text. Promotion is applied
-      // only while panels animate (see fortune-sheet-theme.css).
-      className="excel-editor-shell h-full min-h-0 w-full"
-      data-manages-document-zoom
-      data-testid="excel-editor-shell"
-    >
-      <Workbook
-        key={`${filePath}:${reloadToken}:${workbookLanguage}`}
-        ref={handleWorkbookRef}
-        data={workbookData}
-        onChange={handleChange}
-        onOp={watchInitialEdits ? handleInitialOperations : undefined}
-        lang={workbookLanguage}
-        defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
-      />
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {hasUnsupportedCharts && !chartWarningDismissed && (
+        <div
+          role="alert"
+          data-testid="excel-unsupported-charts-banner"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span className="leading-snug">{t('excelEditor.unsupportedChartsBanner')}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setChartWarningDismissed(true)}
+            aria-label={t('excelEditor.dismissChartWarning')}
+            title={t('excelEditor.dismissChartWarning')}
+            data-testid="excel-unsupported-charts-dismiss"
+            className="shrink-0 rounded p-0.5 text-amber-800/80 transition-colors hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200/80 dark:hover:bg-amber-400/20 dark:hover:text-amber-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      <div
+        ref={shellRef}
+        // No permanent transform/will-change here: a persistently composited
+        // layer is exempt from Chromium's device-pixel snapping, and at
+        // fractional DPR (Windows 125%/134%/150%) the whole worksheet canvas
+        // gets bilinearly resampled into soft, blurry text. Promotion is applied
+        // only while panels animate (see fortune-sheet-theme.css).
+        className="excel-editor-shell min-h-0 w-full flex-1"
+        data-manages-document-zoom
+        data-testid="excel-editor-shell"
+      >
+        <Workbook
+          key={`${filePath}:${reloadToken}:${workbookLanguage}`}
+          ref={handleWorkbookRef}
+          data={workbookData}
+          devicePixelRatio={devicePixelRatio}
+          cellContextMenu={EXCEL_CELL_CONTEXT_MENU}
+          onChange={handleChange}
+          onOp={handleInitialOperations}
+          lang={workbookLanguage}
+          defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
+        />
+      </div>
     </div>
   )
 }

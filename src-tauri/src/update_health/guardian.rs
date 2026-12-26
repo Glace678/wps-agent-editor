@@ -211,14 +211,13 @@ pub(super) fn validate_storage_scope(state_path: &Path, state: &HealthState) -> 
     }
 }
 
-pub(super) fn spawn_guardian(
+pub(super) fn build_guardian_command(
     guardian_launch_path: &Path,
     guardian_payload_path: &Path,
     guardian_kind: &GuardianKind,
     state_path: &Path,
     transaction_id: &str,
-    seal: &str,
-) -> std::io::Result<std::process::Child> {
+) -> Command {
     let mut command = Command::new(guardian_launch_path);
     command
         .arg(GUARDIAN_FLAG)
@@ -226,8 +225,6 @@ pub(super) fn spawn_guardian(
         .arg(state_path)
         .arg(GUARDIAN_TOKEN_FLAG)
         .arg(transaction_id)
-        .arg(GUARDIAN_SEAL_FLAG)
-        .arg(seal)
         .env(GUARDIAN_PAYLOAD_ENV, guardian_payload_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -236,7 +233,25 @@ pub(super) fn spawn_guardian(
         command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
     detach_command(&mut command);
-    command.spawn()
+    command
+}
+
+pub(super) fn spawn_guardian(
+    guardian_launch_path: &Path,
+    guardian_payload_path: &Path,
+    guardian_kind: &GuardianKind,
+    state_path: &Path,
+    transaction_id: &str,
+    _seal: &str,
+) -> std::io::Result<std::process::Child> {
+    build_guardian_command(
+        guardian_launch_path,
+        guardian_payload_path,
+        guardian_kind,
+        state_path,
+        transaction_id,
+    )
+    .spawn()
 }
 
 pub(super) fn ensure_guardian_running(
