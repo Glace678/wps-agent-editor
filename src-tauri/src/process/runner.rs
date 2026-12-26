@@ -255,6 +255,11 @@ async fn build_plan(file: &Path, temp: &TempDir) -> AppResult<Option<RunPlan>> {
                 .file_stem()
                 .and_then(|value| value.to_str())
                 .unwrap_or("Main");
+            if !is_valid_java_identifier(class_name) {
+                return Err(AppError::invalid(format!(
+                    "Java file name is not a valid class identifier: {class_name}"
+                )));
+            }
             let package = java_package(&source_text);
             let qualified = package.map_or_else(
                 || class_name.to_owned(),
@@ -315,7 +320,10 @@ async fn build_plan(file: &Path, temp: &TempDir) -> AppResult<Option<RunPlan>> {
             &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
         )]),
         "ps1" => interpreted(&[("pwsh", &["-NoProfile", "-File"])]),
-        "bat" | "cmd" if cfg!(windows) => interpreted(&[("cmd.exe", &["/d", "/c"])]),
+        "bat" | "cmd" if cfg!(windows) => {
+            validate_windows_batch_path(&source)?;
+            interpreted(&[("cmd.exe", &["/d", "/c"])])
+        }
         _ => return Ok(None),
     };
     Ok(Some(plan))
@@ -567,11 +575,92 @@ fn display_command(spec: &CommandSpec) -> String {
         .join(" ")
 }
 
+fn validate_windows_batch_path(path: &str) -> AppResult<()> {
+    if let Some(ch) = path.chars().find(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | '^' | '%' | '!' | '<' | '>' | '(' | ')' | '"' | ';' | '\r' | '\n' | '\0'
+        ) || ch.is_control()
+    }) {
+        return Err(AppError::invalid(format!(
+            "Windows batch script path contains disallowed character: {ch:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_java_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn is_valid_java_package(value: &str) -> bool {
+    !value.is_empty() && value.split('.').all(is_valid_java_identifier)
+}
+
+fn skip_java_ws_and_comments(source: &str, mut idx: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if source[idx..].starts_with("//") {
+            idx += 2;
+            if let Some(newline) = source[idx..].find(['\n', '\r']) {
+                idx += newline + 1;
+            } else {
+                return bytes.len();
+            }
+        } else if source[idx..].starts_with("/*") {
+            idx += 2;
+            if let Some(end) = source[idx..].find("*/") {
+                idx += end + 2;
+            } else {
+                return bytes.len();
+            }
+        } else {
+            return idx;
+        }
+    }
+}
+
 fn java_package(source: &str) -> Option<&str> {
-    source.lines().find_map(|line| {
-        let value = line.trim().strip_prefix("package ")?.trim();
-        value.strip_suffix(';').map(str::trim)
-    })
+    let mut idx = 0;
+    if source.starts_with('\u{feff}') {
+        idx += '\u{feff}'.len_utf8();
+    }
+    idx = skip_java_ws_and_comments(source, idx);
+    if !source[idx..].starts_with("package") {
+        return None;
+    }
+    idx += "package".len();
+    let after_keyword = skip_java_ws_and_comments(source, idx);
+    if after_keyword == idx {
+        return None;
+    }
+    idx = after_keyword;
+    let mut end = idx;
+    for (offset, ch) in source[idx..].char_indices() {
+        let pos = idx + offset;
+        if ch.is_ascii_whitespace()
+            || ch == ';'
+            || source[pos..].starts_with("//")
+            || source[pos..].starts_with("/*")
+        {
+            break;
+        }
+        end = pos + ch.len_utf8();
+    }
+    let candidate = &source[idx..end];
+    let after_name = skip_java_ws_and_comments(source, end);
+    if !source[after_name..].starts_with(';') {
+        return None;
+    }
+    is_valid_java_package(candidate).then_some(candidate)
 }
 
 /// Truncate merged output to OUTPUT_LIMIT_BYTES. `String::truncate` panics
@@ -636,6 +725,102 @@ mod tests {
             Some("com.example")
         );
         assert_eq!(java_package("class Main {}"), None);
+    }
+
+    #[test]
+    fn java_package_skips_comments_and_validates_identifiers() {
+        assert_eq!(
+            java_package("/*\npackage -version;\n*/\nclass Main {}"),
+            None
+        );
+        assert_eq!(
+            java_package("/*\npackage @example_argfile;\n*/\nclass Main {}"),
+            None
+        );
+        assert_eq!(
+            java_package("/*\npackage -XX:+PrintFlagsFinal;\n*/\nclass Main {}"),
+            None
+        );
+        assert_eq!(java_package("// package -version;\nclass Main {}"), None);
+        assert_eq!(java_package("package -version;\nclass Main {}"), None);
+        assert_eq!(
+            java_package("package @example_argfile;\nclass Main {}"),
+            None
+        );
+        assert_eq!(
+            java_package("package -XX:+PrintFlagsFinal;\nclass Main {}"),
+            None
+        );
+        assert_eq!(java_package("package com..example;\nclass Main {}"), None);
+        assert_eq!(java_package("package 123.example;\nclass Main {}"), None);
+        assert_eq!(
+            java_package(
+                "/* license header\n * package -version;\n */\n// header comment\npackage com.example; // trailing\nclass Main {}"
+            ),
+            Some("com.example")
+        );
+        assert_eq!(
+            java_package("/* inline */ package /* mid */ com._example.$pkg /* end */ ;"),
+            Some("com._example.$pkg")
+        );
+    }
+
+    #[test]
+    fn validates_windows_batch_paths() {
+        for valid in [
+            r"C:\Users\dev\my script.bat",
+            r"D:\projects\tools\run_build.cmd",
+            r"C:\Users\dev\工程 42.bat",
+        ] {
+            assert!(
+                validate_windows_batch_path(valid).is_ok(),
+                "expected valid Windows batch path to pass: {valid}"
+            );
+        }
+
+        for forbidden in [
+            '&', '|', '^', '%', '!', '<', '>', '(', ')', '"', ';', '\r', '\n', '\0',
+        ] {
+            let path = format!(r"C:\Users\dev\run{forbidden}calc.bat");
+            let err = validate_windows_batch_path(&path)
+                .expect_err(&format!("expected metacharacter {forbidden:?} to fail"));
+            assert_eq!(err.code, codes::INVALID_ARGUMENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn java_build_plan_validates_class_and_package_names() -> AppResult<()> {
+        let directory = tempfile::tempdir()?;
+
+        let valid_source = directory.path().join("Main.java");
+        std::fs::write(
+            &valid_source,
+            "/* license\npackage -version;\n*/\n// header\npackage com.example;\npublic class Main {}\n",
+        )?;
+        let plan = build_plan(&valid_source, &directory)
+            .await?
+            .expect("Java run plan");
+        assert_eq!(
+            plan.run[0].args.last().map(String::as_str),
+            Some("com.example.Main")
+        );
+
+        for invalid_name in [
+            "-version.java",
+            "@example_argfile.java",
+            "123Main.java",
+            "my-class.java",
+        ] {
+            let invalid_source = directory.path().join(invalid_name);
+            std::fs::write(&invalid_source, "public class Main {}\n")?;
+            let err = build_plan(&invalid_source, &directory)
+                .await
+                .err()
+                .expect("invalid Java file stem should be rejected");
+            assert_eq!(err.code, codes::INVALID_ARGUMENT);
+        }
+
+        Ok(())
     }
 
     #[test]
