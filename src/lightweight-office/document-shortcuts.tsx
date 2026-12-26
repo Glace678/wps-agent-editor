@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { Suspense, lazy, useCallback, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
@@ -147,7 +147,28 @@ const SNAP_DISTANCE = 12
 
 const DRAG_THRESHOLD_PX = 4
 
-interface ShortcutPosition { x: number; y: number }
+export interface ShortcutPosition { x: number; y: number }
+
+export function clampAndSnapShortcutPosition(
+  x: number,
+  y: number,
+  containerWidth: number,
+  containerHeight: number,
+  buttonWidth: number,
+  buttonHeight: number,
+): ShortcutPosition {
+  const maxX = Math.max(0, containerWidth - buttonWidth)
+  const minY = Math.min(TOP_BOTTOM_BAR_GAP, Math.max(0, containerHeight - buttonHeight))
+  const maxY = Math.max(minY, containerHeight - buttonHeight - TOP_BOTTOM_BAR_GAP)
+  let nx = Math.min(Math.max(0, x), maxX)
+  let ny = Math.min(Math.max(minY, y), maxY)
+  // Snap to edges and to top/bottom bars
+  if (nx <= SNAP_DISTANCE) nx = 0
+  if (maxX - nx <= SNAP_DISTANCE) nx = maxX
+  if (ny - minY <= SNAP_DISTANCE) ny = minY
+  if (maxY - ny <= SNAP_DISTANCE) ny = maxY
+  return { x: Math.round(nx), y: Math.round(ny) }
+}
 
 function readStoredPosition(): ShortcutPosition | null {
   try {
@@ -180,19 +201,41 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     const button = buttonRef.current
     const parent = button?.parentElement
     if (!button || !parent) return { x, y }
-    const w = button.offsetWidth
-    const h = button.offsetHeight
-    const maxX = parent.clientWidth - w
-    const maxY = parent.clientHeight - h
-    let nx = Math.min(Math.max(0, x), Math.max(0, maxX))
-    let ny = Math.min(Math.max(TOP_BOTTOM_BAR_GAP, y), Math.max(TOP_BOTTOM_BAR_GAP, maxY - TOP_BOTTOM_BAR_GAP))
-    // Snap to edges and to top/bottom bars
-    if (nx <= SNAP_DISTANCE) nx = 0
-    if (maxX - nx <= SNAP_DISTANCE) nx = maxX
-    if (ny - TOP_BOTTOM_BAR_GAP <= SNAP_DISTANCE) ny = TOP_BOTTOM_BAR_GAP
-    if (maxY - ny <= SNAP_DISTANCE) ny = maxY - TOP_BOTTOM_BAR_GAP
-    return { x: Math.round(nx), y: Math.round(ny) }
+    return clampAndSnapShortcutPosition(
+      x,
+      y,
+      parent.clientWidth,
+      parent.clientHeight,
+      button.offsetWidth,
+      button.offsetHeight,
+    )
   }, [])
+
+  const hasPosition = position !== null
+  useLayoutEffect(() => {
+    if (!hasPosition) return
+    const button = buttonRef.current
+    const parent = button?.parentElement
+    if (!button || !parent) return
+
+    const reclamp = () => {
+      if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
+      setPosition((prev) => {
+        if (!prev) return prev
+        const next = clampAndSnap(prev.x, prev.y)
+        return next.x === prev.x && next.y === prev.y ? prev : next
+      })
+    }
+
+    reclamp()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reclamp) : null
+    observer?.observe(parent)
+    window.addEventListener('resize', reclamp)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', reclamp)
+    }
+  }, [clampAndSnap, hasPosition])
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return

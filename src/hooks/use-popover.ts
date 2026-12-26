@@ -7,10 +7,31 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 
+export interface PopoverRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
 export interface PopoverPosition {
   left: number
   top: number
   width: number
+  maxHeight?: number
+}
+
+export interface ComputePopoverPositionOptions {
+  triggerRect: PopoverRect
+  popoverHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  minWidth: number
+  matchTriggerWidth?: boolean
+  gap?: number
+  padding?: number
 }
 
 interface UsePopoverOptions {
@@ -39,6 +60,64 @@ interface PopoverKeyboardResult {
 
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 12
+
+/**
+ * Returns false when the trigger has collapsed to zero size or scrolled
+ * completely outside the viewport so an open popover can dismiss cleanly.
+ */
+export function isTriggerVisibleInViewport(
+  triggerRect: PopoverRect,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  if (triggerRect.width <= 0 || triggerRect.height <= 0) return false
+  if (triggerRect.bottom <= 0 || triggerRect.top >= viewportHeight) return false
+  if (triggerRect.right <= 0 || triggerRect.left >= viewportWidth) return false
+  return true
+}
+
+/**
+ * Pure viewport-clamping calculation for a portalled popover. Picks below or
+ * above the trigger without overlapping it, and sets `maxHeight` only when
+ * neither side can fit `popoverHeight` inside the viewport padding.
+ */
+export function computePopoverPosition({
+  triggerRect,
+  popoverHeight,
+  viewportWidth,
+  viewportHeight,
+  minWidth,
+  matchTriggerWidth = true,
+  gap = POPUP_GAP,
+  padding = VIEWPORT_PADDING,
+}: ComputePopoverPositionOptions): PopoverPosition {
+  const maxViewportWidth = Math.max(0, viewportWidth - padding * 2)
+  const desiredWidth = matchTriggerWidth ? Math.max(triggerRect.width, minWidth) : minWidth
+  const width = Math.min(desiredWidth, maxViewportWidth)
+  const maxLeft = Math.max(padding, viewportWidth - width - padding)
+  const left = Math.min(Math.max(padding, triggerRect.left), maxLeft)
+
+  const belowTop = triggerRect.bottom + gap
+  const availableBelow = Math.max(0, Math.floor(viewportHeight - padding - belowTop))
+  const availableAbove = Math.max(0, Math.floor(triggerRect.top - gap - padding))
+
+  if (popoverHeight <= availableBelow) {
+    return { left, top: belowTop, width }
+  }
+  if (popoverHeight <= availableAbove) {
+    return { left, top: triggerRect.top - gap - popoverHeight, width }
+  }
+
+  if (availableBelow >= availableAbove) {
+    return { left, top: belowTop, width, maxHeight: availableBelow }
+  }
+  return {
+    left,
+    top: Math.max(padding, triggerRect.top - gap - availableAbove),
+    width,
+    maxHeight: availableAbove,
+  }
+}
 
 /**
  * Shared mechanics for a button-triggered, portalled popover: viewport-clamped
@@ -78,40 +157,6 @@ export function usePopover({
     }
   }, [])
 
-  const reposition = useCallback(() => {
-    const trigger = triggerRef.current
-    const popover = popoverRef.current
-    if (!trigger || !popover) return
-    const triggerRect = trigger.getBoundingClientRect()
-    const popoverHeight = popover.getBoundingClientRect().height
-    const width = Math.min(
-      Math.max(triggerRect.width, minWidth),
-      window.innerWidth - VIEWPORT_PADDING * 2,
-    )
-    const left = Math.min(
-      Math.max(VIEWPORT_PADDING, triggerRect.left),
-      window.innerWidth - width - VIEWPORT_PADDING,
-    )
-    const below = triggerRect.bottom + POPUP_GAP
-    const above = triggerRect.top - POPUP_GAP - popoverHeight
-    const top = below + popoverHeight <= window.innerHeight - VIEWPORT_PADDING
-      ? below
-      : Math.max(VIEWPORT_PADDING, above)
-    setPosition((prev) => (
-      prev && prev.left === left && prev.top === top && prev.width === width
-        ? prev
-        : { left, top, width }
-    ))
-  }, [minWidth])
-
-  const scheduleReposition = useCallback(() => {
-    if (repositionFrameRef.current !== null) return
-    repositionFrameRef.current = requestAnimationFrame(() => {
-      repositionFrameRef.current = null
-      reposition()
-    })
-  }, [reposition])
-
   const close = useCallback((restoreFocus = false) => {
     cancelPendingReposition()
     cancelPendingFocusRestore()
@@ -134,6 +179,63 @@ export function usePopover({
       })
     }
   }, [cancelPendingFocusRestore, cancelPendingReposition])
+
+  const repositionRef = useRef<() => void>(() => undefined)
+
+  const reposition = useCallback(() => {
+    const trigger = triggerRef.current
+    const popover = popoverRef.current
+    if (!trigger || !popover) return
+    const triggerRect = trigger.getBoundingClientRect()
+    if (!isTriggerVisibleInViewport(triggerRect, window.innerWidth, window.innerHeight)) {
+      close()
+      return
+    }
+    const rectHeight = popover.getBoundingClientRect().height
+    const innerOverflow = optionsRef.current
+      ? Math.max(0, optionsRef.current.scrollHeight - optionsRef.current.clientHeight)
+      : 0
+    const popoverHeight = Math.max(rectHeight, popover.scrollHeight, rectHeight + innerOverflow)
+    const next = computePopoverPosition({
+      triggerRect,
+      popoverHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      minWidth,
+    })
+    let unclampedFromTight = false
+    setPosition((prev) => {
+      if (
+        prev
+        && prev.left === next.left
+        && prev.top === next.top
+        && prev.width === next.width
+        && prev.maxHeight === next.maxHeight
+      ) {
+        return prev
+      }
+      if (prev?.maxHeight !== undefined && next.maxHeight === undefined) {
+        unclampedFromTight = true
+      }
+      return next
+    })
+    if (unclampedFromTight && repositionFrameRef.current === null) {
+      repositionFrameRef.current = requestAnimationFrame(() => {
+        repositionFrameRef.current = null
+        repositionRef.current()
+      })
+    }
+  }, [close, minWidth])
+
+  repositionRef.current = reposition
+
+  const scheduleReposition = useCallback(() => {
+    if (repositionFrameRef.current !== null) return
+    repositionFrameRef.current = requestAnimationFrame(() => {
+      repositionFrameRef.current = null
+      reposition()
+    })
+  }, [reposition])
 
   const show = useCallback(() => {
     if (blocked?.()) return

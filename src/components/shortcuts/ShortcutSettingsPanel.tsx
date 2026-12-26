@@ -218,7 +218,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
         <strong className="sr-only" data-testid="shortcut-catalog-count">{catalog.length}</strong>
       </p>
       <input
-        className="mb-3 h-[200px] w-full rounded-2xl border border-black/15 bg-white px-6 text-[20px] outline-none focus:border-[#0067c0] dark:border-white/15 dark:bg-[#202020]"
+        className="mb-3 h-8 w-full shrink-0 rounded-md border border-black/15 bg-white px-3 text-[13px] outline-none focus:border-[#0067c0] dark:border-white/15 dark:bg-[#202020]"
         placeholder={t('shortcutSettings.searchPlaceholder')}
         value={filter}
         onChange={(e) => setFilter(e.target.value)}

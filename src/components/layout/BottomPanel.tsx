@@ -69,6 +69,9 @@ export function BottomPanel() {
   const hasConsoleLines = useDebugStore((s) =>
     open && tab === 'debug-console' ? s.consoleLines.length > 0 : false,
   )
+  const hasOutputText = usePanelStore((s) =>
+    open && tab === 'output' ? Boolean(s.outputText) : false,
+  )
   const debugStatus = useDebugStore((s) => s.status)
   const [problemCount, setProblemCount] = useState(0)
   const [copyOutputFailed, setCopyOutputFailed] = useState(false)
@@ -236,7 +239,7 @@ export function BottomPanel() {
                       size="icon"
                       className="h-7 w-7"
                       onClick={handleCopyOutput}
-                      disabled={!usePanelStore.getState().outputText}
+                      disabled={!hasOutputText}
                       aria-label={t('bottomPanel.copyOutput')}
                     >
                       <Copy className="h-3.5 w-3.5" />

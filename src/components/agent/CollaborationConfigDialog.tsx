@@ -160,6 +160,7 @@ export function CollaborationConfigDialog({
         left: position?.left ?? -9999,
         top: position?.top ?? -9999,
         width: position?.width ?? Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 280),
+        maxHeight: position?.maxHeight,
         visibility: position ? 'visible' : 'hidden',
       }}
       data-testid="collaboration-root-agent-menu"

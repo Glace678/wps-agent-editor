@@ -29,6 +29,11 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import {
+  computePopoverPosition,
+  isTriggerVisibleInViewport,
+  type PopoverPosition,
+} from '@/hooks/use-popover'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
@@ -174,20 +179,20 @@ const PDF_COLORS = [
   '#002060', '#7030a0',
 ]
 
-interface PopupPosition {
-  left: number
-  top: number
-  width: number
-}
-
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 8
 
 function useFixedToolbarPopup(width: number) {
   const [open, setOpen] = useState(false)
-  const [position, setPosition] = useState<PopupPosition | null>(null)
+  const [position, setPosition] = useState<PopoverPosition | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popupRef = useRef<HTMLDivElement>(null)
+
+  const close = useCallback((restoreFocus = false) => {
+    setOpen(false)
+    setPosition(null)
+    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
+  }, [])
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current
@@ -195,23 +200,31 @@ function useFixedToolbarPopup(width: number) {
     if (!trigger || !popup) return
 
     const triggerRect = trigger.getBoundingClientRect()
-    const popupHeight = popup.getBoundingClientRect().height
-    const resolvedWidth = Math.min(width, Math.max(0, window.innerWidth - VIEWPORT_PADDING * 2))
-    const maxLeft = Math.max(VIEWPORT_PADDING, window.innerWidth - resolvedWidth - VIEWPORT_PADDING)
-    const left = Math.min(Math.max(VIEWPORT_PADDING, triggerRect.left), maxLeft)
-    const below = triggerRect.bottom + POPUP_GAP
-    const above = triggerRect.top - POPUP_GAP - popupHeight
-    const top = below + popupHeight <= window.innerHeight - VIEWPORT_PADDING
-      ? below
-      : Math.max(VIEWPORT_PADDING, above)
-    setPosition({ left, top, width: resolvedWidth })
-  }, [width])
-
-  const close = useCallback((restoreFocus = false) => {
-    setOpen(false)
-    setPosition(null)
-    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
-  }, [])
+    if (!isTriggerVisibleInViewport(triggerRect, window.innerWidth, window.innerHeight)) {
+      close()
+      return
+    }
+    const popupHeight = Math.max(popup.getBoundingClientRect().height, popup.scrollHeight)
+    const next = computePopoverPosition({
+      triggerRect,
+      popoverHeight: popupHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      minWidth: width,
+      matchTriggerWidth: false,
+      gap: POPUP_GAP,
+      padding: VIEWPORT_PADDING,
+    })
+    setPosition((prev) => (
+      prev
+      && prev.left === next.left
+      && prev.top === next.top
+      && prev.width === next.width
+      && prev.maxHeight === next.maxHeight
+        ? prev
+        : next
+    ))
+  }, [close, width])
 
   const toggle = useCallback(() => {
     setPosition(null)
@@ -240,18 +253,22 @@ function useFixedToolbarPopup(width: number) {
       event.preventDefault()
       close(true)
     }
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && popupRef.current?.contains(event.target)) return
+      updatePosition()
+    }
 
     document.addEventListener('pointerdown', handlePointerDown, true)
     document.addEventListener('focusin', handleFocusIn, true)
     document.addEventListener('keydown', handleKeyDown, true)
     window.addEventListener('resize', updatePosition)
-    window.addEventListener('scroll', updatePosition, true)
+    window.addEventListener('scroll', handleScroll, true)
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown, true)
       document.removeEventListener('focusin', handleFocusIn, true)
       document.removeEventListener('keydown', handleKeyDown, true)
       window.removeEventListener('resize', updatePosition)
-      window.removeEventListener('scroll', updatePosition, true)
+      window.removeEventListener('scroll', handleScroll, true)
     }
   }, [close, open, updatePosition])
 
@@ -491,6 +508,7 @@ export function PdfToolbar({
                       left: fontPopupPosition?.left ?? -9999,
                       top: fontPopupPosition?.top ?? -9999,
                       width: fontPopupPosition?.width ?? 192,
+                      maxHeight: fontPopupPosition?.maxHeight,
                       visibility: fontPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
@@ -547,6 +565,7 @@ export function PdfToolbar({
                       left: fontSizePopupPosition?.left ?? -9999,
                       top: fontSizePopupPosition?.top ?? -9999,
                       width: fontSizePopupPosition?.width ?? 56,
+                      maxHeight: fontSizePopupPosition?.maxHeight,
                       visibility: fontSizePopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
@@ -640,11 +659,12 @@ export function PdfToolbar({
                 {colorDropdownOpen && createPortal(
                   <div
                     ref={colorListRef}
-                    className="fixed z-[10000] grid grid-cols-9 gap-1 rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
+                    className="fixed z-[10000] grid grid-cols-9 gap-1 overflow-y-auto rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
                     style={{
                       left: colorPopupPosition?.left ?? -9999,
                       top: colorPopupPosition?.top ?? -9999,
                       width: colorPopupPosition?.width ?? 236,
+                      maxHeight: colorPopupPosition?.maxHeight,
                       visibility: colorPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
