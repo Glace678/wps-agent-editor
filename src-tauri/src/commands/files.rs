@@ -490,6 +490,18 @@ fn resolve_session_paths(
     Ok(resolved)
 }
 
+fn stat_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<FileStatInfo> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    operations::stat_file(&file)
+}
+
 #[tauri::command]
 pub async fn files_stat(
     path: String,
@@ -500,11 +512,7 @@ pub async fn files_stat(
     let owner = window.label().to_owned();
     run_blocking_file_task("File stat task", move || {
         let state = app.state::<AppState>();
-        let file = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, false, Some(false))?;
-        operations::stat_file(&file)
+        stat_granted_file(&owner, &path, &grant_id, &state.files)
     })
     .await
 }
@@ -614,6 +622,18 @@ pub async fn files_show_in_folder(
     .await
 }
 
+async fn remove_recent_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<Vec<crate::files::models::StoredRecentFile>> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    files.recent.remove(&file).await
+}
+
 #[tauri::command]
 pub async fn files_remove_recent(
     path: String,
@@ -621,11 +641,7 @@ pub async fn files_remove_recent(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<RecentFile>> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    let recent = state.files.recent.remove(&file).await?;
+    let recent = remove_recent_granted_file(window.label(), &path, &grant_id, &state.files).await?;
     grant_recent_async(&window, recent).await
 }
 
@@ -723,6 +739,18 @@ pub async fn files_copy_to_clipboard(
     })
 }
 
+async fn list_history_for_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<Vec<FileVersion>> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    files.history.list(&file).await
+}
+
 #[tauri::command]
 pub async fn files_history_list(
     path: String,
@@ -730,11 +758,7 @@ pub async fn files_history_list(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<FileVersion>> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    state.files.history.list(&file).await
+    list_history_for_granted_file(window.label(), &path, &grant_id, &state.files).await
 }
 
 #[tauri::command]
@@ -1238,5 +1262,73 @@ mod tests {
         let entries = list_result.unwrap().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "notes.txt");
+    }
+
+    #[tokio::test]
+    async fn deleted_granted_file_allows_stat_history_and_recent_cleanup_but_rejects_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("draft.txt");
+        std::fs::write(&file, "v1 content").unwrap();
+
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        // Seed history and recent entries while the file exists.
+        assert!(services.history.snapshot(&canonical, true).await.unwrap());
+        let stored_recent = services.recent.add(&canonical, true).await.unwrap();
+        assert_eq!(stored_recent.len(), 1);
+
+        let recent_grants = grant_recent("main", &services, stored_recent);
+        assert_eq!(recent_grants.len(), 1);
+        let recent_entry = &recent_grants[0];
+
+        // Externally delete the granted file.
+        std::fs::remove_file(&file).unwrap();
+
+        // files_stat path returns exists: false instead of IO_ERROR.
+        let stat = stat_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .unwrap();
+        assert!(!stat.exists);
+        assert_eq!(stat.size, 0);
+        assert_eq!(stat.extension, ".txt");
+
+        // files_history_list path still lists the saved snapshot for recovery.
+        let versions = list_history_for_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert_eq!(versions.len(), 1);
+
+        // files_remove_recent path succeeds and prunes the stale recent entry.
+        let remaining_recent = remove_recent_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert!(remaining_recent.is_empty());
+
+        // Strict file open still rejects the missing file with IO_ERROR.
+        let open_err = resolve_open_target(
+            &services.access,
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+        )
+        .unwrap_err();
+        assert_eq!(open_err.code, crate::error::codes::IO_ERROR);
     }
 }

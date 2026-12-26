@@ -347,6 +347,21 @@ impl AccessRegistry {
             .map(|(path, _)| path)
     }
 
+    /// Resolve a grant while permitting externally deleted non-directory files.
+    /// Intended only for commands that explicitly handle missing files (such as
+    /// stat, history lookup, and stale recent-entry removal).
+    pub fn resolve_allow_missing(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<PathBuf> {
+        self.resolve_internal(owner, path, grant_id, write, expect_directory, true)
+            .map(|(path, _, _)| path)
+    }
+
     pub fn resolve_with_permissions(
         &self,
         owner: &str,
@@ -367,6 +382,19 @@ impl AccessRegistry {
         write: bool,
         expect_directory: Option<bool>,
     ) -> AppResult<(PathBuf, bool, GrantSource)> {
+        self.resolve_internal(owner, path, grant_id, write, expect_directory, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_internal(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+        allow_missing: bool,
+    ) -> AppResult<(PathBuf, bool, GrantSource)> {
         let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         if path_key(&grant.path) != path_key(&requested) {
@@ -375,7 +403,7 @@ impl AccessRegistry {
                 "The grant does not match the requested path",
             ));
         }
-        validate_current_grant_path(&grant, &requested, write, expect_directory)?;
+        validate_current_grant_path(&grant, &requested, write, expect_directory, allow_missing)?;
         Ok((requested, grant.writable, grant.source))
     }
 
@@ -388,7 +416,7 @@ impl AccessRegistry {
     ) -> AppResult<PathBuf> {
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         let current = normalize_requested(&grant.path)?;
-        validate_current_grant_path(&grant, &current, write, expect_directory)?;
+        validate_current_grant_path(&grant, &current, write, expect_directory, false)?;
         Ok(current)
     }
 
@@ -676,6 +704,7 @@ fn validate_current_grant_path(
     current: &Path,
     write: bool,
     expect_directory: Option<bool>,
+    allow_missing: bool,
 ) -> AppResult<()> {
     if path_key(&grant.path) != path_key(current) {
         return Err(app_error(
@@ -698,7 +727,7 @@ fn validate_current_grant_path(
         }
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                && write
+                && (write || allow_missing)
                 && !grant.is_directory
                 && expect_directory != Some(true) => {}
         Err(error) => return Err(io_error("revalidate grant", current, error)),
@@ -1105,8 +1134,173 @@ mod tests {
             .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
             .unwrap_err();
         assert_eq!(error.code, "access-denied");
+        let error = access
+            .resolve_allow_missing("main", &grant.path, &grant.grant_id, false, Some(false))
+            .unwrap_err();
+        assert_eq!(error.code, "access-denied");
 
         remove_directory_link(&selected);
+    }
+
+    #[test]
+    fn resolve_allow_missing_permits_deleted_files_only_and_keeps_strict_checks() {
+        let temp = temp_dir();
+        let subdir = temp.path().join("workspace");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let file = subdir.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let expected_canonical = std::fs::canonicalize(&file).unwrap();
+
+        let access = AccessRegistry::default();
+        let read_only = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let writable = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let dir_grant = access
+            .grant_existing("main", &subdir, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Externally delete the granted file.
+        std::fs::remove_file(&file).unwrap();
+
+        // Strict read-only resolve still rejects NotFound.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &writable.path,
+                    &writable.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+
+        // Missing-tolerant read-only resolve succeeds for both read-only and writable file grants.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &writable.path,
+                    &writable.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+
+        // Read-only grant still cannot escalate to write=true even with allow_missing.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Owner mismatch is still rejected.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "other-window",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // If the deleted file is replaced by a directory at the same path, reject type change.
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+        std::fs::remove_dir(&file).unwrap();
+
+        // Deleting the directory itself must still be rejected for both directory and child file grants.
+        std::fs::remove_dir(&subdir).unwrap();
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &dir_grant.path,
+                    &dir_grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing("main", &dir_grant.path, &dir_grant.grant_id, false, None)
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_only.path,
+                    &read_only.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
     }
 
     #[cfg(unix)]
