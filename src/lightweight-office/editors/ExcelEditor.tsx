@@ -300,7 +300,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
         const decision = await checkSaveConflict({
-          filePath: savePathRef.current,
+          filePath,
           baseline: baselineStatRef.current,
           stat: (path) => desktopApi.files.stat(path),
           confirm: (message) => window.confirm(message),
@@ -341,16 +341,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         invalidateCachedWorkbookSheets(filePath)
         if (target !== filePath) invalidateCachedWorkbookSheets(target)
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        savePathRef.current = target
+        const previousBaselineStat = baselineStatRef.current
         try {
           const stat = await desktopApi.files.stat(target)
           if (!isCurrent()) throw new Error(t('errors.cancelled'))
-          if (stat.exists) baselineStatRef.current = stat
+          baselineStatRef.current = stat.exists ? stat : null
         } catch (statError) {
           if (!isCurrent()) throw statError
+          baselineStatRef.current = null
           // A transient post-save stat failure must not reject a completed write.
         }
-        baselineFingerprintRef.current = writtenFingerprint
         const latest = workbookRef.current?.getAllSheets()
         const changed = !latest
           || (!excelSheetsShareContentReferences(snapshot, latest)
@@ -358,8 +358,17 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         cancelPendingDirtyCheck()
         dirtyReportedRef.current = changed
         if (changed) {
+          if (target !== filePath) {
+            baselineStatRef.current = previousBaselineStat
+          } else {
+            baselineFingerprintRef.current = writtenFingerprint
+          }
           onDirtyRef.current()
           return
+        }
+        baselineFingerprintRef.current = writtenFingerprint
+        if (target !== filePath) {
+          savePathRef.current = target
         }
         onSaveSuccess()
         if (target !== filePath) setCurrentFile(target)
