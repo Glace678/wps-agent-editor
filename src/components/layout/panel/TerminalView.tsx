@@ -33,7 +33,7 @@ const LIGHT_XTERM_THEME = {
 } as const
 
 function isDocumentDarkTheme(): boolean {
-  return typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  return typeof document !== 'undefined' && Boolean(document.documentElement?.classList?.contains('dark'))
 }
 
 function getXtermTheme(isDark: boolean) {
@@ -121,7 +121,9 @@ export function TerminalView({ active }: { active: boolean }) {
   activeSessionIdRef.current = activeSessionId
 
   useEffect(() => {
-    if (typeof document === 'undefined') return
+    if (typeof document === 'undefined' || !document.documentElement || typeof MutationObserver === 'undefined') {
+      return
+    }
     const syncTerminalThemes = () => {
       const nextIsDark = isDocumentDarkTheme()
       if (isDarkRef.current === nextIsDark) return
