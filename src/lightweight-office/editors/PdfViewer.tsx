@@ -4,6 +4,7 @@ import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isSamePath } from '@/lib/path'
 import { cn } from '@/lib/utils'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
@@ -17,6 +18,11 @@ import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont,
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
+import {
+  computeRestoredPdfPageTargets,
+  pdfViewStateCache,
+  type PdfViewStateSnapshot,
+} from './pdf-view-state-cache'
 import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
@@ -268,10 +274,13 @@ export function PdfViewer({
   const previousDisplayWidthRef = useRef(0)
   const pendingReloadViewRef = useRef<{
     filePath: string
-    rotation: PdfRotation
+    snapshot: PdfViewStateSnapshot
+  } | null>(null)
+  const scrollPosRef = useRef({ top: 0, left: 0 })
+  const pendingScrollRestoreRef = useRef<{
+    filePath: string
     scrollTop: number
     scrollLeft: number
-    currentPage: number
   } | null>(null)
   const currentPageRef = useRef(1)
   const rotationRef = useRef<PdfRotation>(0)
@@ -530,6 +539,70 @@ export function PdfViewer({
     setRenderDispatchTick((value) => value + 1)
   }, [])
 
+  const {
+    layout,
+    setLayoutMode,
+    fitMode,
+    displayWidth,
+    displayPercent,
+    viewportHeight,
+    toggleFit,
+    zoomInPdf,
+    zoomOutPdf,
+    zoomResetPdf,
+    goToPage,
+    restoreViewport,
+    getViewportSnapshot,
+  } = usePdfViewport({
+    scrollRef,
+    pages,
+    currentPage,
+    currentPageRef,
+    setCurrentPage,
+    rotation,
+    initialViewport: pdfViewStateCache.peek(filePath),
+  })
+
+  useEffect(() => {
+    const scroller = scrollRef.current
+    if (!scroller) return
+    const onScroll = () => {
+      scrollPosRef.current = { top: scroller.scrollTop, left: scroller.scrollLeft }
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    return () => scroller.removeEventListener('scroll', onScroll)
+  }, [])
+
+  useLayoutEffect(() => () => {
+    const scroller = scrollRef.current
+    if (scroller) {
+      scrollPosRef.current = { top: scroller.scrollTop, left: scroller.scrollLeft }
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollRestoreRef.current
+    const scroller = scrollRef.current
+    if (!pending || !scroller || loading || pages.length === 0) return
+    if (!isSamePath(pending.filePath, filePath)) {
+      pendingScrollRestoreRef.current = null
+      return
+    }
+    pendingScrollRestoreRef.current = null
+    scroller.scrollTop = pending.scrollTop
+    scroller.scrollLeft = pending.scrollLeft
+    scrollPosRef.current = { top: pending.scrollTop, left: pending.scrollLeft }
+    if (scroller.scrollTop === pending.scrollTop && scroller.scrollLeft === pending.scrollLeft) return
+    const frame = requestAnimationFrame(() => {
+      if (scrollRef.current === scroller) {
+        scroller.scrollTop = pending.scrollTop
+        scroller.scrollLeft = pending.scrollLeft
+        scrollPosRef.current = { top: scroller.scrollTop, left: scroller.scrollLeft }
+      }
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [filePath, loading, pages.length])
+
   usePdfDocumentSession(filePath, reloadToken, clientRef, {
     language, hasEdits: hasLocalEdits, warning: setWorkerWarning,
     reconcile(result, type: PdfWorkerRequest['type']) {
@@ -541,7 +614,21 @@ export function PdfViewer({
     },
     retry: () => setReloadToken(value => value + 1),
     failed: (message, code) => { setLoading(false); setError(message); setErrorCode(code ?? null) },
-    reset() {
+    saveView(targetFilePath) {
+      if (!targetFilePath || pagesRef.current.length === 0) return
+      const scroller = scrollRef.current
+      const { zoom, layout: currentLayout, fitMode: currentFitMode } = getViewportSnapshot()
+      pdfViewStateCache.set(targetFilePath, {
+        currentPage: currentPageRef.current,
+        scrollTop: scroller ? scroller.scrollTop : scrollPosRef.current.top,
+        scrollLeft: scroller ? scroller.scrollLeft : scrollPosRef.current.left,
+        rotation: rotationRef.current,
+        layout: currentLayout,
+        fitMode: currentFitMode,
+        zoom,
+      })
+    },
+    reset(nextFilePath) {
       dragDetachRef.current?.()
       dragDetachRef.current = null
       pendingTextEditRef.current.clear()
@@ -561,6 +648,8 @@ export function PdfViewer({
       queuedEditsRef.current = 0
       editEpochRef.current++
       previousDisplayWidthRef.current = 0
+      pendingScrollRestoreRef.current = null
+      scrollPosRef.current = { top: 0, left: 0 }
       setWorkerWarning(null)
       clearRenderedPages()
       clearPreviewUrls()
@@ -587,6 +676,11 @@ export function PdfViewer({
       setEditFontUnderline(false)
       setEditFontColor('#000000')
       editStyleRef.current = { bold: false, italic: false, underline: false }
+      const pendingReload = pendingReloadViewRef.current
+      const cachedViewport = (pendingReload && isSamePath(pendingReload.filePath, nextFilePath))
+        ? pendingReload.snapshot
+        : pdfViewStateCache.get(nextFilePath)
+      restoreViewport(cachedViewport)
       setRotation(0)
       rotationRef.current = 0
       setCurrentPage(1)
@@ -604,29 +698,26 @@ export function PdfViewer({
       setHasSignatures(result.hasSignatures)
       setCanUndoEdit(result.canUndo)
       setCanRedoEdit(result.canRedo)
-      const savedView = pendingReloadViewRef.current
+      const pendingReload = pendingReloadViewRef.current
       pendingReloadViewRef.current = null
-      if (savedView && savedView.filePath === filePath && result.pages.length > 0) {
-        const clampedPage = Math.min(Math.max(savedView.currentPage, 1), result.pages.length)
+      const savedView = (pendingReload && isSamePath(pendingReload.filePath, filePath))
+        ? pendingReload.snapshot
+        : pdfViewStateCache.get(filePath)
+      if (savedView && result.pages.length > 0) {
+        restoreViewport(savedView)
+        const restored = computeRestoredPdfPageTargets(savedView.currentPage, result.pages.length)
         setRotation(savedView.rotation)
         rotationRef.current = savedView.rotation
-        setCurrentPage(clampedPage)
-        currentPageRef.current = clampedPage
-        const activeIdx = clampedPage - 1
-        setVisiblePages([activeIdx])
-        const targets: number[] = [activeIdx]
-        for (let delta = 1; delta <= 2; delta += 1) {
-          if (activeIdx + delta < result.pages.length) targets.push(activeIdx + delta)
-          if (activeIdx - delta >= 0) targets.push(activeIdx - delta)
+        setCurrentPage(restored.currentPage)
+        currentPageRef.current = restored.currentPage
+        setVisiblePages(restored.visiblePages)
+        setRenderTargets(restored.renderTargets)
+        scrollPosRef.current = { top: savedView.scrollTop, left: savedView.scrollLeft }
+        pendingScrollRestoreRef.current = {
+          filePath,
+          scrollTop: savedView.scrollTop,
+          scrollLeft: savedView.scrollLeft,
         }
-        setRenderTargets(targets)
-        requestAnimationFrame(() => {
-          const scroller = scrollRef.current
-          if (scroller) {
-            scroller.scrollTop = savedView.scrollTop
-            scroller.scrollLeft = savedView.scrollLeft
-          }
-        })
       } else {
         setVisiblePages(result.pages.length > 0 ? [0] : [])
         setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
@@ -643,10 +734,6 @@ export function PdfViewer({
     dragDetachRef.current?.()
     dragDetachRef.current = null
   }, [])
-
-  const { layout, setLayoutMode, fitMode, displayWidth, displayPercent, viewportHeight, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf, goToPage } = usePdfViewport({
-    scrollRef, pages, currentPage, currentPageRef, setCurrentPage, rotation,
-  })
 
   usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
@@ -1585,14 +1672,21 @@ export function PdfViewer({
 
   const preserveViewForReload = useCallback(() => {
     const scroller = scrollRef.current
-    pendingReloadViewRef.current = {
-      filePath,
-      rotation: rotationRef.current,
-      scrollTop: scroller?.scrollTop ?? 0,
-      scrollLeft: scroller?.scrollLeft ?? 0,
+    const { zoom, layout: currentLayout, fitMode: currentFitMode } = getViewportSnapshot()
+    const snapshot: PdfViewStateSnapshot = {
       currentPage: currentPageRef.current,
+      scrollTop: scroller ? scroller.scrollTop : scrollPosRef.current.top,
+      scrollLeft: scroller ? scroller.scrollLeft : scrollPosRef.current.left,
+      rotation: rotationRef.current,
+      layout: currentLayout,
+      fitMode: currentFitMode,
+      zoom,
     }
-  }, [filePath])
+    pendingReloadViewRef.current = { filePath, snapshot }
+    if (pagesRef.current.length > 0) {
+      pdfViewStateCache.set(filePath, snapshot)
+    }
+  }, [filePath, getViewportSnapshot])
   const requestReload = useCallback(() => setReloadToken(value => value + 1), [])
   const { saving, saveInlineText } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, editEpochRef, queuedEditsRef,

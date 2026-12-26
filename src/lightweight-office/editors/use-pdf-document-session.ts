@@ -13,7 +13,8 @@ export type PdfWorkerWarning = 'waiting' | 'fatal' | null
 
 interface DocumentView {
   language: LanguageCode
-  reset: () => void
+  saveView?: (filePath: string) => void
+  reset: (filePath: string) => void
   release: () => void
   ready: (result: PdfOpenResult, stat: FileStatInfo) => void
   failed: (message: string, code?: string) => void
@@ -67,7 +68,7 @@ export function usePdfDocumentSession(
     const current = () => active && clientRef.current === client
     if (recovery.current.path !== filePath) recovery.current = { path: filePath, attempts: 0 }
     documentBridge.clear()
-    latest.current.reset()
+    latest.current.reset(filePath)
 
     const stopLate = client.onLateMutation(({ result, type }) => {
       if (!current()) return
@@ -103,6 +104,7 @@ export function usePdfDocumentSession(
 
     return () => {
       active = false
+      latest.current.saveView?.(filePath)
       stopLate()
       stopRecovered()
       stopDegraded()
