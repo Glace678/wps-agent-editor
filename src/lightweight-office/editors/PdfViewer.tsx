@@ -13,7 +13,7 @@ import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
-import { canonicalLayerStyle, errorMessage, fontDescriptor, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
+import { canonicalLayerStyle, errorMessage, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand } from './pdf-view-layout'
@@ -21,7 +21,7 @@ import { usePdfPageVisibility } from './use-pdf-page-visibility'
 import { usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
-import { usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
+import { isBlockedShortcutTarget, isPdfAnnotationEditor, usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave } from './use-pdf-save'
 import { documentBridge } from '../agent/document-bridge'
@@ -36,6 +36,8 @@ interface PdfViewerProps {
   onDirty: () => void
   onSaveSuccess: () => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterUndo?: (fn: (() => boolean) | null) => void
+  onRegisterRedo?: (fn: (() => boolean) | null) => void
 }
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
@@ -169,6 +171,8 @@ export function PdfViewer({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterUndo,
+  onRegisterRedo,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
 
@@ -1565,6 +1569,31 @@ export function PdfViewer({
     clearSelection: () => { setSelectedAnnotationId(null); selectPageImage(null); setCurrentTool(null) },
     removeSelectedAnnotation, toggleBold, toggleItalic, toggleUnderline, redoEdit, undoEdit,
   })
+
+  useEffect(() => {
+    if (!onRegisterUndo && !onRegisterRedo) return
+    const canHandleHistoryAction = () => {
+      if (!editModeRef.current) return false
+      const active = document.activeElement
+      if (isBlockedShortcutTarget(rootRef.current, active)) return false
+      if (isEditableTarget(active) && !isPdfAnnotationEditor(rootRef.current, active)) return false
+      return true
+    }
+    onRegisterUndo?.(() => {
+      if (!canHandleHistoryAction()) return false
+      undoEdit()
+      return true
+    })
+    onRegisterRedo?.(() => {
+      if (!canHandleHistoryAction()) return false
+      redoEdit()
+      return true
+    })
+    return () => {
+      onRegisterUndo?.(null)
+      onRegisterRedo?.(null)
+    }
+  }, [onRegisterRedo, onRegisterUndo, redoEdit, undoEdit])
 
   // 工具栏按钮会 preventDefault 掉 mousedown 以保焦点，因此退出编辑模式时
   // 必须主动让正在编辑的文本框失焦，并将已修改的正文草稿提交落盘

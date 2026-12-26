@@ -2,7 +2,7 @@ import { useEffect, useRef, type RefObject } from 'react'
 import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
 
 /** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
-function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
+export function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   if (target.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')) {
     return true
@@ -20,13 +20,10 @@ function isForeignInteractivePanel(root: HTMLElement | null, target: EventTarget
   return Boolean(target.closest('aside, [role="complementary"], [role="dialog"], [role="menu"], [role="menubar"]'))
 }
 
-function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | null): boolean {
-  return Boolean(
-    root
-    && target instanceof Element
-    && root.contains(target)
-    && target.closest('.pdf-annot-text[contenteditable="true"]'),
-  )
+export function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (!root || !(target instanceof Element) || !root.contains(target)) return false
+  const editor = target.closest('.pdf-annot-text')
+  return editor instanceof HTMLElement && editor.isContentEditable
 }
 
 interface EditKeys {
@@ -47,6 +44,7 @@ export function usePdfEditShortcuts(actions: EditKeys) {
   latest.current = actions
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented) return
       const actions = latest.current
       if (!actions.enabled()) return
       const root = actions.rootRef.current
@@ -70,6 +68,7 @@ export function usePdfEditShortcuts(actions: EditKeys) {
       }
       if (!format && !history) return
       event.preventDefault()
+      if (history) event.stopImmediatePropagation()
       switch (key) {
         case 'b': actions.toggleBold(); break
         case 'i': actions.toggleItalic(); break
