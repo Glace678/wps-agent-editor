@@ -859,3 +859,106 @@
   line-height: 1.45;
   color: #1f2328;
 }
+
+/* ==========================================================================
+   Presentation Print Styles (coordinated with global @media print in src/index.css)
+   Strictly scoped to .presentation-print-root so Word, Notepad, Excel, and PDF
+   print styles remain completely unaffected.
+   ========================================================================== */
+.presentation-print-root {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: -1;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+@page presentation-slide {
+  size: landscape;
+  margin: 0.4in;
+}
+
+@media print {
+  html:has(.presentation-print-root),
+  body:has(.presentation-print-root) {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
+
+  body:has(.presentation-print-root) > :not(.presentation-print-root) {
+    display: none !important;
+  }
+
+  .presentation-print-root {
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    z-index: auto !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color-scheme: light !important;
+    print-color-adjust: exact !important;
+    -webkit-print-color-adjust: exact !important;
+  }
+
+  .presentation-print-root,
+  .presentation-print-root * {
+    visibility: visible !important;
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .presentation-print-page {
+    page: presentation-slide;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    position: relative !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .presentation-print-page + .presentation-print-page {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  .presentation-print-slide-frame {
+    position: relative !important;
+    overflow: hidden !important;
+    margin: 0 auto !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    aspect-ratio: var(--presentation-print-aspect-ratio, 16 / 9) !important;
+    print-color-adjust: exact !important;
+    -webkit-print-color-adjust: exact !important;
+  }
+}
