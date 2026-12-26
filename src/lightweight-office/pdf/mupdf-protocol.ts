@@ -209,9 +209,21 @@ export type PdfWorkerRequest =
       rect: PdfNormalizedRect
     }
   | {
-      type: 'undo' | 'redo' | 'save' | 'close'
+      type: 'undo' | 'redo' | 'close'
       requestId: string
       documentId: string
+    }
+  | {
+      type: 'save'
+      requestId: string
+      documentId: string
+      ephemeralThresholdBytes?: number
+    }
+  | {
+      type: 'optimizeSavedPdf'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
     }
 
 export interface PdfRenderResult {
@@ -223,6 +235,7 @@ export interface PdfRenderResult {
 
 export interface PdfSaveResult {
   data: ArrayBuffer
+  needsOptimization?: boolean
 }
 
 /** 一行可选文字（坐标已归一化到页面 CropBox 的 0..1，未旋转坐标系） */
@@ -282,6 +295,7 @@ export type PdfWorkerFailure = {
     code: string
     message: string
   }
+  telemetry?: PdfWorkerMemoryTelemetry
 }
 
 export type PdfWorkerResponse = PdfWorkerSuccess | PdfWorkerFailure
@@ -357,6 +371,8 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'render': return record(value) && Number.isInteger(value.pageIndex) && Number.isInteger(value.width)
       && Number.isInteger(value.height) && hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+      && (value.needsOptimization === undefined || typeof value.needsOptimization === 'boolean')
+    case 'optimizeSavedPdf': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>

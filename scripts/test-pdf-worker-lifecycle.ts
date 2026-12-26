@@ -1217,6 +1217,174 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.equal(retryRes.replaced, 1)
 }
 
+async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+  const originalWorker = globalThis.Worker
+  try {
+    // 1. Happy path: live worker returns needsOptimization=true, client spawns ephemeral
+    //    worker, transfers optimizeSavedPdf, terminates ephemeral worker, and records telemetry.
+    const client = MuPdfWorkerClient.acquire('ephemeral-happy')
+    const liveWorker = WorkerPort.latest!
+    const rawData = new TextEncoder().encode('%PDF-1.7\nraw-unoptimized').buffer
+    const optData = new TextEncoder().encode('%PDF-1.7\nsubsetted-dedup').buffer
+    const savePromise = client.save()
+    const saveReq = liveWorker.requestAt(0)
+    assert.equal(saveReq.type, 'save')
+    assert.equal(saveReq.ephemeralThresholdBytes, 0)
+    liveWorker.respond({
+      requestId: saveReq.requestId,
+      documentId: saveReq.documentId,
+      ok: true,
+      result: { data: rawData, needsOptimization: true },
+      telemetry: { wasmMemoryBytes: 50 * 1024 * 1024, shrinkStoreCalls: 6 },
+    })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const ephemeralWorker = WorkerPort.latest!
+    assert.notEqual(ephemeralWorker, liveWorker, 'expected a fresh ephemeral worker to be spawned')
+    const optReq = ephemeralWorker.requestAt(0)
+    assert.equal(optReq.type, 'optimizeSavedPdf')
+    ephemeralWorker.reply(optReq, { data: optData })
+    const saved = await deadline(savePromise, 'ephemeral happy-path save')
+    assert.equal(new TextDecoder().decode(saved.data), '%PDF-1.7\nsubsetted-dedup')
+    assert.equal(saved.needsOptimization, undefined)
+    assert.equal(ephemeralWorker.terminated, true, 'ephemeral worker must terminate immediately on success')
+    assert.equal(liveWorker.terminated, false, 'live worker must stay alive after ephemeral save')
+    assert.equal(client.memoryStats.lastSaveWasmMemoryBytes, 50 * 1024 * 1024)
+    assert.equal(client.memoryStats.wasmMemoryBytes, 50 * 1024 * 1024)
+    assert.equal(client.exceedsWarmCap, false)
+    client.dispose()
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'sub-cap worker recycles into warm pool')
+    MuPdfWorkerClient.clearWarmPool()
+
+    // 2. Ephemeral worker crash -> terminates ephemeral worker and falls back to staged in-worker save.
+    const crashClient = new MuPdfWorkerClient('ephemeral-crash-fallback')
+    const crashLive = WorkerPort.latest!
+    try {
+      const crashSave = crashClient.save()
+      const firstReq = crashLive.requestAt(0)
+      assert.equal(firstReq.type, 'save')
+      crashLive.reply(firstReq, { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const doomedEphemeral = WorkerPort.latest!
+      assert.notEqual(doomedEphemeral, crashLive)
+      doomedEphemeral.dispatchEvent(new Event('error'))
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(doomedEphemeral.terminated, true, 'crashed ephemeral worker must terminate')
+      const fallbackReq = crashLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback save must run in-worker without threshold')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\nfallback-in-worker').buffer
+      crashLive.reply(fallbackReq, { data: fallbackData })
+      const res = await deadline(crashSave, 'ephemeral crash fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfallback-in-worker')
+    } finally {
+      crashClient.dispose()
+    }
+
+    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
+    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+      const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
+      const errLive = WorkerPort.latest!
+      try {
+        const errSave = assert.rejects(errClient.save(), matchesCode(code))
+        errLive.reply(errLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const errEphemeral = WorkerPort.latest!
+        const optReq = errEphemeral.requestAt(0)
+        errEphemeral.respond({
+          requestId: optReq.requestId,
+          documentId: optReq.documentId,
+          ok: false,
+          error: { code, message: `simulated ${code}` },
+        })
+        await deadline(errSave, `ephemeral ${code} propagation`)
+        assert.equal(errEphemeral.terminated, true, `ephemeral worker must terminate on ${code}`)
+        assert.equal(errLive.requests.length, 1, `${code} must not trigger fallback retry`)
+      } finally {
+        errClient.dispose()
+      }
+    }
+
+    // 4. Spawn failure (new Worker throws) falls back to staged in-worker save cleanly.
+    const spawnClient = new MuPdfWorkerClient('ephemeral-spawn-throw')
+    const spawnLive = WorkerPort.latest!
+    try {
+      Object.defineProperty(globalThis, 'Worker', {
+        value: class ThrowingWorker {
+          constructor() {
+            throw new Error('simulated worker spawn failure')
+          }
+        },
+        configurable: true,
+      })
+      const spawnSave = spawnClient.save()
+      spawnLive.reply(spawnLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const fallbackReq = spawnLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined)
+      const fallbackBytes = new TextEncoder().encode('%PDF-1.7\nspawn-fallback').buffer
+      spawnLive.reply(fallbackReq, { data: fallbackBytes })
+      const res = await deadline(spawnSave, 'spawn failure fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nspawn-fallback')
+    } finally {
+      Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+      spawnClient.dispose()
+    }
+
+    // 5. Disposing client mid-ephemeral-save immediately terminates ephemeral worker.
+    const disposeClient = new MuPdfWorkerClient('ephemeral-dispose-mid-save')
+    const disposeLive = WorkerPort.latest!
+    const disposeSave = assert.rejects(disposeClient.save(), matchesCode('pdf-worker-closed'))
+    disposeLive.reply(disposeLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const inFlightEphemeral = WorkerPort.latest!
+    assert.notEqual(inFlightEphemeral, disposeLive)
+    assert.equal(inFlightEphemeral.terminated, false)
+    disposeClient.dispose()
+    await deadline(disposeSave, 'dispose mid-ephemeral-save')
+    assert.equal(inFlightEphemeral.terminated, true, 'dispose() must terminate in-flight ephemeral save worker')
+
+    // 6. Post-save wasmMemoryBytes telemetry enforces exceedsWarmWorkerCap on dispose() even after save failure.
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: 64 * 1024 * 1024 })
+    const capClient = MuPdfWorkerClient.acquire('post-save-cap')
+    const capLive = WorkerPort.latest!
+    const openReqPromise = capClient.open(pdfBytes())
+    capLive.respond({
+      requestId: capLive.requestAt(0).requestId,
+      documentId: capClient.documentId,
+      ok: true,
+      result: openedResult(),
+      telemetry: { wasmMemoryBytes: 44 * 1024 * 1024, shrinkStoreCalls: 1 },
+    })
+    await openReqPromise
+    assert.equal(capClient.exceedsWarmCap, false)
+    const failedSave = assert.rejects(capClient.save(), matchesCode('save-failed'))
+    const capSaveReq = capLive.requestAt(1)
+    capLive.respond({
+      requestId: capSaveReq.requestId,
+      documentId: capClient.documentId,
+      ok: false,
+      error: { code: 'save-failed', message: 'simulated post-ratchet failure' },
+      telemetry: { wasmMemoryBytes: 72 * 1024 * 1024, shrinkStoreCalls: 3 },
+    })
+    await failedSave
+    assert.equal(capClient.memoryStats.lastSaveWasmMemoryBytes, 72 * 1024 * 1024)
+    assert.equal(capClient.exceedsWarmCap, true)
+    capClient.dispose()
+    assert.equal(capLive.terminated, true, 'worker exceeding maxWasmBytes after save must terminate on dispose')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+  } finally {
+    Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.clearWarmPool()
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -1225,6 +1393,7 @@ async function main(): Promise<void> {
     await readTimeoutKeepsAllPostedEditResults()
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
+    await ephemeralSaveWorkerFallbackAndTelemetry()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await xssSanitizationGeometryAndHeaders()

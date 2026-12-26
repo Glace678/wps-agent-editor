@@ -2,7 +2,7 @@ import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWork
 import { destroyObject } from './worker/handles'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
-import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
+import { extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
 import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
@@ -76,6 +76,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   await initializeMuPdf()
   if (request.type === 'warmup') {
     return { result: { ready: true } }
+  }
+  if (request.type === 'optimizeSavedPdf') {
+    const result = optimizeSavedPdfBuffer(request.data)
+    return { result, transfer: [result.data] }
   }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening
@@ -272,7 +276,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'save') {
-    const result = saveDocument(state)
+    const result = saveDocument(state, {
+      ephemeralThresholdBytes: request.ephemeralThresholdBytes,
+    })
     return { result, transfer: [result.data] }
   }
 
@@ -283,12 +289,18 @@ function postResponse(response: PdfWorkerResponse, transfer: Transferable[] = []
   self.postMessage(response, { transfer })
 }
 
-function postError(request: PdfWorkerRequest, code: string, message: string): void {
+function postError(
+  request: PdfWorkerRequest,
+  code: string,
+  message: string,
+  telemetry?: PdfWorkerMemoryTelemetry,
+): void {
   postResponse({
     requestId: request.requestId,
     documentId: request.documentId,
     ok: false,
     error: { code, message },
+    ...(telemetry ? { telemetry } : {}),
   })
 }
 
@@ -410,10 +422,12 @@ async function runNextStep(): Promise<void> {
       ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
     }, response.transfer)
   } catch (error) {
+    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
     postError(
       request,
       error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
       error instanceof Error ? error.message : String(error),
+      includeTelemetry ? collectWorkerTelemetry() : undefined,
     )
   }
   if (pendingQueue.length > 0) {

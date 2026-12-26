@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { getShrinkStoreCalls, initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { optimizeSavedPdfBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
@@ -213,6 +213,95 @@ function verifyErrorGuardsAndNoLiveMutation(): void {
     (err: unknown) => err instanceof PdfWorkerError && err.code === 'save-failed',
   )
   assert.deepEqual(destroyed, ['empty-unencrypted'])
+
+  // Empty buffer passed to optimizeSavedPdfBuffer -> save-failed
+  assert.throws(
+    () => optimizeSavedPdfBuffer(new ArrayBuffer(0)),
+    (err: unknown) => err instanceof PdfWorkerError && err.code === 'save-failed',
+  )
+}
+
+function verifyStagedBufferCleanupAndEphemeralSplit(pdfBytes: ArrayBuffer, encryptedBytes: ArrayBuffer, password: string): void {
+  // 1. Staged in-worker save calls trimStore(0) before and after serialization, and
+  //    returns a clean PDF while preserving undo/redo.
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const state: OpenDocumentState = {
+    documentId: 'test-staged-ephemeral',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    fonts: new Map(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    openResult(state)
+    const noteText = 'Ephemeral worker subsetted note'
+    withOperation(state, 'Add note', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(noteText))
+    })
+
+    const shrinksBeforeStaged = getShrinkStoreCalls()
+    const stagedSaved = saveDocument(state, { ephemeralThresholdBytes: 1024 * 1024 })
+    const shrinksAfterStaged = getShrinkStoreCalls()
+    assert.equal(stagedSaved.needsOptimization, undefined, 'below-threshold save must optimize in-worker')
+    assert.ok(shrinksAfterStaged - shrinksBeforeStaged >= 2, 'saveDocument must call trimStore(0) before and after serialization')
+
+    // 2. Above-threshold unencrypted save returns raw snapshot with needsOptimization=true
+    //    and optimizeSavedPdfBuffer() produces a valid deduplicated/subsetted PDF.
+    const shrinksBeforeRaw = getShrinkStoreCalls()
+    const rawSaved = saveDocument(state, { ephemeralThresholdBytes: 0 })
+    const shrinksAfterRaw = getShrinkStoreCalls()
+    assert.equal(rawSaved.needsOptimization, true, 'above-threshold unencrypted save must defer optimization')
+    assert.ok(shrinksAfterRaw - shrinksBeforeRaw >= 2, 'raw snapshot save must call trimStore(0) before and after')
+    assert.equal(new TextDecoder().decode(rawSaved.data.slice(0, 5)), '%PDF-')
+
+    const shrinksBeforeOpt = getShrinkStoreCalls()
+    const optimized = optimizeSavedPdfBuffer(rawSaved.data)
+    const shrinksAfterOpt = getShrinkStoreCalls()
+    assert.equal(optimized.needsOptimization, undefined)
+    assert.ok(shrinksAfterOpt - shrinksBeforeOpt >= 2, 'optimizeSavedPdfBuffer must call trimStore(0) before and after')
+    assert.equal(new TextDecoder().decode(optimized.data.slice(0, 5)), '%PDF-')
+
+    // Live undo/redo must still work after both staged and ephemeral-split saves.
+    assert.equal(state.document.canUndo(), true)
+    state.document.undo()
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+    state.document.redo()
+    assert.equal(countPageAnnotations(state.document, 0), 1)
+
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(optimized.data)))
+      assert.equal(reopened.countPages(), 1)
+      assert.equal(readFirstAnnotationContents(reopened, 0), noteText)
+    })
+  } finally {
+    for (const font of state.fonts.values()) destroyObject(font)
+    destroyObject(state.document)
+  }
+
+  // 3. Encrypted saves ignore ephemeralThresholdBytes and stay on direct encrypt=keep path.
+  const encDoc = new mupdf.PDFDocument(new Uint8Array(encryptedBytes))
+  const encState: OpenDocumentState = {
+    documentId: 'test-encrypted-no-ephemeral',
+    document: encDoc,
+    encrypted: true,
+    authenticated: false,
+    journalEnabled: false,
+    fonts: new Map(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    assert.ok(encDoc.authenticatePassword(password) > 0)
+    encState.authenticated = true
+    openResult(encState)
+    const encSaved = saveDocument(encState, { ephemeralThresholdBytes: 0 })
+    assert.equal(encSaved.needsOptimization, undefined, 'encrypted save must never defer to ephemeral worker')
+    assert.equal(new TextDecoder().decode(encSaved.data.slice(0, 5)), '%PDF-')
+  } finally {
+    for (const font of encState.fonts.values()) destroyObject(font)
+    destroyObject(encState.document)
+  }
 }
 
 async function main(): Promise<void> {
@@ -229,8 +318,9 @@ async function main(): Promise<void> {
   verifySaveUndoRedo('aes-256-encrypted', encryptedBytes, userPassword)
 
   verifyErrorGuardsAndNoLiveMutation()
+  verifyStagedBufferCleanupAndEphemeralSplit(unencryptedBytes, encryptedBytes, userPassword)
 
-  console.log('test-pdf-save-undo: all unencrypted, AES-256 encrypted, and guard checks passed')
+  console.log('test-pdf-save-undo: all unencrypted, AES-256 encrypted, staged/ephemeral, and guard checks passed')
 }
 
 main().catch((error) => {

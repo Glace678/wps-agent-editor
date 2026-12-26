@@ -346,9 +346,57 @@ export function extractText(
   return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${sections.join('\n\n')}`
 }
 
-export function saveDocument(state: OpenDocumentState): PdfSaveResult {
+export interface SaveDocumentOptions {
+  ephemeralThresholdBytes?: number
+}
+
+export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSaveResult {
+  trimStore(0)
+  let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    const bytes = rawData instanceof Uint8Array ? rawData : new Uint8Array(rawData)
+    if (bytes.byteLength <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    scratch = new mupdf.PDFDocument(bytes)
+    try {
+      scratch.subsetFonts()
+    } catch (error) {
+      throw new PdfWorkerError(
+        'font-subset-failed',
+        error instanceof Error ? error.message : 'Could not subset embedded fonts',
+      )
+    }
+    finalBuffer = scratch.saveToBuffer(
+      'compress=yes,compress-fonts=yes,garbage=deduplicate',
+    )
+    destroyObject(scratch)
+    scratch = undefined
+    if (finalBuffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (finalBuffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+    }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return { data }
+  } finally {
+    destroyObject(finalBuffer)
+    destroyObject(scratch)
+    trimStore(0)
+  }
+}
+
+export function saveDocument(
+  state: OpenDocumentState,
+  options?: SaveDocumentOptions,
+): PdfSaveResult {
   // Never run subsetFonts() or garbage=deduplicate on the live journaled document:
   // renumbering xref objects in place corrupts MuPDF's undo/redo journal.
+  trimStore(0)
   if (state.encrypted) {
     // The worker does not retain the user password after unlock, so encrypted
     // documents cannot be reopened in a scratch copy; serialize directly with
@@ -364,9 +412,13 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
       if (buffer.length > MAX_SAVE_BYTES) {
         throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
       }
-      return { data: copyArrayBuffer(buffer.asUint8Array()) }
+      const data = copyArrayBuffer(buffer.asUint8Array())
+      destroyObject(buffer)
+      buffer = undefined
+      return { data }
     } finally {
       destroyObject(buffer)
+      trimStore(0)
     }
   }
 
@@ -378,7 +430,22 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
     if (rawBuffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
+    const threshold = options?.ephemeralThresholdBytes
+    if (
+      typeof threshold === 'number'
+      && Number.isFinite(threshold)
+      && threshold >= 0
+      && rawBuffer.length >= threshold
+    ) {
+      const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return { data: rawData, needsOptimization: true }
+    }
     scratch = new mupdf.PDFDocument(rawBuffer)
+    // Release rawBuffer immediately once scratch owns its internal stream copy.
+    destroyObject(rawBuffer)
+    rawBuffer = undefined
     try {
       scratch.subsetFonts()
     } catch (error) {
@@ -390,16 +457,23 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
     finalBuffer = scratch.saveToBuffer(
       'compress=yes,compress-fonts=yes,garbage=deduplicate',
     )
+    // Release scratch before validating/copying finalBuffer into JS memory.
+    destroyObject(scratch)
+    scratch = undefined
     if (finalBuffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     if (finalBuffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
     }
-    return { data: copyArrayBuffer(finalBuffer.asUint8Array()) }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return { data }
   } finally {
     destroyObject(finalBuffer)
     destroyObject(scratch)
     destroyObject(rawBuffer)
+    trimStore(0)
   }
 }

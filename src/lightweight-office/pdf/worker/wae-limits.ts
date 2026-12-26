@@ -6,6 +6,7 @@ export const MAX_IMAGE_BYTES = 25 * 1024 * 1024
 export const MAX_IMAGE_PIXELS = 40_000_000
 export const MAX_FONT_BYTES = 32 * 1024 * 1024
 export const MAX_SAVE_BYTES = 100 * 1024 * 1024
+export const DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES = 2 * 1024 * 1024
 export const WAE_METADATA_VERSION = 1
 // Bound the WAE annotation Payload so a malicious/complex PDF cannot make
 // JSON.parse (or the resulting object walk) consume unbounded memory/time,
