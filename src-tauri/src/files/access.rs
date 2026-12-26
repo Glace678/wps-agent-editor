@@ -25,6 +25,8 @@ const MAX_RECENT_GRANTS_PER_OWNER: usize = 64;
 const MAX_SAVE_DIALOG_GRANTS_PER_OWNER: usize = 64;
 const MAX_STARTUP_GRANTS_PER_OWNER: usize = 64;
 const MAX_HOME_GRANTS_PER_OWNER: usize = 8;
+/// Minimum `expiring` heap length before dead tombstones trigger compaction.
+const EXPIRING_COMPACT_MIN_LEN: usize = 256;
 
 /// The trusted action which caused the native side to mint an opaque path grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,9 +107,44 @@ struct AccessRegistryState {
     owner_buckets: HashMap<(String, GrantSource), OwnerSourceBucket>,
     /// Min-heap of expiring grant deadlines for O(1) amortized expiry sweeps.
     expiring: BinaryHeap<Reverse<(Instant, String)>>,
+    /// Number of currently live grants with `expires_at.is_some()`.
+    live_expiring: usize,
 }
 
 impl AccessRegistryState {
+    fn compact_expiring(&mut self) {
+        let grants = &self.grants;
+        self.expiring.retain(|Reverse((deadline, grant_id))| {
+            grants
+                .get(grant_id)
+                .and_then(|grant| grant.expires_at)
+                .is_some_and(|current_deadline| current_deadline == *deadline)
+        });
+        let shrink_threshold = self
+            .expiring
+            .len()
+            .saturating_mul(4)
+            .max(EXPIRING_COMPACT_MIN_LEN.saturating_mul(2));
+        if self.expiring.capacity() > shrink_threshold {
+            let target_capacity = self
+                .expiring
+                .len()
+                .saturating_mul(2)
+                .max(EXPIRING_COMPACT_MIN_LEN);
+            self.expiring.shrink_to(target_capacity);
+        }
+    }
+
+    fn maybe_compact_expiring(&mut self) {
+        let threshold = self
+            .live_expiring
+            .saturating_mul(2)
+            .max(EXPIRING_COMPACT_MIN_LEN);
+        if self.expiring.len() > threshold {
+            self.compact_expiring();
+        }
+    }
+
     fn remove_by_id(&mut self, grant_id: &str) -> Option<Grant> {
         let removed = self.grants.remove(grant_id)?;
         let key = removed.lookup_key();
@@ -124,6 +161,10 @@ impl AccessRegistryState {
             if bucket.live == 0 {
                 self.owner_buckets.remove(&bucket_key);
             }
+        }
+        if removed.expires_at.is_some() {
+            self.live_expiring = self.live_expiring.saturating_sub(1);
+            self.maybe_compact_expiring();
         }
         Some(removed)
     }
@@ -418,6 +459,7 @@ impl AccessRegistry {
             state
                 .owner_buckets
                 .retain(|(bucket_owner, _), _| bucket_owner != owner);
+            state.maybe_compact_expiring();
         }
     }
 
@@ -461,6 +503,14 @@ impl AccessRegistry {
                     .map(|bucket| bucket.live)
                     .unwrap_or(0)
             })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expiring_len(&self) -> usize {
+        self.state
+            .read()
+            .map(|state| state.expiring.len())
             .unwrap_or(0)
     }
 
@@ -571,6 +621,7 @@ impl AccessRegistry {
             if let Some(existing) = state.grants.get_mut(&existing_id) {
                 let expired = existing.expires_at.is_some_and(|deadline| now >= deadline);
                 if !expired {
+                    let mut renewed = false;
                     if let Some(new_deadline) =
                         expires_after.and_then(|duration| now.checked_add(duration))
                     {
@@ -582,7 +633,11 @@ impl AccessRegistry {
                             state
                                 .expiring
                                 .push(Reverse((new_deadline, existing_id.clone())));
+                            renewed = true;
                         }
+                    }
+                    if renewed {
+                        state.maybe_compact_expiring();
                     }
                     return Ok(GrantedPath {
                         path: path_string(&path)?,
@@ -619,6 +674,8 @@ impl AccessRegistry {
         bucket.live += 1;
         if let Some(deadline) = expires_at {
             state.expiring.push(Reverse((deadline, id.clone())));
+            state.live_expiring += 1;
+            state.maybe_compact_expiring();
         }
         Ok(GrantedPath {
             path: path_out,
@@ -1107,6 +1164,67 @@ mod tests {
         assert_eq!(error.code, "access-denied");
 
         remove_directory_link(&selected);
+    }
+
+    #[test]
+    fn save_grant_and_revoke_churn_compacts_expiring_heap() {
+        let temp = temp_dir();
+        let target = temp.path().join("churn-save.txt");
+        let access = AccessRegistry::default();
+
+        for _ in 0..10_000 {
+            let grant = access.grant_save_target("main", &target).unwrap();
+            access.revoke("main", &grant.grant_id);
+        }
+
+        assert_eq!(access.owner_grant_count("main"), 0);
+        assert!(
+            access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN,
+            "expected expiring heap to stay compacted after 10,000 churn cycles, got {}",
+            access.expiring_len()
+        );
+    }
+
+    #[test]
+    fn deadline_renewal_and_revoke_owner_compact_superseded_expiring_entries() {
+        let temp = temp_dir();
+        let file = temp.path().join("renewed.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = AccessRegistry::default();
+
+        let first = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                true,
+                GrantSource::SaveDialog,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        for i in 1..=1_000_u64 {
+            let renewed = access
+                .grant_existing_with_expiry(
+                    "main",
+                    &file,
+                    true,
+                    GrantSource::SaveDialog,
+                    Some(Duration::from_secs(60 + i)),
+                )
+                .unwrap();
+            assert_eq!(renewed.grant_id, first.grant_id);
+        }
+
+        assert_eq!(access.owner_grant_count("main"), 1);
+        assert!(
+            access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN,
+            "expected superseded renewal entries to be compacted, got {}",
+            access.expiring_len()
+        );
+
+        access.revoke_owner("main");
+        assert_eq!(access.owner_grant_count("main"), 0);
+        assert!(access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN);
     }
 
     #[cfg(unix)]

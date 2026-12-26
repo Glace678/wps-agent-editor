@@ -25,7 +25,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -75,7 +75,7 @@ pub struct DebugStartResult {
 }
 
 enum DebugControl {
-    Node(Sender<NodeRequest>),
+    Node(SyncSender<NodeRequest>),
     Python {
         stdin: Arc<Mutex<ChildStdin>>,
         parser: Box<Mutex<PdbParser>>,
@@ -324,13 +324,25 @@ fn terminate_child(session: &DebugSession) -> Option<i32> {
     guard.exit_code
 }
 
+fn try_send_node_request(sender: &SyncSender<NodeRequest>, request: NodeRequest) -> AppResult<()> {
+    sender.try_send(request).map_err(|error| match error {
+        TrySendError::Full(_) => AppError::new(
+            codes::DEBUGGER_BUSY,
+            "The Node debugger request queue is full",
+        ),
+        TrySendError::Disconnected(_) => {
+            AppError::new(codes::SESSION_ENDED, "The Node debugger has stopped")
+        }
+    })
+}
+
 fn stop_session(session: &DebugSession) {
     if session.stopping.swap(true, Ordering::SeqCst) {
         return;
     }
     match &session.control {
         DebugControl::Node(sender) => {
-            let _ = sender.send(NodeRequest::Stop);
+            let _ = sender.try_send(NodeRequest::Stop);
         }
         DebugControl::Python { stdin, .. } => {
             let _ = writeln!(stdin.lock(), "quit");
@@ -349,9 +361,9 @@ pub fn send_command(
     let session = find_session(window.label(), session_id)
         .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
     match &session.control {
-        DebugControl::Node(sender) => sender
-            .send(NodeRequest::Command(command))
-            .map_err(|_| AppError::new(codes::SESSION_ENDED, "The Node debugger has stopped"))?,
+        DebugControl::Node(sender) => {
+            try_send_node_request(sender, NodeRequest::Command(command))?;
+        }
         DebugControl::Python { stdin, parser } => {
             let value = match command {
                 DebugCommand::Continue => "continue",
@@ -394,9 +406,9 @@ pub fn evaluate(
     let session = find_session(window.label(), session_id)
         .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
     match &session.control {
-        DebugControl::Node(sender) => sender
-            .send(NodeRequest::Evaluate { expression, id })
-            .map_err(|_| AppError::new(codes::SESSION_ENDED, "The Node debugger has stopped")),
+        DebugControl::Node(sender) => {
+            try_send_node_request(sender, NodeRequest::Evaluate { expression, id })
+        }
         DebugControl::Python { stdin, parser } => {
             let mut parser = parser.lock();
             if parser.pending_eval.is_some() {
