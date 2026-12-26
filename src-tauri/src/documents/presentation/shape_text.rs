@@ -193,7 +193,7 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
     let mut in_text = false;
-    let mut paragraph_has_text = false;
+    let mut paragraphs: Vec<String> = Vec::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             Event::Start(event) => {
@@ -207,6 +207,9 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                         has_text_body: false,
                     });
                     shape_depth = 1;
+                    in_text_body = false;
+                    in_text = false;
+                    paragraphs.clear();
                 } else if let Some(shape) = current.as_mut() {
                     shape_depth += 1;
                     if name == b"cNvPr" && shape.id.is_empty() {
@@ -218,12 +221,13 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     } else if name == b"txBody" {
                         shape.has_text_body = true;
                         in_text_body = true;
+                        paragraphs.clear();
                     } else if name == b"p" && in_text_body {
-                        paragraph_has_text = false;
+                        paragraphs.push(String::new());
                     } else if name == b"t" && in_text_body {
                         in_text = true;
                     } else if name == b"br" && in_text_body {
-                        append_shape_text(shape, "\n", &mut paragraph_has_text);
+                        append_paragraph_text(&mut paragraphs, "\n");
                     }
                 }
             }
@@ -239,45 +243,32 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                                 .or_else(|| Some("body".to_owned()));
                     } else if name == b"txBody" {
                         shape.has_text_body = true;
+                    } else if name == b"p" && in_text_body {
+                        paragraphs.push(String::new());
                     } else if name == b"br" && in_text_body {
-                        append_shape_text(shape, "\n", &mut paragraph_has_text);
+                        append_paragraph_text(&mut paragraphs, "\n");
                     }
                 }
             }
             Event::Text(event) if in_text => {
-                if let Some(shape) = current.as_mut() {
+                if current.is_some() {
                     let decoded = event.decode().map_err(xml_error)?;
                     let text = quick_xml::escape::unescape(&decoded)
                         .map_err(xml_error)?
                         .into_owned();
-                    append_shape_text(shape, &text, &mut paragraph_has_text);
+                    append_paragraph_text(&mut paragraphs, &text);
                 }
             }
             Event::CData(event) if in_text => {
-                if let Some(shape) = current.as_mut() {
+                if current.is_some() {
                     let text = event.decode().map_err(xml_error)?;
-                    append_shape_text(shape, &text, &mut paragraph_has_text);
+                    append_paragraph_text(&mut paragraphs, &text);
                 }
             }
             Event::GeneralRef(event) if in_text => {
-                if let Some(shape) = current.as_mut() {
-                    let text = if let Some(value) = event.resolve_char_ref().map_err(xml_error)? {
-                        value.to_string()
-                    } else {
-                        match event.decode().map_err(xml_error)?.as_ref() {
-                            "amp" => "&".to_owned(),
-                            "lt" => "<".to_owned(),
-                            "gt" => ">".to_owned(),
-                            "apos" => "'".to_owned(),
-                            "quot" => "\"".to_owned(),
-                            entity => {
-                                return Err(invalid_presentation(format!(
-                                    "Unknown XML entity reference: &{entity};"
-                                )))
-                            }
-                        }
-                    };
-                    append_shape_text(shape, &text, &mut paragraph_has_text);
+                if current.is_some() {
+                    let text = decode_general_ref(&event)?;
+                    append_paragraph_text(&mut paragraphs, &text);
                 }
             }
             Event::End(event) => {
@@ -287,6 +278,10 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     if name == b"t" {
                         in_text = false;
                     } else if name == b"txBody" {
+                        if let Some(shape) = current.as_mut() {
+                            shape.text = paragraphs.join("\n");
+                        }
+                        paragraphs.clear();
                         in_text_body = false;
                     }
                     shape_depth = shape_depth.saturating_sub(1);
@@ -310,15 +305,36 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     Ok(shapes)
 }
 
-fn append_shape_text(shape: &mut ShapeInfo, text: &str, paragraph_has_text: &mut bool) {
+fn decode_general_ref(event: &quick_xml::events::BytesRef<'_>) -> AppResult<String> {
+    if let Some(value) = event.resolve_char_ref().map_err(xml_error)? {
+        Ok(value.to_string())
+    } else {
+        match event.decode().map_err(xml_error)?.as_ref() {
+            "amp" => Ok("&".to_owned()),
+            "lt" => Ok("<".to_owned()),
+            "gt" => Ok(">".to_owned()),
+            "apos" => Ok("'".to_owned()),
+            "quot" => Ok("\"".to_owned()),
+            entity => Err(invalid_presentation(format!(
+                "Unknown XML entity reference: &{entity};"
+            ))),
+        }
+    }
+}
+
+fn append_paragraph_text(paragraphs: &mut Vec<String>, text: &str) {
     if text.is_empty() {
         return;
     }
-    if !*paragraph_has_text && !shape.text.is_empty() {
-        shape.text.push('\n');
+    if let Some(current) = paragraphs.last_mut() {
+        current.push_str(text);
+    } else {
+        paragraphs.push(text.to_owned());
     }
-    shape.text.push_str(text);
-    *paragraph_has_text = true;
+}
+
+fn is_chrome_placeholder(placeholder_type: Option<&str>) -> bool {
+    matches!(placeholder_type, Some("ftr" | "dt" | "sldNum" | "hdr"))
 }
 
 pub(super) fn select_title_and_body(
@@ -334,9 +350,11 @@ pub(super) fn select_title_and_body(
                 )
         })
         .or_else(|| {
-            shapes
-                .iter()
-                .find(|shape| shape.has_text_body && !shape.text.is_empty())
+            shapes.iter().find(|shape| {
+                shape.has_text_body
+                    && !is_chrome_placeholder(shape.placeholder_type.as_deref())
+                    && !shape.text.is_empty()
+            })
         });
     let body = shapes
         .iter()
@@ -351,6 +369,7 @@ pub(super) fn select_title_and_body(
         .or_else(|| {
             shapes.iter().find(|shape| {
                 shape.has_text_body
+                    && !is_chrome_placeholder(shape.placeholder_type.as_deref())
                     && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
             })
         });
@@ -370,6 +389,9 @@ fn slide_drawing_ids(xml: &[u8]) -> AppResult<NumericIds> {
                         ids.reserve(id);
                     }
                 }
+            }
+            Event::Empty(element) if element.local_name().as_ref() == b"spTree" => {
+                ids.reserve(1);
             }
             Event::Eof => return Ok(ids),
             _ => {}
@@ -620,6 +642,51 @@ fn write_inline_text_run(
         .map_err(AppError::from)
 }
 
+fn extract_preserved_field_text(events: &[Event<'static>]) -> AppResult<String> {
+    let mut field_text = String::new();
+    let mut fld_depth = 0_usize;
+    let mut in_text = false;
+    for event in events {
+        match event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let name = local_name(qualified_name.as_ref());
+                if name == b"fld" {
+                    fld_depth += 1;
+                } else if fld_depth > 0 && name == b"t" {
+                    in_text = true;
+                }
+            }
+            Event::End(end) if fld_depth > 0 => {
+                let qualified_name = end.name();
+                let name = local_name(qualified_name.as_ref());
+                if name == b"t" {
+                    in_text = false;
+                } else if name == b"fld" {
+                    fld_depth -= 1;
+                    if fld_depth == 0 {
+                        in_text = false;
+                    }
+                }
+            }
+            Event::Text(text) if fld_depth > 0 && in_text => {
+                let decoded = text.decode().map_err(xml_error)?;
+                let unescaped = quick_xml::escape::unescape(&decoded).map_err(xml_error)?;
+                field_text.push_str(unescaped.as_ref());
+            }
+            Event::CData(cdata) if fld_depth > 0 && in_text => {
+                let decoded = cdata.decode().map_err(xml_error)?;
+                field_text.push_str(decoded.as_ref());
+            }
+            Event::GeneralRef(gref) if fld_depth > 0 && in_text => {
+                field_text.push_str(&decode_general_ref(gref)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(field_text)
+}
+
 fn write_paragraph_with_line(
     writer: &mut Writer<Vec<u8>>,
     events: &[Event<'static>],
@@ -643,6 +710,16 @@ fn write_paragraph_with_line(
             .write_event(Event::End(BytesEnd::new(name)))
             .map_err(xml_error);
     }
+
+    let field_prefix = extract_preserved_field_text(events)?;
+    let effective_line = if !field_prefix.is_empty() {
+        sanitized_line
+            .as_ref()
+            .strip_prefix(field_prefix.as_str())
+            .unwrap_or(sanitized_line.as_ref())
+    } else {
+        sanitized_line.as_ref()
+    };
 
     let mut wrote_text = false;
     let mut skip_depth = 0_usize;
@@ -683,7 +760,7 @@ fn write_paragraph_with_line(
                         .write_event(Event::Start(preserved))
                         .map_err(xml_error)?;
                     writer
-                        .write_event(Event::Text(BytesText::new(sanitized_line.as_ref())))
+                        .write_event(Event::Text(BytesText::new(effective_line)))
                         .map_err(xml_error)?;
                     writer
                         .write_event(Event::End(BytesEnd::new(tag_name)))
@@ -711,7 +788,7 @@ fn write_paragraph_with_line(
                         .write_event(Event::Start(preserved))
                         .map_err(xml_error)?;
                     writer
-                        .write_event(Event::Text(BytesText::new(sanitized_line.as_ref())))
+                        .write_event(Event::Text(BytesText::new(effective_line)))
                         .map_err(xml_error)?;
                     writer
                         .write_event(Event::End(BytesEnd::new(tag_name)))
@@ -726,8 +803,8 @@ fn write_paragraph_with_line(
             Event::Start(start)
                 if !wrote_text && local_name(start.name().as_ref()) == b"endParaRPr" =>
             {
-                if !sanitized_line.is_empty() {
-                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
+                if !effective_line.is_empty() {
+                    write_inline_text_run(writer, effective_line, drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -737,8 +814,8 @@ fn write_paragraph_with_line(
             Event::Empty(empty)
                 if !wrote_text && local_name(empty.name().as_ref()) == b"endParaRPr" =>
             {
-                if !sanitized_line.is_empty() {
-                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
+                if !effective_line.is_empty() {
+                    write_inline_text_run(writer, effective_line, drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -746,8 +823,8 @@ fn write_paragraph_with_line(
                     .map_err(xml_error)?;
             }
             Event::End(end) if index == last_index && local_name(end.name().as_ref()) == b"p" => {
-                if !wrote_text && !sanitized_line.is_empty() {
-                    write_inline_text_run(writer, sanitized_line.as_ref(), drawing)?;
+                if !wrote_text && !effective_line.is_empty() {
+                    write_inline_text_run(writer, effective_line, drawing)?;
                     wrote_text = true;
                 }
                 writer
@@ -799,6 +876,29 @@ fn write_generated_text_paragraph(
         .map_err(AppError::from)
 }
 
+fn write_minimal_group_shape_properties(
+    writer: &mut Writer<Vec<u8>>,
+    shape_id: u32,
+    presentation: &NamespaceBinding,
+) -> AppResult<()> {
+    let group_id = if shape_id == 1 { 0 } else { 1 };
+    let xmlns = presentation.local_xmlns_attr(PRESENTATION_NS);
+    let nv_grp_sp_pr = presentation.tag("nvGrpSpPr");
+    let c_nv_pr = presentation.tag("cNvPr");
+    let c_nv_grp_sp_pr = presentation.tag("cNvGrpSpPr");
+    let nv_pr = presentation.tag("nvPr");
+    let grp_sp_pr = presentation.tag("grpSpPr");
+    writer
+        .get_mut()
+        .write_all(
+            format!(
+                "<{nv_grp_sp_pr}{xmlns}><{c_nv_pr} id=\"{group_id}\" name=\"\"/><{c_nv_grp_sp_pr}/><{nv_pr}/></{nv_grp_sp_pr}><{grp_sp_pr}{xmlns}/>"
+            )
+            .as_bytes(),
+        )
+        .map_err(AppError::from)
+}
+
 fn append_text_shape(
     xml: &[u8],
     id: u32,
@@ -814,6 +914,29 @@ fn append_text_shape(
     let mut inserted = false;
     loop {
         match reader.read_event().map_err(xml_error)? {
+            Event::Empty(event) if local_name(event.name().as_ref()) == b"spTree" => {
+                let tag_name = String::from_utf8_lossy(event.name().as_ref()).into_owned();
+                let height = if placeholder_type == "title" {
+                    800_000
+                } else {
+                    4_000_000
+                };
+                writer.write_event(Event::Start(event)).map_err(xml_error)?;
+                write_minimal_group_shape_properties(&mut writer, id, &namespaces.presentation)?;
+                write_generated_text_shape_with_prefixes(
+                    &mut writer,
+                    id,
+                    placeholder_type,
+                    text,
+                    y,
+                    height,
+                    &namespaces,
+                )?;
+                writer
+                    .write_event(Event::End(BytesEnd::new(tag_name)))
+                    .map_err(xml_error)?;
+                inserted = true;
+            }
             Event::End(event) if local_name(event.name().as_ref()) == b"spTree" => {
                 let height = if placeholder_type == "title" {
                     800_000
@@ -1119,5 +1242,134 @@ mod tests {
             shapes[1].text,
             "Line 1\nLine 2\nLine 3 & <raw>\n\nAfter leading br"
         );
+    }
+
+    #[test]
+    fn select_title_and_body_ignores_footer_date_header_and_slide_num_placeholders() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Deck Title</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Footer"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Confidential Footer</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Date"/><p:cNvSpPr/><p:nvPr><p:ph type="dt"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>2026-12-26</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="5" name="SlideNum"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="6" name="Header"/><p:cNvSpPr/><p:nvPr><p:ph type="hdr"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Section Header</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        let (title, body) = select_title_and_body(&shapes);
+        assert_eq!(title.map(|shape| shape.text.as_str()), Some("Deck Title"));
+        assert!(body.is_none());
+
+        let updated = update_slide_text(slide.as_bytes(), "Updated Title", "New Body").unwrap();
+        assert_valid_ns_xml(&updated);
+        let updated_shapes = parse_shapes(&updated).unwrap();
+        let (updated_title, updated_body) = select_title_and_body(&updated_shapes);
+        assert_eq!(
+            updated_title.map(|shape| shape.text.as_str()),
+            Some("Updated Title")
+        );
+        assert_eq!(
+            updated_body.map(|shape| shape.text.as_str()),
+            Some("New Body")
+        );
+        assert_eq!(
+            updated_shapes
+                .iter()
+                .find(|shape| shape.id == "3")
+                .map(|shape| shape.text.as_str()),
+            Some("Confidential Footer")
+        );
+        assert_eq!(
+            updated_shapes
+                .iter()
+                .find(|shape| shape.id == "4")
+                .map(|shape| shape.text.as_str()),
+            Some("2026-12-26")
+        );
+        assert_eq!(
+            updated_shapes
+                .iter()
+                .find(|shape| shape.id == "5")
+                .map(|shape| shape.text.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            updated_shapes
+                .iter()
+                .find(|shape| shape.id == "6")
+                .map(|shape| shape.text.as_str()),
+            Some("Section Header")
+        );
+    }
+
+    #[test]
+    fn parse_shapes_preserves_empty_paragraphs_between_lines() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Line 1</a:t></a:r></a:p><a:p/><a:p><a:r><a:t>Line 3</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="SingleEmpty"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="SingleEndPara"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0].text, "Line 1\n\nLine 3");
+        assert_eq!(shapes[1].text, "");
+        assert_eq!(shapes[2].text, "");
+    }
+
+    #[test]
+    fn round_trip_field_paragraph_does_not_duplicate_field_text() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="4" name="FieldText"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{{11111111-1111-1111-1111-111111111111}}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:t> Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let initial_shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(initial_shapes[0].text, "1 Slide");
+
+        let rewritten = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("4".to_owned(), initial_shapes[0].text.clone())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let rewritten_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(rewritten_str.contains(
+            r#"<a:fld id="{11111111-1111-1111-1111-111111111111}" type="slidenum"><a:t>1</a:t></a:fld>"#
+        ));
+
+        let reparsed = parse_shapes(&rewritten).unwrap();
+        assert_eq!(reparsed[0].text, "1 Slide");
+    }
+
+    #[test]
+    fn update_slide_text_supports_self_closing_sp_tree() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree/></p:cSld></p:sld>"#
+        );
+
+        let updated = update_slide_text(slide.as_bytes(), "New Title", "New Body").unwrap();
+        assert_valid_ns_xml(&updated);
+        let shapes = parse_shapes(&updated).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].id, "2");
+        assert_eq!(shapes[0].text, "New Title");
+        assert_eq!(shapes[1].id, "3");
+        assert_eq!(shapes[1].text, "New Body");
+
+        // Also verify default presentation namespace and custom prefix on self-closing spTree.
+        let default_ns_slide =
+            format!(r#"<sld xmlns="{PRESENTATION_NS}"><cSld><spTree/></cSld></sld>"#);
+        let updated_default =
+            update_slide_text(default_ns_slide.as_bytes(), "Default Title", "Default Body")
+                .unwrap();
+        assert_valid_ns_xml(&updated_default);
+        let default_shapes = parse_shapes(&updated_default).unwrap();
+        assert_eq!(default_shapes.len(), 2);
+        assert_eq!(default_shapes[0].text, "Default Title");
+        assert_eq!(default_shapes[1].text, "Default Body");
+
+        let custom_ns_slide = format!(
+            r#"<pml:sld xmlns:pml="{PRESENTATION_NS}" xmlns:dml="{DRAWING_NS}"><pml:cSld><pml:spTree/></pml:cSld></pml:sld>"#
+        );
+        let updated_custom =
+            update_slide_text(custom_ns_slide.as_bytes(), "Custom Title", "Custom Body").unwrap();
+        assert_valid_ns_xml(&updated_custom);
+        let custom_shapes = parse_shapes(&updated_custom).unwrap();
+        assert_eq!(custom_shapes.len(), 2);
+        assert_eq!(custom_shapes[0].text, "Custom Title");
+        assert_eq!(custom_shapes[1].text, "Custom Body");
     }
 }
