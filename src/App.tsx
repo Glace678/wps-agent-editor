@@ -11,6 +11,7 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
+import { installFileSessionPersistence } from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
@@ -88,39 +89,7 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriAvailable()) return
-    let pending: FileSessionState | null = null
-    let saving = false
-    let scheduled = false
-
-    const flush = async () => {
-      if (saving) return
-      saving = true
-      try {
-        while (pending) {
-          const snapshot = pending
-          pending = null
-          try {
-            await desktopApi.files.saveSession(snapshot)
-          } catch (error) {
-            console.error('[file-session] Failed to persist the workspace session', error)
-          }
-        }
-      } finally {
-        saving = false
-      }
-    }
-
-    const unsubscribe = useFileSessionStore.subscribe((state) => {
-      if (!state.hydrated) return
-      pending = selectFileSession(state)
-      if (scheduled) return
-      scheduled = true
-      queueMicrotask(() => {
-        scheduled = false
-        void flush()
-      })
-    })
-    return unsubscribe
+    return installFileSessionPersistence()
   }, [])
 
   useEffect(() => {
