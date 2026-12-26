@@ -1,4 +1,5 @@
 import { useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { isImeComposing } from '@/lib/ime'
 import { findTableRegions, removeTableFromSource, replaceMarkdownBodyRegion, stripTableRegions } from './notepad-tables'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { enableEditablePreviewRegions, focusAdjacentTableCell, focusMarkdownBodyRegion } from './text-editor/preview-dom'
@@ -32,6 +33,7 @@ export function useNotepadTableKeyboard({
     activeSpellCheck, selectionRef
 }: NotepadTableKeyboardOptions) {
   const handlePreviewKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
     const target = event.target as HTMLElement | null
     const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
     const root = previewRef.current

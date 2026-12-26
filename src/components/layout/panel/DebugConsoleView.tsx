@@ -5,6 +5,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { useDebugStore } from '@/stores/debug.store'
 import { usePanelStore } from '@/stores/panel.store'
 import { isSamePath } from '@/lib/path'
+import { isImeComposing } from '@/lib/ime'
 
 export function DebugConsoleView() {
   const { t } = useTranslation()
@@ -179,6 +180,7 @@ export function DebugConsoleView() {
             disabled={!canEvaluate}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return
               if (event.key === 'Enter') evaluate()
             }}
             aria-label={t('bottomPanel.debugConsolePlaceholder')}

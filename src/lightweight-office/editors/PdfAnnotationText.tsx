@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { renderLineSpansHtml } from '../pdf/pdf-inline-edit-dom'
 import { hasHeterogeneousSpans, measureSpaceWidthPt, pdfTextBaselineShift, pdfTextFontFamily } from '../pdf/pdf-text-layout'
 import { PDF_TEXT_WRAP_TOLERANCE } from '../pdf/pdf-text-paragraphs'
@@ -90,6 +91,7 @@ export function PdfAnnotationText({
           }
         }}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return
           if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey
             && event.key.toLowerCase() === 's') {
             event.preventDefault()

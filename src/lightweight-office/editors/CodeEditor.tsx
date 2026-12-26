@@ -7,6 +7,7 @@ import { Bug, ChevronRight, CornerDownRight, CornerUpLeft, FileCode2, MessageSqu
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { getCodeLanguage } from '@/lib/code-languages'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -549,6 +550,7 @@ export function CodeEditor({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
       const target = event.target
       if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return
@@ -854,6 +856,7 @@ export function CodeEditor({
                   value={inlineInstruction}
                   onChange={(event) => setInlineInstruction(event.target.value)}
                   onKeyDown={(event) => {
+                    if (isImeComposing(event)) return
                     if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault()
                       submitInlineChat()

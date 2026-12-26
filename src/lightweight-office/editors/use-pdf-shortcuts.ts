@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react'
+import { isImeComposing } from '@/lib/ime'
 import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
 
 /** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
@@ -47,6 +48,7 @@ export function usePdfEditShortcuts(actions: EditKeys) {
   latest.current = actions
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if (isImeComposing(event)) return
       const actions = latest.current
       if (!actions.enabled()) return
       const root = actions.rootRef.current
@@ -111,6 +113,7 @@ export function usePdfViewShortcuts({ rootRef, setLayoutMode, toggleFit, rotateB
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return
       if (isBlockedShortcutTarget(rootRef.current, event.target)) return
       const editable = isEditableTarget(event.target)

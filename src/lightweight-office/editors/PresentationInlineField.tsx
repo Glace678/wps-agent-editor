@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react'
 import type { PptxViewer, TextIndexEntry } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import type { PresentationEditOperation } from '@/types/presentation'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { editableTextOnSlide } from '../utils/presentation-editable-index'
@@ -270,6 +271,7 @@ export function PresentationInlineField({ field }: { field: ReturnType<typeof us
         onChange={event => { if (!field.saving) field.change(event.target.value) }}
         onBlur={() => void field.commit()}
         onKeyDown={event => {
+          if (isImeComposing(event)) return
           if (event.key === 'Escape') { event.preventDefault(); if (!field.saving) field.close(); return }
           if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void field.commit(); return }
           event.stopPropagation()

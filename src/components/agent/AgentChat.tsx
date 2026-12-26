@@ -14,6 +14,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AgentAttachment, AgentReasoningSelection } from '@/types/agent'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
@@ -129,7 +130,8 @@ const AgentComposerInput = memo(function AgentComposerInput({
       value={input}
       onChange={(event) => setDraft(agentId, event.target.value)}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+        if (isImeComposing(event)) return
+        if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault()
           onSubmit()
         }
