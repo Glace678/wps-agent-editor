@@ -585,7 +585,6 @@
   transform: scale(var(--presentation-thumbnail-scale, 0.387));
   transform-origin: top left;
   pointer-events: none;
-  will-change: transform;
 }
 
 .presentation-thumbnail-host [data-pptx-thumbnail='true'] {
@@ -790,6 +789,12 @@
   .presentation-slide-host--changing > div,
   .presentation-slide-host--changing[data-slide-direction] > div {
     animation: none;
+  }
+
+  .presentation-animation-target--entrance,
+  .presentation-animation-target--emphasis {
+    animation: none;
+    filter: none;
   }
 
   .presentation-viewer--presenting .presentation-toolbar {

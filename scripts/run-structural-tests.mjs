@@ -88,6 +88,7 @@ export const STRUCTURAL_TESTS = [
   'test-pointer-drag-raf.mjs',
   'test-presentation-inline-field.mjs',
   'test-presentation-prepare-race.ts',
+  'test-presentation-rendering-perf.ts',
   'test-presentation-slides.ts',
   'test-presentation-spaces.ts',
   'test-presentation-stage-layout.ts',
