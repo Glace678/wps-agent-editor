@@ -78,6 +78,7 @@ export function installCacheVisibilityLifecycle(
   const sweepIntervalMs = Math.max(1_000, options.sweepIntervalMs ?? 60_000)
   const hiddenEvictDelayMs = Math.max(0, options.hiddenEvictDelayMs ?? DEFAULT_HIDDEN_EVICT_DELAY_MS)
   let hiddenTimer: ReturnType<typeof setTimeout> | null = null
+  let sweepTimer: ReturnType<typeof setInterval> | null = null
 
   const cancelHiddenTimer = () => {
     if (hiddenTimer !== null) {
@@ -86,9 +87,28 @@ export function installCacheVisibilityLifecycle(
     }
   }
 
+  const stopSweepTimer = () => {
+    if (sweepTimer !== null) {
+      clearInterval(sweepTimer)
+      sweepTimer = null
+    }
+  }
+
+  const startSweepTimer = () => {
+    if (sweepTimer !== null) return
+    sweepTimer = setInterval(() => {
+      const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
+      evictIdleCaches(ttlMs, Date.now())
+    }, sweepIntervalMs)
+    if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
+      ;(sweepTimer as { unref?: () => void }).unref?.()
+    }
+  }
+
   const onVisibilityChange = () => {
     if (typeof document === 'undefined') return
     if (document.visibilityState === 'hidden') {
+      stopSweepTimer()
       cancelHiddenTimer()
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
@@ -105,6 +125,7 @@ export function installCacheVisibilityLifecycle(
       }
     } else {
       cancelHiddenTimer()
+      startSweepTimer()
     }
   }
 
@@ -112,17 +133,13 @@ export function installCacheVisibilityLifecycle(
     document.addEventListener('visibilitychange', onVisibilityChange)
   }
 
-  const sweepTimer = setInterval(() => {
-    const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
-    evictIdleCaches(ttlMs, Date.now())
-  }, sweepIntervalMs)
-  if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
-    ;(sweepTimer as { unref?: () => void }).unref?.()
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    startSweepTimer()
   }
 
   return () => {
     cancelHiddenTimer()
-    clearInterval(sweepTimer)
+    stopSweepTimer()
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }

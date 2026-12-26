@@ -2087,8 +2087,7 @@ body .link-input-ctn .go-to-anchor a:hover {
   pointer-events: none;
   z-index: 25;
   border-radius: 0;
-  animation: officeagentic-word-caret-blink 1.05s ease-in-out infinite;
-  will-change: opacity, top, left, height;
+  animation: officeagentic-word-caret-blink 1.05s steps(1, end) infinite;
 }
 
 /* 打字/交互时保持实心可见，暂停后恢复慢速闪烁 */
@@ -2103,15 +2102,19 @@ body .link-input-ctn .go-to-anchor a:hover {
   background-color: #000000;
 }
 
-/* Office 标准 1.05s 平缓慢速呼吸闪烁周期，永不停顿 */
+/* Office 标准 1.05s 步进闪烁周期，避免每帧平滑插值唤醒合成器 */
 @keyframes officeagentic-word-caret-blink {
-  0%, 45% {
+  0% {
     opacity: 1;
   }
-  52%, 92% {
+  50% {
     opacity: 0;
   }
-  100% {
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .officeagentic-word-caret {
+    animation: none;
     opacity: 1;
   }
 }

@@ -51,6 +51,24 @@ function read(rel: string) {
 
   assert.match(
     css,
+    /\.officeagentic-word-caret\s*\{[^}]*animation:\s*officeagentic-word-caret-blink\s+1\.05s\s+steps\(1,\s*end\)\s+infinite/i,
+    'officeagentic-word-caret must use stepped blink animation instead of smooth ease-in-out',
+  )
+
+  assert.doesNotMatch(
+    css,
+    /\.officeagentic-word-caret\s*\{[^}]*will-change\s*:/i,
+    'officeagentic-word-caret must not declare will-change hints',
+  )
+
+  assert.match(
+    css,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.officeagentic-word-caret\s*\{[^}]*animation:\s*none/i,
+    'word-editor.css must disable caret blink under prefers-reduced-motion: reduce',
+  )
+
+  assert.match(
+    css,
     /\.dark\s+\.officeagentic-word-caret[^{]*\{[^}]*background-color:\s*#000000/i,
     'Dark mode custom Office caret on light paper must stay pure black #000000',
   )
@@ -82,6 +100,24 @@ function read(rel: string) {
     component,
     /root\.querySelector\(['"]\.ProseMirror['"]\)/,
     'WordCaret must short-circuit typing/selection churn when .ProseMirror is absent in paginated mode',
+  )
+
+  assert.match(
+    component,
+    /document\.hasFocus\(/,
+    'WordCaret must check document.hasFocus() in isEditorFocused',
+  )
+
+  assert.match(
+    component,
+    /window\.addEventListener\(['"]blur['"]/,
+    'WordCaret must listen to window blur to hide caret immediately',
+  )
+
+  assert.match(
+    component,
+    /document\.addEventListener\(['"]visibilitychange['"]/,
+    'WordCaret must listen to document visibilitychange to hide caret when hidden',
   )
 }
 

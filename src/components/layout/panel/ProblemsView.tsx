@@ -14,6 +14,56 @@ interface MarkerItem {
   source: string
 }
 
+interface MonacoMarkerLike {
+  resource: { path: string; toString: () => string }
+  severity: number
+  startLineNumber: number
+  startColumn: number
+  message: string
+  source?: string | null
+}
+
+interface MonacoDisposableLike {
+  dispose: () => void
+}
+
+export interface MonacoMarkersModule {
+  editor: {
+    getModelMarkers: (filter: Record<string, unknown>) => readonly MonacoMarkerLike[]
+    onDidChangeMarkers: (listener: (resources: readonly unknown[]) => void) => MonacoDisposableLike
+  }
+  Uri: {
+    file: (path: string) => { path: string }
+  }
+}
+
+export interface ProblemsViewProps {
+  onCountChange: (count: number) => void
+  loadMonaco?: () => Promise<MonacoMarkersModule>
+  retryDelayMs?: number
+}
+
+const defaultLoadMonaco = (): Promise<MonacoMarkersModule> => import('monaco-editor')
+
+function areMarkerItemsEqual(prev: MarkerItem[], next: MarkerItem[]): boolean {
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]
+    const b = next[i]
+    if (
+      a.id !== b.id ||
+      a.severity !== b.severity ||
+      a.line !== b.line ||
+      a.column !== b.column ||
+      a.message !== b.message ||
+      a.source !== b.source
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function severityName(severity: number): 'error' | 'warning' | 'info' | 'hint' {
   if (severity === 8) return 'error'
   if (severity === 4) return 'warning'
@@ -21,76 +71,148 @@ function severityName(severity: number): 'error' | 'warning' | 'info' | 'hint' {
   return 'hint'
 }
 
-export function ProblemsView({ onCountChange }: { onCountChange: (count: number) => void }) {
+export function ProblemsView({
+  onCountChange,
+  loadMonaco = defaultLoadMonaco,
+  retryDelayMs = 2000,
+}: ProblemsViewProps) {
   const { t } = useTranslation()
   const currentFile = useEditorStore((s) => s.currentFile)
   const navigateToLine = usePanelStore((s) => s.navigateToLine)
   const [items, setItems] = useState<MarkerItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
+  const itemsRef = useRef<MarkerItem[]>(items)
+  const loadingRef = useRef(loading)
   const retryRef = useRef<() => void>(() => {})
 
   useEffect(() => {
     let cancelled = false
-    let timer: number | undefined
+    let retryTimer: number | undefined
     let failureCount = 0
+    let loadedMonaco: MonacoMarkersModule | null = null
+    let markerSubscription: MonacoDisposableLike | null = null
+    let connectInFlight = false
     // A dynamic import only rejects on a real chunk-load failure (offline,
     // broken deploy). After a few consecutive failures leave the spinner and
-    // surface an error with retry; the 2s poll continues and self-heals if a
-    // later refresh succeeds.
+    // surface an error with retry instead of polling indefinitely.
     const MAX_FAILURES = 3
 
-    const refresh = async () => {
+    const clearRetryTimer = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+
+    const isHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden'
+
+    const refresh = () => {
+      if (cancelled || !loadedMonaco || isHidden()) return
+      const all = loadedMonaco.editor.getModelMarkers({})
+      // 与 CodeEditor 创建模型时保持一致：用 monaco.Uri.file 归一化路径，
+      // 统一 Windows（C:\...）与 Unix（/...）规则，避免双斜杠导致全部过滤。
+      const currentPath = currentFile
+        ? loadedMonaco.Uri.file(currentFile).path
+        : null
+      const markers = currentPath
+        ? all.filter((marker) => marker.resource.path === currentPath)
+        : all
+      const sorted = [...markers].sort(
+        (a, b) => b.severity - a.severity || a.startLineNumber - b.startLineNumber,
+      )
+      const nextItems: MarkerItem[] = sorted.map((marker) => ({
+        id: `${marker.resource.toString()}:${marker.startLineNumber}:${marker.startColumn}:${marker.message}`,
+        severity: marker.severity,
+        line: marker.startLineNumber,
+        column: marker.startColumn,
+        message: marker.message,
+        source: marker.source || 'monaco',
+      }))
+      if (!areMarkerItemsEqual(itemsRef.current, nextItems)) {
+        itemsRef.current = nextItems
+        setItems(nextItems)
+      }
+      if (loadingRef.current) {
+        loadingRef.current = false
+        setLoading(false)
+      }
+    }
+
+    const connect = async () => {
+      if (cancelled || loadedMonaco || connectInFlight) return
+      connectInFlight = true
+      clearRetryTimer()
       try {
-        const monacoModule = await import('monaco-editor')
+        const monacoModule = await loadMonaco()
+        connectInFlight = false
         if (cancelled) return
+        loadedMonaco = monacoModule
         failureCount = 0
         setLoadFailed(false)
-        const all = monacoModule.editor.getModelMarkers({})
-        // 与 CodeEditor 创建模型时保持一致：用 monaco.Uri.file 归一化路径，
-        // 统一 Windows（C:\...）与 Unix（/...）规则，避免双斜杠导致全部过滤。
-        const currentPath = currentFile
-          ? monacoModule.Uri.file(currentFile).path
-          : null
-        const markers = currentPath
-          ? all.filter((marker) => marker.resource.path === currentPath)
-          : all
-        const sorted = [...markers].sort(
-          (a, b) => b.severity - a.severity || a.startLineNumber - b.startLineNumber,
-        )
-        setItems(sorted.map((marker) => ({
-          id: `${marker.resource.toString()}:${marker.startLineNumber}:${marker.startColumn}:${marker.message}`,
-          severity: marker.severity,
-          line: marker.startLineNumber,
-          column: marker.startColumn,
-          message: marker.message,
-          source: marker.source || 'monaco',
-        })))
-        setLoading(false)
+        markerSubscription?.dispose()
+        markerSubscription = monacoModule.editor.onDidChangeMarkers(() => {
+          refresh()
+        })
+        if (!isHidden()) {
+          refresh()
+        }
       } catch {
+        connectInFlight = false
+        if (cancelled) return
         failureCount += 1
         if (failureCount >= MAX_FAILURES) {
+          loadingRef.current = false
           setLoading(false)
           setLoadFailed(true)
+        } else if (!isHidden()) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = undefined
+            void connect()
+          }, retryDelayMs)
         }
       }
     }
 
-    retryRef.current = () => {
-      failureCount = 0
-      setLoadFailed(false)
-      setLoading(true)
-      void refresh()
+    const onVisibilityChange = () => {
+      if (cancelled || isHidden()) return
+      if (loadedMonaco) {
+        refresh()
+      } else if (failureCount < MAX_FAILURES) {
+        void connect()
+      }
     }
 
-    void refresh()
-    timer = window.setInterval(refresh, 2000)
+    retryRef.current = () => {
+      clearRetryTimer()
+      failureCount = 0
+      setLoadFailed(false)
+      loadingRef.current = true
+      setLoading(true)
+      if (loadedMonaco) {
+        refresh()
+      } else {
+        void connect()
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    void connect()
     return () => {
       cancelled = true
-      if (timer !== undefined) window.clearInterval(timer)
+      clearRetryTimer()
+      markerSubscription?.dispose()
+      markerSubscription = null
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
       retryRef.current = () => {}
     }
-  }, [currentFile])
+  }, [currentFile, loadMonaco, retryDelayMs])
 
   useEffect(() => {
     onCountChange(items.length)
