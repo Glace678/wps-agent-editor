@@ -1,6 +1,8 @@
 import ExcelJS from 'exceljs'
 import type { WorksheetViewFrozen } from 'exceljs'
-import type { Sheet } from '@fortune-sheet/core'
+import JSZip from 'jszip'
+import type { Cell, Sheet } from '@fortune-sheet/core'
+import { authoredCells } from './excel-cell-data'
 import { EXCEL_COLUMN_WIDTH_PX_FACTOR, EXCEL_COLUMN_WIDTH_PX_PADDING, EXCEL_MAX_COLUMN, EXCEL_MAX_ROW, POINT_TO_PIXEL, excelColumnWidthToPixels, indexToColumnLetters, parseCellAddress, type ExcelRangeModel, validCellCoord } from './xlsx-coordinates'
 
 interface MergeRect {
@@ -301,4 +303,497 @@ export function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): v
     && validCellCoord(row_focus, 0) && row_focus < EXCEL_MAX_ROW
     ? row_focus + 1 : 0
   if (xSplit || ySplit) worksheet.views = [{ state: 'frozen', xSplit, ySplit }]
+}
+
+/* ---- AutoFilter criteria OOXML serialization & import --------------- */
+
+const WAE_AUTOFILTER_EXT_URI = '{7F6B8C5E-3E4A-4B6D-9B2A-8C1F4A2D9E01}'
+const WAE_AUTOFILTER_XMLNS = 'http://schemas.office-agentic.local/xlsx/autofilter'
+
+export type FortuneFilterEntry = {
+  caljs: Record<string, unknown>
+  rowhidden: Record<string, number>
+  optionstate: boolean
+  str: number
+  edr: number
+  cindex: number
+  stc: number
+  edc: number
+}
+
+export type FortuneFilterMap = Record<string, FortuneFilterEntry>
+
+type RawFilterColumn = {
+  colId: number
+  blank: boolean
+  values: string[]
+  hasFiltersTag: boolean
+}
+
+type PersistedFortuneFilterItem = {
+  colId: number
+  rowhidden: number[]
+  caljs?: Record<string, unknown>
+}
+
+export type RawWorksheetAutoFilter = {
+  filterColumns: RawFilterColumn[]
+  fortuneFilter?: PersistedFortuneFilterItem[]
+}
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+function unescapeXmlText(text: string): string {
+  if (!text.includes('&')) return text
+  return text.replace(
+    /&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g,
+    (entity, token: string) => {
+      switch (token) {
+        case 'quot': return '"'
+        case 'apos': return '\''
+        case 'lt': return '<'
+        case 'gt': return '>'
+        case 'amp': return '&'
+        default: {
+          const codePoint = token.startsWith('#x')
+            ? Number.parseInt(token.slice(2), 16)
+            : Number.parseInt(token.slice(1), 10)
+          return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+            ? String.fromCodePoint(codePoint)
+            : entity
+        }
+      }
+    },
+  )
+}
+
+function parseXmlAttributes(attrText: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(attrText)) !== null) {
+    attrs[match[1]] = unescapeXmlText(match[2] ?? match[3] ?? '')
+  }
+  return attrs
+}
+
+function normalizeWorkbookRelTarget(target: string): string {
+  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
+  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
+}
+
+function resolveFilterRange(
+  filterSelect: Sheet['filter_select'],
+): { r1: number; r2: number; c1: number; c2: number } | null {
+  if (
+    !filterSelect
+    || !Array.isArray(filterSelect.row) || filterSelect.row.length < 2
+    || !Array.isArray(filterSelect.column) || filterSelect.column.length < 2
+  ) {
+    return null
+  }
+  const r1 = Math.min(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const r2 = Math.max(Number(filterSelect.row[0]), Number(filterSelect.row[1]))
+  const c1 = Math.min(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  const c2 = Math.max(Number(filterSelect.column[0]), Number(filterSelect.column[1]))
+  if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) return null
+  return { r1, r2, c1, c2 }
+}
+
+function extractFilterCellText(cell: Cell | null | undefined): string | null {
+  if (!cell) return null
+  if (cell.m !== undefined && cell.m !== null && String(cell.m) !== '') {
+    return String(cell.m)
+  }
+  if (cell.v !== undefined && cell.v !== null && String(cell.v) !== '') {
+    return String(cell.v)
+  }
+  if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s) && cell.ct.s.length > 0) {
+    const joined = cell.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
+    return joined.length > 0 ? joined : null
+  }
+  return null
+}
+
+function sanitizeRowHiddenRecord(raw: unknown): Record<string, number> {
+  const result: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (val === undefined || val === null) continue
+    const rowIndex = Number(key)
+    if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex > EXCEL_MAX_ROW) continue
+    result[String(rowIndex)] = 0
+  }
+  return result
+}
+
+function sanitizeCaljsRecord(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return { ...(raw as Record<string, unknown>) }
+}
+
+function parseRawAutoFilterFromSheetXml(xml: string): RawWorksheetAutoFilter | null {
+  const autoFilterMatch = /<autoFilter\b([^>]*)>([\s\S]*?)<\/autoFilter>/.exec(xml)
+  if (!autoFilterMatch) return null
+  const inner = autoFilterMatch[2] ?? ''
+  if (!inner.trim()) return null
+
+  const filterColumns: RawFilterColumn[] = []
+  const fcRe = /<filterColumn\b([^>]*?)(?:\/>|>([\s\S]*?)<\/filterColumn>)/g
+  let fcMatch: RegExpExecArray | null
+  while ((fcMatch = fcRe.exec(inner)) !== null) {
+    const attrs = parseXmlAttributes(fcMatch[1] ?? '')
+    const colId = Number(attrs.colId)
+    if (!Number.isInteger(colId) || colId < 0 || colId > EXCEL_MAX_COLUMN) continue
+    const body = fcMatch[2] ?? ''
+    const filtersMatch = /<filters\b([^>]*?)(?:\/>|>([\s\S]*?)<\/filters>)/.exec(body)
+    let blank = false
+    const values: string[] = []
+    const hasFiltersTag = Boolean(filtersMatch)
+    if (filtersMatch) {
+      const fAttrs = parseXmlAttributes(filtersMatch[1] ?? '')
+      blank = fAttrs.blank === '1' || fAttrs.blank === 'true'
+      const fBody = filtersMatch[2] ?? ''
+      const valRe = /<filter\b([^>]*?)\/>/g
+      let valMatch: RegExpExecArray | null
+      while ((valMatch = valRe.exec(fBody)) !== null) {
+        const vAttrs = parseXmlAttributes(valMatch[1] ?? '')
+        if (vAttrs.val !== undefined) values.push(vAttrs.val)
+      }
+      const dateRe = /<dateGroupItem\b([^>]*?)\/>/g
+      let dateMatch: RegExpExecArray | null
+      while ((dateMatch = dateRe.exec(fBody)) !== null) {
+        const dAttrs = parseXmlAttributes(dateMatch[1] ?? '')
+        if (dAttrs.year && dAttrs.month && dAttrs.day) {
+          values.push(`${dAttrs.year}-${dAttrs.month.padStart(2, '0')}-${dAttrs.day.padStart(2, '0')}`)
+        }
+      }
+    }
+    filterColumns.push({ colId, blank, values, hasFiltersTag })
+  }
+
+  let fortuneFilter: PersistedFortuneFilterItem[] | undefined
+  const extMatch = /<(?:[A-Za-z_][\w.-]*:)?fortuneFilter\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?fortuneFilter>/.exec(inner)
+  if (extMatch) {
+    try {
+      const decoded = unescapeXmlText(extMatch[1] ?? '').trim()
+      const parsed = JSON.parse(decoded) as unknown
+      if (Array.isArray(parsed)) {
+        const validItems: PersistedFortuneFilterItem[] = []
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue
+          const obj = item as { colId?: unknown; rowhidden?: unknown; caljs?: unknown }
+          const colId = Number(obj.colId)
+          if (!Number.isInteger(colId) || colId < 0 || colId > EXCEL_MAX_COLUMN) continue
+          const rowhidden = Array.isArray(obj.rowhidden)
+            ? obj.rowhidden
+                .map((r) => Number(r))
+                .filter((r) => Number.isInteger(r) && r >= 0 && r <= EXCEL_MAX_ROW)
+            : []
+          const caljs = sanitizeCaljsRecord(obj.caljs)
+          if (rowhidden.length === 0 && Object.keys(caljs).length === 0) continue
+          validItems.push({
+            colId,
+            rowhidden,
+            ...(Object.keys(caljs).length > 0 ? { caljs } : {}),
+          })
+        }
+        if (validItems.length > 0) {
+          fortuneFilter = validItems
+        }
+      }
+    } catch {
+      // Ignore malformed extension payloads and fall back to standard OOXML filterColumn tags.
+    }
+  }
+
+  if (filterColumns.length === 0 && !fortuneFilter) return null
+  return { filterColumns, fortuneFilter }
+}
+
+/**
+ * Extract raw OOXML `<autoFilter>` child criteria (`<filterColumn>` and
+ * optional `<extLst>` Fortune filter state) for each worksheet in workbook order.
+ */
+export async function extractRawWorksheetAutoFilters(
+  buffer: ArrayBuffer,
+): Promise<Map<number, RawWorksheetAutoFilter> | undefined> {
+  let zip: JSZip
+  try {
+    zip = await JSZip.loadAsync(buffer)
+  } catch {
+    return undefined
+  }
+
+  const sheetPaths: string[] = []
+  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+  if (workbookXml && relsXml) {
+    const relTargets = new Map<string, string>()
+    const relRe = /<Relationship\b([^>]*?)\/?>/g
+    let relMatch: RegExpExecArray | null
+    while ((relMatch = relRe.exec(relsXml)) !== null) {
+      const attrs = parseXmlAttributes(relMatch[1] ?? '')
+      if (attrs.Id && attrs.Target) {
+        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
+      }
+    }
+    const sheetRe = /<sheet\b([^>]*?)\/?>/g
+    let sheetMatch: RegExpExecArray | null
+    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
+      const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
+      const relId = attrs['r:id'] ?? attrs.id
+      const target = relId ? relTargets.get(relId) : undefined
+      if (target) sheetPaths.push(target)
+    }
+  }
+
+  const result = new Map<number, RawWorksheetAutoFilter>()
+  for (let index = 0; index < sheetPaths.length; index += 1) {
+    const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+    if (!file) continue
+    const xml = await file.async('string')
+    if (!xml.includes('<autoFilter')) continue
+    const parsed = parseRawAutoFilterFromSheetXml(xml)
+    if (parsed) result.set(index, parsed)
+  }
+  return result.size > 0 ? result : undefined
+}
+
+/**
+ * Reconstruct Fortune Sheet's `sheet.filter` map from OOXML `<autoFilter>`
+ * criteria so active filter badges, unchecked dropdown items, and Clear Filter
+ * work reliably after reopen.
+ */
+export function collectFortuneAutoFilterCriteria(
+  filterSelect: Sheet['filter_select'],
+  celldata: NonNullable<Sheet['celldata']>,
+  rawAutoFilter: RawWorksheetAutoFilter | undefined,
+  sheetRowHidden?: Record<string, number>,
+): FortuneFilterMap | undefined {
+  if (!rawAutoFilter) return undefined
+  const range = resolveFilterRange(filterSelect)
+  if (!range) return undefined
+  const { r1, r2, c1, c2 } = range
+  const maxColId = c2 - c1
+
+  const extItems = rawAutoFilter.fortuneFilter
+  if (extItems && extItems.length > 0) {
+    const fcColIds = new Set(rawAutoFilter.filterColumns.map((fc) => fc.colId))
+    const extColIds = new Set(extItems.map((item) => item.colId))
+    const extConsistentWithOoxml = fcColIds.size === 0 || (
+      fcColIds.size === extColIds.size
+      && Array.from(extColIds).every((id) => fcColIds.has(id))
+    )
+    if (extConsistentWithOoxml) {
+      const restored: FortuneFilterMap = {}
+      for (const item of extItems) {
+        if (item.colId < 0 || item.colId > maxColId) continue
+        const rowhidden: Record<string, number> = {}
+        for (const r of item.rowhidden) {
+          if (r >= 0 && r <= EXCEL_MAX_ROW) rowhidden[String(r)] = 0
+        }
+        const caljs = sanitizeCaljsRecord(item.caljs)
+        if (Object.keys(rowhidden).length === 0 && Object.keys(caljs).length === 0) continue
+        restored[String(item.colId)] = {
+          caljs,
+          rowhidden,
+          optionstate: true,
+          str: r1,
+          edr: r2,
+          cindex: c1 + item.colId,
+          stc: c1,
+          edc: c2,
+        }
+      }
+      if (Object.keys(restored).length > 0) return restored
+    }
+  }
+
+  if (rawAutoFilter.filterColumns.length === 0) return undefined
+
+  const cellByCoord = new Map<string, Cell>()
+  for (const entry of celldata) {
+    if (!entry?.v) continue
+    if (entry.r >= r1 + 1 && entry.r <= r2 && entry.c >= c1 && entry.c <= c2) {
+      cellByCoord.set(`${entry.r}_${entry.c}`, entry.v)
+    }
+  }
+
+  const reconstructed: FortuneFilterMap = {}
+  for (const fc of rawAutoFilter.filterColumns) {
+    if (fc.colId < 0 || fc.colId > maxColId) continue
+    const colIndex = c1 + fc.colId
+    const rowhidden: Record<string, number> = {}
+
+    if (fc.hasFiltersTag) {
+      const allowedValues = new Set(fc.values)
+      for (let r = r1 + 1; r <= r2; r += 1) {
+        const cell = cellByCoord.get(`${r}_${colIndex}`)
+        const text = extractFilterCellText(cell)
+        if (text === null) {
+          if (!fc.blank) rowhidden[String(r)] = 0
+        } else {
+          const rawStr = cell?.v !== undefined && cell?.v !== null ? String(cell.v) : null
+          const matched = allowedValues.has(text) || (rawStr !== null && allowedValues.has(rawStr))
+          if (!matched) rowhidden[String(r)] = 0
+        }
+      }
+    } else if (sheetRowHidden) {
+      for (let r = r1 + 1; r <= r2; r += 1) {
+        if (sheetRowHidden[String(r)] != null) {
+          rowhidden[String(r)] = 0
+        }
+      }
+    }
+
+    reconstructed[String(fc.colId)] = {
+      caljs: {},
+      rowhidden,
+      optionstate: true,
+      str: r1,
+      edr: r2,
+      cindex: colIndex,
+      stc: c1,
+      edc: c2,
+    }
+  }
+
+  return Object.keys(reconstructed).length > 0 ? reconstructed : undefined
+}
+
+/**
+ * ExcelJS 4.4.0 only emits a self-closing `<autoFilter ref="..."/>` leaf node.
+ * Patch worksheets that have active `sheet.filter` criteria so exported XLSX
+ * files carry standard OOXML `<filterColumn>` elements (for Excel interop)
+ * plus a compact `<extLst>` Fortune filter state (for lossless round-trip).
+ */
+export async function patchAutoFilterCriteriaInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  sheets: readonly Sheet[],
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const pendingBySheetPath = new Map<string, { ref: string; innerXml: string }>()
+
+  for (const [index, sheet] of sheets.entries()) {
+    const worksheet = workbook.worksheets[index]
+    if (!worksheet) continue
+    const range = resolveFilterRange(sheet.filter_select)
+    if (!range) continue
+    const rawFilter = sheet.filter
+    if (!rawFilter || typeof rawFilter !== 'object') continue
+
+    const { r1, r2, c1, c2 } = range
+    const maxColId = c2 - c1
+    const activeEntries: Array<{
+      colId: number
+      rowhidden: Record<string, number>
+      caljs: Record<string, unknown>
+    }> = []
+
+    for (const [key, rawEntry] of Object.entries(rawFilter)) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue
+      const entry = rawEntry as Partial<FortuneFilterEntry>
+      if (entry.optionstate === false) continue
+      const colId = Number.isInteger(entry.cindex)
+        ? Number(entry.cindex) - c1
+        : Number(key)
+      if (!Number.isInteger(colId) || colId < 0 || colId > maxColId) continue
+      const rowhidden = sanitizeRowHiddenRecord(entry.rowhidden)
+      const caljs = sanitizeCaljsRecord(entry.caljs)
+      if (Object.keys(rowhidden).length === 0 && Object.keys(caljs).length === 0) continue
+      activeEntries.push({ colId, rowhidden, caljs })
+    }
+
+    if (activeEntries.length === 0) continue
+    activeEntries.sort((a, b) => a.colId - b.colId)
+
+    const cellByCoord = new Map<string, Cell>()
+    for (const entry of authoredCells(sheet)) {
+      if (entry.r >= r1 + 1 && entry.r <= r2 && entry.c >= c1 && entry.c <= c2 && entry.v) {
+        cellByCoord.set(`${entry.r}_${entry.c}`, entry.v)
+      }
+    }
+
+    const filterColumnXmlParts: string[] = []
+    const extPayload: PersistedFortuneFilterItem[] = []
+
+    for (const { colId, rowhidden, caljs } of activeEntries) {
+      const colIndex = c1 + colId
+      const visibleValues = new Set<string>()
+      let hasVisibleBlank = false
+
+      for (let r = r1 + 1; r <= r2; r += 1) {
+        if (String(r) in rowhidden) continue
+        const text = extractFilterCellText(cellByCoord.get(`${r}_${colIndex}`))
+        if (text === null) {
+          hasVisibleBlank = true
+        } else {
+          visibleValues.add(text)
+        }
+      }
+
+      const blankAttr = hasVisibleBlank ? ' blank="1"' : ''
+      if (visibleValues.size === 0) {
+        filterColumnXmlParts.push(`<filterColumn colId="${colId}"><filters${blankAttr}/></filterColumn>`)
+      } else {
+        const filterItemsXml = Array.from(visibleValues)
+          .map((value) => `<filter val="${escapeXmlText(value)}"/>`)
+          .join('')
+        filterColumnXmlParts.push(
+          `<filterColumn colId="${colId}"><filters${blankAttr}>${filterItemsXml}</filters></filterColumn>`,
+        )
+      }
+
+      const hiddenRowList = Object.keys(rowhidden).map(Number).sort((a, b) => a - b)
+      extPayload.push({
+        colId,
+        rowhidden: hiddenRowList,
+        ...(Object.keys(caljs).length > 0 ? { caljs } : {}),
+      })
+    }
+
+    const extXml = `<extLst><ext uri="${WAE_AUTOFILTER_EXT_URI}" xmlns:wae="${WAE_AUTOFILTER_XMLNS}"><wae:fortuneFilter>${escapeXmlText(JSON.stringify(extPayload))}</wae:fortuneFilter></ext></extLst>`
+    const ref = `${indexToColumnLetters(c1)}${r1 + 1}:${indexToColumnLetters(c2)}${r2 + 1}`
+    pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, {
+      ref,
+      innerXml: `${filterColumnXmlParts.join('')}${extXml}`,
+    })
+  }
+
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const zip = await JSZip.loadAsync(buffer)
+  let modified = false
+  for (const [sheetPath, { ref, innerXml }] of pendingBySheetPath) {
+    const file = zip.file(sheetPath)
+    if (!file) continue
+    const xml = await file.async('string')
+    const exactLeaf = `<autoFilter ref="${ref}"/>`
+    let nextXml: string
+    if (xml.includes(exactLeaf)) {
+      nextXml = xml.replace(exactLeaf, `<autoFilter ref="${ref}">${innerXml}</autoFilter>`)
+    } else if (/<autoFilter\b[^>]*\/>/.test(xml)) {
+      nextXml = xml.replace(
+        /<autoFilter\b([^>]*)\/>/,
+        `<autoFilter$1>${innerXml}</autoFilter>`,
+      )
+    } else {
+      continue
+    }
+    if (nextXml !== xml) {
+      zip.file(sheetPath, nextXml)
+      modified = true
+    }
+  }
+
+  if (!modified) return buffer
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

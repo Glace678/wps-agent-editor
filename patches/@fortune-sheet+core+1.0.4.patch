@@ -1,0 +1,598 @@
+diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
+index 5c9820b..4750682 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.esm.js
++++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -74495,6 +74495,75 @@ function clearFilter(ctx) {
+     ctx.luckysheetfile[sheetIndex].config = _.assign({}, ctx.config);
+   }
+ }
++function isNonEmptyFilterCell(flowdata, r, c) {
++  var row = flowdata[r];
++  if (row == null) return false;
++  var cell = row[c];
++  if (cell == null) return false;
++  if (!isRealNull(cell.v)) return true;
++  if (cell.m != null && String(cell.m) !== "") return true;
++  if (cell.ct != null && cell.ct.t === "inlineStr" && Array.isArray(cell.ct.s) && cell.ct.s.length > 0) return true;
++  return false;
++}
++function expandSingleCellFilterRange(flowdata, curR, curC) {
++  var maxR = flowdata.length - 1;
++  var maxC = maxR >= 0 && flowdata[curR] != null ? flowdata[curR].length - 1 : -1;
++  if (curR < 0 || curR > maxR || curC < 0 || curC > maxC) {
++    return {
++      row: [curR, curR],
++      column: [curC, curC]
++    };
++  }
++  var r1 = curR;
++  var r2 = curR;
++  var c1 = curC;
++  var c2 = curC;
++  if (!isNonEmptyFilterCell(flowdata, curR, curC)) {
++    return {
++      row: [r1, r2],
++      column: [c1, c2]
++    };
++  }
++  var rowHasData = function rowHasData(r, colStart, colEnd) {
++    var row = flowdata[r];
++    if (row == null) return false;
++    var end = Math.min(colEnd, row.length - 1);
++    for (var c = colStart; c <= end; c += 1) {
++      if (isNonEmptyFilterCell(flowdata, r, c)) return true;
++    }
++    return false;
++  };
++  var colHasData = function colHasData(c, rowStart, rowEnd) {
++    for (var r = rowStart; r <= rowEnd; r += 1) {
++      if (isNonEmptyFilterCell(flowdata, r, c)) return true;
++    }
++    return false;
++  };
++  var expanded = true;
++  while (expanded) {
++    expanded = false;
++    while (c1 > 0 && colHasData(c1 - 1, r1, r2)) {
++      c1 -= 1;
++      expanded = true;
++    }
++    while (c2 < maxC && colHasData(c2 + 1, r1, r2)) {
++      c2 += 1;
++      expanded = true;
++    }
++    while (r1 > 0 && rowHasData(r1 - 1, c1, c2)) {
++      r1 -= 1;
++      expanded = true;
++    }
++    while (r2 < maxR && rowHasData(r2 + 1, c1, c2)) {
++      r2 += 1;
++      expanded = true;
++    }
++  }
++  return {
++    row: [r1, r2],
++    column: [c1, c2]
++  };
++}
+ function createFilter(ctx) {
+   var _ctx$luckysheet_selec, _filterSave, _ctx$luckysheet_selec2;
+   if (_.size(ctx.luckysheet_select_save) > 1) {
+@@ -74513,27 +74582,8 @@ function createFilter(ctx) {
+   var filterSave;
+   if (last == null || flowdata == null) return;
+   if (last.row[0] === last.row[1] && last.column[0] === last.column[1]) {
+-    var st_c;
+-    var ed_c;
+-    var curR = last.row[1];
+-    for (var c = 0; c < flowdata[curR].length; c += 1) {
+-      var cell = flowdata[curR][c];
+-      if (cell != null && !isRealNull(cell.v)) {
+-        if (st_c == null) {
+-          st_c = c;
+-        }
+-      } else if (st_c != null) {
+-        ed_c = c - 1;
+-        break;
+-      }
+-    }
+-    if (ed_c == null) {
+-      ed_c = flowdata[curR].length - 1;
+-    }
+-    filterSave = normalizeSelection(ctx, [{
+-      row: [curR, curR],
+-      column: [st_c || 0, ed_c]
+-    }]);
++    var expandedRange = expandSingleCellFilterRange(flowdata, last.row[1], last.column[1]);
++    filterSave = normalizeSelection(ctx, [expandedRange]);
+     ctx.luckysheet_select_save = filterSave;
+     ctx.luckysheet_shiftpositon = _.assign({}, last);
+   } else if (last.row[1] - last.row[0] < 2) {
+@@ -74560,39 +74610,43 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+   var visibleRows = [];
+   var flattenValues = [];
+   var dates = [];
+-  var datesUncheck = [];
++  var datesUncheckSet = new Set();
+   var dateRowMap = {};
++  var yearMap = new Map();
++  var monthMap = new Map();
++  var dayMap = new Map();
+   var valuesMap = new Map();
+-  var valuesUncheck = [];
++  var maskValueMap = new Map();
++  var valuesUncheckSet = new Set();
+   var valueRowMap = {};
+   var flowdata = getFlowdata(ctx);
+   if (flowdata == null) return {
+     dates: dates,
+-    datesUncheck: datesUncheck,
++    datesUncheck: [],
+     dateRowMap: dateRowMap,
+     values: [],
+-    valuesUncheck: valuesUncheck,
++    valuesUncheck: [],
+     valueRowMap: valueRowMap,
+     visibleRows: visibleRows,
+     flattenValues: flattenValues
+   };
+-  var cell;
+   var _locale2 = locale(ctx),
+     filter = _locale2.filter;
+-  var _loop = function _loop() {
++  var maxRow = Math.min(endRow, flowdata.length - 1);
++  for (var r = startRow + 1; r <= maxRow; r += 1) {
+     if (r in otherHiddenRows) {
+-      return 1; // continue
++      continue;
+     }
+     visibleRows.push(r);
+-    cell = flowdata[r][col];
++    var row = flowdata[r];
++    var cell = row != null ? row[col] : null;
+     if (cell != null && !isRealNull(cell.v) && cell.ct != null && cell.ct.t === "d") {
+       var dateStr = update("YYYY-MM-DD", cell.v);
+-      var y = dateStr.split("-")[0];
+-      var m = dateStr.split("-")[1];
+-      var d = dateStr.split("-")[2];
+-      var yearValue = _.find(dates, function (v) {
+-        return v.value === y;
+-      });
++      var parts = dateStr.split("-");
++      var y = parts[0];
++      var m = parts[1];
++      var d = parts[2];
++      var yearValue = yearMap.get(y);
+       if (yearValue == null) {
+         yearValue = {
+           key: y,
+@@ -74603,15 +74657,15 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        yearMap.set(y, yearValue);
+         dates.push(yearValue);
+         flattenValues.push(dateStr);
+       }
+-      var monthValue = _.find(yearValue.children, function (v) {
+-        return v.value === m;
+-      });
++      var monthKey = "".concat(y, "-").concat(m);
++      var monthValue = monthMap.get(monthKey);
+       if (monthValue == null) {
+         monthValue = {
+-          key: "".concat(y, "-").concat(m),
++          key: monthKey,
+           type: "month",
+           value: m,
+           text: m + filter.filiterMonthText,
+@@ -74619,11 +74673,10 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        monthMap.set(monthKey, monthValue);
+         yearValue.children.push(monthValue);
+       }
+-      var dayValue = _.find(monthValue.children, function (v) {
+-        return v.value === d;
+-      });
++      var dayValue = dayMap.get(dateStr);
+       if (dayValue == null) {
+         dayValue = {
+           key: dateStr,
+@@ -74634,6 +74687,7 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        dayMap.set(dateStr, dayValue);
+         monthValue.children.push(dayValue);
+       }
+       yearValue.rows.push(r);
+@@ -74642,9 +74696,14 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+       monthValue.dateValues.push(dateStr);
+       dayValue.rows.push(r);
+       dayValue.dateValues.push(dateStr);
+-      dateRowMap[dateStr] = (dateRowMap[dateStr] || []).concat(r);
++      var dateRows = dateRowMap[dateStr];
++      if (dateRows == null) {
++        dateRowMap[dateStr] = [r];
++      } else {
++        dateRows.push(r);
++      }
+       if (r in hiddenRows) {
+-        datesUncheck = _.union(datesUncheck, [dateStr]);
++        datesUncheckSet.add(dateStr);
+       }
+     } else {
+       var v;
+@@ -74656,50 +74715,46 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+         v = cell.v;
+         _m = cell.m;
+       }
+-      var data = valuesMap.get("".concat(v));
+       var text = _m == null ? filter.valueBlank : "".concat(_m);
+       var key = "".concat(v, "#$$$#").concat(_m);
+-      if (data != null) {
+-        var maskValue = _.find(data, function (value) {
+-          return value.mask === _m;
+-        });
+-        if (maskValue == null) {
+-          maskValue = {
+-            key: key,
+-            value: v,
+-            text: text,
+-            mask: _m,
+-            rows: []
+-          };
+-          data.push(maskValue);
+-          flattenValues.push(text);
+-        }
++      var maskValue = maskValueMap.get(key);
++      if (maskValue != null) {
+         maskValue.rows.push(r);
+       } else {
+-        valuesMap.set("".concat(v), [{
++        maskValue = {
+           key: key,
+           value: v,
+           text: text,
+           mask: _m,
+           rows: [r]
+-        }]);
++        };
++        maskValueMap.set(key, maskValue);
++        var vKey = "".concat(v);
++        var data = valuesMap.get(vKey);
++        if (data != null) {
++          data.push(maskValue);
++        } else {
++          valuesMap.set(vKey, [maskValue]);
++        }
+         flattenValues.push(text);
+       }
+       if (r in hiddenRows) {
+-        valuesUncheck = _.union(valuesUncheck, [key]);
++        valuesUncheckSet.add(key);
++      }
++      var valueRows = valueRowMap[key];
++      if (valueRows == null) {
++        valueRowMap[key] = [r];
++      } else {
++        valueRows.push(r);
+       }
+-      valueRowMap[key] = (valueRowMap[key] || []).concat(r);
+     }
+-  };
+-  for (var r = startRow + 1; r <= endRow; r += 1) {
+-    if (_loop()) continue;
+   }
+   return {
+     dates: dates,
+-    datesUncheck: datesUncheck,
++    datesUncheck: Array.from(datesUncheckSet),
+     dateRowMap: dateRowMap,
+     values: _.flatten(Array.from(valuesMap.values())),
+-    valuesUncheck: valuesUncheck,
++    valuesUncheck: Array.from(valuesUncheckSet),
+     valueRowMap: valueRowMap,
+     visibleRows: visibleRows,
+     flattenValues: flattenValues
+diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
+index 04113a1..0ea5c82 100644
+--- a/node_modules/@fortune-sheet/core/dist/index.js
++++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -74505,6 +74505,75 @@ function clearFilter(ctx) {
+     ctx.luckysheetfile[sheetIndex].config = ___default['default'].assign({}, ctx.config);
+   }
+ }
++function isNonEmptyFilterCell(flowdata, r, c) {
++  var row = flowdata[r];
++  if (row == null) return false;
++  var cell = row[c];
++  if (cell == null) return false;
++  if (!isRealNull(cell.v)) return true;
++  if (cell.m != null && String(cell.m) !== "") return true;
++  if (cell.ct != null && cell.ct.t === "inlineStr" && Array.isArray(cell.ct.s) && cell.ct.s.length > 0) return true;
++  return false;
++}
++function expandSingleCellFilterRange(flowdata, curR, curC) {
++  var maxR = flowdata.length - 1;
++  var maxC = maxR >= 0 && flowdata[curR] != null ? flowdata[curR].length - 1 : -1;
++  if (curR < 0 || curR > maxR || curC < 0 || curC > maxC) {
++    return {
++      row: [curR, curR],
++      column: [curC, curC]
++    };
++  }
++  var r1 = curR;
++  var r2 = curR;
++  var c1 = curC;
++  var c2 = curC;
++  if (!isNonEmptyFilterCell(flowdata, curR, curC)) {
++    return {
++      row: [r1, r2],
++      column: [c1, c2]
++    };
++  }
++  var rowHasData = function rowHasData(r, colStart, colEnd) {
++    var row = flowdata[r];
++    if (row == null) return false;
++    var end = Math.min(colEnd, row.length - 1);
++    for (var c = colStart; c <= end; c += 1) {
++      if (isNonEmptyFilterCell(flowdata, r, c)) return true;
++    }
++    return false;
++  };
++  var colHasData = function colHasData(c, rowStart, rowEnd) {
++    for (var r = rowStart; r <= rowEnd; r += 1) {
++      if (isNonEmptyFilterCell(flowdata, r, c)) return true;
++    }
++    return false;
++  };
++  var expanded = true;
++  while (expanded) {
++    expanded = false;
++    while (c1 > 0 && colHasData(c1 - 1, r1, r2)) {
++      c1 -= 1;
++      expanded = true;
++    }
++    while (c2 < maxC && colHasData(c2 + 1, r1, r2)) {
++      c2 += 1;
++      expanded = true;
++    }
++    while (r1 > 0 && rowHasData(r1 - 1, c1, c2)) {
++      r1 -= 1;
++      expanded = true;
++    }
++    while (r2 < maxR && rowHasData(r2 + 1, c1, c2)) {
++      r2 += 1;
++      expanded = true;
++    }
++  }
++  return {
++    row: [r1, r2],
++    column: [c1, c2]
++  };
++}
+ function createFilter(ctx) {
+   var _ctx$luckysheet_selec, _filterSave, _ctx$luckysheet_selec2;
+   if (___default['default'].size(ctx.luckysheet_select_save) > 1) {
+@@ -74523,27 +74592,8 @@ function createFilter(ctx) {
+   var filterSave;
+   if (last == null || flowdata == null) return;
+   if (last.row[0] === last.row[1] && last.column[0] === last.column[1]) {
+-    var st_c;
+-    var ed_c;
+-    var curR = last.row[1];
+-    for (var c = 0; c < flowdata[curR].length; c += 1) {
+-      var cell = flowdata[curR][c];
+-      if (cell != null && !isRealNull(cell.v)) {
+-        if (st_c == null) {
+-          st_c = c;
+-        }
+-      } else if (st_c != null) {
+-        ed_c = c - 1;
+-        break;
+-      }
+-    }
+-    if (ed_c == null) {
+-      ed_c = flowdata[curR].length - 1;
+-    }
+-    filterSave = normalizeSelection(ctx, [{
+-      row: [curR, curR],
+-      column: [st_c || 0, ed_c]
+-    }]);
++    var expandedRange = expandSingleCellFilterRange(flowdata, last.row[1], last.column[1]);
++    filterSave = normalizeSelection(ctx, [expandedRange]);
+     ctx.luckysheet_select_save = filterSave;
+     ctx.luckysheet_shiftpositon = ___default['default'].assign({}, last);
+   } else if (last.row[1] - last.row[0] < 2) {
+@@ -74570,39 +74620,43 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+   var visibleRows = [];
+   var flattenValues = [];
+   var dates = [];
+-  var datesUncheck = [];
++  var datesUncheckSet = new Set();
+   var dateRowMap = {};
++  var yearMap = new Map();
++  var monthMap = new Map();
++  var dayMap = new Map();
+   var valuesMap = new Map();
+-  var valuesUncheck = [];
++  var maskValueMap = new Map();
++  var valuesUncheckSet = new Set();
+   var valueRowMap = {};
+   var flowdata = getFlowdata(ctx);
+   if (flowdata == null) return {
+     dates: dates,
+-    datesUncheck: datesUncheck,
++    datesUncheck: [],
+     dateRowMap: dateRowMap,
+     values: [],
+-    valuesUncheck: valuesUncheck,
++    valuesUncheck: [],
+     valueRowMap: valueRowMap,
+     visibleRows: visibleRows,
+     flattenValues: flattenValues
+   };
+-  var cell;
+   var _locale2 = locale(ctx),
+     filter = _locale2.filter;
+-  var _loop = function _loop() {
++  var maxRow = Math.min(endRow, flowdata.length - 1);
++  for (var r = startRow + 1; r <= maxRow; r += 1) {
+     if (r in otherHiddenRows) {
+-      return 1; // continue
++      continue;
+     }
+     visibleRows.push(r);
+-    cell = flowdata[r][col];
++    var row = flowdata[r];
++    var cell = row != null ? row[col] : null;
+     if (cell != null && !isRealNull(cell.v) && cell.ct != null && cell.ct.t === "d") {
+       var dateStr = update("YYYY-MM-DD", cell.v);
+-      var y = dateStr.split("-")[0];
+-      var m = dateStr.split("-")[1];
+-      var d = dateStr.split("-")[2];
+-      var yearValue = ___default['default'].find(dates, function (v) {
+-        return v.value === y;
+-      });
++      var parts = dateStr.split("-");
++      var y = parts[0];
++      var m = parts[1];
++      var d = parts[2];
++      var yearValue = yearMap.get(y);
+       if (yearValue == null) {
+         yearValue = {
+           key: y,
+@@ -74613,15 +74667,15 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        yearMap.set(y, yearValue);
+         dates.push(yearValue);
+         flattenValues.push(dateStr);
+       }
+-      var monthValue = ___default['default'].find(yearValue.children, function (v) {
+-        return v.value === m;
+-      });
++      var monthKey = "".concat(y, "-").concat(m);
++      var monthValue = monthMap.get(monthKey);
+       if (monthValue == null) {
+         monthValue = {
+-          key: "".concat(y, "-").concat(m),
++          key: monthKey,
+           type: "month",
+           value: m,
+           text: m + filter.filiterMonthText,
+@@ -74629,11 +74683,10 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        monthMap.set(monthKey, monthValue);
+         yearValue.children.push(monthValue);
+       }
+-      var dayValue = ___default['default'].find(monthValue.children, function (v) {
+-        return v.value === d;
+-      });
++      var dayValue = dayMap.get(dateStr);
+       if (dayValue == null) {
+         dayValue = {
+           key: dateStr,
+@@ -74644,6 +74697,7 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+           rows: [],
+           dateValues: []
+         };
++        dayMap.set(dateStr, dayValue);
+         monthValue.children.push(dayValue);
+       }
+       yearValue.rows.push(r);
+@@ -74652,9 +74706,14 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+       monthValue.dateValues.push(dateStr);
+       dayValue.rows.push(r);
+       dayValue.dateValues.push(dateStr);
+-      dateRowMap[dateStr] = (dateRowMap[dateStr] || []).concat(r);
++      var dateRows = dateRowMap[dateStr];
++      if (dateRows == null) {
++        dateRowMap[dateStr] = [r];
++      } else {
++        dateRows.push(r);
++      }
+       if (r in hiddenRows) {
+-        datesUncheck = ___default['default'].union(datesUncheck, [dateStr]);
++        datesUncheckSet.add(dateStr);
+       }
+     } else {
+       var v;
+@@ -74666,50 +74725,46 @@ function getFilterColumnValues(ctx, col, startRow, endRow, startCol) {
+         v = cell.v;
+         _m = cell.m;
+       }
+-      var data = valuesMap.get("".concat(v));
+       var text = _m == null ? filter.valueBlank : "".concat(_m);
+       var key = "".concat(v, "#$$$#").concat(_m);
+-      if (data != null) {
+-        var maskValue = ___default['default'].find(data, function (value) {
+-          return value.mask === _m;
+-        });
+-        if (maskValue == null) {
+-          maskValue = {
+-            key: key,
+-            value: v,
+-            text: text,
+-            mask: _m,
+-            rows: []
+-          };
+-          data.push(maskValue);
+-          flattenValues.push(text);
+-        }
++      var maskValue = maskValueMap.get(key);
++      if (maskValue != null) {
+         maskValue.rows.push(r);
+       } else {
+-        valuesMap.set("".concat(v), [{
++        maskValue = {
+           key: key,
+           value: v,
+           text: text,
+           mask: _m,
+           rows: [r]
+-        }]);
++        };
++        maskValueMap.set(key, maskValue);
++        var vKey = "".concat(v);
++        var data = valuesMap.get(vKey);
++        if (data != null) {
++          data.push(maskValue);
++        } else {
++          valuesMap.set(vKey, [maskValue]);
++        }
+         flattenValues.push(text);
+       }
+       if (r in hiddenRows) {
+-        valuesUncheck = ___default['default'].union(valuesUncheck, [key]);
++        valuesUncheckSet.add(key);
++      }
++      var valueRows = valueRowMap[key];
++      if (valueRows == null) {
++        valueRowMap[key] = [r];
++      } else {
++        valueRows.push(r);
+       }
+-      valueRowMap[key] = (valueRowMap[key] || []).concat(r);
+     }
+-  };
+-  for (var r = startRow + 1; r <= endRow; r += 1) {
+-    if (_loop()) continue;
+   }
+   return {
+     dates: dates,
+-    datesUncheck: datesUncheck,
++    datesUncheck: Array.from(datesUncheckSet),
+     dateRowMap: dateRowMap,
+     values: ___default['default'].flatten(Array.from(valuesMap.values())),
+-    valuesUncheck: valuesUncheck,
++    valuesUncheck: Array.from(valuesUncheckSet),
+     valueRowMap: valueRowMap,
+     visibleRows: visibleRows,
+     flattenValues: flattenValues

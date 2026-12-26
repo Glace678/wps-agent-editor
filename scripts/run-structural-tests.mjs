@@ -39,6 +39,7 @@ export const STRUCTURAL_TESTS = [
   'test-editor-preload-scheduling.mjs',
   'test-editor-state-regressions.mjs',
   'test-engine-cache.mjs',
+  'test-excel-autofilter-roundtrip.ts',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-dirty-fingerprint.mjs',
   'test-excel-features-roundtrip.ts',
