@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::*;
 
 const CANCELLATION_CHECK_INTERVAL: usize = 256;
+const MAX_WAE_PAYLOAD_BYTES: usize = 64 * 1024;
 const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
 const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
 const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
@@ -69,15 +70,12 @@ async fn render_attachment_at_path(
     }
     if extension == "pdf" {
         let path = path.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
         let task = tokio::task::spawn_blocking(move || {
-            pdf_extract::extract_text(path).map_err(|error| {
-                AppError::new(
-                    crate::error::codes::INVALID_ATTACHMENT,
-                    format!("Cannot extract PDF attachment text: {error}"),
-                )
-            })
+            extract_pdf_attachment_text(&path, MAX_ATTACHMENT_CHARS_PER_FILE, &cancel_for_task)
         });
-        let extracted = await_attachment_extraction(task, None).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -153,6 +151,223 @@ pub(super) async fn await_attachment_extraction(
     cancel: Option<Arc<AtomicBool>>,
 ) -> AppResult<String> {
     await_attachment_extraction_with_timeout(task, cancel, MAX_ATTACHMENT_EXTRACTION_TIME).await
+}
+
+fn extract_pdf_attachment_text(
+    path: &std::path::Path,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
+    let body_text = pdf_extract::extract_text(path).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot extract PDF attachment text: {error}"),
+        )
+    })?;
+    check_extraction_cancelled(cancel)?;
+
+    let limit = maximum_chars.saturating_add(1);
+    if body_text.chars().count() >= limit {
+        return Ok(truncate_chars(&body_text, limit));
+    }
+
+    let Ok(mut doc) = lopdf::Document::load(path) else {
+        return Ok(body_text);
+    };
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Ok(body_text);
+    }
+
+    let trimmed_body = body_text.trim_end();
+    let body_has_text = !trimmed_body.trim().is_empty();
+    let sep_chars = if body_has_text { 2 } else { 0 };
+    let used_chars = if body_has_text {
+        trimmed_body.chars().count()
+    } else {
+        0
+    };
+    let remaining_budget = limit.saturating_sub(used_chars.saturating_add(sep_chars));
+    if remaining_budget == 0 {
+        return Ok(truncate_chars(&body_text, limit));
+    }
+
+    let annotations_text = extract_pdf_freetext_annotations(&doc, remaining_budget, cancel)?;
+    if annotations_text.is_empty() {
+        return Ok(body_text);
+    }
+
+    let combined = if body_has_text {
+        format!("{trimmed_body}\n\n{annotations_text}")
+    } else {
+        annotations_text
+    };
+    Ok(truncate_chars(&combined, limit))
+}
+
+fn extract_pdf_freetext_annotations(
+    doc: &lopdf::Document,
+    max_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    if max_chars == 0 {
+        return Ok(String::new());
+    }
+    let mut sections = Vec::new();
+    let mut total_chars = 0usize;
+
+    for (page_num, page_id) in doc.get_pages() {
+        check_extraction_cancelled(cancel)?;
+        let Ok(page_dict) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Ok(annots_obj) = page_dict.get_deref(b"Annots", doc) else {
+            continue;
+        };
+        let Ok(annots_array) = annots_obj.as_array() else {
+            continue;
+        };
+
+        let mut body_edits = Vec::new();
+        let mut free_notes = Vec::new();
+
+        for (annot_idx, annot_item) in annots_array.iter().enumerate() {
+            if annot_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                check_extraction_cancelled(cancel)?;
+            }
+            let annot_dict = match annot_item {
+                lopdf::Object::Reference(id) => match doc.get_dictionary(*id) {
+                    Ok(dict) => dict,
+                    Err(_) => continue,
+                },
+                lopdf::Object::Dictionary(dict) => dict,
+                _ => continue,
+            };
+            let is_freetext = annot_dict
+                .get_deref(b"Subtype", doc)
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"FreeText");
+            if !is_freetext {
+                continue;
+            }
+            let Some(raw_contents) = annot_dict
+                .get_deref(b"Contents", doc)
+                .ok()
+                .and_then(decode_pdf_text_string)
+            else {
+                continue;
+            };
+            let normalized = raw_contents.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = normalized.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_wae_body_edit(annot_dict, doc) {
+                body_edits.push(trimmed.to_owned());
+            } else {
+                free_notes.push(trimmed.to_owned());
+            }
+        }
+
+        if !body_edits.is_empty() {
+            let section = format!(
+                "[Edited Body Text on Page {page_num}]\n{}",
+                body_edits.join("\n")
+            );
+            let sep = if sections.is_empty() { 0 } else { 2 };
+            total_chars = total_chars
+                .saturating_add(sep)
+                .saturating_add(section.chars().count());
+            sections.push(section);
+            if total_chars >= max_chars {
+                break;
+            }
+        }
+        if !free_notes.is_empty() {
+            let formatted_notes = free_notes
+                .iter()
+                .map(|note| format!("- {note}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let section = format!("[Annotations on Page {page_num}]\n{formatted_notes}");
+            let sep = if sections.is_empty() { 0 } else { 2 };
+            total_chars = total_chars
+                .saturating_add(sep)
+                .saturating_add(section.chars().count());
+            sections.push(section);
+            if total_chars >= max_chars {
+                break;
+            }
+        }
+    }
+
+    Ok(truncate_chars(&sections.join("\n\n"), max_chars))
+}
+
+fn is_wae_body_edit(annot_dict: &lopdf::Dictionary, doc: &lopdf::Document) -> bool {
+    let Ok(wae_dict) = annot_dict
+        .get_deref(b"WAE", doc)
+        .and_then(lopdf::Object::as_dict)
+    else {
+        return false;
+    };
+    let valid_version = match wae_dict.get_deref(b"Version", doc) {
+        Ok(lopdf::Object::Integer(1)) => true,
+        Ok(lopdf::Object::Real(value)) => (*value - 1.0).abs() < f32::EPSILON,
+        _ => false,
+    };
+    if !valid_version {
+        return false;
+    }
+    let is_text_kind = match wae_dict.get_deref(b"Kind", doc) {
+        Ok(lopdf::Object::Name(name)) => name == b"Text",
+        Ok(obj) => decode_pdf_text_string(obj).is_some_and(|kind| kind == "Text"),
+        Err(_) => false,
+    };
+    if !is_text_kind {
+        return false;
+    }
+    let Some(payload_str) = wae_dict
+        .get_deref(b"Payload", doc)
+        .ok()
+        .and_then(decode_pdf_text_string)
+    else {
+        return false;
+    };
+    if payload_str.len() > MAX_WAE_PAYLOAD_BYTES {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&payload_str) else {
+        return false;
+    };
+    payload
+        .as_object()
+        .and_then(|obj| obj.get("baseline"))
+        .and_then(Value::as_f64)
+        .is_some_and(|baseline| baseline.is_finite() && baseline >= 0.0)
+}
+
+fn decode_pdf_text_string(obj: &lopdf::Object) -> Option<String> {
+    let bytes = obj.as_str().ok()?;
+    if let Some(utf16_bytes) = bytes.strip_prefix(b"\xFE\xFF") {
+        let units: Vec<u16> = utf16_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if let Some(utf8_bytes) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        return Some(String::from_utf8_lossy(utf8_bytes).into_owned());
+    }
+    if bytes.is_ascii() {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return Some(utf8.to_owned());
+    }
+    lopdf::decode_text_string(obj)
+        .ok()
+        .or_else(|| Some(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 async fn await_attachment_extraction_with_timeout(
@@ -2052,5 +2267,323 @@ mod tests {
                 "stable read should populate attachment cache"
             );
         }
+    }
+
+    fn utf16be_pdf_string(text: &str) -> lopdf::Object {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        lopdf::Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+    }
+
+    fn build_test_pdf(
+        pages_spec: Vec<(Option<&str>, Vec<lopdf::Dictionary>, bool)>,
+    ) -> lopdf::Document {
+        use lopdf::{
+            content::{Content, Operation},
+            dictionary, Document, Object, Stream, StringFormat,
+        };
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+
+        let mut page_ids = Vec::with_capacity(pages_spec.len());
+        for (stream_text, annots, indirect_annots) in pages_spec {
+            let content_ops = match stream_text {
+                Some(text) => vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![72.into(), 720.into()]),
+                    Operation::new(
+                        "Tj",
+                        vec![Object::String(
+                            text.as_bytes().to_vec(),
+                            StringFormat::Literal,
+                        )],
+                    ),
+                    Operation::new("ET", vec![]),
+                ],
+                None => vec![],
+            };
+            let content = Content {
+                operations: content_ops,
+            };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            };
+
+            if !annots.is_empty() {
+                let annot_refs: Vec<Object> = annots
+                    .into_iter()
+                    .map(|dict| Object::Reference(doc.add_object(dict)))
+                    .collect();
+                if indirect_annots {
+                    let annots_id = doc.add_object(Object::Array(annot_refs));
+                    page_dict.set("Annots", Object::Reference(annots_id));
+                } else {
+                    page_dict.set("Annots", Object::Array(annot_refs));
+                }
+            }
+
+            let page_id = doc.add_object(page_dict);
+            page_ids.push(Object::Reference(page_id));
+        }
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids,
+            "Count" => doc.objects.len() as i64,
+        };
+        let page_count = pages_dict
+            .get(b"Kids")
+            .and_then(Object::as_array)
+            .map(|kids| kids.len() as i64)
+            .unwrap_or(0);
+        let mut pages_dict = pages_dict;
+        pages_dict.set("Count", page_count);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc
+    }
+
+    #[test]
+    fn extracts_pdf_wae_body_edits_free_notes_and_non_wae_freetext_annotations() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let wae_body_edit = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 680.into(), 300.into(), 700.into()],
+            "NM" => Object::String(b"WAE:11111111-1111-4111-8111-111111111111".to_vec(), StringFormat::Literal),
+            "Contents" => Object::String(b"Updated Q4 revenue is $4.2M".to_vec(), StringFormat::Literal),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"11111111-1111-4111-8111-111111111111","baseline":11.5}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let wae_free_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 640.into(), 300.into(), 660.into()],
+            "NM" => Object::String(b"WAE:22222222-2222-4222-8222-222222222222".to_vec(), StringFormat::Literal),
+            "Contents" => Object::String(b"Double check audit signoff".to_vec(), StringFormat::Literal),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"22222222-2222-4222-8222-222222222222"}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let non_wae_freetext = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 620.into()],
+            "Contents" => Object::String(b"External reviewer note".to_vec(), StringFormat::Literal),
+        };
+        let ignored_stamp = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![72.into(), 560.into(), 200.into(), 580.into()],
+            "Contents" => Object::String(b"Should not be included".to_vec(), StringFormat::Literal),
+        };
+        let empty_freetext = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 520.into(), 200.into(), 540.into()],
+            "Contents" => Object::String(b"   \r\n  ".to_vec(), StringFormat::Literal),
+        };
+
+        let mut doc = build_test_pdf(vec![
+            (
+                Some("Original header line"),
+                vec![wae_body_edit, wae_free_note, ignored_stamp, empty_freetext],
+                false,
+            ),
+            (Some("Second page body"), vec![non_wae_freetext], true),
+        ]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("edited.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Original header line"),
+            "got:\n{extracted}"
+        );
+        assert!(extracted.contains("Second page body"), "got:\n{extracted}");
+        assert!(
+            extracted.contains("[Edited Body Text on Page 1]\nUpdated Q4 revenue is $4.2M"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- Double check audit signoff"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 2]\n- External reviewer note"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            !extracted.contains("Should not be included"),
+            "non-FreeText annotation leaked:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn decodes_utf16be_cjk_surrogate_pairs_utf8_bom_and_pdf_doc_encoding_annotations() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let cjk_body_edit = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => utf16be_pdf_string("中文正文修订 😀"),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"33333333-3333-4333-8333-333333333333","baseline":10}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let mut utf8_bom_bytes = b"\xEF\xBB\xBF".to_vec();
+        utf8_bom_bytes.extend_from_slice("批注内容".as_bytes());
+        let utf8_bom_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(utf8_bom_bytes, StringFormat::Literal),
+        };
+        let pdf_doc_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(b"rate 5\x8B".to_vec(), StringFormat::Literal),
+        };
+
+        let mut doc = build_test_pdf(vec![(
+            None,
+            vec![cjk_body_edit, utf8_bom_note, pdf_doc_note],
+            true,
+        )]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("cjk.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("[Edited Body Text on Page 1]\n中文正文修订 😀"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- 批注内容\n- rate 5‰"),
+            "got:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn degrades_gracefully_when_pdf_annots_are_malformed() {
+        use lopdf::{dictionary, Object};
+
+        let mut doc = build_test_pdf(vec![(Some("Resilient body text"), vec![], false)]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let broken_ref = Object::Reference((9999, 0));
+        let page_dict = doc.get_dictionary_mut(page_id).unwrap();
+        page_dict.set(
+            "Annots",
+            Object::Array(vec![
+                broken_ref,
+                Object::Integer(42),
+                Object::Dictionary(dictionary! {
+                    "Subtype" => "FreeText",
+                    "Contents" => Object::Integer(123),
+                }),
+            ]),
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("malformed_annots.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Resilient body text"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            !extracted.contains("[Annotations on Page 1]"),
+            "unexpected annotation section:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn pdf_extraction_honors_cancellation_and_char_budget() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let long_note = "A".repeat(200);
+        let note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(long_note.into_bytes(), StringFormat::Literal),
+        };
+        let mut doc = build_test_pdf(vec![(Some("Short body"), vec![note], false)]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("budget.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let err = extract_pdf_attachment_text(&pdf_path, MAX_ATTACHMENT_CHARS_PER_FILE, &cancelled)
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+
+        let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
+        assert_eq!(bounded.chars().count(), 41);
     }
 }
