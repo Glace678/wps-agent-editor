@@ -77,6 +77,8 @@ export function useBinaryDocShortcuts(
     closeActiveTab: () => void
   },
   printRef?: MutableRefObject<(() => void) | null>,
+  undoRef?: MutableRefObject<(() => boolean) | null>,
+  redoRef?: MutableRefObject<(() => boolean) | null>,
 ) {
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
 
@@ -131,10 +133,10 @@ export function useBinaryDocShortcuts(
       copy: () => false,
       paste: () => false,
       selectAll: () => false,
-      undo: () => false,
-      redo: () => false,
+      undo: () => undoRef?.current?.() ?? false,
+      redo: () => redoRef?.current?.() ?? false,
     }
-  }, [kind, printRef, saveRef, setCurrentFile, tabNav])
+  }, [kind, printRef, redoRef, saveRef, setCurrentFile, tabNav, undoRef])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
