@@ -82,6 +82,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-rotated-appearance.ts',
   'test-pdf-save-undo.ts',
   'test-pdf-text-paragraphs.ts',
+  'test-pdf-two-page-navigation.ts',
   'test-pdf-update-geometry-ap.ts',
   'test-pdf-viewer-escape-undo.ts',
   'test-pdf-worker-lifecycle.ts',
