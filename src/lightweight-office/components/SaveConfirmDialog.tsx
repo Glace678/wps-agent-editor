@@ -3,6 +3,7 @@ import { TriangleAlert, X } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+import { isImeComposing } from '@/lib/ime'
 
 interface SaveConfirmDialogProps {
   fileName: string
@@ -94,7 +95,7 @@ export function SaveConfirmDialog({
   onCancel,
 }: SaveConfirmDialogProps) {
   const { language, t } = useTranslation()
-  const dialogRef = useModalDialog<HTMLElement>({ closeOnEsc: false })
+  const dialogRef = useModalDialog<HTMLElement>({ open: isOpen, closeOnEsc: false })
   const texts = SAVE_CONFIRM_TEXTS[language as LanguageCode] ?? SAVE_CONFIRM_TEXTS.en
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState(false)
@@ -129,7 +130,7 @@ export function SaveConfirmDialog({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       // Ignore keys that are part of IME composition, not an explicit answer.
-      if (event.isComposing) return
+      if (isImeComposing(event)) return
       // Prevent propagation to underlying editors
       if (event.key === 'Escape') {
         event.preventDefault()
