@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::Path, process::Stdio};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 #[cfg(test)]
 use std::{fs::File, io::Read};
 
@@ -509,6 +513,92 @@ pub async fn files_stat(
     .await
 }
 
+const FILE_OPEN_ERROR_CODE: &str = "file-open";
+
+struct RenamedFile {
+    old_path: PathBuf,
+    new_path: PathBuf,
+    granted: GrantedPath,
+}
+
+fn rename_file_for_owner(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    files: &FileServices,
+) -> AppResult<(FileOperationResult, Option<RenamedFile>)> {
+    let old_path = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    if files.access.is_open_in_other_window(owner, &old_path)? {
+        return Ok((FileOperationResult::failure(FILE_OPEN_ERROR_CODE), None));
+    }
+    let (result, new_path) = operations::rename_file(&old_path, new_name)?;
+    let Some(new_path) = new_path else {
+        return Ok((result, None));
+    };
+
+    let granted =
+        files
+            .access
+            .grant_existing(owner, &new_path, true, GrantSource::CurrentDocument)?;
+    if path_key(&old_path) != path_key(&new_path) {
+        files.access.revoke_owner_path(owner, &old_path);
+    }
+    Ok((
+        result,
+        Some(RenamedFile {
+            old_path,
+            new_path,
+            granted,
+        }),
+    ))
+}
+
+fn delete_file_for_owner(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<(PathBuf, FileOperationResult)> {
+    let file = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    if files.access.is_open_in_other_window(owner, &file)? {
+        return Ok((file, FileOperationResult::failure(FILE_OPEN_ERROR_CODE)));
+    }
+    let result = operations::trash_file(&file)?;
+    Ok((file, result))
+}
+
+async fn restore_file_history_for_owner(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    version_id: &str,
+    files: &FileServices,
+) -> AppResult<FileOperationResult> {
+    let file = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    if files.access.is_open_in_other_window(owner, &file)? {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+    let restored = files.history.restore(&file, version_id).await?;
+    Ok(if restored {
+        FileOperationResult {
+            success: true,
+            error_code: None,
+            path: None,
+            grant_id: None,
+            recent: None,
+        }
+    } else {
+        FileOperationResult::failure("not-found")
+    })
+}
+
 #[tauri::command]
 pub async fn files_rename(
     path: String,
@@ -521,29 +611,16 @@ pub async fn files_rename(
     let owner = window.label().to_owned();
     let (mut result, renamed) = run_blocking_file_task("File rename task", move || {
         let state = app.state::<AppState>();
-        let old_path = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let (result, new_path) = operations::rename_file(&old_path, &new_name)?;
-        let Some(new_path) = new_path else {
-            return Ok((result, None));
-        };
-
-        let granted = state.files.access.grant_existing(
-            &owner,
-            &new_path,
-            true,
-            GrantSource::CurrentDocument,
-        )?;
-        if path_key(&old_path) != path_key(&new_path) {
-            state.files.access.revoke_owner_path(&owner, &old_path);
-        }
-        Ok((result, Some((old_path, new_path, granted))))
+        rename_file_for_owner(&owner, &path, &grant_id, &new_name, &state.files)
     })
     .await?;
 
-    let Some((old_path, new_path, granted)) = renamed else {
+    let Some(RenamedFile {
+        old_path,
+        new_path,
+        granted,
+    }) = renamed
+    else {
         return Ok(result);
     };
 
@@ -570,12 +647,7 @@ pub async fn files_delete(
     let owner = window.label().to_owned();
     let (file, mut result) = run_blocking_file_task("File delete task", move || {
         let state = app.state::<AppState>();
-        let file = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let result = operations::trash_file(&file)?;
-        Ok((file, result))
+        delete_file_for_owner(&owner, &path, &grant_id, &state.files)
     })
     .await?;
 
@@ -745,22 +817,8 @@ pub async fn files_history_restore(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let restored = state.files.history.restore(&file, &version_id).await?;
-    Ok(if restored {
-        FileOperationResult {
-            success: true,
-            error_code: None,
-            path: None,
-            grant_id: None,
-            recent: None,
-        }
-    } else {
-        FileOperationResult::failure("not-found")
-    })
+    restore_file_history_for_owner(window.label(), &path, &grant_id, &version_id, &state.files)
+        .await
 }
 
 #[tauri::command]
@@ -1238,5 +1296,118 @@ mod tests {
         let entries = list_result.unwrap().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "notes.txt");
+    }
+
+    #[test]
+    fn cross_window_open_document_blocks_rename_and_delete_until_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("report.txt");
+        std::fs::write(&file, "original content").unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let grant_a = services
+            .access
+            .grant_existing("window-a", &file, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = services
+            .access
+            .grant_existing("window-b", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        let (rename_result, renamed) = rename_file_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed.txt",
+            &services,
+        )
+        .unwrap();
+        assert!(!rename_result.success);
+        assert_eq!(rename_result.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert!(renamed.is_none());
+        assert!(file.exists());
+        assert!(!workspace.join("renamed.txt").exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original content");
+
+        let (_, delete_result) =
+            delete_file_for_owner("window-a", &grant_a.path, &grant_a.grant_id, &services).unwrap();
+        assert!(!delete_result.success);
+        assert_eq!(delete_result.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert!(file.exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original content");
+
+        // Closing the document in Window B unblocks Window A.
+        services.access.revoke("window-b", &grant_b.grant_id);
+        let (rename_ok, renamed) = rename_file_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed.txt",
+            &services,
+        )
+        .unwrap();
+        assert!(rename_ok.success);
+        assert!(renamed.is_some());
+        assert!(!file.exists());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
+            "original content"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_window_open_document_blocks_history_restore_until_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("draft.txt");
+        std::fs::write(&file, "v1 content").unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        assert!(services.history.snapshot(&canonical, true).await.unwrap());
+        std::fs::write(&canonical, "v2 content").unwrap();
+        let versions = services.history.list(&canonical).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        let v1_id = versions[0].id.clone();
+
+        let grant_a = services
+            .access
+            .grant_existing("window-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = services
+            .access
+            .grant_existing("window-b", &canonical, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        let blocked = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.success);
+        assert_eq!(blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), "v2 content");
+
+        // Closing the document in Window B allows Window A to restore v1.
+        services.access.revoke("window-b", &grant_b.grant_id);
+        let restored = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(restored.error_code, None);
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), "v1 content");
     }
 }

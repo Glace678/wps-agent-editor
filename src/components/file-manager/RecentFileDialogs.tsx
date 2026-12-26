@@ -5,8 +5,12 @@ import { Check, Copy, FileText, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { formatDate, formatFileSize, formatShortDate } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { useEditorStore } from '@/stores/editor.store'
+import { invalidatePreparedFileCache } from '@/lightweight-office/utils/file-io'
 import { FileIcon } from './FileIcon'
+import {
+  executeHistoryRestore,
+  resolveFileMutationErrorKey,
+} from './file-mutation-guard'
 import type { FileStatInfo, FileVersion, RecentFile } from '@/types/file'
 
 function ModalShell({
@@ -274,7 +278,9 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     const code = typeof thrown === 'object' && thrown !== null && 'code' in thrown
       ? String((thrown as { code: unknown }).code)
       : ''
-    if (code === 'not-found') return t('recentFiles.errorNotFound')
+    if (code === 'file-open' || code === 'not-found') {
+      return t(resolveFileMutationErrorKey(code))
+    }
     return t('recentFiles.errorOperationFailed')
   }
 
@@ -300,17 +306,15 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
 
   const restore = async (version: FileVersion) => {
     if (busy) return
-    if (useEditorStore.getState().currentFile === file.path) {
-      setError(t('recentFiles.errorFileOpen'))
-      setConfirming(null)
-      return
-    }
     setBusy(true)
     setError(null)
     try {
-      const result = await desktopApi.files.historyRestore(file.path, version.id)
-      if (!result.success) {
-        setError(t('recentFiles.errorOperationFailed'))
+      const outcome = await executeHistoryRestore(file.path, version.id, {
+        restore: desktopApi.files.historyRestore,
+        invalidateCache: invalidatePreparedFileCache,
+      })
+      if (!outcome.ok) {
+        setError(t(outcome.errorKey))
         return
       }
       setRestoredId(version.id)
