@@ -305,20 +305,49 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.bak"))
 }
 
+const MAX_QUARANTINE_ATTEMPTS: u32 = 1024;
+
+fn quarantine_destination_occupied(path: &Path) -> AppResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn quarantine(path: &Path) -> AppResult<PathBuf> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.json".to_owned());
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let mut destination = path.with_file_name(format!("{name}.corrupt.{timestamp}"));
-    let mut suffix = 0_u32;
-    while destination.exists() {
-        suffix = suffix.saturating_add(1);
-        destination = path.with_file_name(format!("{name}.corrupt.{timestamp}.{suffix}"));
+    quarantine_with_token(path, timestamp, || {
+        uuid::Uuid::new_v4().simple().to_string()
+    })
+}
+
+fn quarantine_with_token(
+    path: &Path,
+    timestamp: u128,
+    mut next_token: impl FnMut() -> String,
+) -> AppResult<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_owned());
+    let mut destination =
+        path.with_file_name(format!("{name}.corrupt.{timestamp}.{}", next_token()));
+    let mut attempts = 0_u32;
+    while quarantine_destination_occupied(&destination)? {
+        attempts += 1;
+        if attempts >= MAX_QUARANTINE_ATTEMPTS {
+            return Err(AppError::internal(format!(
+                "Could not allocate an unused quarantine path for {name}"
+            )));
+        }
+        destination = path.with_file_name(format!(
+            "{name}.corrupt.{timestamp}.{}.{attempts}",
+            next_token()
+        ));
     }
     std::fs::rename(path, &destination)?;
     Ok(destination)
@@ -500,6 +529,72 @@ mod tests {
         assert!(!path.exists());
         assert!(backup_path(&path).exists());
         assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn missing_primary_quarantines_versionless_backup_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), br#"{"value":"missing-version"}"#).unwrap();
+        let notices = new_recovery_notices();
+        let value: TestFile = read_versioned_json(&path, "test state", &notices).unwrap();
+        assert_eq!(value.version, DATA_SCHEMA_VERSION);
+        assert!(value.value.is_empty());
+        assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        let recorded = notices.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, "quarantined");
+        assert_eq!(recorded[0].resource, "test state");
+    }
+
+    #[test]
+    fn quarantine_generates_unique_paths_for_repeated_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, b"first-corrupt").unwrap();
+        let first = quarantine(&path).unwrap();
+        std::fs::write(&path, b"second-corrupt").unwrap();
+        let second = quarantine(&path).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.to_string_lossy().contains(".corrupt."));
+        assert!(second.to_string_lossy().contains(".corrupt."));
+        assert_eq!(std::fs::read(&first).unwrap(), b"first-corrupt");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second-corrupt");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_skips_dangling_symlink_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, b"corrupt-payload").unwrap();
+
+        let dangling = temp.path().join("state.json.corrupt.12345.tok1");
+        std::os::unix::fs::symlink(temp.path().join("nonexistent-target"), &dangling).unwrap();
+        assert!(!dangling.exists());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let mut tokens = ["tok1", "tok2"].into_iter();
+        let quarantined =
+            quarantine_with_token(&path, 12345, || tokens.next().unwrap().to_owned()).unwrap();
+
+        assert_ne!(quarantined, dangling);
+        assert_eq!(
+            quarantined,
+            temp.path().join("state.json.corrupt.12345.tok2.1")
+        );
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&quarantined).unwrap(), b"corrupt-payload");
+        assert!(!path.exists());
     }
 
     #[test]
