@@ -310,7 +310,12 @@ export const documentBridge = {
     const operationId = command.operationId ?? crypto.randomUUID()
     const operation = { ...command, operationId }
     const runId = operation.runId
-    const boundTarget = runId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    const hasRunId = typeof runId === 'string' && runId.trim().length > 0
+    const boundTarget = hasRunId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
+    if (hasRunId && !boundTarget && !operationQueue.isCancelled(runId)) {
+      return stale()
+    }
     const latchBoundGeneration = () => {
       if (
         boundTarget
@@ -326,13 +331,13 @@ export const documentBridge = {
     const generation = boundTarget ? (boundTarget.generation ?? documentGeneration) : documentGeneration
     const target = boundTarget ? boundTarget.filePath : state.filePath
     const stillCurrent = () => {
+      if (hasRunId && !boundTarget) return false
       latchBoundGeneration()
       const expectedGen = boundTarget ? boundTarget.generation : generation
       return expectedGen !== null
         && expectedGen === documentGeneration
         && Boolean(target && state.filePath && isSamePath(target, state.filePath) && isSelected(target))
     }
-    const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
     return operationQueue.enqueue(
       { operationId, runId: command.runId },
       async () => {

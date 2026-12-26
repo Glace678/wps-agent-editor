@@ -601,3 +601,89 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_document_lock() {
+    let runtime = Arc::new(AgentRuntime::default());
+    let (run_id, cancellation) = runtime
+        .begin_run("run-reload-active", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-reload-1".to_owned(),
+        PendingDocumentCommand {
+            run_id: run_id.clone(),
+            window_label: "main".to_owned(),
+            sender: tx,
+        },
+    );
+
+    // Simulate an in-flight document tool holding document_locks["main"] while
+    // awaiting the renderer answer or cancellation.
+    let doc_lock = runtime.document_lock("main").await;
+    let doc_guard = doc_lock.clone().lock_owned().await;
+    let tool_cancel = cancellation.clone();
+    let tool_task = tokio::spawn(async move {
+        let _guard = doc_guard;
+        document_tools::await_document_result(rx, &tool_cancel).await
+    });
+
+    // Trigger reload cancellation for "main".
+    assert_eq!(runtime.cancel_window_runs("main"), 1);
+
+    // Active run and pending document entries must be cleared immediately and
+    // the cancellation token must be cancelled.
+    assert!(runtime.active_runs.lock().is_empty());
+    assert!(cancellation.is_cancelled());
+    assert!(runtime.pending_documents.lock().is_empty());
+
+    // The in-flight document tool exits promptly without waiting on
+    // DOCUMENT_ANSWER_TIMEOUT or DOCUMENT_GRACE.
+    let tool_outcome = tokio::time::timeout(Duration::from_secs(1), tool_task)
+        .await
+        .expect("in-flight document tool should exit immediately on reload")
+        .expect("tool task should not panic");
+    assert!(
+        matches!(
+            tool_outcome,
+            Err(document_tools::DocumentResultFailure::Cancelled)
+        ) || matches!(&tool_outcome, Ok(Err(err)) if err.code == codes::CANCELLED),
+        "expected cancelled outcome, got {tool_outcome:?}"
+    );
+
+    // Subsequent document_locks acquisition succeeds immediately after reload.
+    let next_lock = runtime.document_lock("main").await;
+    let acquired = tokio::time::timeout(Duration::from_millis(200), next_lock.lock_owned()).await;
+    assert!(
+        acquired.is_ok(),
+        "post-reload document_locks acquisition should succeed immediately"
+    );
+
+    // Idempotent when called again on an idle window.
+    assert_eq!(runtime.cancel_window_runs("main"), 0);
+}
+
+#[tokio::test]
+async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_removes_it() {
+    let runtime = AgentRuntime::default();
+    let (run_id, _) = runtime
+        .begin_run("run-lock-entry", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    let original_lock = runtime.document_lock("main").await;
+    assert!(runtime.document_locks.lock().contains_key("main"));
+
+    // Reload keeps the per-window serialization lock entry intact.
+    assert_eq!(runtime.cancel_window_runs("main"), 1);
+    assert!(runtime.document_locks.lock().contains_key("main"));
+    let lock_after_reload = runtime.document_lock("main").await;
+    assert!(Arc::ptr_eq(&original_lock, &lock_after_reload));
+
+    // Re-running on the surviving window label and then destroying the window
+    // removes the document_locks entry.
+    let _ = runtime
+        .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    assert_eq!(runtime.cancel_window("main"), 1);
+    assert!(!runtime.document_locks.lock().contains_key("main"));
+}

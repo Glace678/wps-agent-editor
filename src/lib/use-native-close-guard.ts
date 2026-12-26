@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { desktopApi, isTauriAvailable } from '@/platform'
+import { documentBridge } from '@/lightweight-office/agent/document-bridge'
+import { useAgentStore } from '@/stores/agent.store'
 import { runCloseGuard } from './close-guard'
 
 // Native shell event names; must match the constants in
@@ -10,6 +12,26 @@ const QUIT_CANCEL_EVENT = 'app:quit-cancel'
 const RELOAD_REQUEST_EVENT = 'app:reload-request'
 
 type ReloadPayload = { force?: boolean } | null
+
+export interface ReloadAgentCleanupDeps {
+  getActiveRunId?: () => string | null
+  endRun?: (runId: string) => void
+  cancelRun?: (runId: string) => Promise<unknown>
+}
+
+export async function cancelActiveAgentRunBeforeReload(
+  deps: ReloadAgentCleanupDeps = {},
+): Promise<string | null> {
+  const activeRunId = (deps.getActiveRunId ?? (() => useAgentStore.getState().activeRunId))()
+  if (!activeRunId) return null
+  ;(deps.endRun ?? ((runId) => documentBridge.endRun(runId)))(activeRunId)
+  try {
+    await (deps.cancelRun ?? ((runId) => desktopApi.agents.cancel(runId)))(activeRunId)
+  } catch (error) {
+    console.warn('[close-guard] Failed to cancel active agent run before reload', error)
+  }
+  return activeRunId
+}
 
 /**
  * Subscribes to native close / quit / reload requests and runs the registered
@@ -27,7 +49,7 @@ export function useNativeCloseGuard(): void {
     let disposed = false
     const unlistenList: Array<() => void> = []
 
-    const beginFlow = (onProceed: () => void, onCancel?: () => void): void => {
+    const beginFlow = (onProceed: () => void | Promise<void>, onCancel?: () => void): void => {
       flowRef.current?.abort()
       const controller = new AbortController()
       flowRef.current = controller
@@ -41,7 +63,7 @@ export function useNativeCloseGuard(): void {
         }
         if (disposed || controller.signal.aborted) return
         if (allowed) {
-          onProceed()
+          await onProceed()
         } else {
           onCancel?.()
         }
@@ -60,7 +82,10 @@ export function useNativeCloseGuard(): void {
       }],
       [RELOAD_REQUEST_EVENT, (payload) => {
         const force = Boolean((payload as ReloadPayload)?.force)
-        beginFlow(() => desktopApi.app.confirmReload(force))
+        beginFlow(async () => {
+          await cancelActiveAgentRunBeforeReload()
+          await desktopApi.app.confirmReload(force)
+        })
       }],
       [QUIT_CANCEL_EVENT, () => {
         // Another window cancelled the quit: close this window's prompt.

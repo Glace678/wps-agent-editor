@@ -52,6 +52,7 @@ async function verifyVisibleWordOperations(): Promise<void> {
   const events: DocumentEvent[] = []
   const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
   documentBridge.setWord({ activeEditor } as never, 'visible-word.docx')
+  documentBridge.beginRun('word-run', 'visible-word.docx')
 
   // No matching disk file exists; the onscreen draft is authoritative.
   const liveRead = await documentBridge.execute({ action: 'readDocument' })
@@ -100,6 +101,7 @@ async function verifyVisibleWordOperations(): Promise<void> {
   assert.ok(events.some((event) => event.type === 'conflict' && event.operationId === 'word-conflict'))
 
   const replaceRevision = documentBridge.getState().revision
+  documentBridge.beginRun('word-replace-run', 'visible-word.docx')
   const replaceResult = await documentBridge.execute({
     action: 'replaceText',
     search: 'Hello',
@@ -111,6 +113,8 @@ async function verifyVisibleWordOperations(): Promise<void> {
   assert.equal((replaceResult as { success: boolean }).success, true)
   assert.deepEqual(replacements, [{ text: 'Hi', from: 1, to: 6 }])
   assert.equal(dispatchCount, 1)
+  documentBridge.endRun('word-run')
+  documentBridge.endRun('word-replace-run')
 
   documentBridge.cancelRun('cancelled-word-run')
   await assert.rejects(
@@ -157,6 +161,7 @@ async function verifyVisibleCodeRangeOperation(): Promise<void> {
   const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
   documentBridge.setPlainText(value, 'visible-code.ts', 'system')
   documentBridge.setCodeEditor(adapter, 'visible-code.ts')
+  documentBridge.beginRun('code-run', 'visible-code.ts')
 
   const result = await documentBridge.execute({
     action: 'replaceCodeRange',
@@ -180,6 +185,7 @@ async function verifyVisibleCodeRangeOperation(): Promise<void> {
   assert.ok(events.some((event) => event.type === 'cursor-moved' && event.operationId === 'code-range'))
   assert.ok(events.some((event) => event.type === 'operation-applied' && event.operationId === 'code-range'))
 
+  documentBridge.endRun('code-run')
   unsubscribe()
   documentBridge.clear()
 }
@@ -1276,6 +1282,37 @@ async function verifyCodeRangeValidationAndBatchRollback(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyStrictRunBindingRejectsUnregisteredRunId(): Promise<void> {
+  // Simulate post-reload state where a different document is open and
+  // runTargets has no entry for a late pre-reload runId.
+  documentBridge.setPlainText('Newly opened document', 'post-reload.txt', 'system')
+
+  const staleResult = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'pre-reload-unregistered-run',
+    text: ' STRAY EDIT',
+    operationId: 'late-post-reload-op',
+  }) as { success: boolean; stale?: boolean; error?: string; operationId?: string }
+
+  assert.equal(staleResult.success, false)
+  assert.equal(staleResult.stale, true)
+  assert.equal(staleResult.error, 'STALE_DOCUMENT_TARGET')
+  assert.equal(staleResult.operationId, 'late-post-reload-op')
+  assert.equal(documentBridge.getState().filePath, 'post-reload.txt')
+  assert.equal(documentBridge.getState().plainText, 'Newly opened document')
+  assert.equal(documentBridge.getState().revision, 0)
+
+  // Commands without runId still fall back to state.filePath.
+  const fallbackResult = await documentBridge.execute({
+    action: 'insertText',
+    text: ' +ok',
+  }) as { success: boolean }
+  assert.equal(fallbackResult.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Newly opened document +ok')
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -1283,6 +1320,7 @@ async function main(): Promise<void> {
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
+  await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyPlainTextSystemSourceAndRevisionConflicts()
   await verifyOperationAndRequestIdDeduplication()
   await verifyRunGenerationAcrossTabBounceAndLazyLatch()

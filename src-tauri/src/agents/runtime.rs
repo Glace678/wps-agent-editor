@@ -309,7 +309,7 @@ impl AgentRuntime {
         Ok(true)
     }
 
-    pub fn cancel_window(&self, window_label: &str) -> usize {
+    pub fn cancel_window_runs(&self, window_label: &str) -> usize {
         let removed_runs = {
             let mut runs = self.active_runs.lock();
             let run_ids = runs
@@ -350,12 +350,17 @@ impl AgentRuntime {
         for command in pending {
             let _ = command.sender.send(Err(provider::cancelled_error()));
         }
+        removed_runs.len()
+    }
+
+    pub fn cancel_window(&self, window_label: &str) -> usize {
+        let cancelled = self.cancel_window_runs(window_label);
         // cancel_window only fires on window destroy (lib.rs WindowEvent::
         // Destroyed) or failed window build, after which this label is never
         // reused. Drop the per-document serialization lock entry; in-flight
         // holders cloned the Arc and keep their mutex alive.
         self.document_locks.lock().remove(window_label);
-        removed_runs.len()
+        cancelled
     }
 
     pub fn forward_document_event(

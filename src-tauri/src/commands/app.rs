@@ -426,7 +426,11 @@ pub fn app_quit_cancelled(
 }
 
 #[tauri::command]
-pub fn app_reload_confirmed(window: WebviewWindow) -> AppResult<SuccessResult> {
+pub fn app_reload_confirmed(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<SuccessResult> {
+    state.agent_runtime.cancel_window_runs(window.label());
     window
         .reload()
         .map_err(|error| AppError::internal(error.to_string()))?;
