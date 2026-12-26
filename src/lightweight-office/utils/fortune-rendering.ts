@@ -16,7 +16,16 @@ const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2'
 const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
 const ACTIVE_CELL_PAINT = Symbol('officeagentic.fortune.active-cell-paint')
 const ACTIVE_DARK_BASE_CONTEXT = Symbol('officeagentic.fortune.active-dark-base-context')
-const ACTIVE_INLINE_TEXT = Symbol('officeagentic.fortune.active-inline-text')
+const TRANSFORM_MUTATION_METHODS = [
+  'save',
+  'restore',
+  'scale',
+  'rotate',
+  'translate',
+  'transform',
+  'setTransform',
+  'resetTransform',
+] as const
 const DRAW_METHODS = [
   'drawMain',
   'drawRowHeader',
@@ -53,8 +62,29 @@ type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
   [ACTIVE_DARK_BASE_CONTEXT]?: CanvasRenderingContext2D | null
 }
-type PatchedRenderContext = CanvasRenderingContext2D & {
-  [ACTIVE_INLINE_TEXT]?: boolean
+interface WorksheetContextState {
+  opaqueActive: boolean
+  baseFill: string
+  darkBaseActive: boolean
+  darkBaseCanvas: PatchedCanvas | null
+  paintsWorksheetBase: boolean
+  darkHeaderActive: boolean
+  inlineText: boolean
+  transformDirty: boolean
+  a: number
+  b: number
+  c: number
+  d: number
+  e: number
+  f: number
+  originalClearRect: CanvasRenderingContext2D['clearRect']
+  originalFillRect: CanvasRenderingContext2D['fillRect']
+  originalFillText: CanvasRenderingContext2D['fillText']
+  originalStroke: CanvasRenderingContext2D['stroke']
+  wrappedClearRect: CanvasRenderingContext2D['clearRect']
+  wrappedFillRect: CanvasRenderingContext2D['fillRect']
+  wrappedFillText: CanvasRenderingContext2D['fillText']
+  wrappedStroke: CanvasRenderingContext2D['stroke']
 }
 type SpreadsheetFontMenuItem = {
   familyName: string
@@ -348,107 +378,263 @@ function withDarkCellPaint(
   }
 }
 
+const worksheetContextStates = new WeakMap<CanvasRenderingContext2D, WorksheetContextState>()
+
+function ensureWorksheetContextState(context: CanvasRenderingContext2D): WorksheetContextState {
+  const existing = worksheetContextStates.get(context)
+  if (existing) {
+    // Re-attach delegating wrappers only if external code (for example test
+    // instrumentation or a third-party hook) overwrote or redefined the method.
+    if (context.clearRect !== existing.wrappedClearRect) context.clearRect = existing.wrappedClearRect
+    if (context.fillRect !== existing.wrappedFillRect) context.fillRect = existing.wrappedFillRect
+    if (context.fillText !== existing.wrappedFillText) context.fillText = existing.wrappedFillText
+    if (context.stroke !== existing.wrappedStroke) context.stroke = existing.wrappedStroke
+    return existing
+  }
+
+  const state: WorksheetContextState = {
+    opaqueActive: false,
+    baseFill: LIGHT_WORKSHEET_BACKGROUND,
+    darkBaseActive: false,
+    darkBaseCanvas: null,
+    paintsWorksheetBase: false,
+    darkHeaderActive: false,
+    inlineText: false,
+    transformDirty: true,
+    a: 0,
+    b: 0,
+    c: 0,
+    d: 0,
+    e: 0,
+    f: 0,
+    originalClearRect: context.clearRect,
+    originalFillRect: context.fillRect,
+    originalFillText: context.fillText,
+    originalStroke: context.stroke,
+    wrappedClearRect: context.clearRect,
+    wrappedFillRect: context.fillRect,
+    wrappedFillText: context.fillText,
+    wrappedStroke: context.stroke,
+  }
+  worksheetContextStates.set(context, state)
+
+  // Install delegating wrappers once per CanvasRenderingContext2D instance so
+  // draw passes never add/delete own properties or trigger V8 hidden-class churn.
+  state.wrappedClearRect = function opaqueWorksheetClearRect(
+    this: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) {
+    if (!state.opaqueActive) {
+      state.originalClearRect.call(this, x, y, width, height)
+      return
+    }
+    // On an opaque ({ alpha: false }) canvas, clearRect paints opaque black.
+    // Fill with the active worksheet surface so light-mode gutters stay white.
+    const previousFillStyle = this.fillStyle
+    this.fillStyle = state.baseFill
+    try {
+      state.originalFillRect.call(this, x, y, width, height)
+    } finally {
+      this.fillStyle = previousFillStyle
+    }
+  }
+  context.clearRect = state.wrappedClearRect
+
+  state.wrappedFillRect = function worksheetFillRect(
+    this: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) {
+    if (state.darkHeaderActive) {
+      const previousFillStyle = this.fillStyle
+      const replaceWhite = isWhiteCanvasColor(previousFillStyle)
+      if (replaceWhite) this.fillStyle = DARK_WORKSHEET_BACKGROUND
+      try {
+        state.originalFillRect.call(this, x, y, width, height)
+      } finally {
+        if (replaceWhite) this.fillStyle = previousFillStyle
+      }
+      return
+    }
+
+    if (state.darkBaseActive) {
+      const stack = state.darkBaseCanvas?.[ACTIVE_CELL_PAINT]
+      const cellState = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
+      if (cellState) {
+        if (!cellState.paintsCellBackground) {
+          state.originalFillRect.call(this, x, y, width, height)
+          return
+        }
+        cellState.paintsCellBackground = false
+        if (!cellState.useDarkDefaultBackground) {
+          state.originalFillRect.call(this, x, y, width, height)
+          return
+        }
+        const previousFillStyle = this.fillStyle
+        this.fillStyle = DARK_WORKSHEET_BACKGROUND
+        try {
+          state.originalFillRect.call(this, x, y, width, height)
+        } finally {
+          this.fillStyle = previousFillStyle
+        }
+        return
+      }
+
+      if (!state.paintsWorksheetBase) {
+        state.originalFillRect.call(this, x, y, width, height)
+        return
+      }
+
+      state.paintsWorksheetBase = false
+      const previousFillStyle = this.fillStyle
+      this.fillStyle = DARK_WORKSHEET_BACKGROUND
+      try {
+        state.originalFillRect.call(this, x, y, width, height)
+      } finally {
+        this.fillStyle = previousFillStyle
+      }
+      return
+    }
+
+    state.originalFillRect.call(this, x, y, width, height)
+  }
+  context.fillRect = state.wrappedFillRect
+
+  // Unified fillText wrapper: applies dark header / dark cell text color
+  // preservation and snaps unrotated text baselines to exact physical device
+  // pixels using cached transform scalars (invalidated on transform mutations).
+  state.wrappedFillText = function snappedWorksheetFillText(
+    this: CanvasRenderingContext2D,
+    text: string,
+    x: number,
+    y: number,
+    maxWidth?: number,
+  ) {
+    let replaceDefault = false
+    let previousFillStyle: CanvasRenderingContext2D['fillStyle'] = ''
+    if (state.darkHeaderActive) {
+      previousFillStyle = this.fillStyle
+      replaceDefault = isDefaultCanvasTextColor(previousFillStyle)
+    } else if (state.darkBaseActive) {
+      const stack = state.darkBaseCanvas?.[ACTIVE_CELL_PAINT]
+      const cellState = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
+      if (cellState) {
+        previousFillStyle = this.fillStyle
+        replaceDefault = (cellState.useDarkDefaultText
+          && isDefaultCanvasTextColor(previousFillStyle))
+          || (cellState.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+      }
+    }
+
+    if (replaceDefault) this.fillStyle = DARK_WORKSHEET_TEXT
+    try {
+      let drawX = x
+      let drawY = y
+      if (state.opaqueActive) {
+        if (state.transformDirty) {
+          if (typeof this.getTransform === 'function') {
+            const m = this.getTransform()
+            state.a = m.a
+            state.b = m.b
+            state.c = m.c
+            state.d = m.d
+            state.e = m.e
+            state.f = m.f
+          } else {
+            state.a = 0
+            state.b = 0
+            state.c = 0
+            state.d = 0
+            state.e = 0
+            state.f = 0
+          }
+          state.transformDirty = false
+        }
+        if (state.b === 0 && state.c === 0 && state.d > 0 && state.a > 0) {
+          drawY = (Math.round(y * state.d + state.f) - state.f) / state.d
+          if (!state.inlineText) {
+            drawX = (Math.round(x * state.a + state.e) - state.e) / state.a
+          }
+        }
+      }
+      if (maxWidth === undefined) state.originalFillText.call(this, text, drawX, drawY)
+      else state.originalFillText.call(this, text, drawX, drawY, maxWidth)
+    } finally {
+      if (replaceDefault) this.fillStyle = previousFillStyle
+    }
+  }
+  context.fillText = state.wrappedFillText
+
+  state.wrappedStroke = function worksheetStroke(
+    this: CanvasRenderingContext2D,
+    path?: Path2D,
+  ) {
+    if (!state.darkBaseActive) {
+      if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
+      else (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+      return
+    }
+    const previousStrokeStyle = this.strokeStyle
+    const liftBlackBorder = isPureBlackCanvasColor(previousStrokeStyle)
+    if (liftBlackBorder) this.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
+    try {
+      if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
+      else (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+    } finally {
+      if (liftBlackBorder) this.strokeStyle = previousStrokeStyle
+    }
+  } as CanvasRenderingContext2D['stroke']
+  context.stroke = state.wrappedStroke
+
+  for (const methodName of TRANSFORM_MUTATION_METHODS) {
+    const original = context[methodName] as ((...args: unknown[]) => unknown) | undefined
+    if (typeof original !== 'function') continue
+    ;(context as unknown as Record<string, unknown>)[methodName] = function trackedTransformMethod(
+      this: CanvasRenderingContext2D,
+      ...args: unknown[]
+    ) {
+      state.transformDirty = true
+      return original.apply(this, args)
+    }
+  }
+
+  return state
+}
+
 function withDarkWorksheetBase(
   canvas: PatchedCanvas,
   context: CanvasRenderingContext2D,
   draw: () => unknown,
 ) {
-  const hadOwnFillRect = Object.prototype.hasOwnProperty.call(context, 'fillRect')
-  const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
-  const hadOwnStroke = Object.prototype.hasOwnProperty.call(context, 'stroke')
-  const originalFillRect = context.fillRect
-  const originalFillText = context.fillText
-  const originalStroke = context.stroke
+  const state = ensureWorksheetContextState(context)
+  const prevDarkBaseActive = state.darkBaseActive
+  const prevDarkBaseCanvas = state.darkBaseCanvas
+  const prevPaintsWorksheetBase = state.paintsWorksheetBase
+  const prevDarkHeaderActive = state.darkHeaderActive
   const previousGridColor = defaultStyle.strokeStyle
   const previousDarkBaseContext = canvas[ACTIVE_DARK_BASE_CONTEXT]
-  let paintsWorksheetBase = true
 
+  state.darkBaseActive = true
+  state.darkBaseCanvas = canvas
+  state.paintsWorksheetBase = true
+  state.darkHeaderActive = false
   defaultStyle.strokeStyle = DARK_WORKSHEET_GRID
   canvas[ACTIVE_DARK_BASE_CONTEXT] = context
-
-  context.fillRect = function darkWorksheetBaseFillRect(x, y, width, height) {
-    const stack = canvas[ACTIVE_CELL_PAINT]
-    const state = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
-    if (state) {
-      if (!state.paintsCellBackground) {
-        originalFillRect.call(context, x, y, width, height)
-        return
-      }
-      state.paintsCellBackground = false
-      if (!state.useDarkDefaultBackground) {
-        originalFillRect.call(context, x, y, width, height)
-        return
-      }
-      const previousFillStyle = context.fillStyle
-      context.fillStyle = DARK_WORKSHEET_BACKGROUND
-      try {
-        originalFillRect.call(context, x, y, width, height)
-      } finally {
-        context.fillStyle = previousFillStyle
-      }
-      return
-    }
-
-    if (!paintsWorksheetBase) {
-      originalFillRect.call(context, x, y, width, height)
-      return
-    }
-
-    paintsWorksheetBase = false
-    const previousFillStyle = context.fillStyle
-    context.fillStyle = DARK_WORKSHEET_BACKGROUND
-    try {
-      originalFillRect.call(context, x, y, width, height)
-    } finally {
-      context.fillStyle = previousFillStyle
-    }
-  }
-  // Frame-level fillText wrapper: reads the active cell paint state from the
-  // LIFO stack so dynamic arrays / checkbox validation paths stay readable
-  // without mutating CanvasRenderingContext2D own properties per cell.
-  context.fillText = function darkWorksheetBaseFillText(text, x, y, maxWidth) {
-    const stack = canvas[ACTIVE_CELL_PAINT]
-    const state = stack && stack.length > 0 ? stack[stack.length - 1] : undefined
-    if (!state) {
-      if (maxWidth === undefined) originalFillText.call(context, text, x, y)
-      else originalFillText.call(context, text, x, y, maxWidth)
-      return
-    }
-    const previousFillStyle = context.fillStyle
-    const replaceDefault = (state.useDarkDefaultText
-      && isDefaultCanvasTextColor(previousFillStyle))
-      || (state.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
-    if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
-    try {
-      if (maxWidth === undefined) originalFillText.call(context, text, x, y)
-      else originalFillText.call(context, text, x, y, maxWidth)
-    } finally {
-      if (replaceDefault) context.fillStyle = previousFillStyle
-    }
-  }
-  context.stroke = function darkWorksheetBorderStroke(path?: Path2D) {
-    const previousStrokeStyle = context.strokeStyle
-    const liftBlackBorder = isPureBlackCanvasColor(previousStrokeStyle)
-    if (liftBlackBorder) context.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
-    try {
-      if (path === undefined) (originalStroke as (this: CanvasRenderingContext2D) => void).call(context)
-      else (originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(context, path)
-    } finally {
-      if (liftBlackBorder) context.strokeStyle = previousStrokeStyle
-    }
-  } as CanvasRenderingContext2D['stroke']
 
   try {
     return draw()
   } finally {
+    state.darkBaseActive = prevDarkBaseActive
+    state.darkBaseCanvas = prevDarkBaseCanvas
+    state.paintsWorksheetBase = prevPaintsWorksheetBase
+    state.darkHeaderActive = prevDarkHeaderActive
     canvas[ACTIVE_DARK_BASE_CONTEXT] = previousDarkBaseContext
     defaultStyle.strokeStyle = previousGridColor
-    if (hadOwnFillRect) context.fillRect = originalFillRect
-    else delete (context as unknown as { fillRect?: CanvasRenderingContext2D['fillRect'] }).fillRect
-    if (hadOwnFillText) context.fillText = originalFillText
-    else delete (context as unknown as { fillText?: CanvasRenderingContext2D['fillText'] }).fillText
-    if (hadOwnStroke) context.stroke = originalStroke
-    else delete (context as unknown as { stroke?: CanvasRenderingContext2D['stroke'] }).stroke
   }
 }
 
@@ -456,43 +642,21 @@ function withDarkWorksheetHeader(
   context: CanvasRenderingContext2D,
   draw: () => unknown,
 ) {
-  const hadOwnFillRect = Object.prototype.hasOwnProperty.call(context, 'fillRect')
-  const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
-  const originalFillRect = context.fillRect
-  const originalFillText = context.fillText
+  const state = ensureWorksheetContextState(context)
+  const prevDarkHeaderActive = state.darkHeaderActive
+  const prevDarkBaseActive = state.darkBaseActive
   const previousGridColor = defaultStyle.strokeStyle
 
+  state.darkHeaderActive = true
+  state.darkBaseActive = false
   defaultStyle.strokeStyle = DARK_WORKSHEET_GRID
-  context.fillRect = function darkWorksheetHeaderFillRect(x, y, width, height) {
-    const previousFillStyle = context.fillStyle
-    const replaceWhite = isWhiteCanvasColor(previousFillStyle)
-    if (replaceWhite) context.fillStyle = DARK_WORKSHEET_BACKGROUND
-    try {
-      originalFillRect.call(context, x, y, width, height)
-    } finally {
-      if (replaceWhite) context.fillStyle = previousFillStyle
-    }
-  }
-  context.fillText = function darkWorksheetHeaderFillText(text, x, y, maxWidth) {
-    const previousFillStyle = context.fillStyle
-    const replaceDefault = isDefaultCanvasTextColor(previousFillStyle)
-    if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
-    try {
-      if (maxWidth === undefined) originalFillText.call(context, text, x, y)
-      else originalFillText.call(context, text, x, y, maxWidth)
-    } finally {
-      if (replaceDefault) context.fillStyle = previousFillStyle
-    }
-  }
 
   try {
     return draw()
   } finally {
+    state.darkHeaderActive = prevDarkHeaderActive
+    state.darkBaseActive = prevDarkBaseActive
     defaultStyle.strokeStyle = previousGridColor
-    if (hadOwnFillRect) context.fillRect = originalFillRect
-    else delete (context as unknown as { fillRect?: CanvasRenderingContext2D['fillRect'] }).fillRect
-    if (hadOwnFillText) context.fillText = originalFillText
-    else delete (context as unknown as { fillText?: CanvasRenderingContext2D['fillText'] }).fillText
   }
 }
 
@@ -551,54 +715,24 @@ function installOpaqueWorksheetCanvasContext() {
 }
 
 function withOpaqueWorksheetDraw(
-  context: PatchedRenderContext,
+  context: CanvasRenderingContext2D,
   darkMode: boolean,
   draw: () => unknown,
 ) {
-  const hadOwnClearRect = Object.prototype.hasOwnProperty.call(context, 'clearRect')
-  const hadOwnFillText = Object.prototype.hasOwnProperty.call(context, 'fillText')
-  const originalClearRect = context.clearRect
-  const originalFillText = context.fillText
-  const nativeFillRect = CanvasRenderingContext2D.prototype.fillRect
-  const baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
+  const state = ensureWorksheetContextState(context)
+  const prevOpaqueActive = state.opaqueActive
+  const prevBaseFill = state.baseFill
 
-  // On an opaque ({ alpha: false }) canvas, clearRect paints opaque black.
-  // Fill with the active worksheet surface so light-mode gutters stay white.
-  context.clearRect = function opaqueWorksheetClearRect(x, y, width, height) {
-    const previousFillStyle = context.fillStyle
-    context.fillStyle = baseFill
-    try {
-      nativeFillRect.call(context, x, y, width, height)
-    } finally {
-      context.fillStyle = previousFillStyle
-    }
-  }
-
-  // Snap unrotated text baselines to exact physical device pixels so horizontal
-  // stems never split 50/50 across two pixel rows on 1K / fractional-DPR screens.
-  context.fillText = function snappedWorksheetFillText(text, x, y, maxWidth) {
-    let drawX = x
-    let drawY = y
-    if (typeof context.getTransform === 'function') {
-      const m = context.getTransform()
-      if (m.b === 0 && m.c === 0 && m.d > 0 && m.a > 0) {
-        drawY = (Math.round(y * m.d + m.f) - m.f) / m.d
-        if (!context[ACTIVE_INLINE_TEXT]) {
-          drawX = (Math.round(x * m.a + m.e) - m.e) / m.a
-        }
-      }
-    }
-    if (maxWidth === undefined) originalFillText.call(context, text, drawX, drawY)
-    else originalFillText.call(context, text, drawX, drawY, maxWidth)
-  }
+  state.opaqueActive = true
+  state.baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
+  state.transformDirty = true
 
   try {
     return draw()
   } finally {
-    if (hadOwnClearRect) context.clearRect = originalClearRect
-    else delete (context as unknown as { clearRect?: CanvasRenderingContext2D['clearRect'] }).clearRect
-    if (hadOwnFillText) context.fillText = originalFillText
-    else delete (context as unknown as { fillText?: CanvasRenderingContext2D['fillText'] }).fillText
+    state.opaqueActive = prevOpaqueActive
+    state.baseFill = prevBaseFill
+    state.transformDirty = true
   }
 }
 
@@ -801,7 +935,7 @@ function installNativeDarkCanvasRendering() {
           return original.apply(this, args)
         }
 
-        const context = canvas.getContext('2d') as PatchedRenderContext | null
+        const context = canvas.getContext('2d') as CanvasRenderingContext2D | null
         if (!context) return original.apply(this, args)
         const hasOuterFrame = frameDarkModeByCanvas.has(this)
         const darkMode = hasOuterFrame ? frameDarkModeByCanvas.get(this)! : isDarkMode()
@@ -881,14 +1015,15 @@ function installNativeDarkCanvasRendering() {
       ...args: unknown[]
     ) {
       const textInfo = args[0] as { values?: Array<{ inline?: boolean }> } | undefined
-      const context = args[1] as PatchedRenderContext | undefined
+      const context = args[1] as CanvasRenderingContext2D | undefined
       const stack = (this as PatchedCanvas)[ACTIVE_CELL_PAINT]
       const state = stack?.[stack.length - 1]
       const hasInlineRuns = Array.isArray(textInfo?.values)
         && textInfo.values.some((word) => word?.inline === true)
 
-      const previousInline = context?.[ACTIVE_INLINE_TEXT]
-      if (context && hasInlineRuns) context[ACTIVE_INLINE_TEXT] = true
+      const ctxState = context && hasInlineRuns ? ensureWorksheetContextState(context) : undefined
+      const previousInline = ctxState?.inlineText ?? false
+      if (ctxState) ctxState.inlineText = true
 
       const shouldOverrideColor = Boolean(
         context && (state?.useDarkDefaultText || state?.liftInvisibleBlackText),
@@ -905,10 +1040,7 @@ function installNativeDarkCanvasRendering() {
         return originalCellTextRender.apply(this, args)
       } finally {
         if (replaceFill) context!.fillStyle = previousFillStyle!
-        if (context && hasInlineRuns) {
-          if (previousInline === undefined) delete context[ACTIVE_INLINE_TEXT]
-          else context[ACTIVE_INLINE_TEXT] = previousInline
-        }
+        if (ctxState) ctxState.inlineText = previousInline
       }
     }
   }
