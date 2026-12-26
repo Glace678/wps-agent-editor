@@ -349,47 +349,51 @@ export function extractText(
 export function saveDocument(state: OpenDocumentState): PdfSaveResult {
   // Never run subsetFonts() or garbage=deduplicate on the live journaled document:
   // renumbering xref objects in place corrupts MuPDF's undo/redo journal.
-  if (state.encrypted) {
-    // The worker does not retain the user password after unlock, so encrypted
-    // documents cannot be reopened in a scratch copy; serialize directly with
-    // encrypt=keep and without renumbering to keep encryption and undo intact.
-    let buffer: InstanceType<typeof mupdf.Buffer> | undefined
-    try {
-      buffer = state.document.saveToBuffer(
-        'compress=yes,compress-fonts=yes,encrypt=keep',
-      )
-      if (buffer.length <= 0) {
-        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
-      }
-      if (buffer.length > MAX_SAVE_BYTES) {
-        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
-      }
-      return { data: copyArrayBuffer(buffer.asUint8Array()) }
-    } finally {
-      destroyObject(buffer)
-    }
-  }
-
   let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
-    rawBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes')
+    const rawSaveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+      : 'compress=yes,compress-fonts=yes'
+    rawBuffer = state.document.saveToBuffer(rawSaveOptions)
     if (rawBuffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
-    scratch = new mupdf.PDFDocument(rawBuffer)
+
+    let subsetSucceeded = false
     try {
-      scratch.subsetFonts()
+      scratch = new mupdf.PDFDocument(rawBuffer)
+      if (state.encrypted && scratch.needsPassword()) {
+        if (scratch.authenticatePassword(state.password ?? '') <= 0) {
+          console.warn('Could not authenticate scratch PDF copy for font subsetting; falling back to raw save buffer')
+        } else {
+          scratch.subsetFonts()
+          subsetSucceeded = true
+        }
+      } else {
+        scratch.subsetFonts()
+        subsetSucceeded = true
+      }
     } catch (error) {
-      throw new PdfWorkerError(
-        'font-subset-failed',
-        error instanceof Error ? error.message : 'Could not subset embedded fonts',
-      )
+      console.warn('Font subsetting failed on scratch PDF copy; falling back to raw save buffer', error)
     }
-    finalBuffer = scratch.saveToBuffer(
-      'compress=yes,compress-fonts=yes,garbage=deduplicate',
-    )
+
+    if (!subsetSucceeded) {
+      if (rawBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+      }
+      return { data: copyArrayBuffer(rawBuffer.asUint8Array()) }
+    }
+
+    // Release rawBuffer before allocating finalBuffer so peak WASM buffer memory stays bounded.
+    destroyObject(rawBuffer)
+    rawBuffer = undefined
+
+    const finalSaveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate'
+      : 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+    finalBuffer = scratch!.saveToBuffer(finalSaveOptions)
     if (finalBuffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
