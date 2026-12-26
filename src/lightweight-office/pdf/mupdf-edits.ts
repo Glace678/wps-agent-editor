@@ -1,9 +1,9 @@
 import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
 import { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
-import { destroyObject } from './worker/handles'
+import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
-import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeRect } from './mupdf-geometry'
+import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
+import { denormalizeRect, pageBounds } from './mupdf-geometry'
 import { findEditableAnnotation, writeMetadata } from './mupdf-annotations'
 import { applyTextAppearance } from './mupdf-appearance'
 
@@ -228,5 +228,246 @@ export function deletePageImage(
     }
   } finally {
     destroyObject(page)
+  }
+}
+
+export function replacePageImage(
+  state: OpenDocumentState,
+  pageIndex: number,
+  rect: PdfNormalizedRect,
+  record: PdfImageAnnotationRecord,
+  imageData: ArrayBuffer,
+): void {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
+  }
+  const detectedType = detectImageMime(new Uint8Array(imageData))
+  if (!detectedType || detectedType !== record.mimeType) {
+    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
+  }
+  const image = new mupdf.Image(imageData)
+  try {
+    if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
+      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+    }
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const sourceRect = denormalizeRect(page, rect)
+      const redaction = page.createAnnotation('Redact')
+      try {
+        redaction.setRect(sourceRect)
+        redaction.update()
+        page.applyRedactions(
+          false,
+          mupdf.PDFPage.REDACT_IMAGE_REMOVE,
+          mupdf.PDFPage.REDACT_LINE_ART_NONE,
+          mupdf.PDFPage.REDACT_TEXT_NONE,
+        )
+      } finally {
+        try {
+          page.deleteAnnotation(redaction)
+        } catch {
+          // Redact annotation already removed by applyRedactions.
+        }
+        destroyObject(redaction)
+      }
+
+      const normalizedRecord: PdfImageAnnotationRecord = {
+        ...record,
+        pageIndex,
+      }
+      const annotation = page.createAnnotation('Stamp')
+      try {
+        annotation.setName(`WAE:${normalizedRecord.id}`)
+        annotation.setRect(denormalizeRect(page, normalizedRecord.rect))
+        annotation.setStampImage(image)
+        annotation.setFlags(annotation.getFlags() | mupdf.PDFAnnotation.IS_PRINT)
+        annotation.setModificationDate(new Date())
+        annotation.update()
+        writeMetadata(state, annotation, normalizedRecord)
+      } finally {
+        destroyObject(annotation)
+      }
+    } finally {
+      destroyObject(page)
+    }
+  } finally {
+    destroyObject(image)
+  }
+}
+
+export function rotatePages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+  delta: 90 | 180 | 270,
+): void {
+  if (delta !== 90 && delta !== 180 && delta !== 270) {
+    throw new PdfWorkerError('invalid-rotation', 'Rotation delta must be 90, 180, or 270 degrees')
+  }
+  const count = state.document.countPages()
+  if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
+    throw new PdfWorkerError('invalid-page', 'At least one PDF page must be specified')
+  }
+  const unique: number[] = []
+  const seen = new Set<number>()
+  for (const pageIndex of pageIndices) {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= count) {
+      throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+    }
+    if (!seen.has(pageIndex)) {
+      seen.add(pageIndex)
+      unique.push(pageIndex)
+    }
+  }
+  for (const pageIndex of unique) {
+    withPdfHandles((own) => {
+      const pageObj = own(state.document.findPage(pageIndex))
+      const rotateObj = own(pageObj.get('Rotate'))
+      const current = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+      const next = (((current + delta) % 360) + 360) % 360
+      pageObj.put('Rotate', own(state.document.newInteger(next)))
+    })
+  }
+}
+
+const DEFAULT_BLANK_PAGE_WIDTH = 595
+const DEFAULT_BLANK_PAGE_HEIGHT = 842
+
+export function insertBlankPage(
+  state: OpenDocumentState,
+  index: number,
+  width?: number,
+  height?: number,
+): void {
+  const count = state.document.countPages()
+  if (!Number.isInteger(index) || index < 0 || index > count) {
+    throw new PdfWorkerError('invalid-page', 'The target page insertion index is out of range')
+  }
+  let pageWidth = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 0
+  let pageHeight = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : 0
+  if ((pageWidth <= 0 || pageHeight <= 0) && count > 0) {
+    const refIndex = Math.min(Math.max(index - 1, 0), count - 1)
+    const refPage = state.document.loadPage(refIndex)
+    try {
+      const bounds = pageBounds(refPage)
+      pageWidth = bounds[2] - bounds[0]
+      pageHeight = bounds[3] - bounds[1]
+    } finally {
+      destroyObject(refPage)
+    }
+  }
+  if (pageWidth <= 0 || pageHeight <= 0) {
+    pageWidth = DEFAULT_BLANK_PAGE_WIDTH
+    pageHeight = DEFAULT_BLANK_PAGE_HEIGHT
+  }
+  withPdfHandles((own) => {
+    const resources = own(state.document.newDictionary())
+    const pageObj = own(state.document.addPage([0, 0, pageWidth, pageHeight], 0, resources, ''))
+    state.document.insertPage(index, pageObj)
+  })
+}
+
+export function deletePages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+): void {
+  const count = state.document.countPages()
+  if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
+    throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected')
+  }
+  const unique: number[] = []
+  const seen = new Set<number>()
+  for (const pageIndex of pageIndices) {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= count) {
+      throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+    }
+    if (!seen.has(pageIndex)) {
+      seen.add(pageIndex)
+      unique.push(pageIndex)
+    }
+  }
+  if (unique.length >= count) {
+    throw new PdfWorkerError('cannot-delete-last-page', 'Cannot delete the last remaining page of a PDF document')
+  }
+  unique.sort((a, b) => b - a)
+  for (const pageIndex of unique) {
+    state.document.deletePage(pageIndex)
+  }
+}
+
+export function reorderPages(
+  state: OpenDocumentState,
+  order: number[],
+): void {
+  const count = state.document.countPages()
+  if (!Array.isArray(order) || order.length !== count) {
+    throw new PdfWorkerError('invalid-page-order', 'Page order must contain every page exactly once')
+  }
+  const seen = new Set<number>()
+  for (const index of order) {
+    if (!Number.isInteger(index) || index < 0 || index >= count || seen.has(index)) {
+      throw new PdfWorkerError('invalid-page-order', 'Page order must be a valid permutation of existing pages')
+    }
+    seen.add(index)
+  }
+  const currentOrder = Array.from({ length: count }, (_, i) => i)
+  for (let targetPos = 0; targetPos < order.length; targetPos += 1) {
+    const desiredOriginal = order[targetPos]!
+    const currentPos = currentOrder.indexOf(desiredOriginal)
+    if (currentPos === targetPos) continue
+    withPdfHandles((own) => {
+      const pageObj = own(state.document.findPage(currentPos))
+      state.document.insertPage(targetPos, pageObj)
+      state.document.deletePage(currentPos + 1)
+    })
+    currentOrder.splice(currentPos, 1)
+    currentOrder.splice(targetPos, 0, desiredOriginal)
+  }
+}
+
+const MERGE_GRAFT_SHRINK_INTERVAL = 10
+
+export function mergePdf(
+  state: OpenDocumentState,
+  data: ArrayBuffer,
+  insertAt?: number,
+): void {
+  if (!(data instanceof ArrayBuffer) || data.byteLength === 0) {
+    throw new PdfWorkerError('invalid-pdf', 'The PDF file to merge is empty or invalid')
+  }
+  const count = state.document.countPages()
+  const targetIndex = insertAt === undefined ? count : insertAt
+  if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex > count) {
+    throw new PdfWorkerError('invalid-page', 'The merge insertion index is out of range')
+  }
+  let sourceDoc: InstanceType<typeof mupdf.PDFDocument>
+  try {
+    sourceDoc = new mupdf.PDFDocument(data)
+  } catch (error) {
+    throw new PdfWorkerError(
+      'invalid-pdf',
+      error instanceof Error ? error.message : 'Could not open the PDF to merge',
+    )
+  }
+  try {
+    if (sourceDoc.needsPassword()) {
+      throw new PdfWorkerError('password-required', 'Encrypted PDFs cannot be merged directly')
+    }
+    const sourceCount = sourceDoc.countPages()
+    if (sourceCount <= 0) {
+      throw new PdfWorkerError('invalid-pdf', 'The selected PDF has no pages to merge')
+    }
+    for (let i = 0; i < sourceCount; i += 1) {
+      state.document.graftPage(targetIndex + i, sourceDoc, i)
+      if ((i + 1) % MERGE_GRAFT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+  } finally {
+    destroyObject(sourceDoc)
+    trimStore(0)
   }
 }

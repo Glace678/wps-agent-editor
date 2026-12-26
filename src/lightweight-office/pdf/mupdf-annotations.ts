@@ -226,6 +226,25 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
   }
 }
 
+export function listPages(state: OpenDocumentState): PdfPageInfo[] {
+  const pages: PdfPageInfo[] = []
+  const count = state.document.countPages()
+  for (let pageIndex = 0; pageIndex < count; pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const bounds = pageBounds(page)
+      pages.push({
+        index: pageIndex,
+        width: bounds[2] - bounds[0],
+        height: bounds[3] - bounds[1],
+      })
+    } finally {
+      destroyObject(page)
+    }
+  }
+  return pages
+}
+
 export interface MutationResultOptions {
   /**
    * Stamp image annotation IDs whose previewPng should be rasterized, or
@@ -233,6 +252,8 @@ export interface MutationResultOptions {
    * removed Stamp annotations. Defaults to no Stamp re-rasterization.
    */
   previewImageIds?: ReadonlySet<string> | 'all'
+  /** Include updated page dimensions/indices after structural or rotation edits. */
+  includePages?: boolean
 }
 
 export function mutationResult(
@@ -246,6 +267,7 @@ export function mutationResult(
         : false)
   return {
     annotations: listAnnotations(state, previewSelection),
+    ...(options?.includePages ? { pages: listPages(state) } : {}),
     ...journalState(state),
   }
 }

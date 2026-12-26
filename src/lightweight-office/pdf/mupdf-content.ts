@@ -403,3 +403,42 @@ export function saveDocument(state: OpenDocumentState): PdfSaveResult {
     destroyObject(rawBuffer)
   }
 }
+
+const EXPORT_GRAFT_SHRINK_INTERVAL = 10
+
+export function extractPages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+): PdfSaveResult {
+  const totalPages = state.document.countPages()
+  if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
+    throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected for export')
+  }
+  for (const pageIndex of pageIndices) {
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= totalPages) {
+      throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+    }
+  }
+  const output = new mupdf.PDFDocument()
+  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    for (let i = 0; i < pageIndices.length; i += 1) {
+      output.graftPage(-1, state.document, pageIndices[i]!)
+      if ((i + 1) % EXPORT_GRAFT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+    buffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+    if (buffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (buffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+    }
+    return { data: copyArrayBuffer(buffer.asUint8Array()) }
+  } finally {
+    destroyObject(buffer)
+    destroyObject(output)
+    trimStore(0)
+  }
+}

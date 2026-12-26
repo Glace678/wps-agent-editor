@@ -2,8 +2,8 @@ import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWork
 import { destroyObject } from './worker/handles'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
-import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
-import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { extractPages, extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
+import { createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -261,11 +261,75 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       transfer: mutationTransfer(result),
     }
   }
+  if (request.type === 'replacePageImage') {
+    withOperation(state, 'Replace PDF image', () => {
+      replacePageImage(state, request.pageIndex, request.rect, request.annotation, request.imageData)
+    })
+    const result = mutationResult(state, { previewImageIds: new Set([request.annotation.id]) })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'rotatePages') {
+    withOperation(state, 'Rotate PDF pages', () => {
+      rotatePages(state, request.pageIndices, request.delta)
+    })
+    const result = mutationResult(state, { includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'insertBlankPage') {
+    withOperation(state, 'Insert blank PDF page', () => {
+      insertBlankPage(state, request.index, request.width, request.height)
+    })
+    const result = mutationResult(state, { includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'deletePages') {
+    withOperation(state, 'Delete PDF pages', () => {
+      deletePages(state, request.pageIndices)
+    })
+    const result = mutationResult(state, { includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'reorderPages') {
+    withOperation(state, 'Reorder PDF pages', () => {
+      reorderPages(state, request.order)
+    })
+    const result = mutationResult(state, { includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'mergePdf') {
+    withOperation(state, 'Merge PDF pages', () => {
+      mergePdf(state, request.data, request.insertAt)
+    })
+    const result = mutationResult(state, { includePages: true, previewImageIds: 'all' })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'extractPages') {
+    const result = extractPages(state, request.pageIndices)
+    return { result, transfer: [result.data] }
+  }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state, { previewImageIds: 'all' })
+    const result = mutationResult(state, { previewImageIds: 'all', includePages: true })
     return {
       result,
       transfer: mutationTransfer(result),

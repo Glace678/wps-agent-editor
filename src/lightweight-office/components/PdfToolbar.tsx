@@ -12,14 +12,18 @@ import {
   ChevronDown,
   ChevronUp,
   Columns2,
+  Download,
   Fullscreen,
   ImageIcon,
   Italic,
   MoveHorizontal,
+  PanelLeft,
   Pencil,
   RectangleVertical,
+  RefreshCw,
   RotateCcw,
   RotateCw,
+  SaveAll,
   Trash2,
   Type,
   Underline,
@@ -58,6 +62,9 @@ interface PdfToolbarProps {
   canUndoEdit: boolean
   canRedoEdit: boolean
   canDeleteSelection?: boolean
+  canReplaceImage?: boolean
+  organizerOpen?: boolean
+  canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
   onGoToPage: (page: number) => void
@@ -70,6 +77,7 @@ interface PdfToolbarProps {
   onRotateRight: () => void
   onLayoutSingle: () => void
   onLayoutTwo: () => void
+  onToggleOrganizer?: () => void
   onToggleEditMode: () => void
   onSetTool: (tool: PdfEditTool) => void
   onSetFontFamily: (family: string) => void
@@ -79,9 +87,13 @@ interface PdfToolbarProps {
   onToggleUnderline: () => void
   onSetFontColor: (color: string) => void
   onInsertImage: () => void
+  onReplaceImage?: () => void
   onDeleteSelection?: () => void
   onUndoEdit: () => void
   onRedoEdit: () => void
+  onSaveAs?: () => void
+  onExportPdf?: () => void
+  onExportPng?: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
   onRegisterFocusPageInput?: (focus: (() => void) | null) => void
 }
@@ -277,6 +289,9 @@ export function PdfToolbar({
   canUndoEdit,
   canRedoEdit,
   canDeleteSelection,
+  canReplaceImage,
+  organizerOpen,
+  canExport = true,
   onPrevPage,
   onNextPage,
   onGoToPage,
@@ -289,6 +304,7 @@ export function PdfToolbar({
   onRotateRight,
   onLayoutSingle,
   onLayoutTwo,
+  onToggleOrganizer,
   onToggleEditMode,
   onSetTool,
   onSetFontFamily,
@@ -298,9 +314,13 @@ export function PdfToolbar({
   onToggleUnderline,
   onSetFontColor,
   onInsertImage,
+  onReplaceImage,
   onDeleteSelection,
   onUndoEdit,
   onRedoEdit,
+  onSaveAs,
+  onExportPdf,
+  onExportPng,
   onRegisterFocusPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
@@ -330,6 +350,14 @@ export function PdfToolbar({
     toggle: toggleColorDropdown,
     triggerRef: colorTriggerRef,
   } = useFixedToolbarPopup(236)
+  const {
+    close: closeExportDropdown,
+    open: exportDropdownOpen,
+    popupRef: exportListRef,
+    position: exportPopupPosition,
+    toggle: toggleExportDropdown,
+    triggerRef: exportTriggerRef,
+  } = useFixedToolbarPopup(168)
 
   // 输入框未聚焦时跟随当前页
   useEffect(() => {
@@ -393,6 +421,20 @@ export function PdfToolbar({
         <div className="h-full overflow-x-auto overflow-y-hidden px-2">
           {/* 按钮轨道单独滚动；弹层通过 Portal 脱离此裁剪区域。 */}
           <div className="mx-auto flex h-full w-max items-center gap-0.5">
+          {/* 页面缩略图管理侧边栏 */}
+          {onToggleOrganizer && (
+            <ToolButton
+              name={t('pdfViewer.toolbarOrganizer')}
+              description={t('pdfViewer.toolbarOrganizerDesc')}
+              pressed={organizerOpen}
+              disabled={totalPages <= 0}
+              testId="pdf-toggle-organizer"
+              onClick={onToggleOrganizer}
+            >
+              <PanelLeft className={ICON} />
+            </ToolButton>
+          )}
+
           {/* 编辑模式开关 */}
           <ToolButton
             name={editMode ? t('pdfViewer.toolbarExitEdit') : t('pdfViewer.toolbarEditMode')}
@@ -673,6 +715,18 @@ export function PdfToolbar({
                 )}
               </div>
 
+              {onReplaceImage && (
+                <ToolButton
+                  name={t('pdfViewer.toolbarReplaceImage')}
+                  description={t('pdfViewer.toolbarReplaceImageDesc')}
+                  disabled={!canReplaceImage}
+                  testId="pdf-replace-image"
+                  onClick={onReplaceImage}
+                >
+                  <RefreshCw className={ICON} />
+                </ToolButton>
+              )}
+
               {onDeleteSelection && (
                 <ToolButton
                   name={t('notepad.delete')}
@@ -849,6 +903,98 @@ export function PdfToolbar({
           >
             <Columns2 className={ICON} />
           </ToolButton>
+
+          {(onSaveAs || onExportPdf || onExportPng) && (
+            <>
+              <Divider />
+              {onSaveAs && (
+                <ToolButton
+                  name={t('pdfViewer.toolbarSaveAs')}
+                  description={t('pdfViewer.toolbarSaveAsDesc')}
+                  disabled={!canExport || totalPages <= 0}
+                  testId="pdf-save-as"
+                  onClick={onSaveAs}
+                >
+                  <SaveAll className={ICON} />
+                </ToolButton>
+              )}
+              {(onExportPdf || onExportPng) && (
+                <div className="relative">
+                  <RichTooltip
+                    name={t('pdfViewer.toolbarExport')}
+                    description={t('pdfViewer.toolbarExportDesc')}
+                  >
+                    <button
+                      ref={exportTriggerRef}
+                      type="button"
+                      className={cn(
+                        'flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-foreground/80 outline-none',
+                        'hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] dark:hover:bg-white/[0.08]',
+                        exportDropdownOpen && 'bg-black/[0.09] text-foreground dark:bg-white/[0.12]',
+                        (!canExport || totalPages <= 0) && 'cursor-default opacity-40 hover:bg-transparent dark:hover:bg-transparent',
+                      )}
+                      aria-label={t('pdfViewer.toolbarExport')}
+                      aria-expanded={exportDropdownOpen}
+                      aria-disabled={!canExport || totalPages <= 0 || undefined}
+                      data-testid="pdf-export"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        if (canExport && totalPages > 0) toggleExportDropdown()
+                      }}
+                    >
+                      <Download className={ICON} />
+                    </button>
+                  </RichTooltip>
+                  {exportDropdownOpen && createPortal(
+                    <div
+                      ref={exportListRef}
+                      className="fixed z-[10000] rounded-md border border-black/10 bg-background p-1 shadow-lg dark:border-white/10"
+                      style={{
+                        left: exportPopupPosition?.left ?? -9999,
+                        top: exportPopupPosition?.top ?? -9999,
+                        width: exportPopupPosition?.width ?? 168,
+                        visibility: exportPopupPosition ? 'visible' : 'hidden',
+                      }}
+                      role="listbox"
+                      data-testid="pdf-export-menu"
+                    >
+                      {onExportPdf && (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          data-testid="pdf-export-pdf"
+                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] hover:bg-black/[0.07] dark:hover:bg-white/[0.08]"
+                          onClick={() => {
+                            closeExportDropdown()
+                            onExportPdf()
+                          }}
+                        >
+                          {t('pdfViewer.exportSelectedPdf')}
+                        </button>
+                      )}
+                      {onExportPng && (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          data-testid="pdf-export-png"
+                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] hover:bg-black/[0.07] dark:hover:bg-white/[0.08]"
+                          onClick={() => {
+                            closeExportDropdown()
+                            onExportPng()
+                          }}
+                        >
+                          {t('pdfViewer.exportSelectedPng')}
+                        </button>
+                      )}
+                    </div>,
+                    document.body,
+                  )}
+                </div>
+              )}
+            </>
+          )}
           </div>
         </div>
       </div>

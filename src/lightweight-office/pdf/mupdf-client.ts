@@ -600,6 +600,11 @@ export class MuPdfWorkerClient {
     this.textLayerCache.delete(pageIndex)
   }
 
+  /** 页面旋转、增删、重排或合并后，所有页码的文字层缓存均已失效。 */
+  invalidateAllTextLayers(): void {
+    this.textLayerCache.clear()
+  }
+
   replaceBodyText(
     pageIndex: number,
     redactionRect: PdfTextAnnotationRecord['rect'],
@@ -658,12 +663,72 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'deletePageImage', pageIndex, rect }, [], true)
   }
 
-  undo(): Promise<PdfMutationResult> {
-    return this.request({ type: 'undo' }, [], true)
+  async replacePageImage(
+    pageIndex: number,
+    rect: PdfImageAnnotationRecord['rect'],
+    annotation: PdfImageAnnotationRecord,
+    imageData: ArrayBuffer,
+  ): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      { type: 'replacePageImage', pageIndex, rect, annotation, imageData },
+      [imageData],
+      true,
+    )
+    this.textLayerCache.delete(pageIndex)
+    return result
   }
 
-  redo(): Promise<PdfMutationResult> {
-    return this.request({ type: 'redo' }, [], true)
+  async rotatePages(pageIndices: number[], delta: 90 | 180 | 270): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'rotatePages', pageIndices, delta }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async insertBlankPage(
+    index: number,
+    dimensions?: { width?: number; height?: number },
+  ): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      { type: 'insertBlankPage', index, width: dimensions?.width, height: dimensions?.height },
+      [],
+      true,
+    )
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async deletePages(pageIndices: number[]): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'deletePages', pageIndices }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async reorderPages(order: number[]): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'reorderPages', order }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async mergePdf(data: ArrayBuffer, insertAt?: number): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'mergePdf', data, insertAt }, [data], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  extractPages(pageIndices: number[]): Promise<PdfSaveResult> {
+    return this.request({ type: 'extractPages', pageIndices })
+  }
+
+  async undo(): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async redo(): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'redo' }, [], true)
+    this.textLayerCache.clear()
+    return result
   }
 
   save(): Promise<PdfSaveResult> {

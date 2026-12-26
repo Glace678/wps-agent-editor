@@ -47,6 +47,8 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
     let modifiedAt = 1_788_825_600_000
     let readCount = 0
     let saveCount = 0
+    const saveCalls: Array<{ path: string; size: number; head: number[] }> = []
+    const saveDialogDefaults: string[] = []
     // D2: record every mock response for runtime contract validation.
     const mockResponses: Array<{ command: string; result: unknown }> = []
 
@@ -62,10 +64,27 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       return null
     }
 
-    const handleInvoke = async (command: string, args?: unknown): Promise<unknown> => {
+    const handleInvoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
       if (command === 'plugin:event|listen') return 1
       if (command === 'plugin:event|unlisten') return null
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_select_save_file') {
+        const defaultName = typeof (args as { defaultName?: unknown } | undefined)?.defaultName === 'string'
+          ? (args as { defaultName: string }).defaultName
+          : 'saved.pdf'
+        saveDialogDefaults.push(defaultName)
+        return { path: `/mock/${defaultName}`, grantId: `save-grant-${saveDialogDefaults.length}` }
+      }
+      if (command === 'files_open') {
+        const filePath = typeof (args as { path?: unknown } | undefined)?.path === 'string'
+          ? (args as { path: string }).path
+          : '/mock/editable.pdf'
+        return { path: filePath, grantId: 'opened-grant', recent: [] }
+      }
       if (command === 'files_session_load') {
         return {
           mainDirectory: null,
@@ -83,16 +102,21 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'documents_save_binary') {
         const bytes = binaryBytes(args)
         if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
-        currentPdf = new Uint8Array(bytes.byteLength)
-        currentPdf.set(bytes)
-        modifiedAt += 1_000
-        saveCount += 1
-        const testWindow = window as unknown as {
-          __WAE_PDF_SAVE_COUNT__: number
-          __WAE_SAVED_PDF__: number[]
+        const rawPath = options?.headers?.['x-wae-path'] ?? options?.headers?.['X-WAE-Path'] ?? '/mock/editable.pdf'
+        const targetPath = decodeURIComponent(rawPath)
+        saveCalls.push({ path: targetPath, size: bytes.byteLength, head: Array.from(bytes.slice(0, 8)) })
+        if (targetPath === '/mock/editable.pdf') {
+          currentPdf = new Uint8Array(bytes.byteLength)
+          currentPdf.set(bytes)
+          modifiedAt += 1_000
+          saveCount += 1
+          const testWindow = window as unknown as {
+            __WAE_PDF_SAVE_COUNT__: number
+            __WAE_SAVED_PDF__: number[]
+          }
+          testWindow.__WAE_PDF_SAVE_COUNT__ = saveCount
+          testWindow.__WAE_SAVED_PDF__ = Array.from(currentPdf)
         }
-        testWindow.__WAE_PDF_SAVE_COUNT__ = saveCount
-        testWindow.__WAE_SAVED_PDF__ = Array.from(currentPdf)
         return null
       }
       if (command === 'files_stat') {
@@ -115,8 +139,12 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'documents_set_current_file') return { success: true }
       return { success: true }
     }
-    const invoke = async (command: string, args?: unknown): Promise<unknown> => {
-      const result = await handleInvoke(command, args)
+    const invoke = async (
+      command: string,
+      args?: unknown,
+      options?: { headers?: Record<string, string> },
+    ): Promise<unknown> => {
+      const result = await handleInvoke(command, args, options)
       mockResponses.push({
         command,
         result: result instanceof Uint8Array ? result.slice() : result,
@@ -137,6 +165,8 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       __WAE_PDF_READ_COUNT__: 0,
       __WAE_PDF_SAVE_COUNT__: 0,
       __WAE_SAVED_PDF__: [],
+      __WAE_SAVE_CALLS__: saveCalls,
+      __WAE_SAVE_DIALOG_DEFAULTS__: saveDialogDefaults,
       __WAE_MOCK_RESPONSES__: mockResponses,
     })
   }, fixture)
@@ -1545,4 +1575,308 @@ test('rapid scroll bursts supersede off-screen renders and text layers without p
 
   expect(pageErrors).toEqual([])
   expect(consoleErrors.filter((line) => line.includes('worker-degraded') || line.includes('request-timeout'))).toEqual([])
+})
+
+/** Builds a 1-page PDF containing an embedded 2x2 RGB XObject image so MuPDF extracts it as a page image. */
+function buildImagePdfBase64(): string {
+  const imageStream = '\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00'
+  const content = 'q 120 0 0 80 60 220 cm /Im0 Do Q\nBT /F1 14 Tf 40 340 Td (Image Page Marker) Tj ET\n'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Contents 6 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${imageStream.length} >>\nstream\n${imageStream}\nendstream`,
+    `<< /Length ${content.length} >>\nstream\n${content}endstream`,
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf, 'latin1').toString('base64')
+}
+
+// 1x1 solid blue PNG
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicDTAAAAAElFTkSuQmCC'
+
+test('MuPDF worker persists page rotation, organizes pages, and replaces embedded images with undo/redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildMultiPagePdfBase64(2, 'OrgPage'))
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, twoPageFixture, mergeFixture, imageFixture, pngBase64 }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    const client = new MuPdfWorkerClient(`org-${crypto.randomUUID()}`)
+    try {
+      const opened = await client.open(decode(twoPageFixture))
+      // Add a WAE text annotation on page 0 so we can track it across rotation, insert, reorder, and save/reopen.
+      const annId = crypto.randomUUID()
+      await client.upsertText({
+        id: annId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.15, width: 0.4, height: 0.1 },
+        text: 'Track me across pages',
+        align: 'left',
+        font: {
+          fontId: 'builtin:Helvetica',
+          familyName: 'Helvetica',
+          faceIndex: 0,
+          weight: 400,
+          style: 'normal',
+        },
+        fontSize: 12,
+        underline: false,
+        color: '#111827',
+      })
+
+      // 1. Persistent rotation + save & reopen round-trip
+      const rotated = await client.rotatePages([0], 90)
+      const rotatedPage0 = rotated.pages?.[0]
+      const savedRotated = (await client.save()).data
+      const reopenClient = new MuPdfWorkerClient(`reopen-${crypto.randomUUID()}`)
+      let reopenedPage0: { width: number; height: number } | undefined
+      let reopenedAnnCount = 0
+      try {
+        const reopened = await reopenClient.open(savedRotated.slice(0))
+        reopenedPage0 = reopened.pages[0]
+        reopenedAnnCount = reopened.annotations.filter((a) => a.id === annId).length
+      } finally {
+        reopenClient.dispose()
+      }
+
+      // Undo/redo rotation
+      const afterUndoRotate = await client.undo()
+      const afterRedoRotate = await client.redo()
+
+      // 2. Insert blank page at index 0 -> annotation should shift from pageIndex 0 to 1
+      const inserted = await client.insertBlankPage(0)
+      const annAfterInsert = inserted.annotations.find((a) => a.id === annId)?.pageIndex
+      const afterUndoInsert = await client.undo()
+      const annAfterUndoInsert = afterUndoInsert.annotations.find((a) => a.id === annId)?.pageIndex
+
+      // 3. Reorder pages [1, 0] -> OrgPage 2 becomes page 0, OrgPage 1 (rotated 90deg, with annotation) becomes page 1
+      const reordered = await client.reorderPages([1, 0])
+      const annAfterReorder = reordered.annotations.find((a) => a.id === annId)?.pageIndex
+      const layer0AfterReorder = await client.loadTextLayer(0, 'high')
+      const extractedAfterReorder = await client.extractText()
+
+      // 4. Merge another 1-page PDF at index 1
+      const merged = await client.mergePdf(decode(mergeFixture), 1)
+      const mergedPageCount = merged.pages?.length ?? 0
+      const mergedLayer1 = await client.loadTextLayer(1, 'high')
+
+      // 5. Extract pages [0, 1] and verify standalone PDF
+      const extractedData = (await client.extractPages([0, 1])).data
+      const extractedHeader = new TextDecoder().decode(new Uint8Array(extractedData).slice(0, 5))
+      const extractClient = new MuPdfWorkerClient(`extract-check-${crypto.randomUUID()}`)
+      let extractedPageCount = 0
+      try {
+        const extractedOpened = await extractClient.open(extractedData.slice(0))
+        extractedPageCount = extractedOpened.pages.length
+      } finally {
+        extractClient.dispose()
+      }
+
+      // 6. Delete pages [1, 2] leaving 1 page, then verify deleting the last remaining page fails with guardrail code
+      const afterDelete = await client.deletePages([1, 2])
+      let lastPageErrorCode = ''
+      try {
+        await client.deletePages([0])
+      } catch (err) {
+        lastPageErrorCode = (err as { code?: string })?.code ?? String(err)
+      }
+
+      // 7. In-place image replacement on a PDF with an embedded XObject image
+      const imgClient = new MuPdfWorkerClient(`img-replace-${crypto.randomUUID()}`)
+      let imageCountBefore = 0
+      let imageCountAfter = 0
+      let imageCountAfterUndo = 0
+      let stampCountAfterReplace = 0
+      let stampCountAfterUndo = 0
+      try {
+        await imgClient.open(decode(imageFixture))
+        const layerBefore = await imgClient.loadTextLayer(0, 'high')
+        imageCountBefore = layerBefore.images.length
+        const targetImage = layerBefore.images[0]
+        if (!targetImage) throw new Error('Expected embedded image on fixture page')
+        const imageRect = {
+          x: targetImage.x,
+          y: targetImage.y,
+          width: targetImage.width,
+          height: targetImage.height,
+        }
+        const pngBuffer = decode(pngBase64)
+        const replacementAnnotation = {
+          id: crypto.randomUUID(),
+          type: 'image' as const,
+          pageIndex: 0,
+          rect: imageRect,
+          mimeType: 'image/png' as const,
+          naturalWidth: 1,
+          naturalHeight: 1,
+        }
+        const replaced = await imgClient.replacePageImage(0, imageRect, replacementAnnotation, pngBuffer)
+        stampCountAfterReplace = replaced.annotations.filter((a) => a.type === 'image').length
+        const layerAfter = await imgClient.loadTextLayer(0, 'high')
+        imageCountAfter = layerAfter.images.length
+        const undone = await imgClient.undo()
+        stampCountAfterUndo = undone.annotations.filter((a) => a.type === 'image').length
+        const layerAfterUndo = await imgClient.loadTextLayer(0, 'high')
+        imageCountAfterUndo = layerAfterUndo.images.length
+      } finally {
+        imgClient.dispose()
+      }
+
+      return {
+        initialPageCount: opened.pages.length,
+        rotatedPage0,
+        reopenedPage0,
+        reopenedAnnCount,
+        undoRotatePage0: afterUndoRotate.pages?.[0],
+        redoRotatePage0: afterRedoRotate.pages?.[0],
+        insertedPageCount: inserted.pages?.length,
+        annAfterInsert,
+        annAfterUndoInsert,
+        annAfterReorder,
+        page0TextAfterReorder: layer0AfterReorder.lines.map((l) => l.text).join(' '),
+        extractedAfterReorder,
+        mergedPageCount,
+        mergedPage1Text: mergedLayer1.lines.map((l) => l.text).join(' '),
+        extractedHeader,
+        extractedPageCount,
+        pageCountAfterDelete: afterDelete.pages?.length,
+        lastPageErrorCode,
+        imageCountBefore,
+        imageCountAfter,
+        imageCountAfterUndo,
+        stampCountAfterReplace,
+        stampCountAfterUndo,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    twoPageFixture: buildMultiPagePdfBase64(2, 'OrgPage'),
+    mergeFixture: buildTextPdfBase64('Merged Extra Page'),
+    imageFixture: buildImagePdfBase64(),
+    pngBase64: TINY_PNG_BASE64,
+  })
+
+  expect(result.initialPageCount).toBe(2)
+  expect(result.rotatedPage0).toMatchObject({ width: 400, height: 300 })
+  expect(result.reopenedPage0).toMatchObject({ width: 400, height: 300 })
+  expect(result.reopenedAnnCount).toBe(1)
+  expect(result.undoRotatePage0).toMatchObject({ width: 300, height: 400 })
+  expect(result.redoRotatePage0).toMatchObject({ width: 400, height: 300 })
+  expect(result.insertedPageCount).toBe(3)
+  expect(result.annAfterInsert).toBe(1)
+  expect(result.annAfterUndoInsert).toBe(0)
+  expect(result.annAfterReorder).toBe(1)
+  expect(result.page0TextAfterReorder).toContain('OrgPage 2')
+  expect(result.extractedAfterReorder).toContain('OrgPage 1')
+  expect(result.extractedAfterReorder.indexOf('OrgPage 2')).toBeLessThan(result.extractedAfterReorder.indexOf('OrgPage 1'))
+  expect(result.mergedPageCount).toBe(3)
+  expect(result.mergedPage1Text).toContain('Merged Extra Page')
+  expect(result.extractedHeader).toBe('%PDF-')
+  expect(result.extractedPageCount).toBe(2)
+  expect(result.pageCountAfterDelete).toBe(1)
+  expect(result.lastPageErrorCode).toBe('cannot-delete-last-page')
+  expect(result.imageCountBefore).toBe(1)
+  expect(result.stampCountAfterReplace).toBe(1)
+  expect(result.imageCountAfter).toBe(0)
+  expect(result.stampCountAfterUndo).toBe(0)
+  expect(result.imageCountAfterUndo).toBe(1)
+  expect(pageErrors).toEqual([])
+})
+
+test('PDF viewer page organizer, persistent rotation, Save As, and Export workflows', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await installPdfDesktopMock(page, buildMultiPagePdfBase64(2, 'ViewerPage'))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 30_000 })
+
+  // 1. Open collapsible page organizer sidebar and verify thumbnails render
+  await page.getByTestId('pdf-toggle-organizer').click()
+  await expect(page.getByTestId('pdf-page-organizer')).toBeVisible()
+  await expect(page.getByTestId('pdf-organizer-page-1').locator('img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-organizer-page-2').locator('img')).toBeVisible({ timeout: 20_000 })
+
+  // 2. Save As on a clean (non-dirty) PDF must bypass !dirtyRef.current and write a valid PDF
+  await page.getByTestId('pdf-save-as').click()
+  await expect.poll(async () => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
+  ))).toBe(1)
+
+  // 3. Export PDF via toolbar dropdown
+  await page.getByTestId('pdf-export').click()
+  await page.getByTestId('pdf-export-pdf').click()
+  await expect.poll(async () => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
+  ))).toBe(2)
+
+  // 4. Export current page as PNG via toolbar dropdown -> produces raw PNG (\x89PNG)
+  await page.getByTestId('pdf-export').click()
+  await page.getByTestId('pdf-export-png').click()
+  await expect.poll(async () => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
+  ))).toBe(3)
+
+  // 5. Multi-select both pages in organizer and export as PNG -> produces ZIP archive (PK\x03\x04)
+  await page.getByTestId('pdf-organizer-page-1').click()
+  await page.getByTestId('pdf-organizer-page-2').click({ modifiers: ['Control'] })
+  await page.getByTestId('pdf-organizer-export-png').click()
+  await expect.poll(async () => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
+  ))).toBe(4)
+
+  const exportCalls = await page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__
+  ))
+  expect(exportCalls[0]?.head.slice(0, 5)).toEqual([0x25, 0x50, 0x44, 0x46, 0x2d]) // %PDF-
+  expect(exportCalls[1]?.head.slice(0, 5)).toEqual([0x25, 0x50, 0x44, 0x46, 0x2d]) // %PDF-
+  expect(exportCalls[2]?.head.slice(0, 4)).toEqual([0x89, 0x50, 0x4e, 0x47]) // PNG \x89PNG
+  expect(exportCalls[3]?.head.slice(0, 4)).toEqual([0x50, 0x4b, 0x03, 0x04]) // ZIP PK\x03\x04
+
+  // 6. Organizer mutations: select page 1, insert blank page, rotate selected page, capture verification screenshot, then delete & save
+  await page.getByTestId('pdf-organizer-page-1').click()
+  await page.getByTestId('pdf-organizer-insert-blank').click()
+  await expect(page.getByTestId('pdf-organizer-page-3')).toBeVisible({ timeout: 15_000 })
+  await page.getByTestId('pdf-organizer-rotate').click()
+  await expect(page.locator('[data-page-num="1"] img')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-1').locator('img')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-2').locator('img')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-3').locator('img')).toBeVisible({ timeout: 15_000 })
+  // Wait briefly for the rotated render to settle cleanly before capturing the screenshot
+  await page.waitForTimeout(300)
+
+  // Capture screenshot for PR visual verification
+  await page.screenshot({ path: '/tmp/pdf-organizer-toolbar.png' })
+
+  await page.getByTestId('pdf-organizer-delete').click()
+  await expect(page.getByTestId('pdf-organizer-page-3')).not.toBeVisible({ timeout: 15_000 })
+
+  // Ctrl+S persists dirty document changes back via binary save channel
+  await page.keyboard.press('Control+s')
+  await expect.poll(async () => page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
+  ))).toBe(5)
+
+  expect(pageErrors).toEqual([])
 })

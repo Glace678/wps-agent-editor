@@ -30,7 +30,7 @@ export const PDF_BASE_FONTS = [
 
 export const PDF_BASE_FONT = PDF_BASE_FONTS[0]!
 
-export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded'
+export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'cannotDeleteLastPage' | 'exportCancelled'
 type PdfLanguage = 'en' | 'zh' | 'de' | 'es' | 'fr' | 'ja' | 'pt' | 'ru' | 'ar'
 
 export const PDF_MESSAGES = {
@@ -47,6 +47,8 @@ export const PDF_MESSAGES = {
     saveCancelled: 'Save As was cancelled.',
     workerEditsKept: 'The PDF worker is not responding. Your open edits have not been discarded; keep this tab open and try saving again once it responds.',
     workerDegraded: 'The PDF worker stopped responding. Please close and reopen the document.',
+    cannotDeleteLastPage: 'Cannot delete the last remaining page of a PDF document.',
+    exportCancelled: 'Export was cancelled.',
   },
   zh: {
     encryptedPrompt: '此 PDF 已加密。请输入密码以继续。',
@@ -61,6 +63,8 @@ export const PDF_MESSAGES = {
     saveCancelled: '已取消另存为。',
     workerEditsKept: 'PDF 工作进程暂未响应。当前修改尚未丢弃，请保留此标签页，等待恢复后再次保存。',
     workerDegraded: 'PDF 工作进程已停止响应，请关闭后重新打开该文档。',
+    cannotDeleteLastPage: '无法删除 PDF 文档中仅剩的最后一页。',
+    exportCancelled: '已取消导出。',
   },
   de: {
     encryptedPrompt: "Diese PDF ist verschlüsselt. Geben Sie das Passwort ein.",
@@ -75,6 +79,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "„Speichern unter“ wurde abgebrochen.",
     workerEditsKept: "Die PDF-Verarbeitung antwortet nicht. Ihre offenen Änderungen bleiben erhalten. Lassen Sie den Tab offen und versuchen Sie erneut zu speichern, sobald die Verarbeitung fortgesetzt wird.",
     workerDegraded: "Die PDF-Verarbeitung antwortet nicht. Schließen und öffnen Sie das Dokument erneut.",
+    cannotDeleteLastPage: "Die letzte verbleibende Seite einer PDF-Datei kann nicht gelöscht werden.",
+    exportCancelled: "Der Export wurde abgebrochen.",
   },
   fr: {
     encryptedPrompt: "Ce PDF est chiffré. Saisissez son mot de passe.",
@@ -89,6 +95,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "L’enregistrement sous un autre nom a été annulé.",
     workerEditsKept: "Le moteur PDF ne répond plus. Vos modifications sont conservées. Gardez cet onglet ouvert et réessayez d’enregistrer dès que le moteur répond.",
     workerDegraded: "Le moteur PDF ne répond plus. Fermez puis rouvrez le document.",
+    cannotDeleteLastPage: "Impossible de supprimer la dernière page restante d’un document PDF.",
+    exportCancelled: "L’exportation a été annulée.",
   },
   es: {
     encryptedPrompt: "Este PDF está cifrado. Introduce su contraseña.",
@@ -103,6 +111,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "Se canceló Guardar como.",
     workerEditsKept: "El motor PDF no responde. Se conservan tus cambios. Mantén abierta esta pestaña e intenta guardarlos cuando vuelva a responder.",
     workerDegraded: "El motor PDF no responde. Cierra el documento y vuelve a abrirlo.",
+    cannotDeleteLastPage: "No se puede eliminar la última página restante de un documento PDF.",
+    exportCancelled: "Se canceló la exportación.",
   },
   pt: {
     encryptedPrompt: "Este PDF está criptografado. Digite a senha.",
@@ -117,6 +127,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "A operação Salvar como foi cancelada.",
     workerEditsKept: "O mecanismo de PDF não está respondendo. Suas alterações foram preservadas. Mantenha esta aba aberta e tente salvar quando ele voltar a responder.",
     workerDegraded: "O mecanismo de PDF não está respondendo. Feche e abra o documento novamente.",
+    cannotDeleteLastPage: "Não é possível excluir a última página restante de um documento PDF.",
+    exportCancelled: "A exportação foi cancelada.",
   },
   ja: {
     encryptedPrompt: "この PDF は暗号化されています。パスワードを入力してください。",
@@ -131,6 +143,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "名前を付けて保存をキャンセルしました。",
     workerEditsKept: "PDF の処理が応答していません。編集中の内容は破棄されていません。このタブを開いたまま、応答が戻ったらもう一度保存してください。",
     workerDegraded: "PDF の処理が応答していません。文書を閉じて開き直してください。",
+    cannotDeleteLastPage: "PDF 文書の最後の 1 ページは削除できません。",
+    exportCancelled: "エクスポートをキャンセルしました。",
   },
   ru: {
     encryptedPrompt: "Этот PDF зашифрован. Введите пароль.",
@@ -145,6 +159,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "Сохранение под другим именем отменено.",
     workerEditsKept: "Модуль PDF не отвечает. Ваши правки не потеряны. Оставьте вкладку открытой и попробуйте сохранить документ, когда модуль снова ответит.",
     workerDegraded: "Модуль PDF не отвечает. Закройте документ и откройте его снова.",
+    cannotDeleteLastPage: "Нельзя удалить последнюю оставшуюся страницу PDF-документа.",
+    exportCancelled: "Экспорт отменён.",
   },
   ar: {
     encryptedPrompt: "ملف PDF هذا مشفّر. أدخل كلمة المرور للمتابعة.",
@@ -159,6 +175,8 @@ export const PDF_MESSAGES = {
     saveCancelled: "أُلغيت عملية الحفظ باسم.",
     workerEditsKept: "لا يستجيب محرّك PDF. لم تُفقد تعديلاتك. اترك علامة التبويب مفتوحة وحاول الحفظ مجددًا عندما يستجيب المحرّك.",
     workerDegraded: "لا يستجيب محرّك PDF. أغلق المستند ثم افتحه من جديد.",
+    cannotDeleteLastPage: "لا يمكن حذف آخر صفحة متبقية في مستند PDF.",
+    exportCancelled: "أُلغيت عملية التصدير.",
   },
 } as const satisfies Record<PdfLanguage, Record<PdfMessageKey, string>>
 
