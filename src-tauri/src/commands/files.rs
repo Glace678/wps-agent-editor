@@ -509,6 +509,99 @@ pub async fn files_stat(
     .await
 }
 
+struct RenamedFileGrant {
+    old_path: std::path::PathBuf,
+    new_path: std::path::PathBuf,
+    granted: GrantedPath,
+}
+
+fn rename_file_with_grant(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    files: &FileServices,
+) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
+    let old_path = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    let (result, new_path) = operations::rename_file(&old_path, new_name)?;
+    let Some(new_path) = new_path else {
+        return Ok((result, None));
+    };
+
+    let granted =
+        files
+            .access
+            .grant_existing(owner, &new_path, true, GrantSource::CurrentDocument)?;
+    if path_key(&old_path) != path_key(&new_path) {
+        files.access.revoke_owner_path(owner, &old_path);
+    }
+    Ok((
+        result,
+        Some(RenamedFileGrant {
+            old_path,
+            new_path,
+            granted,
+        }),
+    ))
+}
+
+async fn finalize_rename_result<F, Fut>(
+    files: &FileServices,
+    mut result: FileOperationResult,
+    renamed: Option<RenamedFileGrant>,
+    grant_recent_entries: F,
+) -> FileOperationResult
+where
+    F: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    let Some(RenamedFileGrant {
+        old_path,
+        new_path,
+        granted,
+    }) = renamed
+    else {
+        return result;
+    };
+
+    result.path = Some(granted.path);
+    result.grant_id = Some(granted.grant_id);
+
+    let recent = match files.recent.rename(&old_path, &new_path).await {
+        Ok(entries) => Some(entries),
+        Err(error) => {
+            log::warn!(
+                "Failed to update recent files after renaming {} to {}: {error}",
+                old_path.display(),
+                new_path.display()
+            );
+            None
+        }
+    };
+    if let Err(error) = files.history.move_history(&old_path, &new_path).await {
+        log::warn!(
+            "Failed to move file history after renaming {} to {}: {error}",
+            old_path.display(),
+            new_path.display()
+        );
+    }
+    if let Some(entries) = recent {
+        match grant_recent_entries(entries).await {
+            Ok(granted_recent) => result.recent = Some(granted_recent),
+            Err(error) => {
+                log::warn!(
+                    "Failed to grant recent files after renaming {} to {}: {error}",
+                    old_path.display(),
+                    new_path.display()
+                );
+            }
+        }
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn files_rename(
     path: String,
@@ -519,44 +612,75 @@ pub async fn files_rename(
 ) -> AppResult<FileOperationResult> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
-    let (mut result, renamed) = run_blocking_file_task("File rename task", move || {
+    let (result, renamed) = run_blocking_file_task("File rename task", move || {
         let state = app.state::<AppState>();
-        let old_path = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let (result, new_path) = operations::rename_file(&old_path, &new_name)?;
-        let Some(new_path) = new_path else {
-            return Ok((result, None));
-        };
-
-        let granted = state.files.access.grant_existing(
-            &owner,
-            &new_path,
-            true,
-            GrantSource::CurrentDocument,
-        )?;
-        if path_key(&old_path) != path_key(&new_path) {
-            state.files.access.revoke_owner_path(&owner, &old_path);
-        }
-        Ok((result, Some((old_path, new_path, granted))))
+        rename_file_with_grant(&owner, &path, &grant_id, &new_name, &state.files)
     })
     .await?;
 
-    let Some((old_path, new_path, granted)) = renamed else {
-        return Ok(result);
-    };
+    Ok(
+        finalize_rename_result(&state.files, result, renamed, |entries| {
+            grant_recent_async(&window, entries)
+        })
+        .await,
+    )
+}
 
-    let recent = state.files.recent.rename(&old_path, &new_path).await?;
-    state
-        .files
-        .history
-        .move_history(&old_path, &new_path)
-        .await?;
-    result.path = Some(granted.path);
-    result.grant_id = Some(granted.grant_id);
-    result.recent = Some(grant_recent_async(&window, recent).await?);
-    Ok(result)
+fn delete_file_with_resolve(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<(std::path::PathBuf, FileOperationResult)> {
+    let file = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    let result = operations::trash_file(&file)?;
+    Ok((file, result))
+}
+
+async fn finalize_delete_result<F, Fut>(
+    owner: &str,
+    files: &FileServices,
+    file: &Path,
+    mut result: FileOperationResult,
+    grant_recent_entries: F,
+) -> FileOperationResult
+where
+    F: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    if result.success {
+        files.access.revoke_owner_path(owner, file);
+        let recent = match files.recent.remove(file).await {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                log::warn!(
+                    "Failed to update recent files after deleting {}: {error}",
+                    file.display()
+                );
+                None
+            }
+        };
+        if let Err(error) = files.history.delete_history(file).await {
+            log::warn!(
+                "Failed to delete file history after deleting {}: {error}",
+                file.display()
+            );
+        }
+        if let Some(entries) = recent {
+            match grant_recent_entries(entries).await {
+                Ok(granted_recent) => result.recent = Some(granted_recent),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to grant recent files after deleting {}: {error}",
+                        file.display()
+                    );
+                }
+            }
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -568,24 +692,18 @@ pub async fn files_delete(
 ) -> AppResult<FileOperationResult> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
-    let (file, mut result) = run_blocking_file_task("File delete task", move || {
+    let (file, result) = run_blocking_file_task("File delete task", move || {
         let state = app.state::<AppState>();
-        let file = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let result = operations::trash_file(&file)?;
-        Ok((file, result))
+        delete_file_with_resolve(&owner, &path, &grant_id, &state.files)
     })
     .await?;
 
-    if result.success {
-        let recent = state.files.recent.remove(&file).await?;
-        state.files.history.delete_history(&file).await?;
-        state.files.access.revoke_owner_path(window.label(), &file);
-        result.recent = Some(grant_recent_async(&window, recent).await?);
-    }
-    Ok(result)
+    Ok(
+        finalize_delete_result(window.label(), &state.files, &file, result, |entries| {
+            grant_recent_async(&window, entries)
+        })
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -1238,5 +1356,288 @@ mod tests {
         let entries = list_result.unwrap().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "notes.txt");
+    }
+
+    #[cfg(unix)]
+    struct RestoreDirMode {
+        paths: Vec<std::path::PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in self.paths.iter().rev() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_returns_new_grant_when_metadata_writes_fail() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let original = workspace.join("draft.txt");
+        std::fs::write(&original, "hello").unwrap();
+
+        let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
+        let old_grant = services
+            .access
+            .grant_existing("main", &original, true, GrantSource::CurrentDocument)
+            .unwrap();
+        services.recent.add(&original, true).await.unwrap();
+        assert!(services.history.snapshot(&original, true).await.unwrap());
+
+        #[cfg(unix)]
+        let _restore_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let history_root = data.join("file-history");
+            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreDirMode {
+                paths: vec![history_root, data.clone()],
+            }
+        };
+        #[cfg(not(unix))]
+        {
+            std::fs::write(
+                data.join("recent-files.json"),
+                br#"{"version":999,"entries":[]}"#,
+            )
+            .unwrap();
+        }
+
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &old_grant.path,
+            &old_grant.grant_id,
+            "renamed.txt",
+            &services,
+        )
+        .unwrap();
+        let final_result = finalize_rename_result(&services, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+
+        assert!(final_result.success);
+        let new_path = final_result.path.as_deref().unwrap();
+        let new_grant_id = final_result.grant_id.as_deref().unwrap();
+        assert_eq!(
+            Path::new(new_path).file_name().and_then(|n| n.to_str()),
+            Some("renamed.txt")
+        );
+        assert!(Path::new(new_path).is_file());
+        assert!(!original.exists());
+        assert!(
+            final_result.recent.is_none(),
+            "recent list must be omitted when recent.rename fails"
+        );
+
+        // New grant must resolve for write; old grant must be revoked.
+        assert!(services
+            .access
+            .resolve("main", new_path, new_grant_id, true, Some(false))
+            .is_ok());
+        assert_eq!(
+            services
+                .access
+                .resolve(
+                    "main",
+                    &old_grant.path,
+                    &old_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_returns_new_grant_when_grant_recent_fails_and_updates_metadata_when_writable() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let original = workspace.join("alpha.txt");
+        std::fs::write(&original, "content").unwrap();
+
+        let services = FileServices::new(data, workspace.clone()).unwrap();
+        let old_grant = services
+            .access
+            .grant_existing("main", &original, true, GrantSource::CurrentDocument)
+            .unwrap();
+        services.recent.add(&original, true).await.unwrap();
+        assert!(services.history.snapshot(&original, true).await.unwrap());
+
+        // First rename: metadata succeeds, but grant_recent_async fails.
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &old_grant.path,
+            &old_grant.grant_id,
+            "beta.txt",
+            &services,
+        )
+        .unwrap();
+        let first_result = finalize_rename_result(&services, result, renamed, |_| async {
+            Err(AppError::internal("simulated recent grant task failure"))
+        })
+        .await;
+        assert!(first_result.success);
+        let beta_path = first_result.path.clone().unwrap();
+        let beta_grant_id = first_result.grant_id.clone().unwrap();
+        assert!(first_result.recent.is_none());
+        assert_eq!(
+            services
+                .history
+                .list(Path::new(&beta_path))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Second rename: normal writable path returns updated recent list.
+        let (result, renamed) =
+            rename_file_with_grant("main", &beta_path, &beta_grant_id, "gamma.txt", &services)
+                .unwrap();
+        let second_result = finalize_rename_result(&services, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert!(second_result.success);
+        let gamma_path = second_result.path.as_deref().unwrap();
+        let gamma_grant_id = second_result.grant_id.as_deref().unwrap();
+        let recent = second_result.recent.as_ref().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].name, "gamma.txt");
+        assert!(services
+            .access
+            .resolve("main", gamma_path, gamma_grant_id, true, Some(false))
+            .is_ok());
+
+        // Same-key rename must keep the existing grant active.
+        let (result, renamed) =
+            rename_file_with_grant("main", gamma_path, gamma_grant_id, "gamma.txt", &services)
+                .unwrap();
+        let same_key_result = finalize_rename_result(&services, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert!(same_key_result.success);
+        assert!(services
+            .access
+            .resolve("main", gamma_path, gamma_grant_id, true, Some(false))
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_revokes_grant_and_succeeds_when_metadata_writes_fail() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("obsolete.txt");
+        std::fs::write(&target, "to be deleted").unwrap();
+
+        let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        services.recent.add(&target, true).await.unwrap();
+        assert!(services.history.snapshot(&target, true).await.unwrap());
+
+        #[cfg(unix)]
+        let _restore_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            let history_root = data.join("file-history");
+            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+            RestoreDirMode {
+                paths: vec![history_root, data.clone()],
+            }
+        };
+        #[cfg(not(unix))]
+        {
+            std::fs::write(
+                data.join("recent-files.json"),
+                br#"{"version":999,"entries":[]}"#,
+            )
+            .unwrap();
+        }
+
+        let (file, result) =
+            delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services).unwrap();
+        let final_result =
+            finalize_delete_result("main", &services, &file, result, |entries| async {
+                Ok(grant_recent("main", &services, entries))
+            })
+            .await;
+
+        assert!(final_result.success);
+        assert!(!target.exists());
+        assert!(
+            final_result.recent.is_none(),
+            "recent list must be omitted when recent.remove fails"
+        );
+        assert_eq!(
+            services
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_updates_recent_and_revokes_grant_when_metadata_is_writable() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let kept = workspace.join("kept.txt");
+        let removed = workspace.join("removed.txt");
+        std::fs::write(&kept, "keep").unwrap();
+        std::fs::write(&removed, "remove").unwrap();
+
+        let services = FileServices::new(data, workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &removed, true, GrantSource::CurrentDocument)
+            .unwrap();
+        services.recent.add(&kept, true).await.unwrap();
+        services.recent.add(&removed, true).await.unwrap();
+        assert!(services.history.snapshot(&removed, true).await.unwrap());
+
+        let (file, result) =
+            delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services).unwrap();
+        let final_result =
+            finalize_delete_result("main", &services, &file, result, |entries| async {
+                Ok(grant_recent("main", &services, entries))
+            })
+            .await;
+
+        assert!(final_result.success);
+        assert!(!removed.exists());
+        let recent = final_result.recent.as_ref().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].name, "kept.txt");
+        assert!(services.history.list(&file).await.unwrap().is_empty());
+        assert_eq!(
+            services
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
     }
 }
