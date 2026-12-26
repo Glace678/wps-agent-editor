@@ -23,10 +23,21 @@ interface MockConversationRecord {
 
 interface MockScenarioOptions {
   conversations?: MockConversationRecord[]
+  /** Extra agents appended after the default writer agent. */
+  extraAgents?: Array<{
+    id: string
+    name: string
+    role?: string
+    color?: string
+  }>
   /** When true, `agents_conversations_get` holds specified ids on a manual gate. */
   gatedGetIds?: string[]
+  /** When true, `agents_conversations_delete` holds until released via `releaseDeleteGate()`. */
+  gateDelete?: boolean
   /** When true, `agents_chat` holds until released via `__WAE_CHAT_GATE__.resolve(...)`. */
   gateChat?: boolean
+  /** When true, `agents_cancel` holds until released via `releaseCancelGate()`. */
+  gateCancel?: boolean
   /** Streamed chunks emitted immediately when `agents_chat` starts. */
   streamChunks?: string[]
   /** Return value for `agents_cancel`. */
@@ -59,6 +70,8 @@ async function installAgentSidebarMock(
 
     const getGates = new Map<string, () => void>()
     const gatedGetSet = new Set(opts.gatedGetIds ?? [])
+    let deleteGateResolver: (() => void) | null = null
+    let cancelGateResolver: (() => void) | null = null
 
     let chatResolver: ((value: unknown) => void) | null = null
     let chatRejecter: ((error: unknown) => void) | null = null
@@ -81,6 +94,18 @@ async function installAgentSidebarMock(
         enabled: true,
         description: null,
       },
+      ...(opts.extraAgents ?? []).map((agent) => ({
+        id: agent.id,
+        name: agent.name,
+        role: agent.role ?? 'Assistant',
+        systemPrompt: '',
+        providerId: 'ollama',
+        model: 'test-model',
+        reasoning: null,
+        color: agent.color ?? '#16a34a',
+        enabled: true,
+        description: null,
+      })),
     ]
 
     Object.assign(window, {
@@ -169,6 +194,14 @@ async function installAgentSidebarMock(
             case 'agents_conversations_delete': {
               const id = String(args?.id ?? '')
               deleteCalls.push(id)
+              if (opts.gateDelete) {
+                await new Promise<void>((resolve) => {
+                  deleteGateResolver = resolve
+                })
+              }
+              if (!store.has(id)) {
+                throw new Error(`Conversation ${id} not found`)
+              }
               store.delete(id)
               return true
             }
@@ -258,6 +291,11 @@ async function installAgentSidebarMock(
             case 'agents_cancel': {
               const runId = String(args?.runId ?? '')
               cancelCalls.push(runId)
+              if (opts.gateCancel) {
+                await new Promise<void>((resolve) => {
+                  cancelGateResolver = resolve
+                })
+              }
               return opts.cancelResponse ?? { success: true }
             }
             default:
@@ -275,6 +313,26 @@ async function installAgentSidebarMock(
           const resolve = getGates.get(id)
           if (resolve) {
             getGates.delete(id)
+            resolve()
+            return true
+          }
+          return false
+        },
+        isDeletePending: () => deleteGateResolver !== null,
+        releaseDeleteGate: () => {
+          const resolve = deleteGateResolver
+          deleteGateResolver = null
+          if (resolve) {
+            resolve()
+            return true
+          }
+          return false
+        },
+        isCancelPending: () => cancelGateResolver !== null,
+        releaseCancelGate: () => {
+          const resolve = cancelGateResolver
+          cancelGateResolver = null
+          if (resolve) {
             resolve()
             return true
           }
@@ -506,4 +564,203 @@ test('overlapping handleLoadConversation ignores stale out-of-order response', a
   await page.waitForTimeout(200)
   await expect(page.getByText('Fresh fast reply')).toBeVisible()
   await expect(page.getByText('Stale slow reply')).toHaveCount(0)
+})
+
+test('rapid double-click on history delete deduplicates IPC and clears messages cleanly', async ({ page }) => {
+  await installAgentSidebarMock(page, {
+    conversations: [
+      makeConversation('conv-double-delete', 'Double Delete Target', 'Message to delete once', Date.now()),
+    ],
+    gateDelete: true,
+  })
+
+  await selectWriterAgent(page)
+
+  await page.getByTestId('agent-history-toggle').click()
+  await page.getByTestId('agent-history-conversation').first().click()
+  await expect(page.getByText('Message to delete once')).toBeVisible()
+
+  await page.getByTestId('agent-history-toggle').click()
+  const clearBtn = page.getByTestId('agent-history-clear')
+  await expect(clearBtn).toBeEnabled()
+
+  // First click arms confirm state.
+  await clearBtn.click()
+  // Dispatch two overlapping clicks in the same frame to simulate rapid double-click on confirm.
+  await clearBtn.evaluate((el) => {
+    const button = el as HTMLButtonElement
+    button.click()
+    button.click()
+  })
+
+  await expect.poll(async () => page.evaluate(() => (window as unknown as {
+    __WAE_TEST_STATE__: { isDeletePending: () => boolean }
+  }).__WAE_TEST_STATE__.isDeletePending())).toBe(true)
+
+  // Controls must be disabled while delete is in flight, and only one delete IPC may be sent.
+  await expect(clearBtn).toBeDisabled()
+  await expect(page.getByTestId('agent-history-new')).toBeDisabled()
+  await expect(page.getByTestId('agent-history-conversation').first()).toBeDisabled()
+  const callsWhilePending = await page.evaluate(() => (window as unknown as {
+    __WAE_TEST_STATE__: { getDeleteCalls: () => string[] }
+  }).__WAE_TEST_STATE__.getDeleteCalls())
+  expect(callsWhilePending).toEqual(['conv-double-delete'])
+
+  // Release the delete gate and verify clean completion with no error message.
+  await page.evaluate(() => {
+    (window as unknown as {
+      __WAE_TEST_STATE__: { releaseDeleteGate: () => boolean }
+    }).__WAE_TEST_STATE__.releaseDeleteGate()
+  })
+
+  await expect(page.getByTestId('agent-history-conversation')).toHaveCount(0)
+  await page.getByTestId('agent-history-close').click()
+  await expect(page.getByText('Message to delete once')).toHaveCount(0)
+})
+
+test('history mutating actions are disabled during active runs while search and close stay usable', async ({ page }) => {
+  const now = Date.now()
+  await installAgentSidebarMock(page, {
+    conversations: [
+      makeConversation('conv-alpha', 'Alpha Discussion', 'Alpha reply', now - 1000),
+      makeConversation('conv-beta', 'Beta Discussion', 'Beta reply', now),
+    ],
+    gateChat: true,
+  })
+
+  await selectWriterAgent(page)
+  await page.getByTestId('agent-history-toggle').click()
+  await page.getByRole('button', { name: /Alpha Discussion/ }).click()
+  await expect(page.getByText('Alpha reply')).toBeVisible()
+
+  // Start an active run.
+  await page.getByTestId('agent-message-input').fill('Follow up while running')
+  await page.getByTestId('agent-send').click()
+  await expect(page.getByTestId('agent-stop')).toBeVisible()
+
+  // Open history drawer during the active run.
+  await page.getByTestId('agent-history-toggle').click()
+  await expect(page.getByTestId('agent-history-new')).toBeDisabled()
+  await expect(page.getByTestId('agent-history-clear')).toBeDisabled()
+  const convButtons = page.getByTestId('agent-history-conversation')
+  await expect(convButtons).toHaveCount(2)
+  await expect(convButtons.nth(0)).toBeDisabled()
+  await expect(convButtons.nth(1)).toBeDisabled()
+
+  // Search and close must remain usable during active runs.
+  const searchInput = page.getByTestId('agent-history-search')
+  await expect(searchInput).toBeEnabled()
+  await searchInput.fill('Beta')
+  await expect(convButtons).toHaveCount(1)
+  await expect(convButtons.first()).toContainText('Beta Discussion')
+
+  await page.getByTestId('agent-history-close').click()
+  await expect(page.getByTestId('agent-history-search')).toHaveCount(0)
+
+  // Resolve the run and verify history actions are re-enabled.
+  await page.evaluate(() => {
+    (window as unknown as {
+      __WAE_TEST_STATE__: { resolveChat: (v: unknown) => void }
+    }).__WAE_TEST_STATE__.resolveChat({
+      agentId: 'writer',
+      agentName: 'Writer',
+      providerId: 'ollama',
+      model: 'test-model',
+      response: 'Done after history check',
+      toolCalls: [],
+      cacheUsage: null,
+    })
+  })
+  await expect(page.getByText('Done after history check')).toBeVisible()
+
+  await page.getByTestId('agent-history-toggle').click()
+  await expect(page.getByTestId('agent-history-new')).toBeEnabled()
+  await expect(page.getByTestId('agent-history-clear')).toBeEnabled()
+  await expect(page.getByTestId('agent-history-conversation').first()).toBeEnabled()
+})
+
+test('agent switching is locked during active runs and re-enabled once idle', async ({ page }) => {
+  await installAgentSidebarMock(page, {
+    extraAgents: [
+      { id: 'reviewer', name: 'Reviewer', role: 'Editor', color: '#16a34a' },
+    ],
+    gateChat: true,
+  })
+
+  await selectWriterAgent(page)
+  const trigger = page.getByTestId('agent-selector-trigger')
+  await expect(trigger).toBeEnabled()
+
+  // Start an active run on Writer.
+  await page.getByTestId('agent-message-input').fill('Run on writer')
+  await page.getByTestId('agent-send').click()
+  await expect(page.getByTestId('agent-stop')).toBeVisible()
+
+  // Agent switcher trigger must be disabled and dropdown must not open.
+  await expect(trigger).toBeDisabled()
+  await expect(page.getByTestId('agent-selector-list')).toHaveCount(0)
+  await expect(trigger).toContainText('Writer')
+
+  // Resolve the run and confirm switching to Reviewer works again.
+  await page.evaluate(() => {
+    (window as unknown as {
+      __WAE_TEST_STATE__: { resolveChat: (v: unknown) => void }
+    }).__WAE_TEST_STATE__.resolveChat({
+      agentId: 'writer',
+      agentName: 'Writer',
+      providerId: 'ollama',
+      model: 'test-model',
+      response: 'Writer finished',
+      toolCalls: [],
+      cacheUsage: null,
+    })
+  })
+  await expect(page.getByText('Writer finished')).toBeVisible()
+  await expect(trigger).toBeEnabled()
+
+  await trigger.click()
+  await page.getByTestId('agent-option-reviewer').click()
+  await expect(trigger).toContainText('Reviewer')
+})
+
+test('stop button is disabled while isStopping cancellation is in flight', async ({ page }) => {
+  await installAgentSidebarMock(page, {
+    gateChat: true,
+    gateCancel: true,
+    cancelResponse: { success: true },
+  })
+
+  await selectWriterAgent(page)
+  await page.getByTestId('agent-message-input').fill('Cancel while stopping')
+  await page.getByTestId('agent-send').click()
+
+  const stopBtn = page.getByTestId('agent-stop')
+  await expect(stopBtn).toBeVisible()
+  await expect(stopBtn).toBeEnabled()
+
+  await stopBtn.click()
+  await expect.poll(async () => page.evaluate(() => (window as unknown as {
+    __WAE_TEST_STATE__: { isCancelPending: () => boolean }
+  }).__WAE_TEST_STATE__.isCancelPending())).toBe(true)
+
+  // Stop button must be disabled while isStopping is true.
+  await expect(stopBtn).toBeDisabled()
+  const cancelCalls = await page.evaluate(() => (window as unknown as {
+    __WAE_TEST_STATE__: { getCancelCalls: () => string[] }
+  }).__WAE_TEST_STATE__.getCancelCalls())
+  expect(cancelCalls).toHaveLength(1)
+
+  // Release cancel and reject chat as cancelled so run settles cleanly.
+  await page.evaluate(() => {
+    const state = (window as unknown as {
+      __WAE_TEST_STATE__: {
+        releaseCancelGate: () => boolean
+        rejectChat: (message: string) => void
+      }
+    }).__WAE_TEST_STATE__
+    state.releaseCancelGate()
+    state.rejectChat('cancelled')
+  })
+
+  await expect(page.getByTestId('agent-send')).toBeVisible()
 })

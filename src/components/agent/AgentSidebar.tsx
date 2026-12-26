@@ -95,6 +95,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
   const loadRequestSeqRef = useRef(0)
+  const isDeletingConversationRef = useRef(false)
   const pendingCancelRef = useRef<{ runId: string; promise: Promise<void> } | null>(null)
 
   const flushPendingStreamDeltas = useCallback(() => {
@@ -459,26 +460,39 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [activeAgentId, clearCollaborationEvents, clearMessages, isRunning, setTaskStatus])
 
   const handleDeleteConversation = useCallback(async () => {
-    if (!activeAgentId || !activeConversationId || isRunning || useAgentStore.getState().isRunning) return
-    const targetAgentId = activeAgentId
-    const targetConversationId = activeConversationId
-    const deleteSeq = ++loadRequestSeqRef.current
-    await desktopApi.agents.conversations.delete(targetConversationId)
-    setConversationSummaries(
-      useAgentStore.getState().conversationSummaries.filter((item) => item.id !== targetConversationId),
-    )
-    try {
-      await refreshConversations()
-    } catch (error) {
-      console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
-    }
     if (
-      loadRequestSeqRef.current === deleteSeq
-      && useAgentStore.getState().activeAgentId === targetAgentId
+      !activeAgentId
+      || !activeConversationId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
     ) {
-      clearMessages(targetAgentId)
-      clearCollaborationEvents()
-      setTaskStatus('')
+      return
+    }
+    isDeletingConversationRef.current = true
+    try {
+      const targetAgentId = activeAgentId
+      const targetConversationId = activeConversationId
+      const deleteSeq = ++loadRequestSeqRef.current
+      await desktopApi.agents.conversations.delete(targetConversationId)
+      setConversationSummaries(
+        useAgentStore.getState().conversationSummaries.filter((item) => item.id !== targetConversationId),
+      )
+      try {
+        await refreshConversations()
+      } catch (error) {
+        console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
+      }
+      if (
+        loadRequestSeqRef.current === deleteSeq
+        && useAgentStore.getState().activeAgentId === targetAgentId
+      ) {
+        clearMessages(targetAgentId)
+        clearCollaborationEvents()
+        setTaskStatus('')
+      }
+    } finally {
+      isDeletingConversationRef.current = false
     }
   }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
 
@@ -622,6 +636,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     if (!activeAgentId) setActiveAgentId(agent.id)
   }, [activeAgentId, language, setActiveAgentId, setAgents])
 
+  const handleSelectAgent = useCallback((agentId: string) => {
+    if (isRunning || useAgentStore.getState().isRunning) return
+    setActiveAgentId(agentId)
+  }, [isRunning, setActiveAgentId])
+
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {
     if (!activeAgent) return
     await handleSaveAgent({ ...activeAgent, providerId, model })
@@ -714,7 +733,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         <AgentList
           agents={agents}
           activeId={activeAgentId}
-          onSelect={setActiveAgentId}
+          disabled={isRunning}
+          onSelect={handleSelectAgent}
           onNew={handleNewAgent}
           onEdit={(agent) => { setEditingAgent(agent); setShowConfig(true) }}
           providers={providers}
@@ -732,6 +752,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           isImportingCodex={isImportingCodex}
           codexImportResult={codexImportResult}
           isRunning={isRunning}
+          isStopping={isStopping}
           onStop={handleStop}
           onSend={handleSend}
           onSelectModel={handleSelectModel}

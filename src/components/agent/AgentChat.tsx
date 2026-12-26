@@ -145,6 +145,7 @@ interface AgentComposerSendButtonProps {
   agentId: string
   hasAttachments: boolean
   isRunning: boolean
+  isStopping?: boolean
   onStop: () => void
   onSend: () => void
 }
@@ -153,12 +154,13 @@ const AgentComposerSendButton = memo(function AgentComposerSendButton({
   agentId,
   hasAttachments,
   isRunning,
+  isStopping = false,
   onStop,
   onSend,
 }: AgentComposerSendButtonProps) {
   const { t } = useTranslation()
   const hasDraftText = useAgentStore((state) => Boolean((state.drafts[agentId] ?? '').trim()))
-  const isDisabled = !isRunning && !hasDraftText && !hasAttachments
+  const isDisabled = isRunning ? isStopping : (!hasDraftText && !hasAttachments)
 
   return (
     <Tooltip>
@@ -200,6 +202,7 @@ interface AgentChatProps {
   isImportingCodex: boolean
   codexImportResult: CodexImportResult | null
   isRunning: boolean
+  isStopping?: boolean
   onStop: () => void
   onSend: (content: string, attachments: AgentAttachment[]) => void
   onSelectModel: (providerId: string, model: string) => Promise<void>
@@ -225,6 +228,7 @@ export function AgentChat({
   isImportingCodex,
   codexImportResult,
   isRunning,
+  isStopping = false,
   onStop,
   onSend,
   onSelectModel,
@@ -351,6 +355,7 @@ export function AgentChat({
             currentMessageCount={historyCount}
             isImportingCodex={isImportingCodex}
             importResult={codexImportResult}
+            isRunning={isRunning}
             onClose={() => setShowHistory(false)}
             onClear={onClearHistory}
             onNew={onNewConversation}
@@ -511,6 +516,7 @@ export function AgentChat({
                   agentId={agentId}
                   hasAttachments={attachments.length > 0}
                   isRunning={isRunning}
+                  isStopping={isStopping}
                   onStop={onStop}
                   onSend={handleSend}
                 />
