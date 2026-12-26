@@ -641,8 +641,9 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
     },
     { id: 's2', name: 'Summary', status: 0, data: sheet2Data },
   ]
-  const batchCalls: Array<{ name: string; args: unknown[] }> = []
-  let recalcCount = 0
+  const batchTransactions: Array<Array<{ name: string; args: unknown[] }>> = []
+  let batchedRecalcCount = 0
+  let separateRecalcCount = 0
   const mockWorkbook = {
     getAllSheets: () => sheets,
     getSheet: () => sheets[0],
@@ -662,14 +663,16 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
         : { v, m: String(v) }
     },
     batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
-      batchCalls.push(...calls)
+      batchTransactions.push(calls)
       for (const call of calls) {
         if (call.name === 'setCellValue') {
           mockWorkbook.setCellValue(call.args[0], call.args[1], call.args[2], call.args[3])
+        } else if (call.name === 'calculateFormula') {
+          batchedRecalcCount += 1
         }
       }
     },
-    calculateFormula: () => { recalcCount += 1 },
+    calculateFormula: () => { separateRecalcCount += 1 },
   }
 
   documentBridge.setExcel(mockWorkbook as never, 'budget.xlsx')
@@ -704,8 +707,14 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   assert.equal(allowed.success, true)
   assert.equal(allowed.ref, 'B3')
   assert.equal(allowed.display, '500')
+  assert.equal(batchTransactions.length, 1)
+  assert.deepEqual(
+    batchTransactions[0].map((c) => c.name),
+    ['setCellValue', 'calculateFormula'],
+  )
+  assert.equal(separateRecalcCount, 0)
 
-  // Batch set_cells supports cross-sheet A1 refs and uses batchCallApis
+  // Batch set_cells supports cross-sheet A1 refs and folds calculateFormula into one batchCallApis transaction
   const batchExcel = await documentBridge.execute({
     action: 'setCells',
     cells: [
@@ -715,10 +724,15 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   }) as { success: boolean; count: number; updated: Array<{ sheet: string; ref: string }> }
   assert.equal(batchExcel.success, true)
   assert.equal(batchExcel.count, 2)
-  assert.equal(batchCalls.length, 2)
+  assert.equal(batchTransactions.length, 2)
+  assert.deepEqual(
+    batchTransactions[1].map((c) => c.name),
+    ['setCellValue', 'setCellValue', 'calculateFormula', 'calculateFormula'],
+  )
   assert.equal(batchExcel.updated[1].sheet, 'Summary')
   assert.equal(batchExcel.updated[1].ref, 'A2')
-  assert.ok(recalcCount >= 2)
+  assert.equal(batchedRecalcCount, 3)
+  assert.equal(separateRecalcCount, 0)
 
   // Calling Word-only action on Excel returns helpful error (not "Word editor not ready")
   const wrongAction = await documentBridge.execute({ action: 'replaceText', search: 'x', replace: 'y' }) as {
@@ -764,6 +778,249 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   }) as { success: boolean; error: string }
   assert.equal(pdfInsert.success, false)
   assert.match(pdfInsert.error, /PDF text insertion/)
+
+  documentBridge.clear()
+}
+
+async function verifyExcelHandleReceiptsAndSettleWindowEdits(): Promise<void> {
+  // 1. Workbook handle replacement preserves revision and active run targeting while reading from the new handle.
+  const makeStaticWorkbook = (label: string) => {
+    const data = [[{ v: label, m: label }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data }]
+    return {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = data[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return null
+        return opts?.type === 'm' ? cell.m : cell.v
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (data.length <= r) data.push([])
+        data[r][c] = { v: String(v), m: String(v) }
+      },
+    }
+  }
+
+  const handleV1 = makeStaticWorkbook('V1_STALE')
+  const handleV2 = makeStaticWorkbook('V2_FRESH')
+  documentBridge.setExcel(handleV1 as never, 'refresh.xlsx')
+  documentBridge.beginRun('excel-refresh-run', 'refresh.xlsx')
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 1)
+
+  // Recreating FortuneSheet's imperative handle for the same filePath must swap workbook without resetting revision.
+  documentBridge.setExcel(handleV2 as never, 'refresh.xlsx')
+  assert.equal(documentBridge.getState().workbook, handleV2)
+  assert.equal(documentBridge.getState().revision, 1)
+
+  const readAfterSwap = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-refresh-run',
+  }) as { success: boolean; content: string }
+  assert.equal(readAfterSwap.success, true)
+  assert.match(readAfterSwap.content, /V2_FRESH/)
+  assert.doesNotMatch(readAfterSwap.content, /V1_STALE/)
+
+  const writeAfterSwap = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'excel-refresh-run',
+    ref: 'A1',
+    value: 'V2_UPDATED',
+  }) as { success: boolean; display: unknown; revision: number }
+  assert.equal(writeAfterSwap.success, true)
+  assert.equal(writeAfterSwap.display, 'V2_UPDATED')
+  assert.equal(writeAfterSwap.revision, 2)
+  documentBridge.endRun('excel-refresh-run')
+
+  // 2. Async FortuneSheet-style workbook: getCellValue reads pre-render closure synchronously after batchCallApis.
+  // Reproduces case R5 (writing "=SUM(B1:B2)" over "100") plus literal overwrite, null clear, and batch writes.
+  const preRenderData: any[][] = [
+    [{ v: 100, m: '100' }, { v: 20, m: '20' }, { v: 50, m: '50', f: '=B1+30' }],
+    [null, { v: 22, m: '22' }, null],
+  ]
+  const asyncSheets = [{ id: 's1', name: 'Sheet1', status: 1, data: preRenderData }]
+  const asyncBatchTransactions: Array<Array<{ name: string; args: unknown[] }>> = []
+  let asyncSeparateCalculateFormulaCalls = 0
+  const asyncWorkbook = {
+    getAllSheets: () => asyncSheets,
+    getSheet: () => asyncSheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      // Intentionally returns pre-render snapshot without mutating it synchronously.
+      const cell = preRenderData[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: () => {},
+    clearCell: () => {},
+    batchCallApis: (calls: Array<{ name: string; args: unknown[] }>) => {
+      asyncBatchTransactions.push(calls)
+    },
+    calculateFormula: () => {
+      asyncSeparateCalculateFormulaCalls += 1
+    },
+  }
+
+  documentBridge.setExcel(asyncWorkbook as never, 'async-r5.xlsx')
+
+  // Case R5: writing a formula over "100" must not leak stale display "100" or omit formula.
+  const r5Formula = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'A1',
+    value: '=SUM(B1:B2)',
+  }) as { success: boolean; display: unknown; formula?: string }
+  assert.equal(r5Formula.success, true)
+  assert.equal(r5Formula.formula, '=SUM(B1:B2)')
+  assert.equal(r5Formula.display, '=SUM(B1:B2)')
+  assert.equal(asyncBatchTransactions.length, 1)
+  assert.deepEqual(
+    asyncBatchTransactions[0].map((c) => c.name),
+    ['setCellValue', 'calculateFormula'],
+  )
+  assert.equal(asyncSeparateCalculateFormulaCalls, 0)
+
+  // Overwriting an existing formula cell with a literal on an async workbook must not leak stale formula or value.
+  const asyncLiteral = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'C1',
+    value: 75,
+    allowOverwriteFormula: true,
+  }) as { success: boolean; display: unknown; formula?: string }
+  assert.equal(asyncLiteral.success, true)
+  assert.equal(asyncLiteral.display, 75)
+  assert.equal(asyncLiteral.formula, undefined)
+  assert.equal(asyncSeparateCalculateFormulaCalls, 0)
+
+  // Clearing a cell with null must return empty display "" and fold clearCell + calculateFormula into one batchCallApis.
+  const asyncClear = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'A1',
+    value: null,
+  }) as { success: boolean; display: unknown; formula?: string }
+  assert.equal(asyncClear.success, true)
+  assert.equal(asyncClear.display, '')
+  assert.equal(asyncClear.formula, undefined)
+  assert.deepEqual(
+    asyncBatchTransactions[2].map((c) => c.name),
+    ['clearCell', 'calculateFormula'],
+  )
+  assert.equal(asyncSeparateCalculateFormulaCalls, 0)
+
+  // Batch setCells on an async workbook returns accurate receipts for formulas, literals, and nulls in one transaction.
+  const asyncBatch = await documentBridge.execute({
+    action: 'setCells',
+    cells: [
+      { ref: 'A1', value: '=SUM(B1:B2)' },
+      { ref: 'B1', value: 250 },
+      { ref: 'C1', value: null, allowOverwriteFormula: true },
+    ],
+  }) as {
+    success: boolean
+    count: number
+    updated: Array<{ ref: string; display: unknown; formula?: string }>
+  }
+  assert.equal(asyncBatch.success, true)
+  assert.equal(asyncBatch.count, 3)
+  assert.equal(asyncBatch.updated[0].display, '=SUM(B1:B2)')
+  assert.equal(asyncBatch.updated[0].formula, '=SUM(B1:B2)')
+  assert.equal(asyncBatch.updated[1].display, 250)
+  assert.equal(asyncBatch.updated[1].formula, undefined)
+  assert.equal(asyncBatch.updated[2].display, '')
+  assert.equal(asyncBatch.updated[2].formula, undefined)
+  assert.equal(asyncBatchTransactions.length, 4)
+  assert.deepEqual(
+    asyncBatchTransactions[3].map((c) => c.name),
+    ['setCellValue', 'setCellValue', 'clearCell', 'calculateFormula'],
+  )
+  assert.equal(asyncSeparateCalculateFormulaCalls, 0)
+
+  // 3. Synchronous workbook without batchCallApis still runs fallback calculateFormula and returns computed display.
+  const syncData: any[][] = [[{ v: 100, m: '100' }]]
+  const syncSheets = [{ id: 's1', name: 'Sheet1', status: 1, data: syncData }]
+  let fallbackRecalcCalls = 0
+  const fallbackWorkbook = {
+    getAllSheets: () => syncSheets,
+    getSheet: () => syncSheets[0],
+    getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+      const cell = syncData[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+    },
+    setCellValue: (r: number, c: number, v: unknown) => {
+      while (syncData.length <= r) syncData.push([])
+      syncData[r][c] = typeof v === 'string' && v.startsWith('=')
+        ? { f: v, v: 42, m: '42' }
+        : { v, m: String(v) }
+    },
+    calculateFormula: () => {
+      fallbackRecalcCalls += 1
+    },
+  }
+  documentBridge.setExcel(fallbackWorkbook as never, 'sync-fallback.xlsx')
+  const syncFormula = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'A1',
+    value: '=SUM(B1:B2)',
+  }) as { success: boolean; display: unknown; formula?: string }
+  assert.equal(syncFormula.success, true)
+  assert.equal(syncFormula.display, '42')
+  assert.equal(syncFormula.formula, '=SUM(B1:B2)')
+  assert.equal(fallbackRecalcCalls, 1)
+
+  // 4. Repeat manual edits during the 500ms settle window bump revision every time and trigger agent conflict detection.
+  documentBridge.setExcel(fallbackWorkbook as never, 'settle-edits.xlsx')
+  documentBridge.beginRun('settle-run', 'settle-edits.xlsx')
+  assert.equal(documentBridge.getState().revision, 0)
+  // First manual edit during settle window
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 1)
+  // Second manual edit during settle window (must not be dropped after dirtyReportedRef becomes true)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 2)
+  // Agent edit latches revision 2 -> 3
+  const agentEdit = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'settle-run',
+    ref: 'A1',
+    value: 'AgentVal',
+    allowOverwriteFormula: true,
+  }) as { success: boolean; revision: number }
+  assert.equal(agentEdit.success, true)
+  assert.equal(agentEdit.revision, 3)
+  // Echo from agent edit is absorbed (revision stays 3), then a repeat user edit bumps revision to 4.
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 3)
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, 4)
+  const conflictAfterSettleEdit = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'settle-run',
+    ref: 'A1',
+    value: 'ConflictingVal',
+  }) as { success: boolean; error?: string }
+  assert.equal(conflictAfterSettleEdit.success, false)
+  assert.match(conflictAfterSettleEdit.error ?? '', /revision conflict/i)
+  documentBridge.endRun('settle-run')
+
+  // 5. ExcelEditor.tsx structural contract: handleWorkbookRef always refreshes setExcel on non-null api,
+  // and handleInitialOperations calls markUserEdit on every settle-window content op.
+  const excelEditorSrc = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+    'utf8',
+  )
+  assert.doesNotMatch(excelEditorSrc, /mountedWorkbookRef/)
+  assert.match(
+    excelEditorSrc,
+    /const handleWorkbookRef = useCallback\(\(api: WorkbookInstance \| null\) => \{\s*workbookRef\.current = api\s*if \(!api\) return\s*documentBridge\.setExcel\(api, filePath\)/,
+  )
+  assert.match(
+    excelEditorSrc,
+    /const handleInitialOperations = useCallback\(\(operations: Op\[\]\) => \{\s*if \(!suppressDirtyRef\.current\) return[\s\S]*?documentBridge\.markUserEdit\(\)\s*if \(!dirtyReportedRef\.current\) \{/,
+  )
 
   documentBridge.clear()
 }
@@ -1280,6 +1537,7 @@ async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyExcelHandleReceiptsAndSettleWindowEdits()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()

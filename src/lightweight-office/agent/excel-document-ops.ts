@@ -505,18 +505,50 @@ function resolveSingleWrite(
   }
 }
 
+function normalizeFormulaString(formula: string): string {
+  const trimmed = formula.trim()
+  return trimmed.startsWith('=') ? trimmed : `=${trimmed}`
+}
+
+function buildCellWriteApiCall(
+  workbook: WorkbookInstance,
+  write: ResolvedCellWrite,
+): { name: string; args: unknown[] } {
+  return write.value === null && typeof workbook.clearCell === 'function'
+    ? { name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }
+    : { name: 'setCellValue', args: write.sheetId ? [write.row, write.col, write.value, { id: write.sheetId }] : [write.row, write.col, write.value] }
+}
+
 function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
-  let display: unknown = write.value
-  let formula: string | undefined
-  if (typeof workbook.getCellValue === 'function') {
+  const fallbackDisplay: unknown = write.value === null ? '' : write.value
+  const trimmedWrite = typeof write.value === 'string' ? write.value.trim() : null
+  const expectedFormula = trimmedWrite && trimmedWrite.startsWith('=') ? trimmedWrite : undefined
+
+  let display: unknown = fallbackDisplay
+  let formula: string | undefined = expectedFormula
+
+  if (write.value !== null && typeof workbook.getCellValue === 'function') {
     try {
       const m = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'm' } : { type: 'm' })
       const v = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'v' } : { type: 'v' })
       const f = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'f' } : { type: 'f' })
-      display = m ?? v ?? write.value
-      if (typeof f === 'string' && f.trim()) formula = f.trim()
+      const postFormula = typeof f === 'string' && f.trim() ? f.trim() : undefined
+
+      if (expectedFormula) {
+        if (postFormula && normalizeFormulaString(postFormula) === expectedFormula) {
+          display = m ?? v ?? fallbackDisplay
+          formula = postFormula
+        }
+      } else if (!postFormula) {
+        const committedLiteral = v === write.value
+          || (m !== undefined && m !== null && String(m) === String(write.value))
+          || (write.value === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
+        if (committedLiteral) {
+          display = m ?? v ?? fallbackDisplay
+        }
+      }
     } catch {
-      // keep fallback display
+      // keep deterministic fallback display/formula
     }
   }
   return {
@@ -546,12 +578,25 @@ export function setExcelCellValue(
     }
   }
 
-  applyCellWrite(workbook, resolved.row, resolved.col, resolved.value, resolved.sheetId)
-  if (typeof workbook.calculateFormula === 'function') {
-    try {
-      workbook.calculateFormula(resolved.sheetId)
-    } catch {
-      /* ignore recalculation errors on mock instances */
+  if (typeof workbook.batchCallApis === 'function') {
+    const apiCalls: Array<{ name: string; args: unknown[] }> = [
+      buildCellWriteApiCall(workbook, resolved),
+    ]
+    if (typeof workbook.calculateFormula === 'function') {
+      apiCalls.push({
+        name: 'calculateFormula',
+        args: resolved.sheetId ? [resolved.sheetId] : [],
+      })
+    }
+    workbook.batchCallApis(apiCalls)
+  } else {
+    applyCellWrite(workbook, resolved.row, resolved.col, resolved.value, resolved.sheetId)
+    if (typeof workbook.calculateFormula === 'function') {
+      try {
+        workbook.calculateFormula(resolved.sheetId)
+      } catch {
+        /* ignore recalculation errors on mock instances */
+      }
     }
   }
 
@@ -599,13 +644,16 @@ export function setExcelCellsBatch(
   }
 
   if (typeof workbook.batchCallApis === 'function') {
-    workbook.batchCallApis(
-      resolvedWrites.map((w) =>
-        w.value === null && typeof workbook.clearCell === 'function'
-          ? { name: 'clearCell', args: w.sheetId ? [w.row, w.col, { id: w.sheetId }] : [w.row, w.col] }
-          : { name: 'setCellValue', args: w.sheetId ? [w.row, w.col, w.value, { id: w.sheetId }] : [w.row, w.col, w.value] },
-      ),
+    const apiCalls: Array<{ name: string; args: unknown[] }> = resolvedWrites.map((w) =>
+      buildCellWriteApiCall(workbook, w),
     )
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
+      for (const id of sheetIds) {
+        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
+      }
+    }
+    workbook.batchCallApis(apiCalls)
   } else {
     const applied: Array<{ write: ResolvedCellWrite; previousValue: unknown }> = []
     for (let i = 0; i < resolvedWrites.length; i++) {
@@ -638,15 +686,15 @@ export function setExcelCellsBatch(
         }
       }
     }
-  }
 
-  if (typeof workbook.calculateFormula === 'function') {
-    const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
-    for (const id of sheetIds) {
-      try {
-        workbook.calculateFormula(id)
-      } catch {
-        /* ignore recalculation errors on mock instances */
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
+      for (const id of sheetIds) {
+        try {
+          workbook.calculateFormula(id)
+        } catch {
+          /* ignore recalculation errors on mock instances */
+        }
       }
     }
   }

@@ -82,7 +82,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
-  const mountedWorkbookRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   /** Ignore Fortune churn until the workbook has settled after open. */
@@ -198,7 +197,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     setError(false)
     workbookRef.current = null
     readyRef.current = false
-    mountedWorkbookRef.current = false
     suppressDirtyRef.current = true
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
@@ -450,7 +448,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }, [scheduleDirtyCheck])
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
-    if (!suppressDirtyRef.current || dirtyReportedRef.current) return
+    if (!suppressDirtyRef.current) return
     // Fortune uses noHistory for workbook hydration. Regular keyboard/paste/
     // toolbar transactions report real content patches, not selection alone.
     if (!operations.some(({ id, path, op }) =>
@@ -459,26 +457,22 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     )) return
 
     documentBridge.markUserEdit()
-    // The engine emits operations inside its state updater. Keep the close
-    // probe authoritative immediately, but notify the shell after the updater
-    // returns instead of updating a separate React component from render.
-    dirtyReportedRef.current = true
-    const generation = loadGenerationRef.current
-    queueMicrotask(() => {
-      if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
-    })
+    if (!dirtyReportedRef.current) {
+      // The engine emits operations inside its state updater. Keep the close
+      // probe authoritative immediately, but notify the shell after the updater
+      // returns instead of updating a separate React component from render.
+      dirtyReportedRef.current = true
+      const generation = loadGenerationRef.current
+      queueMicrotask(() => {
+        if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
+      })
+    }
   }, [])
 
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
-    if (!api) {
-      mountedWorkbookRef.current = false
-      return
-    }
-    if (!mountedWorkbookRef.current) {
-      mountedWorkbookRef.current = true
-      documentBridge.setExcel(api, filePath)
-    }
+    if (!api) return
+    documentBridge.setExcel(api, filePath)
     if (readyRef.current) return
     readyRef.current = true
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
