@@ -94,7 +94,7 @@ pub async fn run_multi_agent_task(
                         content: prompt,
                         attachments: None,
                     }],
-                    conversation_id: format!("{run_id}:{}:work", agent.id),
+                    conversation_id: team_conversation_id(run_id, &agent.id),
                     allow_document_tools: true,
                     delegation: None,
                 },
@@ -179,7 +179,7 @@ pub async fn run_multi_agent_task(
                 content: synthesis_prompt,
                 attachments: None,
             }],
-            conversation_id: format!("{run_id}:{}:synthesis", root.id),
+            conversation_id: team_conversation_id(run_id, &root.id),
             allow_document_tools: false,
             delegation: None,
         },
@@ -195,6 +195,10 @@ pub async fn run_multi_agent_task(
     )?;
     runtime.emit_event(window, &terminal_event)?;
     Ok(results)
+}
+
+fn team_conversation_id(run_id: &str, agent_id: &str) -> String {
+    format!("{run_id}:{agent_id}")
 }
 
 fn collect_parallel_outcomes(
@@ -411,5 +415,27 @@ mod tests {
 
         assert_eq!(err.code, codes::PROVIDER_ERROR);
         assert_eq!(err.message, "upstream 500");
+    }
+
+    #[test]
+    fn team_conversation_id_unifies_work_and_synthesis_prompt_cache_keys() {
+        let root = test_agent("root", "Root");
+        let peer = test_agent("peer-a", "Peer A");
+        let run_id = "run-cache-1";
+
+        let work_conversation_id = team_conversation_id(run_id, &root.id);
+        let synthesis_conversation_id = team_conversation_id(run_id, &root.id);
+        let peer_conversation_id = team_conversation_id(run_id, &peer.id);
+
+        assert_eq!(work_conversation_id, "run-cache-1:root");
+        assert_eq!(work_conversation_id, synthesis_conversation_id);
+        assert_eq!(
+            provider::prompt_cache_key("openai", "gpt-5", &work_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &synthesis_conversation_id)
+        );
+        assert_ne!(
+            provider::prompt_cache_key("openai", "gpt-5", &work_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &peer_conversation_id)
+        );
     }
 }

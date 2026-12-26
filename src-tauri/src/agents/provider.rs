@@ -1,4 +1,6 @@
 mod requests;
+#[cfg(test)]
+pub(super) use requests::prompt_cache_key;
 use requests::*;
 mod transport;
 use transport::*;
