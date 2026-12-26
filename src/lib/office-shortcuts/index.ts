@@ -3,6 +3,8 @@ export type {
   DispatchResult,
   KeyEventLike,
   OfficeActionId,
+  OfficeActionInvocation,
+  OfficeActionSource,
   ParsedChord,
   ShortcutBinding,
   ShortcutCategory,
