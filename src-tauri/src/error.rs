@@ -307,6 +307,11 @@ impl AppError {
         self
     }
 
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(codes::INVALID_ARGUMENT, message)
     }
@@ -455,6 +460,22 @@ mod tests {
                 "expected `{code}` to be marked non-retryable"
             );
         }
+    }
+
+    #[test]
+    fn with_retryable_overrides_default_retryable_state() {
+        let non_retryable =
+            AppError::new(codes::PROVIDER_HTTP_ERROR, "HTTP 400 Bad Request").with_retryable(false);
+        assert!(!non_retryable.retryable);
+        let non_retryable_json = serde_json::to_value(&non_retryable).unwrap();
+        assert_eq!(non_retryable_json["code"], codes::PROVIDER_HTTP_ERROR);
+        assert_eq!(non_retryable_json["retryable"], false);
+
+        let retryable = AppError::new(codes::INVALID_ARGUMENT, "forced retry").with_retryable(true);
+        assert!(retryable.retryable);
+        let retryable_json = serde_json::to_value(&retryable).unwrap();
+        assert_eq!(retryable_json["code"], codes::INVALID_ARGUMENT);
+        assert_eq!(retryable_json["retryable"], true);
     }
 
     #[test]

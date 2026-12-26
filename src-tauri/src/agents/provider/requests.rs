@@ -231,6 +231,7 @@ pub(super) async fn complete_openai(
                     codes::PROVIDER_HTTP_ERROR,
                     "Provider rejected the request after optional feature downgrades",
                 )
+                .with_retryable(false)
             }));
         }
     };
@@ -513,6 +514,7 @@ pub(super) async fn complete_anthropic(
                     codes::PROVIDER_HTTP_ERROR,
                     "Anthropic provider rejected the request after optional feature downgrades",
                 )
+                .with_retryable(false)
             }));
         }
     };
@@ -520,17 +522,23 @@ pub(super) async fn complete_anthropic(
         ProviderPayload::Json(value) => {
             check_provider_error(&value)?;
             let text = anthropic_text(&value);
+            if text.is_empty() {
+                let stop_reason = value
+                    .get("stop_reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty());
+                let saw_thinking = anthropic_has_thinking_blocks(&value);
+                return Err(anthropic_empty_response_error(
+                    stop_reason,
+                    saw_thinking,
+                    false,
+                ));
+            }
             let usage = anthropic_usage(value.get("usage"));
             (text, usage)
         }
         ProviderPayload::Events(events) => parse_anthropic_events(events)?,
     };
-    if text.is_empty() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_PROVIDER_RESPONSE,
-            "Anthropic response did not contain assistant text",
-        ));
-    }
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
         text,
@@ -678,6 +686,7 @@ pub(super) async fn complete_google(
                     codes::PROVIDER_HTTP_ERROR,
                     "Google provider rejected the request after optional feature downgrades",
                 )
+                .with_retryable(false)
             }));
         }
     };
@@ -686,16 +695,27 @@ pub(super) async fn complete_google(
             check_provider_error(&value)?;
             let text = google_text(&value);
             let usage = google_usage(value.get("usageMetadata"));
+            if text.is_empty() {
+                let finish_reason = value
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty());
+                let block_reason = value
+                    .pointer("/promptFeedback/blockReason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty());
+                let saw_thought = google_has_thought_parts(&value) || usage.reasoning_tokens > 0;
+                return Err(google_empty_response_error(
+                    finish_reason,
+                    block_reason,
+                    saw_thought,
+                    false,
+                ));
+            }
             (text, usage)
         }
         ProviderPayload::Events(events) => parse_google_events(events)?,
     };
-    if text.is_empty() {
-        return Err(AppError::new(
-            crate::error::codes::INVALID_PROVIDER_RESPONSE,
-            "Google response did not contain assistant text",
-        ));
-    }
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
         text,
