@@ -1,5 +1,10 @@
 mod preparation;
 use preparation::*;
+pub use preparation::{clear_prepare_cache, evict_prepare_cache_path};
+#[cfg(test)]
+pub(crate) use preparation::{
+    global_cache_test_lock, prepare_cache_contains_path, prepare_cache_stats,
+};
 mod conversion;
 use conversion::*;
 mod backend_registry;
@@ -332,6 +337,25 @@ impl PrepareCache {
                 index += 1;
             }
         }
+    }
+
+    fn evict_path_all_kinds(&mut self, path: &Path) {
+        let target_key = crate::files::path_key(path);
+        let mut index = 0;
+        while index < self.entries.len() {
+            if crate::files::path_key(&self.entries[index].0.path) == target_key {
+                if let Some((_, old)) = self.entries.remove(index) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
     }
 
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {

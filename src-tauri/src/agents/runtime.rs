@@ -358,6 +358,56 @@ impl AgentRuntime {
         removed_runs.len()
     }
 
+    pub fn evict_attachment_session(&self, conversation_id: &str) {
+        let key = conversation_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.attachment_cache.lock().remove(key);
+    }
+
+    pub fn clear_attachment_cache(&self) {
+        self.attachment_cache.lock().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_attachment_session_for_test(
+        &self,
+        conversation_id: &str,
+        message_key: &str,
+        text: &str,
+    ) {
+        let mut cache = self.attachment_cache.lock();
+        let session = cache.entry(conversation_id.to_owned()).or_default();
+        session.touched_at = unix_millis();
+        let entry_bytes = message_key.len() + text.len();
+        if let Some(previous) = session.messages.remove(message_key) {
+            session.session_bytes = session
+                .session_bytes
+                .saturating_sub(previous.text.len() + message_key.len());
+        }
+        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
+        session.messages.insert(
+            message_key.to_owned(),
+            CachedAttachment {
+                text: text.to_owned(),
+                used_at: unix_millis(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_attachment_session(&self, conversation_id: &str) -> bool {
+        self.attachment_cache.lock().contains_key(conversation_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attachment_cache_stats(&self) -> (usize, usize) {
+        let cache = self.attachment_cache.lock();
+        let total_bytes = cache.values().map(|session| session.session_bytes).sum();
+        (cache.len(), total_bytes)
+    }
+
     pub fn forward_document_event(
         &self,
         event: AgentDocumentEvent,

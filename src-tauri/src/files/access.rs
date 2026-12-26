@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::RwLock,
     time::{Duration, Instant},
@@ -405,20 +405,58 @@ impl AccessRegistry {
     }
 
     pub fn revoke_owner(&self, owner: &str) {
-        if let Ok(mut state) = self.state.write() {
-            let ids: Vec<String> = state
-                .grants
-                .iter()
-                .filter(|(_, grant)| grant.owner == owner)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                state.remove_by_id(&id);
-            }
-            state
-                .owner_buckets
-                .retain(|(bucket_owner, _), _| bucket_owner != owner);
+        let _ = self.revoke_owner_and_collect_unshared(owner);
+    }
+
+    pub fn revoke_owner_and_collect_unshared(&self, owner: &str) -> (Vec<PathBuf>, bool) {
+        let Ok(mut state) = self.state.write() else {
+            return (Vec::new(), false);
+        };
+        let mut revoked_paths: HashMap<String, PathBuf> = HashMap::new();
+        let ids: Vec<String> = state
+            .grants
+            .iter()
+            .filter(|(_, grant)| grant.owner == owner)
+            .map(|(id, grant)| {
+                revoked_paths
+                    .entry(grant.path_key.clone())
+                    .or_insert_with(|| grant.path.clone());
+                id.clone()
+            })
+            .collect();
+        for id in ids {
+            state.remove_by_id(&id);
         }
+        state
+            .owner_buckets
+            .retain(|(bucket_owner, _), _| bucket_owner != owner);
+        state.sweep_expired(Instant::now());
+        let remaining_keys: HashSet<&str> = state
+            .grants
+            .values()
+            .map(|grant| grant.path_key.as_str())
+            .collect();
+        let unshared = revoked_paths
+            .into_iter()
+            .filter(|(key, _)| !remaining_keys.contains(key.as_str()))
+            .map(|(_, path)| path)
+            .collect();
+        let has_remaining_grants = !state.grants.is_empty();
+        (unshared, has_remaining_grants)
+    }
+
+    pub fn has_any_grant_for_path(&self, path: &Path) -> bool {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical_key = path_key(&canonical);
+        let raw_key = path_key(path);
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let now = Instant::now();
+        state.grants.values().any(|grant| {
+            !grant.expires_at.is_some_and(|deadline| deadline <= now)
+                && (grant.path_key == canonical_key || grant.path_key == raw_key)
+        })
     }
 
     pub fn revoke_owner_path(&self, owner: &str, path: &Path) {

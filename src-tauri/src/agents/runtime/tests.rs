@@ -601,3 +601,28 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn evict_attachment_session_and_clear_attachment_cache_drop_entries() {
+    let runtime = AgentRuntime::default();
+    runtime.insert_attachment_session_for_test("conv-a", "msg-1", &"a".repeat(4096));
+    runtime.insert_attachment_session_for_test("conv-b", "msg-2", &"b".repeat(8192));
+    assert_eq!(runtime.attachment_cache_stats().0, 2);
+    assert!(runtime.attachment_cache_stats().1 >= 4096 + 8192);
+
+    // Whitespace-only or unknown ids do not affect cached sessions.
+    runtime.evict_attachment_session("   ");
+    runtime.evict_attachment_session("conv-missing");
+    assert_eq!(runtime.attachment_cache_stats().0, 2);
+
+    // Trimmed id evicts only the target conversation and releases its bytes.
+    runtime.evict_attachment_session(" conv-a ");
+    assert!(!runtime.has_attachment_session("conv-a"));
+    assert!(runtime.has_attachment_session("conv-b"));
+    assert_eq!(runtime.attachment_cache_stats(), (1, "msg-2".len() + 8192));
+
+    // clear_attachment_cache drops all remaining sessions and resets total bytes to zero.
+    runtime.clear_attachment_cache();
+    assert!(!runtime.has_attachment_session("conv-b"));
+    assert_eq!(runtime.attachment_cache_stats(), (0, 0));
+}

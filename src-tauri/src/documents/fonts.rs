@@ -103,11 +103,33 @@ impl FontBytesCache {
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.entries.push_back((font_id, data));
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 fn font_bytes_cache() -> &'static parking_lot::Mutex<FontBytesCache> {
     static CACHE: OnceLock<parking_lot::Mutex<FontBytesCache>> = OnceLock::new();
     CACHE.get_or_init(|| parking_lot::Mutex::new(FontBytesCache::default()))
+}
+
+pub fn clear_font_bytes_cache() {
+    font_bytes_cache().lock().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn font_bytes_cache_stats() -> (usize, usize) {
+    let guard = font_bytes_cache().lock();
+    (guard.entries.len(), guard.total_bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_font_bytes_for_test(font_id: &str, data: Vec<u8>) {
+    font_bytes_cache()
+        .lock()
+        .insert(font_id.to_owned(), Arc::from(data));
 }
 
 const ENGLISH_FONT_LANGUAGES: &[Language] = &[Language::English_UnitedStates];
@@ -823,5 +845,29 @@ mod tests {
                 "TTC face {face_index} fast OS/2 permissions diverged from ttf-parser"
             );
         }
+    }
+
+    #[test]
+    fn clear_font_bytes_cache_drops_payloads_and_resets_total_bytes() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
+
+        let mut local = FontBytesCache::default();
+        let payload = Arc::<[u8]>::from(vec![7u8; 64 * 1024]);
+        let weak = Arc::downgrade(&payload);
+        local.insert("font-local".to_owned(), payload);
+        assert_eq!(local.entries.len(), 1);
+        assert_eq!(local.total_bytes, 64 * 1024);
+
+        local.clear();
+        assert!(local.entries.is_empty());
+        assert_eq!(local.total_bytes, 0);
+        assert!(weak.upgrade().is_none());
+
+        clear_font_bytes_cache();
+        insert_font_bytes_for_test("font-global", vec![9u8; 32 * 1024]);
+        assert_eq!(font_bytes_cache_stats(), (1, 32 * 1024));
+
+        clear_font_bytes_cache();
+        assert_eq!(font_bytes_cache_stats(), (0, 0));
     }
 }

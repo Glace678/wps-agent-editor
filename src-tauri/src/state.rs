@@ -7,7 +7,7 @@ use crate::{
 use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -55,6 +55,10 @@ impl AppState {
         let home_dir = dirs::home_dir().ok_or_else(|| {
             AppError::not_found("Cannot resolve the current user's home directory")
         })?;
+        Self::new_with_dirs(app_data_dir, home_dir)
+    }
+
+    fn new_with_dirs(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
         let recovery_notices = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         Ok(Self {
@@ -83,6 +87,12 @@ impl AppState {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
+        std::fs::create_dir_all(&app_data_dir)?;
+        Self::new_with_dirs(app_data_dir, home_dir)
+    }
+
     pub fn enqueue_startup_file(
         &self,
         window_label: impl Into<String>,
@@ -103,10 +113,51 @@ impl AppState {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window(window_label);
-        self.files.access.revoke_owner(window_label);
-        self.startup_files.lock().discard(window_label);
-        self.current_files.lock().remove(window_label);
+        let (unshared_paths, has_remaining_grants) = self
+            .files
+            .access
+            .revoke_owner_and_collect_unshared(window_label);
+        let has_remaining_startup_files = {
+            let mut startup = self.startup_files.lock();
+            startup.discard(window_label);
+            !startup.is_empty()
+        };
+        let (removed_current_file, remaining_current_file_keys, has_remaining_current_files) = {
+            let mut current = self.current_files.lock();
+            let removed = current.remove(window_label);
+            let remaining_keys: HashSet<String> = current
+                .values()
+                .map(|granted| crate::files::path_key(Path::new(&granted.path)))
+                .collect();
+            let has_remaining = !current.is_empty();
+            (removed, remaining_keys, has_remaining)
+        };
         self.window_guard.lock().take_close_allowed(window_label);
+
+        let has_remaining_windows =
+            has_remaining_grants || has_remaining_startup_files || has_remaining_current_files;
+        if !has_remaining_windows {
+            crate::documents::converter::clear_prepare_cache();
+            crate::documents::fonts::clear_font_bytes_cache();
+            self.agent_runtime.clear_attachment_cache();
+            return;
+        }
+
+        for path in unshared_paths {
+            let key = crate::files::path_key(&path);
+            if !remaining_current_file_keys.contains(&key) {
+                crate::documents::converter::evict_prepare_cache_path(&path);
+            }
+        }
+        if let Some(current) = removed_current_file {
+            let current_path = PathBuf::from(&current.path);
+            let current_key = crate::files::path_key(&current_path);
+            if !remaining_current_file_keys.contains(&current_key)
+                && !self.files.access.has_any_grant_for_path(&current_path)
+            {
+                crate::documents::converter::evict_prepare_cache_path(&current_path);
+            }
+        }
     }
 }
 
@@ -132,6 +183,10 @@ impl StartupFileQueue {
 
     fn discard(&mut self, window_label: &str) {
         self.by_window.remove(window_label);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_window.is_empty()
     }
 }
 
@@ -533,5 +588,119 @@ mod tests {
         let primary: TestFile =
             decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
         assert_eq!(primary.value, "updated");
+    }
+
+    #[tokio::test]
+    async fn revoke_window_preserves_shared_paths_and_clears_all_caches_on_last_window() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+
+        let shared_path = temp.path().join("shared.docx");
+        let only_a_path = temp.path().join("only-a.docx");
+        let only_b_path = temp.path().join("only-b.docx");
+        let shared_bytes = build_docx("shared");
+        let only_a_bytes = build_docx("only-a");
+        let only_b_bytes = build_docx("only-b");
+        tokio::fs::write(&shared_path, &shared_bytes).await.unwrap();
+        tokio::fs::write(&only_a_path, &only_a_bytes).await.unwrap();
+        tokio::fs::write(&only_b_path, &only_b_bytes).await.unwrap();
+
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &only_a_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &only_b_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        crate::documents::converter::seed_word_cache(&shared_path, &shared_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_a_path, &only_a_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_b_path, &only_b_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("font-1", vec![5u8; 16 * 1024]);
+        state.agent_runtime.insert_attachment_session_for_test(
+            "conv-1",
+            "sig-1",
+            &"z".repeat(4096),
+        );
+
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 3);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+        assert_eq!(state.agent_runtime.attachment_cache_stats().0, 1);
+
+        // Revoking win-a evicts only_a.docx while keeping shared.docx, only_b.docx,
+        // FontBytesCache, and attachment_cache intact because win-b is still active.
+        state.revoke_window("win-a");
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &only_a_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &only_b_path
+        ));
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 2);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+        assert_eq!(state.agent_runtime.attachment_cache_stats().0, 1);
+
+        // Revoking the last active window (win-b) clears all three caches completely.
+        state.revoke_window("win-b");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+        assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
     }
 }
