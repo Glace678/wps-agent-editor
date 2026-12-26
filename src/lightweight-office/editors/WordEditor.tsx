@@ -6,7 +6,7 @@ import { SuperDocEditor } from '@superdoc-dev/react'
 import { MousePointer2 } from 'lucide-react'
 import DOMPurify from 'dompurify'
 import type { Editor, SuperDocInstance } from '@superdoc-dev/react'
-import { useEditorStore } from '@/stores/editor.store'
+import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   consumeWheelZoomSteps,
@@ -17,6 +17,7 @@ import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { documentBridge } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
+import { createWordDirtyState } from './word-dirty-state'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord, resolveUniqueWordSavePath } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
@@ -374,11 +375,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return createFullWordEditorModules(initialFaces, language)
   })
   const modulesLanguageRef = useRef<LanguageCode>(language)
-  const lastTransactionRef = useRef<{
-    docChanged: boolean
-    isAgent: boolean
-    addToHistory: unknown
-  } | null>(null)
+  const dirtyStateRef = useRef(createWordDirtyState())
+  const onDirtyRef = useRef(onDirty)
+  onDirtyRef.current = onDirty
   const languageRef = useRef<LanguageCode>(language)
   languageRef.current = language
   const userRef = useRef({ name: t('wordEditor.user'), email: 'user@local' })
@@ -730,6 +729,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
+    dirtyStateRef.current.reset()
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
     if (modulesLanguageRef.current !== languageRef.current) {
@@ -786,6 +786,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
+      dirtyStateRef.current.reset()
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
@@ -1074,6 +1075,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     onRegisterSave(async () => {
       const instance = instanceRef.current
       if (!instance) return
+      const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const blob = await instance.export({ triggerDownload: false })
       if (instanceRef.current !== instance) return
 
@@ -1089,6 +1091,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       })
       if (instanceRef.current !== instance) return
       if (decision === 'reload') {
+        dirtyStateRef.current.reset()
         onSaveSuccess()
         setReloadToken((value) => value + 1)
         return
@@ -1123,22 +1126,37 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       savePathRef.current = target
       // 从 .doc 打开后保存为 .docx，并切换当前路径
       if (target !== filePath) {
-        setCurrentFile(target)
-      } else {
-        // Our write becomes the new conflict baseline. Never fail an already
-        // completed save if the follow-up stat call fails.
-        try {
-          const nextStat = await desktopApi.files.stat(target)
-          if (instanceRef.current === instance) baselineStatRef.current = nextStat
-        } catch (err) {
-          console.warn('[WordEditor] post-save stat failed:', err)
-          if (instanceRef.current === instance) baselineStatRef.current = null
+        if (dirtyStateRef.current.hasEditsSince(saveEpoch)) {
+          onDirtyRef.current()
+          return
         }
+        setCurrentFile(target)
+        onSaveSuccess()
+        return
       }
-      if (instanceRef.current === instance) onSaveSuccess()
+      // Our write becomes the new conflict baseline. Never fail an already
+      // completed save if the follow-up stat call fails.
+      try {
+        const nextStat = await desktopApi.files.stat(target)
+        if (instanceRef.current === instance) baselineStatRef.current = nextStat
+      } catch (err) {
+        console.warn('[WordEditor] post-save stat failed:', err)
+        if (instanceRef.current === instance) baselineStatRef.current = null
+      }
+      if (instanceRef.current !== instance) return
+      if (dirtyStateRef.current.completeSave(saveEpoch)) {
+        onSaveSuccess()
+      } else {
+        onDirtyRef.current()
+      }
     })
     return () => onRegisterSave(null)
   }, [filePath, onRegisterSave, onSaveSuccess, setCurrentFile, t])
+
+  useEffect(
+    () => registerDocumentDirtyProbe(filePath, () => dirtyStateRef.current.isDirty()),
+    [filePath],
+  )
 
   // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
   useEffect(() => {
@@ -1302,28 +1320,37 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           onTransaction={(event: { transaction?: { docChanged?: boolean; getMeta?: (key: string) => unknown } }) => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             const tr = event?.transaction
-            lastTransactionRef.current = {
-              docChanged: Boolean(tr?.docChanged ?? true),
-              isAgent: Boolean(tr?.getMeta?.(AGENT_EDIT_META_KEY) || documentBridge.isAgentMutating()),
-              addToHistory: tr?.getMeta?.('addToHistory'),
+            const outcome = dirtyStateRef.current.recordTransaction(
+              {
+                docChanged: Boolean(tr?.docChanged ?? true),
+                isAgent: Boolean(tr?.getMeta?.(AGENT_EDIT_META_KEY) || documentBridge.isAgentMutating()),
+                addToHistory: tr?.getMeta?.('addToHistory'),
+              },
+              {
+                isReady: isReadyRef.current,
+                isArmed: isInitializedRef.current,
+              },
+            )
+            if (outcome.shouldArm) {
+              armDirtyTracking()
             }
           }}
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
-            const lastTx = lastTransactionRef.current
-            lastTransactionRef.current = null
-            if (isInitializedRef.current) {
-              const isNonUserUpdate = Boolean(
-                documentBridge.isAgentMutating()
-                || (lastTx && (lastTx.isAgent || !lastTx.docChanged || lastTx.addToHistory === false)),
-              )
-              if (!isNonUserUpdate) {
-                documentBridge.markUserEdit()
-              }
-              if (!lastTx || lastTx.docChanged) {
-                onDirty()
-              }
+            const result = dirtyStateRef.current.consumeEditorUpdate({
+              isReady: isReadyRef.current,
+              isArmed: isInitializedRef.current,
+              isAgentMutating: documentBridge.isAgentMutating(),
+            })
+            if (result.armed && !isInitializedRef.current) {
+              armDirtyTracking()
+            }
+            if (result.shouldMarkUserEdit) {
+              documentBridge.markUserEdit()
+            }
+            if (result.shouldMarkDirty) {
+              onDirtyRef.current()
             }
           }}
           onException={(event) => {
