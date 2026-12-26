@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
+import { defaultContext, execfunction, setCellValue } from '@fortune-sheet/core'
 import type { Cell, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
@@ -9,6 +10,7 @@ import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { utcDateToExcelSerial } from '../src/lightweight-office/utils/xlsx-values'
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
@@ -673,7 +675,10 @@ async function assertStrictFormatAndCellValues() {
     const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
     const sheets = await xlsxBufferToSheets(sourceBuffer)
     const firstCell = sheets[0].celldata?.find(({ r, c }) => r === 0 && c === 0)?.v
-    assert.equal(firstCell?.v, '2025-03-09T02:30:45.001')
+    assert.equal(firstCell?.v, utcDateToExcelSerial(stamp))
+    assert.equal(firstCell?.m, '2025-03-09 02:30:45.001')
+    assert.equal(firstCell?.ct?.t, 'd')
+    assert.equal(firstCell?.ct?.fa, 'yyyy-mm-dd hh:mm:ss.000')
     const dateFormula = sheets[0].celldata?.find(({ r, c }) => r === 1 && c === 0)?.v
     assert.equal(dateFormula?.f, '=A1')
     assert.equal(dateFormula?.ct?.t, 'd')
@@ -1792,6 +1797,140 @@ function assertAgentExcelMergedCellsAndBatchRollback(): void {
   ])
 }
 
+async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
+  // 1. date-formula-serial-edate: formula Date results unify on Excel 1900 serial numbers
+  //    and EDATE clamps day-of-month to the target month's last valid day.
+  const ctx = defaultContext(null as never)
+  ctx.currentSheetId = 'date-sheet'
+  const grid: Array<Array<Cell | null>> = Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => null))
+  ctx.luckysheetfile = [{
+    id: 'date-sheet',
+    name: 'Dates',
+    data: grid,
+  }]
+
+  const evalOnly = (formula: string) =>
+    execfunction(ctx, formula, undefined as unknown as number, undefined as unknown as number)
+
+  const evalToCell = (formula: string, r: number, c: number): Cell => {
+    const [, value, normalizedFormula] = execfunction(ctx, formula, r, c, 'date-sheet')
+    setCellValue(ctx, r, c, grid, { v: value, f: normalizedFormula })
+    const cell = grid[r][c]
+    assert.ok(cell, `expected cell at (${r},${c}) after evaluating ${formula}`)
+    return cell
+  }
+
+  // =DATE(2025,1,15) -> serial 45672 with default yyyy-mm-dd format when unset.
+  const a1 = evalToCell('=DATE(2025,1,15)', 0, 0)
+  assert.equal(a1.v, 45672)
+  assert.deepEqual(a1.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+  assert.equal(a1.m, '2025-01-15')
+
+  // Date arithmetic inside formula expressions: =DATE(2025,1,15)+1 -> 45673, +7 -> 45679.
+  assert.equal(evalOnly('=DATE(2025,1,15)+1')[1], 45673)
+  const a2 = evalToCell('=DATE(2025,1,15)+7', 1, 0)
+  assert.equal(a2.v, 45679)
+
+  // =EDATE("2020-01-31", 1) clamps to Feb 29, 2020 (serial 43890), never overflowing to Mar 2.
+  const c1 = evalToCell('=EDATE("2020-01-31", 1)', 0, 2)
+  assert.equal(c1.v, 43890)
+  assert.deepEqual(c1.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+  assert.equal(c1.m, '2020-02-29')
+  assert.equal(evalOnly('=EDATE("2021-01-31", 1)')[1], 44255)
+  assert.equal(evalOnly('=EDATE("2020-03-31", -1)')[1], 43890)
+
+  // =EDATE(A1, 1) referencing a serial date cell -> 2025-02-15 (serial 45703).
+  const b1 = evalToCell('=EDATE(A1, 1)', 0, 1)
+  assert.equal(b1.v, 45703)
+  assert.equal(b1.m, '2025-02-15')
+
+  // B1 - A1 returns exact day count (31) and stays numeric (not formatted as a date).
+  const d1 = evalToCell('=B1-A1', 0, 3)
+  assert.equal(d1.v, 31)
+  assert.equal(d1.ct?.t, 'n')
+  assert.equal(d1.m, '31')
+
+  // Existing explicit custom date format on a cell must be preserved when evaluating a date formula.
+  grid[2][0] = { ct: { fa: 'yyyy/mm/dd', t: 'd' } }
+  const a3 = evalToCell('=DATE(2025,1,15)', 2, 0)
+  assert.equal(a3.v, 45672)
+  assert.deepEqual(a3.ct, { fa: 'yyyy/mm/dd', t: 'd' })
+  assert.equal(a3.m, '2025/01/15')
+
+  // Lotus 1-2-3 1900 leap-year boundary.
+  assert.equal(evalOnly('=DATE(1900,1,1)')[1], 1)
+  assert.equal(evalOnly('=DATE(1900,2,28)')[1], 59)
+  assert.equal(evalOnly('=DATE(1900,3,1)')[1], 61)
+
+  // 2. xlsx-import-date-format & xlsx-export-serial-date across negative and positive time zones.
+  const previousTz = process.env.TZ
+  try {
+    for (const tz of ['America/Los_Angeles', 'Asia/Shanghai']) {
+      process.env.TZ = tz
+      const wb = new ExcelJS.Workbook()
+      const ws = wb.addWorksheet('Report')
+      const jan15 = new Date(Date.UTC(2025, 0, 15))
+      const feb15 = new Date(Date.UTC(2025, 1, 15))
+      ws.getCell('A1').value = jan15
+      ws.getCell('A1').numFmt = 'yyyy-mm-dd'
+      ws.getCell('B1').value = feb15
+      ws.getCell('B1').numFmt = 'yyyy/mm/dd'
+      ws.getCell('C1').value = jan15
+      ws.getCell('C1').numFmt = 'm/d/yyyy'
+      ws.getCell('D1').value = { formula: 'B1-A1', result: 31 }
+      ws.getCell('E1').value = { formula: 'DATE(2025,1,15)+7', result: new Date(Date.UTC(2025, 0, 22)) }
+      ws.getCell('E1').numFmt = 'yyyy-mm-dd'
+
+      const buf = Uint8Array.from(new Uint8Array(await wb.xlsx.writeBuffer())).buffer
+      const imported = await xlsxBufferToSheets(buf)
+      const find = (r: number, c: number) => imported[0].celldata?.find((cell) => cell.r === r && cell.c === c)?.v
+
+      const impA1 = find(0, 0)
+      assert.equal(impA1?.v, 45672, `expected serial 45672 in ${tz}`)
+      assert.equal(impA1?.m, '2025-01-15', `expected yyyy-mm-dd display text in ${tz}`)
+      assert.deepEqual(impA1?.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+
+      const impB1 = find(0, 1)
+      assert.equal(impB1?.v, 45703)
+      assert.equal(impB1?.m, '2025/02/15')
+      assert.deepEqual(impB1?.ct, { fa: 'yyyy/mm/dd', t: 'd' })
+
+      const impC1 = find(0, 2)
+      assert.equal(impC1?.v, 45672)
+      assert.equal(impC1?.m, '1/15/2025')
+      assert.deepEqual(impC1?.ct, { fa: 'm/d/yyyy', t: 'd' })
+
+      const impD1 = find(0, 3)
+      assert.equal(impD1?.v, 31)
+      assert.equal(impD1?.f, '=B1-A1')
+
+      const impE1 = find(0, 4)
+      assert.equal(impE1?.v, 45679)
+      assert.equal(impE1?.m, '2025-01-22')
+      assert.equal(impE1?.f, '=DATE(2025,1,15)+7')
+
+      // Save and reopen: Excel Date cells, numFmt, and date arithmetic survive round-trip.
+      const exportedBuf = await sheetsToXlsxBuffer(imported)
+      const reopenedWb = new ExcelJS.Workbook()
+      await reopenedWb.xlsx.load(exportedBuf)
+      const reopenedWs = reopenedWb.getWorksheet('Report')
+      assert.ok(reopenedWs)
+      assert.deepEqual(reopenedWs.getCell('A1').value, jan15)
+      assert.equal(reopenedWs.getCell('A1').numFmt, 'yyyy-mm-dd')
+      assert.deepEqual(reopenedWs.getCell('B1').value, feb15)
+      assert.equal(reopenedWs.getCell('B1').numFmt, 'yyyy/mm/dd')
+      assert.deepEqual(reopenedWs.getCell('D1').value, { formula: 'B1-A1', result: 31 })
+      assert.deepEqual(reopenedWs.getCell('E1').value, {
+        formula: 'DATE(2025,1,15)+7',
+        result: new Date(Date.UTC(2025, 0, 22)),
+      })
+    }
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ
+    else process.env.TZ = previousTz
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -1808,6 +1947,7 @@ async function main() {
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
+  await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
   console.log('Excel features round-trip passed')
 }
 

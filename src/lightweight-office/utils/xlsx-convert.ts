@@ -5,7 +5,13 @@ import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
 import { applyFortuneCellStyle, createFortuneStyleConverter, parseThemeColors, toFortuneInlineStringRuns } from './xlsx-cell-formats'
 import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
-import { applyFortuneCellValue, normalizeExcelValue } from './xlsx-values'
+import {
+  applyFortuneCellValue,
+  defaultDateNumFmt,
+  formatExcelDateSerial,
+  normalizeExcelValue,
+  utcDateToExcelSerial,
+} from './xlsx-values'
 import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
@@ -155,20 +161,26 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
                 ? 'b'
                 : 'g'
 
+        const dateSerial = isDate ? utcDateToExcelSerial(normalizedValue) : undefined
+        const effectiveNumberFormat = isDate && numberFormat === 'General'
+          ? defaultDateNumFmt(dateSerial!)
+          : numberFormat
         const cellValue = isDate
-          ? normalizedValue.toISOString().slice(0, -1)
+          ? dateSerial
           : normalizedValue
         const displayText = cellValue === undefined
           ? undefined
-          : (isDate || errorValue)
-            ? String(cellValue)
-            : typeof rawValue === 'string'
-              ? rawValue
-              : (typeof rawValue === 'number' || typeof rawValue === 'boolean')
-                ? String(rawValue)
-                : richTextValue !== undefined
-                  ? richTextValue
-                  : (styledCell.text || String(cellValue))
+          : isDate
+            ? formatExcelDateSerial(dateSerial!, effectiveNumberFormat)
+            : errorValue
+              ? String(cellValue)
+              : typeof rawValue === 'string'
+                ? rawValue
+                : (typeof rawValue === 'number' || typeof rawValue === 'boolean')
+                  ? String(rawValue)
+                  : richTextValue !== undefined
+                    ? richTextValue
+                    : (styledCell.text || String(cellValue))
         celldata.push({
           r,
           c,
@@ -177,8 +189,8 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
             m: displayText,
             f: formula,
             ct: richTextRuns
-              ? { fa: numberFormat, t: 'inlineStr', s: richTextRuns }
-              : { fa: numberFormat, t: cellType },
+              ? { fa: effectiveNumberFormat, t: 'inlineStr', s: richTextRuns }
+              : { fa: effectiveNumberFormat, t: cellType },
             ...style,
             ...(ps ? { ps } : {}),
           },
