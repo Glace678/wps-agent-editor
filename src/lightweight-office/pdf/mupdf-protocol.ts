@@ -131,6 +131,7 @@ export type PdfWorkerRequest =
       rotation: PdfRotation
       priority?: 'high' | 'low'
       epoch?: number
+      includeWaeAnnotations?: boolean
     }
   | {
       type: 'extractText'

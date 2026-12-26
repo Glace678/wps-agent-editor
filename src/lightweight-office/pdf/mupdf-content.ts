@@ -12,6 +12,7 @@ export function renderPage(
   pageIndex: number,
   targetWidth: number,
   rotation: PdfRotation,
+  includeWaeAnnotations = false,
 ): PdfRenderResult {
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
@@ -37,7 +38,9 @@ export function renderPage(
       const annotations = page.getAnnotations()
       try {
         for (const annotation of annotations) {
-          if (!readWaeRecord(page, pageIndex, annotation, false)) annotation.run(device, matrix)
+          if (includeWaeAnnotations || !readWaeRecord(page, pageIndex, annotation, false)) {
+            annotation.run(device, matrix)
+          }
         }
       } finally {
         annotations.forEach(destroyObject)

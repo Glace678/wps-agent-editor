@@ -485,7 +485,7 @@ export class MuPdfWorkerClient {
     pageIndex: number,
     targetWidth: number,
     rotation: PdfRotation,
-    options?: { priority?: 'high' | 'low'; epoch?: number },
+    options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean },
   ): Promise<PdfRenderResult> {
     return this.request({
       type: 'render',
@@ -494,6 +494,7 @@ export class MuPdfWorkerClient {
       rotation,
       priority: options?.priority,
       epoch: options?.epoch,
+      includeWaeAnnotations: options?.includeWaeAnnotations,
     })
   }
 

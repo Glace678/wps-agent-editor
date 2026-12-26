@@ -156,6 +156,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       request.pageIndex,
       request.targetWidth,
       request.rotation,
+      request.includeWaeAnnotations,
     )
     renderedPixelsSinceTrim += result.width * result.height
     renderCountSinceTrim += 1
