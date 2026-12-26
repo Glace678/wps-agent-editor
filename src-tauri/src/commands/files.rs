@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::Path, process::Stdio};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 #[cfg(test)]
 use std::{fs::File, io::Read};
 
@@ -261,67 +265,70 @@ pub async fn files_get_home(window: WebviewWindow) -> AppResult<GrantedPath> {
     .await
 }
 
+fn normalize_session_active_key(active: &str) -> String {
+    let path = Path::new(active);
+    let normalized = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|canonical| path_string(&canonical).ok())
+        .unwrap_or_else(|| dunce::simplified(path).to_string_lossy().into_owned());
+    path_key(Path::new(&normalized))
+}
+
 fn load_file_session(owner: &str, files: &FileServices) -> AppResult<FileSessionSnapshot> {
     let stored = files.session.load()?;
-    let (main_directory, stored_main_directory) =
+    let (main_directory, _) =
         restore_session_path(owner, files, stored.main_directory.as_ref(), true);
-    let (current_directory, stored_current_directory) =
+    let (current_directory, _) =
         restore_session_path(owner, files, stored.current_directory.as_ref(), true);
 
     let mut recent_directories = Vec::new();
-    let mut stored_recent_directories = Vec::new();
     let mut seen_directories = HashSet::new();
     for entry in stored
         .recent_directories
         .iter()
         .take(MAX_SESSION_DIRECTORIES)
     {
-        let (Some(grant), Some(restored)) = restore_session_path(owner, files, Some(entry), true)
-        else {
+        let (Some(grant), _) = restore_session_path(owner, files, Some(entry), true) else {
             continue;
         };
-        if seen_directories.insert(path_key(Path::new(&restored.path))) {
+        if seen_directories.insert(path_key(Path::new(&grant.path))) {
             recent_directories.push(grant);
-            stored_recent_directories.push(restored);
         }
     }
 
-    let active_key = stored
+    let raw_active_key = stored
         .active_file
         .as_ref()
         .map(|path| path_key(Path::new(path)));
+    let normalized_active_key = stored
+        .active_file
+        .as_deref()
+        .map(normalize_session_active_key);
     let mut active_file = None;
     let mut open_files = Vec::new();
-    let mut stored_open_files = Vec::new();
     let mut seen_files = HashSet::new();
     for entry in stored.open_files.iter().take(MAX_SESSION_FILES) {
         let original_key = path_key(Path::new(&entry.path));
-        let (Some(grant), Some(restored)) = restore_session_path(owner, files, Some(entry), false)
-        else {
+        let (Some(grant), _) = restore_session_path(owner, files, Some(entry), false) else {
             continue;
         };
-        if !seen_files.insert(path_key(Path::new(&restored.path))) {
+        let restored_key = path_key(Path::new(&grant.path));
+        if !seen_files.insert(restored_key.clone()) {
             continue;
         }
-        if active_key.as_ref().is_some_and(|key| key == &original_key) {
+        let matches_active = raw_active_key
+            .as_ref()
+            .is_some_and(|key| key == &original_key || key == &restored_key)
+            || normalized_active_key
+                .as_ref()
+                .is_some_and(|key| key == &original_key || key == &restored_key);
+        if matches_active {
             active_file = Some(grant.path.clone());
         }
         open_files.push(grant);
-        stored_open_files.push(restored);
     }
     if active_file.is_none() {
         active_file = open_files.last().map(|entry| entry.path.clone());
-    }
-
-    let sanitized = StoredFileSession {
-        main_directory: stored_main_directory,
-        current_directory: stored_current_directory,
-        recent_directories: stored_recent_directories,
-        open_files: stored_open_files,
-        active_file: active_file.clone(),
-    };
-    if sanitized != stored {
-        files.session.save(&sanitized)?;
     }
 
     Ok(FileSessionSnapshot {
@@ -368,7 +375,7 @@ fn save_file_session(
 
     let active_file = match session.active_file {
         Some(active) => {
-            let key = path_key(Path::new(&active));
+            let key = normalize_session_active_key(&active);
             Some(
                 open_files
                     .iter()
@@ -509,6 +516,80 @@ pub async fn files_stat(
     .await
 }
 
+fn resolve_rename_source(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<PathBuf> {
+    files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))
+}
+
+async fn drain_history_before_rename(files: &FileServices, old_path: &Path) {
+    // Calling move_history with identical source and destination drains any
+    // pending open-time background snapshots and synchronizes with the history
+    // store lock without mutating disk or failing on history index errors.
+    if let Err(error) = files.history.move_history(old_path, old_path).await {
+        log::warn!(
+            "Failed to drain pending history snapshots before renaming {}: {error}",
+            old_path.display()
+        );
+    }
+}
+
+type RenamedFileGrant = (PathBuf, PathBuf, GrantedPath);
+
+fn perform_rename_and_swap_grants(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    files: &FileServices,
+) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
+    let old_path = resolve_rename_source(owner, path, grant_id, files)?;
+    let (result, new_path) = operations::rename_file(&old_path, new_name)?;
+    let Some(new_path) = new_path else {
+        return Ok((result, None));
+    };
+
+    let granted =
+        files
+            .access
+            .grant_existing(owner, &new_path, true, GrantSource::CurrentDocument)?;
+    if path_key(&old_path) != path_key(&new_path) {
+        files.access.revoke_owner_path(owner, &old_path);
+    }
+    Ok((result, Some((old_path, new_path, granted))))
+}
+
+async fn apply_post_rename_metadata(
+    files: &FileServices,
+    old_path: &Path,
+    new_path: &Path,
+) -> Option<Vec<crate::files::models::StoredRecentFile>> {
+    let recent = match files.recent.rename(old_path, new_path).await {
+        Ok(entries) => Some(entries),
+        Err(error) => {
+            log::warn!(
+                "Failed to update recent files after renaming {} to {}: {error}",
+                old_path.display(),
+                new_path.display()
+            );
+            None
+        }
+    };
+    if let Err(error) = files.history.move_history(old_path, new_path).await {
+        log::warn!(
+            "Failed to move file history after renaming {} to {}: {error}",
+            old_path.display(),
+            new_path.display()
+        );
+    }
+    recent
+}
+
 #[tauri::command]
 pub async fn files_rename(
     path: String,
@@ -519,27 +600,26 @@ pub async fn files_rename(
 ) -> AppResult<FileOperationResult> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
+    let path_for_resolve = path.clone();
+    let grant_for_resolve = grant_id.clone();
+    let owner_for_resolve = owner.clone();
+    let old_path = run_blocking_file_task("File rename resolve task", move || {
+        let state = app.state::<AppState>();
+        resolve_rename_source(
+            &owner_for_resolve,
+            &path_for_resolve,
+            &grant_for_resolve,
+            &state.files,
+        )
+    })
+    .await?;
+
+    drain_history_before_rename(&state.files, &old_path).await;
+
+    let app = window.app_handle().clone();
     let (mut result, renamed) = run_blocking_file_task("File rename task", move || {
         let state = app.state::<AppState>();
-        let old_path = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let (result, new_path) = operations::rename_file(&old_path, &new_name)?;
-        let Some(new_path) = new_path else {
-            return Ok((result, None));
-        };
-
-        let granted = state.files.access.grant_existing(
-            &owner,
-            &new_path,
-            true,
-            GrantSource::CurrentDocument,
-        )?;
-        if path_key(&old_path) != path_key(&new_path) {
-            state.files.access.revoke_owner_path(&owner, &old_path);
-        }
-        Ok((result, Some((old_path, new_path, granted))))
+        perform_rename_and_swap_grants(&owner, &path, &grant_id, &new_name, &state.files)
     })
     .await?;
 
@@ -547,15 +627,21 @@ pub async fn files_rename(
         return Ok(result);
     };
 
-    let recent = state.files.recent.rename(&old_path, &new_path).await?;
-    state
-        .files
-        .history
-        .move_history(&old_path, &new_path)
-        .await?;
+    let recent = apply_post_rename_metadata(&state.files, &old_path, &new_path).await;
     result.path = Some(granted.path);
     result.grant_id = Some(granted.grant_id);
-    result.recent = Some(grant_recent_async(&window, recent).await?);
+    if let Some(entries) = recent {
+        match grant_recent_async(&window, entries).await {
+            Ok(granted_recent) => result.recent = Some(granted_recent),
+            Err(error) => {
+                log::warn!(
+                    "Failed to grant recent files after renaming {} to {}: {error}",
+                    old_path.display(),
+                    new_path.display()
+                );
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -1238,5 +1324,313 @@ mod tests {
         let entries = list_result.unwrap().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "notes.txt");
+    }
+
+    fn assert_no_leaked_tmp_files(root: &Path) {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".tmp"))
+                {
+                    panic!("leaked temporary file: {}", path.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn d06_commands_files_session_active_file_mismatch_and_offline_wipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        let nested = workspace.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let online_file = workspace.join("document.txt");
+        std::fs::write(&online_file, "online content").unwrap();
+        let services = FileServices::new(data.clone(), temp.path().to_path_buf()).unwrap();
+
+        let file_grant = services
+            .access
+            .grant_existing("main", &online_file, true, GrantSource::Dialog)
+            .unwrap();
+        let non_canonical_active = nested
+            .join("..")
+            .join("document.txt")
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(non_canonical_active, file_grant.path);
+
+        // Saving with a non-canonical activeFile pointing to an open file must succeed
+        // and persist the canonical path from open_files.
+        save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![PathAccessRequest {
+                    path: file_grant.path.clone(),
+                    grant_id: file_grant.grant_id.clone(),
+                }],
+                active_file: Some(non_canonical_active),
+            },
+        )
+        .unwrap();
+        let saved = services.session.load().unwrap();
+        assert_eq!(saved.active_file.as_deref(), Some(file_grant.path.as_str()));
+
+        // An activeFile that does not match any open file must still be rejected.
+        let other_file = workspace.join("not-open.txt");
+        std::fs::write(&other_file, "other").unwrap();
+        let err = save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![PathAccessRequest {
+                    path: file_grant.path.clone(),
+                    grant_id: file_grant.grant_id.clone(),
+                }],
+                active_file: Some(other_file.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid-argument");
+
+        // Loading a session containing transiently offline paths must skip them for live
+        // grants without overwriting file-session.json on disk.
+        let offline_dir = StoredSessionPath {
+            path: temp
+                .path()
+                .join("detached-volume")
+                .to_string_lossy()
+                .into_owned(),
+            writable: true,
+        };
+        let offline_file = StoredSessionPath {
+            path: temp
+                .path()
+                .join("detached-volume")
+                .join("offline.txt")
+                .to_string_lossy()
+                .into_owned(),
+            writable: true,
+        };
+        let persisted = StoredFileSession {
+            main_directory: Some(offline_dir.clone()),
+            current_directory: None,
+            recent_directories: vec![offline_dir],
+            open_files: vec![
+                StoredSessionPath {
+                    path: file_grant.path.clone(),
+                    writable: true,
+                },
+                offline_file.clone(),
+            ],
+            active_file: Some(offline_file.path.clone()),
+        };
+        services.session.save(&persisted).unwrap();
+        let raw_before = std::fs::read(data.join("file-session.json")).unwrap();
+
+        let snapshot = load_file_session("main", &services).unwrap();
+        assert!(snapshot.main_directory.is_none());
+        assert!(snapshot.recent_directories.is_empty());
+        assert_eq!(snapshot.open_files.len(), 1);
+        assert_eq!(snapshot.open_files[0].path, file_grant.path);
+        assert_eq!(
+            snapshot.active_file.as_deref(),
+            Some(file_grant.path.as_str())
+        );
+
+        let raw_after = std::fs::read(data.join("file-session.json")).unwrap();
+        assert_eq!(
+            raw_after, raw_before,
+            "load_file_session must not overwrite file-session.json or erase offline entries"
+        );
+        assert_eq!(services.session.load().unwrap(), persisted);
+        assert_no_leaked_tmp_files(&data);
+    }
+
+    async fn run_rename_flow_for_test(
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        new_name: &str,
+        files: &FileServices,
+    ) -> AppResult<FileOperationResult> {
+        let old_path = resolve_rename_source(owner, path, grant_id, files)?;
+        drain_history_before_rename(files, &old_path).await;
+        let (mut result, renamed) =
+            perform_rename_and_swap_grants(owner, path, grant_id, new_name, files)?;
+        let Some((old_path, new_path, granted)) = renamed else {
+            return Ok(result);
+        };
+        let recent = apply_post_rename_metadata(files, &old_path, &new_path).await;
+        result.path = Some(granted.path);
+        result.grant_id = Some(granted.grant_id);
+        if let Some(entries) = recent {
+            result.recent = Some(grant_recent(owner, files, entries));
+        }
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn files_rename_drains_pending_history_before_disk_rename_and_moves_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_file = workspace.join("before.txt");
+        std::fs::write(&old_file, b"initial draft").unwrap();
+
+        let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &old_file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let canonical_old = services
+            .access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap();
+
+        // Simulate files_open scheduling a background snapshot immediately before rename.
+        services.history.snapshot_background(&canonical_old);
+
+        let result =
+            run_rename_flow_for_test("main", &grant.path, &grant.grant_id, "after.txt", &services)
+                .await
+                .unwrap();
+        assert!(result.success);
+        let new_path_str = result.path.expect("renamed path");
+        let new_grant_id = result.grant_id.expect("renamed grant id");
+
+        assert!(!old_file.exists());
+        let new_file = workspace.join("after.txt");
+        assert_eq!(std::fs::read(&new_file).unwrap(), b"initial draft");
+
+        // Old grant must be revoked; new grant must resolve to the renamed file.
+        assert_eq!(
+            services
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+        let canonical_new = services
+            .access
+            .resolve("main", &new_path_str, &new_grant_id, true, Some(false))
+            .unwrap();
+
+        // The pending open-time snapshot must have been drained before disk rename and
+        // moved to the new path's history directory.
+        let versions = services.history.list(&canonical_new).await.unwrap();
+        assert_eq!(
+            versions.len(),
+            1,
+            "expected open-time background snapshot to be preserved across rename"
+        );
+        assert_no_leaked_tmp_files(&data);
+        assert_no_leaked_tmp_files(&workspace);
+    }
+
+    #[tokio::test]
+    async fn files_rename_succeeds_best_effort_when_recent_or_history_store_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_file = workspace.join("report.txt");
+        std::fs::write(&old_file, b"important content").unwrap();
+
+        let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &old_file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let canonical_old = services
+            .access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap();
+        assert!(services
+            .history
+            .snapshot(&canonical_old, true)
+            .await
+            .unwrap());
+
+        // Trigger UNSUPPORTED_DATA_VERSION in recent-files.json so recent.rename fails.
+        std::fs::write(
+            data.join("recent-files.json"),
+            br#"{"version":2,"entries":[]}"#,
+        )
+        .unwrap();
+
+        // Also make file-history read-only on Unix so history.move_history fails.
+        let history_root = data.join("file-history");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+
+        let rename_outcome =
+            run_rename_flow_for_test("main", &grant.path, &grant.grant_id, "final.txt", &services)
+                .await;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let result = rename_outcome.expect("rename must not abort after disk rename");
+        assert!(result.success);
+        let new_path_str = result.path.expect("new path must be returned");
+        let new_grant_id = result.grant_id.expect("new grant_id must be returned");
+        assert!(
+            result.recent.is_none(),
+            "recent should be omitted when recent store update fails"
+        );
+
+        // Disk rename succeeded, old grant is revoked, and new grant is usable.
+        assert!(!old_file.exists());
+        assert_eq!(
+            std::fs::read(workspace.join("final.txt")).unwrap(),
+            b"important content"
+        );
+        assert_eq!(
+            services
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+        assert!(services
+            .access
+            .resolve("main", &new_path_str, &new_grant_id, true, Some(false))
+            .is_ok());
+
+        // UNSUPPORTED_DATA_VERSION check on recent store must remain intact.
+        assert_eq!(
+            services.recent.list().await.unwrap_err().code,
+            "unsupported-data-version"
+        );
+        assert_no_leaked_tmp_files(&data);
+        assert_no_leaked_tmp_files(&workspace);
     }
 }
