@@ -140,6 +140,7 @@ export function RenameDialog({
         ref={inputRef}
         className="h-8 w-full rounded-lg border border-input bg-background px-3 text-[13px] outline-none focus:ring-2 focus:ring-ring"
         value={value}
+        aria-label={t('recentFiles.renamePlaceholder')}
         placeholder={t('recentFiles.renamePlaceholder')}
         onChange={(event) => {
           setValue(event.target.value)
@@ -149,7 +150,7 @@ export function RenameDialog({
           if (event.key === 'Enter') void submit()
         }}
       />
-      {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <Button variant="outline" size="sm" onClick={onClose}>{t('recentFiles.cancel')}</Button>
         <Button size="sm" disabled={busy || !value.trim()} onClick={() => void submit()}>
@@ -226,7 +227,7 @@ export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; 
         </div>
       )}
       {warning && <p className="mb-2 text-xs text-amber-600 dark:text-amber-400">{warning}</p>}
-      {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
       <div className="flex flex-col gap-2">
         <button type="button" className={optionClass} onClick={() => void copyFile()}>
           {copied === 'file' ? <Check className="h-4 w-4 shrink-0 text-green-500" /> : <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />}
@@ -329,7 +330,7 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
         <FileIcon filePath={file.path} />
         <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
       </div>
-      {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
       {confirming ? (
         <div>
           <p className="py-2 text-[13px]">

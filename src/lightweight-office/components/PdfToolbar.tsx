@@ -221,7 +221,20 @@ function useFixedToolbarPopup(width: number) {
   useLayoutEffect(() => {
     if (!open) return
     updatePosition()
-    const frame = requestAnimationFrame(updatePosition)
+    const focusOption = () => {
+      const popup = popupRef.current
+      if (!popup) return
+      const selected = popup.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
+        ?? popup.querySelector<HTMLElement>('[role="option"]')
+      selected?.focus()
+    }
+    focusOption()
+    const frame = requestAnimationFrame(() => {
+      updatePosition()
+      if (popupRef.current && !popupRef.current.contains(document.activeElement)) {
+        focusOption()
+      }
+    })
     return () => cancelAnimationFrame(frame)
   }, [open, updatePosition])
 
@@ -330,6 +343,37 @@ export function PdfToolbar({
     toggle: toggleColorDropdown,
     triggerRef: colorTriggerRef,
   } = useFixedToolbarPopup(236)
+
+  const handleListboxKeyDown = useCallback((
+    container: HTMLElement | null,
+    event: React.KeyboardEvent<HTMLElement>,
+    columns = 1,
+  ) => {
+    if (!container) return
+    const options = [...container.querySelectorAll<HTMLElement>('[role="option"]')]
+    if (options.length === 0) return
+    const currentIndex = options.indexOf(document.activeElement as HTMLElement)
+    const active = currentIndex >= 0 ? currentIndex : 0
+    let nextIndex: number | null = null
+    if (columns > 1) {
+      if (event.key === 'ArrowRight') nextIndex = (active + 1) % options.length
+      else if (event.key === 'ArrowLeft') nextIndex = (active - 1 + options.length) % options.length
+      else if (event.key === 'ArrowDown') nextIndex = Math.min(options.length - 1, active + columns)
+      else if (event.key === 'ArrowUp') nextIndex = Math.max(0, active - columns)
+      else if (event.key === 'Home') nextIndex = 0
+      else if (event.key === 'End') nextIndex = options.length - 1
+    } else {
+      if (event.key === 'ArrowDown') nextIndex = (active + 1) % options.length
+      else if (event.key === 'ArrowUp') nextIndex = (active - 1 + options.length) % options.length
+      else if (event.key === 'Home') nextIndex = 0
+      else if (event.key === 'End') nextIndex = options.length - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    const target = options[nextIndex]
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   // 输入框未聚焦时跟随当前页
   useEffect(() => {
@@ -477,6 +521,12 @@ export function PdfToolbar({
                     data-testid="pdf-font-family"
                     aria-expanded={fontDropdownOpen}
                     onClick={toggleFontDropdown}
+                    onKeyDown={(event) => {
+                      if (!fontDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleFontDropdown()
+                      }
+                    }}
                     style={{ fontFamily, maxWidth: 140 }}
                   >
                     <span className="truncate">{fontFamily}</span>
@@ -494,7 +544,9 @@ export function PdfToolbar({
                       visibility: fontPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontFamily')}
                     data-testid="pdf-font-family-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
                   >
                     {fontFamilies.map((family) => (
                       <button
@@ -503,14 +555,14 @@ export function PdfToolbar({
                         role="option"
                         aria-selected={fontFamily === family}
                         className={cn(
-                          'block w-full truncate rounded px-2 py-1 text-left text-[12px]',
+                          'block w-full truncate rounded px-2 py-1 text-left text-[12px] outline-none focus-visible:ring-1 focus-visible:ring-ring',
                           'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
                           fontFamily === family && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
                         )}
                         style={{ fontFamily: family }}
                         onClick={() => {
                           onSetFontFamily(family)
-                          closeFontDropdown()
+                          closeFontDropdown(true)
                         }}
                       >
                         {family}
@@ -534,6 +586,12 @@ export function PdfToolbar({
                     data-testid="pdf-font-size"
                     aria-expanded={fontSizeDropdownOpen}
                     onClick={toggleFontSizeDropdown}
+                    onKeyDown={(event) => {
+                      if (!fontSizeDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleFontSizeDropdown()
+                      }
+                    }}
                   >
                     <span className="min-w-0 truncate tabular-nums">{formatPdfFontSizeLabel(fontSize)}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
@@ -550,7 +608,9 @@ export function PdfToolbar({
                       visibility: fontSizePopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontSize')}
                     data-testid="pdf-font-size-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
                   >
                     {fontSizeOptions.map((size) => (
                       <button
@@ -559,13 +619,13 @@ export function PdfToolbar({
                         role="option"
                         aria-selected={Math.abs(fontSize - size) < 0.1}
                         className={cn(
-                          'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums',
+                          'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring',
                           'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
                           Math.abs(fontSize - size) < 0.1 && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
                         )}
                         onClick={() => {
                           onSetFontSize(size)
-                          closeFontSizeDropdown()
+                          closeFontSizeDropdown(true)
                         }}
                       >
                         {size}
@@ -623,8 +683,15 @@ export function PdfToolbar({
                     type="button"
                     className="relative flex h-7 w-7 items-center justify-center rounded-[4px] hover:bg-black/[0.07] dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-color"
+                    aria-label={t('pdfViewer.toolbarFontColor')}
                     aria-expanded={colorDropdownOpen}
                     onClick={toggleColorDropdown}
+                    onKeyDown={(event) => {
+                      if (!colorDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleColorDropdown()
+                      }
+                    }}
                   >
                     <svg viewBox="0 0 24 24" className={ICON} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <path d="M4 20h16" />
@@ -648,7 +715,9 @@ export function PdfToolbar({
                       visibility: colorPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontColor')}
                     data-testid="pdf-font-color-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
                   >
                     {PDF_COLORS.map((color) => (
                       <button
@@ -658,13 +727,13 @@ export function PdfToolbar({
                         aria-selected={fontColor === color}
                         aria-label={color}
                         className={cn(
-                          'h-5 w-5 rounded border border-black/10 transition-transform hover:scale-110 dark:border-white/20',
+                          'h-5 w-5 rounded border border-black/10 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/20',
                           fontColor === color && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
                         )}
                         style={{ backgroundColor: color }}
                         onClick={() => {
                           onSetFontColor(color)
-                          closeColorDropdown()
+                          closeColorDropdown(true)
                         }}
                       />
                     ))}
