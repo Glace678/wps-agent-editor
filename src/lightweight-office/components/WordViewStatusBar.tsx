@@ -36,6 +36,8 @@ export interface WordOutlineItem {
   level: number
   text: string
   nodeId: string
+  pos?: number
+  ordinal?: number
 }
 
 export interface WordViewSnapshot {
