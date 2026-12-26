@@ -2,7 +2,7 @@
    Word 顶部工具栏 —— 与 Excel（FortuneSheet）工具栏同风格。
    superdoc 1.44.0 结构约束：
    - .button-group 的 justify-content / min-width 是内联样式，覆盖需 !important
-   - 编辑/修订/查看模式入口由工具栏配置隐藏，内部始终保持编辑状态
+   - 编辑/修订/查看模式入口与批注按钮接入工具栏，窄容器下按溢出策略收纳进 ⋯
    - 溢出 ⋯ 固定在 center 组并绝对定位到最右
    - 字体/字号等下拉被 Teleport 到 <body>，面板作用域样式够不到
      → 暗色 --sd-ui-dropdown-* 令牌挂在 .dark 根上（--sd-ui-* 仅 SuperDoc 消费）
@@ -1105,6 +1105,69 @@ body .link-input-ctn .go-to-anchor a:hover {
 
 .word-editor-panel .word-document-layout .superdoc-spread > .superdoc-page {
   margin: 0 !important;
+}
+
+/* 文档模式下拉按钮（编辑 / 修订 / 查看）：紧凑贴合 35px 工具栏 */
+.word-editor-panel .superdoc-toolbar .sd-toolbar-item--doc-mode {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 6px !important;
+  gap: 4px !important;
+  white-space: nowrap;
+}
+
+.word-editor-panel .superdoc-toolbar .sd-toolbar-item--doc-mode .sd-button-label {
+  font-size: 12px !important;
+  line-height: 1 !important;
+  white-space: nowrap;
+}
+
+/* 批注侧栏与窄视口批注浮层：不裁切正文、支持独立滚动并适配暗色主题 */
+.word-editor-panel .superdoc.superdoc--with-sidebar {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: stretch !important;
+  width: 100% !important;
+  max-width: 100% !important;
+}
+
+.word-editor-panel .superdoc.superdoc--with-sidebar > .superdoc__layers {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+}
+
+.word-editor-panel .superdoc__right-sidebar {
+  flex: 0 0 300px !important;
+  width: 300px !important;
+  min-width: 260px !important;
+  max-width: 320px !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
+  padding: 10px 8px !important;
+  border-left: 1px solid var(--sd-ui-border, #e0e0e0);
+  background: var(--sd-ui-toolbar-bg, #fafafc);
+}
+
+.word-editor-panel .superdoc__right-sidebar .floating-comments {
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+.word-editor-panel .superdoc__compact-comment-popover {
+  z-index: 25 !important;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+}
+
+.dark .word-editor-panel .superdoc__right-sidebar {
+  border-left-color: #2e2e2e;
+  background: #141414;
+  color: #e5e7eb;
 }
 
 /* Bottom-right Word view and zoom controls. The bar remains outside the
