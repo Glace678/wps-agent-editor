@@ -17,7 +17,84 @@ function noteText(note: unknown): string {
   return ''
 }
 
-export type FortuneCommentEntry = { r: number; c: number; value: string; isShow?: boolean }
+export type FortuneCommentEntry = {
+  r: number
+  c: number
+  value: string
+  isShow?: boolean
+  author?: string
+  richText?: ExcelJS.RichText[]
+}
+
+type ExtendedFortuneComment = NonNullable<Cell['ps']> & {
+  author?: string
+  richText?: ExcelJS.RichText[]
+}
+
+type ExtendedExcelColor = Partial<ExcelJS.Color> & {
+  tint?: number
+  indexed?: number
+}
+
+function richTextToPlainText(runs: ExcelJS.RichText[]): string {
+  return runs.map((run) => String(run?.text ?? '')).join('')
+}
+
+function cloneRichTextFont(font: unknown): Partial<ExcelJS.Font> | undefined {
+  if (!font || typeof font !== 'object') return undefined
+  const src = font as Partial<ExcelJS.Font> & { color?: ExtendedExcelColor }
+  const out: Partial<ExcelJS.Font> = {}
+  if (typeof src.bold === 'boolean') out.bold = src.bold
+  if (typeof src.italic === 'boolean') out.italic = src.italic
+  if (src.underline !== undefined) out.underline = src.underline
+  if (typeof src.strike === 'boolean') out.strike = src.strike
+  if (typeof src.size === 'number' && Number.isFinite(src.size) && src.size > 0) out.size = src.size
+  if (typeof src.name === 'string' && src.name.length > 0) out.name = src.name
+  if (typeof src.family === 'number' && Number.isFinite(src.family)) out.family = src.family
+  if (typeof src.charset === 'number' && Number.isFinite(src.charset)) out.charset = src.charset
+  if (src.scheme !== undefined) out.scheme = src.scheme
+  if (src.vertAlign !== undefined) out.vertAlign = src.vertAlign
+  if (typeof src.outline === 'boolean') out.outline = src.outline
+  if (src.color && typeof src.color === 'object') {
+    const color: ExtendedExcelColor = {}
+    if (typeof src.color.argb === 'string' && src.color.argb.length > 0) {
+      color.argb = src.color.argb
+    } else if (typeof src.color.theme === 'number' && Number.isFinite(src.color.theme)) {
+      color.theme = src.color.theme
+      if (typeof src.color.tint === 'number' && Number.isFinite(src.color.tint)) {
+        color.tint = src.color.tint
+      }
+    } else if (typeof src.color.indexed === 'number' && Number.isFinite(src.color.indexed)) {
+      color.indexed = src.color.indexed
+    }
+    if (Object.keys(color).length > 0) {
+      out.color = color
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function extractNoteRichText(note: unknown): ExcelJS.RichText[] | undefined {
+  if (!note || typeof note !== 'object') return undefined
+  const texts = (note as { texts?: unknown }).texts
+  if (!Array.isArray(texts) || texts.length === 0) return undefined
+  let hasFormattedRun = false
+  const runs: ExcelJS.RichText[] = []
+  for (const rawRun of texts) {
+    const runObj = (rawRun && typeof rawRun === 'object')
+      ? rawRun as { text?: unknown; font?: unknown }
+      : {}
+    const text = String(runObj.text ?? '')
+    const font = cloneRichTextFont(runObj.font)
+    if (font) {
+      hasFormattedRun = true
+      runs.push({ text, font })
+    } else {
+      runs.push({ text })
+    }
+  }
+  return hasFormattedRun ? runs : undefined
+}
 
 export type XlsxCommentMetadata = {
   fallbackCommentsBySheet: Map<number, FortuneCommentEntry[]>
@@ -81,8 +158,23 @@ const ATTR_TARGET_PATTERN = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TYPE_PATTERN = /(?:^|\s)Type\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TARGET_MODE_PATTERN = /(?:^|\s)TargetMode\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_REF_PATTERN = /(?:^|\s)ref\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_AUTHOR_ID_PATTERN = /(?:^|\s)authorId\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_VAL_PATTERN = /(?:^|\s)val\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_RGB_PATTERN = /(?:^|\s)rgb\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_THEME_PATTERN = /(?:^|\s)theme\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_TINT_PATTERN = /(?:^|\s)tint\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_INDEXED_PATTERN = /(?:^|\s)indexed\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_STYLE_PATTERN = /(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_OBJECT_TYPE_PATTERN = /(?:^|\s)ObjectType\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
 
 function extractAttr(attrs: string, pattern: RegExp): string | undefined {
   const match = pattern.exec(attrs)
@@ -169,41 +261,183 @@ function parseWorkbookSheetRelIds(workbookXml: string): string[] {
   return relIds
 }
 
-function extractCommentTextFromXml(commentBody: string): string {
+function parseXmlBooleanFlag(attrs: string): boolean {
+  const rawVal = extractAttr(attrs, ATTR_VAL_PATTERN)
+  if (rawVal === undefined) return true
+  const normalized = rawVal.trim().toLowerCase()
+  return normalized !== '0' && normalized !== 'false'
+}
+
+function parseRunPropertiesXml(rPrBody: string): Partial<ExcelJS.Font> | undefined {
+  const font: Partial<ExcelJS.Font> = {}
+
+  const boldMatch = /<(?:[A-Za-z_][\w.-]*:)?b\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?b>)/i.exec(rPrBody)
+  if (boldMatch && parseXmlBooleanFlag(boldMatch[1] ?? '')) {
+    font.bold = true
+  }
+
+  const italicMatch = /<(?:[A-Za-z_][\w.-]*:)?i\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?i>)/i.exec(rPrBody)
+  if (italicMatch && parseXmlBooleanFlag(italicMatch[1] ?? '')) {
+    font.italic = true
+  }
+
+  const strikeMatch = /<(?:[A-Za-z_][\w.-]*:)?strike\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?strike>)/i.exec(rPrBody)
+  if (strikeMatch && parseXmlBooleanFlag(strikeMatch[1] ?? '')) {
+    font.strike = true
+  }
+
+  const underlineMatch = /<(?:[A-Za-z_][\w.-]*:)?u\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?u>)/i.exec(rPrBody)
+  if (underlineMatch) {
+    const rawVal = extractAttr(underlineMatch[1] ?? '', ATTR_VAL_PATTERN)
+    if (rawVal === undefined) {
+      font.underline = true
+    } else {
+      const normalized = rawVal.trim()
+      if (normalized === 'single' || normalized === 'double' || normalized === 'singleAccounting' || normalized === 'doubleAccounting') {
+        font.underline = normalized
+      } else if (normalized.toLowerCase() === 'true' || normalized === '1') {
+        font.underline = true
+      }
+    }
+  }
+
+  const sizeMatch = /<(?:[A-Za-z_][\w.-]*:)?sz\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?sz>)/i.exec(rPrBody)
+  if (sizeMatch) {
+    const rawSize = extractAttr(sizeMatch[1] ?? '', ATTR_VAL_PATTERN)
+    const size = rawSize !== undefined ? Number.parseFloat(rawSize) : Number.NaN
+    if (Number.isFinite(size) && size > 0) {
+      font.size = size
+    }
+  }
+
+  const fontNameMatch = /<(?:[A-Za-z_][\w.-]*:)?(?:rFont|name)\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?(?:rFont|name)>)/i.exec(rPrBody)
+  if (fontNameMatch) {
+    const name = extractAttr(fontNameMatch[1] ?? '', ATTR_VAL_PATTERN)
+    if (name) {
+      font.name = name
+    }
+  }
+
+  const colorMatch = /<(?:[A-Za-z_][\w.-]*:)?color\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?color>)/i.exec(rPrBody)
+  if (colorMatch) {
+    const colorAttrs = colorMatch[1] ?? ''
+    const rgb = extractAttr(colorAttrs, ATTR_RGB_PATTERN)
+    const themeRaw = extractAttr(colorAttrs, ATTR_THEME_PATTERN)
+    const indexedRaw = extractAttr(colorAttrs, ATTR_INDEXED_PATTERN)
+    const color: ExtendedExcelColor = {}
+    if (rgb) {
+      color.argb = rgb
+    } else if (themeRaw !== undefined) {
+      const theme = Number.parseInt(themeRaw, 10)
+      if (Number.isFinite(theme)) {
+        color.theme = theme
+        const tintRaw = extractAttr(colorAttrs, ATTR_TINT_PATTERN)
+        if (tintRaw !== undefined) {
+          const tint = Number.parseFloat(tintRaw)
+          if (Number.isFinite(tint)) color.tint = tint
+        }
+      }
+    } else if (indexedRaw !== undefined) {
+      const indexed = Number.parseInt(indexedRaw, 10)
+      if (Number.isFinite(indexed)) {
+        color.indexed = indexed
+      }
+    }
+    if (Object.keys(color).length > 0) {
+      font.color = color
+    }
+  }
+
+  return Object.keys(font).length > 0 ? font : undefined
+}
+
+function parseAuthorsXml(xml: string): string[] {
+  const authors: string[] = []
+  const authorsBlockMatch = /<(?:[A-Za-z_][\w.-]*:)?authors\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?authors>/i.exec(xml)
+  if (!authorsBlockMatch) return authors
+  const authorsBody = authorsBlockMatch[1] ?? ''
+  const authorPattern = /<(?:[A-Za-z_][\w.-]*:)?author\b[^>]*(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?author>)/gi
+  let match: RegExpExecArray | null
+  while ((match = authorPattern.exec(authorsBody)) !== null) {
+    authors.push(decodeXmlEntities(match[1] ?? ''))
+  }
+  return authors
+}
+
+function extractCommentContentFromXml(commentBody: string): { value: string; richText?: ExcelJS.RichText[] } {
   const cleanedBody = commentBody
     .replace(/<(?:[A-Za-z_][\w.-]*:)?text\b[^>]*\/>/gi, '')
   const textMatch = /<(?:[A-Za-z_][\w.-]*:)?text\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?text>/i.exec(cleanedBody)
-  if (!textMatch) return ''
+  if (!textMatch) return { value: '' }
   const textBody = textMatch[1]
     .replace(/<(?:[A-Za-z_][\w.-]*:)?rPh\b[^>]*>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?rPh>/gi, '')
-    .replace(/<(?:[A-Za-z_][\w.-]*:)?t\b[^>]*\/>/gi, '')
+
+  const rPattern = /<(?:[A-Za-z_][\w.-]*:)?r\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?r>/gi
+  const runs: ExcelJS.RichText[] = []
+  let hasFormattedRun = false
+  let rMatch: RegExpExecArray | null
+  while ((rMatch = rPattern.exec(textBody)) !== null) {
+    const runBody = rMatch[1] ?? ''
+    const rPrMatch = /<(?:[A-Za-z_][\w.-]*:)?rPr\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?rPr>/i.exec(runBody)
+    const font = rPrMatch ? parseRunPropertiesXml(rPrMatch[1] ?? '') : undefined
+    const tMatch = /<(?:[A-Za-z_][\w.-]*:)?t\b[^>]*(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?t>)/i.exec(runBody)
+    const text = decodeXmlEntities(tMatch?.[1] ?? '')
+    if (font) {
+      hasFormattedRun = true
+      runs.push({ text, font })
+    } else {
+      runs.push({ text })
+    }
+  }
+  if (runs.length > 0) {
+    return {
+      value: richTextToPlainText(runs),
+      ...(hasFormattedRun ? { richText: runs } : {}),
+    }
+  }
+
+  const cleanedTextBody = textBody.replace(/<(?:[A-Za-z_][\w.-]*:)?t\b[^>]*\/>/gi, '')
   const tPattern = /<(?:[A-Za-z_][\w.-]*:)?t\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?t>/gi
   let result = ''
   let matchedRun = false
   let runMatch: RegExpExecArray | null
-  while ((runMatch = tPattern.exec(textBody)) !== null) {
+  while ((runMatch = tPattern.exec(cleanedTextBody)) !== null) {
     matchedRun = true
     result += decodeXmlEntities(runMatch[1] ?? '')
   }
-  if (matchedRun) return result
-  const plain = textBody.replace(/<[^>]+>/g, '')
-  return decodeXmlEntities(plain)
+  if (matchedRun) return { value: result }
+  const plain = cleanedTextBody.replace(/<[^>]+>/g, '')
+  return { value: decodeXmlEntities(plain) }
 }
 
 function parseCommentsXml(xml: string): FortuneCommentEntry[] {
   const comments: FortuneCommentEntry[] = []
+  const authors = parseAuthorsXml(xml)
   const cleanedXml = xml.replace(/<(?:[A-Za-z_][\w.-]*:)?comment\b[^>]*\/>/gi, '')
   const commentPattern = /<(?:[A-Za-z_][\w.-]*:)?comment\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?comment>/gi
   let match: RegExpExecArray | null
   while ((match = commentPattern.exec(cleanedXml)) !== null) {
-    const ref = extractAttr(match[1] ?? '', ATTR_REF_PATTERN)
+    const commentAttrs = match[1] ?? ''
+    const ref = extractAttr(commentAttrs, ATTR_REF_PATTERN)
     if (!ref) continue
     const parsed = parseCellAddress(ref)
     if (!parsed || parsed.r1 !== parsed.r2 || parsed.c1 !== parsed.c2) continue
     if (!validCellCoord(parsed.r1, parsed.c1)) continue
-    const value = extractCommentTextFromXml(match[2] ?? '')
+    const { value, richText } = extractCommentContentFromXml(match[2] ?? '')
     if (!value) continue
-    comments.push({ r: parsed.r1, c: parsed.c1, value })
+    const authorIdRaw = extractAttr(commentAttrs, ATTR_AUTHOR_ID_PATTERN)
+    const authorId = authorIdRaw !== undefined ? Number.parseInt(authorIdRaw, 10) : -1
+    const rawAuthor = Number.isInteger(authorId) && authorId >= 0 && authorId < authors.length
+      ? authors[authorId]
+      : undefined
+    const author = rawAuthor && rawAuthor.trim().length > 0 ? rawAuthor : undefined
+    comments.push({
+      r: parsed.r1,
+      c: parsed.c1,
+      value,
+      ...(author ? { author } : {}),
+      ...(richText ? { richText } : {}),
+    })
   }
   return comments
 }
@@ -253,6 +487,13 @@ function parseVmlVisibleComments(vmlXml: string): Set<string> {
   return visible
 }
 
+function isNonWorksheetRelationship(target: string, type: string): boolean {
+  if (type) {
+    return /\/(?:chartsheet|dialogsheet|xl?macrosheet)$/i.test(type)
+  }
+  return /^xl\/(?:chartsheets|dialogsheets|macrosheets)\//i.test(target)
+}
+
 /**
  * Extract fallback comments (for blank cells omitted from `<sheetData>`) and
  * VML comment visibility metadata in a single ZIP pass.
@@ -281,18 +522,26 @@ export async function extractXlsxCommentMetadata(
       workbookRelsEntry.async('string'),
     ])
     const sheetRelIds = parseWorkbookSheetRelIds(workbookXml)
-    const workbookTargetById = new Map<string, string>()
+    const workbookRelById = new Map<string, { target: string; type: string }>()
     for (const rel of parseRelationshipsXml(workbookRelsXml)) {
       if (rel.external) continue
-      workbookTargetById.set(rel.id, resolveOpcPath('xl/workbook.xml', rel.target))
+      workbookRelById.set(rel.id, {
+        target: resolveOpcPath('xl/workbook.xml', rel.target),
+        type: rel.type,
+      })
     }
 
-    for (let sheetIndex = 0; sheetIndex < sheetRelIds.length; sheetIndex += 1) {
+    let worksheetIndex = 0
+    for (const relId of sheetRelIds) {
+      if (!relId) continue
+      const sheetRel = workbookRelById.get(relId)
+      if (!sheetRel) continue
+      if (isNonWorksheetRelationship(sheetRel.target, sheetRel.type)) continue
+      const currentWorksheetIndex = worksheetIndex
+      worksheetIndex += 1
+
       try {
-        const relId = sheetRelIds[sheetIndex]
-        if (!relId) continue
-        const sheetPath = workbookTargetById.get(relId)
-        if (!sheetPath) continue
+        const sheetPath = sheetRel.target
         const sheetRelsEntry = getZipEntry(zip, toRelsPath(sheetPath))
         if (!sheetRelsEntry) continue
 
@@ -320,7 +569,7 @@ export async function extractXlsxCommentMetadata(
           }
         }
         if (visibleCoords.size > 0) {
-          visibleCommentsBySheet.set(sheetIndex, visibleCoords)
+          visibleCommentsBySheet.set(currentWorksheetIndex, visibleCoords)
         }
 
         const commentPaths = sheetRels
@@ -348,7 +597,7 @@ export async function extractXlsxCommentMetadata(
           }
         }
         if (sheetComments.length > 0) {
-          fallbackCommentsBySheet.set(sheetIndex, sheetComments)
+          fallbackCommentsBySheet.set(currentWorksheetIndex, sheetComments)
         }
       } catch {
         // Swallow per-sheet relationship errors and continue with other sheets.
@@ -377,16 +626,20 @@ export function extractFortuneCellComment(
   cell: ExcelCell,
   isShow = false,
 ): Cell['ps'] | undefined {
-  const value = noteText((cell as { note?: unknown }).note)
+  const rawNote = (cell as { note?: unknown }).note
+  const value = noteText(rawNote)
   if (!value) return undefined
-  return {
+  const richText = extractNoteRichText(rawNote)
+  const ps: ExtendedFortuneComment = {
     left: null,
     top: null,
     width: null,
     height: null,
     value,
     isShow,
+    ...(richText ? { richText } : {}),
   }
+  return ps
 }
 
 /** F2: collect notes/threads comments as Fortune `ps` descriptors. */
@@ -418,15 +671,35 @@ export function applyCommentsToCelldata(
   for (const comment of comments) {
     const key = `${comment.r}_${comment.c}`
     const index = indexByCoord.get(key)
-    if (index !== undefined && celldata[index].v?.ps) continue
+    if (index !== undefined && celldata[index].v?.ps) {
+      const existingPs = celldata[index].v.ps as ExtendedFortuneComment
+      const nextAuthor = !existingPs.author && comment.author ? comment.author : undefined
+      const nextRichText = (!existingPs.richText || existingPs.richText.length === 0)
+        && comment.richText
+        && comment.richText.length > 0
+        && richTextToPlainText(comment.richText) === existingPs.value
+        ? comment.richText
+        : undefined
+      if (nextAuthor || nextRichText) {
+        const mergedPs: ExtendedFortuneComment = {
+          ...existingPs,
+          ...(nextAuthor ? { author: nextAuthor } : {}),
+          ...(nextRichText ? { richText: nextRichText } : {}),
+        }
+        celldata[index] = { ...celldata[index], v: { ...celldata[index].v, ps: mergedPs } }
+      }
+      continue
+    }
     // Geometry null: Fortune positions the comment box from the cell.
-    const ps = {
+    const ps: ExtendedFortuneComment = {
       left: null,
       top: null,
       width: null,
       height: null,
       value: comment.value,
       isShow: Boolean(comment.isShow),
+      ...(comment.author ? { author: comment.author } : {}),
+      ...(comment.richText ? { richText: comment.richText } : {}),
     }
     if (index !== undefined && celldata[index].v) {
       celldata[index] = { ...celldata[index], v: { ...celldata[index].v, ps } }
@@ -439,11 +712,35 @@ export function applyCommentsToCelldata(
   }
 }
 
+const pendingCommentAuthorsBySheetId = new Map<number, Map<string, string>>()
+
 /** F2 export: a Fortune `ps` descriptor becomes an ExcelJS cell note. Returns true if a note was written. */
 export function applyFortuneCellComment(excelCell: ExcelCell, cell: Cell | null | undefined): boolean {
-  const value = cell?.ps?.value
+  const ps = cell?.ps as ExtendedFortuneComment | undefined
+  const value = ps?.value
   if (typeof value === 'string' && value.trim()) {
-    excelCell.note = value
+    if (
+      Array.isArray(ps?.richText)
+      && ps.richText.length > 0
+      && richTextToPlainText(ps.richText) === value
+    ) {
+      excelCell.note = { texts: ps.richText }
+    } else {
+      excelCell.note = value
+    }
+    const author = typeof ps?.author === 'string' && ps.author.trim().length > 0
+      ? ps.author
+      : undefined
+    const worksheetId = excelCell.worksheet?.id
+    const cellRef = typeof excelCell.address === 'string' ? excelCell.address.toUpperCase() : ''
+    if (author && typeof worksheetId === 'number' && cellRef) {
+      let authorsByRef = pendingCommentAuthorsBySheetId.get(worksheetId)
+      if (!authorsByRef) {
+        authorsByRef = new Map<string, string>()
+        pendingCommentAuthorsBySheetId.set(worksheetId, authorsByRef)
+      }
+      authorsByRef.set(cellRef, author)
+    }
     return true
   }
   return false
@@ -504,54 +801,167 @@ function patchVmlVisibleShapes(vmlXml: string, visibleCoords: Set<string>): { xm
   return { xml: patched, modified }
 }
 
+function setCommentAuthorIdAttr(commentAttrs: string, authorId: number): string {
+  const authorIdAttrPattern = /(\sauthorId\s*=\s*)(?:"[^"]*"|'[^']*')/i
+  if (authorIdAttrPattern.test(commentAttrs)) {
+    return commentAttrs.replace(authorIdAttrPattern, `$1"${authorId}"`)
+  }
+  return `${commentAttrs} authorId="${authorId}"`
+}
+
+function patchCommentAuthorsXml(
+  commentXml: string,
+  authorsByRef: Map<string, string>,
+): { xml: string; modified: boolean } {
+  if (authorsByRef.size === 0) return { xml: commentXml, modified: false }
+
+  const existingAuthors = parseAuthorsXml(commentXml)
+  const nextAuthors: string[] = []
+  const authorIndexByName = new Map<string, number>()
+  const getOrAddAuthorId = (name: string): number => {
+    const existing = authorIndexByName.get(name)
+    if (existing !== undefined) return existing
+    const id = nextAuthors.length
+    nextAuthors.push(name)
+    authorIndexByName.set(name, id)
+    return id
+  }
+
+  let anyAuthorIdChanged = false
+  const commentOpenPattern = /(<(?:[A-Za-z_][\w.-]*:)?comment\b)([^>]*?)(\/?>)/gi
+  const patchedComments = commentXml.replace(
+    commentOpenPattern,
+    (full, openPrefix: string, attrs: string, closeSuffix: string) => {
+      const ref = extractAttr(attrs, ATTR_REF_PATTERN)
+      if (!ref) return full
+      const existingAuthorIdRaw = extractAttr(attrs, ATTR_AUTHOR_ID_PATTERN)
+      const existingAuthorId = existingAuthorIdRaw !== undefined ? Number.parseInt(existingAuthorIdRaw, 10) : 0
+      const fallbackAuthor = Number.isInteger(existingAuthorId) && existingAuthorId >= 0 && existingAuthorId < existingAuthors.length
+        ? existingAuthors[existingAuthorId]
+        : 'Author'
+      const desiredAuthor = authorsByRef.get(ref.toUpperCase()) ?? fallbackAuthor
+      const nextAuthorId = getOrAddAuthorId(desiredAuthor)
+      if (nextAuthorId !== existingAuthorId || existingAuthorIdRaw === undefined) {
+        anyAuthorIdChanged = true
+        return `${openPrefix}${setCommentAuthorIdAttr(attrs, nextAuthorId)}${closeSuffix}`
+      }
+      return full
+    },
+  )
+
+  const authorsListChanged = nextAuthors.length > 0 && (
+    nextAuthors.length !== existingAuthors.length
+    || nextAuthors.some((name, idx) => name !== existingAuthors[idx])
+  )
+  if (!authorsListChanged && !anyAuthorIdChanged) {
+    return { xml: commentXml, modified: false }
+  }
+
+  const authorsInner = nextAuthors.map((name) => `<author>${escapeXmlText(name)}</author>`).join('')
+  const authorsBlockPattern = /<(?:[A-Za-z_][\w.-]*:)?authors\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?authors>)/i
+  const patchedXml = authorsBlockPattern.test(patchedComments)
+    ? patchedComments.replace(authorsBlockPattern, `<authors>${authorsInner}</authors>`)
+    : patchedComments
+  return { xml: patchedXml, modified: patchedXml !== commentXml }
+}
+
 /**
  * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
- * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
- * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
+ * `xl/drawings/vmlDrawing*.vml`, and hardcodes `<author>Author</author>` in
+ * `xl/comments*.xml`. Patch exported VML shapes and comment authors in one
+ * JSZip pass while keeping the fast path when no patch is needed.
  */
 export async function patchVisibleCommentsInXlsxBuffer(
   visibleCommentsBySheetId: Map<number, Set<string>>,
   buffer: ArrayBuffer,
 ): Promise<ArrayBuffer> {
-  if (visibleCommentsBySheetId.size === 0) return buffer
+  const pendingAuthorsBySheetId = new Map(pendingCommentAuthorsBySheetId)
+  pendingCommentAuthorsBySheetId.clear()
 
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(buffer)
-  const zipLike = zip as unknown as ZipLike
-  let modified = false
+  try {
+    const hasVisibilityPatches = Array.from(visibleCommentsBySheetId.values()).some((coords) => coords.size > 0)
+    const hasAuthorPatches = Array.from(pendingAuthorsBySheetId.values()).some((authorsByRef) =>
+      Array.from(authorsByRef.values()).some((author) => author !== 'Author'),
+    )
+    if (!hasVisibilityPatches && !hasAuthorPatches) return buffer
 
-  for (const [worksheetId, visibleCoords] of visibleCommentsBySheetId) {
-    if (visibleCoords.size === 0) continue
-    const sheetPath = `xl/worksheets/sheet${worksheetId}.xml`
-    const vmlPaths: string[] = []
-    const relsEntry = getZipEntry(zipLike, toRelsPath(sheetPath))
-    if (relsEntry) {
-      const relsXml = await relsEntry.async('string')
-      for (const rel of parseRelationshipsXml(relsXml)) {
-        if (!rel.external && (
-          /\/vmlDrawing$/i.test(rel.type)
-          || (!rel.type && /(?:^|\/)vmlDrawing\d*\.vml$/i.test(rel.target))
-        )) {
-          vmlPaths.push(resolveOpcPath(sheetPath, rel.target))
+    const { default: JSZip } = await import('jszip')
+    const zip = await JSZip.loadAsync(buffer)
+    const zipLike = zip as unknown as ZipLike
+    let modified = false
+
+    const sheetIds = new Set<number>([
+      ...visibleCommentsBySheetId.keys(),
+      ...pendingAuthorsBySheetId.keys(),
+    ])
+
+    for (const worksheetId of sheetIds) {
+      const visibleCoords = visibleCommentsBySheetId.get(worksheetId)
+      const authorsByRef = pendingAuthorsBySheetId.get(worksheetId)
+      const needsVml = Boolean(visibleCoords && visibleCoords.size > 0)
+      const needsAuthors = Boolean(
+        authorsByRef && Array.from(authorsByRef.values()).some((author) => author !== 'Author'),
+      )
+      if (!needsVml && !needsAuthors) continue
+
+      const sheetPath = `xl/worksheets/sheet${worksheetId}.xml`
+      const vmlPaths: string[] = []
+      const commentPaths: string[] = []
+      const relsEntry = getZipEntry(zipLike, toRelsPath(sheetPath))
+      if (relsEntry) {
+        const relsXml = await relsEntry.async('string')
+        for (const rel of parseRelationshipsXml(relsXml)) {
+          if (rel.external) continue
+          if (
+            /\/vmlDrawing$/i.test(rel.type)
+            || (!rel.type && /(?:^|\/)vmlDrawing\d*\.vml$/i.test(rel.target))
+          ) {
+            vmlPaths.push(resolveOpcPath(sheetPath, rel.target))
+          } else if (
+            /\/comments$/i.test(rel.type)
+            || (!rel.type && /(?:^|\/)comments\d*\.xml$/i.test(rel.target))
+          ) {
+            commentPaths.push(resolveOpcPath(sheetPath, rel.target))
+          }
+        }
+      }
+
+      if (needsVml && visibleCoords) {
+        if (vmlPaths.length === 0) {
+          vmlPaths.push(`xl/drawings/vmlDrawing${worksheetId}.vml`)
+        }
+        for (const vmlPath of vmlPaths) {
+          const vmlFile = zip.file(vmlPath)
+          if (!vmlFile) continue
+          const vmlXml = await vmlFile.async('string')
+          const patched = patchVmlVisibleShapes(vmlXml, visibleCoords)
+          if (patched.modified) {
+            zip.file(vmlPath, patched.xml)
+            modified = true
+          }
+        }
+      }
+
+      if (needsAuthors && authorsByRef) {
+        if (commentPaths.length === 0) {
+          commentPaths.push(`xl/comments${worksheetId}.xml`)
+        }
+        for (const commentPath of commentPaths) {
+          const commentFile = zip.file(commentPath)
+          if (!commentFile) continue
+          const commentXml = await commentFile.async('string')
+          const patched = patchCommentAuthorsXml(commentXml, authorsByRef)
+          if (patched.modified) {
+            zip.file(commentPath, patched.xml)
+            modified = true
+          }
         }
       }
     }
-    if (vmlPaths.length === 0) {
-      vmlPaths.push(`xl/drawings/vmlDrawing${worksheetId}.vml`)
-    }
 
-    for (const vmlPath of vmlPaths) {
-      const vmlFile = zip.file(vmlPath)
-      if (!vmlFile) continue
-      const vmlXml = await vmlFile.async('string')
-      const patched = patchVmlVisibleShapes(vmlXml, visibleCoords)
-      if (patched.modified) {
-        zip.file(vmlPath, patched.xml)
-        modified = true
-      }
-    }
+    if (!modified) return buffer
+    return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+  } finally {
+    pendingCommentAuthorsBySheetId.clear()
   }
-
-  if (!modified) return buffer
-  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }
