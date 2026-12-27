@@ -103,7 +103,8 @@
 .notepad-print-document,
 .notepad-print-header,
 .notepad-print-footer,
-.excel-print-document {
+.excel-print-document,
+.code-print-document {
   display: none;
 }
 
@@ -858,6 +859,102 @@
     border: 1px solid #d1d5db;
     background: #f9fafb;
     color: #374151;
+    font-size: 9pt;
+  }
+
+  html:has(.code-print-document),
+  body:has(.code-print-document) {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body:has(.code-print-document) #root {
+    display: none !important;
+  }
+
+  .code-print-document,
+  .code-print-document * {
+    visibility: visible !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .code-print-document {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    color: #000;
+    background: #fff;
+    font: 9.5pt/1.45 'Cascadia Code', Consolas, 'Courier New', monospace;
+  }
+
+  .code-print-title {
+    margin: 0 0 8pt;
+    padding-bottom: 4pt;
+    border-bottom: 1px solid #d1d5db;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 11pt;
+    font-weight: 600;
+    color: #000;
+  }
+
+  .code-print-table {
+    width: 100%;
+    border-collapse: collapse;
+    border-spacing: 0;
+    table-layout: fixed;
+    background: #fff;
+    color: #000;
+  }
+
+  .code-print-line {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .code-print-line-number {
+    width: 3.5em;
+    padding: 0 8pt 0 0;
+    border-right: 1px solid #e5e7eb;
+    color: #6b7280;
+    text-align: right;
+    vertical-align: top;
+    white-space: nowrap;
+    user-select: none;
+    box-sizing: border-box;
+  }
+
+  .code-print-line-code {
+    padding: 0 0 0 8pt;
+    color: #000;
+    vertical-align: top;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    tab-size: 2;
+    box-sizing: border-box;
+  }
+
+  .code-print-line-code:empty::after {
+    content: '\00a0';
+  }
+
+  .code-print-empty,
+  .code-print-truncation-notice {
+    margin-top: 8pt;
+    padding: 4pt 6pt;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #374151;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
     font-size: 9pt;
   }
 }

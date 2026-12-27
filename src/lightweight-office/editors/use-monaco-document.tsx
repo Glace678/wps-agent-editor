@@ -421,6 +421,7 @@ export function installMonacoAnimationGuards(
 
 export interface MonacoDocumentActionHandlers {
   saveCurrentRef: React.MutableRefObject<() => Promise<void>>
+  printCurrentRef?: React.MutableRefObject<(() => void) | undefined>
   onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellCloseTabRef: React.MutableRefObject<(() => void) | undefined>
@@ -435,6 +436,7 @@ export function registerMonacoDocumentActions(
   editor: Pick<monaco.editor.IStandaloneCodeEditor, 'addAction'>,
   {
     saveCurrentRef,
+    printCurrentRef,
     onShellNextTabRef,
     onShellPreviousTabRef,
     onShellCloseTabRef,
@@ -456,6 +458,22 @@ export function registerMonacoDocumentActions(
         })
       },
     },
+    ...(printCurrentRef
+      ? [
+          {
+            id: 'office-agentic.code.print',
+            label: 'Print File',
+            keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP],
+            run: () => {
+              if (printCurrentRef.current) {
+                printCurrentRef.current()
+              } else {
+                window.print()
+              }
+            },
+          },
+        ]
+      : []),
     {
       id: 'office-agentic.code.next-tab',
       label: 'Next Tab',
@@ -601,7 +619,7 @@ interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
 export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
     baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
+    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
 }: MonacoDocumentOptions) {
@@ -820,6 +838,7 @@ export function useMonacoDocument({
         disposables.push(
           ...registerMonacoDocumentActions(editor, {
             saveCurrentRef,
+            printCurrentRef,
             onShellNextTabRef,
             onShellPreviousTabRef,
             onShellCloseTabRef,

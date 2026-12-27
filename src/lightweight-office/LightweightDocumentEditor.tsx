@@ -910,6 +910,13 @@ export function LightweightDocumentEditor() {
         })
       }
     },
+    print: () => {
+      if (printRef.current) {
+        printRef.current()
+      } else {
+        window.print()
+      }
+    },
     nextTab: () => switchTabByOffset(1),
     previousTab: () => switchTabByOffset(-1),
     close: closeActiveTab,
@@ -1069,6 +1076,7 @@ export function LightweightDocumentEditor() {
             onDirty={handleDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
+            onRegisterPrint={handleRegisterPrint}
             onShellNextTab={() => switchTabByOffset(1)}
             onShellPreviousTab={() => switchTabByOffset(-1)}
             onShellCloseTab={closeActiveTab}

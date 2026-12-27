@@ -28,6 +28,7 @@ import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
+import { createCodePrintController } from '../code-print'
 
 configureMonacoEnvironment()
 
@@ -61,6 +62,7 @@ interface CodeEditorProps {
   onDirty: () => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (print: (() => void) | null) => void
   onShellNextTab?: () => void
   onShellPreviousTab?: () => void
   onShellCloseTab?: () => void
@@ -72,6 +74,7 @@ export function CodeEditor({
   onDirty,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterPrint,
   onShellNextTab,
   onShellPreviousTab,
   onShellCloseTab,
@@ -566,6 +569,7 @@ export function CodeEditor({
   executeCommandRef.current = executeCommand
   const saveCurrentRef = useRef(saveCurrent)
   saveCurrentRef.current = saveCurrent
+  const printCurrentRef = useRef<(() => void) | undefined>(undefined)
   const toggleDebugRef = useRef(toggleDebug)
   toggleDebugRef.current = toggleDebug
   const stopDebugRef = useRef(stopDebug)
@@ -574,6 +578,29 @@ export function CodeEditor({
   restartDebugRef.current = restartDebug
   const debugCommandRef = useRef(debugCommand)
   debugCommandRef.current = debugCommand
+
+  useEffect(() => {
+    if (loadState !== 'ready') {
+      printCurrentRef.current = undefined
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createCodePrintController({
+      getContent: () => {
+        const model = modelRef.current
+        if (!model || model.isDisposed()) return null
+        return model.getValue()
+      },
+      getTitle: () => baseName(filePathRef.current) || filePathRef.current,
+    })
+    printCurrentRef.current = controller.triggerPrint
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      printCurrentRef.current = undefined
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [filePath, loadState, onRegisterPrint])
 
   useEffect(() => {
     let cursorTimer: number | undefined
@@ -600,7 +627,7 @@ export function CodeEditor({
   useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
     baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
+    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
   })
