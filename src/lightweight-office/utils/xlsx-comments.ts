@@ -1,4 +1,3 @@
-import ExcelJS from 'exceljs'
 import type { Cell as ExcelCell } from 'exceljs'
 import type { Cell, Sheet } from '@fortune-sheet/core'
 import { parseCellAddress, validCellCoord } from './xlsx-coordinates'
@@ -361,17 +360,6 @@ export async function extractXlsxCommentMetadata(
   return { fallbackCommentsBySheet, visibleCommentsBySheet }
 }
 
-/**
- * Fallback comment reader for blank cells omitted from `<sheetData>`.
- * Fast-paths out before loading JSZip when the archive has no comment parts.
- */
-export async function extractFallbackXlsxComments(
-  buffer: ArrayBuffer,
-): Promise<Map<number, FortuneCommentEntry[]>> {
-  const { fallbackCommentsBySheet } = await extractXlsxCommentMetadata(buffer)
-  return fallbackCommentsBySheet
-}
-
 /** Extract a Fortune `ps` comment descriptor for a single cell (single-pass import). */
 export function extractFortuneCellComment(
   cell: ExcelCell,
@@ -387,22 +375,6 @@ export function extractFortuneCellComment(
     value,
     isShow,
   }
-}
-
-/** F2: collect notes/threads comments as Fortune `ps` descriptors. */
-export function collectFortuneComments(
-  worksheet: ExcelJS.Worksheet,
-): FortuneCommentEntry[] {
-  const comments: FortuneCommentEntry[] = []
-  // The callback numeric params carry the coordinates; the typed Cell's
-  // row/col fields are address strings (see exceljs Address).
-  worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
-    row.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
-      const value = noteText((cell as { note?: unknown }).note)
-      if (value) comments.push({ r: rowNumber - 1, c: columnNumber - 1, value })
-    })
-  })
-  return comments
 }
 
 /** Attach collected comments to celldata entries (or add blank entries) without overwriting existing notes. */

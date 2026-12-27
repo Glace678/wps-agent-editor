@@ -122,27 +122,6 @@ export function createFortuneBorderConverter(
   }
 }
 
-/** F2: per-cell borderInfo entries from cell borders. */
-export function collectFortuneBorderInfo(
-  worksheet: ExcelJS.Worksheet,
-  themeColors: string[],
-): NonNullable<NonNullable<Sheet['config']>['borderInfo']> {
-  const borderInfo: NonNullable<NonNullable<Sheet['config']>['borderInfo']> = []
-  const convertBorder = createFortuneBorderConverter(themeColors)
-  // Coordinates come from the callback numbers; Cell.row/col are strings.
-  worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
-    row.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
-      const entry = convertBorder(
-        cell.border as ExcelBordersShape | undefined,
-        rowNumber - 1,
-        columnNumber - 1,
-      )
-      if (entry) borderInfo.push(entry)
-    })
-  })
-  return borderInfo
-}
-
 /* ---- wps_04 F2 export --------------------------------------------- */
 type MutableBorderSides = {
   l?: FortuneBorderSide

@@ -43,10 +43,7 @@ import {
   parseCellAddress,
   uniqueSheetName,
 } from '../src/lightweight-office/utils/xlsx-coordinates'
-import {
-  extractFallbackXlsxComments,
-  extractXlsxCommentMetadata,
-} from '../src/lightweight-office/utils/xlsx-comments'
+import { extractXlsxCommentMetadata } from '../src/lightweight-office/utils/xlsx-comments'
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
@@ -1346,7 +1343,7 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
     return originalLoadAsync.apply(JSZip, args)
   }) as typeof JSZip.loadAsync
   try {
-    assert.equal((await extractFallbackXlsxComments(noCommentBuf)).size, 0)
+    assert.equal((await extractXlsxCommentMetadata(noCommentBuf)).fallbackCommentsBySheet.size, 0)
     assert.equal(loadAsyncCalls, 0)
     await xlsxBufferToSheets(noCommentBuf)
     assert.equal(loadAsyncCalls, 1)
@@ -1355,7 +1352,7 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
   }
 
   // Non-ZIP bytes containing "comments" marker are swallowed gracefully.
-  assert.equal((await extractFallbackXlsxComments(asArrayBuffer(new TextEncoder().encode('not-a-zip-comments')))).size, 0)
+  assert.equal((await extractXlsxCommentMetadata(asArrayBuffer(new TextEncoder().encode('not-a-zip-comments')))).fallbackCommentsBySheet.size, 0)
 }
 
 async function assertCommentVisibilityRoundtripAndDirtyTracking(): Promise<void> {
