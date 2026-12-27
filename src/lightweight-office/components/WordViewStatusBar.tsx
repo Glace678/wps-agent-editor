@@ -30,6 +30,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { findWordScrollContainer } from './WordDocumentLayout'
 
 export type WordViewMode = 'page' | 'outline' | 'reading' | 'web'
 
@@ -66,6 +67,29 @@ type FitZoomChoice = Extract<ZoomChoice, 'page-width' | 'text-width' | 'whole-pa
 
 const MIN_ZOOM_PERCENT = 10
 const MAX_ZOOM_PERCENT = 500
+const MAX_TEXT_WIDTH_SAMPLES = 24
+const MAX_SANITIZE_CACHE_ENTRIES = 4
+const ALTERNATE_HTML_SANITIZE_CACHE = new Map<string, string>()
+
+export function sanitizeAlternateHtml(rawHtml: string): string {
+  const cached = ALTERNATE_HTML_SANITIZE_CACHE.get(rawHtml)
+  if (cached !== undefined) {
+    ALTERNATE_HTML_SANITIZE_CACHE.delete(rawHtml)
+    ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, cached)
+    return cached
+  }
+  const clean = DOMPurify.sanitize(rawHtml, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
+  })
+  ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, clean)
+  if (ALTERNATE_HTML_SANITIZE_CACHE.size > MAX_SANITIZE_CACHE_ENTRIES) {
+    const oldestKey = ALTERNATE_HTML_SANITIZE_CACHE.keys().next().value
+    if (oldestKey !== undefined) ALTERNATE_HTML_SANITIZE_CACHE.delete(oldestKey)
+  }
+  return clean
+}
 const ZOOM_SLIDER_VALUES = [
   10, 20, 30, 40, 50, 60, 70, 75, 80, 90, 100,
   110, 120, 130, 140, 150, 175, 200, 250, 350, 500,
@@ -99,17 +123,31 @@ function nearestSliderIndex(percent: number): number {
   return nearest
 }
 
-function measureTextBaseWidth(page: HTMLElement, currentScale: number): number {
-  const pageRect = page.getBoundingClientRect()
-  const candidates = Array.from(
-    page.querySelectorAll<HTMLElement>(
-      '.superdoc-line, [data-layout-fragment-id], [data-pm-start]',
-    ),
+function measureTextBaseWidth(
+  page: HTMLElement,
+  currentScale: number,
+  pageRect = page.getBoundingClientRect(),
+): number {
+  const contentBox = page.querySelector<HTMLElement>(
+    '.superdoc-page-body, .superdoc-page-content, .superdoc-page__content',
   )
+  if (contentBox) {
+    const contentRect = contentBox.getBoundingClientRect()
+    if (contentRect.width > 0 && contentRect.width < pageRect.width) {
+      return Math.max(page.offsetWidth * 0.45, contentRect.width / Math.max(currentScale, 0.01))
+    }
+  }
+
+  const candidates = page.querySelectorAll<HTMLElement>(
+    '.superdoc-line, [data-layout-fragment-id], [data-pm-start]',
+  )
+  const step = candidates.length > MAX_TEXT_WIDTH_SAMPLES
+    ? Math.ceil(candidates.length / MAX_TEXT_WIDTH_SAMPLES)
+    : 1
   let left = Number.POSITIVE_INFINITY
   let right = Number.NEGATIVE_INFINITY
-  for (const candidate of candidates) {
-    const rect = candidate.getBoundingClientRect()
+  for (let i = 0; i < candidates.length; i += step) {
+    const rect = candidates[i].getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) continue
     if (rect.right < pageRect.left || rect.left > pageRect.right) continue
     left = Math.min(left, Math.max(pageRect.left, rect.left))
@@ -124,24 +162,46 @@ function calculateFitPercent(
   choice: FitZoomChoice,
   currentZoom: number,
 ): number | null {
-  const viewport = editorRoot.querySelector<HTMLElement>('.superdoc__sub-document')
-  const page = editorRoot.querySelector<HTMLElement>('.superdoc-page')
-  if (!viewport || !page) return null
+  const layoutViewport = editorRoot.querySelector<HTMLElement>('.word-document-layout')
+  const scrollContainer = findWordScrollContainer(editorRoot)
+  const viewport =
+    (layoutViewport && layoutViewport.clientWidth > 0 ? layoutViewport : null) ??
+    (scrollContainer && scrollContainer.clientWidth > 0 ? scrollContainer : null) ??
+    editorRoot
+  const rightSidebar = layoutViewport?.querySelector<HTMLElement>('.superdoc__right-sidebar')
+  const sidebarWidth = rightSidebar ? rightSidebar.offsetWidth : 0
+  const pages = editorRoot.querySelectorAll<HTMLElement>('.superdoc-page')
+  if (pages.length === 0) return null
 
-  const pageRect = page.getBoundingClientRect()
-  const baseWidth = page.offsetWidth || pageRect.width / Math.max(currentZoom, 0.01)
-  const baseHeight = page.offsetHeight || pageRect.height / Math.max(currentZoom, 0.01)
+  let page = pages[0]
+  let widestWidth = page.offsetWidth
+  for (let i = 1; i < pages.length; i += 1) {
+    const candidate = pages[i]
+    if (candidate.offsetWidth > widestWidth) {
+      widestWidth = candidate.offsetWidth
+      page = candidate
+    }
+  }
+
+  let cachedPageRect: DOMRect | null = null
+  const getPageRect = () => {
+    if (cachedPageRect === null) cachedPageRect = page.getBoundingClientRect()
+    return cachedPageRect
+  }
+  const baseWidth = page.offsetWidth || getPageRect().width / Math.max(currentZoom, 0.01)
+  const baseHeight = page.offsetHeight || getPageRect().height / Math.max(currentZoom, 0.01)
   if (!baseWidth || !baseHeight) return null
 
-  const measuredScale = pageRect.width > 0 ? pageRect.width / baseWidth : currentZoom
-  const availableWidth = Math.max(1, viewport.clientWidth - 36)
+  const availableWidth = Math.max(1, viewport.clientWidth - sidebarWidth - 36)
   const availableHeight = Math.max(1, viewport.clientHeight - 28)
 
   if (choice === 'page-width') {
     return clampPercent((availableWidth / baseWidth) * 100)
   }
   if (choice === 'text-width') {
-    const textWidth = measureTextBaseWidth(page, measuredScale)
+    const pageRect = getPageRect()
+    const measuredScale = pageRect.width > 0 ? pageRect.width / baseWidth : currentZoom
+    const textWidth = measureTextBaseWidth(page, measuredScale, pageRect)
     return clampPercent((availableWidth / textWidth) * 100)
   }
   return clampPercent(Math.min(availableWidth / baseWidth, availableHeight / baseHeight) * 100)
@@ -177,14 +237,7 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
   // structure/styling while stripping scripts, event handlers and javascript:
   // URLs.
   const sanitizedHtml = useMemo(
-    () =>
-      mode === 'outline'
-        ? ''
-        : DOMPurify.sanitize(snapshot.html, {
-            USE_PROFILES: { html: true },
-            FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
-            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
-          }),
+    () => (mode === 'outline' ? '' : sanitizeAlternateHtml(snapshot.html)),
     [mode, snapshot.html],
   )
 
@@ -283,7 +336,7 @@ export function WordViewStatusBar({
 
   const applyPercent = (value: number, choice = fixedChoice(clampPercent(value))) => {
     const next = clampPercent(value)
-    expectedPercentRef.current = next
+    expectedPercentRef.current = next === percent ? null : next
     setZoomChoice(choice)
     setCustomPercent(String(next))
     setZoomPercent(next)
@@ -351,24 +404,46 @@ export function WordViewStatusBar({
   }, [menuOpen])
 
   useEffect(() => {
-    if (!isFitChoice(zoomChoice)) return
+    if (!isFitChoice(zoomChoice) || viewMode !== 'page') return
     const editorRoot = editorRootRef.current
     if (!editorRoot) return
     let frame: number | null = null
+    let pendingAfterDrag = false
     const schedule = () => {
       if (frame !== null) return
       frame = requestAnimationFrame(() => {
         frame = null
+        if (editorRoot.closest('[data-panel-resizing="true"]')) {
+          pendingAfterDrag = true
+          return
+        }
+        pendingAfterDrag = false
         applyFitRef.current(zoomChoice)
       })
     }
     const observer = new ResizeObserver(schedule)
     observer.observe(editorRoot)
+    const panelLayout = editorRoot.closest('[data-panel="document-editor"]')?.parentElement ?? null
+    const panelResizeObserver = panelLayout
+      ? new MutationObserver(() => {
+          if (pendingAfterDrag && !editorRoot.closest('[data-panel-resizing="true"]')) {
+            pendingAfterDrag = false
+            schedule()
+          }
+        })
+      : null
+    if (panelLayout) {
+      panelResizeObserver?.observe(panelLayout, {
+        attributes: true,
+        attributeFilter: ['data-panel-resizing'],
+      })
+    }
     return () => {
       observer.disconnect()
+      panelResizeObserver?.disconnect()
       if (frame !== null) cancelAnimationFrame(frame)
     }
-  }, [editorRootRef, zoomChoice])
+  }, [editorRootRef, zoomChoice, viewMode])
 
   // Cancel a pending slider rAF on unmount so it cannot write to shared zoom
   // state after the component (or its document) has been torn down.
