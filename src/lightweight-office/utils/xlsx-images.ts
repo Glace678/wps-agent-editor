@@ -136,18 +136,59 @@ function normalizeImagePayload(image: ExcelJS.Image | undefined): {
   return undefined
 }
 
+type SheetAxisDefaults = {
+  defaultColWidth?: number
+  defaultRowHeight?: number
+}
+
 /** Only store authored sizes. An image anchored near the last row must not allocate a million edges. */
-function axis(lengths: Record<string, number> = {}, defaultPx: number, count: number) {
+function axis(
+  lengths: Record<string, number> = {},
+  defaultPx: number,
+  count: number,
+  hidden: Record<string, number> = {},
+) {
+  const hiddenIndices = new Set<number>()
+  for (const [key, flag] of Object.entries(hidden)) {
+    if (flag == null || key.trim().length === 0) continue
+    const index = Number(key)
+    if (Number.isInteger(index) && index >= 0 && index < count) {
+      hiddenIndices.add(index)
+    }
+  }
+
+  const effectiveSizes = new Map<number, number>()
+  for (const [key, size] of Object.entries(lengths)) {
+    if (key.trim().length === 0) continue
+    const index = Number(key)
+    if (
+      Number.isInteger(index)
+      && index >= 0
+      && index < count
+      && Number.isFinite(size)
+      && size > 0
+      && size !== defaultPx
+      && !hiddenIndices.has(index)
+    ) {
+      effectiveSizes.set(index, size)
+    }
+  }
+  for (const index of hiddenIndices) {
+    effectiveSizes.set(index, 0)
+  }
+
   let delta = 0
-  const overrides = Object.entries(lengths)
-    .map(([key, size]) => ({ index: Number(key), size }))
-    .filter(({ index, size }) => Number.isInteger(index) && index >= 0 && index < count
-      && Number.isFinite(size) && size > 0 && size !== defaultPx)
-    .sort((a, b) => a.index - b.index)
-    .map(({ index, size }) => {
+  const overrides = Array.from(effectiveSizes.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([index, size]) => {
       delta += size - defaultPx
       return { index, delta }
     })
+
+  function isHidden(index: number): boolean {
+    return hiddenIndices.has(index)
+  }
+
   function start(index: number): number {
     let lo = 0
     let hi = overrides.length
@@ -158,6 +199,7 @@ function axis(lengths: Record<string, number> = {}, defaultPx: number, count: nu
     }
     return index * defaultPx + (lo ? overrides[lo - 1].delta : 0)
   }
+
   function point(pixel: number) {
     let lo = 0
     let hi = count
@@ -166,33 +208,57 @@ function axis(lengths: Record<string, number> = {}, defaultPx: number, count: nu
       if (start(mid) <= pixel) lo = mid
       else hi = mid
     }
-    return { index: lo, offset: Math.round((pixel - start(lo)) * EMU_PER_PIXEL) }
+    while (lo + 1 < count && start(lo) === start(lo + 1)) {
+      lo += 1
+    }
+    const offset = start(lo) === start(lo + 1)
+      ? 0
+      : Math.max(0, Math.round((pixel - start(lo)) * EMU_PER_PIXEL))
+    return { index: lo, offset }
   }
-  return { start, point, max: start(count) }
+
+  return { start, point, isHidden, max: start(count) }
 }
 
-function geometry(config: Sheet['config']) {
+function geometry(config: Sheet['config'], defaults?: SheetAxisDefaults) {
+  const defaultColWidth = typeof defaults?.defaultColWidth === 'number'
+    && Number.isFinite(defaults.defaultColWidth)
+    && defaults.defaultColWidth > 0
+    ? defaults.defaultColWidth
+    : 73
+  const defaultRowHeight = typeof defaults?.defaultRowHeight === 'number'
+    && Number.isFinite(defaults.defaultRowHeight)
+    && defaults.defaultRowHeight > 0
+    ? defaults.defaultRowHeight
+    : 19
   return {
-    x: axis(config?.columnlen, 73, COLUMNS),
-    y: axis(config?.rowlen, 19, ROWS),
+    x: axis(config?.columnlen, defaultColWidth, COLUMNS, config?.colhidden),
+    y: axis(config?.rowlen, defaultRowHeight, ROWS, config?.rowhidden),
   }
 }
 
 export function collectFortuneImages(
-  workbook: ExcelJS.Workbook, worksheet: ExcelJS.Worksheet, config: Sheet['config'],
+  workbook: ExcelJS.Workbook,
+  worksheet: ExcelJS.Worksheet,
+  config: Sheet['config'],
+  defaults?: SheetAxisDefaults,
 ): Sheet['images'] {
   const images = worksheet.getImages()
   if (!images.length) return undefined
-  const { x, y } = geometry(config)
+  const { x, y } = geometry(config, defaults)
   const result: NonNullable<Sheet['images']> = []
   let totalImageBytes = 0
   for (const [index, entry] of images.entries()) {
     if (result.length >= MAX_SHEET_IMAGES) break
     const { tl, br, ext }: ImageBounds = entry.range
-    const left = x.start(tl.nativeCol) + (tl.nativeColOff ?? 0) / EMU_PER_PIXEL
-    const top = y.start(tl.nativeRow) + (tl.nativeRowOff ?? 0) / EMU_PER_PIXEL
-    const width = br ? x.start(br.nativeCol) + (br.nativeColOff ?? 0) / EMU_PER_PIXEL - left : ext?.width
-    const height = br ? y.start(br.nativeRow) + (br.nativeRowOff ?? 0) / EMU_PER_PIXEL - top : ext?.height
+    const tlColOff = x.isHidden(tl.nativeCol) ? 0 : (tl.nativeColOff ?? 0)
+    const tlRowOff = y.isHidden(tl.nativeRow) ? 0 : (tl.nativeRowOff ?? 0)
+    const left = x.start(tl.nativeCol) + tlColOff / EMU_PER_PIXEL
+    const top = y.start(tl.nativeRow) + tlRowOff / EMU_PER_PIXEL
+    const brColOff = br ? (x.isHidden(br.nativeCol) ? 0 : (br.nativeColOff ?? 0)) : 0
+    const brRowOff = br ? (y.isHidden(br.nativeRow) ? 0 : (br.nativeRowOff ?? 0)) : 0
+    const width = br ? x.start(br.nativeCol) + brColOff / EMU_PER_PIXEL - left : ext?.width
+    const height = br ? y.start(br.nativeRow) + brRowOff / EMU_PER_PIXEL - top : ext?.height
     if (!width || !height || width <= 0 || height <= 0) continue
     const image = workbook.getImage(Number(entry.imageId))
     const payload = normalizeImagePayload(image)
@@ -216,7 +282,10 @@ export function collectFortuneImages(
 
 export function applyFortuneImages(workbook: ExcelJS.Workbook, worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
   if (!sheet.images?.length) return
-  const { x, y } = geometry(sheet.config)
+  const { x, y } = geometry(sheet.config, {
+    defaultColWidth: sheet.defaultColWidth,
+    defaultRowHeight: sheet.defaultRowHeight,
+  })
   function anchor(left: number, top: number): ExcelJS.Anchor {
     const horizontal = x.point(left)
     const vertical = y.point(top)

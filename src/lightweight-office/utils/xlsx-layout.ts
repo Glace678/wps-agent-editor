@@ -245,6 +245,23 @@ export function collectFortuneFrozen(worksheet: ExcelJS.Worksheet): Sheet['froze
 }
 
 export function exportSheetLayout(worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
+  if (
+    typeof sheet.defaultRowHeight === 'number'
+    && Number.isFinite(sheet.defaultRowHeight)
+    && sheet.defaultRowHeight > 0
+  ) {
+    worksheet.properties.defaultRowHeight = sheet.defaultRowHeight / POINT_TO_PIXEL
+  }
+  if (
+    typeof sheet.defaultColWidth === 'number'
+    && Number.isFinite(sheet.defaultColWidth)
+    && sheet.defaultColWidth > 0
+  ) {
+    worksheet.properties.defaultColWidth = Math.max(
+      1 / EXCEL_COLUMN_WIDTH_PX_FACTOR,
+      (sheet.defaultColWidth - EXCEL_COLUMN_WIDTH_PX_PADDING) / EXCEL_COLUMN_WIDTH_PX_FACTOR,
+    )
+  }
   const filterHiddenRows = new Set<string>()
   if (sheet.filter && typeof sheet.filter === 'object') {
     for (const rawEntry of Object.values(sheet.filter)) {

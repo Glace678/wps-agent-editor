@@ -2,7 +2,7 @@ import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
 import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
-import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
+import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, excelColumnWidthToPixels, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
 import {
   applyFortuneCellStyle,
   createFortuneStyleConverter,
@@ -535,6 +535,19 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       themeColors,
     )
     const hideGridLines = styledSheet.views?.[0]?.showGridLines === false
+    const rawDefaultRowHeight = styledSheet.properties?.defaultRowHeight
+    const defaultRowHeight = typeof rawDefaultRowHeight === 'number'
+      && Number.isFinite(rawDefaultRowHeight)
+      && rawDefaultRowHeight > 0
+      && rawDefaultRowHeight !== 15
+      ? Math.max(Math.round(rawDefaultRowHeight * POINT_TO_PIXEL), 1)
+      : undefined
+    const rawDefaultColWidth = styledSheet.properties?.defaultColWidth
+    const defaultColWidth = typeof rawDefaultColWidth === 'number'
+      && Number.isFinite(rawDefaultColWidth)
+      && rawDefaultColWidth > 0
+      ? excelColumnWidthToPixels(rawDefaultColWidth)
+      : undefined
 
     return {
       name: sheetNames[order],
@@ -547,7 +560,10 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       ...(filter ? { filter } : {}),
       hyperlink: Object.keys(hyperlink).length ? hyperlink : undefined,
       // wps_04 F2: images, data validation and conditional formatting.
-      images: collectFortuneImages(styledWorkbook, styledSheet, config),
+      images: collectFortuneImages(styledWorkbook, styledSheet, config, {
+        defaultColWidth,
+        defaultRowHeight,
+      }),
       dataVerification: collectFortuneDataVerification(
         styledSheet,
         rawValidationOverrides?.get(order),
@@ -555,6 +571,8 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
       ...(tabColor ? { color: tabColor } : {}),
       ...(hideGridLines ? { showGridLines: 0 } : {}),
+      ...(defaultRowHeight !== undefined ? { defaultRowHeight } : {}),
+      ...(defaultColWidth !== undefined ? { defaultColWidth } : {}),
       order,
       status: order === activeSheetIndex ? 1 : 0,
       hide: isHiddenWorksheet(styledSheet) ? 1 : 0,

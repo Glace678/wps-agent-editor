@@ -2657,6 +2657,181 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertImageAnchorGeometryHiddenTracksAndSheetDefaults() {
+  // 1. IMG-02: hidden leading columns (A:B, width 20 -> 145px each = 290px)
+  //    and hidden leading rows (1:5, height 30pt -> 40px each = 200px),
+  //    plus hidden spanned rows (7:11, height 30pt -> 40px each = 200px).
+  const hiddenWb = new ExcelJS.Workbook()
+  const hiddenWs = hiddenWb.addWorksheet('HiddenAnchors')
+  hiddenWs.getColumn(1).width = 20
+  hiddenWs.getColumn(1).hidden = true
+  hiddenWs.getColumn(2).width = 20
+  hiddenWs.getColumn(2).hidden = true
+  for (let r = 1; r <= 5; r += 1) {
+    hiddenWs.getRow(r).height = 30
+    hiddenWs.getRow(r).hidden = true
+  }
+  for (let r = 7; r <= 11; r += 1) {
+    hiddenWs.getRow(r).height = 30
+    hiddenWs.getRow(r).hidden = true
+  }
+  hiddenWs.getCell('C6').value = 'Visible origin'
+
+  const hiddenImgId = hiddenWb.addImage({ extension: 'png', base64: PNG_1X1_BASE64 })
+  // oneCellAnchor at visible C6: must import at (0, 0), not (290, 200).
+  hiddenWs.addImage(hiddenImgId, {
+    tl: { col: 2, row: 5 },
+    ext: { width: 100, height: 50 },
+  })
+  // twoCellAnchor at visible C6:D7: must import at (0, 0) with visible track size (73, 19).
+  hiddenWs.addImage(hiddenImgId, {
+    tl: { col: 2, row: 5 },
+    br: { col: 3, row: 6 },
+  } as unknown as { tl: ExcelJS.Anchor; br: ExcelJS.Anchor })
+  // twoCellAnchor spanning hidden rows 7:11 (C6 to D13): visible height = row 6 (19) + row 12 (19) = 38, not 238.
+  hiddenWs.addImage(hiddenImgId, {
+    tl: { col: 2, row: 5 },
+    br: { col: 3, row: 12 },
+  } as unknown as { tl: ExcelJS.Anchor; br: ExcelJS.Anchor })
+  // twoCellAnchor confined to hidden rows 7:9 even with non-zero nativeRowOff: collapses to height 0 and is skipped.
+  hiddenWs.addImage(hiddenImgId, {
+    tl: { nativeCol: 2, nativeColOff: 0, nativeRow: 6, nativeRowOff: 5 * 9525 },
+    br: { nativeCol: 3, nativeColOff: 0, nativeRow: 8, nativeRowOff: 15 * 9525 },
+  } as unknown as { tl: ExcelJS.Anchor; br: ExcelJS.Anchor })
+
+  const hiddenBuf = Uint8Array.from(new Uint8Array(await hiddenWb.xlsx.writeBuffer())).buffer
+  const [hiddenSheet] = await xlsxBufferToSheets(hiddenBuf)
+  // Default ExcelJS 15pt row height must not override Fortune Sheet's 19px default.
+  assert.equal(hiddenSheet.defaultRowHeight, undefined)
+  assert.equal(hiddenSheet.defaultColWidth, undefined)
+  assert.deepEqual(
+    hiddenSheet.images?.map(({ left, top, width, height }) => [left, top, width, height]),
+    [
+      [0, 0, 100, 50],
+      [0, 0, 73, 19],
+      [0, 0, 73, 38],
+    ],
+  )
+
+  // 2. Export from visible C6 at (0, 0) with both manual hide (`1`) and AutoFilter hide (`0`):
+  //    anchors must land on visible C6, never hidden A1, and round-trip cleanly.
+  const exportHiddenSheet: Sheet = {
+    name: 'ExportHidden',
+    id: 'export_hidden',
+    status: 1,
+    row: 84,
+    column: 60,
+    celldata: [{ r: 5, c: 2, v: { v: 'C6', m: 'C6' } }],
+    config: {
+      columnlen: { '0': 145, '1': 145 },
+      colhidden: { '0': 1, '1': 0 },
+      rowlen: { '0': 40, '1': 40, '2': 40, '3': 40, '4': 40, '6': 40, '7': 40, '8': 40, '9': 40, '10': 40 },
+      rowhidden: { '0': 1, '1': 1, '2': 1, '3': 1, '4': 0, '6': 0, '7': 1, '8': 1, '9': 1, '10': 1 },
+    },
+    images: [{
+      id: 'img_c6',
+      left: 0,
+      top: 0,
+      width: 100,
+      height: 50,
+      src: `data:image/png;base64,${PNG_1X1_BASE64}`,
+    }],
+  }
+  const exportedHiddenBuf = await sheetsToXlsxBuffer([exportHiddenSheet])
+  const exportedHiddenWb = new ExcelJS.Workbook()
+  await exportedHiddenWb.xlsx.load(exportedHiddenBuf as never)
+  const exportedHiddenWs = exportedHiddenWb.getWorksheet('ExportHidden')
+  assert.ok(exportedHiddenWs)
+  assert.equal(exportedHiddenWs.getImages().length, 1)
+  const exportedHiddenRange = exportedHiddenWs.getImages()[0].range
+  assert.deepEqual(
+    [
+      exportedHiddenRange.tl.nativeCol,
+      exportedHiddenRange.tl.nativeColOff,
+      exportedHiddenRange.tl.nativeRow,
+      exportedHiddenRange.tl.nativeRowOff,
+    ],
+    [2, 0, 5, 0],
+  )
+  assert.deepEqual(
+    [
+      exportedHiddenRange.br.nativeCol,
+      exportedHiddenRange.br.nativeColOff,
+      exportedHiddenRange.br.nativeRow,
+      exportedHiddenRange.br.nativeRowOff,
+    ],
+    [3, 27 * 9525, 12, 12 * 9525],
+  )
+  const [reopenedHidden] = await xlsxBufferToSheets(exportedHiddenBuf)
+  assert.deepEqual(
+    reopenedHidden.images?.map(({ left, top, width, height }) => [left, top, width, height]),
+    [[0, 0, 100, 50]],
+  )
+
+  // 3. Custom sheet defaultRowHeight=30 (40px) and defaultColWidth=20 (145px) round-trip.
+  const customDefaultsWb = new ExcelJS.Workbook()
+  const customDefaultsWs = customDefaultsWb.addWorksheet('CustomDefaults', {
+    properties: { defaultRowHeight: 30, defaultColWidth: 20 },
+  })
+  customDefaultsWs.getCell('B3').value = 'Anchor'
+  const customImgId = customDefaultsWb.addImage({ extension: 'png', base64: PNG_1X1_BASE64 })
+  customDefaultsWs.addImage(customImgId, {
+    tl: { col: 1, row: 2 },
+    ext: { width: 60, height: 30 },
+  })
+  customDefaultsWs.addImage(customImgId, {
+    tl: { col: 1, row: 2 },
+    br: { col: 2, row: 4 },
+  } as unknown as { tl: ExcelJS.Anchor; br: ExcelJS.Anchor })
+
+  const customDefaultsBuf = Uint8Array.from(
+    new Uint8Array(await customDefaultsWb.xlsx.writeBuffer()),
+  ).buffer
+  const [customDefaultsSheet] = await xlsxBufferToSheets(customDefaultsBuf)
+  assert.equal(customDefaultsSheet.defaultRowHeight, 40)
+  assert.equal(customDefaultsSheet.defaultColWidth, 145)
+  assert.deepEqual(
+    customDefaultsSheet.images?.map(({ left, top, width, height }) => [left, top, width, height]),
+    [
+      [145, 80, 60, 30],
+      [145, 80, 145, 80],
+    ],
+  )
+
+  const exportedCustomBuf = await sheetsToXlsxBuffer([customDefaultsSheet])
+  const exportedCustomWb = new ExcelJS.Workbook()
+  await exportedCustomWb.xlsx.load(exportedCustomBuf as never)
+  const exportedCustomWs = exportedCustomWb.getWorksheet('CustomDefaults')
+  assert.ok(exportedCustomWs)
+  assert.equal(exportedCustomWs.properties.defaultRowHeight, 30)
+  assert.equal(exportedCustomWs.properties.defaultColWidth, 20)
+  assert.equal(exportedCustomWs.getImages().length, 2)
+  const [customImg0, customImg1] = exportedCustomWs.getImages()
+  assert.deepEqual(
+    [customImg0.range.tl.nativeCol, customImg0.range.tl.nativeColOff, customImg0.range.tl.nativeRow, customImg0.range.tl.nativeRowOff],
+    [1, 0, 2, 0],
+  )
+  assert.deepEqual(
+    [customImg1.range.tl.nativeCol, customImg1.range.tl.nativeColOff, customImg1.range.tl.nativeRow, customImg1.range.tl.nativeRowOff],
+    [1, 0, 2, 0],
+  )
+  assert.deepEqual(
+    [customImg1.range.br.nativeCol, customImg1.range.br.nativeColOff, customImg1.range.br.nativeRow, customImg1.range.br.nativeRowOff],
+    [2, 0, 4, 0],
+  )
+
+  const [reopenedCustom] = await xlsxBufferToSheets(exportedCustomBuf)
+  assert.equal(reopenedCustom.defaultRowHeight, 40)
+  assert.equal(reopenedCustom.defaultColWidth, 145)
+  assert.deepEqual(
+    reopenedCustom.images?.map(({ left, top, width, height }) => [left, top, width, height]),
+    [
+      [145, 80, 60, 30],
+      [145, 80, 145, 80],
+    ],
+  )
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2679,6 +2854,7 @@ async function main() {
   await assertWorksheetMetadataRoundtrip()
   await assertAutoFilterHardeningAndUnsupportedFilters()
   await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
+  await assertImageAnchorGeometryHiddenTracksAndSheetDefaults()
   console.log('Excel features round-trip passed')
 }
 
