@@ -301,6 +301,19 @@ export async function extractRawWorksheetDataValidations(
   return overrides.size > 0 ? overrides : undefined
 }
 
+const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?(?:\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?[1-9]\d{0,6}:\$?[1-9]\d{0,6})$/
+
+function isQuotedDvLiteral(value: unknown): boolean {
+  let text = String(value ?? '').trim()
+  if (text.startsWith('=')) text = text.slice(1).trim()
+  return text.length >= 2 && text.startsWith('"') && text.endsWith('"')
+}
+
+function isDropdownRangeRef(stripped: string): boolean {
+  return (stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
+    && DROPDOWN_RANGE_REF_RE.test(stripped)
+}
+
 /** Strip the leading '=' and surrounding quotes from a DV formula. */
 function dvFormulaText(value: unknown): string {
   let text = String(value ?? '')
@@ -371,6 +384,7 @@ function toFortuneDataVerificationEntry(
     type?: string
     operator?: string
     formulae?: unknown[]
+    allowBlank?: boolean
     showErrorMessage?: boolean
     showInputMessage?: boolean
     promptTitle?: string
@@ -385,7 +399,25 @@ function toFortuneDataVerificationEntry(
     ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
     : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
   const formatBound = isDate ? dvDateFormulaText : dvFormulaText
-  const value1 = formatBound(validation.formulae[0])
+  let value1: string
+  let listFormula = false
+  if (validation.type === 'list') {
+    const rawFormula1 = validation.formulae[0]
+    const rawText = String(rawFormula1 ?? '').trim()
+    if (rawText && !isQuotedDvLiteral(rawFormula1)) {
+      const stripped = rawText.startsWith('=') ? rawText.slice(1).trim() : rawText
+      if (isDropdownRangeRef(stripped)) {
+        value1 = stripped
+      } else {
+        value1 = rawText
+        listFormula = true
+      }
+    } else {
+      value1 = dvFormulaText(rawFormula1)
+    }
+  } else {
+    value1 = formatBound(validation.formulae[0])
+  }
   const value2 = validation.formulae[1] !== undefined
     ? formatBound(validation.formulae[1])
     : ''
@@ -423,9 +455,11 @@ function toFortuneDataVerificationEntry(
     type2,
     value1,
     value2,
+    allowBlank: validation.allowBlank === true,
     prohibitInput: validation.showErrorMessage !== false,
     hintShow: Boolean(validation.showInputMessage && validation.prompt),
   }
+  if (listFormula) entry.listFormula = true
   if (entry.hintShow) entry.hintText = validation.prompt
   if (typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0) {
     entry.promptTitle = validation.promptTitle
@@ -562,17 +596,20 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   noEarlierThan: 'greaterThanOrEqual',
 }
 
-const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
-
-function dropdownListFormula(value1: string): string {
+function dropdownListFormula(value1: string, isFormula = false): string {
   const trimmed = value1.trim()
   // Pass through explicit Excel cell/range references (ranges with `:`,
   // cross-sheet references with `!`, or `$`-anchored cell refs) while quoting
   // literal list items like `"Item1"` or `"Q1"` instead of mistaking them for refs.
   const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
-  if ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
-    && DROPDOWN_RANGE_REF_RE.test(stripped)) {
+  if (isDropdownRangeRef(stripped)) {
     return stripped
+  }
+  if (isFormula && trimmed.length > 0 && !isQuotedDvLiteral(trimmed)) {
+    return trimmed
+  }
+  if (trimmed.startsWith('=') && stripped.length > 0 && !isQuotedDvLiteral(trimmed)) {
+    return trimmed
   }
   return `"${value1.replace(/"/g, '""')}"`
 }
@@ -596,7 +633,7 @@ function toExcelDataValidation(
   const value1 = String(entry.value1 ?? '')
   const value2 = String(entry.value2 ?? '')
   const base = {
-    allowBlank: true,
+    allowBlank: entry.allowBlank !== false,
     showErrorMessage: entry.prohibitInput !== false,
     showInputMessage: entry.hintShow === true,
     promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
@@ -617,7 +654,7 @@ function toExcelDataValidation(
   switch (entry.type) {
     case 'dropdown':
       if (!value1) return null
-      return { ...base, type: 'list', formulae: [dropdownListFormula(value1)] }
+      return { ...base, type: 'list', formulae: [dropdownListFormula(value1, entry.listFormula === true)] }
     case 'number_integer':
       return {
         ...base,
