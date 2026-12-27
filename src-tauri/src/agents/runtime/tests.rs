@@ -1444,3 +1444,156 @@ async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_re
     assert_eq!(runtime.cancel_window("main"), 1);
     assert!(!runtime.document_locks.lock().contains_key("main"));
 }
+
+fn sample_document_event(run_id: &str, event_type: &str) -> AgentDocumentEvent {
+    AgentDocumentEvent {
+        event_type: event_type.to_owned(),
+        run_id: run_id.to_owned(),
+        timestamp: Some(1_700_000_000_000),
+        operation_id: Some("op-doc-1".to_owned()),
+        agent_id: Some("agent-1".to_owned()),
+        agent_name: Some("Writer".to_owned()),
+        document_id: Some("doc-1".to_owned()),
+        engine: Some("superdoc".to_owned()),
+        revision: Some(2),
+        base_revision: Some(1),
+        position: None,
+        range: None,
+        message: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_document_event_rejects_oversized_payloads_before_enqueueing() {
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let channel = Channel::new(move |body| {
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-doc-event-cap", "main", channel)
+        .unwrap();
+
+    // Case 1: Oversized position
+    let mut oversized_position = sample_document_event(&run_id, "cursor-moved");
+    oversized_position.position = Some(json!({ "blob": "p".repeat(MAX_DOCUMENT_EVENT_BYTES + 1) }));
+    let err = runtime
+        .forward_document_event_for_window(oversized_position, "main")
+        .expect_err("oversized position should be rejected");
+    assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+
+    // Case 2: Oversized range
+    let mut oversized_range = sample_document_event(&run_id, "selection-changed");
+    oversized_range.range = Some(json!({ "blob": "r".repeat(MAX_DOCUMENT_EVENT_BYTES + 1) }));
+    let err = runtime
+        .forward_document_event_for_window(oversized_range, "main")
+        .expect_err("oversized range should be rejected");
+    assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+
+    // Case 3: Oversized message
+    let mut oversized_message = sample_document_event(&run_id, "conflict");
+    oversized_message.message = Some("m".repeat(MAX_DOCUMENT_EVENT_BYTES + 1));
+    let err = runtime
+        .forward_document_event_for_window(oversized_message, "main")
+        .expect_err("oversized message should be rejected");
+    assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+
+    // Case 4: Individual fields each under limit, but combined serialized event exceeds limit
+    let half = MAX_DOCUMENT_EVENT_BYTES / 2;
+    let mut oversized_combined = sample_document_event(&run_id, "selection-changed");
+    oversized_combined.position = Some(json!({ "p": "a".repeat(half) }));
+    oversized_combined.range = Some(json!({ "r": "b".repeat(half) }));
+    oversized_combined.message = Some("c".repeat(1024));
+    let err = runtime
+        .forward_document_event_for_window(oversized_combined, "main")
+        .expect_err("combined oversized event should be rejected");
+    assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+
+    // Window ownership and unknown event_type errors remain deterministic even with oversized fields.
+    let mut wrong_window = sample_document_event(&run_id, "cursor-moved");
+    wrong_window.message = Some("x".repeat(MAX_DOCUMENT_EVENT_BYTES + 1));
+    let err = runtime
+        .forward_document_event_for_window(wrong_window, "other-window")
+        .expect_err("wrong window should return denied");
+    assert_eq!(err.code, AppError::denied("").code);
+
+    let mut unknown_type = sample_document_event(&run_id, "not-a-real-event");
+    unknown_type.message = Some("x".repeat(MAX_DOCUMENT_EVENT_BYTES + 1));
+    let err = runtime
+        .forward_document_event_for_window(unknown_type, "main")
+        .expect_err("unknown event type should return invalid");
+    assert_eq!(err.code, AppError::invalid("").code);
+
+    runtime.finish_run(&run_id).await;
+    assert!(
+        delivered.lock().is_empty(),
+        "rejected document events must emit zero frames"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_document_event_stringifies_unsafe_ints_over_channel() {
+    use crate::serde_util::MAX_SAFE_JS_INTEGER;
+
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let channel = Channel::new(move |body| {
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-doc-event-ints", "main", channel)
+        .unwrap();
+
+    let mut event = sample_document_event(&run_id, "selection-changed");
+    event.position = Some(json!({
+        "safe": 42,
+        "maxSafe": MAX_SAFE_JS_INTEGER as u64,
+        "minSafe": -(MAX_SAFE_JS_INTEGER as i64),
+        "unsafePos": 9_007_199_254_740_993u64,
+        "unsafeNeg": -9_007_199_254_740_993i64,
+    }));
+    event.range = Some(json!({
+        "start": 9_007_199_254_740_992u64,
+        "end": 9_007_199_254_740_993u64,
+        "offset": 12,
+    }));
+    event.message = Some("selection updated".to_owned());
+
+    runtime
+        .forward_document_event_for_window(event, "main")
+        .expect("valid document event should be forwarded");
+
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], json!("document-selection-changed"));
+    assert_eq!(frames[0]["windowLabel"], json!("main"));
+    assert_eq!(frames[0]["position"]["safe"], json!(42));
+    assert_eq!(
+        frames[0]["position"]["maxSafe"],
+        json!(MAX_SAFE_JS_INTEGER as u64)
+    );
+    assert_eq!(
+        frames[0]["position"]["minSafe"],
+        json!(-(MAX_SAFE_JS_INTEGER as i64))
+    );
+    assert_eq!(
+        frames[0]["position"]["unsafePos"],
+        json!("9007199254740993")
+    );
+    assert_eq!(
+        frames[0]["position"]["unsafeNeg"],
+        json!("-9007199254740993")
+    );
+    assert_eq!(frames[0]["range"]["start"], json!("9007199254740992"));
+    assert_eq!(frames[0]["range"]["end"], json!("9007199254740993"));
+    assert_eq!(frames[0]["range"]["offset"], json!(12));
+    assert_eq!(frames[0]["message"], json!("selection updated"));
+}

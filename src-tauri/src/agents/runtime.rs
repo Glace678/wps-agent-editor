@@ -97,6 +97,8 @@ const MAX_TOOLS_PER_ROUND: usize = 8;
 const MAX_EXECUTED_TOOLS: usize = 24;
 const MAX_TOOL_ARGUMENT_CHARS: usize = 64 * 1024;
 const MAX_DOCUMENT_RESULT_BYTES: usize = 256 * 1024;
+/// Maximum serialized byte size allowed for a forwarded renderer document event.
+const MAX_DOCUMENT_EVENT_BYTES: usize = 64 * 1024;
 const MAX_SHARED_CONTEXT_CHARS: usize = 64 * 1024;
 const MAX_DELEGATION_DEPTH: usize = 3;
 const MAX_DELEGATIONS_PER_RUN: usize = 16;
@@ -473,32 +475,26 @@ impl AgentRuntime {
         event: AgentDocumentEvent,
         window: &WebviewWindow,
     ) -> AppResult<()> {
+        self.forward_document_event_for_window(event, window.label())
+    }
+
+    fn forward_document_event_for_window(
+        &self,
+        event: AgentDocumentEvent,
+        window_label: &str,
+    ) -> AppResult<()> {
         let owner_window_label = self
             .active_runs
             .lock()
             .get(&event.run_id)
             .map(|run| run.window_label.clone());
-        if owner_window_label.as_deref() != Some(window.label()) {
+        if owner_window_label.as_deref() != Some(window_label) {
             return Err(AppError::denied(
                 "Document events must belong to an active run in the current window",
             ));
         }
-        let Some(event_type) = map_document_event_type(&event.event_type) else {
-            return Err(AppError::invalid("Unknown Agent document event type"));
-        };
-        let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
-        collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
-        collaboration.operation_id = event.operation_id;
-        collaboration.agent_id = event.agent_id;
-        collaboration.agent_name = event.agent_name;
-        collaboration.document_id = event.document_id;
-        collaboration.engine = event.engine;
-        collaboration.revision = event.revision;
-        collaboration.base_revision = event.base_revision;
-        collaboration.position = event.position;
-        collaboration.range = event.range;
-        collaboration.message = event.message;
-        self.emit_event(window, &collaboration)
+        let collaboration = build_forwarded_document_event(event)?;
+        self.emit_event_for_window(window_label, &collaboration)
     }
 
     pub async fn emit_error(
@@ -667,6 +663,44 @@ impl AgentRuntime {
             )),
         }
     }
+}
+
+fn build_forwarded_document_event(event: AgentDocumentEvent) -> AppResult<AgentCollaborationEvent> {
+    let Some(event_type) = map_document_event_type(&event.event_type) else {
+        return Err(AppError::invalid("Unknown Agent document event type"));
+    };
+    if let Some(position) = event.position.as_ref() {
+        ensure_json_size(position, MAX_DOCUMENT_EVENT_BYTES, "Document event")?;
+    }
+    if let Some(range) = event.range.as_ref() {
+        ensure_json_size(range, MAX_DOCUMENT_EVENT_BYTES, "Document event")?;
+    }
+    if let Some(message) = event.message.as_deref() {
+        if message.len() > MAX_DOCUMENT_EVENT_BYTES {
+            return Err(AppError::new(
+                codes::RESPONSE_TOO_LARGE,
+                format!("Document event exceeded the {MAX_DOCUMENT_EVENT_BYTES}-byte limit"),
+            ));
+        }
+    }
+    let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
+    collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
+    collaboration.operation_id = event.operation_id;
+    collaboration.agent_id = event.agent_id;
+    collaboration.agent_name = event.agent_name;
+    collaboration.document_id = event.document_id;
+    collaboration.engine = event.engine;
+    collaboration.revision = event.revision;
+    collaboration.base_revision = event.base_revision;
+    collaboration.position = event.position.map(stringify_unsafe_ints);
+    collaboration.range = event.range.map(stringify_unsafe_ints);
+    collaboration.message = event.message;
+    ensure_json_size(
+        &serde_json::to_value(&collaboration)?,
+        MAX_DOCUMENT_EVENT_BYTES,
+        "Document event",
+    )?;
+    Ok(collaboration)
 }
 
 #[derive(Default)]

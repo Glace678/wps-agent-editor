@@ -207,7 +207,7 @@ impl AgentRuntime {
             .emit_to(
                 window.label(),
                 "lw:agent-command",
-                json!({ "requestId": request_id, "command": command }),
+                prepare_agent_command_payload(&request_id, command),
             )
             .map_err(AppError::from)?;
 
@@ -237,6 +237,13 @@ impl AgentRuntime {
             },
         )
     }
+}
+
+fn prepare_agent_command_payload(request_id: &str, command: Value) -> Value {
+    json!({
+        "requestId": request_id,
+        "command": stringify_unsafe_ints(command),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +284,7 @@ fn finalize_document_tool_outcome(
             event.operation_id = Some(meta.operation_id);
             event.action = Some(meta.action.to_owned());
             event.phase = Some(if success { "applied" } else { "rejected" }.to_owned());
-            event.result = Some(result.clone());
+            event.result = Some(stringify_unsafe_ints(result.clone()));
             emit_event(&event)?;
             Ok(result)
         }
@@ -649,6 +656,120 @@ mod tests {
 
             let result = wait_fut.await;
             assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
+        }
+    }
+
+    #[test]
+    fn prepare_agent_command_payload_stringifies_only_unsafe_integers() {
+        use crate::serde_util::MAX_SAFE_JS_INTEGER;
+
+        let command = json!({
+            "action": "set_cell_value",
+            "operationId": "op-int-1",
+            "args": {
+                "safe": 42,
+                "maxSafe": MAX_SAFE_JS_INTEGER as u64,
+                "minSafe": -(MAX_SAFE_JS_INTEGER as i64),
+                "justOverPositive": 9_007_199_254_740_992u64,
+                "unsafePositive": 9_007_199_254_740_993u64,
+                "unsafeNegative": -9_007_199_254_740_993i64,
+                "nested": [9_007_199_254_740_993u64, -9_007_199_254_740_993i64, 7],
+                "float": 3.5,
+                "flag": true,
+                "empty": null,
+            }
+        });
+
+        let payload = prepare_agent_command_payload("req-int-1", command);
+        assert_eq!(payload["requestId"], json!("req-int-1"));
+        assert_eq!(payload["command"]["args"]["safe"], json!(42));
+        assert_eq!(
+            payload["command"]["args"]["maxSafe"],
+            json!(MAX_SAFE_JS_INTEGER as u64)
+        );
+        assert_eq!(
+            payload["command"]["args"]["minSafe"],
+            json!(-(MAX_SAFE_JS_INTEGER as i64))
+        );
+        assert_eq!(
+            payload["command"]["args"]["justOverPositive"],
+            json!("9007199254740992")
+        );
+        assert_eq!(
+            payload["command"]["args"]["unsafePositive"],
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            payload["command"]["args"]["unsafeNegative"],
+            json!("-9007199254740993")
+        );
+        assert_eq!(
+            payload["command"]["args"]["nested"],
+            json!(["9007199254740993", "-9007199254740993", 7])
+        );
+        assert_eq!(payload["command"]["args"]["float"], json!(3.5));
+        assert_eq!(payload["command"]["args"]["flag"], json!(true));
+        assert_eq!(payload["command"]["args"]["empty"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn finalize_document_tool_outcome_stringifies_unsafe_integers_in_events() {
+        use crate::serde_util::MAX_SAFE_JS_INTEGER;
+
+        for (success, expected_event_type) in [
+            (true, "document-operation-applied"),
+            (false, "document-operation-rejected"),
+        ] {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let guard = lock.clone().lock_owned().await;
+            let agent = test_agent();
+            let mut emitted_events = Vec::new();
+
+            let raw_result = json!({
+                "success": success,
+                "safe": 42,
+                "maxSafe": MAX_SAFE_JS_INTEGER as u64,
+                "minSafe": -(MAX_SAFE_JS_INTEGER as i64),
+                "unsafePositive": 9_007_199_254_740_993u64,
+                "unsafeNegative": -9_007_199_254_740_993i64,
+                "nested": { "justOver": 9_007_199_254_740_992u64 },
+            });
+
+            let _ = finalize_document_tool_outcome(
+                guard,
+                Ok(Ok(raw_result)),
+                DocumentOperationMeta {
+                    run_id: "run-int-event",
+                    agent: &agent,
+                    operation_id: "op-int-event".to_owned(),
+                    action: "read_document",
+                },
+                |event| {
+                    emitted_events.push(event.clone());
+                    Ok(())
+                },
+                |_| {},
+            )
+            .expect("document tool outcome should succeed");
+
+            assert_eq!(emitted_events.len(), 1);
+            assert_eq!(emitted_events[0].event_type, expected_event_type);
+            let event_result = emitted_events[0]
+                .result
+                .as_ref()
+                .expect("emitted event should carry result");
+            assert_eq!(event_result["safe"], json!(42));
+            assert_eq!(event_result["maxSafe"], json!(MAX_SAFE_JS_INTEGER as u64));
+            assert_eq!(
+                event_result["minSafe"],
+                json!(-(MAX_SAFE_JS_INTEGER as i64))
+            );
+            assert_eq!(event_result["unsafePositive"], json!("9007199254740993"));
+            assert_eq!(event_result["unsafeNegative"], json!("-9007199254740993"));
+            assert_eq!(
+                event_result["nested"]["justOver"],
+                json!("9007199254740992")
+            );
         }
     }
 }
