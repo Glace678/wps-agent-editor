@@ -332,6 +332,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
     if (!activeAgentId || useAgentStore.getState().isRunning || (!content.trim() && !attachments.length)) return
+    loadRequestSeqRef.current += 1
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     const userMessage: ChatMessage = {
@@ -479,9 +480,12 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       } catch (error) {
         console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
       }
+      const state = useAgentStore.getState()
       if (
         loadRequestSeqRef.current === deleteSeq
-        && useAgentStore.getState().activeAgentId === targetAgentId
+        && state.activeAgentId === targetAgentId
+        && !state.isRunning
+        && state.conversationIds[targetAgentId] === targetConversationId
       ) {
         clearMessages(targetAgentId)
         clearCollaborationEvents()
@@ -504,6 +508,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       return
     }
 
+    loadRequestSeqRef.current += 1
     setIsRunning(true)
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
