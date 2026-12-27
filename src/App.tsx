@@ -11,6 +11,7 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
+import { installFileSessionPersistence } from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { installNativeWindowEvents } from '@/lib/window-events'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
@@ -19,7 +20,7 @@ import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
-import { performClipboardPaste } from '@/lib/clipboard-paste'
+import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
@@ -33,18 +34,52 @@ type EditMenuAction = Extract<
 >
 type ZoomMenuAction = Extract<OfficeActionId, 'zoomIn' | 'zoomOut' | 'zoomReset'>
 
-function runEditMenuAction(
+let lastFocusedEditable: HTMLElement | null = null
+
+function isMenuFocusTarget(target: EventTarget | null): boolean {
+  return target instanceof Element
+    && Boolean(target.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+}
+
+export function rememberFocusedEditable(target: EventTarget | null): void {
+  if (isMenuFocusTarget(target)) return
+  if (target instanceof HTMLElement && isEditable(target)) {
+    lastFocusedEditable = target
+  } else {
+    lastFocusedEditable = null
+  }
+}
+
+export function restoreFocusedEditable(): HTMLElement | null {
+  const active = document.activeElement
+  if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
+    lastFocusedEditable = active
+    return active
+  }
+  if (lastFocusedEditable && lastFocusedEditable.isConnected && isEditable(lastFocusedEditable)) {
+    try {
+      lastFocusedEditable.focus({ preventScroll: true })
+    } catch {
+      lastFocusedEditable.focus()
+    }
+    return lastFocusedEditable
+  }
+  return null
+}
+
+export function runEditMenuAction(
   action: EditMenuAction,
   fallbackCommand: string,
   pasteHint?: string,
 ): void {
-  if (!invokeOfficeAction(action)) {
-    // Binary editors intentionally defer these commands to the WebView. A menu
+  const restoredTarget = restoreFocusedEditable()
+  if (!invokeOfficeAction(action, { source: 'menu', pasteHint })) {
+    // Binary editors intentionally defer keyboard chords to the WebView. A menu
     // selection needs an explicit command because no keyboard default follows.
     if (action === 'paste') {
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
-      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste')
+      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
       return
     }
     document.execCommand(fallbackCommand)
@@ -60,6 +95,8 @@ function runZoomMenuAction(action: ZoomMenuAction): void {
 
 export default function App() {
   const setRecentFiles = useFileStore((state) => state.setRecentFiles)
+  const saveWarning = useEditorStore((state) => state.saveWarning)
+  const setSaveWarning = useEditorStore((state) => state.setSaveWarning)
   const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
   useAgentBridge()
@@ -90,41 +127,18 @@ export default function App() {
   // Wire document.visibilitychange, native occlusion, and idle TTL cache eviction.
   useEffect(() => installCacheVisibilityLifecycle(), [])
 
+  // Preserve the last focused editable element before top menu clicks steal focus.
+  useEffect(() => {
+    const handleFocusIn = (event: FocusEvent) => {
+      rememberFocusedEditable(event.target)
+    }
+    document.addEventListener('focusin', handleFocusIn, true)
+    return () => document.removeEventListener('focusin', handleFocusIn, true)
+  }, [])
+
   useEffect(() => {
     if (!isTauriAvailable()) return
-    let pending: FileSessionState | null = null
-    let saving = false
-    let scheduled = false
-
-    const flush = async () => {
-      if (saving) return
-      saving = true
-      try {
-        while (pending) {
-          const snapshot = pending
-          pending = null
-          try {
-            await desktopApi.files.saveSession(snapshot)
-          } catch (error) {
-            console.error('[file-session] Failed to persist the workspace session', error)
-          }
-        }
-      } finally {
-        saving = false
-      }
-    }
-
-    const unsubscribe = useFileSessionStore.subscribe((state) => {
-      if (!state.hydrated) return
-      pending = selectFileSession(state)
-      if (scheduled) return
-      scheduled = true
-      queueMicrotask(() => {
-        scheduled = false
-        void flush()
-      })
-    })
-    return unsubscribe
+    return installFileSessionPersistence()
   }, [])
 
   useEffect(() => {
@@ -360,22 +374,47 @@ export default function App() {
   return (
     <>
       <AppLayout />
-      {recoveryNotices.length > 0 && (
-        <div
-          className="fixed right-4 top-12 z-[12000] flex max-w-md items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
-          role="status"
-          data-testid="recovery-notice"
-        >
-          <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
-          <button
-            type="button"
-            className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
-            onClick={() => setRecoveryNotices([])}
-            aria-label={t('appShell.close')}
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+      {(recoveryNotices.length > 0 || saveWarning) && (
+        <div className="fixed right-4 top-12 z-[12000] flex max-w-md flex-col gap-2">
+          {recoveryNotices.length > 0 && (
+            <div
+              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              role="status"
+              data-testid="recovery-notice"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
+              <button
+                type="button"
+                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                onClick={() => setRecoveryNotices([])}
+                aria-label={t('appShell.close')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          {saveWarning && (
+            <div
+              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              role="status"
+              data-testid="save-history-warning"
+            >
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1">
+                <p>{t('appShell.saveHistoryWarning')}</p>
+                <p className="mt-0.5 break-words text-xs text-muted-foreground">{saveWarning}</p>
+              </div>
+              <button
+                type="button"
+                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                onClick={() => setSaveWarning(null)}
+                aria-label={t('appShell.close')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
     </>

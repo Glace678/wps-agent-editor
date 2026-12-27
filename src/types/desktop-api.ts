@@ -118,6 +118,7 @@ export interface FileSessionState {
 
 export type FileOperationErrorCode =
   | 'failed'
+  | 'file-open'
   | 'invalid-name'
   | 'name-exists'
   | 'not-found'
@@ -198,14 +199,19 @@ export interface SystemFontFace {
   outlineEmbeddingAllowed: boolean
 }
 
+export interface SaveDocumentResult {
+  success: boolean
+  historyWarning?: string
+}
+
 export interface DocumentsApi {
   readFile: (filePath: string) => Promise<Uint8Array>
   prepareWord: (filePath: string) => Promise<PreparedWordDocument>
   preparePresentation: (filePath: string) => Promise<PreparedPresentationDocument>
   prepareSpreadsheet: (filePath: string) => Promise<Uint8Array>
-  saveBinary: (filePath: string, data: BinaryLike) => Promise<{ success: boolean }>
+  saveBinary: (filePath: string, data: BinaryLike) => Promise<SaveDocumentResult>
   editPresentation: (request: PresentationEditRequest) => Promise<PresentationEditResult>
-  saveText: (filePath: string, text: string, encoding: string) => Promise<{ success: boolean }>
+  saveText: (filePath: string, text: string, encoding: string) => Promise<SaveDocumentResult>
   listFonts: (language?: LanguageCode) => Promise<SystemFontFace[]>
   readFont: (fontId: string) => Promise<Uint8Array>
   copyImageToClipboard: (dataUrl: string) => Promise<{
@@ -317,6 +323,8 @@ export interface AppApi {
   quit: () => Promise<void>
   /** Dirty tabs resolved: allow this window to close (wps_10 A1). */
   confirmClose: () => Promise<void>
+  /** Acknowledge receipt of app:quit-requested before any save dialog opens. */
+  ackQuit: () => Promise<void>
   /** Dirty tabs resolved: ack the coordinated app quit (wps_10 A1). */
   confirmQuit: () => Promise<void>
   /** Cancel the coordinated app quit for every window (wps_10 A1). */

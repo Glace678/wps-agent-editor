@@ -3,6 +3,33 @@ import { isWindowEffectivelyHidden, subscribeWindowOccluded } from './window-eve
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
+export type FileMutationListener = (filePath: string) => void
+
+const fileMutationListeners = new Set<FileMutationListener>()
+
+/**
+ * Registers a callback invoked when a file is mutated (renamed, deleted, or
+ * restored from history) via the desktop platform layer, avoiding circular
+ * imports between `src/platform/desktop.ts` and editor cache modules.
+ */
+export function onFileMutation(listener: FileMutationListener): () => void {
+  fileMutationListeners.add(listener)
+  return () => {
+    fileMutationListeners.delete(listener)
+  }
+}
+
+export function notifyFileMutated(filePath: string): void {
+  if (!filePath) return
+  for (const listener of [...fileMutationListeners]) {
+    try {
+      listener(filePath)
+    } catch (error) {
+      console.error('[cache-lifecycle] file mutation listener failed:', error)
+    }
+  }
+}
+
 export interface CacheEvictionParticipant {
   readonly id: string
   /** Evict entries not accessed within `maxAgeMs`. Returns count of evicted entries. */
@@ -63,14 +90,15 @@ export interface CacheVisibilityLifecycleOptions {
   /** Interval between background idle sweeps in ms (default: 60s). */
   sweepIntervalMs?: number
   /**
-   * Delay after `document.visibilityState === 'hidden'` before clearing caches.
+   * Delay after the window becomes hidden or occluded before clearing caches.
    * Defaults to 120_000 ms (2 minutes) so quick Alt-Tab switches preserve warm caches.
    */
   hiddenEvictDelayMs?: number
 }
 
 /**
- * Installs `document.visibilitychange` and periodic idle TTL eviction hooks.
+ * Installs `document.visibilitychange`, native window occlusion, and periodic
+ * idle TTL eviction hooks (pausing background sweeps while hidden/occluded).
  * Safe to call in SSR/Node environments where `document` may be undefined.
  */
 export function installCacheVisibilityLifecycle(
@@ -79,6 +107,7 @@ export function installCacheVisibilityLifecycle(
   const sweepIntervalMs = Math.max(1_000, options.sweepIntervalMs ?? 60_000)
   const hiddenEvictDelayMs = Math.max(0, options.hiddenEvictDelayMs ?? DEFAULT_HIDDEN_EVICT_DELAY_MS)
   let hiddenTimer: ReturnType<typeof setTimeout> | null = null
+  let sweepTimer: ReturnType<typeof setInterval> | null = null
 
   const cancelHiddenTimer = () => {
     if (hiddenTimer !== null) {
@@ -87,8 +116,27 @@ export function installCacheVisibilityLifecycle(
     }
   }
 
+  const stopSweepTimer = () => {
+    if (sweepTimer !== null) {
+      clearInterval(sweepTimer)
+      sweepTimer = null
+    }
+  }
+
+  const startSweepTimer = () => {
+    if (sweepTimer !== null) return
+    sweepTimer = setInterval(() => {
+      const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
+      evictIdleCaches(ttlMs, Date.now())
+    }, sweepIntervalMs)
+    if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
+      ;(sweepTimer as { unref?: () => void }).unref?.()
+    }
+  }
+
   const onVisibilityOrOcclusionChange = () => {
     if (isWindowEffectivelyHidden()) {
+      stopSweepTimer()
       if (hiddenTimer !== null) return
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
@@ -105,6 +153,7 @@ export function installCacheVisibilityLifecycle(
       }
     } else {
       cancelHiddenTimer()
+      startSweepTimer()
     }
   }
 
@@ -115,17 +164,13 @@ export function installCacheVisibilityLifecycle(
     onVisibilityOrOcclusionChange()
   })
 
-  const sweepTimer = setInterval(() => {
-    const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
-    evictIdleCaches(ttlMs, Date.now())
-  }, sweepIntervalMs)
-  if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
-    ;(sweepTimer as { unref?: () => void }).unref?.()
+  if (!isWindowEffectivelyHidden()) {
+    startSweepTimer()
   }
 
   return () => {
     cancelHiddenTimer()
-    clearInterval(sweepTimer)
+    stopSweepTimer()
     unsubscribeOccluded()
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisibilityOrOcclusionChange)

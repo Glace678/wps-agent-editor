@@ -4,6 +4,7 @@ use crate::{
     files::{access::GrantSource, ensure_file_can_be_opened, models::GrantedPath},
     state::{AppState, RecoveryNotice},
     update_health::UpdateHealthTransaction,
+    window_guard::ExitMode,
 };
 use serde::Serialize;
 use std::sync::{
@@ -340,6 +341,45 @@ pub fn app_close_confirmed(
     Ok(success())
 }
 
+fn ensure_new_window_allowed(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+) -> AppResult<()> {
+    let locked = guard.lock();
+    if locked.is_quit_armed() || locked.is_exit_approved() {
+        return Err(AppError::new(
+            crate::error::codes::UNAVAILABLE,
+            "Cannot open a new window while the application is quitting",
+        ));
+    }
+    Ok(())
+}
+
+fn derive_window_startup_grant(
+    access: &crate::files::access::AccessRegistry,
+    source_owner: &str,
+    target_owner: &str,
+    path: &str,
+    grant_id: Option<&str>,
+) -> AppResult<GrantedPath> {
+    ensure_file_can_be_opened(std::path::Path::new(path))?;
+    let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+    let (_, _, source) =
+        access.resolve_with_source(source_owner, path, grant_id, false, Some(false))?;
+    if source == GrantSource::Attachment {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Read-only attachment grants cannot be opened in a new document window",
+        ));
+    }
+    access.derive_for_owner(
+        source_owner,
+        target_owner,
+        path,
+        grant_id,
+        GrantSource::Startup,
+    )
+}
+
 #[tauri::command]
 pub fn app_window_new(
     app: tauri::AppHandle,
@@ -348,18 +388,21 @@ pub fn app_window_new(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    ensure_new_window_allowed(&state.window_guard)?;
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
-        ensure_file_can_be_opened(std::path::Path::new(&path))?;
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let child_grant = state.files.access.derive_for_owner(
+        let child_grant = derive_window_startup_grant(
+            &state.files.access,
             window.label(),
             &label,
             &path,
-            &grant_id,
-            GrantSource::Startup,
+            grant_id.as_deref(),
         )?;
         state.enqueue_startup_file(&label, child_grant);
+        if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
+            state.revoke_window(&label);
+            return Err(error);
+        }
     }
     let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
     let result = apply_window_defaults(
@@ -383,18 +426,22 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
 enum QuitDispatchOutcome {
     AlreadyArmed,
     Armed(u64),
-    AllConfirmed,
+    AllConfirmed(ExitMode),
 }
 
 fn dispatch_quit_requests<F>(
     guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
     labels: Vec<String>,
+    mode: ExitMode,
     mut emit: F,
 ) -> AppResult<QuitDispatchOutcome>
 where
     F: FnMut(&str) -> Result<(), String>,
 {
-    let Some(generation) = guard.lock().arm_quit(labels.iter().cloned()) else {
+    let Some(generation) = guard
+        .lock()
+        .arm_quit_with_mode(labels.iter().cloned(), mode)
+    else {
         return Ok(QuitDispatchOutcome::AlreadyArmed);
     };
 
@@ -421,28 +468,56 @@ where
 
     if !failed_labels.is_empty() {
         let mut locked = guard.lock();
-        let mut should_exit = false;
+        let mut finished_mode = None;
         for label in failed_labels {
-            if locked.note_window_destroyed(label) {
-                should_exit = true;
+            if let Some(completed) = locked.note_window_destroyed(label) {
+                finished_mode = Some(completed);
             }
         }
-        if should_exit {
-            return Ok(QuitDispatchOutcome::AllConfirmed);
+        if let Some(completed) = finished_mode {
+            return Ok(QuitDispatchOutcome::AllConfirmed(completed));
         }
     }
 
     Ok(QuitDispatchOutcome::Armed(generation))
 }
 
+/// Shared finalization path for every guarded quit/restart: marks exit approved
+/// so `RunEvent::ExitRequested` lets termination proceed without recursion,
+/// revokes file grants/PTYs/agents for every open window, and invokes the final
+/// shell action (`exit(0)` or `request_restart()`).
+pub(crate) fn finalize_exit(app: &tauri::AppHandle, state: &AppState, mode: ExitMode) {
+    state.window_guard.lock().approve_exit();
+    for label in app.webview_windows().keys() {
+        state.revoke_window(label);
+    }
+    match mode {
+        ExitMode::Exit => app.exit(0),
+        ExitMode::Restart => app.request_restart(),
+    }
+}
+
 /// Begin the coordinated quit: every open window's renderer must resolve its
 /// dirty tabs (app_quit_confirmed) or cancel the whole flow
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
-/// application menu, and the native macOS menu.
+/// application menu, the native macOS menu, and `RunEvent::ExitRequested`.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
+    request_quit_with_mode(app, state, ExitMode::Exit)
+}
+
+/// Begin a coordinated quit or restart flow with the given final [`ExitMode`].
+pub(crate) fn request_quit_with_mode(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    mode: ExitMode,
+) -> AppResult<SuccessResult> {
     let windows = app.webview_windows();
+    if windows.is_empty() {
+        finalize_exit(app, state, mode);
+        return Ok(success());
+    }
     let labels: Vec<String> = windows.keys().cloned().collect();
-    let generation = match dispatch_quit_requests(&state.window_guard, labels, |label| {
+    let generation = match dispatch_quit_requests(&state.window_guard, labels, mode, |label| {
         let Some(window) = windows.get(label) else {
             return Err(format!("Window {label} is no longer available"));
         };
@@ -451,11 +526,8 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
             .map_err(|error| error.to_string())
     })? {
         QuitDispatchOutcome::AlreadyArmed => return Ok(success()),
-        QuitDispatchOutcome::AllConfirmed => {
-            for label in app.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            app.exit(0);
+        QuitDispatchOutcome::AllConfirmed(completed_mode) => {
+            finalize_exit(app, state, completed_mode);
             return Ok(success());
         }
         QuitDispatchOutcome::Armed(generation) => generation,
@@ -468,17 +540,17 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let force = state
-            .window_guard
-            .lock()
-            .quit_completely_unanswered(generation);
-        if force {
-            for label in handle.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            handle.exit(0);
+        let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+        if let Some(completed_mode) = completed_mode {
+            finalize_exit(&handle, &state, completed_mode);
         }
     });
+    Ok(success())
+}
+
+#[tauri::command]
+pub fn app_quit_ack(window: WebviewWindow, state: State<'_, AppState>) -> AppResult<SuccessResult> {
+    state.window_guard.lock().ack_quit(window.label());
     Ok(success())
 }
 
@@ -488,11 +560,9 @@ pub fn app_quit_confirmed(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    if state.window_guard.lock().confirm_quit(window.label()) {
-        for label in app.webview_windows().keys() {
-            state.revoke_window(label);
-        }
-        app.exit(0);
+    let completed_mode = state.window_guard.lock().confirm_quit(window.label());
+    if let Some(mode) = completed_mode {
+        finalize_exit(&app, &state, mode);
     }
     Ok(success())
 }
@@ -510,8 +580,57 @@ pub fn app_quit_cancelled(
     Ok(success())
 }
 
+const FORCE_RELOAD_QUERY_PARAM: &str = "_wae_reload";
+static FORCE_RELOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn build_force_reload_url(current: &url::Url, nonce: &str) -> Option<url::Url> {
+    if !matches!(current.scheme(), "http" | "https" | "tauri" | "asset")
+        || current.cannot_be_a_base()
+    {
+        return None;
+    }
+    let mut next = current.clone();
+    let kept_pairs: Vec<(String, String)> = current
+        .query_pairs()
+        .filter(|(key, _)| key != FORCE_RELOAD_QUERY_PARAM)
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    {
+        let mut query = next.query_pairs_mut();
+        query.clear();
+        for (key, value) in &kept_pairs {
+            query.append_pair(key, value);
+        }
+        query.append_pair(FORCE_RELOAD_QUERY_PARAM, nonce);
+    }
+    Some(next)
+}
+
 #[tauri::command]
-pub fn app_reload_confirmed(window: WebviewWindow) -> AppResult<SuccessResult> {
+pub fn app_reload_confirmed(
+    force: Option<bool>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<SuccessResult> {
+    state.agent_runtime.cancel_window_runs(window.label());
+    if force.unwrap_or(false) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let seq = FORCE_RELOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = format!("{now_ms}-{seq}");
+        if let Ok(current_url) = window.url() {
+            if let Some(cache_busted_url) = build_force_reload_url(&current_url, &nonce) {
+                // Trigger a cache-bypassing document navigation without calling
+                // clear_all_browsing_data(), which would wipe localStorage and editor state.
+                window
+                    .navigate(cache_busted_url)
+                    .map_err(|error| AppError::internal(error.to_string()))?;
+                return Ok(success());
+            }
+        }
+    }
     window
         .reload()
         .map_err(|error| AppError::internal(error.to_string()))?;
@@ -545,17 +664,50 @@ pub fn app_i18n_set_language(
     Ok(success())
 }
 
-#[tauri::command]
-pub fn app_menu_perform(
-    action: String,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuActionDispatch<'a> {
+    Quit,
+    CloseWindow,
+    ToggleFullscreen,
+    Reload { force: bool },
+    ToggleDevTools,
+    ShowAbout,
+    EmitMenuEvent(&'a str),
+}
+
+fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
+    match action {
+        "quit" | "quit-app" => Some(MenuActionDispatch::Quit),
+        "close-window" => Some(MenuActionDispatch::CloseWindow),
+        "toggle-fullscreen" => Some(MenuActionDispatch::ToggleFullscreen),
+        "reload" => Some(MenuActionDispatch::Reload { force: false }),
+        "force-reload" => Some(MenuActionDispatch::Reload { force: true }),
+        "toggle-dev-tools" => Some(MenuActionDispatch::ToggleDevTools),
+        "show-about" => Some(MenuActionDispatch::ShowAbout),
+        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
+        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
+        | "open-terminal" | "run-multi-agent" => Some(MenuActionDispatch::EmitMenuEvent(action)),
+        _ => None,
+    }
+}
+
+fn perform_window_menu_action(
+    dispatch: MenuActionDispatch<'_>,
+    window: &WebviewWindow,
+    state: Option<&AppState>,
 ) -> AppResult<SuccessResult> {
-    match action.as_str() {
-        "quit" => {
-            return request_quit(window.app_handle(), &state);
+    match dispatch {
+        MenuActionDispatch::Quit => {
+            if let Some(state) = state {
+                return request_quit(window.app_handle(), state);
+            }
         }
-        "toggle-fullscreen" => {
+        MenuActionDispatch::CloseWindow => {
+            window
+                .emit_to(window.label(), CLOSE_REQUESTED_EVENT, ())
+                .map_err(|error| AppError::internal(error.to_string()))?;
+        }
+        MenuActionDispatch::ToggleFullscreen => {
             let fullscreen = window
                 .is_fullscreen()
                 .map_err(|error| AppError::internal(error.to_string()))?;
@@ -563,17 +715,15 @@ pub fn app_menu_perform(
                 .set_fullscreen(!fullscreen)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        "reload" | "force-reload" => {
+        MenuActionDispatch::Reload { force } => {
             // Ask the renderer first; the actual reload happens via
             // app_reload_confirmed once dirty tabs are resolved (wps_10 A1).
-            let request = ReloadRequest {
-                force: action == "force-reload",
-            };
+            let request = ReloadRequest { force };
             window
                 .emit_to(window.label(), RELOAD_REQUEST_EVENT, request)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        "toggle-dev-tools" => {
+        MenuActionDispatch::ToggleDevTools => {
             #[cfg(debug_assertions)]
             {
                 if window.is_devtools_open() {
@@ -589,17 +739,30 @@ pub fn app_menu_perform(
                 ));
             }
         }
-        "show-about" => show_about_dialog(&window, &state.language.read()),
-        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
-        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
-        | "open-terminal" | "run-multi-agent" => {
+        MenuActionDispatch::ShowAbout => {
+            if let Some(state) = state {
+                show_about_dialog(window, &state.language.read());
+            }
+        }
+        MenuActionDispatch::EmitMenuEvent(action) => {
             window
                 .emit_to(window.label(), &format!("menu:{action}"), ())
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
-        _ => return Err(AppError::invalid("Unsupported application menu action")),
     }
     Ok(success())
+}
+
+#[tauri::command]
+pub fn app_menu_perform(
+    action: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<SuccessResult> {
+    let Some(dispatch) = route_menu_action(&action) else {
+        return Err(AppError::invalid("Unsupported application menu action"));
+    };
+    perform_window_menu_action(dispatch, &window, Some(&state))
 }
 
 fn show_about_dialog(window: &WebviewWindow, language: &str) {
@@ -664,6 +827,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> AppResult<UpdateInfo> {
 pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
     let update = app.updater()?.check().await?.ok_or_else(|| {
         AppError::new(
@@ -742,8 +906,7 @@ pub async fn app_update_install(
             },
         );
     }
-    app.request_restart();
-    Ok(success())
+    request_quit_with_mode(&app, &state, ExitMode::Restart)
 }
 
 #[tauri::command]
@@ -784,38 +947,121 @@ pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeMenuItemSpec {
+    id: &'static str,
+    label: &'static str,
+    accelerator: Option<&'static str>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "open-file",
+        label: "Open File…",
+        accelerator: Some("CmdOrCtrl+O"),
+    },
+    NativeMenuItemSpec {
+        id: "open-folder",
+        label: "Open Folder…",
+        accelerator: Some("CmdOrCtrl+Shift+O"),
+    },
+    NativeMenuItemSpec {
+        id: "save",
+        label: "Save",
+        accelerator: Some("CmdOrCtrl+S"),
+    },
+    NativeMenuItemSpec {
+        id: "print",
+        label: "Print…",
+        accelerator: Some("CmdOrCtrl+P"),
+    },
+];
+
+// Custom items (not the predefined close_window/quit): native handling must
+// route through request_quit / the close-requested event so dirty documents
+// are guarded on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W
+// so Cmd+W reaches the renderer shortcut catalog (`file.close`) to close the
+// active document tab instead of closing the whole window.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "close-window",
+        label: "Close Window",
+        accelerator: Some("CmdOrCtrl+Shift+W"),
+    },
+    NativeMenuItemSpec {
+        id: "quit-app",
+        label: "Quit Office Agentic",
+        accelerator: Some("CmdOrCtrl+Q"),
+    },
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "reload",
+        label: "Reload",
+        accelerator: Some("CmdOrCtrl+R"),
+    },
+    NativeMenuItemSpec {
+        id: "force-reload",
+        label: "Force Reload",
+        accelerator: Some("CmdOrCtrl+Alt+Shift+R"),
+    },
+    NativeMenuItemSpec {
+        id: "open-terminal",
+        label: "Terminal",
+        accelerator: None,
+    },
+    NativeMenuItemSpec {
+        id: "toggle-fullscreen",
+        label: "Toggle Full Screen",
+        accelerator: Some("F11"),
+    },
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_AGENT_MENU_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "new-agent",
+        label: "New Agent",
+        accelerator: None,
+    },
+    NativeMenuItemSpec {
+        id: "run-multi-agent",
+        label: "Run Multi-Agent Task…",
+        accelerator: Some("CmdOrCtrl+Shift+A"),
+    },
+];
+
+#[cfg(target_os = "macos")]
+fn build_native_menu_item(
+    app: &tauri::AppHandle,
+    spec: NativeMenuItemSpec,
+) -> tauri::Result<tauri::menu::MenuItem<Wry>> {
+    let mut builder = MenuItemBuilder::with_id(spec.id, spec.label);
+    if let Some(accelerator) = spec.accelerator {
+        builder = builder.accelerator(accelerator);
+    }
+    builder.build(app)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<Wry>> {
-    let open_file = MenuItemBuilder::with_id("open-file", "Open File…")
-        .accelerator("CmdOrCtrl+O")
-        .build(app)?;
-    let open_folder = MenuItemBuilder::with_id("open-folder", "Open Folder…")
-        .accelerator("CmdOrCtrl+Shift+O")
-        .build(app)?;
-    let save = MenuItemBuilder::with_id("save", "Save")
-        .accelerator("CmdOrCtrl+S")
-        .build(app)?;
-    let print = MenuItemBuilder::with_id("print", "Print…")
-        .accelerator("CmdOrCtrl+P")
-        .build(app)?;
-    // Custom items (not the predefined close_window/quit): native handling must
-    // route through request_quit / the close-requested event so dirty documents
-    // are guarded on macOS too (wps_10 A1).
-    let close_window = MenuItemBuilder::with_id("close-window", "Close Window")
-        .accelerator("CmdOrCtrl+W")
-        .build(app)?;
-    let quit_app = MenuItemBuilder::with_id("quit-app", "Quit Office Agentic")
-        .accelerator("CmdOrCtrl+Q")
-        .build(app)?;
-    let file = SubmenuBuilder::new(app, "File")
-        .item(&open_file)
-        .item(&open_folder)
-        .item(&save)
-        .item(&print)
-        .separator()
-        .item(&close_window)
-        .item(&quit_app)
-        .build()?;
+    let mut file_builder = SubmenuBuilder::new(app, "File");
+    for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        file_builder = file_builder.item(&item);
+    }
+    file_builder = file_builder.separator();
+    for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        file_builder = file_builder.item(&item);
+    }
+    let file = file_builder.build()?;
+
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -825,26 +1071,21 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
         .paste()
         .select_all()
         .build()?;
-    let reload = MenuItemBuilder::with_id("reload", "Reload")
-        .accelerator("CmdOrCtrl+R")
-        .build(app)?;
-    let fullscreen = MenuItemBuilder::with_id("toggle-fullscreen", "Toggle Full Screen")
-        .accelerator("F11")
-        .build(app)?;
-    let terminal = MenuItemBuilder::with_id("open-terminal", "Terminal").build(app)?;
-    let view = SubmenuBuilder::new(app, "View")
-        .item(&reload)
-        .item(&terminal)
-        .item(&fullscreen)
-        .build()?;
-    let new_agent = MenuItemBuilder::with_id("new-agent", "New Agent").build(app)?;
-    let run_multi_agent = MenuItemBuilder::with_id("run-multi-agent", "Run Multi-Agent Task…")
-        .accelerator("CmdOrCtrl+Shift+A")
-        .build(app)?;
-    let agent = SubmenuBuilder::new(app, "Agent")
-        .item(&new_agent)
-        .item(&run_multi_agent)
-        .build()?;
+
+    let mut view_builder = SubmenuBuilder::new(app, "View");
+    for &spec in MACOS_VIEW_MENU_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        view_builder = view_builder.item(&item);
+    }
+    let view = view_builder.build()?;
+
+    let mut agent_builder = SubmenuBuilder::new(app, "Agent");
+    for &spec in MACOS_AGENT_MENU_ITEMS {
+        let item = build_native_menu_item(app, spec)?;
+        agent_builder = agent_builder.item(&item);
+    }
+    let agent = agent_builder.build()?;
+
     let help = SubmenuBuilder::new(app, "Help").about(None).build()?;
     MenuBuilder::new(app)
         .item(&file)
@@ -857,21 +1098,24 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
 
 #[cfg(target_os = "macos")]
 pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
-    match action {
-        "quit-app" => {
+    let Some(dispatch) = route_menu_action(action) else {
+        return;
+    };
+    match dispatch {
+        MenuActionDispatch::Quit => {
             if let Some(state) = app.try_state::<AppState>() {
                 let _ = request_quit(app, &state);
             }
         }
-        "close-window" => {
-            let window = focused_window(app);
-            if let Some(window) = window {
+        MenuActionDispatch::CloseWindow => {
+            if let Some(window) = focused_window(app) {
                 let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
             }
         }
-        _ => {
+        other => {
             if let Some(window) = focused_window(app) {
-                let _ = window.emit_to(window.label(), &format!("menu:{action}"), ());
+                let state = app.try_state::<AppState>();
+                let _ = perform_window_menu_action(other, &window, state.as_deref());
             }
         }
     }
@@ -955,6 +1199,7 @@ mod tests {
         let outcome = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
             |label| {
                 if label == "doc-1" {
                     Err("webview destroyed".to_owned())
@@ -965,9 +1210,32 @@ mod tests {
         )
         .expect("partial emit failure should still arm quit for delivered windows");
         assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
-        assert!(
+        assert_eq!(
             guard.lock().confirm_quit("main"),
+            Some(ExitMode::Exit),
             "releasing failed doc-1 label allows main confirmation to finish quit"
+        );
+
+        // Restart mode propagates through dispatch and partial failure.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should preserve Restart mode");
+        assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Restart),
+            "remaining window confirmation completes in Restart mode"
         );
 
         // Total failure: every emit fails -> guard is disarmed and an error is returned.
@@ -975,6 +1243,7 @@ mod tests {
         let error = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
             |label| Err(format!("failed for {label}")),
         )
         .expect_err("all emit failures must return an error");
@@ -987,6 +1256,37 @@ mod tests {
             guard.lock().arm_quit(["main"]).is_some(),
             "quit guard must be disarmed after total emit failure"
         );
+    }
+
+    #[test]
+    fn new_window_is_blocked_while_quit_is_armed_or_approved_and_allowed_after_cancel() {
+        let guard = Mutex::new(WindowGuard::default());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        let generation = guard
+            .lock()
+            .arm_quit(["main"])
+            .expect("single window arms quit");
+        let error = ensure_new_window_allowed(&guard)
+            .expect_err("new window must be rejected while quit is armed");
+        assert_eq!(error.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            error.message.contains("quitting"),
+            "unexpected error message: {}",
+            error.message
+        );
+
+        // Receipt ack disarms the dead-renderer timer but keeps the quit armed,
+        // so new window requests remain blocked until cancel or exit.
+        assert!(guard.lock().ack_quit("main"));
+        assert!(!guard.lock().quit_completely_unanswered(generation));
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        guard.lock().cancel_quit();
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        guard.lock().approve_exit();
+        assert!(ensure_new_window_allowed(&guard).is_err());
     }
 
     #[test]
@@ -1020,6 +1320,72 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn window_new_rejects_readonly_attachment_grant_and_allows_editable_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = crate::files::access::AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let error = derive_window_startup_grant(
+            &access,
+            "main",
+            "document-attachment",
+            &attachment.path,
+            Some(&attachment.grant_id),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ACCESS_DENIED);
+
+        let home = access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        let child = access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        let allowed_grants = [
+            access
+                .grant_existing("main", &file, true, GrantSource::Dialog)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap(),
+            child,
+            access
+                .grant_existing("main", &file, true, GrantSource::Session)
+                .unwrap(),
+        ];
+        for (idx, grant) in allowed_grants.iter().enumerate() {
+            let target_owner = format!("document-allowed-{idx}");
+            let derived = derive_window_startup_grant(
+                &access,
+                "main",
+                &target_owner,
+                &grant.path,
+                Some(&grant.grant_id),
+            )
+            .expect("legitimate document grant should be allowed in app_window_new");
+            let (_, _, derived_source) = access
+                .resolve_with_source(
+                    &target_owner,
+                    &derived.path,
+                    &derived.grant_id,
+                    false,
+                    Some(false),
+                )
+                .unwrap();
+            assert_eq!(derived_source, GrantSource::Startup);
+        }
     }
 
     #[test]
@@ -1102,5 +1468,115 @@ mod tests {
         let occluded_false = serde_json::to_value(WindowOccludedPayload { occluded: false })
             .expect("serialize visible payload");
         assert_eq!(occluded_false, serde_json::json!({ "occluded": false }));
+    }
+
+    #[test]
+    fn route_menu_action_shares_native_and_renderer_dispatch_rules() {
+        assert_eq!(route_menu_action("quit"), Some(MenuActionDispatch::Quit));
+        assert_eq!(
+            route_menu_action("quit-app"),
+            Some(MenuActionDispatch::Quit)
+        );
+        assert_eq!(
+            route_menu_action("close-window"),
+            Some(MenuActionDispatch::CloseWindow)
+        );
+        assert_eq!(
+            route_menu_action("toggle-fullscreen"),
+            Some(MenuActionDispatch::ToggleFullscreen)
+        );
+        assert_eq!(
+            route_menu_action("reload"),
+            Some(MenuActionDispatch::Reload { force: false })
+        );
+        assert_eq!(
+            route_menu_action("force-reload"),
+            Some(MenuActionDispatch::Reload { force: true })
+        );
+        assert_eq!(
+            route_menu_action("toggle-dev-tools"),
+            Some(MenuActionDispatch::ToggleDevTools)
+        );
+        assert_eq!(
+            route_menu_action("show-about"),
+            Some(MenuActionDispatch::ShowAbout)
+        );
+        assert_eq!(
+            route_menu_action("open-file"),
+            Some(MenuActionDispatch::EmitMenuEvent("open-file"))
+        );
+        assert_eq!(
+            route_menu_action("open-terminal"),
+            Some(MenuActionDispatch::EmitMenuEvent("open-terminal"))
+        );
+        assert_eq!(route_menu_action("unknown-menu-action"), None);
+    }
+
+    #[test]
+    fn macos_application_menu_rebinds_close_window_and_routes_view_actions_natively() {
+        let all_specs = MACOS_FILE_MENU_PRIMARY_ITEMS
+            .iter()
+            .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
+            .chain(MACOS_VIEW_MENU_ITEMS.iter())
+            .chain(MACOS_AGENT_MENU_ITEMS.iter());
+
+        for spec in all_specs.clone() {
+            assert_ne!(
+                spec.accelerator,
+                Some("CmdOrCtrl+W"),
+                "macOS menu item '{}' must not bind CmdOrCtrl+W so Cmd+W reaches renderer tab close",
+                spec.id
+            );
+            assert!(
+                route_menu_action(spec.id).is_some(),
+                "macOS menu item '{}' must be handled by route_menu_action",
+                spec.id
+            );
+        }
+
+        let close_window = MACOS_FILE_MENU_LIFECYCLE_ITEMS
+            .iter()
+            .find(|spec| spec.id == "close-window")
+            .expect("close-window menu item must exist");
+        assert_eq!(close_window.accelerator, Some("CmdOrCtrl+Shift+W"));
+
+        let view_ids: Vec<&str> = MACOS_VIEW_MENU_ITEMS.iter().map(|spec| spec.id).collect();
+        assert!(view_ids.contains(&"reload"));
+        assert!(view_ids.contains(&"force-reload"));
+        assert!(view_ids.contains(&"toggle-fullscreen"));
+        assert_eq!(
+            route_menu_action("reload"),
+            Some(MenuActionDispatch::Reload { force: false })
+        );
+        assert_eq!(
+            route_menu_action("force-reload"),
+            Some(MenuActionDispatch::Reload { force: true })
+        );
+        assert_eq!(
+            route_menu_action("toggle-fullscreen"),
+            Some(MenuActionDispatch::ToggleFullscreen)
+        );
+    }
+
+    #[test]
+    fn build_force_reload_url_busts_cache_without_duplicating_param_or_breaking_origin() {
+        let tauri_url = url::Url::parse("tauri://localhost/index.html").unwrap();
+        let busted = build_force_reload_url(&tauri_url, "123-1").unwrap();
+        assert_eq!(
+            busted.as_str(),
+            "tauri://localhost/index.html?_wae_reload=123-1"
+        );
+        assert!(crate::security::navigation_allowed(&busted, None));
+
+        let existing =
+            url::Url::parse("http://127.0.0.1:24321/?tab=1&_wae_reload=old#section").unwrap();
+        let replaced = build_force_reload_url(&existing, "456-2").unwrap();
+        assert_eq!(
+            replaced.as_str(),
+            "http://127.0.0.1:24321/?tab=1&_wae_reload=456-2#section"
+        );
+
+        let blank = url::Url::parse("about:blank").unwrap();
+        assert_eq!(build_force_reload_url(&blank, "789-3"), None);
     }
 }
