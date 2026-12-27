@@ -431,9 +431,10 @@ pub fn edit_bytes(
             )?);
             let first_inserted = after.map_or(0, |value| value + 1);
 
-            // Allocate every imported slide path up front. A single mapping for
-            // the whole source deck preserves hyperlinks and other cross-slide
-            // relationships without recursively creating hidden duplicate slides.
+            // Allocate every imported slide path up front. A single import state for
+            // the whole source deck preserves hyperlinks and cross-slide relationships,
+            // keeps slide master/layout IDs globally unique, and merges comment
+            // authors once per source presentation.
             let mut mapping = HashMap::new();
             let mut reserved = HashSet::new();
             for source_slide in &source_order {
@@ -441,9 +442,15 @@ pub fn edit_bytes(
                 reserved.insert(destination_slide.clone());
                 mapping.insert(source_slide.clone(), destination_slide);
             }
+            let mut import_state = ReuseImportState::new(&package, mapping)?;
             for source_slide in &source_order {
-                let new_index =
-                    import_slide(&source, &mut package, source_slide, after, &mut mapping)?;
+                let new_index = import_slide(
+                    &source,
+                    &mut package,
+                    source_slide,
+                    after,
+                    &mut import_state,
+                )?;
                 after = Some(new_index);
             }
             finish_result(
