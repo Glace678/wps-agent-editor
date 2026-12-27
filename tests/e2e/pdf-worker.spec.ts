@@ -1891,9 +1891,16 @@ test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI
       } catch (err) {
         errorCode = (err as { code?: string })?.code ?? String(err)
       }
-      const after = await client.undo()
+      let undoErrorCode = ''
+      try {
+        await client.undo()
+      } catch (err) {
+        undoErrorCode = (err as { code?: string })?.code ?? String(err)
+      }
+      const after = await client.redo()
       return {
         errorCode,
+        undoErrorCode,
         annotationCount: after.annotations.length,
         canUndo: after.canUndo,
         canRedo: after.canRedo,
@@ -1908,6 +1915,7 @@ test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI
   })
 
   expect(workerRollback.errorCode).toBe('invalid-page')
+  expect(workerRollback.undoErrorCode).toBe('nothing-to-undo')
   expect(workerRollback.annotationCount).toBe(0)
   expect(workerRollback.canUndo).toBe(false)
   expect(workerRollback.canRedo).toBe(false)
