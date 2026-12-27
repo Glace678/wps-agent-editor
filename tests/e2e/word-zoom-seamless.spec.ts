@@ -373,9 +373,13 @@ async function measureBlankBelowLastPage(page: Page): Promise<number> {
                 sc.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom,
               )
             : Number.NaN
-          // 恢复原滚动位置，避免干扰后续锚点断言
+          // 恢复原滚动位置，等两个 rAF 让虚拟窗把原视口页面重新挂回，避免干扰后续锚点断言
           sc.scrollTop = previousScrollTop
-          resolve(blank)
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              resolve(blank)
+            })
+          })
         })
       })
     })
