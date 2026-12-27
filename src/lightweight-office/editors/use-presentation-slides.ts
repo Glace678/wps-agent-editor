@@ -72,6 +72,7 @@ export function usePresentationSlides({
   const navigationTokenRef = useRef(0)
   const [motion] = useState(() => new PresentationMotionController())
   const [viewer, setViewer] = useState<PptxViewer | null>(null)
+  const [loadedRevision, setLoadedRevision] = useState(-1)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<PresentationLoadError>(null)
   const [slideCount, setSlideCount] = useState(0)
@@ -84,6 +85,7 @@ export function usePresentationSlides({
     extractingSlidesRef.current.clear()
     desiredSlideIndexRef.current = 0
     navigationTokenRef.current += 1
+    setLoadedRevision(-1)
   }, [filePath])
 
   const ensureSlideXmlLoaded = useCallback((
@@ -293,6 +295,7 @@ export function usePresentationSlides({
           filePath,
         )
         setViewer(nextViewer)
+        setLoadedRevision(contentRevision)
         setLoading(false)
         onReady?.()
 
@@ -369,7 +372,7 @@ export function usePresentationSlides({
   }, [currentSlide, goToSlide, motion])
 
   return {
-    slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
+    slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
   }
 }

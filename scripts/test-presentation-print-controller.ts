@@ -4,7 +4,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import {
+  computePrintReadyTimeoutMs,
+  computePrintScale,
   createPresentationPrintController,
+  resolvePrintOrientation,
   type PresentationPrintViewerLike,
 } from '../src/lightweight-office/presentation-print'
 
@@ -12,10 +15,12 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function createDeferred() {
   let resolve!: () => void
-  const promise = new Promise<void>((res) => {
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<void>((res, rej) => {
     resolve = res
+    reject = rej
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 function createFakeViewer(options: {
@@ -23,6 +28,7 @@ function createFakeViewer(options: {
   slideWidth: number
   slideHeight: number
   readyPromises?: Promise<void>[]
+  renderContent?: (index: number, el: HTMLDivElement) => void
 }) {
   const renderedOrder: number[] = []
   const renderedScales: Array<number | undefined> = []
@@ -38,7 +44,11 @@ function createFakeViewer(options: {
       const el = document.createElement('div')
       el.className = 'mock-rendered-slide'
       el.dataset.renderedSlide = String(index)
-      el.textContent = `Slide ${index + 1}`
+      if (options.renderContent) {
+        options.renderContent(index, el)
+      } else {
+        el.textContent = `Slide ${index + 1}`
+      }
       container.appendChild(el)
       return {
         element: el,
@@ -78,6 +88,7 @@ async function main() {
     document: dom.window.document,
     HTMLElement: dom.window.HTMLElement,
     HTMLDivElement: dom.window.HTMLDivElement,
+    NodeFilter: dom.window.NodeFilter,
     Event: dom.window.Event,
   })
 
@@ -99,6 +110,7 @@ async function main() {
       const printRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
       assert.ok(printRoot, 'beforeprint must create .presentation-print-root')
       assert.equal(printRoot.getAttribute('data-presentation-print-root'), 'true')
+      assert.equal(printRoot.dataset.printOrientation, 'landscape', '1280x720 deck must tag landscape orientation')
 
       const pages = Array.from(printRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
       assert.equal(pages.length, 4, 'all 4 slides must be mounted as individual print pages')
@@ -106,6 +118,11 @@ async function main() {
         pages.map((p) => p.dataset.slideIndex),
         ['0', '1', '2', '3'],
         'slides must be mounted in order',
+      )
+      assert.deepEqual(
+        pages.map((p) => p.dataset.printOrientation),
+        ['landscape', 'landscape', 'landscape', 'landscape'],
+        'each landscape print page must tag landscape orientation',
       )
       assert.deepEqual(renderedOrder, [0, 1, 2, 3], 'renderSlideToContainer must be called in slide order')
       for (const scale of renderedScales) {
@@ -192,7 +209,407 @@ async function main() {
     )
   }
 
-  // 3. Wiring & CSS contract checks.
+  // 3. Async flushBeforePrint with viewer swap and clean abort/recovery on rejection.
+  {
+    const staleViewer = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+      renderContent: (_index, el) => {
+        el.textContent = 'Stale inline draft'
+      },
+    })
+    const reloadedViewer = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+      renderContent: (_index, el) => {
+        el.textContent = 'Committed inline text'
+      },
+    })
+
+    let activeViewer: PresentationPrintViewerLike | null = staleViewer.viewer
+    const flushDeferred = createDeferred()
+    let flushCalls = 0
+    printCallCount = 0
+    rafQueue.length = 0
+
+    const controller = createPresentationPrintController({
+      getViewer: () => activeViewer,
+      flushBeforePrint: async () => {
+        flushCalls += 1
+        // Simulate viewer transitioning through null while reloading.
+        activeViewer = null
+        await flushDeferred.promise
+        activeViewer = reloadedViewer.viewer
+      },
+    })
+
+    try {
+      controller.triggerPrint()
+      // Concurrent triggerPrint while flush is in-flight must be ignored.
+      controller.triggerPrint()
+
+      assert.equal(flushCalls, 1, 'concurrent triggerPrint during flushBeforePrint must be ignored')
+      assert.deepEqual(staleViewer.renderedOrder, [], 'stale viewer must not be rendered while flushing')
+      assert.equal(printCallCount, 0, 'window.print must not fire before flushBeforePrint settles')
+
+      flushDeferred.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      assert.deepEqual(staleViewer.renderedOrder, [], 'stale viewer must never be rendered after swap')
+      assert.deepEqual(reloadedViewer.renderedOrder, [0], 'reloaded viewer must render after flush')
+      const printRoot = dom.window.document.querySelector('.presentation-print-root')
+      assert.ok(printRoot, 'print root must mount after flushBeforePrint resolves')
+      assert.match(printRoot.textContent ?? '', /Committed inline text/)
+      assert.doesNotMatch(printRoot.textContent ?? '', /Stale inline draft/)
+
+      assert.equal(rafQueue.length, 1, 'rAF must be scheduled once after reloaded slides are ready')
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1, 'window.print must run after flush + reload')
+    } finally {
+      controller.dispose()
+    }
+
+    // Rejection in flushBeforePrint must abort cleanly and reset printInFlight for subsequent prints.
+    const { viewer } = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+    })
+    let shouldFail = true
+    printCallCount = 0
+    rafQueue.length = 0
+
+    const abortController = createPresentationPrintController({
+      getViewer: () => viewer,
+      flushBeforePrint: async () => {
+        if (shouldFail) {
+          shouldFail = false
+          throw new Error('inline commit failed')
+        }
+      },
+    })
+
+    try {
+      abortController.triggerPrint()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.equal(
+        dom.window.document.querySelector('.presentation-print-root'),
+        null,
+        'failed flushBeforePrint must not mount .presentation-print-root',
+      )
+      assert.equal(printCallCount, 0, 'failed flushBeforePrint must not open print dialog')
+
+      // Subsequent triggerPrint must succeed after printInFlight was reset.
+      abortController.triggerPrint()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      assert.ok(
+        dom.window.document.querySelector('.presentation-print-root'),
+        'subsequent triggerPrint must succeed after a failed flush',
+      )
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1)
+    } finally {
+      abortController.dispose()
+    }
+  }
+
+  // 4. Printed slides normalize CJK leading spaces and consecutive spaces.
+  {
+    const { viewer } = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+      renderContent: (_index, el) => {
+        const p1 = document.createElement('p')
+        p1.textContent = '  中文首行缩进'
+        const p2 = document.createElement('p')
+        p2.textContent = '甲 \u00a0乙'
+        el.appendChild(p1)
+        el.appendChild(p2)
+      },
+    })
+
+    const controller = createPresentationPrintController({
+      getViewer: () => viewer,
+    })
+
+    try {
+      assert.equal(controller.prepareForPrint(), true)
+      const frame = dom.window.document.querySelector('.presentation-print-slide-frame') as HTMLElement | null
+      assert.ok(frame, 'print slide frame must exist')
+      const preservedSpans = Array.from(frame.querySelectorAll('.presentation-preserved-spaces'))
+      assert.equal(
+        preservedSpans.length,
+        2,
+        'CJK leading spaces and consecutive spaces must produce 2 .presentation-preserved-spaces spans',
+      )
+      assert.equal(preservedSpans[0].textContent, '  ')
+      assert.equal(preservedSpans[1].textContent, '  ')
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 5. Portrait 540x960 deck uses portrait bounds (680x960, scale 1.0) and portrait orientation attribute.
+  {
+    assert.equal(resolvePrintOrientation(540, 960), 'portrait')
+    assert.equal(resolvePrintOrientation(1280, 720), 'landscape')
+    assert.equal(computePrintScale(540, 960), 1)
+    assert.equal(computePrintScale(1280, 720), 0.75)
+
+    const { viewer, renderedScales } = createFakeViewer({
+      slideCount: 2,
+      slideWidth: 540,
+      slideHeight: 960,
+    })
+
+    const controller = createPresentationPrintController({
+      getViewer: () => viewer,
+    })
+
+    try {
+      assert.equal(controller.prepareForPrint(), true)
+      const printRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+      assert.ok(printRoot, 'portrait deck must mount .presentation-print-root')
+      assert.equal(printRoot.dataset.printOrientation, 'portrait')
+
+      const pages = Array.from(printRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
+      assert.equal(pages.length, 2)
+      for (const page of pages) {
+        assert.equal(page.dataset.printOrientation, 'portrait')
+      }
+      assert.deepEqual(renderedScales, [1, 1], '540x960 portrait slide must render at scale 1.0 instead of 0.7083')
+
+      const frame = pages[0].querySelector('.presentation-print-slide-frame') as HTMLElement | null
+      assert.ok(frame)
+      assert.equal(frame.style.width, '540px')
+      assert.equal(frame.style.height, '960px')
+      assert.equal(frame.style.aspectRatio, '540 / 960')
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 6. Adaptive ready timeout scales with slide count up to the 15000ms cap.
+  {
+    assert.equal(computePrintReadyTimeoutMs(1), 2250)
+    assert.equal(computePrintReadyTimeoutMs(10), 4500)
+    assert.equal(computePrintReadyTimeoutMs(52), 15000)
+    assert.equal(computePrintReadyTimeoutMs(200), 15000)
+
+    const pendingSlide = createDeferred()
+    const readyPromises = Array.from({ length: 10 }, (_, idx) => (idx === 9 ? pendingSlide.promise : Promise.resolve()))
+    const { viewer } = createFakeViewer({
+      slideCount: 10,
+      slideWidth: 960,
+      slideHeight: 540,
+      readyPromises,
+    })
+
+    const observedTimeouts: number[] = []
+    const originalSetTimeout = dom.window.setTimeout.bind(dom.window)
+    dom.window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      if (typeof timeout === 'number') observedTimeouts.push(timeout)
+      return originalSetTimeout(handler, timeout, ...args)
+    }) as typeof dom.window.setTimeout
+
+    const controller = createPresentationPrintController({
+      getViewer: () => viewer,
+    })
+
+    try {
+      controller.triggerPrint()
+      assert.ok(
+        observedTimeouts.includes(4500),
+        `10-slide deck must use adaptive 4500ms ready timeout, observed: ${JSON.stringify(observedTimeouts)}`,
+      )
+      pendingSlide.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    } finally {
+      controller.dispose()
+      dom.window.setTimeout = originalSetTimeout
+    }
+  }
+
+  // 7. Non-blocking print retains .presentation-print-root past 1200ms and cleans up on
+  //    afterprint, matchMedia('print') exit, or post-grace focus / visibilitychange.
+  {
+    // 7a. Stays mounted past 1200ms without immediate afterprint, then cleans up on afterprint.
+    const { viewer, disposedSlides } = createFakeViewer({
+      slideCount: 2,
+      slideWidth: 960,
+      slideHeight: 540,
+    })
+    printCallCount = 0
+    rafQueue.length = 0
+
+    const controller = createPresentationPrintController({
+      getViewer: () => viewer,
+    })
+
+    try {
+      controller.triggerPrint()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 1250))
+      assert.ok(
+        dom.window.document.querySelector('.presentation-print-root'),
+        '.presentation-print-root must stay mounted past 1200ms on non-blocking print',
+      )
+      assert.equal(disposedSlides.length, 0, 'slide handles must not be disposed at 1250ms before dialog closes')
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+      assert.deepEqual(disposedSlides, [0, 1])
+    } finally {
+      controller.dispose()
+    }
+
+    // 7b. matchMedia('print') exit cleans up immediately.
+    const mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
+    let mediaMatches = false
+    const originalMatchMedia = dom.window.matchMedia
+    dom.window.matchMedia = ((query: string) => ({
+      matches: query === 'print' ? mediaMatches : false,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        if (query === 'print') mediaListeners.add(listener)
+      },
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        if (query === 'print') mediaListeners.delete(listener)
+      },
+      addListener() {},
+      removeListener() {},
+      dispatchEvent() { return true },
+    })) as typeof dom.window.matchMedia
+
+    const mediaFake = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+    })
+    const mediaController = createPresentationPrintController({
+      getViewer: () => mediaFake.viewer,
+    })
+
+    try {
+      mediaMatches = true
+      for (const listener of mediaListeners) {
+        listener({ matches: true, media: 'print' } as MediaQueryListEvent)
+      }
+      assert.ok(dom.window.document.querySelector('.presentation-print-root'))
+
+      mediaMatches = false
+      for (const listener of mediaListeners) {
+        listener({ matches: false, media: 'print' } as MediaQueryListEvent)
+      }
+      assert.equal(
+        dom.window.document.querySelector('.presentation-print-root'),
+        null,
+        'matchMedia(print) exit must immediately remove .presentation-print-root',
+      )
+      assert.deepEqual(mediaFake.disposedSlides, [0])
+    } finally {
+      mediaController.dispose()
+      dom.window.matchMedia = originalMatchMedia
+    }
+
+    // 7c. Secondary focus cleanup ignores pre-grace focus and cleans up after grace period.
+    const focusFake = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+    })
+    printCallCount = 0
+    rafQueue.length = 0
+    const focusController = createPresentationPrintController({
+      getViewer: () => focusFake.viewer,
+      secondaryCleanupGraceMs: 60,
+    })
+
+    try {
+      focusController.triggerPrint()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1)
+
+      // Spurious focus right after window.print() returns must not tear down prematurely.
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('.presentation-print-root'),
+        'pre-grace window focus must not tear down .presentation-print-root',
+      )
+
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(
+        dom.window.document.querySelector('.presentation-print-root'),
+        null,
+        'post-grace window focus must clean up .presentation-print-root',
+      )
+      assert.deepEqual(focusFake.disposedSlides, [0])
+    } finally {
+      focusController.dispose()
+    }
+
+    // 7d. Secondary visibilitychange cleanup ignores 'hidden' and cleans up on 'visible' after grace period.
+    const visFake = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 960,
+      slideHeight: 540,
+    })
+    printCallCount = 0
+    rafQueue.length = 0
+    const visController = createPresentationPrintController({
+      getViewer: () => visFake.viewer,
+      secondaryCleanupGraceMs: 60,
+    })
+    const originalVisibilityDesc = Object.getOwnPropertyDescriptor(dom.window.document, 'visibilityState')
+
+    try {
+      visController.triggerPrint()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      Object.defineProperty(dom.window.document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      })
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(
+        dom.window.document.querySelector('.presentation-print-root'),
+        'visibilitychange while hidden must not tear down .presentation-print-root',
+      )
+
+      Object.defineProperty(dom.window.document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      })
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(
+        dom.window.document.querySelector('.presentation-print-root'),
+        null,
+        'post-grace visibilitychange (visible) must clean up .presentation-print-root',
+      )
+      assert.deepEqual(visFake.disposedSlides, [0])
+    } finally {
+      if (originalVisibilityDesc) {
+        Object.defineProperty(dom.window.document, 'visibilityState', originalVisibilityDesc)
+      } else {
+        Reflect.deleteProperty(dom.window.document, 'visibilityState')
+      }
+      visController.dispose()
+    }
+  }
+
+  // 8. Wiring & CSS contract checks.
   {
     const editorSrc = fs.readFileSync(
       path.join(rootDir, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
@@ -220,6 +637,11 @@ async function main() {
     )
     assert.match(
       viewerSrc,
+      /createPresentationPrintController\(\{[\s\S]*?flushBeforePrint:/,
+      'PresentationViewer must pass flushBeforePrint into createPresentationPrintController',
+    )
+    assert.match(
+      viewerSrc,
       /onRegisterPrint\?\.\(controller\.triggerPrint\)/,
       'PresentationViewer must register controller.triggerPrint via onRegisterPrint',
     )
@@ -227,6 +649,21 @@ async function main() {
       indexCss,
       /\.presentation-print-root,\s*\.presentation-print-root \*\s*\{\s*visibility:\s*visible !important;/,
       'src/index.css must unhide .presentation-print-root and its descendants in @media print',
+    )
+    assert.match(
+      viewerCss,
+      /@page\s+presentation-slide-landscape\s*\{[\s\S]*?size:\s*landscape;/,
+      'presentation-viewer.css must define @page presentation-slide-landscape with size: landscape',
+    )
+    assert.match(
+      viewerCss,
+      /@page\s+presentation-slide-portrait\s*\{[\s\S]*?size:\s*portrait;/,
+      'presentation-viewer.css must define @page presentation-slide-portrait with size: portrait',
+    )
+    assert.match(
+      viewerCss,
+      /\[data-print-orientation='portrait'\][\s\S]*?page:\s*presentation-slide-portrait;/,
+      'presentation-viewer.css must map portrait print pages to @page presentation-slide-portrait',
     )
     assert.match(
       viewerCss,

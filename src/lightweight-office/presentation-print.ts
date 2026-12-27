@@ -1,4 +1,7 @@
 import type { SlideHandle } from '@aiden0z/pptx-renderer'
+import { normalizeRenderedPresentationSpaces } from './utils/presentation-spaces'
+
+export type PresentationPrintOrientation = 'landscape' | 'portrait'
 
 export interface PresentationPrintViewerLike {
   readonly slideCount: number
@@ -11,6 +14,12 @@ export interface PresentationPrintViewerLike {
   ) => SlideHandle | null
 }
 
+export interface PresentationPrintControllerOptions {
+  getViewer: () => PresentationPrintViewerLike | null
+  flushBeforePrint?: () => Promise<void> | void
+  secondaryCleanupGraceMs?: number
+}
+
 export interface PresentationPrintController {
   prepareForPrint: () => boolean
   restoreAfterPrint: () => void
@@ -20,10 +29,14 @@ export interface PresentationPrintController {
 
 const DEFAULT_SLIDE_WIDTH = 960
 const DEFAULT_SLIDE_HEIGHT = 540
-const MAX_PRINT_SLIDE_WIDTH = 960
-const MAX_PRINT_SLIDE_HEIGHT = 680
-const PRINT_READY_TIMEOUT_MS = 2000
-const FALLBACK_RESTORE_MS = 1000
+const LANDSCAPE_PRINT_MAX_WIDTH = 960
+const LANDSCAPE_PRINT_MAX_HEIGHT = 680
+const PORTRAIT_PRINT_MAX_WIDTH = 680
+const PORTRAIT_PRINT_MAX_HEIGHT = 960
+const BASE_PRINT_READY_TIMEOUT_MS = 2000
+const PER_SLIDE_PRINT_READY_TIMEOUT_MS = 250
+const MAX_PRINT_READY_TIMEOUT_MS = 15000
+const SECONDARY_CLEANUP_GRACE_MS = 1500
 
 function isPrintMediaActive(): boolean {
   try {
@@ -35,11 +48,31 @@ function isPrintMediaActive(): boolean {
   }
 }
 
-function computePrintScale(slideWidth: number, slideHeight: number): number {
-  const scaleX = MAX_PRINT_SLIDE_WIDTH / slideWidth
-  const scaleY = MAX_PRINT_SLIDE_HEIGHT / slideHeight
+export function resolvePrintOrientation(
+  slideWidth: number,
+  slideHeight: number,
+): PresentationPrintOrientation {
+  return slideHeight > slideWidth ? 'portrait' : 'landscape'
+}
+
+export function computePrintScale(slideWidth: number, slideHeight: number): number {
+  const orientation = resolvePrintOrientation(slideWidth, slideHeight)
+  const maxWidth = orientation === 'portrait' ? PORTRAIT_PRINT_MAX_WIDTH : LANDSCAPE_PRINT_MAX_WIDTH
+  const maxHeight = orientation === 'portrait' ? PORTRAIT_PRINT_MAX_HEIGHT : LANDSCAPE_PRINT_MAX_HEIGHT
+  const scaleX = maxWidth / slideWidth
+  const scaleY = maxHeight / slideHeight
   const scale = Math.min(scaleX, scaleY)
   return Number.isFinite(scale) && scale > 0 ? scale : 1
+}
+
+export function computePrintReadyTimeoutMs(slideCount: number): number {
+  const normalizedCount = Number.isFinite(slideCount) && slideCount > 0
+    ? Math.floor(slideCount)
+    : 0
+  return Math.min(
+    MAX_PRINT_READY_TIMEOUT_MS,
+    BASE_PRINT_READY_TIMEOUT_MS + normalizedCount * PER_SLIDE_PRINT_READY_TIMEOUT_MS,
+  )
 }
 
 function waitForReadyWithTimeout(ready: Promise<void>, timeoutMs: number): Promise<void> {
@@ -62,27 +95,44 @@ function waitForReadyWithTimeout(ready: Promise<void>, timeoutMs: number): Promi
  *
  * PresentationViewer mounts only the active slide via `renderMode: 'slide'`.
  * Before printing (via File -> Print, Ctrl+P, native `beforeprint`, or print
- * media emulation), this controller mounts a dedicated `.presentation-print-root`
- * container containing every slide in order (one slide per page at the deck's
- * aspect ratio), then disposes all temporary slide handles and removes the
- * container on `afterprint`, fallback timeout, or `dispose`.
+ * media emulation), this controller flushes pending inline edits (for async
+ * `triggerPrint`), mounts a dedicated `.presentation-print-root` container
+ * containing every slide in order (one slide per page at the deck's aspect
+ * ratio and orientation), normalizes rendered spaces, then disposes all
+ * temporary slide handles and removes the container on `afterprint`,
+ * `matchMedia('print')` exit, post-grace `focus`/`visibilitychange`, or
+ * `dispose`.
  */
-export function createPresentationPrintController(options: {
-  getViewer: () => PresentationPrintViewerLike | null
-}): PresentationPrintController {
+export function createPresentationPrintController(
+  options: PresentationPrintControllerOptions,
+): PresentationPrintController {
   let printRoot: HTMLDivElement | null = null
   let slideHandles: SlideHandle[] = []
+  let mountedSlideCount = 0
   let pendingReady: Promise<void> | null = null
   let pendingRaf: number | null = null
-  let fallbackTimer: number | null = null
+  let secondaryGraceTimer: number | null = null
+  let secondaryListenersAttached = false
   let printInFlight = false
   let activeRunId = 0
   let disposed = false
 
-  const clearFallbackTimer = () => {
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer)
-      fallbackTimer = null
+  const secondaryCleanupGraceMs = Math.max(
+    0,
+    options.secondaryCleanupGraceMs ?? SECONDARY_CLEANUP_GRACE_MS,
+  )
+
+  const detachSecondaryCleanup = () => {
+    if (secondaryGraceTimer !== null) {
+      window.clearTimeout(secondaryGraceTimer)
+      secondaryGraceTimer = null
+    }
+    if (secondaryListenersAttached) {
+      secondaryListenersAttached = false
+      window.removeEventListener('focus', onSecondaryReturn)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityReturn)
+      }
     }
   }
 
@@ -105,7 +155,7 @@ export function createPresentationPrintController(options: {
 
   const prepareForPrint = (): boolean => {
     if (disposed) return false
-    clearFallbackTimer()
+    detachSecondaryCleanup()
     if (printRoot !== null) return true
 
     if (typeof document === 'undefined' || !document.body) return false
@@ -114,6 +164,7 @@ export function createPresentationPrintController(options: {
 
     const slideWidth = viewer.slideWidth > 0 ? viewer.slideWidth : DEFAULT_SLIDE_WIDTH
     const slideHeight = viewer.slideHeight > 0 ? viewer.slideHeight : DEFAULT_SLIDE_HEIGHT
+    const orientation = resolvePrintOrientation(slideWidth, slideHeight)
     const scale = computePrintScale(slideWidth, slideHeight)
     const scaledWidth = Math.round(slideWidth * scale * 100) / 100
     const scaledHeight = Math.round(slideHeight * scale * 100) / 100
@@ -122,6 +173,7 @@ export function createPresentationPrintController(options: {
     const root = document.createElement('div')
     root.className = 'presentation-print-root'
     root.setAttribute('data-presentation-print-root', 'true')
+    root.dataset.printOrientation = orientation
     root.setAttribute('aria-hidden', 'true')
     root.style.setProperty('--presentation-print-slide-width', `${scaledWidth}px`)
     root.style.setProperty('--presentation-print-slide-height', `${scaledHeight}px`)
@@ -135,6 +187,7 @@ export function createPresentationPrintController(options: {
       const page = document.createElement('section')
       page.className = 'presentation-print-page'
       page.dataset.slideIndex = String(index)
+      page.dataset.printOrientation = orientation
 
       const frame = document.createElement('div')
       frame.className = 'presentation-print-slide-frame'
@@ -148,6 +201,7 @@ export function createPresentationPrintController(options: {
       try {
         const handle = viewer.renderSlideToContainer(index, frame, scale)
         if (handle) {
+          normalizeRenderedPresentationSpaces(frame)
           handles.push(handle)
           if (handle.ready) {
             readyPromises.push(
@@ -172,15 +226,17 @@ export function createPresentationPrintController(options: {
 
     printRoot = root
     slideHandles = handles
+    mountedSlideCount = handles.length
     pendingReady = Promise.all(readyPromises).then(() => undefined)
     return true
   }
 
   const restoreAfterPrint = () => {
     clearPendingRaf()
-    clearFallbackTimer()
+    detachSecondaryCleanup()
     activeRunId += 1
     printInFlight = false
+    mountedSlideCount = 0
     pendingReady = null
 
     const handles = slideHandles
@@ -194,27 +250,43 @@ export function createPresentationPrintController(options: {
     }
   }
 
-  const scheduleFallbackRestore = () => {
-    clearFallbackTimer()
-    fallbackTimer = window.setTimeout(() => {
-      fallbackTimer = null
-      if (disposed || isPrintMediaActive()) return
-      restoreAfterPrint()
-    }, FALLBACK_RESTORE_MS)
+  const onSecondaryReturn = () => {
+    if (disposed || printRoot === null || isPrintMediaActive()) return
+    restoreAfterPrint()
   }
 
-  const triggerPrint = () => {
-    if (disposed || printInFlight) return
-    clearPendingRaf()
-    clearFallbackTimer()
+  const onVisibilityReturn = () => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    onSecondaryReturn()
+  }
 
-    if (!prepareForPrint()) return
+  const armSecondaryCleanup = () => {
+    detachSecondaryCleanup()
+    if (disposed || printRoot === null) return
+    secondaryGraceTimer = window.setTimeout(() => {
+      secondaryGraceTimer = null
+      if (disposed || printRoot === null) return
+      secondaryListenersAttached = true
+      window.addEventListener('focus', onSecondaryReturn)
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityReturn)
+      }
+    }, secondaryCleanupGraceMs)
+  }
 
-    printInFlight = true
-    const runId = ++activeRunId
+  const continuePrint = (runId: number) => {
+    if (disposed || runId !== activeRunId) return
+    if (!prepareForPrint()) {
+      if (runId === activeRunId) {
+        printInFlight = false
+      }
+      return
+    }
+
     const ready = pendingReady ?? Promise.resolve()
+    const timeoutMs = computePrintReadyTimeoutMs(mountedSlideCount)
 
-    void waitForReadyWithTimeout(ready, PRINT_READY_TIMEOUT_MS).then(() => {
+    void waitForReadyWithTimeout(ready, timeoutMs).then(() => {
       if (disposed || runId !== activeRunId || printRoot === null) return
       pendingRaf = window.requestAnimationFrame(() => {
         pendingRaf = null
@@ -223,10 +295,57 @@ export function createPresentationPrintController(options: {
           window.print()
         } finally {
           printInFlight = false
-          scheduleFallbackRestore()
+          if (!disposed && runId === activeRunId && printRoot !== null) {
+            armSecondaryCleanup()
+          }
         }
       })
     })
+  }
+
+  const triggerPrint = () => {
+    if (disposed || printInFlight) return
+    if (printRoot !== null) {
+      restoreAfterPrint()
+    }
+    clearPendingRaf()
+    detachSecondaryCleanup()
+
+    printInFlight = true
+    const runId = ++activeRunId
+
+    if (!options.flushBeforePrint) {
+      continuePrint(runId)
+      return
+    }
+
+    let flushResult: Promise<void> | void
+    try {
+      flushResult = options.flushBeforePrint()
+    } catch (err) {
+      console.warn('[PresentationPrint] flushBeforePrint failed, aborting print:', err)
+      if (runId === activeRunId) {
+        printInFlight = false
+      }
+      return
+    }
+
+    if (flushResult && typeof (flushResult as PromiseLike<void>).then === 'function') {
+      void Promise.resolve(flushResult).then(
+        () => {
+          continuePrint(runId)
+        },
+        (err) => {
+          console.warn('[PresentationPrint] flushBeforePrint failed, aborting print:', err)
+          if (runId === activeRunId) {
+            printInFlight = false
+          }
+        },
+      )
+      return
+    }
+
+    continuePrint(runId)
   }
 
   const onBeforePrint = () => {

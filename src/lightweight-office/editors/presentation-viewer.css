@@ -883,8 +883,13 @@
   pointer-events: none;
 }
 
-@page presentation-slide {
+@page presentation-slide-landscape {
   size: landscape;
+  margin: 0.4in;
+}
+
+@page presentation-slide-portrait {
+  size: portrait;
   margin: 0.4in;
 }
 
@@ -938,7 +943,7 @@
   }
 
   .presentation-print-page {
-    page: presentation-slide;
+    page: presentation-slide-landscape;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -949,6 +954,11 @@
     background: #ffffff !important;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
+  }
+
+  .presentation-print-page[data-print-orientation='portrait'],
+  .presentation-print-root[data-print-orientation='portrait'] .presentation-print-page {
+    page: presentation-slide-portrait;
   }
 
   .presentation-print-page + .presentation-print-page {

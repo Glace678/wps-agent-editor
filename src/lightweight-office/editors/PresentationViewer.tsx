@@ -81,6 +81,7 @@ export function PresentationViewer({
 
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
+  const contentRevisionRef = useRef(0)
 
   const [zoom, setZoom] = useState(100)
   const [pageInput, setPageInput] = useState('1')
@@ -108,14 +109,29 @@ export function PresentationViewer({
   }, [file])
 
   const {
-    slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
+    slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
   } = usePresentationSlides({
     file, contentRevision, retryToken, onReady, isPresentingRef,
   })
 
-  const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
+  const contentChanged = useCallback(() => {
+    const nextRevision = contentRevisionRef.current + 1
+    contentRevisionRef.current = nextRevision
+    setContentRevision(nextRevision)
+  }, [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
+  const inlineCommitRef = useRef<(() => Promise<boolean>) | null>(null)
+  const readyViewerRef = useRef<PptxViewer | null>(null)
+  const loadedRevisionRef = useRef(-1)
+  const loadErrorRef = useRef(loadError)
+  const activeFileRef = useRef(file)
+  const reloadWaitersRef = useRef<Array<{
+    file: PresentationFileSession
+    targetRevision: number
+    resolve: () => void
+    reject: (reason?: unknown) => void
+  }>>([])
   const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
     file,
     adoptEditedSlide,
@@ -127,20 +143,84 @@ export function PresentationViewer({
     onRegisterSaveAs,
   })
 
+  activeFileRef.current = file
+  readyViewerRef.current = viewer
+  loadedRevisionRef.current = loadedRevision
+  loadErrorRef.current = loadError
+
   useEffect(() => {
-    if (!viewer) {
-      onRegisterPrint?.(null)
+    const waiters = reloadWaitersRef.current
+    if (waiters.length === 0) return
+    const remaining: typeof waiters = []
+    for (const waiter of waiters) {
+      if (waiter.file !== file) {
+        waiter.reject(new Error('Presentation changed while waiting to print'))
+      } else if (loadError) {
+        waiter.reject(new Error(`Failed to reload presentation before printing: ${loadError}`))
+      } else if (viewer && loadedRevision >= waiter.targetRevision) {
+        waiter.resolve()
+      } else {
+        remaining.push(waiter)
+      }
+    }
+    reloadWaitersRef.current = remaining
+  }, [file, loadError, loadedRevision, viewer])
+
+  useEffect(() => () => {
+    const waiters = reloadWaitersRef.current
+    reloadWaitersRef.current = []
+    for (const waiter of waiters) {
+      waiter.reject(new Error('PresentationViewer unmounted before print reload completed'))
+    }
+  }, [])
+
+  const flushBeforePrint = useCallback(async () => {
+    const commitInline = inlineCommitRef.current
+    if (commitInline) {
+      const committed = await commitInline()
+      if (!committed) {
+        throw new Error('Failed to apply inline slide edit before printing')
+      }
+    }
+    if (activeFileRef.current !== file) {
+      throw new Error('Presentation changed while waiting to print')
+    }
+    const targetRevision = contentRevisionRef.current
+    if (
+      activeFileRef.current === file
+      && readyViewerRef.current
+      && loadedRevisionRef.current >= targetRevision
+      && !loadErrorRef.current
+    ) {
       return
     }
+    if (loadErrorRef.current) {
+      throw new Error(`Presentation failed to load before printing: ${loadErrorRef.current}`)
+    }
+    await new Promise<void>((resolve, reject) => {
+      reloadWaitersRef.current.push({
+        file,
+        targetRevision,
+        resolve,
+        reject,
+      })
+    })
+  }, [file])
+
+  const flushBeforePrintRef = useRef(flushBeforePrint)
+  flushBeforePrintRef.current = flushBeforePrint
+
+  useEffect(() => {
     const controller = createPresentationPrintController({
-      getViewer: () => viewerRef.current ?? viewer,
+      getViewer: () => readyViewerRef.current,
+      flushBeforePrint: () => flushBeforePrintRef.current(),
     })
     onRegisterPrint?.(controller.triggerPrint)
     return () => {
       onRegisterPrint?.(null)
       controller.dispose()
     }
-  }, [onRegisterPrint, viewer, viewerRef])
+  }, [file, onRegisterPrint])
 
   useEffect(() => {
     if (loading || loadError || !viewer || editDialogMode !== null) return
@@ -335,11 +415,13 @@ export function PresentationViewer({
   })
 
   useEffect(() => {
+    inlineCommitRef.current = inline.commit
     beforeSaveRef.current = async () => {
       const committed = await inline.commit()
       if (!committed) throw new Error('Failed to apply inline slide edit before saving')
     }
     return () => {
+      inlineCommitRef.current = null
       beforeSaveRef.current = null
     }
   }, [inline.commit])
