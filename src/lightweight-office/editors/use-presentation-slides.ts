@@ -368,8 +368,24 @@ export function usePresentationSlides({
     void goToSlide(currentSlide + 1)
   }, [currentSlide, goToSlide, motion])
 
+  const beginPrintMediaScope = useCallback((activeViewer?: PptxViewer | null) => {
+    const target = activeViewer ?? viewerRef.current
+    if (
+      !target
+      || typeof target.snapshotMediaCache !== 'function'
+      || typeof target.evictMediaCache !== 'function'
+    ) {
+      return null
+    }
+    const snapshot = target.snapshotMediaCache()
+    return () => {
+      if (viewerRef.current !== target) return
+      target.evictMediaCache(snapshot)
+    }
+  }, [])
+
   return {
     slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
-    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
+    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
   }
 }

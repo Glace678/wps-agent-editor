@@ -109,7 +109,7 @@ export function PresentationViewer({
 
   const {
     slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
-    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
+    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
   } = usePresentationSlides({
     file, contentRevision, retryToken, onReady, isPresentingRef,
   })
@@ -134,13 +134,14 @@ export function PresentationViewer({
     }
     const controller = createPresentationPrintController({
       getViewer: () => viewerRef.current ?? viewer,
+      onBeforePrintPrepare: (activeViewer) => beginPrintMediaScope(activeViewer as PptxViewer),
     })
     onRegisterPrint?.(controller.triggerPrint)
     return () => {
       onRegisterPrint?.(null)
       controller.dispose()
     }
-  }, [onRegisterPrint, viewer, viewerRef])
+  }, [beginPrintMediaScope, onRegisterPrint, viewer, viewerRef])
 
   useEffect(() => {
     if (loading || loadError || !viewer || editDialogMode !== null) return

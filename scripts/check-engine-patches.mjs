@@ -65,9 +65,12 @@ for (const file of [
   'aiden0z-pptx-renderer.cjs',
 ]) {
   const target = path.join(pptxDist, file)
+  const pptxContent = existsSync(target) ? readText(target) : ''
   check(
-    existsSync(target) && readText(target).includes('masterPhLevel'),
-    `pptx-renderer patch marker 'masterPhLevel' missing from dist/${file}`
+    pptxContent.includes('masterPhLevel')
+      && pptxContent.includes('snapshotMediaCache')
+      && pptxContent.includes('evictMediaCache'),
+    `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
