@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type MutableRefObject, type RefObject } from 'react'
-import DOMPurify from 'dompurify'
 import type { PendingTableInsertion, SelectionRange, TableDragCandidate } from './text-editor/selection-types'
-import { renderNotepadMarkdown } from './text-editor/markdown'
+import { renderNotepadMarkdown, sanitizeNotepadPreviewHtml } from './text-editor/markdown'
 import { enableEditablePreviewRegions, locatePreviewRangeByOffsets } from './text-editor/preview-dom'
 import { markTableSelected } from './text-editor/table'
 import { findTableRegions, renderPlainTextTableDocument, serializeTableElement, shouldRecoverSyntaxEditMode, shouldSkipPreviewTableRebuild, stripTableRegions } from './notepad-tables'
@@ -53,13 +52,11 @@ export function useNotepadPreviewProjection({
     const pending = pendingTableInsertionRef.current
     if (!pending) return
 
-    const newTable = root.querySelector<HTMLTableElement>('table[data-notepad-new-table="true"]')
     const tables = root.querySelectorAll<HTMLTableElement>('table')
-    const table = tables[pending.tableIndex] ?? newTable ?? tables[tables.length - 1]
+    const table = tables[pending.tableIndex] ?? tables[tables.length - 1]
     if (!table) return
 
     pendingTableInsertionRef.current = null
-    table.removeAttribute('data-notepad-new-table')
 
     const focusAndCenterTable = (deferred = false) => {
       if (!table.isConnected || previewRef.current !== root || !root.contains(table)) return
@@ -180,9 +177,22 @@ export function useNotepadPreviewProjection({
     selectedTableRef.current = null
     tableDragCandidateRef.current = null
     // Syntax typing and live table edits never build an unused HTML copy.
-    root.innerHTML = documentType === 'plain'
-      ? DOMPurify.sanitize(renderPlainTextTableDocument(text))
-      : renderNotepadMarkdown(text)
+    if (documentType === 'plain') {
+      root.innerHTML = sanitizeNotepadPreviewHtml(renderPlainTextTableDocument(text))
+      let textRegionIndex = 0
+      let tableIndex = 0
+      for (const child of Array.from(root.children)) {
+        if (child.tagName === 'DIV') {
+          child.setAttribute('data-notepad-text-region', String(textRegionIndex))
+          textRegionIndex += 1
+        } else if (child.tagName === 'TABLE') {
+          child.setAttribute('data-notepad-table-index', String(tableIndex))
+          tableIndex += 1
+        }
+      }
+    } else {
+      root.innerHTML = renderNotepadMarkdown(text)
+    }
     enableEditablePreviewRegions(root, activeSpellCheck)
     if (pendingTableInsertionRef.current) {
       revealPendingTableInsertion(root)

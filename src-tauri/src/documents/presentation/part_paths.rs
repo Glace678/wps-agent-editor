@@ -203,6 +203,15 @@ pub(super) fn relative_target(owner: &str, target: &str) -> AppResult<String> {
     Ok(result.join("/"))
 }
 
+pub(super) fn rebase_relationship_target(
+    source_owner: &str,
+    destination_owner: &str,
+    target: &str,
+) -> AppResult<String> {
+    let resolved = resolve_relationship_target(source_owner, target)?;
+    relative_target(destination_owner, &resolved)
+}
+
 pub(super) fn validate_percent_encoding(value: &str) -> AppResult<()> {
     let bytes = value.as_bytes();
     let mut index = 0_usize;

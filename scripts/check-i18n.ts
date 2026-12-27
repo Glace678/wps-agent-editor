@@ -276,7 +276,13 @@ const englishKeys = [...english.keys()].sort()
 // 888 -> 889: surface state-recovery notices to the desktop shell.
 // 889 -> 890: register `errors.conversion-failed` in codes::ALL and all 9 locales.
 // 890 -> 896: agentUi prompt-cache badge/details/session tooltip & code-copy strings.
-assert(englishKeys.length === 896, `Expected 896 translation keys, received ${englishKeys.length}.`)
+// 896 -> 897: #240 added taskStatus.retryable indicator for retryable AppError statuses.
+// 897 -> 902: #285 added excelEditor converter error classification & retry button strings.
+// 902 -> 910: #314 added pdfViewer find bar labels, tooltips, and scanned-PDF notice.
+// 910 -> 911: #317 added appShell.saveHistoryWarning for local history snapshot failures.
+// 911 -> 914: #319 added excelEditor unsupported-chart warning banner, save confirmation, and dismiss label.
+// 914 -> 930: #322 added pdfViewer page organizer, image replacement, Save As, and Export controls.
+assert(englishKeys.length === 930, `Expected 930 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

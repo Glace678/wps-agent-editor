@@ -261,19 +261,41 @@ async function testDisabledTooltipLocalization(): Promise<void> {
   assert.equal(ruMenu.querySelector('.context-menu-item')?.textContent?.trim(), 'Continue numbering')
   uninstallEn()
 
-  // Live toolbar language sync updates config.texts and item tooltip refs in place.
+  // Live toolbar language sync updates config.texts, item tooltip refs, and link ariaLabel in place.
+  const linkItem = {
+    name: { value: 'link' },
+    tooltip: { value: 'Link' },
+    attributes: { value: { ariaLabel: 'Link dropdown', href: 'https://example.com' } as Record<string, unknown> },
+  }
   const mockToolbar = {
     config: { texts: { ...getWordToolbarTexts('en') } },
-    toolbarItems: [{ name: { value: 'bold' }, tooltip: { value: 'Bold' } }],
+    toolbarItems: [
+      { name: { value: 'bold' }, tooltip: { value: 'Bold' } },
+      linkItem,
+    ],
     overflowItems: [{ name: { value: 'search' }, tooltip: { value: 'Search' } }],
   }
   syncWordToolbarLanguage(mockToolbar, 'zh-CN')
   assert.equal(mockToolbar.config.texts.bold, '加粗')
   assert.equal(mockToolbar.toolbarItems[0].tooltip.value, '加粗')
+  assert.equal(linkItem.tooltip.value, '链接')
+  assert.equal(linkItem.attributes.value.ariaLabel, '链接')
+  assert.equal(linkItem.attributes.value.href, 'https://example.com')
   assert.equal(mockToolbar.overflowItems[0].tooltip.value, '查找')
+
   syncWordToolbarLanguage(mockToolbar, 'en')
   assert.equal(mockToolbar.toolbarItems[0].tooltip.value, 'Bold')
+  assert.equal(linkItem.tooltip.value, 'Link')
+  assert.equal(linkItem.attributes.value.ariaLabel, 'Link')
+  assert.equal(linkItem.attributes.value.href, 'https://example.com')
   assert.equal(mockToolbar.overflowItems[0].tooltip.value, 'Search')
+
+  // Restores ariaLabel even if attributes.value was cleared before sync.
+  linkItem.attributes.value = {}
+  syncWordToolbarLanguage(mockToolbar, 'ja')
+  assert.equal(linkItem.tooltip.value, 'リンク')
+  assert.equal(linkItem.attributes.value.ariaLabel, 'リンク')
+  assert.ok(!String(linkItem.attributes.value.ariaLabel).includes('undefined'))
 }
 
 void testDisabledTooltipLocalization()
