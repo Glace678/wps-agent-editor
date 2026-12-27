@@ -132,7 +132,10 @@ export function normalizeExcelValue(value: unknown, depth = 0): SpreadsheetValue
       .join('')
   }
   if ('result' in record) return normalizeExcelValue(record.result, depth + 1)
-  if (typeof record.text === 'string') return record.text
+  if ('text' in record) {
+    const normalizedText = normalizeExcelValue(record.text, depth + 1)
+    if (normalizedText !== undefined) return normalizedText
+  }
   if (typeof record.hyperlink === 'string') return record.hyperlink
   if (typeof record.error === 'string') return record.error
   return String(value)

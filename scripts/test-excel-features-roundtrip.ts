@@ -696,8 +696,9 @@ async function assertStrictFormatAndCellValues() {
 
     // Saving in another time zone must write the exact same Excel wall time.
     process.env.TZ = 'Asia/Shanghai'
+    const savedBuffer = await sheetsToXlsxBuffer(sheets)
     const saved = new ExcelJS.Workbook()
-    await saved.xlsx.load(await sheetsToXlsxBuffer(sheets))
+    await saved.xlsx.load(savedBuffer)
     const roundTrip = saved.getWorksheet('Native values')
     assert.ok(roundTrip)
     assert.deepEqual(roundTrip.getCell('A1').value, stamp)
@@ -708,8 +709,18 @@ async function assertStrictFormatAndCellValues() {
     assert.equal(roundTrip.getCell('A6').value, '#REF!')
     assert.deepEqual(roundTrip.getCell('A7').value,
       { text: 'Web note', hyperlink: 'https://example.test/help?q=x' })
-    assert.deepEqual(roundTrip.getCell('A8').value,
-      { text: 'Go to date', hyperlink: "#'Native values'!A1" })
+    // Internal links are emitted as standard OOXML <hyperlink ref="..." location="..."/> without r:id,
+    // which ExcelJS 4.4.0 leaves as plain text while xlsxBufferToSheets round-trips the location.
+    assert.equal(roundTrip.getCell('A8').value, 'Go to date')
+    const savedZip = await JSZip.loadAsync(savedBuffer)
+    const savedSheetXml = await savedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+    assert.ok(savedSheetXml)
+    assert.match(savedSheetXml, /<hyperlink\s+ref="A8"\s+location="&apos;Native values&apos;!A1"\/>/)
+    const reimportedNative = await xlsxBufferToSheets(savedBuffer)
+    assert.deepEqual(reimportedNative[0].hyperlink?.['7_0'], {
+      linkType: 'cellrange',
+      linkAddress: "'Native values'!A1",
+    })
     assert.equal(roundTrip.getColumn(2).hidden, true)
     assert.equal(roundTrip.getColumn(2).width, 20)
     assert.equal(roundTrip.getRow(4).hidden, true)
@@ -1347,9 +1358,11 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
   }) as typeof JSZip.loadAsync
   try {
     assert.equal((await extractFallbackXlsxComments(noCommentBuf)).size, 0)
+    assert.equal((await extractXlsxCommentMetadata(noCommentBuf)).fallbackCommentsBySheet.size, 0)
     assert.equal(loadAsyncCalls, 0)
     await xlsxBufferToSheets(noCommentBuf)
-    assert.equal(loadAsyncCalls, 1)
+    // 1 call from ExcelJS + 1 call from extractRawWorksheetHyperlinks (0 from comment fallback).
+    assert.equal(loadAsyncCalls, 2)
   } finally {
     JSZip.loadAsync = originalLoadAsync
   }
@@ -2657,6 +2670,228 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertHyperlinkTooltipsNativeLinksFormulasAndRichText(): Promise<void> {
+  // 1. Unit checks for sheet-name quoting/normalization and tooltips.
+  assert.deepEqual(
+    importHyperlink('#销售#1!C3', '  Jump to CJK & # sheet \u0007 '),
+    { linkType: 'cellrange', linkAddress: "'销售#1'!C3", linkTooltip: 'Jump to CJK & # sheet' },
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'cellrange', linkAddress: 'Q1#Summary!E5' }, 'Main'),
+    "#'Q1#Summary'!E5",
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'cellrange', linkAddress: "O'Brien!D4" }, 'Main'),
+    "#'O''Brien'!D4",
+  )
+
+  // 2. External hyperlink tooltip round-trip (with XML entities & control chars).
+  const extWb = new ExcelJS.Workbook()
+  const extWs = extWb.addWorksheet('Links')
+  extWs.getCell('A1').value = {
+    text: 'Portal',
+    hyperlink: 'https://example.org/docs?a=1&b=2',
+    tooltip: 'Open "Docs" & <Guide> \'v2\'',
+  }
+  const extSourceBuf = asArrayBuffer((await extWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const extImported = await xlsxBufferToSheets(extSourceBuf)
+  assert.deepEqual(extImported[0].hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/docs?a=1&b=2',
+    linkTooltip: 'Open "Docs" & <Guide> \'v2\'',
+  })
+  const extExportedBuf = await sheetsToXlsxBuffer(extImported)
+  const extReimported = await xlsxBufferToSheets(extExportedBuf)
+  assert.deepEqual(extReimported[0].hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/docs?a=1&b=2',
+    linkTooltip: 'Open "Docs" & <Guide> \'v2\'',
+  })
+
+  // 3. Native OOXML <hyperlink ref="..." location="..." tooltip="..."/> without r:id
+  //    covering spaces, CJK, apostrophe, and # sheet names, plus schema ordering.
+  const nativeWb = new ExcelJS.Workbook()
+  const nativeWs = nativeWb.addWorksheet('Index')
+  nativeWb.addWorksheet('Sales Q1')
+  nativeWb.addWorksheet('销售#1')
+  nativeWb.addWorksheet("O'Brien")
+  nativeWb.addWorksheet('Q1#Summary')
+  nativeWs.getCell('A1').value = 'Go Sales'
+  nativeWs.getCell('A2').value = 'Go CJK'
+  nativeWs.getCell('A3').value = 'Go Quote'
+  nativeWs.getCell('A4').value = 'Go Hash'
+  nativeWs.mergeCells('C1:D1')
+  nativeWs.getCell('C1').value = 'Merged'
+  const nativeRawBuf = asArrayBuffer((await nativeWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const nativeZip = await JSZip.loadAsync(nativeRawBuf)
+  const nativeSheetXml = await nativeZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(nativeSheetXml)
+  const nativeHyperlinksXml = [
+    '<hyperlinks>',
+    '<hyperlink ref="A1" location="&apos;Sales Q1&apos;!B2" tooltip="Sales Q1 &amp; Details"/>',
+    '<hyperlink ref="A2" location="&apos;销售#1&apos;!C3" tooltip="跳转到销售#1"/>',
+    '<hyperlink ref="A3" location="&apos;O&apos;&apos;Brien&apos;!D4" tooltip="O&apos;Brien&apos;s tab"/>',
+    '<hyperlink ref="A4" location="&apos;Q1#Summary&apos;!E5" tooltip="Hash target"/>',
+    '</hyperlinks>',
+  ].join('')
+  const injectedNativeXml = nativeSheetXml.replace(
+    /<pageMargins\b/i,
+    `${nativeHyperlinksXml}<pageMargins`,
+  )
+  nativeZip.file('xl/worksheets/sheet1.xml', injectedNativeXml)
+  const nativeInputBuf = await nativeZip.generateAsync({ type: 'arraybuffer' })
+
+  const nativeImported = await xlsxBufferToSheets(nativeInputBuf)
+  assert.deepEqual(nativeImported[0].hyperlink?.['0_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'Sales Q1'!B2",
+    linkTooltip: 'Sales Q1 & Details',
+  })
+  assert.deepEqual(nativeImported[0].hyperlink?.['1_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'销售#1'!C3",
+    linkTooltip: '跳转到销售#1',
+  })
+  assert.deepEqual(nativeImported[0].hyperlink?.['2_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'O''Brien'!D4",
+    linkTooltip: "O'Brien's tab",
+  })
+  assert.deepEqual(nativeImported[0].hyperlink?.['3_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'Q1#Summary'!E5",
+    linkTooltip: 'Hash target',
+  })
+
+  const nativeExportedBuf = await sheetsToXlsxBuffer(nativeImported)
+  const nativeExportedZip = await JSZip.loadAsync(nativeExportedBuf)
+  const nativeExportedXml = await nativeExportedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(nativeExportedXml)
+  assert.match(nativeExportedXml, /<hyperlink ref="A1" location="&apos;Sales Q1&apos;!B2" tooltip="Sales Q1 &amp; Details"\/>/)
+  assert.doesNotMatch(nativeExportedXml, /<hyperlink ref="A1"[^>]*r:id=/)
+  assert.equal((nativeExportedXml.match(/<hyperlink\b[^>]*\bref="A1"/gi) ?? []).length, 1)
+  const mergeIdx = nativeExportedXml.indexOf('<mergeCells')
+  const linksIdx = nativeExportedXml.indexOf('<hyperlinks>')
+  const marginsIdx = nativeExportedXml.indexOf('<pageMargins')
+  assert.ok(mergeIdx !== -1 && linksIdx > mergeIdx && (marginsIdx === -1 || linksIdx < marginsIdx))
+
+  const nativeReimported = await xlsxBufferToSheets(nativeExportedBuf)
+  assert.deepEqual(nativeReimported[0].hyperlink?.['0_0'], nativeImported[0].hyperlink?.['0_0'])
+  assert.deepEqual(nativeReimported[0].hyperlink?.['1_0'], nativeImported[0].hyperlink?.['1_0'])
+  assert.deepEqual(nativeReimported[0].hyperlink?.['2_0'], nativeImported[0].hyperlink?.['2_0'])
+  assert.deepEqual(nativeReimported[0].hyperlink?.['3_0'], nativeImported[0].hyperlink?.['3_0'])
+
+  // 4. Formula cell with attached external & internal hyperlinks + tooltips.
+  const formulaSheets: Sheet[] = [
+    {
+      name: 'Calc',
+      id: 'calc_0',
+      order: 0,
+      status: 1,
+      row: 84,
+      column: 60,
+      celldata: [
+        { r: 0, c: 0, v: { f: '=1+2', v: 3, m: '3', ct: { fa: 'General', t: 'n' } } },
+        { r: 1, c: 0, v: { f: '=1+2', v: 3, m: '3', ct: { fa: 'General', t: 'n' } } },
+      ],
+      hyperlink: {
+        '0_0': {
+          linkType: 'webpage',
+          linkAddress: 'https://example.org/sum?x=1&y=2',
+          linkTooltip: 'External sum tip',
+        } as NonNullable<Sheet['hyperlink']>[string],
+        '1_0': {
+          linkType: 'cellrange',
+          linkAddress: "'Sales Q1'!B2",
+          linkTooltip: 'Internal sum tip',
+        } as NonNullable<Sheet['hyperlink']>[string],
+      },
+    },
+    {
+      name: 'Sales Q1',
+      id: 'calc_1',
+      order: 1,
+      status: 0,
+      row: 84,
+      column: 60,
+      celldata: [{ r: 1, c: 1, v: { v: 'Target', m: 'Target' } }],
+    },
+  ]
+  const formulaExportedBuf = await sheetsToXlsxBuffer(formulaSheets)
+  const formulaZip = await JSZip.loadAsync(formulaExportedBuf)
+  const formulaSheetXml = await formulaZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  const formulaRelsXml = await formulaZip.file('xl/worksheets/_rels/sheet1.xml.rels')?.async('string')
+  assert.ok(formulaSheetXml && formulaRelsXml)
+  assert.match(formulaSheetXml, /<c r="A1"[^>]*><f>1\+2<\/f><v>3<\/v><\/c>/)
+  assert.match(formulaSheetXml, /<c r="A2"[^>]*><f>1\+2<\/f><v>3<\/v><\/c>/)
+  assert.match(formulaSheetXml, /<hyperlink ref="A1" r:id="rId\d+" tooltip="External sum tip"\/>/)
+  assert.match(formulaSheetXml, /<hyperlink ref="A2" location="&apos;Sales Q1&apos;!B2" tooltip="Internal sum tip"\/>/)
+  assert.match(formulaRelsXml, /Target="https:\/\/example\.org\/sum\?x=1&amp;y=2"[^>]*TargetMode="External"/)
+
+  const formulaReimported = await xlsxBufferToSheets(formulaExportedBuf)
+  const fA1 = formulaReimported[0].celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v
+  const fA2 = formulaReimported[0].celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v
+  assert.equal(fA1?.f, '=1+2')
+  assert.equal(fA1?.v, 3)
+  assert.equal(fA1?.m, '3')
+  assert.deepEqual(formulaReimported[0].hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/sum?x=1&y=2',
+    linkTooltip: 'External sum tip',
+  })
+  assert.equal(fA2?.f, '=1+2')
+  assert.equal(fA2?.v, 3)
+  assert.equal(fA2?.m, '3')
+  assert.deepEqual(formulaReimported[0].hyperlink?.['1_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'Sales Q1'!B2",
+    linkTooltip: 'Internal sum tip',
+  })
+
+  // 5. Rich-text hyperlink import: string v, string m, inlineStr runs, and tooltip.
+  const richWb = new ExcelJS.Workbook()
+  const richWs = richWb.addWorksheet('RichLinks')
+  richWs.getCell('A1').value = {
+    richText: [
+      { text: 'Visit ', font: { bold: true } },
+      { text: 'Docs', font: { color: { argb: 'FF0000FF' } } },
+    ],
+  }
+  const richBaseBuf = asArrayBuffer((await richWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const richZip = await JSZip.loadAsync(richBaseBuf)
+  const richSheetXml = await richZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(richSheetXml)
+  const richPatchedXml = richSheetXml.replace(
+    /<pageMargins\b/i,
+    '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="Open docs"/></hyperlinks><pageMargins',
+  )
+  richZip.file('xl/worksheets/sheet1.xml', richPatchedXml)
+  richZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/docs" TargetMode="External"/>'
+      + '</Relationships>',
+  )
+  const richInputBuf = await richZip.generateAsync({ type: 'arraybuffer' })
+  const richImported = await xlsxBufferToSheets(richInputBuf)
+  const richCell = richImported[0].celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v
+  assert.equal(richCell?.v, 'Visit Docs')
+  assert.equal(typeof richCell?.m, 'string')
+  assert.equal(richCell?.m, 'Visit Docs')
+  assert.equal(richCell?.ct?.t, 'inlineStr')
+  assert.equal(richCell?.ct?.s?.length, 2)
+  assert.equal(richCell?.ct?.s?.[0]?.v, 'Visit ')
+  assert.equal(richCell?.ct?.s?.[0]?.bl, 1)
+  assert.equal(richCell?.ct?.s?.[1]?.v, 'Docs')
+  assert.equal(richCell?.ct?.s?.[1]?.fc, '#0000FF')
+  assert.deepEqual(richImported[0].hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/docs',
+    linkTooltip: 'Open docs',
+  })
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2679,6 +2914,7 @@ async function main() {
   await assertWorksheetMetadataRoundtrip()
   await assertAutoFilterHardeningAndUnsupportedFilters()
   await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
+  await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   console.log('Excel features round-trip passed')
 }
 

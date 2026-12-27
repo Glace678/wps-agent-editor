@@ -2,7 +2,7 @@ import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
 import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
-import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
+import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, indexToColumnLetters, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
 import {
   applyFortuneCellStyle,
   createFortuneStyleConverter,
@@ -12,7 +12,16 @@ import {
   toFortuneInlineStringRuns,
   type ExtendedExcelColor,
 } from './xlsx-cell-formats'
-import { exportHyperlink, importHyperlink, type SheetLinks } from './xlsx-hyperlinks'
+import {
+  exportHyperlink,
+  extractRawWorksheetHyperlinks,
+  importHyperlink,
+  normalizeHyperlinkTooltip,
+  patchHyperlinksInXlsxBuffer,
+  type DeferredWorksheetHyperlink,
+  type SheetLink,
+  type SheetLinks,
+} from './xlsx-hyperlinks'
 import {
   applyFortuneCellValue,
   defaultDateNumFmt,
@@ -326,10 +335,13 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
-  const {
-    fallbackCommentsBySheet,
-    visibleCommentsBySheet,
-  } = await extractXlsxCommentMetadata(buffer)
+  const [
+    { fallbackCommentsBySheet, visibleCommentsBySheet },
+    rawHyperlinksBySheet,
+  ] = await Promise.all([
+    extractXlsxCommentMetadata(buffer),
+    extractRawWorksheetHyperlinks(buffer),
+  ])
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -355,6 +367,7 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
     const visibleCommentCoords = visibleCommentsBySheet.get(order)
+    const rawSheetHyperlinks = rawHyperlinksBySheet?.get(order)
     // F2: single-pass traversal over includeEmpty rows/cells collects values,
     // styles, hyperlinks, comments, and borders together without 3x scans.
     const rowlen: Record<string, number> = {}
@@ -378,9 +391,11 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
         )
         if (borderEntry) borderInfo.push(borderEntry)
 
+        const coordKey = `${r}_${c}`
+        const rawSheetHyperlink = rawSheetHyperlinks?.get(coordKey)
         const ps = extractFortuneCellComment(
           styledCell,
-          visibleCommentCoords?.has(`${r}_${c}`) ?? false,
+          visibleCommentCoords?.has(coordKey) ?? false,
         )
         const rawValue = styledCell.value
         const isObjectValue = rawValue !== null && typeof rawValue === 'object'
@@ -392,17 +407,24 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
           }
           if ('hyperlink' in rawValue) {
             const rawHyperlink = (rawValue as { hyperlink?: unknown }).hyperlink
+            const rawTooltip = (rawValue as { tooltip?: unknown }).tooltip ?? rawSheetHyperlink?.tooltip
             if (typeof rawHyperlink === 'string') {
-              const link = importHyperlink(rawHyperlink)
-              if (link) hyperlink[`${r}_${c}`] = link
+              const link = importHyperlink(rawHyperlink, rawTooltip)
+              if (link) hyperlink[coordKey] = link
             }
           }
+        }
+        if (!formula && rawSheetHyperlink?.formula) {
+          const rawFormula = rawSheetHyperlink.formula
+          formula = rawFormula.charCodeAt(0) === 61 ? rawFormula : '=' + rawFormula
         }
         let cachedValue: unknown = rawValue
         if (formula && isObjectValue) {
           const rawResult = 'result' in rawValue
             ? (rawValue as { result?: unknown }).result
-            : undefined
+            : ('hyperlink' in rawValue && 'text' in rawValue)
+              ? (rawValue as { text?: unknown }).text
+              : undefined
           cachedValue = rawResult !== undefined ? rawResult : styledCell.result
         }
         const value = (
@@ -430,7 +452,16 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
           return
         }
 
-        const richTextRuns = isObjectValue && 'richText' in rawValue
+        const hasRichText = isObjectValue && (
+          'richText' in rawValue
+          || (
+            'text' in rawValue
+            && rawValue.text !== null
+            && typeof rawValue.text === 'object'
+            && 'richText' in rawValue.text
+          )
+        )
+        const richTextRuns = hasRichText
           ? toFortuneInlineStringRuns(styledCell, themeColors, style)
           : undefined
         const richTextValue = richTextRuns?.map((run) => String(run.v ?? '')).join('')
@@ -472,7 +503,7 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
                       ? String(rawValue)
                       : richTextValue !== undefined
                         ? richTextValue
-                        : (styledCell.text || String(cellValue)),
+                        : (typeof styledCell.text === 'string' && styledCell.text ? styledCell.text : String(cellValue)),
               )
         celldata.push({
           r,
@@ -498,6 +529,30 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
         }
       })
     })
+
+    if (rawSheetHyperlinks) {
+      for (const [coordKey, rawLink] of rawSheetHyperlinks) {
+        const existing = hyperlink[coordKey]
+        if (existing) {
+          if (!existing.linkTooltip && rawLink.tooltip) {
+            const normalizedTooltip = normalizeHyperlinkTooltip(rawLink.tooltip)
+            if (normalizedTooltip) {
+              hyperlink[coordKey] = { ...existing, linkTooltip: normalizedTooltip }
+            }
+          }
+          continue
+        }
+        if (rawLink.location) {
+          const locationTarget = rawLink.location.startsWith('#')
+            ? rawLink.location
+            : `#${rawLink.location}`
+          const importedLink = importHyperlink(locationTarget, rawLink.tooltip)
+          if (importedLink) {
+            hyperlink[coordKey] = importedLink
+          }
+        }
+      }
+    }
 
     const sheetRows = Math.max(styledSheet.rowCount + 49, 84)
     const sheetCols = Math.max(styledSheet.columnCount + 9, 60)
@@ -605,6 +660,15 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
 
   const usedNames = new Set<string>()
   const visibleCommentsBySheetId = new Map<number, Set<string>>()
+  const deferredHyperlinksBySheetId = new Map<number, DeferredWorksheetHyperlink[]>()
+  const queueDeferredHyperlink = (worksheetId: number, entry: DeferredWorksheetHyperlink): void => {
+    let list = deferredHyperlinksBySheetId.get(worksheetId)
+    if (!list) {
+      list = []
+      deferredHyperlinksBySheetId.set(worksheetId, list)
+    }
+    list.push(entry)
+  }
   for (const [index, sheet] of orderedSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
@@ -634,19 +698,31 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       if (!validCellCoord(entry.r, entry.c)) continue
       const excelCell = worksheet.getCell(entry.r + 1, entry.c + 1)
       const coordKey = entry.r + '_' + entry.c
-      const link = sheet.hyperlink?.[coordKey]
+      const link = sheet.hyperlink?.[coordKey] as SheetLink | undefined
       const address = link ? exportHyperlink(link, worksheet.name) : undefined
-      if (address && !entry.v?.f) {
+      const tooltip = normalizeHyperlinkTooltip(link?.linkTooltip)
+      const isInternalLink = Boolean(address && address.startsWith('#'))
+      if (address && !entry.v?.f && !isInternalLink) {
         const inlineText = entry.v?.ct?.t === 'inlineStr' && Array.isArray(entry.v.ct.s)
           ? entry.v.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
           : undefined
         const linkText = entry.v?.v !== undefined && entry.v?.v !== null
           ? String(entry.v.v)
           : inlineText || (entry.v?.m !== undefined && entry.v?.m !== null ? String(entry.v.m) : link?.linkAddress || address)
-        excelCell.value = { text: linkText, hyperlink: address }
+        excelCell.value = tooltip
+          ? { text: linkText, hyperlink: address, tooltip }
+          : { text: linkText, hyperlink: address }
         exportedHyperlinkCoords.add(coordKey)
       } else {
         applyFortuneCellValue(excelCell, entry.v)
+        if (address) {
+          exportedHyperlinkCoords.add(coordKey)
+          queueDeferredHyperlink(worksheet.id, {
+            ref: `${indexToColumnLetters(entry.c)}${entry.r + 1}`,
+            ...(isInternalLink ? { location: address.slice(1) } : { target: address }),
+            ...(tooltip ? { tooltip } : {}),
+          })
+        }
       }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
@@ -662,17 +738,28 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     }
 
     if (sheet.hyperlink) {
-      for (const [coordKey, link] of Object.entries(sheet.hyperlink)) {
-        if (exportedHyperlinkCoords.has(coordKey) || !link) continue
+      for (const [coordKey, rawLink] of Object.entries(sheet.hyperlink)) {
+        if (exportedHyperlinkCoords.has(coordKey) || !rawLink) continue
+        const link = rawLink as SheetLink
         const [rText, cText] = coordKey.split('_')
         const r = Number(rText)
         const c = Number(cText)
         if (!validCellCoord(r, c)) continue
         const address = exportHyperlink(link, worksheet.name)
         if (!address) continue
-        worksheet.getCell(r + 1, c + 1).value = {
-          text: link.linkAddress || address,
-          hyperlink: address,
+        const tooltip = normalizeHyperlinkTooltip(link.linkTooltip)
+        if (address.startsWith('#')) {
+          const location = address.slice(1)
+          worksheet.getCell(r + 1, c + 1).value = link.linkAddress || location
+          queueDeferredHyperlink(worksheet.id, {
+            ref: `${indexToColumnLetters(c)}${r + 1}`,
+            location,
+            ...(tooltip ? { tooltip } : {}),
+          })
+        } else {
+          worksheet.getCell(r + 1, c + 1).value = tooltip
+            ? { text: link.linkAddress || address, hyperlink: address, tooltip }
+            : { text: link.linkAddress || address, hyperlink: address }
         }
         wroteContent = true
       }
@@ -699,9 +786,15 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     visibleCommentsBySheetId,
     patchedCfBuffer,
   )
-  return patchAutoFilterCriteriaInXlsxBuffer(
+  const patchedAutoFilterBuffer = await patchAutoFilterCriteriaInXlsxBuffer(
     workbook,
     orderedSheets,
     patchedCommentBuffer,
+  )
+  return patchHyperlinksInXlsxBuffer(
+    workbook,
+    orderedSheets,
+    deferredHyperlinksBySheetId,
+    patchedAutoFilterBuffer,
   )
 }

@@ -1,4 +1,4 @@
-import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, Style as ExcelStyle } from 'exceljs'
+import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
 import type { Cell, Context } from '@fortune-sheet/core'
 import { DEFAULT_OFFICE_FONT_FAMILY } from './system-fonts'
@@ -314,11 +314,21 @@ export function toFortuneInlineStringRuns(
   precomputedStyle?: Partial<Cell>,
 ): FortuneInlineStringRun[] | undefined {
   const value = cell.value
-  if (!value || typeof value !== 'object' || !('richText' in value)
-    || !Array.isArray(value.richText) || value.richText.length === 0) return undefined
+  const richText = (
+    value && typeof value === 'object' && 'richText' in value && Array.isArray(value.richText)
+  )
+    ? value.richText
+    : (
+        value && typeof value === 'object' && 'text' in value
+        && value.text && typeof value.text === 'object' && 'richText' in value.text
+        && Array.isArray((value.text as { richText?: unknown }).richText)
+      )
+        ? (value.text as { richText: ExcelRichText[] }).richText
+        : undefined
+  if (!richText || richText.length === 0) return undefined
 
   const cellStyle = precomputedStyle ?? toFortuneStyle(cell, themeColors)
-  return value.richText.map((run) => {
+  return richText.map((run) => {
     const font = run.font
     const fontColor = resolveExcelColor(
       font?.color as ExtendedExcelColor | undefined,
