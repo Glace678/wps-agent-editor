@@ -105,6 +105,7 @@ async function installTerminalDesktopMock(
         return { success: true }
       }
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       if (command === 'agents_conversations_list') return []
       if (command === 'agents_conversations_import_codex') {
         return {

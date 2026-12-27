@@ -384,6 +384,40 @@ pub async fn documents_set_current_file(
     Ok(serde_json::json!({ "success": true }))
 }
 
+pub(crate) fn resolve_window_open_files(
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    state: &AppState,
+) -> AppResult<()> {
+    let mut granted = Vec::with_capacity(files.len());
+    for request in files {
+        let resolved = state.files.access.resolve(
+            owner,
+            &request.path,
+            &request.grant_id,
+            false,
+            Some(false),
+        )?;
+        ensure_file_can_be_opened(&resolved)?;
+        granted.push(crate::files::models::GrantedPath {
+            path: crate::files::path_string(&resolved)?,
+            grant_id: request.grant_id,
+        });
+    }
+    state.set_window_open_files(owner, granted);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn documents_set_open_files(
+    files: Vec<crate::files::models::PathAccessRequest>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    resolve_window_open_files(window.label(), files, &state)?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
 /// Bounds how many PNG clipboard decodes may run at once. Even with a 96 MiB
 /// final RGBA cap, decoding multiple near-limit images concurrently would stack
 /// large pixel buffers; limiting to 1 active permit bounds peak memory.
@@ -995,5 +1029,77 @@ mod tests {
             on_disk.as_slice(),
             "Word prepare cache must match the final committed bytes on disk"
         );
+    }
+
+    #[test]
+    fn resolve_window_open_files_validates_grants_and_updates_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let first = temp.path().join("first.txt");
+        let second = temp.path().join("second.txt");
+        let ungranted = temp.path().join("secret.txt");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        std::fs::write(&ungranted, b"nope").unwrap();
+
+        let grant_first = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &first,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_second = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &second,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        resolve_window_open_files(
+            "win-b",
+            vec![
+                crate::files::models::PathAccessRequest {
+                    path: grant_first.path.clone(),
+                    grant_id: grant_first.grant_id.clone(),
+                },
+                crate::files::models::PathAccessRequest {
+                    path: grant_second.path.clone(),
+                    grant_id: grant_second.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+        assert!(state.is_file_open_in_other_window("win-a", &first));
+        assert!(state.is_file_open_in_other_window("win-a", &second));
+
+        // Rejecting an ungranted path must fail without mutating previously synced tabs.
+        let err = resolve_window_open_files(
+            "win-b",
+            vec![crate::files::models::PathAccessRequest {
+                path: ungranted.to_string_lossy().into_owned(),
+                grant_id: "forged-grant".to_owned(),
+            }],
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+        assert!(state.is_file_open_in_other_window("win-a", &first));
+        assert!(state.is_file_open_in_other_window("win-a", &second));
+        assert!(!state.is_file_open_in_other_window("win-a", &ungranted));
+
+        // Passing an empty list clears the window's open-file set.
+        resolve_window_open_files("win-b", vec![], &state).unwrap();
+        assert!(!state.is_file_open_in_other_window("win-a", &first));
+        assert!(!state.is_file_open_in_other_window("win-a", &second));
     }
 }

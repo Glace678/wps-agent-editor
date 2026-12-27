@@ -125,6 +125,8 @@ async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {})
         case 'documents_set_current_file':
           if (typeof args?.path === 'string') openedFiles.push(args.path)
           return { success: true }
+        case 'documents_set_open_files':
+          return { success: true }
         case 'files_get_home':
           return { path: '/mock/workspace', grantId: 'home-grant' }
         case 'files_session_load':

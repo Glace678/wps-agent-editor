@@ -147,7 +147,9 @@ async function installAgentSidebarMock(
             case 'app_theme_set':
             case 'app_startup_healthy':
             case 'documents_set_current_file':
+            case 'documents_set_open_files':
               return { success: true }
+        case 'documents_set_open_files': return { success: true }
             case 'agents_list':
               return agents
             case 'providers_list':

@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -671,6 +671,16 @@ const documents: DocumentsApi = {
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
+    }
+    return { success: value.success }
+  },
+  async setOpenFiles(filePaths) {
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.documents.setOpenFiles,
+      { files: filePaths.map(accessArgs) },
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
     }
     return { success: value.success }
   },

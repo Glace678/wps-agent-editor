@@ -43,6 +43,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'documents_save_binary',
   'documents_save_text',
   'documents_set_current_file',
+  'documents_set_open_files',
   'documents_write_png_clipboard',
   'files_copy_to_clipboard',
   'files_delete',

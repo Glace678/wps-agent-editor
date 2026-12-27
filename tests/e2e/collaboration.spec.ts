@@ -126,7 +126,9 @@ async function installStreamingCollaborationMock(
             case 'app_theme_set':
             case 'app_startup_healthy':
             case 'documents_set_current_file':
+            case 'documents_set_open_files':
               return { success: true }
+        case 'documents_set_open_files': return { success: true }
             case 'app_take_recovery_notices':
               return []
             case 'files_session_save':
@@ -424,7 +426,9 @@ test.beforeEach(async ({ page }) => {
             case 'app_theme_set':
             case 'app_startup_healthy':
             case 'documents_set_current_file':
+            case 'documents_set_open_files':
               return { success: true }
+        case 'documents_set_open_files': return { success: true }
             case 'app_take_recovery_notices':
               return []
             case 'files_session_save':

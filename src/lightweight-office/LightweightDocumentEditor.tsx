@@ -7,7 +7,7 @@ import { useFileSessionStore } from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
@@ -238,6 +238,28 @@ function EditorPanel({ children }: { children: ReactNode }) {
   )
 }
 
+/**
+ * Deduplicate open tab paths by normalized path key and produce an order-independent
+ * signature so syncing open tabs to the desktop host skips duplicate IPC calls when
+ * switching active tabs or reordering tabs.
+ */
+export function normalizeOpenTabPaths(paths: readonly string[]): {
+  paths: string[]
+  signature: string
+} {
+  const uniqueByKey = new Map<string, string>()
+  for (const rawPath of paths) {
+    if (!rawPath) continue
+    const key = pathKey(rawPath)
+    if (!uniqueByKey.has(key)) {
+      uniqueByKey.set(key, rawPath)
+    }
+  }
+  const dedupedPaths = [...uniqueByKey.values()]
+  const signature = [...uniqueByKey.keys()].sort().join('\0')
+  return { paths: dedupedPaths, signature }
+}
+
 export function LightweightDocumentEditor() {
   const { t } = useTranslation()
   const currentFile = useEditorStore((s) => s.currentFile)
@@ -264,6 +286,7 @@ export function LightweightDocumentEditor() {
   const [activeTabId, setActiveTabId] = useState<string>('')
   const activeTabIdRef = useRef('')
   const tabsRef = useRef<TabItem[]>([])
+  const lastSyncedOpenFilesSignatureRef = useRef<string>('')
   const sessionRestoreAppliedRef = useRef(false)
   const [sessionReadyToPersist, setSessionReadyToPersist] = useState(false)
   const sessionReadyToPersistRef = useRef(false)
@@ -847,6 +870,19 @@ export function LightweightDocumentEditor() {
       })
     }
   }, [currentFile, setEditorReady, setIsDirty])
+
+  useEffect(() => {
+    if (!isTauriAvailable()) return
+    const { paths, signature } = normalizeOpenTabPaths(tabs.map((tab) => tab.path))
+    if (signature === lastSyncedOpenFilesSignatureRef.current) return
+    lastSyncedOpenFilesSignatureRef.current = signature
+    void desktopApi.documents.setOpenFiles(paths).catch((error: unknown) => {
+      if (lastSyncedOpenFilesSignatureRef.current === signature) {
+        lastSyncedOpenFilesSignatureRef.current = ''
+      }
+      console.error('[document] Failed to sync open files with the desktop host', error)
+    })
+  }, [tabs])
 
   // Shared Office shortcut dispatch for all document kinds
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)

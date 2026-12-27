@@ -146,6 +146,7 @@ async function installPdfDesktopMock(page: Page, fixture = MINIMAL_PDF_BASE64): 
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return { success: true }
     }
     const invoke = async (
@@ -223,6 +224,7 @@ test('MuPDF worker edits, journals, saves, and reopens WAE annotations', async (
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -602,6 +604,7 @@ test('MuPDF worker replaces body text via redaction and restores it through undo
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -759,6 +762,7 @@ test('MuPDF worker erases a body line when the replacement text is empty', async
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -1937,6 +1941,7 @@ test('replaceBodyText preserves overlapping WAE notes, stamps, and unrelated pen
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -2154,6 +2159,7 @@ test('deletePageImage removes only the selected overlapping image while keeping 
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -2326,6 +2332,7 @@ test('deletePageImage handles nested Form XObject images safely (stashes annotat
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'files_session_save') return null
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     }
     Object.assign(window, {
@@ -2736,6 +2743,7 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
         ;(window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__ = [...openedPaths]
         return { path: target, grantId: 'copy-grant', recent: [] }
       }
+      if (command === 'documents_set_open_files') return { success: true }
       if (command === 'documents_set_current_file') {
         const hasTarget = typeof args === 'object' && args !== null
           && (('path' in args && Boolean((args as { path?: unknown }).path))

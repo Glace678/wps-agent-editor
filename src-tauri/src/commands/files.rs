@@ -2126,4 +2126,205 @@ mod tests {
             "v1 content"
         );
     }
+
+    #[tokio::test]
+    async fn cross_window_background_tab_blocks_mutations_until_tab_or_window_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let report = workspace.join("report.docx");
+        let notes = workspace.join("notes.txt");
+        let report_for_revoke = workspace.join("draft.docx");
+        std::fs::write(&report, "v1 report").unwrap();
+        std::fs::write(&notes, "notes").unwrap();
+        std::fs::write(&report_for_revoke, "draft").unwrap();
+
+        let state = AppState::for_test(temp.path().join("data"), workspace.clone()).unwrap();
+        let report_canonical = std::fs::canonicalize(&report).unwrap();
+        let notes_canonical = std::fs::canonicalize(&notes).unwrap();
+        let draft_canonical = std::fs::canonicalize(&report_for_revoke).unwrap();
+
+        assert!(state
+            .files
+            .history
+            .snapshot(&report_canonical, true)
+            .await
+            .unwrap());
+        std::fs::write(&report_canonical, "v2 report").unwrap();
+        let versions = state.files.history.list(&report_canonical).await.unwrap();
+        let v1_id = versions[0].id.clone();
+
+        let grant_a_report = state
+            .files
+            .access
+            .grant_existing("window-a", &report_canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_a_draft = state
+            .files
+            .access
+            .grant_existing("window-a", &draft_canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b_report = state
+            .files
+            .access
+            .grant_existing(
+                "window-b",
+                &report_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b_notes = state
+            .files
+            .access
+            .grant_existing(
+                "window-b",
+                &notes_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b_draft = state
+            .files
+            .access
+            .grant_existing(
+                "window-b",
+                &draft_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        // window-b holds report.docx and draft.docx in background tabs while notes.txt is active.
+        crate::commands::documents::resolve_window_open_files(
+            "window-b",
+            vec![
+                PathAccessRequest {
+                    path: grant_b_report.path.clone(),
+                    grant_id: grant_b_report.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_b_notes.path.clone(),
+                    grant_id: grant_b_notes.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_b_draft.path.clone(),
+                    grant_id: grant_b_draft.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+        state
+            .current_files
+            .lock()
+            .insert("window-b".to_owned(), grant_b_notes.clone());
+
+        // Rename, delete, and history restore from window-a must all return file-open.
+        let (rename_blocked, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a_report.path,
+            &grant_a_report.grant_id,
+            "report-renamed.docx",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!rename_blocked.success);
+        assert_eq!(rename_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert!(renamed.is_none());
+
+        let (_, delete_blocked) = delete_file_with_resolve(
+            "window-a",
+            &grant_a_report.path,
+            &grant_a_report.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!delete_blocked.success);
+        assert_eq!(delete_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let restore_blocked = restore_file_history_for_owner(
+            "window-a",
+            &grant_a_report.path,
+            &grant_a_report.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(!restore_blocked.success);
+        assert_eq!(restore_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        // Closing the report.docx background tab in window-b unblocks report.docx for window-a.
+        crate::commands::documents::resolve_window_open_files(
+            "window-b",
+            vec![
+                PathAccessRequest {
+                    path: grant_b_notes.path.clone(),
+                    grant_id: grant_b_notes.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_b_draft.path.clone(),
+                    grant_id: grant_b_draft.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+
+        let restored = restore_file_history_for_owner(
+            "window-a",
+            &grant_a_report.path,
+            &grant_a_report.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(
+            std::fs::read_to_string(&report_canonical).unwrap(),
+            "v1 report"
+        );
+
+        let (rename_ok, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a_report.path,
+            &grant_a_report.grant_id,
+            "report-renamed.docx",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(rename_ok.success);
+        assert!(renamed.is_some());
+
+        // draft.docx is still open in window-b background tab -> delete blocked until revoke_window.
+        let (_, draft_delete_blocked) = delete_file_with_resolve(
+            "window-a",
+            &grant_a_draft.path,
+            &grant_a_draft.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!draft_delete_blocked.success);
+        assert_eq!(draft_delete_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        state.revoke_window("window-b");
+        let (_, draft_delete_ok) = delete_file_with_resolve(
+            "window-a",
+            &grant_a_draft.path,
+            &grant_a_draft.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(draft_delete_ok.success);
+        assert!(!draft_canonical.exists());
+    }
 }
