@@ -374,6 +374,7 @@ export const es = {
     insertFunction: "Insertar función",
     unsupportedChartsBanner: 'Este libro contiene gráficos incrustados de Excel que no son compatibles. Guardar sobrescribirá el archivo sin los gráficos; usa Guardar como para conservar el original.',
     unsupportedChartsSaveConfirm: 'Este libro contiene gráficos incrustados de Excel que no son compatibles. Sobrescribir el archivo original eliminará permanentemente todos los gráficos. ¿Continuar de todos modos?',
+    csvMultiSheetSaveConfirm: 'El formato CSV solo admite una hoja. Al guardar, solo se exportará la hoja activa actual y no se incluirán las demás hojas. ¿Continuar de todos modos?',
     dismissChartWarning: 'Cerrar advertencia',
   },
   agentUi: {

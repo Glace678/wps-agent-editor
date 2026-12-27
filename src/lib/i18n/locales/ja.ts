@@ -374,6 +374,7 @@ export const ja = {
     insertFunction: "関数の挿入",
     unsupportedChartsBanner: 'このブックには未対応の埋め込み Excel グラフが含まれています。上書き保存するとグラフは失われます。元のファイルを残すには「名前を付けて保存」を使用してください。',
     unsupportedChartsSaveConfirm: 'このブックには未対応の埋め込み Excel グラフが含まれています。元のファイルを上書きするとすべてのグラフが完全に削除されます。このまま保存しますか？',
+    csvMultiSheetSaveConfirm: 'CSV 形式は単一のシートのみに対応しています。保存すると現在アクティブなシートのみがエクスポートされ、他のシートは含まれません。このまま保存しますか？',
     dismissChartWarning: '警告を閉じる',
   },
   agentUi: {

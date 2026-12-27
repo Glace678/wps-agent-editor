@@ -374,6 +374,7 @@ export const zhCN = {
     insertFunction: "插入函数",
     unsupportedChartsBanner: '此工作簿包含暂不支持的嵌入 Excel 图表。直接保存将覆盖原文件并移除图表，建议使用“另存为”保留原文件。',
     unsupportedChartsSaveConfirm: '此工作簿包含暂不支持的嵌入 Excel 图表。覆盖原文件将永久移除所有图表，是否仍要继续保存？',
+    csvMultiSheetSaveConfirm: 'CSV 格式仅支持单个工作表。保存时只会导出当前活动工作表，其他工作表不会被包含。是否继续保存？',
     dismissChartWarning: '关闭提示',
   },
   agentUi: {

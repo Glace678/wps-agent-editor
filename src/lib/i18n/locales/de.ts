@@ -374,6 +374,7 @@ export const de = {
     insertFunction: "Funktion einfügen",
     unsupportedChartsBanner: 'Diese Arbeitsmappe enthält eingebettete Excel-Diagramme, die nicht unterstützt werden. Beim Speichern wird die Datei ohne Diagramme überschrieben — nutzen Sie „Speichern unter“, um das Original zu behalten.',
     unsupportedChartsSaveConfirm: 'Diese Arbeitsmappe enthält eingebettete Excel-Diagramme, die nicht unterstützt werden. Durch das Überschreiben der Originaldatei werden alle Diagramme dauerhaft entfernt. Trotzdem fortfahren?',
+    csvMultiSheetSaveConfirm: 'Das CSV-Format unterstützt nur ein einzelnes Arbeitsblatt. Beim Speichern wird nur das aktuell aktive Arbeitsblatt exportiert und andere Blätter werden nicht einbezogen. Trotzdem fortfahren?',
     dismissChartWarning: 'Warnung schließen',
   },
   agentUi: {

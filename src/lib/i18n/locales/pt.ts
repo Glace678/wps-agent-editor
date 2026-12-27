@@ -374,6 +374,7 @@ export const pt = {
     insertFunction: "Inserir função",
     unsupportedChartsBanner: 'Esta pasta de trabalho contém gráficos incorporados do Excel que não são suportados. Salvar substituirá o arquivo sem os gráficos — use Salvar como para manter uma cópia do original.',
     unsupportedChartsSaveConfirm: 'Esta pasta de trabalho contém gráficos incorporados do Excel que não são suportados. Substituir o arquivo original removerá permanentemente todos os gráficos. Continuar mesmo assim?',
+    csvMultiSheetSaveConfirm: 'O formato CSV suporta apenas uma única planilha. Salvar exportará apenas a planilha ativa atual e as outras planilhas não serão incluídas. Continuar mesmo assim?',
     dismissChartWarning: 'Fechar aviso',
   },
   agentUi: {

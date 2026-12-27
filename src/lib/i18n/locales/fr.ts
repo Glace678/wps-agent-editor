@@ -374,6 +374,7 @@ export const fr = {
     insertFunction: "Insérer une fonction",
     unsupportedChartsBanner: 'Ce classeur contient des graphiques Excel intégrés qui ne sont pas pris en charge. L’enregistrement écrasera le fichier sans les graphiques — utilisez Enregistrer sous pour conserver l’original.',
     unsupportedChartsSaveConfirm: 'Ce classeur contient des graphiques Excel intégrés qui ne sont pas pris en charge. L’écrasement du fichier d’origine supprimera définitivement tous les graphiques. Continuer quand même ?',
+    csvMultiSheetSaveConfirm: 'Le format CSV ne prend en charge qu’une seule feuille. L’enregistrement n’exportera que la feuille active actuelle et les autres feuilles ne seront pas incluses. Continuer quand même ?',
     dismissChartWarning: 'Fermer l’avertissement',
   },
   agentUi: {

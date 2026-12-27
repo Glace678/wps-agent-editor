@@ -30,13 +30,26 @@ function decodeCsvBuffer(buffer: ArrayBuffer): string {
     }
     return new TextDecoder('utf-16le').decode(swapped)
   }
-  const offset = bytes.length >= 3
+  if (
+    bytes.length >= 3
     && bytes[0] === 0xef
     && bytes[1] === 0xbb
     && bytes[2] === 0xbf
-    ? 3
-    : 0
-  return new TextDecoder('utf-8').decode(bytes.subarray(offset))
+  ) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3))
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch (error) {
+    if (error instanceof TypeError) {
+      try {
+        return new TextDecoder('gb18030').decode(bytes)
+      } catch {
+        return new TextDecoder('utf-8').decode(bytes)
+      }
+    }
+    throw error
+  }
 }
 
 const CSV_DELIMITERS = [',', ';', '\t'] as const
@@ -205,12 +218,16 @@ export function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
   } satisfies Sheet]
 }
 
-/** F4: serialize the first sheet back to CSV (RFC 4180, comma delimiter,
- * CRLF). Only the first sheet is written, matching CSV's single-table model.
- * Display text (`m`) is preferred so formatted numbers/dates round-trip the
- * way the user sees them. */
+/** F4: serialize the active visible sheet back to CSV (RFC 4180, comma
+ * delimiter, CRLF, UTF-8 with BOM for non-empty output). Only one sheet is
+ * written, matching CSV's single-table model. Display text (`m`) is preferred
+ * so formatted numbers/dates round-trip the way the user sees them. */
 export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
-  const sheet = sheets[0]
+  const sheet =
+    sheets.find((candidate) => candidate.status === 1 && candidate.hide !== 1)
+    ?? sheets.find((candidate) => candidate.status === 1)
+    ?? sheets.find((candidate) => candidate.hide !== 1)
+    ?? sheets[0]
   if (!sheet) return new ArrayBuffer(0)
   const cells = authoredCells(sheet)
 
@@ -251,5 +268,12 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
     }
     lines.push(fields.map(escapeCsvField).join(','))
   }
-  return asArrayBuffer(new TextEncoder().encode(lines.join('\r\n')))
+  if (lines.length === 0) return new ArrayBuffer(0)
+  const encoded = new TextEncoder().encode(lines.join('\r\n'))
+  const withBom = new Uint8Array(3 + encoded.length)
+  withBom[0] = 0xef
+  withBom[1] = 0xbb
+  withBom[2] = 0xbf
+  withBom.set(encoded, 3)
+  return asArrayBuffer(withBom)
 }

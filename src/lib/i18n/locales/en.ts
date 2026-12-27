@@ -372,6 +372,7 @@ export const en = {
     insertFunction: "Insert Function",
     unsupportedChartsBanner: 'This workbook contains embedded Excel charts that are not supported. Saving will overwrite the file without charts — use Save As to keep a copy of the original.',
     unsupportedChartsSaveConfirm: 'This workbook contains embedded Excel charts that are not supported. Overwriting the original file will permanently remove all charts. Continue anyway?',
+    csvMultiSheetSaveConfirm: 'CSV format only supports a single sheet. Saving will export only the currently active sheet and other sheets will not be included. Continue anyway?',
     dismissChartWarning: 'Dismiss warning',
   },
   agentUi: {

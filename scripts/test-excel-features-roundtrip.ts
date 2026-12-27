@@ -633,12 +633,105 @@ async function assertStrictFormatAndCellValues() {
   )
 
   // inlineStr cells without m/v must still serialize to CSV.
-  const richCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
+  const richCsvBuffer = sheetsToCsvBuffer([{
     name: 'S1',
     id: 's1',
     celldata: [{ r: 0, c: 0, v: { ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'Hello ' }, { v: 'CSV' }] } } }],
-  }]))
+  }])
+  const richCsvBytes = new Uint8Array(richCsvBuffer)
+  assert.deepEqual([...richCsvBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
+  const richCsv = new TextDecoder().decode(richCsvBuffer)
   assert.equal(richCsv, 'Hello CSV')
+
+  // CSV export must select the active visible sheet (status === 1 && hide !== 1)
+  // and prepend a UTF-8 BOM so Excel opens non-ASCII text cleanly.
+  const activeSheetCsvBuffer = sheetsToCsvBuffer([
+    {
+      name: 'First',
+      id: 's1',
+      status: 0,
+      celldata: [{ r: 0, c: 0, v: { v: 'FirstSheet', m: 'FirstSheet' } }],
+    },
+    {
+      name: 'Active',
+      id: 's2',
+      status: 1,
+      celldata: [
+        { r: 0, c: 0, v: { v: '姓名', m: '姓名' } },
+        { r: 0, c: 1, v: { v: '成绩', m: '成绩' } },
+        { r: 1, c: 0, v: { v: '张三', m: '张三' } },
+        { r: 1, c: 1, v: { v: 95, m: '95' } },
+      ],
+    },
+  ])
+  const activeSheetCsvBytes = new Uint8Array(activeSheetCsvBuffer)
+  assert.deepEqual([...activeSheetCsvBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
+  assert.equal(new TextDecoder().decode(activeSheetCsvBuffer), '姓名,成绩\r\n张三,95')
+
+  // Fallbacks when no sheet is active+visible: prefer visible sheet, then sheets[0].
+  const visibleFallbackCsv = new TextDecoder().decode(sheetsToCsvBuffer([
+    {
+      name: 'Hidden',
+      id: 'h1',
+      status: 0,
+      hide: 1,
+      celldata: [{ r: 0, c: 0, v: { v: 'HiddenVal', m: 'HiddenVal' } }],
+    },
+    {
+      name: 'Visible',
+      id: 'v1',
+      status: 0,
+      celldata: [{ r: 0, c: 0, v: { v: 'VisibleVal', m: 'VisibleVal' } }],
+    },
+  ]))
+  assert.equal(visibleFallbackCsv, 'VisibleVal')
+
+  const allHiddenFallbackCsv = new TextDecoder().decode(sheetsToCsvBuffer([
+    {
+      name: 'Hidden1',
+      id: 'h1',
+      status: 0,
+      hide: 1,
+      celldata: [{ r: 0, c: 0, v: { v: 'FirstHidden', m: 'FirstHidden' } }],
+    },
+    {
+      name: 'Hidden2',
+      id: 'h2',
+      status: 0,
+      hide: 1,
+      celldata: [{ r: 0, c: 0, v: { v: 'SecondHidden', m: 'SecondHidden' } }],
+    },
+  ]))
+  assert.equal(allHiddenFallbackCsv, 'FirstHidden')
+
+  // Empty sheets must return ArrayBuffer(0) rather than a BOM-only buffer.
+  assert.equal(sheetsToCsvBuffer([{ name: 'Empty', id: 'empty', celldata: [] }]).byteLength, 0)
+  assert.equal(sheetsToCsvBuffer([]).byteLength, 0)
+
+  // GBK/GB18030 Chinese CSV without BOM ("姓名,成绩\r\n张三,95") must decode cleanly.
+  const gbkCsvBytes = Uint8Array.from([
+    0xd0, 0xd5, 0xc3, 0xfb, 0x2c, 0xb3, 0xc9, 0xbc, 0xa8, 0x0d, 0x0a,
+    0xd5, 0xc5, 0xc8, 0xfd, 0x2c, 0x39, 0x35,
+  ])
+  const [gbkSheet] = csvBufferToSheets(asArrayBuffer(gbkCsvBytes))
+  const gbkMatrix: Array<Array<unknown>> = []
+  for (const cell of gbkSheet.celldata ?? []) {
+    gbkMatrix[cell.r] ??= []
+    gbkMatrix[cell.r][cell.c] = cell.v?.v
+  }
+  assert.deepEqual(gbkMatrix, [
+    ['姓名', '成绩'],
+    ['张三', 95],
+  ])
+
+  // Plain UTF-8 Chinese CSV without BOM must decode as UTF-8, not GB18030.
+  assert.deepEqual(
+    csvMatrix('姓名,成绩\r\n张三,95'),
+    [
+      ['姓名', '成绩'],
+      ['张三', 95],
+    ],
+  )
 
   // Sparse sheet with data at A120 must size from rowCount (120 + 49), not actualRowCount (1).
   const sparseOk = new ExcelJS.Workbook()

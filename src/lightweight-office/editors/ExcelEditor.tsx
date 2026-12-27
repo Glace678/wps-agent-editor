@@ -381,8 +381,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         // or writing must remain dirty instead of being mistaken for saved.
         const snapshot = workbookRef.current?.getAllSheets()
         if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
+        const isCsvTarget = getExtension(target) === 'csv'
+        if (isCsvTarget && snapshot.length > 1) {
+          const confirmed = window.confirm(t('excelEditor.csvMultiSheetSaveConfirm'))
+          if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
+        }
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
-        let buffer: ArrayBuffer | null = getExtension(target) === 'csv'
+        let buffer: ArrayBuffer | null = isCsvTarget
           ? sheetsToCsvBuffer(snapshot)
           : await sheetsToXlsxBuffer(snapshot)
         if (!isCurrent()) {
