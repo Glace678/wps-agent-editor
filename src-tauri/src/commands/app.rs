@@ -270,10 +270,10 @@ pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
         .theme(config.theme)
 }
 
-/// If a WebView does not answer a quit request at all within this timeout every
-/// renderer is unresponsive (dead/hung), so no save prompt can ever be shown.
-/// Any single human interaction disarms this fallback (see
-/// [`crate::window_guard::WindowGuard::quit_completely_unanswered`]).
+/// If a WebView does not acknowledge a quit request within this timeout its
+/// renderer is unresponsive (dead/hung or still initializing), so only the
+/// unacknowledged window is expired while acknowledged windows keep their save
+/// prompts active (see [`crate::window_guard::WindowGuard::expire_unacknowledged_quit`]).
 const QUIT_UNRESPONSIVE_RENDERER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Minimum interval between `download` progress events emitted to the renderer.
@@ -324,21 +324,32 @@ pub fn app_window_close(window: WebviewWindow) -> AppResult<SuccessResult> {
     Ok(success())
 }
 
+fn close_window_with_confirmation<F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    label: &str,
+    close: F,
+) -> AppResult<SuccessResult>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    guard.lock().mark_close_confirmed(label);
+    // Do not revoke explicitly: revoke_window would consume the one-shot token
+    // above. The Destroyed event performs the identical cleanup after close.
+    if let Err(error) = close() {
+        guard.lock().take_close_allowed(label);
+        return Err(AppError::internal(error));
+    }
+    Ok(success())
+}
+
 #[tauri::command]
 pub fn app_close_confirmed(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state
-        .window_guard
-        .lock()
-        .mark_close_confirmed(window.label());
-    // Do not revoke explicitly: revoke_window would consume the one-shot token
-    // above. The Destroyed event performs the identical cleanup after close.
-    window
-        .close()
-        .map_err(|error| AppError::internal(error.to_string()))?;
-    Ok(success())
+    close_window_with_confirmation(&state.window_guard, window.label(), || {
+        window.close().map_err(|error| error.to_string())
+    })
 }
 
 fn ensure_new_window_allowed(
@@ -505,6 +516,21 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
     request_quit_with_mode(app, state, ExitMode::Exit)
 }
 
+fn expire_unacknowledged_quit_for_timeout(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    generation: u64,
+) -> Option<ExitMode> {
+    let outcome = guard.lock().expire_unacknowledged_quit(generation);
+    if !outcome.expired_labels.is_empty() {
+        log::warn!(
+            "Expired unacknowledged window(s) after {}s quit timeout (generation={generation}): {}",
+            QUIT_UNRESPONSIVE_RENDERER_TIMEOUT.as_secs(),
+            outcome.expired_labels.join(", ")
+        );
+    }
+    outcome.completed_mode
+}
+
 /// Begin a coordinated quit or restart flow with the given final [`ExitMode`].
 pub(crate) fn request_quit_with_mode(
     app: &tauri::AppHandle,
@@ -540,7 +566,8 @@ pub(crate) fn request_quit_with_mode(
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+        let completed_mode =
+            expire_unacknowledged_quit_for_timeout(&state.window_guard, generation);
         if let Some(completed_mode) = completed_mode {
             finalize_exit(&handle, &state, completed_mode);
         }
@@ -1276,10 +1303,13 @@ mod tests {
             error.message
         );
 
-        // Receipt ack disarms the dead-renderer timer but keeps the quit armed,
+        // Receipt ack preserves the window across timeout while keeping quit armed,
         // so new window requests remain blocked until cancel or exit.
         assert!(guard.lock().ack_quit("main"));
-        assert!(!guard.lock().quit_completely_unanswered(generation));
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            None
+        );
         assert!(ensure_new_window_allowed(&guard).is_err());
 
         guard.lock().cancel_quit();
@@ -1287,6 +1317,96 @@ mod tests {
 
         guard.lock().approve_exit();
         assert!(ensure_new_window_allowed(&guard).is_err());
+    }
+
+    #[test]
+    fn quit_timeout_expires_only_unacknowledged_windows_and_clears_lockout() {
+        // Case 1: main confirms, document-1 never acknowledges -> timeout disarms and returns Exit.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "document-1".to_owned()],
+            ExitMode::Exit,
+            |_| Ok(()),
+        )
+        .expect("dispatch arms quit");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert!(guard.lock().ack_quit("main"));
+        assert_eq!(guard.lock().confirm_quit("main"), None);
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            Some(ExitMode::Exit)
+        );
+        assert!(
+            ensure_new_window_allowed(&guard).is_ok(),
+            "disarming after unacknowledged timeout must lift UNAVAILABLE lockout"
+        );
+        assert!(
+            matches!(
+                dispatch_quit_requests(&guard, vec!["main".to_owned()], ExitMode::Exit, |_| Ok(())),
+                Ok(QuitDispatchOutcome::Armed(_))
+            ),
+            "subsequent quit must not stay stuck in AlreadyArmed"
+        );
+
+        // Case 2: main acknowledges and keeps a save dialog open while document-1 is silent.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "document-1".to_owned()],
+            ExitMode::Restart,
+            |_| Ok(()),
+        )
+        .expect("dispatch arms restart");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert!(guard.lock().ack_quit("main"));
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            None,
+            "acknowledged main window must not be force-exited on timeout"
+        );
+        assert!(
+            ensure_new_window_allowed(&guard).is_err(),
+            "quit stays armed while main dialog is open"
+        );
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Restart),
+            "main confirmation finalizes preserved Restart mode after document-1 expired"
+        );
+    }
+
+    #[test]
+    fn close_confirmed_rolls_back_token_when_window_close_fails() {
+        let guard = Mutex::new(WindowGuard::default());
+
+        let error = close_window_with_confirmation(&guard, "main", || {
+            Err("native close rejected".to_owned())
+        })
+        .expect_err("failed native close must return an error");
+        assert!(
+            error.message.contains("native close rejected"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            !guard.lock().take_close_allowed("main"),
+            "failed window.close() must clear the one-shot close_confirmed token"
+        );
+
+        close_window_with_confirmation(&guard, "main", || Ok(()))
+            .expect("successful native close preserves one-shot token for CloseRequested");
+        assert!(
+            guard.lock().take_close_allowed("main"),
+            "CloseRequested consumes the one-shot token once"
+        );
+        assert!(!guard.lock().take_close_allowed("main"));
     }
 
     #[test]
