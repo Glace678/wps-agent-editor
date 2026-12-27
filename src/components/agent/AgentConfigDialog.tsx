@@ -1,5 +1,6 @@
 import { desktopApi } from '@/platform'
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { AgentConfig } from '@/types/agent'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
 import { Button } from '@/components/ui/button'
@@ -8,6 +9,7 @@ import { Separator } from '@/components/ui/separator'
 import { AgentProviderPicker } from './AgentProviderPicker'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 interface AgentConfigDialogProps {
   agent: AgentConfig | null
@@ -33,6 +35,11 @@ export function AgentConfigDialog({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const dialogRef = useModalDialog<HTMLDivElement>({
+    open: Boolean(agent && form),
+    onClose,
+    closeOnEsc: !saving,
+  })
 
   useEffect(() => {
     if (!agent) return
@@ -140,10 +147,12 @@ export function AgentConfigDialog({
     }
   }
 
-  return (
+  const dialog = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div
-        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={t('agentConfig.configAgent')}
@@ -156,16 +165,17 @@ export function AgentConfigDialog({
         <div className="min-h-0 flex-1 overflow-y-auto px-5" data-testid="agent-config-dialog-body">
           <div className="space-y-3 pb-4">
             <div>
-              <label className="text-xs font-medium text-muted-foreground">{t('agentConfig.name')}</label>
-              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+              <label htmlFor="agent-config-name" className="text-xs font-medium text-muted-foreground">{t('agentConfig.name')}</label>
+              <Input id="agent-config-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground">{t('agentConfig.role')}</label>
-              <Input value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+              <label htmlFor="agent-config-role" className="text-xs font-medium text-muted-foreground">{t('agentConfig.role')}</label>
+              <Input id="agent-config-role" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground">{t('agentConfig.systemPrompt')}</label>
+              <label htmlFor="agent-config-system-prompt" className="text-xs font-medium text-muted-foreground">{t('agentConfig.systemPrompt')}</label>
               <textarea
+                id="agent-config-system-prompt"
                 className="flex min-h-[80px] w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
                 value={form.systemPrompt}
                 onChange={(e) => setForm({ ...form, systemPrompt: e.target.value })}
@@ -174,12 +184,16 @@ export function AgentConfigDialog({
 
             <div>
               <label
+                id="agent-config-provider-label"
+                htmlFor="agent-config-provider"
                 className="text-xs font-medium text-muted-foreground"
                 data-testid="agent-provider-label"
               >
                 LLM Provider
               </label>
               <AgentProviderPicker
+                id="agent-config-provider"
+                ariaLabelledBy="agent-config-provider-label"
                 providers={providers}
                 value={hasConfiguredProvider ? form.providerId : ''}
                 loading={loadingProviders}
@@ -200,11 +214,12 @@ export function AgentConfigDialog({
             </div>
 
             <div>
-              <label className="text-xs font-medium text-muted-foreground" data-testid="agent-model-label">
+              <label htmlFor="agent-config-model" className="text-xs font-medium text-muted-foreground" data-testid="agent-model-label">
                 {t('providerSettings.defaultModel')}
               </label>
               {hasModelOptions ? (
                 <select
+                  id="agent-config-model"
                   className={THEMED_SELECT_CLASS}
                   data-testid="agent-model-select"
                   value={form.model}
@@ -223,6 +238,7 @@ export function AgentConfigDialog({
                 </select>
               ) : (
                 <Input
+                  id="agent-config-model"
                   data-testid="agent-model-input"
                   placeholder={t('providerSettings.defaultModel')}
                   value={form.model}
@@ -240,7 +256,7 @@ export function AgentConfigDialog({
 
         <div className="flex justify-end gap-2 border-t p-6">
           {saveError && (
-            <span className="mr-auto self-center text-xs text-destructive">{saveError}</span>
+            <span role="alert" className="mr-auto self-center text-xs text-destructive">{saveError}</span>
           )}
           <Button variant="outline" onClick={onClose}>{t('agentConfig.cancel')}</Button>
           <Button
@@ -253,4 +269,8 @@ export function AgentConfigDialog({
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(dialog, document.body)
+    : dialog
 }

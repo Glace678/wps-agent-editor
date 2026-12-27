@@ -27,6 +27,7 @@ hex = "0.4"
 hmac = "0.12"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 log = "0.4"
+lopdf = { version = "0.42", default-features = false }
 parking_lot = "0.12"
 pdf-extract = "=0.12.1"
 percent-encoding = "2"
@@ -47,7 +48,7 @@ tauri-plugin-updater = "2"
 tempfile = "3"
 thiserror = "2"
 ttf-parser = "=0.25.1"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 trash = "5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

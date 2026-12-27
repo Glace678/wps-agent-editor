@@ -4,6 +4,7 @@ use crate::{
     files::{access::GrantSource, ensure_file_can_be_opened, models::GrantedPath},
     state::{AppState, RecoveryNotice},
     update_health::UpdateHealthTransaction,
+    window_guard::ExitMode,
 };
 use serde::Serialize;
 use std::sync::{
@@ -14,7 +15,10 @@ use std::sync::{
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Wry;
-use tauri::{Emitter, Manager, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    window::Color, Emitter, Manager, Runtime, State, Theme, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
@@ -184,6 +188,87 @@ pub(crate) const CLOSE_REQUESTED_EVENT: &str = "app:close-requested";
 pub(crate) const QUIT_REQUESTED_EVENT: &str = "app:quit-requested";
 pub(crate) const QUIT_CANCEL_EVENT: &str = "app:quit-cancel";
 pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
+pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
+pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowScaleFactorChangedPayload {
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowOccludedPayload {
+    pub occluded: bool,
+}
+
+/// Shared secondary-window defaults aligned with `src-tauri/tauri.conf.json`
+/// (`app.windows[0]`) plus active theme parity from `AppState::theme`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SecondaryWindowConfig {
+    pub title: &'static str,
+    pub inner_width: f64,
+    pub inner_height: f64,
+    pub min_inner_width: f64,
+    pub min_inner_height: f64,
+    pub resizable: bool,
+    pub fullscreen: bool,
+    pub zoom_hotkeys_enabled: bool,
+    pub background_color: Color,
+    pub theme: Option<Theme>,
+}
+
+const LIGHT_WINDOW_BACKGROUND: Color = Color(0xff, 0xff, 0xff, 0xff);
+/// Matches `.dark { --background: 220 13% 12%; }` in `src/index.css` so dark
+/// secondary windows avoid a white flash before first paint.
+const DARK_WINDOW_BACKGROUND: Color = Color(0x1b, 0x1e, 0x23, 0xff);
+
+fn parse_theme_preference(preference: &str) -> AppResult<Option<Theme>> {
+    match preference {
+        "system" => Ok(None),
+        "light" => Ok(Some(Theme::Light)),
+        "dark" => Ok(Some(Theme::Dark)),
+        _ => Err(AppError::invalid("Theme must be system, light, or dark")),
+    }
+}
+
+impl SecondaryWindowConfig {
+    pub(crate) fn from_theme_preference(preference: &str) -> Self {
+        let theme = parse_theme_preference(preference).unwrap_or(None);
+        let background_color = match theme {
+            Some(Theme::Dark) => DARK_WINDOW_BACKGROUND,
+            _ => LIGHT_WINDOW_BACKGROUND,
+        };
+        Self {
+            title: "Office Agentic",
+            inner_width: 1400.0,
+            inner_height: 900.0,
+            min_inner_width: 1000.0,
+            min_inner_height: 600.0,
+            resizable: true,
+            fullscreen: false,
+            zoom_hotkeys_enabled: false,
+            background_color,
+            theme,
+        }
+    }
+}
+
+pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+    config: &SecondaryWindowConfig,
+) -> WebviewWindowBuilder<'a, R, M> {
+    builder
+        .title(config.title)
+        .inner_size(config.inner_width, config.inner_height)
+        .min_inner_size(config.min_inner_width, config.min_inner_height)
+        .resizable(config.resizable)
+        .fullscreen(config.fullscreen)
+        .zoom_hotkeys_enabled(config.zoom_hotkeys_enabled)
+        .background_color(config.background_color)
+        .theme(config.theme)
+}
 
 /// If a WebView does not answer a quit request at all within this timeout every
 /// renderer is unresponsive (dead/hung), so no save prompt can ever be shown.
@@ -256,6 +341,45 @@ pub fn app_close_confirmed(
     Ok(success())
 }
 
+fn ensure_new_window_allowed(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+) -> AppResult<()> {
+    let locked = guard.lock();
+    if locked.is_quit_armed() || locked.is_exit_approved() {
+        return Err(AppError::new(
+            crate::error::codes::UNAVAILABLE,
+            "Cannot open a new window while the application is quitting",
+        ));
+    }
+    Ok(())
+}
+
+fn derive_window_startup_grant(
+    access: &crate::files::access::AccessRegistry,
+    source_owner: &str,
+    target_owner: &str,
+    path: &str,
+    grant_id: Option<&str>,
+) -> AppResult<GrantedPath> {
+    ensure_file_can_be_opened(std::path::Path::new(path))?;
+    let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+    let (_, _, source) =
+        access.resolve_with_source(source_owner, path, grant_id, false, Some(false))?;
+    if source == GrantSource::Attachment {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Read-only attachment grants cannot be opened in a new document window",
+        ));
+    }
+    access.derive_for_owner(
+        source_owner,
+        target_owner,
+        path,
+        grant_id,
+        GrantSource::Startup,
+    )
+}
+
 #[tauri::command]
 pub fn app_window_new(
     app: tauri::AppHandle,
@@ -264,24 +388,28 @@ pub fn app_window_new(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    ensure_new_window_allowed(&state.window_guard)?;
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
-        ensure_file_can_be_opened(std::path::Path::new(&path))?;
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let child_grant = state.files.access.derive_for_owner(
+        let child_grant = derive_window_startup_grant(
+            &state.files.access,
             window.label(),
             &label,
             &path,
-            &grant_id,
-            GrantSource::Startup,
+            grant_id.as_deref(),
         )?;
         state.enqueue_startup_file(&label, child_grant);
+        if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
+            state.revoke_window(&label);
+            return Err(error);
+        }
     }
-    let result = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("Office Agentic")
-        .inner_size(1400.0, 900.0)
-        .min_inner_size(1000.0, 600.0)
-        .build();
+    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+    let result = apply_window_defaults(
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into())),
+        &window_config,
+    )
+    .build();
     if let Err(error) = result {
         state.revoke_window(&label);
         return Err(AppError::internal(error.to_string()));
@@ -298,18 +426,22 @@ pub fn app_quit(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<
 enum QuitDispatchOutcome {
     AlreadyArmed,
     Armed(u64),
-    AllConfirmed,
+    AllConfirmed(ExitMode),
 }
 
 fn dispatch_quit_requests<F>(
     guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
     labels: Vec<String>,
+    mode: ExitMode,
     mut emit: F,
 ) -> AppResult<QuitDispatchOutcome>
 where
     F: FnMut(&str) -> Result<(), String>,
 {
-    let Some(generation) = guard.lock().arm_quit(labels.iter().cloned()) else {
+    let Some(generation) = guard
+        .lock()
+        .arm_quit_with_mode(labels.iter().cloned(), mode)
+    else {
         return Ok(QuitDispatchOutcome::AlreadyArmed);
     };
 
@@ -336,28 +468,56 @@ where
 
     if !failed_labels.is_empty() {
         let mut locked = guard.lock();
-        let mut should_exit = false;
+        let mut finished_mode = None;
         for label in failed_labels {
-            if locked.note_window_destroyed(label) {
-                should_exit = true;
+            if let Some(completed) = locked.note_window_destroyed(label) {
+                finished_mode = Some(completed);
             }
         }
-        if should_exit {
-            return Ok(QuitDispatchOutcome::AllConfirmed);
+        if let Some(completed) = finished_mode {
+            return Ok(QuitDispatchOutcome::AllConfirmed(completed));
         }
     }
 
     Ok(QuitDispatchOutcome::Armed(generation))
 }
 
+/// Shared finalization path for every guarded quit/restart: marks exit approved
+/// so `RunEvent::ExitRequested` lets termination proceed without recursion,
+/// revokes file grants/PTYs/agents for every open window, and invokes the final
+/// shell action (`exit(0)` or `request_restart()`).
+pub(crate) fn finalize_exit(app: &tauri::AppHandle, state: &AppState, mode: ExitMode) {
+    state.window_guard.lock().approve_exit();
+    for label in app.webview_windows().keys() {
+        state.revoke_window(label);
+    }
+    match mode {
+        ExitMode::Exit => app.exit(0),
+        ExitMode::Restart => app.request_restart(),
+    }
+}
+
 /// Begin the coordinated quit: every open window's renderer must resolve its
 /// dirty tabs (app_quit_confirmed) or cancel the whole flow
 /// (app_quit_cancelled). Used by the `app_quit` command, the in-app
-/// application menu, and the native macOS menu.
+/// application menu, the native macOS menu, and `RunEvent::ExitRequested`.
 pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResult<SuccessResult> {
+    request_quit_with_mode(app, state, ExitMode::Exit)
+}
+
+/// Begin a coordinated quit or restart flow with the given final [`ExitMode`].
+pub(crate) fn request_quit_with_mode(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    mode: ExitMode,
+) -> AppResult<SuccessResult> {
     let windows = app.webview_windows();
+    if windows.is_empty() {
+        finalize_exit(app, state, mode);
+        return Ok(success());
+    }
     let labels: Vec<String> = windows.keys().cloned().collect();
-    let generation = match dispatch_quit_requests(&state.window_guard, labels, |label| {
+    let generation = match dispatch_quit_requests(&state.window_guard, labels, mode, |label| {
         let Some(window) = windows.get(label) else {
             return Err(format!("Window {label} is no longer available"));
         };
@@ -366,11 +526,8 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
             .map_err(|error| error.to_string())
     })? {
         QuitDispatchOutcome::AlreadyArmed => return Ok(success()),
-        QuitDispatchOutcome::AllConfirmed => {
-            for label in app.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            app.exit(0);
+        QuitDispatchOutcome::AllConfirmed(completed_mode) => {
+            finalize_exit(app, state, completed_mode);
             return Ok(success());
         }
         QuitDispatchOutcome::Armed(generation) => generation,
@@ -383,17 +540,17 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let force = state
-            .window_guard
-            .lock()
-            .quit_completely_unanswered(generation);
-        if force {
-            for label in handle.webview_windows().keys() {
-                state.revoke_window(label);
-            }
-            handle.exit(0);
+        let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+        if let Some(completed_mode) = completed_mode {
+            finalize_exit(&handle, &state, completed_mode);
         }
     });
+    Ok(success())
+}
+
+#[tauri::command]
+pub fn app_quit_ack(window: WebviewWindow, state: State<'_, AppState>) -> AppResult<SuccessResult> {
+    state.window_guard.lock().ack_quit(window.label());
     Ok(success())
 }
 
@@ -403,11 +560,9 @@ pub fn app_quit_confirmed(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    if state.window_guard.lock().confirm_quit(window.label()) {
-        for label in app.webview_windows().keys() {
-            state.revoke_window(label);
-        }
-        app.exit(0);
+    let completed_mode = state.window_guard.lock().confirm_quit(window.label());
+    if let Some(mode) = completed_mode {
+        finalize_exit(&app, &state, mode);
     }
     Ok(success())
 }
@@ -455,7 +610,9 @@ fn build_force_reload_url(current: &url::Url, nonce: &str) -> Option<url::Url> {
 pub fn app_reload_confirmed(
     force: Option<bool>,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    state.agent_runtime.cancel_window_runs(window.label());
     if force.unwrap_or(false) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -486,12 +643,7 @@ pub fn app_theme_set(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    let theme = match preference.as_str() {
-        "system" => None,
-        "light" => Some(Theme::Light),
-        "dark" => Some(Theme::Dark),
-        _ => return Err(AppError::invalid("Theme must be system, light, or dark")),
-    };
+    let theme = parse_theme_preference(&preference)?;
     window
         .set_theme(theme)
         .map_err(|error| AppError::internal(error.to_string()))?;
@@ -675,6 +827,7 @@ pub async fn app_update_check(app: tauri::AppHandle) -> AppResult<UpdateInfo> {
 pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
     let update = app.updater()?.check().await?.ok_or_else(|| {
         AppError::new(
@@ -753,8 +906,7 @@ pub async fn app_update_install(
             },
         );
     }
-    app.request_restart();
-    Ok(success())
+    request_quit_with_mode(&app, &state, ExitMode::Restart)
 }
 
 #[tauri::command]
@@ -1047,6 +1199,7 @@ mod tests {
         let outcome = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
             |label| {
                 if label == "doc-1" {
                     Err("webview destroyed".to_owned())
@@ -1057,9 +1210,32 @@ mod tests {
         )
         .expect("partial emit failure should still arm quit for delivered windows");
         assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
-        assert!(
+        assert_eq!(
             guard.lock().confirm_quit("main"),
+            Some(ExitMode::Exit),
             "releasing failed doc-1 label allows main confirmation to finish quit"
+        );
+
+        // Restart mode propagates through dispatch and partial failure.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should preserve Restart mode");
+        assert!(matches!(outcome, QuitDispatchOutcome::Armed(_)));
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Restart),
+            "remaining window confirmation completes in Restart mode"
         );
 
         // Total failure: every emit fails -> guard is disarmed and an error is returned.
@@ -1067,6 +1243,7 @@ mod tests {
         let error = dispatch_quit_requests(
             &guard,
             vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
             |label| Err(format!("failed for {label}")),
         )
         .expect_err("all emit failures must return an error");
@@ -1079,6 +1256,37 @@ mod tests {
             guard.lock().arm_quit(["main"]).is_some(),
             "quit guard must be disarmed after total emit failure"
         );
+    }
+
+    #[test]
+    fn new_window_is_blocked_while_quit_is_armed_or_approved_and_allowed_after_cancel() {
+        let guard = Mutex::new(WindowGuard::default());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        let generation = guard
+            .lock()
+            .arm_quit(["main"])
+            .expect("single window arms quit");
+        let error = ensure_new_window_allowed(&guard)
+            .expect_err("new window must be rejected while quit is armed");
+        assert_eq!(error.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            error.message.contains("quitting"),
+            "unexpected error message: {}",
+            error.message
+        );
+
+        // Receipt ack disarms the dead-renderer timer but keeps the quit armed,
+        // so new window requests remain blocked until cancel or exit.
+        assert!(guard.lock().ack_quit("main"));
+        assert!(!guard.lock().quit_completely_unanswered(generation));
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        guard.lock().cancel_quit();
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        guard.lock().approve_exit();
+        assert!(ensure_new_window_allowed(&guard).is_err());
     }
 
     #[test]
@@ -1112,6 +1320,154 @@ mod tests {
             Some("document-1")
         );
         assert_eq!(select_target_window_label(&[]), None);
+    }
+
+    #[test]
+    fn window_new_rejects_readonly_attachment_grant_and_allows_editable_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = crate::files::access::AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let error = derive_window_startup_grant(
+            &access,
+            "main",
+            "document-attachment",
+            &attachment.path,
+            Some(&attachment.grant_id),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::error::codes::ACCESS_DENIED);
+
+        let home = access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        let child = access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        let allowed_grants = [
+            access
+                .grant_existing("main", &file, true, GrantSource::Dialog)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap(),
+            access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap(),
+            child,
+            access
+                .grant_existing("main", &file, true, GrantSource::Session)
+                .unwrap(),
+        ];
+        for (idx, grant) in allowed_grants.iter().enumerate() {
+            let target_owner = format!("document-allowed-{idx}");
+            let derived = derive_window_startup_grant(
+                &access,
+                "main",
+                &target_owner,
+                &grant.path,
+                Some(&grant.grant_id),
+            )
+            .expect("legitimate document grant should be allowed in app_window_new");
+            let (_, _, derived_source) = access
+                .resolve_with_source(
+                    &target_owner,
+                    &derived.path,
+                    &derived.grant_id,
+                    false,
+                    Some(false),
+                )
+                .unwrap();
+            assert_eq!(derived_source, GrantSource::Startup);
+        }
+    }
+
+    #[test]
+    fn secondary_window_defaults_match_tauri_conf_and_theme_preference() {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&conf_path).expect("read tauri.conf.json"),
+        )
+        .expect("parse tauri.conf.json");
+        let main_window = &conf["app"]["windows"][0];
+
+        let light = SecondaryWindowConfig::from_theme_preference("light");
+        assert_eq!(light.title, main_window["title"].as_str().expect("title"));
+        assert_eq!(
+            light.inner_width,
+            main_window["width"].as_f64().expect("width")
+        );
+        assert_eq!(
+            light.inner_height,
+            main_window["height"].as_f64().expect("height")
+        );
+        assert_eq!(
+            light.min_inner_width,
+            main_window["minWidth"].as_f64().expect("minWidth")
+        );
+        assert_eq!(
+            light.min_inner_height,
+            main_window["minHeight"].as_f64().expect("minHeight")
+        );
+        assert_eq!(
+            light.resizable,
+            main_window["resizable"].as_bool().expect("resizable")
+        );
+        assert_eq!(
+            light.fullscreen,
+            main_window["fullscreen"].as_bool().expect("fullscreen")
+        );
+        assert_eq!(
+            light.zoom_hotkeys_enabled,
+            main_window["zoomHotkeysEnabled"]
+                .as_bool()
+                .expect("zoomHotkeysEnabled")
+        );
+        assert_eq!(
+            main_window["backgroundColor"]
+                .as_str()
+                .expect("backgroundColor"),
+            "#ffffff"
+        );
+        assert_eq!(light.background_color, LIGHT_WINDOW_BACKGROUND);
+        assert_eq!(light.theme, Some(Theme::Light));
+
+        let system = SecondaryWindowConfig::from_theme_preference("system");
+        assert_eq!(system.theme, None);
+        assert_eq!(system.background_color, LIGHT_WINDOW_BACKGROUND);
+        assert!(!system.zoom_hotkeys_enabled);
+
+        let dark = SecondaryWindowConfig::from_theme_preference("dark");
+        assert_eq!(dark.theme, Some(Theme::Dark));
+        assert_eq!(dark.background_color, DARK_WINDOW_BACKGROUND);
+        assert!(!dark.zoom_hotkeys_enabled);
+
+        // Unknown preferences gracefully fall back to system/light defaults.
+        let unknown = SecondaryWindowConfig::from_theme_preference("unexpected");
+        assert_eq!(unknown.theme, None);
+        assert_eq!(unknown.background_color, LIGHT_WINDOW_BACKGROUND);
+    }
+
+    #[test]
+    fn window_event_payloads_serialize_with_camel_case_fields() {
+        let scale_json =
+            serde_json::to_value(WindowScaleFactorChangedPayload { scale_factor: 1.5 })
+                .expect("serialize scale factor payload");
+        assert_eq!(scale_json, serde_json::json!({ "scaleFactor": 1.5 }));
+
+        let occluded_true = serde_json::to_value(WindowOccludedPayload { occluded: true })
+            .expect("serialize occluded payload");
+        assert_eq!(occluded_true, serde_json::json!({ "occluded": true }));
+
+        let occluded_false = serde_json::to_value(WindowOccludedPayload { occluded: false })
+            .expect("serialize visible payload");
+        assert_eq!(occluded_false, serde_json::json!({ "occluded": false }));
     }
 
     #[test]

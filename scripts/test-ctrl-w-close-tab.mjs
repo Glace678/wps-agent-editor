@@ -59,6 +59,11 @@ test('embedded TextEditor Ctrl+W closes shell tab when provided', () => {
   assert.match(shell, /onShellCloseTab=\{closeActiveTab\}/)
 })
 
+test('embedded TextEditor NotepadCommandBar File > Close tab routes to onShellCloseTab', () => {
+  assert.match(text, /onClose=\{onShellCloseTab \?\? closeDocument\}/)
+  assert.doesNotMatch(text, /<NotepadCommandBar[\s\S]*?onClose=\{closeDocument\}/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)

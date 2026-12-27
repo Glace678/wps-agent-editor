@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::*;
 
 const CANCELLATION_CHECK_INTERVAL: usize = 256;
+const MAX_WAE_PAYLOAD_BYTES: usize = 64 * 1024;
 const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
 const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
 const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
@@ -21,7 +22,11 @@ async fn render_attachment_at_path(
     path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
     maximum_chars: usize,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
     if !matches!(
         attachment.source.as_str(),
         "browse" | "recent" | "tab" | "picker"
@@ -59,7 +64,7 @@ async fn render_attachment_at_path(
                 &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -68,35 +73,44 @@ async fn render_attachment_at_path(
         ));
     }
     if extension == "pdf" {
-        let path = path.to_path_buf();
-        let task = tokio::task::spawn_blocking(move || {
-            pdf_extract::extract_text(path).map_err(|error| {
-                AppError::new(
-                    crate::error::codes::INVALID_ATTACHMENT,
-                    format!("Cannot extract PDF attachment text: {error}"),
-                )
-            })
+        let (extracted, truncated) =
+            pdf_worker::extract_pdf_text_via_worker(path, cancellation).await?;
+        return Ok(if truncated {
+            format_attachment_body(
+                &escaped_name,
+                metadata.len(),
+                &extracted,
+                true,
+                maximum_chars,
+            )
+        } else {
+            format_extracted_attachment(&escaped_name, metadata.len(), &extracted, maximum_chars)
         });
-        let extracted = await_attachment_extraction(task, None).await?;
-        return Ok(format_extracted_attachment(
-            &escaped_name,
-            metadata.len(),
-            &extracted,
-            maximum_chars,
-        ));
     }
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {
             "doc" | "odt" => (
-                crate::documents::converter::prepare_word(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_word(path) => result?,
+                },
                 "docx",
             ),
             "ppt" | "odp" => (
-                crate::documents::converter::prepare_presentation(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_presentation(path) => result?,
+                },
                 "pptx",
             ),
             "xls" => (
-                crate::documents::converter::prepare_spreadsheet(path).await?,
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+                    result = crate::documents::converter::prepare_spreadsheet(path) => result?,
+                },
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
@@ -111,7 +125,7 @@ async fn render_attachment_at_path(
                 &cancel_for_task,
             )
         });
-        let extracted = await_attachment_extraction(task, Some(cancel)).await?;
+        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
         return Ok(format_extracted_attachment(
             &escaped_name,
             metadata.len(),
@@ -127,10 +141,20 @@ async fn render_attachment_at_path(
     }
 
     let limit = MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars).max(1);
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = tokio::fs::File::open(path) => result?,
+    };
     let mut reader = BufReader::new(file).take((limit.saturating_mul(4) + 1) as u64);
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await?;
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = reader.read_to_end(&mut bytes) => {
+            result?;
+        }
+    }
     if !looks_like_text(&bytes) {
         return Ok(format!(
             "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">The selected file is not recognized as text.</attachment>",
@@ -151,28 +175,263 @@ async fn render_attachment_at_path(
 pub(super) async fn await_attachment_extraction(
     task: tokio::task::JoinHandle<AppResult<String>>,
     cancel: Option<Arc<AtomicBool>>,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
-    await_attachment_extraction_with_timeout(task, cancel, MAX_ATTACHMENT_EXTRACTION_TIME).await
+    await_attachment_extraction_with_timeout(
+        task,
+        cancel,
+        MAX_ATTACHMENT_EXTRACTION_TIME,
+        cancellation,
+    )
+    .await
+}
+
+pub(super) fn extract_pdf_attachment_text(
+    path: &std::path::Path,
+    maximum_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    check_extraction_cancelled(cancel)?;
+    let body_text = pdf_extract::extract_text(path).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot extract PDF attachment text: {error}"),
+        )
+    })?;
+    check_extraction_cancelled(cancel)?;
+
+    let limit = maximum_chars.saturating_add(1);
+    if body_text.chars().count() >= limit {
+        return Ok(truncate_chars(&body_text, limit));
+    }
+
+    let Ok(mut doc) = lopdf::Document::load(path) else {
+        return Ok(body_text);
+    };
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Ok(body_text);
+    }
+
+    let trimmed_body = body_text.trim_end();
+    let body_has_text = !trimmed_body.trim().is_empty();
+    let sep_chars = if body_has_text { 2 } else { 0 };
+    let used_chars = if body_has_text {
+        trimmed_body.chars().count()
+    } else {
+        0
+    };
+    let remaining_budget = limit.saturating_sub(used_chars.saturating_add(sep_chars));
+    if remaining_budget == 0 {
+        return Ok(truncate_chars(&body_text, limit));
+    }
+
+    let annotations_text = extract_pdf_freetext_annotations(&doc, remaining_budget, cancel)?;
+    if annotations_text.is_empty() {
+        return Ok(body_text);
+    }
+
+    let combined = if body_has_text {
+        format!("{trimmed_body}\n\n{annotations_text}")
+    } else {
+        annotations_text
+    };
+    Ok(truncate_chars(&combined, limit))
+}
+
+fn extract_pdf_freetext_annotations(
+    doc: &lopdf::Document,
+    max_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<String> {
+    if max_chars == 0 {
+        return Ok(String::new());
+    }
+    let mut sections = Vec::new();
+    let mut total_chars = 0usize;
+
+    for (page_num, page_id) in doc.get_pages() {
+        check_extraction_cancelled(cancel)?;
+        let Ok(page_dict) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Ok(annots_obj) = page_dict.get_deref(b"Annots", doc) else {
+            continue;
+        };
+        let Ok(annots_array) = annots_obj.as_array() else {
+            continue;
+        };
+
+        let mut body_edits = Vec::new();
+        let mut free_notes = Vec::new();
+
+        for (annot_idx, annot_item) in annots_array.iter().enumerate() {
+            if annot_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+                check_extraction_cancelled(cancel)?;
+            }
+            let annot_dict = match annot_item {
+                lopdf::Object::Reference(id) => match doc.get_dictionary(*id) {
+                    Ok(dict) => dict,
+                    Err(_) => continue,
+                },
+                lopdf::Object::Dictionary(dict) => dict,
+                _ => continue,
+            };
+            let is_freetext = annot_dict
+                .get_deref(b"Subtype", doc)
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"FreeText");
+            if !is_freetext {
+                continue;
+            }
+            let Some(raw_contents) = annot_dict
+                .get_deref(b"Contents", doc)
+                .ok()
+                .and_then(decode_pdf_text_string)
+            else {
+                continue;
+            };
+            let normalized = raw_contents.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = normalized.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_wae_body_edit(annot_dict, doc) {
+                body_edits.push(trimmed.to_owned());
+            } else {
+                free_notes.push(trimmed.to_owned());
+            }
+        }
+
+        if !body_edits.is_empty() {
+            let section = format!(
+                "[Edited Body Text on Page {page_num}]\n{}",
+                body_edits.join("\n")
+            );
+            let sep = if sections.is_empty() { 0 } else { 2 };
+            total_chars = total_chars
+                .saturating_add(sep)
+                .saturating_add(section.chars().count());
+            sections.push(section);
+            if total_chars >= max_chars {
+                break;
+            }
+        }
+        if !free_notes.is_empty() {
+            let formatted_notes = free_notes
+                .iter()
+                .map(|note| format!("- {note}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let section = format!("[Annotations on Page {page_num}]\n{formatted_notes}");
+            let sep = if sections.is_empty() { 0 } else { 2 };
+            total_chars = total_chars
+                .saturating_add(sep)
+                .saturating_add(section.chars().count());
+            sections.push(section);
+            if total_chars >= max_chars {
+                break;
+            }
+        }
+    }
+
+    Ok(truncate_chars(&sections.join("\n\n"), max_chars))
+}
+
+fn is_wae_body_edit(annot_dict: &lopdf::Dictionary, doc: &lopdf::Document) -> bool {
+    let Ok(wae_dict) = annot_dict
+        .get_deref(b"WAE", doc)
+        .and_then(lopdf::Object::as_dict)
+    else {
+        return false;
+    };
+    let valid_version = match wae_dict.get_deref(b"Version", doc) {
+        Ok(lopdf::Object::Integer(1)) => true,
+        Ok(lopdf::Object::Real(value)) => (*value - 1.0).abs() < f32::EPSILON,
+        _ => false,
+    };
+    if !valid_version {
+        return false;
+    }
+    let is_text_kind = match wae_dict.get_deref(b"Kind", doc) {
+        Ok(lopdf::Object::Name(name)) => name == b"Text",
+        Ok(obj) => decode_pdf_text_string(obj).is_some_and(|kind| kind == "Text"),
+        Err(_) => false,
+    };
+    if !is_text_kind {
+        return false;
+    }
+    let Some(payload_str) = wae_dict
+        .get_deref(b"Payload", doc)
+        .ok()
+        .and_then(decode_pdf_text_string)
+    else {
+        return false;
+    };
+    if payload_str.len() > MAX_WAE_PAYLOAD_BYTES {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&payload_str) else {
+        return false;
+    };
+    payload
+        .as_object()
+        .and_then(|obj| obj.get("baseline"))
+        .and_then(Value::as_f64)
+        .is_some_and(|baseline| baseline.is_finite() && baseline >= 0.0)
+}
+
+fn decode_pdf_text_string(obj: &lopdf::Object) -> Option<String> {
+    let bytes = obj.as_str().ok()?;
+    if let Some(utf16_bytes) = bytes.strip_prefix(b"\xFE\xFF") {
+        let units: Vec<u16> = utf16_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if let Some(utf8_bytes) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        return Some(String::from_utf8_lossy(utf8_bytes).into_owned());
+    }
+    if bytes.is_ascii() {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return Some(utf8.to_owned());
+    }
+    lopdf::decode_text_string(obj)
+        .ok()
+        .or_else(|| Some(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 async fn await_attachment_extraction_with_timeout(
     mut task: tokio::task::JoinHandle<AppResult<String>>,
     cancel: Option<Arc<AtomicBool>>,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> AppResult<String> {
-    match tokio::time::timeout(timeout, &mut task).await {
-        Ok(result) => result.map_err(|error| {
-            AppError::internal(format!("Attachment extraction task failed: {error}"))
-        })?,
-        Err(_) => {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
             if let Some(cancel) = cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
             task.abort();
-            Err(AppError::new(
-                crate::error::codes::ATTACHMENT_TIMEOUT,
-                "Attachment text extraction exceeded 20 seconds",
-            ))
+            Err(provider::cancelled_error())
+        }
+        timed = tokio::time::timeout(timeout, &mut task) => match timed {
+            Ok(result) => result.map_err(|error| {
+                AppError::internal(format!("Attachment extraction task failed: {error}"))
+            })?,
+            Err(_) => {
+                if let Some(cancel) = cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                task.abort();
+                Err(AppError::new(
+                    crate::error::codes::ATTACHMENT_TIMEOUT,
+                    "Attachment text extraction exceeded 20 seconds",
+                ))
+            }
         }
     }
 }
@@ -1368,34 +1627,32 @@ pub(super) fn looks_like_text(bytes: &[u8]) -> bool {
 
 pub(super) fn attachment_signature(
     owner: &str,
-    message: &ChatMessage,
+    attachments: &[super::super::models::AgentAttachment],
+    resolved_paths: &[PathBuf],
+    display_names: &[String],
     maximum_chars: usize,
     file_fingerprints: &[(u64, u128)],
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(owner.as_bytes());
-    digest.update([0]);
-    digest.update(message.role.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(message.content.as_bytes());
     // The render budget affects which attachments are included and how much of
     // each is extracted, so it is part of the cache key: a small-budget render
     // must not be served to a later larger-budget request.
     digest.update([0]);
     digest.update(maximum_chars.to_le_bytes());
-    for (index, attachment) in message
-        .attachments
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .enumerate()
-    {
+    for (index, attachment) in attachments.iter().enumerate() {
         digest.update([0]);
-        digest.update(attachment.path.as_bytes());
+        if let Some(resolved_path) = resolved_paths.get(index) {
+            digest.update(resolved_path.as_os_str().as_encoded_bytes());
+        } else {
+            digest.update(attachment.path.as_bytes());
+        }
         digest.update([0]);
-        digest.update(attachment.grant_id.as_bytes());
-        digest.update([0]);
-        digest.update(attachment.name.as_bytes());
+        if let Some(display_name) = display_names.get(index) {
+            digest.update(display_name.as_bytes());
+        } else {
+            digest.update(attachment.name.as_bytes());
+        }
         digest.update([0]);
         digest.update(attachment.source.as_str().as_bytes());
         if let Some((len, modified_nanos)) = file_fingerprints.get(index) {
@@ -1405,6 +1662,38 @@ pub(super) fn attachment_signature(
         }
     }
     hex::encode(digest.finalize())
+}
+
+struct AttachmentInFlightGuard<'a> {
+    runtime: &'a AgentRuntime,
+    key: AttachmentInFlightKey,
+    tx: AttachmentInFlightSender,
+    completed: bool,
+}
+
+impl AttachmentInFlightGuard<'_> {
+    fn remove_entry(&self) {
+        let mut in_flight = self.runtime.attachment_in_flight.lock();
+        if let Some(existing) = in_flight.get(&self.key) {
+            if Arc::ptr_eq(existing, &self.tx) {
+                in_flight.remove(&self.key);
+            }
+        }
+    }
+
+    fn complete(mut self, result: AppResult<String>) {
+        self.completed = true;
+        self.remove_entry();
+        let _ = self.tx.send(Some(result));
+    }
+}
+
+impl Drop for AttachmentInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.remove_entry();
+        }
+    }
 }
 
 pub(super) fn escape_xml(value: &str) -> String {
@@ -1417,18 +1706,28 @@ pub(super) fn escape_xml(value: &str) -> String {
 }
 
 impl AgentRuntime {
-    pub(super) async fn attachment_context(
+    pub(crate) async fn attachment_context(
         &self,
         owner: &str,
         conversation_id: &str,
         message: &ChatMessage,
         files: &FileServices,
         maximum_chars: usize,
+        cancellation: &CancellationToken,
     ) -> AppResult<String> {
-        self.attachment_context_inner(owner, conversation_id, message, files, maximum_chars, || {})
-            .await
+        self.attachment_context_inner(
+            owner,
+            conversation_id,
+            message,
+            files,
+            maximum_chars,
+            cancellation,
+            || {},
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attachment_context_inner<F: FnMut()>(
         &self,
         owner: &str,
@@ -1436,6 +1735,7 @@ impl AgentRuntime {
         message: &ChatMessage,
         files: &FileServices,
         maximum_chars: usize,
+        cancellation: &CancellationToken,
         mut before_read_hook: F,
     ) -> AppResult<String> {
         let attachments = message.attachments.as_deref().unwrap_or(&[]);
@@ -1456,6 +1756,9 @@ impl AgentRuntime {
         let mut display_names = Vec::with_capacity(attachments.len());
         let mut file_fingerprints = Vec::with_capacity(attachments.len());
         for attachment in attachments {
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
+            }
             let path = files.access.resolve(
                 owner,
                 &attachment.path,
@@ -1477,169 +1780,281 @@ impl AgentRuntime {
 
         // The effective render budget and file size/mtime are part of the cache
         // key so a small-budget or pre-edit render cannot be served later.
-        let signature = attachment_signature(owner, message, maximum_chars, &file_fingerprints);
-        {
-            let mut cache = self.attachment_cache.lock();
-            if let Some(session) = cache.get_mut(conversation_id) {
-                session.touched_at = unix_millis();
-                if let Some(entry) = session.messages.get_mut(&signature) {
-                    entry.used_at = unix_millis();
-                    return Ok(entry.text.clone());
-                }
-            }
-        }
+        let signature = attachment_signature(
+            owner,
+            attachments,
+            &resolved_paths,
+            &display_names,
+            maximum_chars,
+            &file_fingerprints,
+        );
+        let in_flight_key = (conversation_id.to_owned(), signature.clone());
 
-        before_read_hook();
-
-        let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
-        let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
-        let mut rendered = Vec::new();
-        let mut used = header_chars;
-        let mut omitted_start: Option<usize> = None;
-
-        for (index, (attachment, path)) in attachments.iter().zip(&resolved_paths).enumerate() {
-            let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
-            let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
-            let trailing_names = &display_names[index + 1..];
-            let omission_reserve = if trailing_names.is_empty() {
-                0
-            } else {
-                let ideal_note = format_omitted_attachments_note(trailing_names, usize::MAX);
-                let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
-                if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
-                    ideal_reserve
-                } else {
-                    let min_compact_note = format!(
-                        "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
-                        trailing_names.len(),
-                        trailing_names.len()
-                    );
-                    let min_reserve = sep_chars.saturating_add(min_compact_note.chars().count());
-                    if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
-                        available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
-                    } else {
-                        ideal_reserve
-                    }
-                }
-            };
-            let render_budget = available.saturating_sub(omission_reserve);
-            if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
-                omitted_start = Some(index);
-                break;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
             }
-            let value = render_attachment_at_path(path, attachment, render_budget).await?;
-            let value_chars = value.chars().count();
-            if value_chars > render_budget {
-                omitted_start = Some(index);
-                break;
-            }
-            used = used
-                .saturating_add(sep_for_this)
-                .saturating_add(value_chars);
-            rendered.push(value);
-        }
-
-        let context = match omitted_start {
-            None => {
-                if rendered.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "{ATTACHMENT_CONTEXT_HEADER}{}",
-                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
-                    )
-                }
-            }
-            Some(start) => {
-                let omitted_names = &display_names[start..];
-                if rendered.is_empty() {
-                    let budget_with_header = maximum_chars.saturating_sub(header_chars);
-                    let note_with_header =
-                        format_omitted_attachments_note(omitted_names, budget_with_header);
-                    if !note_with_header.is_empty() {
-                        format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
-                    } else {
-                        format_omitted_attachments_note(omitted_names, maximum_chars)
-                    }
-                } else {
-                    let remaining_for_note =
-                        maximum_chars.saturating_sub(used.saturating_add(sep_chars));
-                    let note = format_omitted_attachments_note(omitted_names, remaining_for_note);
-                    if !note.is_empty() {
-                        rendered.push(note);
-                    }
-                    format!(
-                        "{ATTACHMENT_CONTEXT_HEADER}{}",
-                        rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
-                    )
-                }
-            }
-        };
-        debug_assert!(context.chars().count() <= maximum_chars);
-
-        // Re-verify every file's (len, modified_nanos) fingerprint after reading.
-        // If any file changed mid-read, skip cache insertion so the next turn
-        // reads fresh content instead of serving a TOCTOU-mismatched entry.
-        let mut fingerprints_stable = true;
-        for (path, expected_fingerprint) in resolved_paths.iter().zip(&file_fingerprints) {
-            match file_fingerprint(path).await {
-                Ok(post_fingerprint) if post_fingerprint == *expected_fingerprint => {}
-                _ => {
-                    fingerprints_stable = false;
-                    break;
-                }
-            }
-        }
-
-        // Cache only while this single conversation stays within its per-session
-        // entry count and byte budgets, and only when fingerprints stayed stable.
-        let entry_bytes = signature.len() + context.len();
-        if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
-            let mut cache = self.attachment_cache.lock();
-            if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS && !cache.contains_key(conversation_id)
             {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, session)| session.touched_at)
-                    .map(|(id, _)| id.clone())
-                {
-                    cache.remove(&oldest);
+                let mut cache = self.attachment_cache.lock();
+                if let Some(session) = cache.get_mut(conversation_id) {
+                    session.touched_at = unix_millis();
+                    if session.owner.is_empty() {
+                        session.owner = owner.to_owned();
+                    }
+                    if let Some(entry) = session.messages.get_mut(&signature) {
+                        entry.used_at = unix_millis();
+                        return Ok(entry.text.clone());
+                    }
                 }
             }
-            let session = cache.entry(conversation_id.to_owned()).or_default();
-            session.touched_at = unix_millis();
-            if let Some(previous) = session.messages.remove(&signature) {
-                session.session_bytes = session
-                    .session_bytes
-                    .saturating_sub(previous.text.len() + signature.len());
-            }
-            session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
-            session.messages.insert(
-                signature.clone(),
-                CachedAttachment {
-                    text: context.clone(),
-                    used_at: unix_millis(),
-                },
-            );
-            while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
-                || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+
+            // Acquire singleflight slot or join an active leader. Lock ordering
+            // is strictly `attachment_in_flight` -> `attachment_cache`, and no
+            // mutex is ever held across an `.await`.
+            let mut follower_rx = None;
+            let mut leader_guard = None;
             {
-                let Some(oldest_key) = session
-                    .messages
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.used_at)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
+                let mut in_flight = self.attachment_in_flight.lock();
+                if let Some(existing_tx) = in_flight.get(&in_flight_key) {
+                    follower_rx = Some(existing_tx.subscribe());
+                } else {
+                    let mut cache = self.attachment_cache.lock();
+                    if let Some(session) = cache.get_mut(conversation_id) {
+                        session.touched_at = unix_millis();
+                        if session.owner.is_empty() {
+                            session.owner = owner.to_owned();
+                        }
+                        if let Some(entry) = session.messages.get_mut(&signature) {
+                            entry.used_at = unix_millis();
+                            return Ok(entry.text.clone());
+                        }
+                    }
+                    drop(cache);
+
+                    let (tx, _rx) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    in_flight.insert(in_flight_key.clone(), Arc::clone(&tx));
+                    leader_guard = Some(AttachmentInFlightGuard {
+                        runtime: self,
+                        key: in_flight_key.clone(),
+                        tx,
+                        completed: false,
+                    });
+                }
+            }
+
+            if let Some(mut rx) = follower_rx {
+                let waited = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        return Err(provider::cancelled_error());
+                    }
+                    waited = rx.wait_for(|value| value.is_some()) => match waited {
+                        Ok(value) => value.as_ref().cloned(),
+                        Err(_) => None,
+                    },
                 };
-                if let Some(removed) = session.messages.remove(&oldest_key) {
-                    session.session_bytes = session
-                        .session_bytes
-                        .saturating_sub(removed.text.len() + oldest_key.len());
+                if let Some(result) = waited {
+                    return result;
+                }
+                if let Some(result) = rx.borrow().as_ref().cloned() {
+                    return result;
+                }
+                // Leader was cancelled/dropped before publishing a result; retry.
+                continue;
+            }
+
+            let guard = leader_guard.expect("leader guard set when not a follower");
+            before_read_hook();
+
+            let extraction: AppResult<(String, bool)> = async {
+                let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
+                let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
+                let mut rendered = Vec::new();
+                let mut used = header_chars;
+                let mut omitted_start: Option<usize> = None;
+
+                for (index, (attachment, path)) in
+                    attachments.iter().zip(&resolved_paths).enumerate()
+                {
+                    if cancellation.is_cancelled() {
+                        return Err(provider::cancelled_error());
+                    }
+                    let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
+                    let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
+                    let trailing_names = &display_names[index + 1..];
+                    let omission_reserve = if trailing_names.is_empty() {
+                        0
+                    } else {
+                        let ideal_note =
+                            format_omitted_attachments_note(trailing_names, usize::MAX);
+                        let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
+                        if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+                            ideal_reserve
+                        } else {
+                            let min_compact_note = format!(
+                                "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
+                                trailing_names.len(),
+                                trailing_names.len()
+                            );
+                            let min_reserve =
+                                sep_chars.saturating_add(min_compact_note.chars().count());
+                            if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS
+                            {
+                                available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
+                            } else {
+                                ideal_reserve
+                            }
+                        }
+                    };
+                    let render_budget = available.saturating_sub(omission_reserve);
+                    if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
+                        omitted_start = Some(index);
+                        break;
+                    }
+                    let value =
+                        render_attachment_at_path(path, attachment, render_budget, cancellation)
+                            .await?;
+                    let value_chars = value.chars().count();
+                    if value_chars > render_budget {
+                        omitted_start = Some(index);
+                        break;
+                    }
+                    used = used
+                        .saturating_add(sep_for_this)
+                        .saturating_add(value_chars);
+                    rendered.push(value);
+                }
+
+                let context = match omitted_start {
+                    None => {
+                        if rendered.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "{ATTACHMENT_CONTEXT_HEADER}{}",
+                                rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                            )
+                        }
+                    }
+                    Some(start) => {
+                        let omitted_names = &display_names[start..];
+                        if rendered.is_empty() {
+                            let budget_with_header = maximum_chars.saturating_sub(header_chars);
+                            let note_with_header =
+                                format_omitted_attachments_note(omitted_names, budget_with_header);
+                            if !note_with_header.is_empty() {
+                                format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
+                            } else {
+                                format_omitted_attachments_note(omitted_names, maximum_chars)
+                            }
+                        } else {
+                            let remaining_for_note =
+                                maximum_chars.saturating_sub(used.saturating_add(sep_chars));
+                            let note =
+                                format_omitted_attachments_note(omitted_names, remaining_for_note);
+                            if !note.is_empty() {
+                                rendered.push(note);
+                            }
+                            format!(
+                                "{ATTACHMENT_CONTEXT_HEADER}{}",
+                                rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                            )
+                        }
+                    }
+                };
+                debug_assert!(context.chars().count() <= maximum_chars);
+
+                if cancellation.is_cancelled() {
+                    return Err(provider::cancelled_error());
+                }
+
+                // Re-verify every file's (len, modified_nanos) fingerprint after reading.
+                // If any file changed mid-read, skip cache insertion so the next turn
+                // reads fresh content instead of serving a TOCTOU-mismatched entry.
+                let mut fingerprints_stable = true;
+                for (path, expected_fingerprint) in resolved_paths.iter().zip(&file_fingerprints) {
+                    match file_fingerprint(path).await {
+                        Ok(post_fingerprint) if post_fingerprint == *expected_fingerprint => {}
+                        _ => {
+                            fingerprints_stable = false;
+                            break;
+                        }
+                    }
+                }
+
+                Ok((context, fingerprints_stable))
+            }
+            .await;
+
+            match extraction {
+                Ok((context, fingerprints_stable)) => {
+                    // Cache only while this single conversation stays within its per-session
+                    // entry count and byte budgets, and only when fingerprints stayed stable.
+                    let entry_bytes = signature.len() + context.len();
+                    if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+                        let mut cache = self.attachment_cache.lock();
+                        if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
+                            && !cache.contains_key(conversation_id)
+                        {
+                            if let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, session)| session.touched_at)
+                                .map(|(id, _)| id.clone())
+                            {
+                                cache.remove(&oldest);
+                            }
+                        }
+                        let session = cache.entry(conversation_id.to_owned()).or_default();
+                        session.owner = owner.to_owned();
+                        session.touched_at = unix_millis();
+                        if let Some(previous) = session.messages.remove(&signature) {
+                            session.session_bytes = session
+                                .session_bytes
+                                .saturating_sub(previous.text.len() + signature.len());
+                        }
+                        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
+                        session.messages.insert(
+                            signature.clone(),
+                            CachedAttachment {
+                                text: context.clone(),
+                                used_at: unix_millis(),
+                            },
+                        );
+                        while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
+                            || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+                        {
+                            let Some(oldest_key) = session
+                                .messages
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.used_at)
+                                .map(|(key, _)| key.clone())
+                            else {
+                                break;
+                            };
+                            if let Some(removed) = session.messages.remove(&oldest_key) {
+                                session.session_bytes = session
+                                    .session_bytes
+                                    .saturating_sub(removed.text.len() + oldest_key.len());
+                            }
+                        }
+                    }
+                    guard.complete(Ok(context.clone()));
+                    return Ok(context);
+                }
+                Err(error) => {
+                    if error.code == codes::CANCELLED {
+                        // Drop the guard without publishing `Err(CANCELLED)` so
+                        // uncancelled followers wake on channel close and retry
+                        // as the new leader instead of failing spuriously.
+                        drop(guard);
+                    } else {
+                        guard.complete(Err(error.clone()));
+                    }
+                    return Err(error);
                 }
             }
         }
-        Ok(context)
     }
 }
 
@@ -1825,10 +2240,12 @@ mod tests {
             Ok("completed".to_owned())
         });
 
+        let cancellation = CancellationToken::new();
         let error = await_attachment_extraction_with_timeout(
             task,
             Some(Arc::clone(&cancel)),
             Duration::from_millis(25),
+            &cancellation,
         )
         .await
         .unwrap_err();
@@ -1930,9 +2347,17 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         let maximum_chars = 320;
         let context = runtime
-            .attachment_context(owner, "conv-omitted", &message, &files, maximum_chars)
+            .attachment_context(
+                owner,
+                "conv-omitted",
+                &message,
+                &files,
+                maximum_chars,
+                &cancellation,
+            )
             .await
             .unwrap();
 
@@ -1978,9 +2403,17 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         for maximum_chars in [120, 80, 50, 35, 22, 10] {
             let context = runtime
-                .attachment_context(owner, "conv-small", &message, &files, maximum_chars)
+                .attachment_context(
+                    owner,
+                    "conv-small",
+                    &message,
+                    &files,
+                    maximum_chars,
+                    &cancellation,
+                )
                 .await
                 .unwrap();
             assert!(
@@ -2018,11 +2451,21 @@ mod tests {
         };
 
         let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
         let path_for_hook = file_path.clone();
         let _first = runtime
-            .attachment_context_inner(owner, "conv-toctou", &message, &files, 4096, move || {
-                std::fs::write(&path_for_hook, "updated content with different length").unwrap();
-            })
+            .attachment_context_inner(
+                owner,
+                "conv-toctou",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    std::fs::write(&path_for_hook, "updated content with different length")
+                        .unwrap();
+                },
+            )
             .await
             .unwrap();
 
@@ -2035,7 +2478,7 @@ mod tests {
         }
 
         let second = runtime
-            .attachment_context(owner, "conv-toctou", &message, &files, 4096)
+            .attachment_context(owner, "conv-toctou", &message, &files, 4096, &cancellation)
             .await
             .unwrap();
         assert!(
@@ -2052,5 +2495,894 @@ mod tests {
                 "stable read should populate attachment cache"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn attachment_context_returns_cancelled_when_token_is_pre_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, first) = test_attachment(&files, owner, temp.path(), "a.txt", "alpha");
+        let (_, second) = test_attachment(&files, owner, temp.path(), "b.txt", "beta");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize".to_owned(),
+            attachments: Some(vec![first, second]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let hook_called = Arc::new(AtomicBool::new(false));
+        let hook_called_for_closure = Arc::clone(&hook_called);
+
+        let error = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-pre-cancelled",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    hook_called_for_closure.store(true, Ordering::Relaxed);
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, crate::error::codes::CANCELLED);
+        assert!(
+            !hook_called.load(Ordering::Relaxed),
+            "pre-cancelled extraction must not reach file reading"
+        );
+        assert!(
+            runtime
+                .attachment_cache
+                .lock()
+                .get("conv-pre-cancelled")
+                .is_none(),
+            "pre-cancelled extraction must not populate attachment cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_attachment_extraction_propagates_cancellation_token() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
+        let steps_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let steps_for_task = Arc::clone(&steps_completed);
+        let total_steps = 80usize;
+
+        let task = tokio::task::spawn_blocking(move || {
+            for _ in 0..total_steps {
+                if cancel_for_task.load(Ordering::Relaxed) {
+                    return Err(AppError::new(
+                        crate::error::codes::ATTACHMENT_TIMEOUT,
+                        "cancelled",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                steps_for_task.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok("completed".to_owned())
+        });
+
+        let cancellation = CancellationToken::new();
+        let token_for_trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            token_for_trigger.cancel();
+        });
+
+        let error = await_attachment_extraction_with_timeout(
+            task,
+            Some(Arc::clone(&cancel)),
+            Duration::from_secs(5),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.code, crate::error::codes::CANCELLED);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "cancellation token must set cooperative AtomicBool flag"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let completed = steps_completed.load(Ordering::Relaxed);
+        assert!(
+            completed < total_steps,
+            "expected cooperative cancellation before all {total_steps} steps, ran {completed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_cache_hits_on_prompt_or_grant_refresh_and_misses_on_file_or_budget_change()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (file_path, first_attachment) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "report.txt",
+            "quarterly metrics",
+        );
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let parse_count = Arc::new(AtomicUsize::new(0));
+
+        let msg_turn_1 = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize this file".to_owned(),
+            attachments: Some(vec![first_attachment.clone()]),
+        };
+        let count_1 = Arc::clone(&parse_count);
+        let first_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_turn_1,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    count_1.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_count.load(Ordering::SeqCst), 1);
+        assert!(first_context.contains("quarterly metrics"));
+
+        // Different prompt text on the next turn must hit the cache.
+        let msg_turn_2 = ChatMessage {
+            role: ChatRole::User,
+            content: "now extract action items".to_owned(),
+            attachments: Some(vec![first_attachment.clone()]),
+        };
+        let count_2 = Arc::clone(&parse_count);
+        let second_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_turn_2,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    count_2.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_context, first_context);
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "changing message.content must reuse cached attachment"
+        );
+
+        // Revoking the old grant must reject access even though the file is cached.
+        files.access.revoke(owner, &first_attachment.grant_id);
+        let revoked_access = runtime
+            .attachment_context(
+                owner,
+                "conv-reuse",
+                &msg_turn_2,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await;
+        assert!(
+            revoked_access.is_err(),
+            "revoked grant must be rejected before cache lookup"
+        );
+
+        // Refreshed grant_id for the same unchanged file must also hit the cache.
+        let refreshed_grant = files
+            .access
+            .grant_existing(
+                owner,
+                &file_path,
+                false,
+                crate::files::access::GrantSource::Attachment,
+            )
+            .unwrap();
+        assert_ne!(refreshed_grant.grant_id, first_attachment.grant_id);
+        let refreshed_attachment = crate::agents::models::AgentAttachment {
+            path: refreshed_grant.path,
+            grant_id: refreshed_grant.grant_id,
+            name: first_attachment.name.clone(),
+            source: first_attachment.source,
+        };
+        let msg_refreshed = ChatMessage {
+            role: ChatRole::User,
+            content: "reopened session question".to_owned(),
+            attachments: Some(vec![refreshed_attachment.clone()]),
+        };
+        let count_3 = Arc::clone(&parse_count);
+        let third_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    count_3.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(third_context, first_context);
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "refreshing attachment.grant_id must reuse cached attachment"
+        );
+
+        // Security boundary: another window cannot read the cached entry with the first window's grant.
+        let cross_window = runtime
+            .attachment_context(
+                "other-window",
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await;
+        assert!(
+            cross_window.is_err(),
+            "cross-window grant must still be rejected before cache lookup"
+        );
+
+        // Changing maximum_chars must miss and re-parse.
+        let count_4 = Arc::clone(&parse_count);
+        let budget_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                2048,
+                &cancellation,
+                move || {
+                    count_4.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(budget_context.contains("quarterly metrics"));
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            2,
+            "changing maximum_chars must miss cache"
+        );
+
+        // Modifying file size/mtime must miss and return fresh content.
+        std::fs::write(&file_path, "updated quarterly metrics with more detail").unwrap();
+        let count_5 = Arc::clone(&parse_count);
+        let updated_context = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-reuse",
+                &msg_refreshed,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    count_5.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated_context.contains("updated quarterly metrics with more detail"));
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            3,
+            "modifying file size/mtime must miss cache"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attachment_calls_coalesce_via_singleflight() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) =
+            test_attachment(&files, owner, temp.path(), "shared.txt", &"X".repeat(2048));
+        let runtime = Arc::new(AgentRuntime::default());
+        let parse_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut handles = Vec::with_capacity(8);
+        for index in 0..8 {
+            let runtime = Arc::clone(&runtime);
+            let files = Arc::clone(&files);
+            let parse_count = Arc::clone(&parse_count);
+            let barrier = Arc::clone(&barrier);
+            let attachment = attachment.clone();
+            handles.push(tokio::spawn(async move {
+                let message = ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("parallel question {index}"),
+                    attachments: Some(vec![attachment]),
+                };
+                let cancellation = CancellationToken::new();
+                barrier.wait().await;
+                runtime
+                    .attachment_context_inner(
+                        owner,
+                        "conv-singleflight",
+                        &message,
+                        &files,
+                        4096,
+                        &cancellation,
+                        move || {
+                            parse_count.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(30));
+                        },
+                    )
+                    .await
+            }));
+        }
+
+        let mut results = Vec::with_capacity(8);
+        for handle in handles {
+            results.push(handle.await.unwrap().unwrap());
+        }
+
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            1,
+            "8 concurrent callers for the same attachment key must execute only 1 parse"
+        );
+        for result in &results[1..] {
+            assert_eq!(result, &results[0]);
+        }
+        assert!(
+            runtime.attachment_in_flight.lock().is_empty(),
+            "in-flight singleflight map must be empty after completion"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_singleflight_leader_cleans_up_and_allows_follower_to_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) =
+            test_attachment(&files, owner, temp.path(), "cancel.txt", "recoverable text");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "read".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let leader_started_for_hook = Arc::clone(&leader_started);
+
+        let runtime_leader = Arc::clone(&runtime);
+        let files_leader = Arc::clone(&files);
+        let message_leader = message.clone();
+        let leader_cancel = CancellationToken::new();
+        let leader_cancel_for_task = leader_cancel.clone();
+        let leader_handle = tokio::spawn(async move {
+            runtime_leader
+                .attachment_context_inner(
+                    owner,
+                    "conv-cancel-sf",
+                    &message_leader,
+                    &files_leader,
+                    4096,
+                    &leader_cancel_for_task,
+                    move || {
+                        leader_started_for_hook.notify_one();
+                        std::thread::sleep(Duration::from_millis(40));
+                    },
+                )
+                .await
+        });
+
+        // Wait until leader registers in-flight and starts, then spawn follower
+        // and cancel leader via its CancellationToken (not just abort).
+        leader_started.notified().await;
+        let runtime_follower = Arc::clone(&runtime);
+        let files_follower = Arc::clone(&files);
+        let follower_handle = tokio::spawn(async move {
+            let follower_cancel = CancellationToken::new();
+            runtime_follower
+                .attachment_context(
+                    owner,
+                    "conv-cancel-sf",
+                    &message,
+                    &files_follower,
+                    4096,
+                    &follower_cancel,
+                )
+                .await
+        });
+        leader_cancel.cancel();
+        let leader_err = leader_handle.await.unwrap().unwrap_err();
+        assert_eq!(leader_err.code, codes::CANCELLED);
+
+        let follower_result = follower_handle.await.unwrap().unwrap();
+        assert!(follower_result.contains("recoverable text"));
+        assert!(
+            runtime.attachment_in_flight.lock().is_empty(),
+            "in-flight entry must be cleaned up after leader cancellation"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn singleflight_follower_exits_promptly_when_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) =
+            test_attachment(&files, owner, temp.path(), "slow.txt", "eventual text");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "read".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let leader_started_for_hook = Arc::clone(&leader_started);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let gate_for_hook = Arc::clone(&gate);
+
+        let runtime_leader = Arc::clone(&runtime);
+        let files_leader = Arc::clone(&files);
+        let message_leader = message.clone();
+        let leader_handle = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            runtime_leader
+                .attachment_context_inner(
+                    owner,
+                    "conv-follower-cancel",
+                    &message_leader,
+                    &files_leader,
+                    4096,
+                    &cancel,
+                    move || {
+                        leader_started_for_hook.notify_one();
+                        let (lock, cvar) = &*gate_for_hook;
+                        let mut released = lock.lock().unwrap();
+                        while !*released {
+                            released = cvar.wait(released).unwrap();
+                        }
+                    },
+                )
+                .await
+        });
+
+        leader_started.notified().await;
+        let follower_cancel = CancellationToken::new();
+        let follower_cancel_trigger = follower_cancel.clone();
+        let runtime_follower = Arc::clone(&runtime);
+        let files_follower = Arc::clone(&files);
+        let follower_handle = tokio::spawn(async move {
+            runtime_follower
+                .attachment_context(
+                    owner,
+                    "conv-follower-cancel",
+                    &message,
+                    &files_follower,
+                    4096,
+                    &follower_cancel,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        follower_cancel_trigger.cancel();
+        let follower_err = tokio::time::timeout(Duration::from_secs(1), follower_handle)
+            .await
+            .expect("cancelled singleflight follower must not block on leader")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(follower_err.code, codes::CANCELLED);
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let leader_result = leader_handle.await.unwrap().unwrap();
+        assert!(leader_result.contains("eventual text"));
+    }
+
+    #[tokio::test]
+    async fn cancel_window_evicts_owned_attachment_cache_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let (_, att_a) =
+            test_attachment(&files, "window-a", temp.path(), "a.txt", &"A".repeat(512));
+        let (_, att_b) =
+            test_attachment(&files, "window-b", temp.path(), "b.txt", &"B".repeat(512));
+
+        let msg_a = ChatMessage {
+            role: ChatRole::User,
+            content: "read a".to_owned(),
+            attachments: Some(vec![att_a]),
+        };
+        let msg_b = ChatMessage {
+            role: ChatRole::User,
+            content: "read b".to_owned(),
+            attachments: Some(vec![att_b]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        runtime
+            .attachment_context("window-a", "conv-a1", &msg_a, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        runtime
+            .attachment_context("window-a", "conv-a2", &msg_a, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        runtime
+            .attachment_context("window-b", "conv-b1", &msg_b, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+
+        assert!(runtime.attachment_cache_bytes() > 0);
+        runtime.cancel_window("window-a");
+
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert!(!cache.contains_key("conv-a1"));
+            assert!(!cache.contains_key("conv-a2"));
+            assert!(cache.contains_key("conv-b1"));
+        }
+
+        runtime.cancel_window("window-b");
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "all cached attachment bytes must be reclaimed after owning windows close"
+        );
+    }
+
+    fn utf16be_pdf_string(text: &str) -> lopdf::Object {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        lopdf::Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+    }
+
+    fn build_test_pdf(
+        pages_spec: Vec<(Option<&str>, Vec<lopdf::Dictionary>, bool)>,
+    ) -> lopdf::Document {
+        use lopdf::{
+            content::{Content, Operation},
+            dictionary, Document, Object, Stream, StringFormat,
+        };
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+
+        let mut page_ids = Vec::with_capacity(pages_spec.len());
+        for (stream_text, annots, indirect_annots) in pages_spec {
+            let content_ops = match stream_text {
+                Some(text) => vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![72.into(), 720.into()]),
+                    Operation::new(
+                        "Tj",
+                        vec![Object::String(
+                            text.as_bytes().to_vec(),
+                            StringFormat::Literal,
+                        )],
+                    ),
+                    Operation::new("ET", vec![]),
+                ],
+                None => vec![],
+            };
+            let content = Content {
+                operations: content_ops,
+            };
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            };
+
+            if !annots.is_empty() {
+                let annot_refs: Vec<Object> = annots
+                    .into_iter()
+                    .map(|dict| Object::Reference(doc.add_object(dict)))
+                    .collect();
+                if indirect_annots {
+                    let annots_id = doc.add_object(Object::Array(annot_refs));
+                    page_dict.set("Annots", Object::Reference(annots_id));
+                } else {
+                    page_dict.set("Annots", Object::Array(annot_refs));
+                }
+            }
+
+            let page_id = doc.add_object(page_dict);
+            page_ids.push(Object::Reference(page_id));
+        }
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids,
+            "Count" => doc.objects.len() as i64,
+        };
+        let page_count = pages_dict
+            .get(b"Kids")
+            .and_then(Object::as_array)
+            .map(|kids| kids.len() as i64)
+            .unwrap_or(0);
+        let mut pages_dict = pages_dict;
+        pages_dict.set("Count", page_count);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc
+    }
+
+    #[test]
+    fn extracts_pdf_wae_body_edits_free_notes_and_non_wae_freetext_annotations() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let wae_body_edit = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 680.into(), 300.into(), 700.into()],
+            "NM" => Object::String(b"WAE:11111111-1111-4111-8111-111111111111".to_vec(), StringFormat::Literal),
+            "Contents" => Object::String(b"Updated Q4 revenue is $4.2M".to_vec(), StringFormat::Literal),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"11111111-1111-4111-8111-111111111111","baseline":11.5}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let wae_free_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 640.into(), 300.into(), 660.into()],
+            "NM" => Object::String(b"WAE:22222222-2222-4222-8222-222222222222".to_vec(), StringFormat::Literal),
+            "Contents" => Object::String(b"Double check audit signoff".to_vec(), StringFormat::Literal),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"22222222-2222-4222-8222-222222222222"}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let non_wae_freetext = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 620.into()],
+            "Contents" => Object::String(b"External reviewer note".to_vec(), StringFormat::Literal),
+        };
+        let ignored_stamp = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![72.into(), 560.into(), 200.into(), 580.into()],
+            "Contents" => Object::String(b"Should not be included".to_vec(), StringFormat::Literal),
+        };
+        let empty_freetext = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 520.into(), 200.into(), 540.into()],
+            "Contents" => Object::String(b"   \r\n  ".to_vec(), StringFormat::Literal),
+        };
+
+        let mut doc = build_test_pdf(vec![
+            (
+                Some("Original header line"),
+                vec![wae_body_edit, wae_free_note, ignored_stamp, empty_freetext],
+                false,
+            ),
+            (Some("Second page body"), vec![non_wae_freetext], true),
+        ]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("edited.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Original header line"),
+            "got:\n{extracted}"
+        );
+        assert!(extracted.contains("Second page body"), "got:\n{extracted}");
+        assert!(
+            extracted.contains("[Edited Body Text on Page 1]\nUpdated Q4 revenue is $4.2M"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- Double check audit signoff"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 2]\n- External reviewer note"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            !extracted.contains("Should not be included"),
+            "non-FreeText annotation leaked:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn decodes_utf16be_cjk_surrogate_pairs_utf8_bom_and_pdf_doc_encoding_annotations() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let cjk_body_edit = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => utf16be_pdf_string("中文正文修订 😀"),
+            "WAE" => dictionary! {
+                "Version" => 1,
+                "Kind" => "Text",
+                "Payload" => Object::String(
+                    br#"{"id":"33333333-3333-4333-8333-333333333333","baseline":10}"#.to_vec(),
+                    StringFormat::Literal,
+                ),
+            },
+        };
+        let mut utf8_bom_bytes = b"\xEF\xBB\xBF".to_vec();
+        utf8_bom_bytes.extend_from_slice("批注内容".as_bytes());
+        let utf8_bom_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(utf8_bom_bytes, StringFormat::Literal),
+        };
+        let pdf_doc_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(b"rate 5\x8B".to_vec(), StringFormat::Literal),
+        };
+
+        let mut doc = build_test_pdf(vec![(
+            None,
+            vec![cjk_body_edit, utf8_bom_note, pdf_doc_note],
+            true,
+        )]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("cjk.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("[Edited Body Text on Page 1]\n中文正文修订 😀"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- 批注内容\n- rate 5‰"),
+            "got:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn degrades_gracefully_when_pdf_annots_are_malformed() {
+        use lopdf::{dictionary, Object};
+
+        let mut doc = build_test_pdf(vec![(Some("Resilient body text"), vec![], false)]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+        let broken_ref = Object::Reference((9999, 0));
+        let page_dict = doc.get_dictionary_mut(page_id).unwrap();
+        page_dict.set(
+            "Annots",
+            Object::Array(vec![
+                broken_ref,
+                Object::Integer(42),
+                Object::Dictionary(dictionary! {
+                    "Subtype" => "FreeText",
+                    "Contents" => Object::Integer(123),
+                }),
+            ]),
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("malformed_annots.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Resilient body text"),
+            "got:\n{extracted}"
+        );
+        assert!(
+            !extracted.contains("[Annotations on Page 1]"),
+            "unexpected annotation section:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn pdf_extraction_honors_cancellation_and_char_budget() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let long_note = "A".repeat(200);
+        let note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(long_note.into_bytes(), StringFormat::Literal),
+        };
+        let mut doc = build_test_pdf(vec![(Some("Short body"), vec![note], false)]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("budget.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let err = extract_pdf_attachment_text(&pdf_path, MAX_ATTACHMENT_CHARS_PER_FILE, &cancelled)
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+
+        let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
+        assert_eq!(bounded.chars().count(), 41);
     }
 }
