@@ -11,6 +11,7 @@ pub mod commands;
 pub mod documents;
 pub mod error;
 pub mod files;
+mod graphics_safe_mode;
 pub mod process;
 pub mod providers;
 mod runtime_smoke;
@@ -31,8 +32,9 @@ use tauri::{Emitter, Manager};
 
 /// Process exit codes (review report N5). `EXIT_HEALTH_ROLLBACK` (72) is
 /// produced by update_health / smoke flows and lives next to them; this shard
-/// only owns the guardian failure path below.
+/// only owns the guardian and PDF worker failure paths below.
 const EXIT_UPDATER_GUARDIAN_FAILED: i32 = 71;
+const EXIT_PDF_WORKER_FAILED: i32 = 73;
 
 pub fn run() {
     match update_health::run_guardian_from_process() {
@@ -44,6 +46,16 @@ pub fn run() {
         }
     }
 
+    match agents::runtime::run_pdf_worker_from_process() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(EXIT_PDF_WORKER_FAILED);
+        }
+    }
+
+    let safe_mode = graphics_safe_mode::bootstrap_before_tauri();
     let builder = tauri::Builder::default().plugin(security::navigation_guard());
 
     // Windows and Linux render the localized application menu inside the WebView.
@@ -56,6 +68,13 @@ pub fn run() {
         });
 
     builder
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if let Some(state) = webview.app_handle().try_state::<AppState>() {
+                    state.agent_runtime.cancel_window_runs(webview.label());
+                }
+            }
+        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 let Some(state) = window.app_handle().try_state::<AppState>() else {
@@ -76,13 +95,54 @@ pub fn run() {
                     state.revoke_window(window.label());
                     // An active quit flow waits for this window's ack that will
                     // now never arrive; release its label slot after cleanup.
-                    if state
+                    let completed_mode = state
                         .window_guard
                         .lock()
-                        .note_window_destroyed(window.label())
-                    {
-                        window.app_handle().exit(0);
+                        .note_window_destroyed(window.label());
+                    if let Some(mode) = completed_mode {
+                        commands::app::finalize_exit(window.app_handle(), &state, mode);
                     }
+                }
+            }
+            tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let _ = window.emit_to(
+                    window.label(),
+                    commands::app::WINDOW_SCALE_FACTOR_CHANGED_EVENT,
+                    commands::app::WindowScaleFactorChangedPayload {
+                        scale_factor: *scale_factor,
+                    },
+                );
+            }
+            // Tauri 2.11's `WindowEvent` does not expose a dedicated `Occluded`
+            // variant on desktop; derive occlusion non-blockingly from zero-size
+            // resize (minimized/hidden) and focus transitions, deduplicated per
+            // window label via `WindowGuard`.
+            tauri::WindowEvent::Resized(size) => {
+                let occluded = size.width == 0 || size.height == 0;
+                emit_window_occluded_if_changed(window, occluded);
+            }
+            tauri::WindowEvent::Focused(focused) => {
+                if *focused {
+                    emit_window_occluded_if_changed(window, false);
+                } else {
+                    // Querying `is_visible`/`is_minimized` dispatches onto the
+                    // event loop, so probe asynchronously off the callback to
+                    // keep `on_window_event` strictly non-blocking. Capture a
+                    // monotonic generation first so a fast blur->focus flip
+                    // invalidates this probe before it can overwrite state.
+                    let generation = window.app_handle().try_state::<AppState>().map(|state| {
+                        state
+                            .window_guard
+                            .lock()
+                            .bump_occlusion_generation(window.label())
+                    });
+                    let window_handle = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let visible = window_handle.is_visible().unwrap_or(true);
+                        let minimized = window_handle.is_minimized().unwrap_or(false);
+                        let occluded = !visible || minimized;
+                        emit_window_occluded_if_generation(&window_handle, generation, occluded);
+                    });
                 }
             }
             _ => {}
@@ -99,7 +159,10 @@ pub fn run() {
                 handle_second_instance(app, arguments, working_directory);
             },
         ))
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(ref activation) = safe_mode {
+                graphics_safe_mode::log_activation(activation);
+            }
             // Reap PTY process groups orphaned by a crashed previous instance
             // off the startup critical path so Unix process inspection never
             // delays initial window paint.
@@ -118,6 +181,7 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+                state.window_guard.lock().approve_exit();
                 app.manage(state);
                 updater_smoke::start(app.handle().clone(), spec);
                 return Ok(());
@@ -126,6 +190,7 @@ pub fn run() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+                state.window_guard.lock().approve_exit();
                 app.manage(state);
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
@@ -209,6 +274,7 @@ pub fn run() {
             commands::app::app_window_close,
             commands::app::app_close_confirmed,
             commands::app::app_quit,
+            commands::app::app_quit_ack,
             commands::app::app_quit_confirmed,
             commands::app::app_quit_cancelled,
             commands::app::app_reload_confirmed,
@@ -221,8 +287,66 @@ pub fn run() {
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Office Agentic");
+        .build(tauri::generate_context!())
+        .expect("failed to build Office Agentic")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                let exit_approved = state.window_guard.lock().is_exit_approved();
+                if exit_approved || app.webview_windows().is_empty() {
+                    return;
+                }
+                api.prevent_exit();
+                if let Err(error) = commands::app::request_quit(app, &state) {
+                    log::warn!("Failed to dispatch guarded quit on ExitRequested: {error}");
+                    commands::app::finalize_exit(app, &state, window_guard::ExitMode::Exit);
+                }
+            }
+        });
+}
+
+fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
+    let should_emit = match window.app_handle().try_state::<AppState>() {
+        Some(state) => state
+            .window_guard
+            .lock()
+            .set_window_occluded(window.label(), occluded),
+        None => true,
+    };
+    if should_emit {
+        let _ = window.emit_to(
+            window.label(),
+            commands::app::WINDOW_OCCLUDED_EVENT,
+            commands::app::WindowOccludedPayload { occluded },
+        );
+    }
+}
+
+fn emit_window_occluded_if_generation(
+    window: &tauri::Window,
+    generation: Option<u64>,
+    occluded: bool,
+) {
+    let should_emit = match (window.app_handle().try_state::<AppState>(), generation) {
+        (Some(state), Some(expected_generation)) => state
+            .window_guard
+            .lock()
+            .set_window_occluded_if_generation(window.label(), expected_generation, occluded),
+        (Some(state), None) => state
+            .window_guard
+            .lock()
+            .set_window_occluded(window.label(), occluded),
+        (None, _) => true,
+    };
+    if should_emit {
+        let _ = window.emit_to(
+            window.label(),
+            commands::app::WINDOW_OCCLUDED_EVENT,
+            commands::app::WindowOccludedPayload { occluded },
+        );
+    }
 }
 
 fn register_initial_file(state: &AppState, window_label: &str) {

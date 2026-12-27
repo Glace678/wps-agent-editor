@@ -254,23 +254,51 @@ impl Drop for TransactionLock {
     }
 }
 
-pub(crate) fn run_guardian_from_process() -> AppResult<bool> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if !args.iter().any(|argument| argument == GUARDIAN_FLAG) {
-        return Ok(false);
+fn load_guardian_secret_from_state_path(state_path: &Path) -> AppResult<String> {
+    let metadata = fs::symlink_metadata(state_path)?;
+    if metadata_is_symlink_or_reparse(&metadata)
+        || !metadata.is_file()
+        || state_path.file_name() != Some(OsStr::new("transaction.json"))
+    {
+        return Err(AppError::denied(
+            "Guardian state must be the updater's regular transaction file",
+        ));
     }
-    let state_path = required_guardian_value(&args, GUARDIAN_STATE_FLAG)?;
-    let token = required_guardian_value(&args, GUARDIAN_TOKEN_FLAG)?;
+    let parent = state_path
+        .parent()
+        .ok_or_else(|| AppError::invalid("Guardian state has no parent directory"))?;
+    reject_platform_parent_reparse_points(parent)?;
+    reject_symlink_or_reparse(parent)?;
+    let root = fs::canonicalize(parent)?;
+    if root.file_name() != Some(OsStr::new("updater-health")) {
+        return Err(AppError::denied(
+            "Guardian state must reside inside an updater-health directory",
+        ));
+    }
+    let paths = HealthPaths::new(root);
+    read_guardian_secret(&paths)
+}
+
+fn resolve_guardian_startup(args: &[OsString]) -> AppResult<Option<(PathBuf, String, String)>> {
+    if !args.iter().any(|argument| argument == GUARDIAN_FLAG) {
+        return Ok(None);
+    }
+    let state_path = PathBuf::from(required_guardian_value(args, GUARDIAN_STATE_FLAG)?);
+    let token = required_guardian_value(args, GUARDIAN_TOKEN_FLAG)?;
     let token = token
         .to_str()
         .ok_or_else(|| AppError::invalid("Guardian token must be valid UTF-8"))?;
     validate_token(token)?;
-    let seal = required_guardian_value(&args, GUARDIAN_SEAL_FLAG)?;
-    let seal = seal
-        .to_str()
-        .ok_or_else(|| AppError::invalid("Guardian seal must be valid UTF-8"))?;
-    validate_seal(seal)?;
-    run_guardian(Path::new(&state_path), token, seal)?;
+    let seal = load_guardian_secret_from_state_path(&state_path)?;
+    Ok(Some((state_path, token.to_owned(), seal)))
+}
+
+pub(crate) fn run_guardian_from_process() -> AppResult<bool> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let Some((state_path, token, seal)) = resolve_guardian_startup(&args)? else {
+        return Ok(false);
+    };
+    run_guardian(&state_path, &token, &seal)?;
     Ok(true)
 }
 
