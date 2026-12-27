@@ -205,23 +205,10 @@ pub async fn agents_run_task(
     )
     .await;
     if let Err(error) = &result {
-        if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
-                log::warn!(
-                    "Failed to emit run-cancelled event for run {run_id}: {}",
-                    emit_error.message
-                );
-            }
-        } else if let Err(emit_error) = state
+        state
             .agent_runtime
-            .emit_error(&window, &run_id, error)
-            .await
-        {
-            log::warn!(
-                "Failed to emit error event for run {run_id}: {}",
-                emit_error.message
-            );
-        }
+            .emit_fallback_error(&window, &run_id, error)
+            .await;
     }
     state.agent_runtime.finish_run(&run_id).await;
     result

@@ -151,6 +151,11 @@ struct ActiveRun {
     /// Handle to the per-run IPC forwarder task, awaited under a bounded
     /// timeout during `finish_run` so terminal frames drain before return.
     forwarder: tokio::task::JoinHandle<()>,
+    /// Whether a run-level terminal event (`run-complete`, `run-cancelled`, or
+    /// `error`) has already been enqueued via `emit_terminal_event*`. Used by
+    /// `agents_run_task` to avoid emitting a duplicate `error` event when
+    /// orchestration already emitted a richer terminal error payload.
+    run_terminal_emitted: bool,
 }
 
 struct PendingDocumentCommand {
@@ -230,6 +235,7 @@ impl AgentRuntime {
                 control_tx,
                 stream_buffer,
                 forwarder,
+                run_terminal_emitted: false,
             },
         );
         Ok((run_id, cancellation))
@@ -515,6 +521,50 @@ impl AgentRuntime {
         self.emit_cancelled_for_window(window.label(), run_id).await
     }
 
+    pub fn has_emitted_run_terminal_event(&self, run_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .get(run_id)
+            .is_some_and(|run| run.run_terminal_emitted)
+    }
+
+    pub async fn emit_fallback_error(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        error: &AppError,
+    ) {
+        self.emit_fallback_error_for_window(window.label(), run_id, error)
+            .await;
+    }
+
+    pub(crate) async fn emit_fallback_error_for_window(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        error: &AppError,
+    ) {
+        if self.has_emitted_run_terminal_event(run_id) {
+            return;
+        }
+        if error.code == codes::CANCELLED {
+            if let Err(emit_error) = self.emit_cancelled_for_window(window_label, run_id).await {
+                log::warn!(
+                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    emit_error.message
+                );
+            }
+        } else if let Err(emit_error) = self
+            .emit_error_for_window(window_label, run_id, error)
+            .await
+        {
+            log::warn!(
+                "Failed to emit error event for run {run_id}: {}",
+                emit_error.message
+            );
+        }
+    }
+
     async fn emit_error_for_window(
         &self,
         window_label: &str,
@@ -563,6 +613,10 @@ impl AgentRuntime {
         event: &AgentCollaborationEvent,
         timeout: Duration,
     ) -> AppResult<()> {
+        let is_run_terminal = matches!(
+            event.event_type.as_str(),
+            "run-complete" | "run-cancelled" | "error"
+        );
         let (control_tx, _stream_buffer, seq, outbound) =
             self.prepare_outbound_event(window_label, event)?;
         match control_tx
@@ -575,7 +629,14 @@ impl AgentRuntime {
             )
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if is_run_terminal {
+                    if let Some(run) = self.active_runs.lock().get_mut(&event.run_id) {
+                        run.run_terminal_emitted = true;
+                    }
+                }
+                Ok(())
+            }
             Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(AppError::new(
                 codes::AGENT_RUN_EXPIRED,
                 "The Agent run is no longer active",
@@ -667,6 +728,35 @@ impl AgentRuntime {
             )),
         }
     }
+}
+
+pub(super) struct FinalizedRunOutcome {
+    pub(super) result: AppResult<Vec<AgentTaskResult>>,
+    pub(super) terminal_event: AgentCollaborationEvent,
+}
+
+pub(super) async fn emit_finalized_run_outcome(
+    runtime: &AgentRuntime,
+    window_label: &str,
+    run_id: &str,
+    finalized: FinalizedRunOutcome,
+) -> AppResult<Vec<AgentTaskResult>> {
+    if let Err(emit_error) = runtime
+        .emit_terminal_event_for_window(window_label, &finalized.terminal_event)
+        .await
+    {
+        match finalized.result {
+            Ok(_) => return Err(emit_error),
+            Err(run_error) => {
+                log::warn!(
+                    "Failed to emit terminal error event for run {run_id}: {}",
+                    emit_error.message
+                );
+                return Err(run_error);
+            }
+        }
+    }
+    finalized.result
 }
 
 #[derive(Default)]

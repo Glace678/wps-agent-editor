@@ -144,7 +144,14 @@ pub(super) fn settle_delegation_result(
             }))
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
-            Err(provider::cancelled_error())
+            let cancelled = provider::cancelled_error();
+            let reason = if error.code == codes::CANCELLED {
+                error.message
+            } else {
+                cancelled.message.clone()
+            };
+            counters.lock().failures.push((target.id.clone(), reason));
+            Err(cancelled)
         }
         Err(error) => {
             counters

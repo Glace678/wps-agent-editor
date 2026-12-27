@@ -186,9 +186,7 @@ pub async fn run_multi_agent_task(
         },
     )
     .await;
-    let (results, terminal_event) = finalize_parallel_synthesis(
-        runtime,
-        window.label(),
+    let finalized = finalize_parallel_synthesis(
         run_id,
         &root,
         results,
@@ -196,8 +194,7 @@ pub async fn run_multi_agent_task(
         synthesis_result,
         cancellation.is_cancelled(),
     )?;
-    runtime.emit_terminal_event(window, &terminal_event).await?;
-    Ok(results)
+    emit_finalized_run_outcome(runtime, window.label(), run_id, finalized).await
 }
 
 fn team_conversation_id(run_id: &str, agent_id: &str) -> String {
@@ -343,32 +340,40 @@ fn build_parallel_terminal_event(
     Ok(event)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_parallel_synthesis(
-    runtime: &AgentRuntime,
-    window_label: &str,
     run_id: &str,
     root: &AgentConfig,
     mut results: Vec<AgentTaskResult>,
     mut failures: Vec<(String, String)>,
     synthesis_result: AppResult<AgentTaskResult>,
     is_cancelled: bool,
-) -> AppResult<(Vec<AgentTaskResult>, AgentCollaborationEvent)> {
+) -> AppResult<FinalizedRunOutcome> {
     match synthesis_result {
         Ok(synthesis) => {
             // wps_06 E2: the synthesis is its own invocation, so append it as a
             // separate per-invocation record instead of folding its usage into the
             // root's work result while replacing the response text.
             results.push(synthesis);
-            let complete =
-                build_parallel_terminal_event(run_id, "run-complete", &results, &failures)?;
-            Ok((results, complete))
+            let event_type = if is_cancelled {
+                "run-cancelled"
+            } else {
+                "run-complete"
+            };
+            let terminal_event =
+                build_parallel_terminal_event(run_id, event_type, &results, &failures)?;
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event,
+            })
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
             failures.push((root.id.clone(), error.message));
             let cancelled =
                 build_parallel_terminal_event(run_id, "run-cancelled", &results, &failures)?;
-            Ok((results, cancelled))
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event: cancelled,
+            })
         }
         Err(mut error) => {
             let synthesis_error_message = error.message.clone();
@@ -401,19 +406,15 @@ fn finalize_parallel_synthesis(
                 error = error.with_details(Value::Object(detail_map));
             }
 
-            let mut scoped_event = AgentCollaborationEvent::new(run_id, "error").for_agent(root);
-            scoped_event.error = Some(error.message.clone());
+            let mut terminal_event = AgentCollaborationEvent::new(run_id, "error").for_agent(root);
+            terminal_event.error = Some(error.message.clone());
             if let Ok(content) = build_run_complete_content(&results, &[], &all_failures) {
-                scoped_event.content = Some(content);
+                terminal_event.content = Some(content);
             }
-            if let Err(emit_error) = runtime.emit_event_for_window(window_label, &scoped_event) {
-                log::warn!(
-                    "Failed to emit scoped synthesis error event for agent {} in run {run_id}: {}",
-                    root.id,
-                    emit_error.message
-                );
-            }
-            Err(error)
+            Ok(FinalizedRunOutcome {
+                result: Err(error),
+                terminal_event,
+            })
         }
     }
 }
@@ -502,7 +503,6 @@ mod tests {
 
     #[test]
     fn synthesis_cancellation_preserves_completed_peer_results() {
-        let runtime = AgentRuntime::default();
         let root = test_agent("root", "Root");
         let peer_a = test_agent("peer-a", "Peer A");
         let completed = vec![
@@ -512,9 +512,7 @@ mod tests {
         let cancel_error = provider::cancelled_error();
         let cancel_message = cancel_error.message.clone();
 
-        let (returned, event) = finalize_parallel_synthesis(
-            &runtime,
-            "main",
+        let finalized = finalize_parallel_synthesis(
             "run-2",
             &root,
             completed,
@@ -523,6 +521,8 @@ mod tests {
             true,
         )
         .unwrap();
+        let returned = finalized.result.unwrap();
+        let event = finalized.terminal_event;
 
         assert_eq!(event.event_type, "run-cancelled");
         assert_eq!(returned.len(), 2);
@@ -538,16 +538,42 @@ mod tests {
     }
 
     #[test]
+    fn synthesis_ok_while_cancelled_emits_run_cancelled() {
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+        let completed = vec![test_result(&peer_a, "peer-a contribution")];
+        let synthesis = test_result(&root, "final synthesis right as cancel fired");
+
+        let finalized = finalize_parallel_synthesis(
+            "run-2-ok-cancel",
+            &root,
+            completed,
+            Vec::new(),
+            Ok(synthesis),
+            true,
+        )
+        .unwrap();
+        let returned = finalized.result.unwrap();
+        let event = finalized.terminal_event;
+
+        assert_eq!(event.event_type, "run-cancelled");
+        assert_eq!(returned.len(), 2);
+        assert_eq!(returned[0].agent_id, "peer-a");
+        assert_eq!(returned[1].agent_id, "root");
+
+        let payload: Value = serde_json::from_str(event.content.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["results"].as_array().unwrap().len(), 2);
+        assert!(payload["failures"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn synthesis_non_cancelled_error_still_propagates() {
-        let runtime = AgentRuntime::default();
         let root = test_agent("root", "Root");
         let peer_a = test_agent("peer-a", "Peer A");
         let completed = vec![test_result(&peer_a, "peer-a contribution")];
         let provider_error = AppError::new(codes::PROVIDER_ERROR, "upstream 500");
 
-        let err = finalize_parallel_synthesis(
-            &runtime,
-            "main",
+        let finalized = finalize_parallel_synthesis(
             "run-3",
             &root,
             completed,
@@ -555,10 +581,16 @@ mod tests {
             Err(provider_error),
             false,
         )
-        .unwrap_err();
+        .unwrap();
+        let err = finalized.result.unwrap_err();
 
         assert_eq!(err.code, codes::PROVIDER_ERROR);
         assert_eq!(err.message, "upstream 500");
+        assert_eq!(finalized.terminal_event.event_type, "error");
+        assert_eq!(
+            finalized.terminal_event.error.as_deref(),
+            Some("upstream 500")
+        );
     }
 
     #[test]
@@ -786,9 +818,7 @@ mod tests {
         let earlier_failures = vec![("peer-b".to_owned(), "provider timeout".to_owned())];
         let synthesis_err = AppError::new(codes::PROVIDER_ERROR, "synthesis 503");
 
-        let err = finalize_parallel_synthesis(
-            &runtime,
-            "main",
+        let finalized = finalize_parallel_synthesis(
             &run_id,
             &root,
             completed,
@@ -796,7 +826,19 @@ mod tests {
             Err(synthesis_err),
             false,
         )
-        .unwrap_err();
+        .unwrap();
+        let err = emit_finalized_run_outcome(&runtime, "main", &run_id, finalized)
+            .await
+            .unwrap_err();
+
+        assert!(
+            runtime.has_emitted_run_terminal_event(&run_id),
+            "blocking terminal error emission must record run_terminal_emitted"
+        );
+        // Simulate agents_run_task fallback handler: must NOT emit a second error frame.
+        runtime
+            .emit_fallback_error_for_window("main", &run_id, &err)
+            .await;
 
         runtime.finish_run(&run_id).await;
 
@@ -822,6 +864,10 @@ mod tests {
             .contains("synthesis 503"));
         assert!(frames[0]["error"].as_str().unwrap().contains("peer-b"));
         let content: Value = serde_json::from_str(frames[0]["content"].as_str().unwrap()).unwrap();
+        let event_results = content["results"].as_array().unwrap();
+        assert_eq!(event_results.len(), 1);
+        assert_eq!(event_results[0]["agentId"], "peer-a");
+        assert_eq!(event_results[0]["response"], "peer-a contribution");
         let event_failures = content["failures"].as_array().unwrap();
         assert_eq!(event_failures.len(), 2);
         assert_eq!(event_failures[0]["agentId"], "peer-b");

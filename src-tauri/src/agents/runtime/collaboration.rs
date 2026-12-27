@@ -61,7 +61,7 @@ pub(super) async fn run_directed_agent_task(
     )
     .await;
 
-    let (results, terminal_event) = finalize_directed_run(
+    let finalized = finalize_directed_run(
         run_id,
         &selected,
         &root.id,
@@ -69,14 +69,14 @@ pub(super) async fn run_directed_agent_task(
         &counters,
         context.cancellation.is_cancelled(),
     )?;
-    runtime.emit_terminal_event(window, &terminal_event).await?;
-    Ok(results)
+    emit_finalized_run_outcome(runtime, window.label(), run_id, finalized).await
 }
 
 /// Settles the director's outcome against the shared cancellation token:
 /// normal completion emits `run-complete`, cancellation (whether reported by
 /// `root_result` or observed on the token) preserves completed peer results in
-/// `run-cancelled`, and non-cancelled director errors still propagate.
+/// `run-cancelled`, and non-cancelled director errors emit a terminal `error`
+/// event carrying the completed peer summary while still propagating `Err`.
 pub(super) fn finalize_directed_run(
     run_id: &str,
     selected: &[AgentConfig],
@@ -84,7 +84,7 @@ pub(super) fn finalize_directed_run(
     root_result: AppResult<AgentTaskResult>,
     counters: &Mutex<DelegationCounters>,
     is_cancelled: bool,
-) -> AppResult<(Vec<AgentTaskResult>, AgentCollaborationEvent)> {
+) -> AppResult<FinalizedRunOutcome> {
     match root_result {
         Ok(result) => {
             let (results, content) =
@@ -96,7 +96,10 @@ pub(super) fn finalize_directed_run(
             };
             let mut event = AgentCollaborationEvent::new(run_id, event_type);
             event.content = Some(content);
-            Ok((results, event))
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event: event,
+            })
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
             let (results, content) = collect_directed_run_summary(
@@ -108,9 +111,27 @@ pub(super) fn finalize_directed_run(
             )?;
             let mut event = AgentCollaborationEvent::new(run_id, "run-cancelled");
             event.content = Some(content);
-            Ok((results, event))
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event: event,
+            })
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            let (_results, content) = collect_directed_run_summary(
+                selected,
+                root_id,
+                None,
+                counters,
+                Some(error.message.clone()),
+            )?;
+            let mut event = AgentCollaborationEvent::new(run_id, "error");
+            event.error = Some(error.message.clone());
+            event.content = Some(content);
+            Ok(FinalizedRunOutcome {
+                result: Err(error),
+                terminal_event: event,
+            })
+        }
     }
 }
 

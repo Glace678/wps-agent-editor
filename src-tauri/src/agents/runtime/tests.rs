@@ -634,7 +634,10 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     assert_eq!(emitted["agentName"], "Peer Fail");
     assert_eq!(emitted["error"], "upstream 502");
 
-    // Cancelled errors propagate without recording a failure or emitting an error event.
+    // Cancelled errors record the cancellation in counters.failures (so the
+    // interrupted peer is not misclassified as skipped) without emitting a
+    // scoped error event, and still propagate cancelled.
+    let cancel_message = provider::cancelled_error().message;
     let cancelled = settle_delegation_result(
         &runtime,
         "main",
@@ -645,10 +648,15 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
         false,
     );
     assert_eq!(cancelled.unwrap_err().code, codes::CANCELLED);
-    assert_eq!(counters.lock().failures.len(), 1);
+    assert_eq!(counters.lock().failures.len(), 2);
+    assert_eq!(
+        counters.lock().failures[1],
+        ("peer-fail".to_owned(), cancel_message.clone())
+    );
 
-    // Non-cancelled errors racing with cancellation also propagate as cancelled
-    // without recording a false failure or emitting a spurious error event.
+    // Non-cancelled errors racing with cancellation record the cancellation
+    // reason (not the raced transport error) without emitting a scoped error
+    // event, and propagate cancelled.
     let raced_err = settle_delegation_result(
         &runtime,
         "main",
@@ -659,7 +667,11 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
         true,
     );
     assert_eq!(raced_err.unwrap_err().code, codes::CANCELLED);
-    assert_eq!(counters.lock().failures.len(), 1);
+    assert_eq!(counters.lock().failures.len(), 3);
+    assert_eq!(
+        counters.lock().failures[2],
+        ("peer-fail".to_owned(), cancel_message)
+    );
 
     // A peer result finishing right as cancellation fires is still preserved in
     // counters.results while propagating cancelled to skip extra agent-tool events.
@@ -690,7 +702,7 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
             .unwrap_or(0),
         1
     );
-    assert_eq!(counters.lock().failures.len(), 1);
+    assert_eq!(counters.lock().failures.len(), 3);
 
     runtime.finish_run(&run_id).await;
     assert!(rx.try_recv().is_err());
@@ -720,7 +732,7 @@ fn directed_cancellation_preserves_completed_peers_and_records_root_failure() {
 
     let cancel_error = provider::cancelled_error();
     let cancel_message = cancel_error.message.clone();
-    let (results, event) = finalize_directed_run(
+    let finalized = finalize_directed_run(
         "run-dir-cancel",
         &selected,
         &director.id,
@@ -729,6 +741,8 @@ fn directed_cancellation_preserves_completed_peers_and_records_root_failure() {
         true,
     )
     .unwrap();
+    let results = finalized.result.unwrap();
+    let event = finalized.terminal_event;
 
     assert_eq!(event.event_type, "run-cancelled");
     assert_eq!(results.len(), 1);
@@ -761,7 +775,7 @@ fn directed_cancellation_with_zero_completed_peers_returns_empty_results() {
     let selected = vec![director.clone(), peer_a.clone()];
     let counters = Mutex::new(DelegationCounters::default());
 
-    let (results, event) = finalize_directed_run(
+    let finalized = finalize_directed_run(
         "run-dir-cancel-empty",
         &selected,
         &director.id,
@@ -770,6 +784,8 @@ fn directed_cancellation_with_zero_completed_peers_returns_empty_results() {
         true,
     )
     .unwrap();
+    let results = finalized.result.unwrap();
+    let event = finalized.terminal_event;
 
     assert_eq!(event.event_type, "run-cancelled");
     assert!(results.is_empty());
@@ -818,7 +834,7 @@ fn directed_cancellation_after_root_completion_preserves_root_and_peers() {
         .or_default()
         .push(ok_result);
 
-    let (results, event) = finalize_directed_run(
+    let finalized = finalize_directed_run(
         "run-dir-cancel-after-root",
         &selected,
         &director.id,
@@ -827,6 +843,8 @@ fn directed_cancellation_after_root_completion_preserves_root_and_peers() {
         true,
     )
     .unwrap();
+    let results = finalized.result.unwrap();
+    let event = finalized.terminal_event;
 
     assert_eq!(event.event_type, "run-cancelled");
     let result_ids: Vec<&str> = results
@@ -860,7 +878,7 @@ fn directed_non_cancelled_error_still_propagates() {
     let selected = vec![director.clone(), peer_ok.clone()];
     let counters = Mutex::new(DelegationCounters::default());
 
-    let err = finalize_directed_run(
+    let finalized = finalize_directed_run(
         "run-dir-err",
         &selected,
         &director.id,
@@ -868,10 +886,212 @@ fn directed_non_cancelled_error_still_propagates() {
         &counters,
         false,
     )
-    .unwrap_err();
+    .unwrap();
+    let err = finalized.result.unwrap_err();
 
     assert_eq!(err.code, codes::PROVIDER_ERROR);
     assert_eq!(err.message, "upstream 500");
+    assert_eq!(finalized.terminal_event.event_type, "error");
+    assert_eq!(
+        finalized.terminal_event.error.as_deref(),
+        Some("upstream 500")
+    );
+}
+
+#[tokio::test]
+async fn directed_cancellation_classifies_active_peer_as_failure_not_skipped() {
+    let runtime = AgentRuntime::default();
+    let (run_id, _) = runtime
+        .begin_run(
+            "run-dir-cancel-active-peer",
+            "main",
+            Channel::new(|_| Ok(())),
+        )
+        .unwrap();
+
+    let director = test_agent("director", "Director");
+    let peer_a = test_agent("peer_a", "Peer A");
+    let peer_b = test_agent("peer_b", "Peer B");
+    let selected = vec![director.clone(), peer_a.clone(), peer_b.clone()];
+    let counters = Mutex::new(DelegationCounters::default());
+
+    let cancel_err = settle_delegation_result(
+        &runtime,
+        "main",
+        &run_id,
+        &peer_a,
+        &counters,
+        Err(provider::cancelled_error()),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err.code, codes::CANCELLED);
+
+    let finalized = finalize_directed_run(
+        &run_id,
+        &selected,
+        &director.id,
+        Err(provider::cancelled_error()),
+        &counters,
+        true,
+    )
+    .unwrap();
+    let results = finalized.result.unwrap();
+    assert!(results.is_empty());
+    assert_eq!(finalized.terminal_event.event_type, "run-cancelled");
+
+    let payload: Value =
+        serde_json::from_str(finalized.terminal_event.content.as_deref().unwrap()).unwrap();
+    let failure_ids: Vec<&str> = payload["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(failure_ids, vec!["peer_a", "director"]);
+
+    let skipped_ids: Vec<&str> = payload["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(skipped_ids, vec!["peer_b"]);
+
+    runtime.finish_run(&run_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directed_non_cancelled_failure_preserves_completed_peers_and_emits_single_terminal_error()
+{
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let channel = Channel::new(move |body| {
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-dir-non-cancel-err", "main", channel)
+        .unwrap();
+
+    let director = test_agent("director", "Director");
+    let peer_ok = test_agent("peer-ok", "Peer OK");
+    let peer_fail = test_agent("peer-fail", "Peer Fail");
+    let peer_unused = test_agent("peer-unused", "Peer Unused");
+    let selected = vec![
+        director.clone(),
+        peer_ok.clone(),
+        peer_fail.clone(),
+        peer_unused.clone(),
+    ];
+
+    let ok_result = AgentTaskResult::from_agent(
+        &peer_ok,
+        "inv-peer-ok".to_owned(),
+        "Completed peer summary".to_owned(),
+        Vec::new(),
+        AgentCacheUsage::default(),
+    );
+    let counters = Mutex::new(DelegationCounters::default());
+    {
+        let mut guard = counters.lock();
+        guard
+            .results
+            .entry(peer_ok.id.clone())
+            .or_default()
+            .push(ok_result);
+        guard
+            .failures
+            .push((peer_fail.id.clone(), "peer timeout".to_owned()));
+    }
+
+    let finalized = finalize_directed_run(
+        &run_id,
+        &selected,
+        &director.id,
+        Err(AppError::new(
+            codes::PROVIDER_ERROR,
+            "director synthesis 500",
+        )),
+        &counters,
+        false,
+    )
+    .unwrap();
+    let err = emit_finalized_run_outcome(&runtime, "main", &run_id, finalized)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::PROVIDER_ERROR);
+    assert_eq!(err.message, "director synthesis 500");
+    assert!(runtime.has_emitted_run_terminal_event(&run_id));
+
+    // Simulate agents_run_task fallback handler: must NOT emit a duplicate error event.
+    runtime
+        .emit_fallback_error_for_window("main", &run_id, &err)
+        .await;
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    assert_eq!(frames.len(), 1, "expected exactly one terminal error event");
+    assert_eq!(frames[0]["type"], "error");
+    assert_eq!(frames[0]["error"], "director synthesis 500");
+
+    let content: Value = serde_json::from_str(frames[0]["content"].as_str().unwrap()).unwrap();
+    let payload_results = content["results"].as_array().unwrap();
+    assert_eq!(payload_results.len(), 1);
+    assert_eq!(payload_results[0]["agentId"], "peer-ok");
+    assert_eq!(payload_results[0]["response"], "Completed peer summary");
+
+    let payload_failures = content["failures"].as_array().unwrap();
+    assert_eq!(payload_failures.len(), 2);
+    assert_eq!(payload_failures[0]["agentId"], "peer-fail");
+    assert_eq!(payload_failures[0]["error"], "peer timeout");
+    assert_eq!(payload_failures[1]["agentId"], "director");
+    assert_eq!(payload_failures[1]["error"], "director synthesis 500");
+
+    let payload_skipped: Vec<&str> = content["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["agentId"].as_str().unwrap())
+        .collect();
+    assert_eq!(payload_skipped, vec!["peer-unused"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_error_emits_when_no_prior_run_terminal_event_was_sent() {
+    let runtime = AgentRuntime::default();
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let channel = Channel::new(move |body| {
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-fallback-err", "main", channel)
+        .unwrap();
+    // Emitting a per-agent completion must NOT suppress run-level fallback errors.
+    let agent_done = AgentCollaborationEvent::new(&run_id, "agent-complete");
+    runtime
+        .emit_terminal_event_for_window("main", &agent_done)
+        .await
+        .unwrap();
+    assert!(!runtime.has_emitted_run_terminal_event(&run_id));
+
+    let err = AppError::new(codes::AGENT_COLLABORATION_FAILED, "all peers failed");
+    runtime
+        .emit_fallback_error_for_window("main", &run_id, &err)
+        .await;
+    assert!(runtime.has_emitted_run_terminal_event(&run_id));
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["type"], "agent-complete");
+    assert_eq!(frames[1]["type"], "error");
+    assert_eq!(frames[1]["error"], "all peers failed");
 }
 
 fn build_batch_command(edits: Value) -> AppResult<Value> {
