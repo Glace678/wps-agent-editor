@@ -11,8 +11,8 @@ use sha1::{Digest, Sha1};
 use crate::{
     error::{AppError, AppResult},
     state::{
-        atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
-        DATA_SCHEMA_VERSION,
+        atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
+        RecoveryNotice, RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 
@@ -190,7 +190,7 @@ impl HistoryStore {
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
             let _guard = this.lock.lock();
-            this.snapshot_unlocked(&path, force)
+            this.snapshot_unlocked(&path, force).map(|(saved, _)| saved)
         })
         .await
         .map_err(|error| AppError::internal(format!("History snapshot task failed: {error}")))?
@@ -200,41 +200,22 @@ impl HistoryStore {
         self.drain_pending(path).await;
         run_blocking(|| {
             let _guard = self.lock.lock();
-            let prev_notice = self.notices.lock().last().map(|notice| {
-                (
-                    notice.resource.clone(),
-                    notice.action.clone(),
-                    notice.path.clone(),
-                )
-            });
             let history_warning = match self.snapshot_unlocked(path, false) {
-                Ok(_) => {
-                    let guard = self.notices.lock();
-                    guard
-                        .last()
-                        .filter(|notice| {
-                            notice.resource == "file history index"
-                                && match prev_notice.as_ref() {
-                                    None => true,
-                                    Some((resource, action, path)) => {
-                                        resource != &notice.resource
-                                            || action != &notice.action
-                                            || path != &notice.path
-                                    }
-                                }
-                        })
-                        .map(|notice| {
-                            log::warn!(
-                                "History index recovered while saving {}: {}",
-                                path.display(),
-                                notice.message
-                            );
-                            format!(
-                                "Local version history index was recovered: {}",
-                                notice.message
-                            )
-                        })
-                }
+                Ok((_, notices)) => notices
+                    .into_iter()
+                    .rev()
+                    .find(|notice| notice.resource == "file history index")
+                    .map(|notice| {
+                        log::warn!(
+                            "History index recovered while saving {}: {}",
+                            path.display(),
+                            notice.message
+                        );
+                        format!(
+                            "Local version history index was recovered: {}",
+                            notice.message
+                        )
+                    }),
                 Err(error) => {
                     log::warn!(
                         "Failed to capture pre-write history snapshot for {}: {error}",
@@ -304,7 +285,7 @@ impl HistoryStore {
 
     fn list_blocking(&self, path: &Path) -> AppResult<Vec<FileVersion>> {
         let directory = self.directory_for(path);
-        let entries = self.read_index(&directory)?;
+        let (entries, _) = self.read_index(&directory)?;
         Ok(entries
             .into_iter()
             .filter(|entry| directory.join(&entry.id).is_file())
@@ -329,13 +310,13 @@ impl HistoryStore {
         // old snapshots until `write_atomic_from_reader` has committed and
         // `snapshot_file` is closed. This prevents losing `version_id` on write
         // failure and avoids deleting an open file handle on Windows.
-        let prepared_backup = self.prepare_snapshot(path, true)?;
+        let (prepared_backup, _) = self.prepare_snapshot(path, true)?;
         let write_result = write_atomic_from_reader(path, &mut snapshot_file, MAX_SNAPSHOT_SIZE);
         drop(snapshot_file);
         match write_result {
             Ok(Some(_)) => {
                 if let Some(prepared) = prepared_backup {
-                    self.commit_snapshot(prepared)?;
+                    self.commit_snapshot(prepared, true)?;
                 }
                 Ok(true)
             }
@@ -386,26 +367,35 @@ impl HistoryStore {
         }
     }
 
-    fn snapshot_unlocked(&self, path: &Path, force: bool) -> AppResult<bool> {
-        let Some(prepared) = self.prepare_snapshot(path, force)? else {
-            return Ok(false);
+    fn snapshot_unlocked(
+        &self,
+        path: &Path,
+        force: bool,
+    ) -> AppResult<(bool, Vec<RecoveryNotice>)> {
+        let (prepared, notices) = self.prepare_snapshot(path, force)?;
+        let Some(prepared) = prepared else {
+            return Ok((false, notices));
         };
-        self.commit_snapshot(prepared)?;
-        Ok(true)
+        self.commit_snapshot(prepared, false)?;
+        Ok((true, notices))
     }
 
-    fn prepare_snapshot(&self, path: &Path, force: bool) -> AppResult<Option<PreparedSnapshot>> {
+    fn prepare_snapshot(
+        &self,
+        path: &Path,
+        force: bool,
+    ) -> AppResult<(Option<PreparedSnapshot>, Vec<RecoveryNotice>)> {
         let Some((mut source_file, declared_len, source_mtime_ms)) = open_snapshot_candidate(path)?
         else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
         let directory = self.directory_for(path);
-        let index = self.read_index(&directory)?;
+        let (index, notices) = self.read_index(&directory)?;
         if let Some(latest) = index.first() {
             let latest_path = directory.join(&latest.id);
             if latest_path.is_file() {
                 if !force && now_ms().saturating_sub(latest.saved_at) < MIN_SNAPSHOT_INTERVAL_MS {
-                    return Ok(None);
+                    return Ok((None, notices));
                 }
                 // Size + mtime alone can collide on coarse filesystems or
                 // after an external same-size edit restores the timestamp.
@@ -416,7 +406,7 @@ impl HistoryStore {
                     match files_equal_streaming(&mut source_file, &latest_path, MAX_SNAPSHOT_SIZE)?
                     {
                         StreamCompare::Equal | StreamCompare::SourceTooLarge => {
-                            return Ok(None);
+                            return Ok((None, notices));
                         }
                         StreamCompare::Different => {
                             source_file.seek(SeekFrom::Start(0))?;
@@ -447,31 +437,48 @@ impl HistoryStore {
         let Some(actual_len) =
             write_atomic_from_reader(&directory.join(&id), &mut source_file, MAX_SNAPSHOT_SIZE)?
         else {
-            return Ok(None);
+            return Ok((None, notices));
         };
-        Ok(Some(PreparedSnapshot {
-            directory,
-            index,
-            entry: HistoryIndexEntry {
-                id,
-                saved_at,
-                size: actual_len,
-                source_mtime_ms,
-            },
-        }))
+        Ok((
+            Some(PreparedSnapshot {
+                directory,
+                index,
+                entry: HistoryIndexEntry {
+                    id,
+                    saved_at,
+                    size: actual_len,
+                    source_mtime_ms,
+                },
+            }),
+            notices,
+        ))
     }
 
-    fn commit_snapshot(&self, mut prepared: PreparedSnapshot) -> AppResult<()> {
+    fn commit_snapshot(
+        &self,
+        mut prepared: PreparedSnapshot,
+        preserve_on_index_failure: bool,
+    ) -> AppResult<()> {
         let new_id = prepared.entry.id.clone();
+        let staged_path = prepared.directory.join(&new_id);
         prepared.index.insert(0, prepared.entry);
         let removed = prepared
             .index
             .split_off(prepared.index.len().min(MAX_VERSIONS));
         if let Err(error) = self.write_index(&prepared.directory, &prepared.index) {
+            if preserve_on_index_failure {
+                log::warn!(
+                    "failed to update history index in {} after restore; preserving pre-restore backup snapshot {} at {}: {error}",
+                    prepared.directory.display(),
+                    new_id,
+                    staged_path.display()
+                );
+                return Ok(());
+            }
             // wps_10 B4: the index on disk still describes the old version set,
             // so the snapshot written above is referenced nowhere and would be
             // an uncollectable orphan. Remove it before propagating.
-            if let Err(remove_error) = std::fs::remove_file(prepared.directory.join(&new_id)) {
+            if let Err(remove_error) = std::fs::remove_file(&staged_path) {
                 log::warn!(
                     "failed to remove orphaned snapshot {} in {} after index write failure: {remove_error}",
                     new_id,
@@ -499,16 +506,32 @@ impl HistoryStore {
         self.root.join(history_hash(&path_key(path)))
     }
 
-    fn read_index(&self, directory: &Path) -> AppResult<Vec<HistoryIndexEntry>> {
+    fn read_index(
+        &self,
+        directory: &Path,
+    ) -> AppResult<(Vec<HistoryIndexEntry>, Vec<RecoveryNotice>)> {
         let path = directory.join("index.json");
-        let file: HistoryIndexFile =
-            read_versioned_json(&path, "file history index", &self.notices)?;
-        Ok(file
+        let local_notices = new_recovery_notices();
+        let result: AppResult<HistoryIndexFile> =
+            read_versioned_json(&path, "file history index", &local_notices);
+        let captured = std::mem::take(&mut *local_notices.lock());
+        for notice in &captured {
+            push_recovery_notice(
+                &self.notices,
+                &notice.resource,
+                &notice.action,
+                Path::new(&notice.path),
+                notice.message.clone(),
+            );
+        }
+        let file = result?;
+        let entries = file
             .entries
             .into_iter()
             .filter(|entry| valid_version_id(&entry.id))
             .take(MAX_VERSIONS)
-            .collect())
+            .collect();
+        Ok((entries, captured))
     }
 
     fn write_index(&self, directory: &Path, entries: &[HistoryIndexEntry]) -> AppResult<()> {
@@ -1106,5 +1129,132 @@ mod tests {
             .await
             .expect_err("write_atomic error must still be propagated");
         assert!(!error.message.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_pre_restore_backup_and_returns_ok_true_when_index_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("restore-index-fail.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        std::fs::write(&document, b"version-1").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let first = store.list(&document).await.unwrap().remove(0);
+
+        // Overwrite document with unsaved pre-restore content.
+        std::fs::write(&document, b"unsaved-pre-restore-content").unwrap();
+
+        let history_dir = store.directory_for(&document);
+        let index_backup_blocker = history_dir.join("index.json.bak");
+        // Block `atomic_write_json` when updating `index.json`: `read_index` does not touch
+        // `index.json.bak` while `index.json` is valid, so `prepare_snapshot` and
+        // `write_atomic_from_reader` succeed before `write_index` fails trying to replace the dir.
+        std::fs::create_dir_all(&index_backup_blocker).unwrap();
+
+        let restored = store
+            .restore(&document, &first.id)
+            .await
+            .expect("restore must return Ok(true) after overwriting the target document");
+        assert!(restored);
+        assert_eq!(std::fs::read(&document).unwrap(), b"version-1");
+
+        // The staged pre-restore backup file must be preserved on disk instead of deleted.
+        let mut preserved_backups = Vec::new();
+        for entry in std::fs::read_dir(&history_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_file() && valid_version_id(&name) && name != first.id {
+                preserved_backups.push((name, std::fs::read(entry.path()).unwrap()));
+            }
+        }
+        assert_eq!(
+            preserved_backups.len(),
+            1,
+            "pre-restore backup file must be preserved when post-write index update fails"
+        );
+        assert_eq!(preserved_backups[0].1, b"unsaved-pre-restore-content");
+
+        // Pre-write snapshot must still clean up its orphaned staged file and propagate Err.
+        std::fs::write(&document, b"pre-write-snapshot-content").unwrap();
+        let before_count = std::fs::read_dir(&history_dir).unwrap().count();
+        assert!(
+            store.snapshot(&document, true).await.is_err(),
+            "pre-write snapshot must still propagate index write errors"
+        );
+        let after_count = std::fs::read_dir(&history_dir).unwrap().count();
+        assert_eq!(
+            after_count, before_count,
+            "pre-write snapshot must still remove its orphaned file when index write fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_with_snapshot_reports_recovery_warning_on_duplicate_and_concurrent_drain() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("recovery-warning.txt");
+        let notices = new_recovery_notices();
+        let store = HistoryStore::new_with_recovery(temp.path().join("history"), notices.clone());
+
+        std::fs::write(&document, b"v1").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let history_dir = store.directory_for(&document);
+        let index_path = history_dir.join("index.json");
+        let index_bak_path = history_dir.join("index.json.bak");
+
+        // Trigger backup restoration twice without draining global notices so the second call hits
+        // deduplication on identical `(resource, action, path)`.
+        std::fs::copy(&index_path, &index_bak_path).unwrap();
+        std::fs::remove_file(&index_path).unwrap();
+        let first_warning = store.write_with_snapshot(&document, b"v2").await.unwrap();
+        assert!(
+            first_warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Local version history index was recovered:")),
+            "first recovery must return a history warning"
+        );
+        assert_eq!(notices.lock().len(), 1);
+
+        std::fs::copy(&index_path, &index_bak_path).unwrap();
+        std::fs::remove_file(&index_path).unwrap();
+        let duplicate_warning = store.write_with_snapshot(&document, b"v3").await.unwrap();
+        assert!(
+            duplicate_warning
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Local version history index was recovered:")),
+            "repeated recovery with identical notice key must still return a history warning"
+        );
+        assert_eq!(
+            notices.lock().len(),
+            1,
+            "global recovery notices must remain deduplicated"
+        );
+
+        // Concurrent draining of global notices must never suppress per-call warning detection.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_drainer = Arc::clone(&stop);
+        let notices_drainer = Arc::clone(&notices);
+        let drainer = std::thread::spawn(move || {
+            while !stop_drainer.load(std::sync::atomic::Ordering::Relaxed) {
+                notices_drainer.lock().clear();
+                std::thread::yield_now();
+            }
+        });
+
+        for idx in 0..8 {
+            std::fs::write(&index_path, b"{corrupt").unwrap();
+            let warning = store
+                .write_with_snapshot(&document, format!("concurrent-{idx}").as_bytes())
+                .await
+                .unwrap();
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("Local version history index was recovered:")),
+                "concurrent notice draining must not suppress recovery warning on iteration {idx}"
+            );
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drainer.join().unwrap();
     }
 }
