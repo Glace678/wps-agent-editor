@@ -36,7 +36,13 @@ pub(super) fn directory_ids_match_index(
     if disk_ids.len() != indexed.len() {
         return Ok(false);
     }
-    Ok(indexed.iter().all(|summary| disk_ids.contains(&summary.id)))
+    let mut indexed_ids = HashSet::with_capacity(indexed.len());
+    for summary in indexed {
+        if !indexed_ids.insert(summary.id.as_str()) || !disk_ids.contains(&summary.id) {
+            return Ok(false);
+        }
+    }
+    Ok(indexed_ids.len() == disk_ids.len())
 }
 
 enum CappedReadIfPresent {
@@ -194,8 +200,77 @@ pub(super) fn record_oversized_notices(
 pub(super) fn quarantine_corrupt_records(
     corrupt: &[CorruptConversationRecord],
     notices: &RecoveryNotices,
-) {
+) -> AppResult<Vec<Arc<ConversationSummary>>> {
+    let mut recovered = Vec::new();
     for record in corrupt {
+        if let Some(id) = record
+            .path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|id| validate_conversation_id(id).is_ok())
+        {
+            let backup_path = record.path.with_file_name(format!("{id}.json.bak"));
+            if let Ok(CappedReadIfPresent::Present(backup_bytes)) = read_if_present(&backup_path) {
+                match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
+                    Ok(file) if file.conversation.summary.id == id => {
+                        match crate::state::quarantine(&record.path) {
+                            Ok(quarantined) => {
+                                match crate::files::atomic::write_atomic(
+                                    &record.path,
+                                    &backup_bytes,
+                                ) {
+                                    Ok(()) => {
+                                        recovered.push(Arc::new(file.conversation.summary));
+                                        push_recovery_notice(
+                                            notices,
+                                            "conversation record",
+                                            "restored-backup",
+                                            &record.path,
+                                            format!(
+                                                "Restored conversation {id} from a validated backup"
+                                            ),
+                                        );
+                                    }
+                                    Err(restore_error) => {
+                                        log::warn!(
+                                            "Could not restore conversation {id} from {}: {restore_error}",
+                                            backup_path.display()
+                                        );
+                                        push_recovery_notice(
+                                            notices,
+                                            "conversation record",
+                                            "quarantined",
+                                            &quarantined,
+                                            format!(
+                                                "Isolated damaged conversation record ({}); backup restore failed: {restore_error}",
+                                                record.reason
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) if error.code == crate::error::codes::NOT_FOUND => {}
+                            Err(error) => push_recovery_notice(
+                                notices,
+                                "conversation record",
+                                "record-corrupt",
+                                &record.path,
+                                format!(
+                                    "Skipped a damaged conversation record ({}): {error}",
+                                    record.reason
+                                ),
+                            ),
+                        }
+                        continue;
+                    }
+                    Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                        return Err(error);
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+
         match crate::state::quarantine(&record.path) {
             Ok(quarantined) => push_recovery_notice(
                 notices,
@@ -217,15 +292,19 @@ pub(super) fn quarantine_corrupt_records(
             ),
         }
     }
+    Ok(recovered)
 }
 
 pub(super) fn scan_conversation_records(
     root: &Path,
     notices: &RecoveryNotices,
 ) -> AppResult<Vec<Arc<ConversationSummary>>> {
-    let outcome = scan_conversation_records_raw(root)?;
+    let mut outcome = scan_conversation_records_raw(root)?;
     record_oversized_notices(&outcome.oversized, notices);
-    quarantine_corrupt_records(&outcome.corrupt, notices);
+    let recovered = quarantine_corrupt_records(&outcome.corrupt, notices)?;
+    for summary in recovered {
+        upsert_summary_into(&mut outcome.summaries, summary);
+    }
     Ok(outcome.summaries)
 }
 
@@ -236,16 +315,28 @@ pub(super) fn summaries_match(
     if left.len() != right.len() {
         return false;
     }
-    let left = left
+    let left_map = left
         .iter()
         .map(|summary| {
             (
                 summary.id.as_str(),
-                (summary.updated_at, summary.message_count),
+                (
+                    summary.updated_at,
+                    summary.message_count,
+                    summary.title.as_str(),
+                ),
             )
         })
         .collect::<HashMap<_, _>>();
+    if left_map.len() != right.len() {
+        return false;
+    }
     right.iter().all(|summary| {
-        left.get(summary.id.as_str()) == Some(&(summary.updated_at, summary.message_count))
+        left_map.get(summary.id.as_str())
+            == Some(&(
+                summary.updated_at,
+                summary.message_count,
+                summary.title.as_str(),
+            ))
     })
 }

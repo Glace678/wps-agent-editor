@@ -334,7 +334,7 @@ impl ConversationStore {
                 const MAX_RETRIES: usize = 2;
                 for _ in 0..=MAX_RETRIES {
                     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-                    let Ok(outcome) = scan_conversation_records_raw(&store.root) else {
+                    let Ok(mut outcome) = scan_conversation_records_raw(&store.root) else {
                         return;
                     };
                     if outcome.corrupt.is_empty()
@@ -348,8 +348,21 @@ impl ConversationStore {
                         continue;
                     }
                     record_oversized_notices(&outcome.oversized, &store.notices);
-                    quarantine_corrupt_records(&outcome.corrupt, &store.notices);
-                    if summaries_match(&store.summaries.read(), &outcome.summaries) {
+                    let Ok(recovered) =
+                        quarantine_corrupt_records(&outcome.corrupt, &store.notices)
+                    else {
+                        return;
+                    };
+                    let recovered_any = !recovered.is_empty();
+                    if recovered_any {
+                        store.write_epoch.fetch_add(1, Ordering::AcqRel);
+                        for summary in recovered {
+                            upsert_summary_into(&mut outcome.summaries, summary);
+                        }
+                    }
+                    if !recovered_any
+                        && summaries_match(&store.summaries.read(), &outcome.summaries)
+                    {
                         return;
                     }
                     if atomic_write_json(
@@ -397,22 +410,22 @@ impl ConversationStore {
     ) -> AppResult<ConversationRecord> {
         validate_conversation_id(id)?;
         let path = self.record_path(id);
-        let primary_error = match self.try_read_primary_record(id, &path, max_bytes)? {
+        let primary_failure = match self.try_read_primary_record(id, &path, max_bytes)? {
             Ok(record) => return Ok(record),
-            Err(error) => error,
+            Err(failure) => failure,
         };
 
         // Hold `write_gate` across the re-check and `.bak` restore so `get()`
         // cannot race with a concurrent `delete()` or `save()` to resurrect a
         // deleted file or clobber a newer write.
         let _gate = acquire_write_gate.then(|| self.write_gate.lock());
-        let primary_error = if acquire_write_gate {
+        let primary_failure = if acquire_write_gate {
             match self.try_read_primary_record(id, &path, max_bytes)? {
                 Ok(record) => return Ok(record),
-                Err(error) => error,
+                Err(failure) => failure,
             }
         } else {
-            primary_error
+            primary_failure
         };
 
         let backup = path.with_file_name(format!("{id}.json.bak"));
@@ -428,6 +441,7 @@ impl ConversationStore {
                         );
                     } else {
                         self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                        self.sync_restored_summary_locked(file.conversation.summary.clone());
                     }
                     push_recovery_notice(
                         &self.notices,
@@ -445,6 +459,11 @@ impl ConversationStore {
             }
         }
         drop(_gate);
+
+        let primary_error = match primary_failure {
+            PrimaryReadFailure::Missing(error) => return Err(error),
+            PrimaryReadFailure::Corrupt(error) => error,
+        };
 
         push_recovery_notice(
             &self.notices,
@@ -464,20 +483,43 @@ impl ConversationStore {
         })))
     }
 
+    fn sync_restored_summary_locked(&self, summary: ConversationSummary) {
+        let current = Arc::clone(&*self.summaries.read());
+        let mut candidate: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
+        upsert_summary_into(&mut candidate, Arc::new(summary));
+        if let Err(index_error) = atomic_write_json(
+            &self.index_path,
+            &ConversationIndexRef {
+                version: DATA_SCHEMA_VERSION,
+                conversations: &candidate,
+            },
+        ) {
+            log::warn!(
+                "Could not update conversation index after backup restore {}: {index_error}",
+                self.index_path.display()
+            );
+        } else {
+            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+        }
+    }
+
     /// Reads and decodes the primary `{id}.json` record.
     ///
     /// Returns:
     /// - `Ok(Ok(record))` when the primary file is valid.
-    /// - `Ok(Err(decode_error))` when the primary file was read but failed
-    ///   versioned JSON decoding (eligible for `.bak` fallback).
-    /// - `Err(fatal)` for I/O errors (`NotFound`, `PermissionDenied`, etc.),
+    /// - `Ok(Err(PrimaryReadFailure::Missing(_)))` when the primary file is
+    ///   absent (eligible for `write_gate`-protected `.bak` fallback).
+    /// - `Ok(Err(PrimaryReadFailure::Corrupt(_)))` when the primary file was
+    ///   read but failed versioned JSON decoding or id validation (eligible for
+    ///   `.bak` fallback).
+    /// - `Err(fatal)` for other I/O errors (`PermissionDenied`, etc.),
     ///   oversized files (`FILE_TOO_LARGE`), or `UNSUPPORTED_DATA_VERSION`.
     fn try_read_primary_record(
         &self,
         id: &str,
         path: &Path,
         max_bytes: usize,
-    ) -> AppResult<Result<ConversationRecord, AppError>> {
+    ) -> AppResult<Result<ConversationRecord, PrimaryReadFailure>> {
         let data = match read_capped_file(path, max_bytes) {
             Ok(data) => data,
             Err(CappedReadError::TooLarge { read_bytes }) => {
@@ -492,12 +534,19 @@ impl ConversationStore {
                     "readBytes": read_bytes,
                 })));
             }
+            Err(CappedReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Err(PrimaryReadFailure::Missing(error.into())));
+            }
             Err(CappedReadError::Io(error)) => return Err(error.into()),
         };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
-            Ok(file) => Ok(Ok(file.conversation)),
+            Ok(file) if file.conversation.summary.id == id => Ok(Ok(file.conversation)),
+            Ok(_) => Ok(Err(PrimaryReadFailure::Corrupt(AppError::new(
+                crate::error::codes::INVALID_DATA,
+                "Conversation id does not match its file name",
+            )))),
             Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => Err(error),
-            Err(error) => Ok(Err(error)),
+            Err(error) => Ok(Err(PrimaryReadFailure::Corrupt(error))),
         }
     }
 
@@ -840,6 +889,11 @@ impl ConversationStore {
             },
         )
     }
+}
+
+enum PrimaryReadFailure {
+    Missing(AppError),
+    Corrupt(AppError),
 }
 
 pub(super) enum CappedReadError {

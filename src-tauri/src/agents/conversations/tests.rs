@@ -441,6 +441,21 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
         |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
     ));
 
+    // In-memory `list()` and on-disk `index.json` should reflect the restored summary.
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "First Version");
+    let persisted_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0].id, id);
+    assert_eq!(persisted_index.conversations[0].title, "First Version");
+
     // Subsequent read succeeds directly from the restored primary even without `.bak`.
     fs::remove_file(&backup_path).unwrap();
     let reloaded = store.get(id).unwrap();
@@ -493,10 +508,12 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
 }
 
 #[test]
-fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
+fn get_recovers_missing_primary_from_valid_backup_and_syncs_index() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
-    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
     let id = "conv-missing-primary";
     store
         .save(ConversationSaveRequest {
@@ -523,11 +540,45 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
         })
         .unwrap();
 
-    fs::remove_file(root.join(format!("{id}.json"))).unwrap();
-    assert!(root.join(format!("{id}.json.bak")).is_file());
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::remove_file(&record_path).unwrap();
+    assert!(backup_path.is_file());
 
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "V1");
+    assert_eq!(recovered.messages.len(), 1);
+    assert_eq!(recovered.messages[0].content, "v1");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "V1");
+    let persisted_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0].id, id);
+    assert_eq!(persisted_index.conversations[0].title, "V1");
+
+    // When both primary and `.bak` are missing (including after `delete`), `get()` returns NOT_FOUND.
+    assert!(store.delete(id).unwrap());
     let error = store.get(id).unwrap_err();
     assert_eq!(error.code, crate::error::codes::NOT_FOUND);
+
+    let missing_error = store.get("never-existed-id").unwrap_err();
+    assert_eq!(missing_error.code, crate::error::codes::NOT_FOUND);
 }
 
 #[test]
@@ -681,13 +732,15 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
     fs::create_dir_all(&root).unwrap();
 
     let missing_notices = new_recovery_notices();
-    quarantine_corrupt_records(
+    assert!(quarantine_corrupt_records(
         &[CorruptConversationRecord {
             path: root.join("already-gone.json"),
             reason: "corrupt".into(),
         }],
         &missing_notices,
-    );
+    )
+    .unwrap()
+    .is_empty());
     assert!(missing_notices.lock().is_empty());
 
     #[cfg(unix)]
@@ -701,13 +754,15 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
         let fallback_notices = new_recovery_notices();
-        quarantine_corrupt_records(
+        assert!(quarantine_corrupt_records(
             &[CorruptConversationRecord {
                 path: corrupt_path.clone(),
                 reason: "invalid json".into(),
             }],
             &fallback_notices,
-        );
+        )
+        .unwrap()
+        .is_empty());
 
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1059,4 +1114,229 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .find(|summary| summary.id == "alpha")
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
+}
+
+#[test]
+fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-reopen-startup-scan";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-primary").unwrap();
+    // Force non-fast-path synchronous startup scan by removing index.json.
+    fs::remove_file(root.join("index.json")).unwrap();
+    let _ = fs::remove_file(root.join("index.json.bak"));
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    // Corrupt primary should be quarantined for forensics and restored from `.bak`.
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), b"{corrupt-primary");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "First Version");
+
+    let loaded = reopened.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "First Version");
+    assert_eq!(loaded.messages[0].content, "v1 message");
+}
+
+#[test]
+fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcile() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-reopen-fast-path";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-primary").unwrap();
+
+    // Keep `index.json` intact so `directory_ids_match_index` returns true and
+    // startup takes the fast path + `spawn_background_reconcile`.
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let restored_in_list = reopened
+            .list()
+            .iter()
+            .any(|summary| summary.id == id && summary.title == "First Version");
+        let has_notice = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation record" && notice.action == "restored-backup"
+        });
+        if restored_in_list && has_notice {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background reconcile to restore {id} from .bak"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), b"{corrupt-primary");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+
+    let loaded = reopened.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "First Version");
+    assert_eq!(loaded.messages[0].content, "v1 message");
+
+    let persisted_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0].id, id);
+    assert_eq!(persisted_index.conversations[0].title, "First Version");
+}
+
+#[test]
+fn directory_ids_match_index_rejects_duplicate_ids_and_reopen_preserves_all_conversations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    for (id, title) in [("conv-a", "Alpha"), ("conv-b", "Beta")] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(title.into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+    }
+    let summary_a = store
+        .list()
+        .iter()
+        .find(|summary| summary.id == "conv-a")
+        .cloned()
+        .unwrap();
+    drop(store);
+
+    // Duplicate `conv-a` in index so `index=[a, a]` while `disk={a, b}`.
+    let duplicate_indexed = vec![Arc::clone(&summary_a), Arc::clone(&summary_a)];
+    assert!(!directory_ids_match_index(&root, &duplicate_indexed).unwrap());
+
+    atomic_write_json(
+        &root.join("index.json"),
+        &ConversationIndexRef {
+            version: DATA_SCHEMA_VERSION,
+            conversations: &duplicate_indexed,
+        },
+    )
+    .unwrap();
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let ids: Vec<String> = reopened
+        .list()
+        .iter()
+        .map(|summary| summary.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"conv-a".to_owned()));
+    assert!(ids.contains(&"conv-b".to_owned()));
+    assert!(reopened.get("conv-b").is_ok());
+    assert!(notices
+        .lock()
+        .iter()
+        .any(|notice| notice.action == "rebuilt-index"));
 }
