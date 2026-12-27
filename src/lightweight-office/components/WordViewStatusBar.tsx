@@ -30,6 +30,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { findWordScrollContainer } from './WordDocumentLayout'
 
 export type WordViewMode = 'page' | 'outline' | 'reading' | 'web'
 
@@ -119,13 +120,79 @@ function measureTextBaseWidth(page: HTMLElement, currentScale: number): number {
   return Math.max(page.offsetWidth * 0.45, visualWidth / Math.max(currentScale, 0.01))
 }
 
-function calculateFitPercent(
+function resolveFitViewport(editorRoot: ParentNode): HTMLElement | null {
+  return (
+    findWordScrollContainer(editorRoot) ??
+    editorRoot.querySelector<HTMLElement>('.superdoc__sub-document')
+  )
+}
+
+function hasPositiveRect(rect: DOMRect | DOMRectReadOnly): boolean {
+  return (
+    Number.isFinite(rect.top) &&
+    Number.isFinite(rect.bottom) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  )
+}
+
+export function selectFitTargetPage(
+  editorRoot: ParentNode,
+  viewportOverride?: HTMLElement | null,
+): HTMLElement | null {
+  const viewport = viewportOverride ?? resolveFitViewport(editorRoot)
+  if (!viewport) return null
+  const vpRect = viewport.getBoundingClientRect()
+  if (!hasPositiveRect(vpRect)) return null
+
+  const validPages: Array<{ page: HTMLElement; rect: DOMRect }> = []
+  for (const page of Array.from(editorRoot.querySelectorAll<HTMLElement>('.superdoc-page'))) {
+    const rect = page.getBoundingClientRect()
+    if (hasPositiveRect(rect)) {
+      validPages.push({ page, rect })
+    }
+  }
+  if (validPages.length === 0) return null
+
+  const viewportCenterY = (vpRect.top + vpRect.bottom) / 2
+  let centerMatch: { page: HTMLElement; rect: DOMRect } | null = null
+  for (const entry of validPages) {
+    if (entry.rect.top <= viewportCenterY && entry.rect.bottom >= viewportCenterY) {
+      if (!centerMatch || entry.rect.width > centerMatch.rect.width) {
+        centerMatch = entry
+      }
+    }
+  }
+  if (centerMatch) return centerMatch.page
+
+  const OVERLAP_TIE_EPSILON = 0.5
+  let bestOverlap: { page: HTMLElement; rect: DOMRect; overlap: number } | null = null
+  for (const entry of validPages) {
+    const overlap = Math.min(entry.rect.bottom, vpRect.bottom) - Math.max(entry.rect.top, vpRect.top)
+    if (overlap <= 0) continue
+    if (
+      !bestOverlap ||
+      overlap > bestOverlap.overlap + OVERLAP_TIE_EPSILON ||
+      (Math.abs(overlap - bestOverlap.overlap) <= OVERLAP_TIE_EPSILON &&
+        entry.rect.width > bestOverlap.rect.width)
+    ) {
+      bestOverlap = { ...entry, overlap }
+    }
+  }
+  if (bestOverlap) return bestOverlap.page
+
+  return validPages[0].page
+}
+
+export function calculateFitPercent(
   editorRoot: HTMLElement,
   choice: FitZoomChoice,
   currentZoom: number,
 ): number | null {
-  const viewport = editorRoot.querySelector<HTMLElement>('.superdoc__sub-document')
-  const page = editorRoot.querySelector<HTMLElement>('.superdoc-page')
+  const viewport = resolveFitViewport(editorRoot)
+  const page = selectFitTargetPage(editorRoot, viewport)
   if (!viewport || !page) return null
 
   const pageRect = page.getBoundingClientRect()

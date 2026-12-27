@@ -957,3 +957,94 @@ export async function createMultiSectionA4Docx(): Promise<Uint8Array> {
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+/**
+ * Creates a 2-page mixed-orientation A4 DOCX fixture:
+ * - Page 1: Portrait A4 (11906 x 16838 twips ≈ 794 x 1123px)
+ * - Page 2: Landscape A4 (16838 x 11906 twips ≈ 1123 x 794px)
+ */
+export async function createMixedOrientationDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  const portraitSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const landscapeSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const portraitText =
+    'PORTRAIT-PAGE-1: Standard portrait A4 section content spanning across the text body for fit zoom regression verification.'
+  const landscapeText =
+    'LANDSCAPE-PAGE-2: Wide landscape A4 section content spanning across the full landscape text width so fit page-width, text-width, and whole-page measure this wider page accurately without horizontal overflow.'
+
+  const bodyXml = `
+    <w:p>
+      <w:r><w:t>${portraitText}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>${portraitSectPr}</w:pPr>
+      <w:r><w:t>PORTRAIT-PAGE-1-END</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>${landscapeText}</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="14000" w:type="dxa"/>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+          <w:left w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+          <w:bottom w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+          <w:right w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+          <w:insideH w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+          <w:insideV w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="4500"/>
+        <w:gridCol w:w="5000"/>
+        <w:gridCol w:w="4500"/>
+      </w:tblGrid>
+      <w:tr>
+        <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>LANDSCAPE-COL-LEFT</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>LANDSCAPE-COL-CENTER</w:t></w:r></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>LANDSCAPE-COL-RIGHT</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    ${landscapeSectPr}`
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyXml}</w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}

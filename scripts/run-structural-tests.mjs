@@ -161,6 +161,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-agent-ops.ts',
   'test-word-dirty-state.ts',
   'test-word-dom-observers.mjs',
+  'test-word-fit-zoom-active-page.mjs',
   'test-word-font-size-input.ts',
   'test-word-memory-cleanup.ts',
   'test-word-page-stitch-settle.mjs',
@@ -193,6 +194,7 @@ const NEEDS_TSX = new Set([
   'test-text-editor-shell-menu-actions.mjs',
   'test-use-popover-scroll-focus.mjs',
   'test-word-dom-observers.mjs',
+  'test-word-fit-zoom-active-page.mjs',
   'test-word-page-stitch-settle.mjs',
 ])
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
