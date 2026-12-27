@@ -12,6 +12,16 @@
   /* ------------------------------------------------------------------------
      Primary path: dedicated print-DPI container mounted by pdf-print.ts
      ------------------------------------------------------------------------ */
+  @page pdf-portrait {
+    size: portrait;
+    margin: 0;
+  }
+
+  @page pdf-landscape {
+    size: landscape;
+    margin: 0;
+  }
+
   html:has([data-pdf-print-root]),
   body:has([data-pdf-print-root]) {
     display: block !important;
@@ -67,6 +77,14 @@
   [data-pdf-print-root] [data-pdf-print-page]:last-child {
     break-after: auto;
     page-break-after: auto;
+  }
+
+  [data-pdf-print-root] [data-pdf-print-page][data-pdf-print-orientation="portrait"] {
+    page: pdf-portrait;
+  }
+
+  [data-pdf-print-root] [data-pdf-print-page][data-pdf-print-orientation="landscape"] {
+    page: pdf-landscape;
   }
 
   [data-pdf-print-root] [data-pdf-print-page] img {

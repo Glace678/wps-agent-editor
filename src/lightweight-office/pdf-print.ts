@@ -3,6 +3,9 @@ import { pdfViewSize } from './pdf/pdf-coordinates'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
 export const PDF_PRINT_PAGE_ATTR = 'data-pdf-print-page'
+export const PDF_PRINT_ORIENTATION_ATTR = 'data-pdf-print-orientation'
+
+export type PdfPrintOrientation = 'portrait' | 'landscape'
 
 /** Default print target resolution in DPI (72 PDF points = 1 inch). */
 export const DEFAULT_PRINT_DPI = 150
@@ -15,7 +18,7 @@ export const MAX_TOTAL_PRINT_PIXELS = 180_000_000
 /** Floor for per-page pixel budget so even huge documents remain legible. */
 const MIN_PRINT_PAGE_PIXELS = 400_000
 
-const FALLBACK_CLEANUP_MS = 1000
+export const FALLBACK_CLEANUP_MS = 30_000
 
 export interface PdfPrintRenderClient {
   render: (
@@ -70,6 +73,18 @@ export interface PdfPrintController {
 interface SavedScrollOffset {
   scrollTop: number
   scrollLeft: number
+}
+
+/**
+ * Determine the target printed sheet orientation for a PDF page under the
+ * active view rotation.
+ */
+export function computePrintPageOrientation(
+  page: Pick<PdfPageInfo, 'width' | 'height'>,
+  rotation: PdfRotation,
+): PdfPrintOrientation {
+  const view = pdfViewSize(page, rotation)
+  return view.width > view.height ? 'landscape' : 'portrait'
 }
 
 /**
@@ -156,6 +171,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   let pendingRaf: number | null = null
   let restoreScrollRaf: number | null = null
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+  let removeFallbackReturnListeners: (() => void) | null = null
   const activeBlobUrls: string[] = []
 
   const clearPendingRaf = () => {
@@ -169,10 +185,14 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   }
 
-  const clearFallbackTimer = () => {
+  const clearFallbackCleanup = () => {
     if (fallbackTimer !== null) {
       clearTimeout(fallbackTimer)
       fallbackTimer = null
+    }
+    if (removeFallbackReturnListeners) {
+      removeFallbackReturnListeners()
+      removeFallbackReturnListeners = null
     }
   }
 
@@ -217,7 +237,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
   const cleanupAfterPrint = () => {
     clearPendingRaf()
-    clearFallbackTimer()
+    clearFallbackCleanup()
     activeJobId += 1
     removeContainer()
     revokeAllBlobUrls()
@@ -231,7 +251,21 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   }
 
   const scheduleFallbackCleanup = () => {
-    clearFallbackTimer()
+    clearFallbackCleanup()
+    const onWindowReturn = () => {
+      if (disposed || isPrintMediaActive()) return
+      cleanupAfterPrint()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return
+      onWindowReturn()
+    }
+    window.addEventListener('focus', onWindowReturn)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    removeFallbackReturnListeners = () => {
+      window.removeEventListener('focus', onWindowReturn)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
     fallbackTimer = setTimeout(() => {
       fallbackTimer = null
       if (disposed || isPrintMediaActive()) return
@@ -256,6 +290,13 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     const initialClient = options.getClient()
     const initialPages = options.getPages()
     if (!initialClient || initialPages.length === 0) return false
+
+    // Ensure any previous print container, listeners, timers, and blob URLs
+    // are cleaned up before starting a new print job.
+    clearPendingRaf()
+    clearFallbackCleanup()
+    removeContainer()
+    revokeAllBlobUrls()
 
     printing = true
     const jobId = ++activeJobId
@@ -320,8 +361,10 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         const url = createUrl(new Blob([rendered.png], { type: 'image/png' }))
         activeBlobUrls.push(url)
 
+        const orientation = computePrintPageOrientation(pages[pageIndex], rotation)
         const sheet = document.createElement('div')
         sheet.setAttribute(PDF_PRINT_PAGE_ATTR, String(pageIndex + 1))
+        sheet.setAttribute(PDF_PRINT_ORIENTATION_ATTR, orientation)
         sheet.className = 'pdf-print-page'
 
         const img = document.createElement('img')

@@ -4,11 +4,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import {
+  computePrintPageOrientation,
   computePrintTargetWidth,
   createPdfPrintController,
   DEFAULT_PRINT_DPI,
+  FALLBACK_CLEANUP_MS,
   MAX_PRINT_PAGE_PIXELS,
   MAX_PRINT_PAGE_SIDE,
+  PDF_PRINT_ORIENTATION_ATTR,
   PDF_PRINT_PAGE_ATTR,
   PDF_PRINT_ROOT_ATTR,
   type PdfPrintProgress,
@@ -180,8 +183,10 @@ async function main() {
       assert.ok(printRoot, 'print root container must be mounted during print')
       const sheets = Array.from(printRoot.querySelectorAll(`[${PDF_PRINT_PAGE_ATTR}]`)) as HTMLElement[]
       assert.equal(sheets.length, 3)
+      const expectedOrientations = ['landscape', 'landscape', 'portrait']
       sheets.forEach((sheet, idx) => {
         assert.equal(sheet.getAttribute(PDF_PRINT_PAGE_ATTR), String(idx + 1))
+        assert.equal(sheet.getAttribute(PDF_PRINT_ORIENTATION_ATTR), expectedOrientations[idx])
         const img = sheet.querySelector('img')
         assert.ok(img, `page ${idx + 1} must contain an <img>`)
         assert.equal(img.getAttribute('src'), `blob:pdf-print-${idx}`)
@@ -416,13 +421,260 @@ async function main() {
     }
   }
 
-  // 7. @media print CSS & source wiring guards
+  // 7. Per-page orientation attributes across portrait, landscape, 90°/270° rotated, and mixed-orientation documents
+  {
+    const portraitPage: PdfPageInfo = { index: 0, width: 612, height: 792 }
+    const landscapePage: PdfPageInfo = { index: 1, width: 792, height: 612 }
+    const squarePage: PdfPageInfo = { index: 2, width: 600, height: 600 }
+
+    assert.equal(computePrintPageOrientation(portraitPage, 0), 'portrait')
+    assert.equal(computePrintPageOrientation(portraitPage, 90), 'landscape')
+    assert.equal(computePrintPageOrientation(portraitPage, 180), 'portrait')
+    assert.equal(computePrintPageOrientation(portraitPage, 270), 'landscape')
+    assert.equal(computePrintPageOrientation(landscapePage, 0), 'landscape')
+    assert.equal(computePrintPageOrientation(landscapePage, 90), 'portrait')
+    assert.equal(computePrintPageOrientation(landscapePage, 180), 'landscape')
+    assert.equal(computePrintPageOrientation(landscapePage, 270), 'portrait')
+    assert.equal(computePrintPageOrientation(squarePage, 0), 'portrait')
+    assert.equal(computePrintPageOrientation(squarePage, 90), 'portrait')
+
+    const mixedPages: PdfPageInfo[] = [portraitPage, landscapePage, portraitPage]
+    let currentRotation: PdfRotation = 0
+    let urlCounter = 0
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: targetWidth,
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => mixedPages,
+      getRotation: () => currentRotation,
+      createObjectURL: () => `blob:orient-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      currentRotation = 0
+      assert.equal(await controller.prepareAndPrint(), true)
+      const sheets0 = Array.from(
+        dom.window.document.querySelectorAll(`[${PDF_PRINT_ROOT_ATTR}] [${PDF_PRINT_PAGE_ATTR}]`),
+      ) as HTMLElement[]
+      assert.deepEqual(
+        sheets0.map((el) => el.getAttribute(PDF_PRINT_ORIENTATION_ATTR)),
+        ['portrait', 'landscape', 'portrait'],
+      )
+      controller.cleanupAfterPrint()
+
+      currentRotation = 90
+      assert.equal(await controller.prepareAndPrint(), true)
+      const sheets90 = Array.from(
+        dom.window.document.querySelectorAll(`[${PDF_PRINT_ROOT_ATTR}] [${PDF_PRINT_PAGE_ATTR}]`),
+      ) as HTMLElement[]
+      assert.deepEqual(
+        sheets90.map((el) => el.getAttribute(PDF_PRINT_ORIENTATION_ATTR)),
+        ['landscape', 'portrait', 'landscape'],
+      )
+      controller.cleanupAfterPrint()
+
+      currentRotation = 270
+      assert.equal(await controller.prepareAndPrint(), true)
+      const sheets270 = Array.from(
+        dom.window.document.querySelectorAll(`[${PDF_PRINT_ROOT_ATTR}] [${PDF_PRINT_PAGE_ATTR}]`),
+      ) as HTMLElement[]
+      assert.deepEqual(
+        sheets270.map((el) => el.getAttribute(PDF_PRINT_ORIENTATION_ATTR)),
+        ['landscape', 'portrait', 'landscape'],
+      )
+      controller.cleanupAfterPrint()
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 8. Guarded non-blocking WebView cleanup: stays mounted past 1000 ms, gates on print media exit,
+  //    cleans up on matchMedia('print') change, focus, or visible visibilitychange without leaking listeners
+  {
+    assert.equal(FALLBACK_CLEANUP_MS, 30_000, 'default fallback safety timeout must be 30000 ms')
+
+    let printMediaMatches = false
+    const mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
+    const originalMatchMedia = dom.window.matchMedia
+    dom.window.matchMedia = ((query: string) => ({
+      matches: query === 'print' ? printMediaMatches : false,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (typeof listener === 'function') {
+          mediaListeners.add(listener as (event: MediaQueryListEvent) => void)
+        }
+      },
+      removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+        if (typeof listener === 'function') {
+          mediaListeners.delete(listener as (event: MediaQueryListEvent) => void)
+        }
+      },
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => true,
+    })) as unknown as typeof dom.window.matchMedia
+
+    let visibilityState: DocumentVisibilityState = 'visible'
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    })
+
+    let activeFocusListeners = 0
+    let activeVisibilityListeners = 0
+    const origWinAdd = dom.window.addEventListener.bind(dom.window)
+    const origWinRemove = dom.window.removeEventListener.bind(dom.window)
+    const origDocAdd = dom.window.document.addEventListener.bind(dom.window.document)
+    const origDocRemove = dom.window.document.removeEventListener.bind(dom.window.document)
+
+    dom.window.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners += 1
+      return origWinAdd(type, listener, opts)
+    }) as typeof dom.window.addEventListener
+    dom.window.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners -= 1
+      return origWinRemove(type, listener, opts)
+    }) as typeof dom.window.removeEventListener
+    dom.window.document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners += 1
+      return origDocAdd(type, listener, opts)
+    }) as typeof dom.window.document.addEventListener
+    dom.window.document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners -= 1
+      return origDocRemove(type, listener, opts)
+    }) as typeof dom.window.document.removeEventListener
+
+    const pages: PdfPageInfo[] = [{ index: 0, width: 792, height: 612 }]
+    const revokedUrls: string[] = []
+    let urlCounter = 0
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 0.77),
+          png: new Uint8Array([9, 8, 7]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:guarded-${++urlCounter}`,
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      // 8a. Remains mounted past 1000 ms when window.print() returns non-blocking without afterprint
+      printMediaMatches = false
+      assert.equal(await controller.prepareAndPrint(), true)
+      assert.equal(activeFocusListeners, 1)
+      assert.equal(activeVisibilityListeners, 1)
+      await sleep(1100)
+      assert.equal(controller.isPrinting(), true, 'must remain active past 1000 ms in non-blocking WebView')
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), 'print root must remain mounted past 1000 ms')
+      assert.equal(revokedUrls.length, 0, 'blob URLs must not be revoked at 1000 ms')
+
+      // 8b. While print media is active, focus and visibilitychange must not tear down
+      printMediaMatches = true
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      visibilityState = 'visible'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(controller.isPrinting(), true)
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`))
+      assert.equal(revokedUrls.length, 0)
+
+      // 8c. matchMedia('print') change exit cleans up and removes fallback listeners
+      printMediaMatches = false
+      for (const listener of mediaListeners) {
+        listener({ matches: false } as MediaQueryListEvent)
+      }
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.deepEqual(revokedUrls, ['blob:guarded-1'])
+      assert.equal(activeFocusListeners, 0, 'focus listener must be removed after cleanup')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must be removed after cleanup')
+
+      // 8d. Window focus return cleans up when print media is inactive
+      assert.equal(await controller.prepareAndPrint(), true)
+      assert.equal(activeFocusListeners, 1)
+      assert.equal(activeVisibilityListeners, 1)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.deepEqual(revokedUrls, ['blob:guarded-1', 'blob:guarded-2'])
+      assert.equal(activeFocusListeners, 0)
+      assert.equal(activeVisibilityListeners, 0)
+
+      // 8e. visibilitychange ignores 'hidden' and cleans up on return to 'visible' when print media is inactive
+      assert.equal(await controller.prepareAndPrint(), true)
+      visibilityState = 'hidden'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(controller.isPrinting(), true, 'hidden visibilitychange must not clean up')
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`))
+
+      visibilityState = 'visible'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.deepEqual(revokedUrls, ['blob:guarded-1', 'blob:guarded-2', 'blob:guarded-3'])
+      assert.equal(activeFocusListeners, 0)
+      assert.equal(activeVisibilityListeners, 0)
+    } finally {
+      controller.dispose()
+      dom.window.matchMedia = originalMatchMedia
+      dom.window.addEventListener = origWinAdd
+      dom.window.removeEventListener = origWinRemove
+      dom.window.document.addEventListener = origDocAdd
+      dom.window.document.removeEventListener = origDocRemove
+    }
+    assert.equal(activeFocusListeners, 0)
+    assert.equal(activeVisibilityListeners, 0)
+  }
+
+  // 9. @media print CSS & source wiring guards
   {
     const pdfPrintCss = fs.readFileSync(
       path.join(root, 'src', 'lightweight-office', 'pdf-print.css'),
       'utf8',
     )
     assert.match(pdfPrintCss, /@media\s+print/, 'pdf-print.css must define @media print rules')
+    assert.match(
+      pdfPrintCss,
+      /@media\s+print[\s\S]*@page\s+pdf-portrait\s*\{[\s\S]*size:\s*portrait;[\s\S]*margin:\s*0;[\s\S]*\}/,
+      'pdf-print.css must define named @page pdf-portrait rule inside @media print',
+    )
+    assert.match(
+      pdfPrintCss,
+      /@media\s+print[\s\S]*@page\s+pdf-landscape\s*\{[\s\S]*size:\s*landscape;[\s\S]*margin:\s*0;[\s\S]*\}/,
+      'pdf-print.css must define named @page pdf-landscape rule inside @media print',
+    )
+    assert.doesNotMatch(
+      pdfPrintCss,
+      /@page\s*\{/,
+      'pdf-print.css must scope @page rules to named pages so other editors stay unaffected',
+    )
+    assert.match(
+      pdfPrintCss,
+      /\[data-pdf-print-root\]\s+\[data-pdf-print-page\]\[data-pdf-print-orientation="portrait"\]\s*\{[\s\S]*page:\s*pdf-portrait;/,
+      'pdf-print.css must bind portrait sheets to @page pdf-portrait',
+    )
+    assert.match(
+      pdfPrintCss,
+      /\[data-pdf-print-root\]\s+\[data-pdf-print-page\]\[data-pdf-print-orientation="landscape"\]\s*\{[\s\S]*page:\s*pdf-landscape;/,
+      'pdf-print.css must bind landscape sheets to @page pdf-landscape',
+    )
     assert.match(pdfPrintCss, /\[data-pdf-print-root\]/, 'pdf-print.css must style [data-pdf-print-root]')
     assert.match(pdfPrintCss, /visibility:\s*visible\s*!important/, 'pdf-print.css must override global visibility: hidden !important')
     assert.match(pdfPrintCss, /break-after:\s*page/, 'pdf-print.css must enforce one page per sheet')
