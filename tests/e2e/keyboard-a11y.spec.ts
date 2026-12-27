@@ -668,3 +668,131 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   await expect(colorMenu).toBeHidden()
   await expect(colorTrigger).toBeFocused()
 })
+
+test('AgentList listbox keyboard navigation, Tab to edit button, Enter/Space selection, Escape focus restore, and empty list', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, {
+    agents: [
+      {
+        id: 'writer',
+        name: 'Writer',
+        role: 'Assistant',
+        systemPrompt: 'Help edit documents.',
+        providerId: 'ollama',
+        model: 'llama3.2',
+        reasoning: null,
+        color: '#2563eb',
+        enabled: true,
+        description: null,
+      },
+      {
+        id: 'reviewer',
+        name: 'Reviewer',
+        role: 'Critic',
+        systemPrompt: 'Review carefully.',
+        providerId: 'ollama',
+        model: 'qwen2.5',
+        reasoning: null,
+        color: '#16a34a',
+        enabled: true,
+        description: null,
+      },
+      {
+        id: 'planner',
+        name: 'Planner',
+        role: 'Architect',
+        systemPrompt: 'Plan tasks.',
+        providerId: 'ollama',
+        model: 'deepseek-r1',
+        reasoning: null,
+        color: '#9333ea',
+        enabled: true,
+        description: null,
+      },
+    ],
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  const agentTrigger = page.getByTestId('agent-selector-trigger')
+  await expect(agentTrigger).toBeVisible()
+
+  // 1. Open via Enter -> focus transfers to active/first option button
+  await agentTrigger.focus()
+  await page.keyboard.press('Enter')
+  const agentList = page.getByTestId('agent-selector-list')
+  await expect(agentList).toBeVisible()
+
+  const writerOpt = page.getByTestId('agent-option-writer')
+  const reviewerOpt = page.getByTestId('agent-option-reviewer')
+  const plannerOpt = page.getByTestId('agent-option-planner')
+  await expect(writerOpt).toBeFocused()
+
+  // 2. ArrowDown / ArrowUp / End / Home traverse option buttons with wrap-around
+  await page.keyboard.press('ArrowDown')
+  await expect(reviewerOpt).toBeFocused()
+
+  if (process.env.WAE_AGENT_LIST_KBD_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_AGENT_LIST_KBD_SCREENSHOT })
+  }
+
+  await page.keyboard.press('End')
+  await expect(plannerOpt).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(writerOpt).toBeFocused()
+  await page.keyboard.press('ArrowUp')
+  await expect(plannerOpt).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(writerOpt).toBeFocused()
+
+  // 3. Tab reaches per-row edit button, and ArrowDown still moves to next option button
+  await page.keyboard.press('Tab')
+  await expect(page.getByTestId('agent-edit-writer')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(reviewerOpt).toBeFocused()
+
+  // 4. Enter selects the focused option, closes menu, and restores focus to trigger
+  await page.keyboard.press('Enter')
+  await expect(agentList).toBeHidden()
+  await expect(agentTrigger).toBeFocused()
+  await expect(agentTrigger).toContainText('Reviewer')
+
+  // 5. Reopen -> focus starts on newly active option (Reviewer), Space selects Planner & restores trigger focus
+  await page.keyboard.press('ArrowDown')
+  await expect(agentList).toBeVisible()
+  await expect(reviewerOpt).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(plannerOpt).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(agentList).toBeHidden()
+  await expect(agentTrigger).toBeFocused()
+  await expect(agentTrigger).toContainText('Planner')
+
+  // 6. Escape closes menu and restores focus to trigger
+  await page.keyboard.press('Enter')
+  await expect(agentList).toBeVisible()
+  await expect(plannerOpt).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(agentList).toBeHidden()
+  await expect(agentTrigger).toBeFocused()
+})
+
+test('AgentList handles empty agents list safely on open, arrow keys, and Escape', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, { agents: [] })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  const agentTrigger = page.getByTestId('agent-selector-trigger')
+  await expect(agentTrigger).toBeVisible()
+  await agentTrigger.focus()
+  await page.keyboard.press('Enter')
+  const agentList = page.getByTestId('agent-selector-list')
+  await expect(agentList).toBeVisible()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Escape')
+  await expect(agentList).toBeHidden()
+  await expect(agentTrigger).toBeFocused()
+})
+
