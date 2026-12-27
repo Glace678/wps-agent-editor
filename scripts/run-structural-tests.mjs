@@ -133,6 +133,7 @@ export const STRUCTURAL_TESTS = [
   'test-presentation-spaces.ts',
   'test-presentation-stage-layout.ts',
   'test-presentation-thumbnail-lru.ts',
+  'test-problems-view-coalesce-and-windowing.ts',
   'test-provider-catalog-cache.ts',
   'test-provider-settings-perf.ts',
   'test-recent-hover-details.mjs',
