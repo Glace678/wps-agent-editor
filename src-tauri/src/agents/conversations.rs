@@ -786,7 +786,17 @@ impl ConversationStore {
                         record.summary.updated_at =
                             record.summary.updated_at.max(existing.updated_at);
                     }
-                    self.write_record(&record)?;
+                    if let Err(error) = self.write_record(&record) {
+                        if any_changed {
+                            if let Err(index_error) = self.write_index() {
+                                log::warn!(
+                                    "Could not flush conversation index after Codex import record write failure for {}: {index_error}",
+                                    record.summary.id
+                                );
+                            }
+                        }
+                        return Err(error);
+                    }
                     result.messages = result.messages.saturating_add(record.messages.len());
                     if existed {
                         result.updated += 1;
@@ -823,11 +833,13 @@ impl ConversationStore {
         self.root.join(format!("{id}.json"))
     }
 
+    /// Caller must hold `self.write_gate` so concurrent writers remain serialized
+    /// while the candidate `Vec` is built outside `self.summaries.write()`.
     fn upsert_summary(&self, summary: ConversationSummary) {
-        let mut summaries = self.summaries.write();
-        let mut next: Vec<Arc<ConversationSummary>> = summaries.iter().cloned().collect();
+        let current = Arc::clone(&*self.summaries.read());
+        let mut next: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
         upsert_summary_into(&mut next, Arc::new(summary));
-        *summaries = Arc::new(next);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(next));
     }
 
     fn write_index(&self) -> AppResult<()> {
@@ -1006,25 +1018,29 @@ fn record_import_failure(result: &mut CodexImportResult, path: &Path, error: &st
     }
 }
 
+fn compare_summaries(
+    left: &ConversationSummary,
+    right: &ConversationSummary,
+) -> std::cmp::Ordering {
+    right
+        .updated_at
+        .cmp(&left.updated_at)
+        .then_with(|| left.title.cmp(&right.title))
+}
+
 fn upsert_summary_into(
     summaries: &mut Vec<Arc<ConversationSummary>>,
     summary: Arc<ConversationSummary>,
 ) {
-    if let Some(existing) = summaries.iter_mut().find(|item| item.id == summary.id) {
-        *existing = summary;
-    } else {
-        summaries.push(summary);
+    if let Some(existing_index) = summaries.iter().position(|item| item.id == summary.id) {
+        summaries.remove(existing_index);
     }
-    sort_summaries(summaries);
+    let insert_index = summaries.partition_point(|item| compare_summaries(item, &summary).is_le());
+    summaries.insert(insert_index, summary);
 }
 
 fn sort_summaries(summaries: &mut [Arc<ConversationSummary>]) {
-    summaries.sort_by(|left, right| {
-        right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.title.cmp(&right.title))
-    });
+    summaries.sort_by(|left, right| compare_summaries(left, right));
 }
 
 fn unix_millis() -> u64 {
@@ -1290,5 +1306,215 @@ mod concurrency_tests {
         assert_eq!(loaded.summary.id, record.summary.id);
         assert_eq!(loaded.messages.len(), 2);
         assert_eq!(loaded.messages[0].content, "Hello");
+    }
+
+    fn test_summary(id: &str, title: &str, updated_at: u64) -> Arc<ConversationSummary> {
+        Arc::new(ConversationSummary {
+            id: id.into(),
+            title: title.into(),
+            source: ConversationSource::Codex,
+            created_at: updated_at,
+            updated_at,
+            message_count: 1,
+            imported_message_count: 1,
+            source_thread_id: Some(id.into()),
+            project_path: None,
+            original_provider: Some("openai".into()),
+            original_model: None,
+            archived: false,
+            source_size: 128,
+            source_modified_at: updated_at,
+        })
+    }
+
+    #[test]
+    fn import_codex_flushes_index_when_later_record_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let id_1 = "01a0508c-c581-73f1-80e2-000000000001";
+        let id_2 = "01a0508c-c581-73f1-80e2-000000000002";
+        let id_3 = "01a0508c-c581-73f1-80e2-000000000003";
+        write_rollout_file(&sessions, id_1, 1);
+        write_rollout_file(&sessions, id_2, 1);
+        write_rollout_file(&sessions, id_3, 1);
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        // Pre-occupy the 3rd record target path with a non-empty directory so
+        // `write_record` deterministically fails on the 3rd conversation.
+        let blocker_dir = store.record_path(id_3);
+        fs::create_dir_all(&blocker_dir).unwrap();
+        fs::write(blocker_dir.join("blocker.txt"), b"prevent rename").unwrap();
+
+        let err = store.import_codex().unwrap_err();
+        assert!(
+            !err.message.is_empty(),
+            "expected error message from failed write_record"
+        );
+
+        // Disk records, in-memory `list()`, and re-parsed `index.json` must all
+        // consistently contain exactly the first 2 committed conversations.
+        assert!(store.record_path(id_1).is_file());
+        assert!(store.record_path(id_2).is_file());
+        assert!(store.record_path(id_3).is_dir());
+
+        let listed_ids: Vec<String> = store.list().iter().map(|item| item.id.clone()).collect();
+        assert_eq!(listed_ids.len(), 2);
+        assert!(listed_ids.contains(&id_1.to_owned()));
+        assert!(listed_ids.contains(&id_2.to_owned()));
+
+        let index_bytes = fs::read(&*store.index_path).unwrap();
+        let parsed_index: ConversationIndex =
+            decode_versioned_json(&index_bytes, "conversation index").unwrap();
+        let indexed_ids: Vec<String> = parsed_index
+            .conversations
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        assert_eq!(indexed_ids, listed_ids);
+    }
+
+    #[test]
+    fn import_codex_does_not_write_index_when_first_record_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let id_1 = "01a0508c-c581-73f1-80e2-000000000011";
+        write_rollout_file(&sessions, id_1, 1);
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+        assert!(!store.index_path.exists());
+
+        let blocker_dir = store.record_path(id_1);
+        fs::create_dir_all(&blocker_dir).unwrap();
+        fs::write(blocker_dir.join("blocker.txt"), b"prevent rename").unwrap();
+
+        assert!(store.import_codex().is_err());
+        assert!(store.list().is_empty());
+        assert!(!store.index_path.exists());
+    }
+
+    #[test]
+    fn upsert_summary_into_matches_sort_summaries_with_equal_timestamps() {
+        let inputs = vec![
+            test_summary("id-1", "Charlie", 1_000),
+            test_summary("id-2", "Alpha", 1_000),
+            test_summary("id-3", "Beta", 2_000),
+            test_summary("id-4", "Alpha", 1_000),
+            test_summary("id-5", "Delta", 500),
+            test_summary("id-6", "Bravo", 1_000),
+            // Update an existing id to a new timestamp and title.
+            test_summary("id-1", "Aardvark", 2_000),
+            // Update an existing id to tie on both updated_at and title.
+            test_summary("id-5", "Alpha", 1_000),
+        ];
+
+        let mut ordered = Vec::new();
+        let mut sorted = Vec::new();
+        for item in inputs {
+            upsert_summary_into(&mut ordered, Arc::clone(&item));
+
+            if let Some(existing) = sorted
+                .iter_mut()
+                .find(|entry: &&mut Arc<ConversationSummary>| entry.id == item.id)
+            {
+                *existing = item;
+            } else {
+                sorted.push(item);
+            }
+            sort_summaries(&mut sorted);
+
+            let ordered_keys: Vec<(&str, u64, &str)> = ordered
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.updated_at, entry.title.as_str()))
+                .collect();
+            let sorted_keys: Vec<(&str, u64, &str)> = sorted
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.updated_at, entry.title.as_str()))
+                .collect();
+            assert_eq!(ordered_keys, sorted_keys);
+        }
+    }
+
+    #[test]
+    fn bulk_import_codex_keeps_concurrent_list_responsive_and_ordered() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        const TOTAL: usize = 1_000;
+        for index in 0..TOTAL {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 1);
+        }
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_store = store.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            let mut latencies_ns = Vec::new();
+            let mut last_len = 0usize;
+            while !reader_done.load(Ordering::Relaxed) {
+                let start = std::time::Instant::now();
+                let snapshot = reader_store.list();
+                let elapsed_ns = start.elapsed().as_nanos() as u64;
+                assert!(snapshot.len() >= last_len);
+                assert!(snapshot.len() <= TOTAL);
+                last_len = snapshot.len();
+                latencies_ns.push(elapsed_ns);
+                std::thread::yield_now();
+            }
+            latencies_ns
+        });
+
+        let import_result = store.import_codex().unwrap();
+        done.store(true, Ordering::Relaxed);
+
+        let mut latencies_ns = reader.join().unwrap();
+        assert_eq!(import_result.imported, TOTAL);
+        assert!(!latencies_ns.is_empty());
+
+        latencies_ns.sort_unstable();
+        let p99_ns = latencies_ns[(latencies_ns.len() * 99) / 100];
+        assert!(
+            p99_ns < 50_000_000,
+            "expected concurrent list() p99 latency under 50ms, got {}ns",
+            p99_ns
+        );
+
+        let final_list = store.list();
+        assert_eq!(final_list.len(), TOTAL);
+        let mut expected_sorted: Vec<Arc<ConversationSummary>> =
+            final_list.iter().cloned().collect();
+        sort_summaries(&mut expected_sorted);
+        let final_ids: Vec<&str> = final_list.iter().map(|item| item.id.as_str()).collect();
+        let expected_ids: Vec<&str> = expected_sorted
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(final_ids, expected_ids);
     }
 }
