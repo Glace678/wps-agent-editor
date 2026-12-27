@@ -3,10 +3,138 @@ use crate::documents::ids::NumericIds;
 
 const NOTES_MASTER_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster";
+const STRICT_NOTES_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/notesMaster";
 const SLIDE_MASTER_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
+const STRICT_SLIDE_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/slideMaster";
+const COMMENT_AUTHORS_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/commentAuthors";
+const STRICT_COMMENT_AUTHORS_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/commentAuthors";
+const COMMENT_AUTHORS_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml";
+const SLIDE_MASTER_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml";
 const P14_PRESENTATION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 const MIN_SLIDE_MASTER_ID: u32 = 2_147_483_648;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OoxmlDialect {
+    Transitional,
+    Strict,
+}
+
+impl OoxmlDialect {
+    fn detect(package: &Package<'_>) -> AppResult<Self> {
+        let presentation_xml = package.part(package.presentation_part())?;
+        ensure_xml_limit(presentation_xml)?;
+        let mut reader = NsReader::from_reader(presentation_xml);
+        let mut depth = 0_usize;
+        for _ in 0..MAX_XML_EVENTS {
+            match reader.read_event().map_err(xml_error)? {
+                Event::Start(ref tag) | Event::Empty(ref tag) => {
+                    let ns = reader.resolver().resolve_element(tag.name()).0;
+                    if bound_namespace(ns, STRICT_PRESENTATION_NS) {
+                        return Ok(Self::Strict);
+                    }
+                    break;
+                }
+                Event::End(_) => {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        invalid_presentation("Unexpected closing tag in presentation XML")
+                    })?;
+                }
+                Event::DocType(_) => {
+                    return Err(invalid_presentation(
+                        "DTD declarations are not allowed in OOXML",
+                    ));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        let presentation_rels =
+            parse_relationships(package.part(package.presentation_rels_part())?)?;
+        if presentation_rels.iter().any(|rel| {
+            rel.relationship_type
+                .starts_with(STRICT_OFFICE_RELATIONSHIPS_NS)
+        }) {
+            return Ok(Self::Strict);
+        }
+        if let Some(root_rels_xml) = package.optional_part(PACKAGE_RELS_PART)? {
+            let root_rels = parse_relationships(root_rels_xml)?;
+            if root_rels.iter().any(|rel| {
+                rel.relationship_type == STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE
+                    || rel
+                        .relationship_type
+                        .starts_with(STRICT_OFFICE_RELATIONSHIPS_NS)
+            }) {
+                return Ok(Self::Strict);
+            }
+        }
+        Ok(Self::Transitional)
+    }
+
+    fn presentation_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => PRESENTATION_NS,
+            Self::Strict => STRICT_PRESENTATION_NS,
+        }
+    }
+
+    fn drawing_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => DRAWING_NS,
+            Self::Strict => STRICT_DRAWING_NS,
+        }
+    }
+
+    fn office_relationships_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => OFFICE_RELATIONSHIPS_NS,
+            Self::Strict => STRICT_OFFICE_RELATIONSHIPS_NS,
+        }
+    }
+
+    fn slide_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => SLIDE_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_SLIDE_RELATIONSHIP_TYPE,
+        }
+    }
+
+    fn slide_master_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => SLIDE_MASTER_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_SLIDE_MASTER_RELATIONSHIP_TYPE,
+        }
+    }
+
+    fn notes_master_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => NOTES_MASTER_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_NOTES_MASTER_RELATIONSHIP_TYPE,
+        }
+    }
+
+    fn comment_authors_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => COMMENT_AUTHORS_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_COMMENT_AUTHORS_RELATIONSHIP_TYPE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CommentAuthor {
+    id: u32,
+    name: String,
+    initials: String,
+    last_idx: u32,
+    clr_idx: u32,
+}
 
 pub(super) fn insert_cloned_slide(
     package: &mut Package<'_>,
@@ -15,11 +143,12 @@ pub(super) fn insert_cloned_slide(
     blank: bool,
     text: Option<&PresentationSlideText>,
 ) -> AppResult<usize> {
+    let dialect = OoxmlDialect::detect(package)?;
     let new_path = next_slide_path(package)?;
     let xml = if blank {
         let title = text.map_or("", |slide| slide.title.as_str());
         let body = text.map_or("", |slide| slide.body.as_str());
-        new_text_slide(title, body)?
+        new_text_slide(title, body, dialect)?
     } else {
         let source_len = package.part_len(template_path)?;
         package.check_part_budget(&new_path, source_len)?;
@@ -121,13 +250,16 @@ fn clone_slide_notes(
     modify_relationships(slide_rels, &HashSet::new(), &targets, &[])
 }
 
-fn new_text_slide(title: &str, body: &str) -> AppResult<Vec<u8>> {
+fn new_text_slide(title: &str, body: &str, dialect: OoxmlDialect) -> AppResult<Vec<u8>> {
+    let drawing_ns = dialect.drawing_ns();
+    let office_rel_ns = dialect.office_relationships_ns();
+    let presentation_ns = dialect.presentation_ns();
     let mut writer = Writer::new(Vec::with_capacity(title.len() + body.len() + 1_500));
     writer
         .get_mut()
         .write_all(
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{drawing_ns}\" xmlns:r=\"{office_rel_ns}\" xmlns:p=\"{presentation_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"
             )
             .as_bytes(),
         )
@@ -185,6 +317,7 @@ fn register_slide(
     after: Option<usize>,
     new_path: &str,
 ) -> AppResult<usize> {
+    let dialect = OoxmlDialect::detect(package)?;
     let presentation_part = package.presentation_part().to_owned();
     let presentation_rels_part = package.presentation_rels_part().to_owned();
     let xml = package.part(&presentation_part)?;
@@ -223,7 +356,7 @@ fn register_slide(
     } else {
         ("xmlns:r", "r:id")
     };
-    item.push_attribute((declaration, OFFICE_RELATIONSHIPS_NS));
+    item.push_attribute((declaration, dialect.office_relationships_ns()));
     item.push_attribute((attribute, relationship_id.as_str()));
     let mut writer = Writer::new(Vec::new());
     writer.write_event(Event::Empty(item)).map_err(xml_error)?;
@@ -235,7 +368,7 @@ fn register_slide(
         &HashMap::new(),
         &[Relationship {
             id: relationship_id,
-            relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+            relationship_type: dialect.slide_relationship_type().to_owned(),
             target,
             target_mode: None,
         }],
@@ -446,6 +579,103 @@ fn scrub_deleted_slide_references(
     ))
 }
 
+fn scrub_removed_relationship_ids(xml: &[u8], remove_ids: &HashSet<String>) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    if remove_ids.is_empty() {
+        return Ok(xml.to_vec());
+    }
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    let mut depth = 0_usize;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let mut has_removed_attr = false;
+                for attribute in tag.attributes() {
+                    let attribute = attribute.map_err(xml_error)?;
+                    let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attribute.key);
+                    if attr_local.as_ref() == b"id"
+                        && bound_namespace_matches(attr_ns, is_office_relationships_namespace)
+                    {
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        if remove_ids.contains(value.as_ref()) {
+                            has_removed_attr = true;
+                            break;
+                        }
+                    }
+                }
+                let out_tag = if has_removed_attr {
+                    let name = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
+                    let mut rebuilt = BytesStart::new(name);
+                    for attribute in tag.attributes() {
+                        let attribute = attribute.map_err(xml_error)?;
+                        let (attr_ns, attr_local) =
+                            reader.resolver().resolve_attribute(attribute.key);
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        if attr_local.as_ref() == b"id"
+                            && bound_namespace_matches(attr_ns, is_office_relationships_namespace)
+                            && remove_ids.contains(value.as_ref())
+                        {
+                            continue;
+                        }
+                        let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+                        rebuilt.push_attribute((key.as_str(), value.as_ref()));
+                    }
+                    rebuilt
+                } else {
+                    tag.to_owned()
+                };
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation("Slide XML depth limit exceeded"));
+                    }
+                    writer
+                        .write_event(Event::Start(out_tag))
+                        .map_err(xml_error)?;
+                } else {
+                    writer
+                        .write_event(Event::Empty(out_tag))
+                        .map_err(xml_error)?;
+                }
+            }
+            Event::End(end) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_presentation("Unexpected closing tag in slide XML"))?;
+                writer.write_event(Event::End(end)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => return Err(invalid_presentation("Unexpected end of slide XML")),
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation("Slide XML event limit exceeded"))
+}
+
 fn remove_cross_slide_references(
     package: &mut Package<'_>,
     slide_refs: &[SlideRef],
@@ -458,6 +688,7 @@ fn remove_cross_slide_references(
         .iter()
         .map(|rel| (rel.id.as_str(), rel))
         .collect::<HashMap<_, _>>();
+    let mut shared_notes_owners: HashMap<String, String> = HashMap::new();
     for (slide_idx, slide_ref) in slide_refs.iter().enumerate() {
         if slide_idx == removed_index {
             continue;
@@ -486,12 +717,96 @@ fn remove_cross_slide_references(
             let target = resolve_relationship_target(&other_slide_path, &rel.target)?;
             if target.eq_ignore_ascii_case(removed_slide_path) {
                 remove_ids.insert(rel.id);
+            } else if rel.relationship_type.ends_with("/notesSlide") {
+                shared_notes_owners
+                    .entry(target.to_ascii_lowercase())
+                    .or_insert_with(|| other_slide_path.clone());
             }
         }
         if !remove_ids.is_empty() {
             let rewritten =
                 modify_relationships(&other_rels_xml, &remove_ids, &HashMap::new(), &[])?;
             package.try_set_part(other_rels_path, rewritten)?;
+            let other_slide_xml = package.part(&other_slide_path)?.to_vec();
+            let scrubbed_slide_xml = scrub_removed_relationship_ids(&other_slide_xml, &remove_ids)?;
+            if scrubbed_slide_xml != other_slide_xml {
+                package.try_set_part(other_slide_path, scrubbed_slide_xml)?;
+            }
+        }
+    }
+
+    if !shared_notes_owners.is_empty() {
+        let removed_rels_path = relationships_part_name(removed_slide_path);
+        if let Some(removed_rels_xml) = package
+            .optional_part(&removed_rels_path)?
+            .map(ToOwned::to_owned)
+        {
+            let mut visited_notes = HashSet::new();
+            for rel in parse_relationships(&removed_rels_xml)? {
+                if !is_internal_target_mode(rel.target_mode.as_deref())?
+                    || !rel.relationship_type.ends_with("/notesSlide")
+                {
+                    continue;
+                }
+                let notes_path = resolve_relationship_target(removed_slide_path, &rel.target)?;
+                let notes_key = notes_path.to_ascii_lowercase();
+                if !visited_notes.insert(notes_key.clone()) {
+                    continue;
+                }
+                let Some(surviving_slide_path) = shared_notes_owners.get(&notes_key) else {
+                    continue;
+                };
+                let notes_rels_path = relationships_part_name(&notes_path);
+                let Some(notes_rels_xml) = package
+                    .optional_part(&notes_rels_path)?
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                let notes_rels = parse_relationships(&notes_rels_xml)?;
+                let mut has_surviving_backlink = false;
+                for notes_rel in &notes_rels {
+                    if is_internal_target_mode(notes_rel.target_mode.as_deref())?
+                        && is_slide_relationship(&notes_rel.relationship_type)
+                        && resolve_relationship_target(&notes_path, &notes_rel.target)?
+                            .eq_ignore_ascii_case(surviving_slide_path)
+                    {
+                        has_surviving_backlink = true;
+                        break;
+                    }
+                }
+                let mut notes_remove_ids = HashSet::new();
+                let mut notes_target_updates = HashMap::new();
+                for notes_rel in notes_rels {
+                    if !is_internal_target_mode(notes_rel.target_mode.as_deref())?
+                        || !is_slide_relationship(&notes_rel.relationship_type)
+                    {
+                        continue;
+                    }
+                    let backlink_target =
+                        resolve_relationship_target(&notes_path, &notes_rel.target)?;
+                    if backlink_target.eq_ignore_ascii_case(removed_slide_path) {
+                        if has_surviving_backlink {
+                            notes_remove_ids.insert(notes_rel.id);
+                        } else {
+                            notes_target_updates.insert(
+                                notes_rel.id,
+                                relative_target(&notes_path, surviving_slide_path)?,
+                            );
+                            has_surviving_backlink = true;
+                        }
+                    }
+                }
+                if !notes_remove_ids.is_empty() || !notes_target_updates.is_empty() {
+                    let rewritten = modify_relationships(
+                        &notes_rels_xml,
+                        &notes_remove_ids,
+                        &notes_target_updates,
+                        &[],
+                    )?;
+                    package.try_set_part(notes_rels_path, rewritten)?;
+                }
+            }
         }
     }
     Ok(())
@@ -567,6 +882,642 @@ fn find_unreferenced_slide_exclusive_parts(
         .collect())
 }
 
+fn collect_used_master_and_layout_ids(package: &Package<'_>) -> AppResult<NumericIds> {
+    let mut ids = NumericIds::new(MIN_SLIDE_MASTER_ID, u32::MAX);
+    let pres_xml = package.part(package.presentation_part())?;
+    ensure_xml_limit(pres_xml)?;
+    let mut reader = NsReader::from_reader(pres_xml);
+    let mut depth = 0_usize;
+    let mut in_sld_master = false;
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                if depth == 1
+                    && in_presentation_ns
+                    && tag.local_name().as_ref() == b"sldMasterIdLst"
+                {
+                    if is_start {
+                        in_sld_master = true;
+                    }
+                } else if depth == 2
+                    && in_sld_master
+                    && in_presentation_ns
+                    && tag.local_name().as_ref() == b"sldMasterId"
+                {
+                    if let Some(id) = optional_attribute_exact(tag, b"id", reader.decoder())?
+                        .and_then(|value| value.parse::<u32>().ok())
+                    {
+                        ids.reserve(id);
+                    }
+                }
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Presentation XML depth limit exceeded",
+                        ));
+                    }
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 && in_sld_master {
+                    in_sld_master = false;
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in presentation XML")
+                })?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => break,
+            Event::Eof => return Err(invalid_presentation("Unexpected end of presentation XML")),
+            _ => {}
+        }
+    }
+
+    let mut slide_master_parts = Vec::new();
+    let mut seen_masters = HashSet::new();
+    let presentation_part = package.presentation_part();
+    for rel in parse_relationships(package.part(package.presentation_rels_part())?)? {
+        if rel.relationship_type.ends_with("/slideMaster")
+            && is_internal_target_mode(rel.target_mode.as_deref())?
+        {
+            let target = resolve_relationship_target(presentation_part, &rel.target)?;
+            if package.contains(&target) && seen_masters.insert(target.to_ascii_lowercase()) {
+                slide_master_parts.push(target);
+            }
+        }
+    }
+    let content_types = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
+    for name in package.active_names() {
+        if content_types.for_part(name) == Some(SLIDE_MASTER_CONTENT_TYPE)
+            && seen_masters.insert(name.to_ascii_lowercase())
+        {
+            slide_master_parts.push(name.to_owned());
+        }
+    }
+
+    for master_path in slide_master_parts {
+        let master_xml = package.part(&master_path)?;
+        ensure_xml_limit(master_xml)?;
+        let mut master_reader = NsReader::from_reader(master_xml);
+        let mut master_depth = 0_usize;
+        let mut finished = false;
+        for _ in 0..MAX_XML_EVENTS {
+            let event = master_reader.read_event().map_err(xml_error)?;
+            match event {
+                Event::Start(ref tag) | Event::Empty(ref tag) => {
+                    let is_start = matches!(event, Event::Start(_));
+                    let in_presentation_ns = bound_namespace_matches(
+                        master_reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    );
+                    if in_presentation_ns && tag.local_name().as_ref() == b"sldLayoutId" {
+                        if let Some(id) =
+                            optional_attribute_exact(tag, b"id", master_reader.decoder())?
+                                .and_then(|value| value.parse::<u32>().ok())
+                        {
+                            ids.reserve(id);
+                        }
+                    }
+                    if is_start {
+                        master_depth += 1;
+                        if master_depth > MAX_XML_DEPTH {
+                            return Err(invalid_presentation(
+                                "Slide master XML depth limit exceeded",
+                            ));
+                        }
+                    }
+                }
+                Event::End(_) => {
+                    master_depth = master_depth.checked_sub(1).ok_or_else(|| {
+                        invalid_presentation("Unexpected closing tag in slide master XML")
+                    })?;
+                }
+                Event::DocType(_) => {
+                    return Err(invalid_presentation(
+                        "DTD declarations are not allowed in OOXML",
+                    ));
+                }
+                Event::Eof if master_depth == 0 => {
+                    finished = true;
+                    break;
+                }
+                Event::Eof => {
+                    return Err(invalid_presentation("Unexpected end of slide master XML"))
+                }
+                _ => {}
+            }
+        }
+        if !finished {
+            return Err(invalid_presentation(
+                "Slide master XML event limit exceeded",
+            ));
+        }
+    }
+
+    Ok(ids)
+}
+
+fn remap_slide_master_layout_ids(xml: &[u8], ids: &mut NumericIds) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    let mut depth = 0_usize;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                let out_tag = if in_presentation_ns && tag.local_name().as_ref() == b"sldLayoutId" {
+                    let new_id = ids.allocate().ok_or_else(|| {
+                        invalid_presentation("Slide master/layout ID space is full")
+                    })?;
+                    replace_attribute(tag, b"id", &new_id.to_string(), reader.decoder())?
+                } else {
+                    tag.to_owned()
+                };
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Slide master XML depth limit exceeded",
+                        ));
+                    }
+                    writer
+                        .write_event(Event::Start(out_tag))
+                        .map_err(xml_error)?;
+                } else {
+                    writer
+                        .write_event(Event::Empty(out_tag))
+                        .map_err(xml_error)?;
+                }
+            }
+            Event::End(end) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in slide master XML")
+                })?;
+                writer.write_event(Event::End(end)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => return Err(invalid_presentation("Unexpected end of slide master XML")),
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation(
+        "Slide master XML event limit exceeded",
+    ))
+}
+
+fn find_comment_authors_part(package: &Package<'_>) -> AppResult<Option<String>> {
+    let presentation_part = package.presentation_part();
+    for rel in parse_relationships(package.part(package.presentation_rels_part())?)? {
+        if rel.relationship_type.ends_with("/commentAuthors")
+            && is_internal_target_mode(rel.target_mode.as_deref())?
+        {
+            let target = resolve_relationship_target(presentation_part, &rel.target)?;
+            if package.contains(&target) {
+                return Ok(Some(target));
+            }
+        }
+    }
+    if package.contains("ppt/commentAuthors.xml") {
+        return Ok(Some("ppt/commentAuthors.xml".to_owned()));
+    }
+    Ok(None)
+}
+
+fn parse_comment_authors(xml: &[u8]) -> AppResult<Vec<CommentAuthor>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut depth = 0_usize;
+    let mut authors = Vec::new();
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                if in_presentation_ns && tag.local_name().as_ref() == b"cmAuthor" {
+                    let id = required_attribute_exact(tag, b"id", reader.decoder())?
+                        .parse::<u32>()
+                        .map_err(|_| {
+                            invalid_presentation("Comment author ID is not an unsigned integer")
+                        })?;
+                    let name = optional_attribute_exact(tag, b"name", reader.decoder())?
+                        .unwrap_or_default();
+                    let initials = optional_attribute_exact(tag, b"initials", reader.decoder())?
+                        .unwrap_or_default();
+                    let last_idx = optional_attribute_exact(tag, b"lastIdx", reader.decoder())?
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let clr_idx = optional_attribute_exact(tag, b"clrIdx", reader.decoder())?
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    authors.push(CommentAuthor {
+                        id,
+                        name,
+                        initials,
+                        last_idx,
+                        clr_idx,
+                    });
+                }
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Comment authors XML depth limit exceeded",
+                        ));
+                    }
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in comment authors XML")
+                })?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => return Ok(authors),
+            Event::Eof => {
+                return Err(invalid_presentation(
+                    "Unexpected end of comment authors XML",
+                ))
+            }
+            _ => {}
+        }
+    }
+    Err(invalid_presentation(
+        "Comment authors XML event limit exceeded",
+    ))
+}
+
+fn write_comment_author_element(
+    writer: &mut Writer<Vec<u8>>,
+    tag_name: &str,
+    author: &CommentAuthor,
+) -> AppResult<()> {
+    let id = author.id.to_string();
+    let last_idx = author.last_idx.to_string();
+    let clr_idx = author.clr_idx.to_string();
+    let mut elem = BytesStart::new(tag_name);
+    elem.push_attribute(("id", id.as_str()));
+    elem.push_attribute(("name", author.name.as_str()));
+    elem.push_attribute(("initials", author.initials.as_str()));
+    elem.push_attribute(("lastIdx", last_idx.as_str()));
+    elem.push_attribute(("clrIdx", clr_idx.as_str()));
+    writer.write_event(Event::Empty(elem)).map_err(xml_error)
+}
+
+fn append_comment_authors_xml(
+    existing_xml: Option<&[u8]>,
+    new_authors: &[CommentAuthor],
+    dialect: OoxmlDialect,
+) -> AppResult<Vec<u8>> {
+    let Some(xml) = existing_xml else {
+        let mut writer = Writer::new(Vec::with_capacity(256 + new_authors.len() * 128));
+        writer
+            .get_mut()
+            .write_all(
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{}\">",
+                    dialect.presentation_ns()
+                )
+                .as_bytes(),
+            )
+            .map_err(AppError::from)?;
+        for author in new_authors {
+            write_comment_author_element(&mut writer, "p:cmAuthor", author)?;
+        }
+        writer
+            .get_mut()
+            .write_all(b"</p:cmAuthorLst>")
+            .map_err(AppError::from)?;
+        let output = writer.into_inner();
+        ensure_xml_limit(&output)?;
+        return Ok(output);
+    };
+
+    ensure_xml_limit(xml)?;
+    if new_authors.is_empty() {
+        return Ok(xml.to_vec());
+    }
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + new_authors.len() * 128));
+    let mut depth = 0_usize;
+    let mut author_tag = "p:cmAuthor".to_owned();
+    let mut inserted = false;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Empty(tag)
+                if depth == 0
+                    && bound_namespace_matches(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    )
+                    && tag.local_name().as_ref() == b"cmAuthorLst" =>
+            {
+                let root_name = reader
+                    .decoder()
+                    .decode(tag.name().as_ref())
+                    .map_err(xml_error)?
+                    .into_owned();
+                author_tag = root_name.rsplit_once(':').map_or_else(
+                    || "cmAuthor".to_owned(),
+                    |(prefix, _)| format!("{prefix}:cmAuthor"),
+                );
+                writer
+                    .write_event(Event::Start(tag.into_owned()))
+                    .map_err(xml_error)?;
+                for author in new_authors {
+                    write_comment_author_element(&mut writer, &author_tag, author)?;
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new(root_name)))
+                    .map_err(xml_error)?;
+                inserted = true;
+            }
+            Event::Start(tag) => {
+                if depth == 0
+                    && bound_namespace_matches(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    )
+                    && tag.local_name().as_ref() == b"cmAuthorLst"
+                {
+                    let root_name = reader
+                        .decoder()
+                        .decode(tag.name().as_ref())
+                        .map_err(xml_error)?
+                        .into_owned();
+                    author_tag = root_name.rsplit_once(':').map_or_else(
+                        || "cmAuthor".to_owned(),
+                        |(prefix, _)| format!("{prefix}:cmAuthor"),
+                    );
+                }
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(invalid_presentation(
+                        "Comment authors XML depth limit exceeded",
+                    ));
+                }
+                writer
+                    .write_event(Event::Start(tag.into_owned()))
+                    .map_err(xml_error)?;
+            }
+            Event::End(end) => {
+                if depth == 1 && end.local_name().as_ref() == b"cmAuthorLst" && !inserted {
+                    for author in new_authors {
+                        write_comment_author_element(&mut writer, &author_tag, author)?;
+                    }
+                    inserted = true;
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in comment authors XML")
+                })?;
+                writer.write_event(Event::End(end)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                if !inserted {
+                    return Err(invalid_presentation(
+                        "Comment authors root element is missing",
+                    ));
+                }
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => {
+                return Err(invalid_presentation(
+                    "Unexpected end of comment authors XML",
+                ))
+            }
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation(
+        "Comment authors XML event limit exceeded",
+    ))
+}
+
+fn merge_comment_authors(
+    source: &Package<'_>,
+    destination: &mut Package<'_>,
+    dialect: OoxmlDialect,
+) -> AppResult<HashMap<u32, u32>> {
+    let Some(source_authors_path) = find_comment_authors_part(source)? else {
+        return Ok(HashMap::new());
+    };
+    let source_authors = parse_comment_authors(source.part(&source_authors_path)?)?;
+    if source_authors.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let existing_dest_path = find_comment_authors_part(destination)?;
+    let existing_dest_xml = match existing_dest_path.as_deref() {
+        Some(path) => Some(destination.part(path)?.to_vec()),
+        None => None,
+    };
+    let dest_authors = match existing_dest_xml.as_deref() {
+        Some(xml) => parse_comment_authors(xml)?,
+        None => Vec::new(),
+    };
+
+    let mut author_ids = NumericIds::new(0, u32::MAX);
+    let mut clr_ids = NumericIds::new(0, u32::MAX);
+    for author in &dest_authors {
+        author_ids.reserve(author.id);
+        clr_ids.reserve(author.clr_idx);
+    }
+
+    let mut author_map = HashMap::new();
+    let mut claimed_existing_ids = HashSet::new();
+    let mut new_authors = Vec::new();
+    for src in source_authors {
+        if let Some(existing) = dest_authors.iter().find(|candidate| {
+            candidate.name == src.name
+                && candidate.initials == src.initials
+                && !claimed_existing_ids.contains(&candidate.id)
+        }) {
+            claimed_existing_ids.insert(existing.id);
+            author_map.insert(src.id, existing.id);
+        } else {
+            let new_id = author_ids
+                .allocate()
+                .ok_or_else(|| invalid_presentation("Comment author ID space is full"))?;
+            let new_clr_idx = clr_ids
+                .allocate()
+                .ok_or_else(|| invalid_presentation("Comment author color ID space is full"))?;
+            author_map.insert(src.id, new_id);
+            new_authors.push(CommentAuthor {
+                id: new_id,
+                name: src.name,
+                initials: src.initials,
+                last_idx: src.last_idx,
+                clr_idx: new_clr_idx,
+            });
+        }
+    }
+
+    if let Some(dest_path) = existing_dest_path {
+        if !new_authors.is_empty() {
+            let merged_xml =
+                append_comment_authors_xml(existing_dest_xml.as_deref(), &new_authors, dialect)?;
+            destination.try_set_part(dest_path, merged_xml)?;
+        }
+    } else {
+        let dest_path = "ppt/commentAuthors.xml".to_owned();
+        let merged_xml = append_comment_authors_xml(None, &new_authors, dialect)?;
+        destination.try_set_part(dest_path.clone(), merged_xml)?;
+
+        let presentation_part = destination.presentation_part().to_owned();
+        let presentation_rels_part = destination.presentation_rels_part().to_owned();
+        let pres_rels = parse_relationships(destination.part(&presentation_rels_part)?)?;
+        let has_rel = pres_rels.iter().any(|rel| {
+            rel.relationship_type.ends_with("/commentAuthors")
+                && is_internal_target_mode(rel.target_mode.as_deref()).unwrap_or(false)
+                && resolve_relationship_target(&presentation_part, &rel.target)
+                    .is_ok_and(|target| target.eq_ignore_ascii_case(&dest_path))
+        });
+        if !has_rel {
+            let relationship_id = next_relationship_id(&pres_rels);
+            let target = relative_target(&presentation_part, &dest_path)?;
+            let updated_rels = modify_relationships(
+                destination.part(&presentation_rels_part)?,
+                &HashSet::new(),
+                &HashMap::new(),
+                &[Relationship {
+                    id: relationship_id,
+                    relationship_type: dialect.comment_authors_relationship_type().to_owned(),
+                    target,
+                    target_mode: None,
+                }],
+            )?;
+            destination.try_set_part(presentation_rels_part, updated_rels)?;
+        }
+        let updated_ct = modify_content_types(
+            destination.part(CONTENT_TYPES_PART)?,
+            &[],
+            &[(dest_path, COMMENT_AUTHORS_CONTENT_TYPE.to_owned())],
+        )?;
+        destination.try_set_part(CONTENT_TYPES_PART.to_owned(), updated_ct)?;
+    }
+
+    Ok(author_map)
+}
+
+fn remap_comment_author_ids(xml: &[u8], author_map: &HashMap<u32, u32>) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    if author_map.is_empty() {
+        return Ok(xml.to_vec());
+    }
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    let mut depth = 0_usize;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                let out_tag = if in_presentation_ns && tag.local_name().as_ref() == b"cm" {
+                    if let Some(mapped_id) =
+                        optional_attribute_exact(tag, b"authorId", reader.decoder())?
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .and_then(|old_id| author_map.get(&old_id).copied())
+                    {
+                        replace_attribute(
+                            tag,
+                            b"authorId",
+                            &mapped_id.to_string(),
+                            reader.decoder(),
+                        )?
+                    } else {
+                        tag.to_owned()
+                    }
+                } else {
+                    tag.to_owned()
+                };
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation("Comments XML depth limit exceeded"));
+                    }
+                    writer
+                        .write_event(Event::Start(out_tag))
+                        .map_err(xml_error)?;
+                } else {
+                    writer
+                        .write_event(Event::Empty(out_tag))
+                        .map_err(xml_error)?;
+                }
+            }
+            Event::End(end) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in comments XML")
+                })?;
+                writer.write_event(Event::End(end)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => return Err(invalid_presentation("Unexpected end of comments XML")),
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation("Comments XML event limit exceeded"))
+}
+
 pub(super) fn import_slide(
     source: &Package<'_>,
     destination: &mut Package<'_>,
@@ -574,6 +1525,7 @@ pub(super) fn import_slide(
     after: Option<usize>,
     mapping: &mut HashMap<String, String>,
 ) -> AppResult<usize> {
+    let dialect = OoxmlDialect::detect(destination)?;
     let destination_slide = lookup_mapped_path(mapping, source_slide)
         .cloned()
         .ok_or_else(|| invalid_presentation("Imported slide path was not allocated"))?;
@@ -582,14 +1534,20 @@ pub(super) fn import_slide(
     let mut notes_master_to_register = None;
     let mut slide_masters_to_register = Vec::new();
     let mut content_overrides = Vec::new();
+    let mut master_and_layout_ids = collect_used_master_and_layout_ids(destination)?;
+    let mut comment_author_map: Option<HashMap<u32, u32>> = None;
     copy_part_graph(
         source,
         destination,
         source_slide,
         &destination_slide,
+        None,
+        dialect,
         &mut destination_notes_master,
         &mut notes_master_to_register,
         &mut slide_masters_to_register,
+        &mut master_and_layout_ids,
+        &mut comment_author_map,
         &source_types,
         mapping,
         &mut content_overrides,
@@ -604,10 +1562,15 @@ pub(super) fn import_slide(
         destination.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     }
     for slide_master_path in slide_masters_to_register {
-        register_slide_master(destination, &slide_master_path)?;
+        register_slide_master(
+            destination,
+            &slide_master_path,
+            &mut master_and_layout_ids,
+            dialect,
+        )?;
     }
     if let Some(notes_master_path) = notes_master_to_register {
-        register_notes_master(destination, &notes_master_path)?;
+        register_notes_master(destination, &notes_master_path, dialect)?;
     }
     register_slide(destination, after, &destination_slide)
 }
@@ -618,9 +1581,13 @@ fn copy_part_graph(
     destination: &mut Package<'_>,
     source_part: &str,
     destination_part: &str,
+    relationship_type: Option<&str>,
+    dialect: OoxmlDialect,
     destination_notes_master: &mut Option<String>,
     notes_master_to_register: &mut Option<String>,
     slide_masters_to_register: &mut Vec<String>,
+    master_and_layout_ids: &mut NumericIds,
+    comment_author_map: &mut Option<HashMap<u32, u32>>,
     source_types: &ContentTypes,
     mapping: &mut HashMap<String, String>,
     content_overrides: &mut Vec<(String, String)>,
@@ -636,7 +1603,24 @@ fn copy_part_graph(
     }
     let source_len = source.part_len(source_part)?;
     destination.check_part_budget(destination_part, source_len)?;
-    let data = source.part(source_part)?.to_vec();
+    let raw_data = source.part(source_part)?;
+    let is_slide_master = relationship_type.is_some_and(|rel| rel.ends_with("/slideMaster"))
+        || source_types.for_part(source_part) == Some(SLIDE_MASTER_CONTENT_TYPE);
+    let is_comments = relationship_type.is_some_and(|rel| rel.ends_with("/comments"));
+    let data = if is_slide_master {
+        remap_slide_master_layout_ids(raw_data, master_and_layout_ids)?
+    } else if is_comments {
+        let author_map = match comment_author_map {
+            Some(existing) => existing,
+            None => {
+                let merged = merge_comment_authors(source, destination, dialect)?;
+                comment_author_map.insert(merged)
+            }
+        };
+        remap_comment_author_ids(raw_data, author_map)?
+    } else {
+        raw_data.to_vec()
+    };
     destination.try_set_part(destination_part.to_owned(), data)?;
     if !destination_part.ends_with(".rels") {
         if let Some(content_type) = source_types.for_part(source_part) {
@@ -694,9 +1678,13 @@ fn copy_part_graph(
                 destination,
                 &dependency_source,
                 &dependency_destination,
+                Some(&relationship.relationship_type),
+                dialect,
                 destination_notes_master,
                 notes_master_to_register,
                 slide_masters_to_register,
+                master_and_layout_ids,
+                comment_author_map,
                 source_types,
                 mapping,
                 content_overrides,
@@ -709,7 +1697,12 @@ fn copy_part_graph(
     Ok(())
 }
 
-fn register_slide_master(package: &mut Package<'_>, slide_master_path: &str) -> AppResult<()> {
+fn register_slide_master(
+    package: &mut Package<'_>,
+    slide_master_path: &str,
+    master_and_layout_ids: &mut NumericIds,
+    dialect: OoxmlDialect,
+) -> AppResult<()> {
     let presentation_part = package.presentation_part().to_owned();
     let presentation_rels_part = package.presentation_rels_part().to_owned();
     let relationships = parse_relationships(package.part(&presentation_rels_part)?)?;
@@ -731,19 +1724,25 @@ fn register_slide_master(package: &mut Package<'_>, slide_master_path: &str) -> 
         &HashMap::new(),
         &[Relationship {
             id: relationship_id.clone(),
-            relationship_type: SLIDE_MASTER_RELATIONSHIP_TYPE.to_owned(),
+            relationship_type: dialect.slide_master_relationship_type().to_owned(),
             target,
             target_mode: None,
         }],
     )?;
     let xml = package.part(&presentation_part)?;
-    let presentation = insert_slide_master_id(xml, &relationship_id)?;
+    let presentation =
+        insert_slide_master_id(xml, &relationship_id, master_and_layout_ids, dialect)?;
     package.try_set_part(presentation_part, presentation)?;
     package.try_set_part(presentation_rels_part, rels)?;
     Ok(())
 }
 
-fn insert_slide_master_id(xml: &[u8], relationship_id: &str) -> AppResult<Vec<u8>> {
+fn insert_slide_master_id(
+    xml: &[u8],
+    relationship_id: &str,
+    master_ids: &mut NumericIds,
+    dialect: OoxmlDialect,
+) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
     let mut reader = NsReader::from_reader(xml);
     let mut depth = 0_usize;
@@ -757,7 +1756,6 @@ fn insert_slide_master_id(xml: &[u8], relationship_id: &str) -> AppResult<Vec<u8
     let mut before_sld_id_lst: Option<usize> = None;
     let mut first_child_start: Option<usize> = None;
     let mut root_end_offset: Option<usize> = None;
-    let mut master_ids = NumericIds::new(MIN_SLIDE_MASTER_ID, u32::MAX);
 
     for _ in 0..MAX_XML_EVENTS {
         let start = reader.buffer_position() as usize;
@@ -869,7 +1867,7 @@ fn insert_slide_master_id(xml: &[u8], relationship_id: &str) -> AppResult<Vec<u8
                 let id_str = master_id.to_string();
                 let mut entry = BytesStart::new(entry_tag.as_str());
                 entry.push_attribute(("id", id_str.as_str()));
-                entry.push_attribute((declaration, OFFICE_RELATIONSHIPS_NS));
+                entry.push_attribute((declaration, dialect.office_relationships_ns()));
                 entry.push_attribute((attribute, relationship_id));
 
                 if let Some(offset) = list_end_offset {
@@ -929,7 +1927,11 @@ fn find_presentation_notes_master(package: &Package<'_>) -> AppResult<Option<Str
     Ok(None)
 }
 
-fn register_notes_master(package: &mut Package<'_>, notes_master_path: &str) -> AppResult<()> {
+fn register_notes_master(
+    package: &mut Package<'_>,
+    notes_master_path: &str,
+    dialect: OoxmlDialect,
+) -> AppResult<()> {
     let presentation_part = package.presentation_part().to_owned();
     let presentation_rels_part = package.presentation_rels_part().to_owned();
     let relationships = parse_relationships(package.part(&presentation_rels_part)?)?;
@@ -941,19 +1943,23 @@ fn register_notes_master(package: &mut Package<'_>, notes_master_path: &str) -> 
         &HashMap::new(),
         &[Relationship {
             id: relationship_id.clone(),
-            relationship_type: NOTES_MASTER_RELATIONSHIP_TYPE.to_owned(),
+            relationship_type: dialect.notes_master_relationship_type().to_owned(),
             target,
             target_mode: None,
         }],
     )?;
     let xml = package.part(&presentation_part)?;
-    let presentation = insert_notes_master_id_lst(xml, &relationship_id)?;
+    let presentation = insert_notes_master_id_lst(xml, &relationship_id, dialect)?;
     package.try_set_part(presentation_part, presentation)?;
     package.try_set_part(presentation_rels_part, rels)?;
     Ok(())
 }
 
-fn insert_notes_master_id_lst(xml: &[u8], relationship_id: &str) -> AppResult<Vec<u8>> {
+fn insert_notes_master_id_lst(
+    xml: &[u8],
+    relationship_id: &str,
+    dialect: OoxmlDialect,
+) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
     let mut reader = NsReader::from_reader(xml);
     let mut depth = 0_usize;
@@ -1057,7 +2063,7 @@ fn insert_notes_master_id_lst(xml: &[u8], relationship_id: &str) -> AppResult<Ve
                     .write_event(Event::Start(BytesStart::new(list_tag.as_str())))
                     .map_err(xml_error)?;
                 let mut entry = BytesStart::new(entry_tag.as_str());
-                entry.push_attribute((declaration, OFFICE_RELATIONSHIPS_NS));
+                entry.push_attribute((declaration, dialect.office_relationships_ns()));
                 entry.push_attribute((attribute, relationship_id));
                 writer.write_event(Event::Empty(entry)).map_err(xml_error)?;
                 writer
@@ -2484,5 +3490,746 @@ mod tests {
             reused_slides[1]
         );
         assert_no_dangling_internal_relationships(&reused);
+    }
+}
+
+#[cfg(test)]
+mod ooxml_integrity_tests {
+    use super::*;
+
+    const SLIDE_MASTER_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml";
+    const SLIDE_LAYOUT_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+    const NOTES_SLIDE_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+    const NOTES_MASTER_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml";
+    const COMMENTS_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.comments+xml";
+    const COMMENT_AUTHORS_CT: &str =
+        "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml";
+
+    fn zip_entries(entries: BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn assert_no_dangling_internal_relationships(pptx: &[u8]) {
+        let package = Package::open(pptx).unwrap();
+        for name in package.active_names() {
+            if !name.ends_with(".rels") {
+                continue;
+            }
+            let owner = if name == "_rels/.rels" {
+                String::new()
+            } else if let Some((parent, file)) = name.rsplit_once("/_rels/") {
+                let stem = file.strip_suffix(".rels").unwrap();
+                format!("{parent}/{stem}")
+            } else {
+                continue;
+            };
+            let rels = parse_relationships(package.part(name).unwrap()).unwrap();
+            for rel in rels {
+                if is_internal_target_mode(rel.target_mode.as_deref()).unwrap() {
+                    let target = resolve_relationship_target(&owner, &rel.target).unwrap();
+                    assert!(
+                        package.contains(&target),
+                        "dangling relationship in {name} (id={}): target {target} missing",
+                        rel.id
+                    );
+                }
+            }
+        }
+    }
+
+    fn extract_element_u32_ids(xml: &[u8], element_local_name: &[u8]) -> Vec<u32> {
+        let mut reader = NsReader::from_reader(xml);
+        let mut ids = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(tag) | Event::Empty(tag) => {
+                    if bound_namespace_matches(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    ) && tag.local_name().as_ref() == element_local_name
+                    {
+                        if let Some(id) = optional_attribute_exact(&tag, b"id", reader.decoder())
+                            .unwrap()
+                            .and_then(|v| v.parse::<u32>().ok())
+                        {
+                            ids.push(id);
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        ids
+    }
+
+    fn extract_comment_author_entries(xml: &[u8]) -> Vec<(u32, String, String)> {
+        let mut reader = NsReader::from_reader(xml);
+        let mut out = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(tag) | Event::Empty(tag) => {
+                    if bound_namespace_matches(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    ) && tag.local_name().as_ref() == b"cmAuthor"
+                    {
+                        let id = required_attribute_exact(&tag, b"id", reader.decoder())
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap();
+                        let name = optional_attribute_exact(&tag, b"name", reader.decoder())
+                            .unwrap()
+                            .unwrap_or_default();
+                        let initials =
+                            optional_attribute_exact(&tag, b"initials", reader.decoder())
+                                .unwrap()
+                                .unwrap_or_default();
+                        out.push((id, name, initials));
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn extract_comment_author_ids(xml: &[u8]) -> Vec<u32> {
+        let mut reader = NsReader::from_reader(xml);
+        let mut out = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(tag) | Event::Empty(tag) => {
+                    if bound_namespace_matches(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        is_presentation_namespace,
+                    ) && tag.local_name().as_ref() == b"cm"
+                    {
+                        let id = required_attribute_exact(&tag, b"authorId", reader.decoder())
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap();
+                        out.push(id);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn build_master_layout_deck(layout_id: u32, master_id: u32) -> Vec<u8> {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"{SLIDE_MASTER_CT}\"/></Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PACKAGE_RELS_PART.to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldMasterIdLst><p:sldMasterId id=\"{master_id}\" r:id=\"rId50\"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId50\" Type=\"{SLIDE_MASTER_RELATIONSHIP_TYPE}\" Target=\"slideMasters/slideMaster1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_MASTER_RELATIONSHIP_TYPE}\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideMasters/slideMaster1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldMaster xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id=\"{layout_id}\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        zip_entries(entries)
+    }
+
+    #[test]
+    fn reuse_slides_allocates_globally_unique_master_and_layout_ids() {
+        let destination = build_master_layout_deck(2_147_483_649, 2_147_483_648);
+        let source = build_master_layout_deck(2_147_483_649, 2_147_483_648);
+
+        let reused = edit(
+            PresentationEditRequest {
+                data: destination,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "source.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&reused).unwrap();
+        let master_ids =
+            extract_element_u32_ids(pkg.part(PRESENTATION_PART).unwrap(), b"sldMasterId");
+        assert_eq!(master_ids.len(), 2, "expected 2 slide masters");
+
+        let mut layout_ids = Vec::new();
+        for name in pkg.active_names() {
+            if name.starts_with("ppt/slideMasters/") && name.ends_with(".xml") {
+                layout_ids.extend(extract_element_u32_ids(
+                    pkg.part(name).unwrap(),
+                    b"sldLayoutId",
+                ));
+            }
+        }
+        assert_eq!(
+            layout_ids.len(),
+            2,
+            "expected 2 slide layout IDs across masters"
+        );
+
+        let all_ids: Vec<u32> = master_ids
+            .iter()
+            .chain(layout_ids.iter())
+            .copied()
+            .collect();
+        for &id in &all_ids {
+            assert!(
+                id >= MIN_SLIDE_MASTER_ID,
+                "ID {id} must be >= {MIN_SLIDE_MASTER_ID}"
+            );
+        }
+        let unique: HashSet<u32> = all_ids.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            all_ids.len(),
+            "master and layout IDs must be globally unique, got masters={master_ids:?}, layouts={layout_ids:?}"
+        );
+        assert_no_dangling_internal_relationships(&reused);
+    }
+
+    #[test]
+    fn delete_slide_scrubs_dangling_r_ids_and_updates_shared_notes_backlink() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/><Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/><Override PartName=\"/ppt/notesSlides/notesSlide1.xml\" ContentType=\"{NOTES_SLIDE_CT}\"/></Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PACKAGE_RELS_PART.to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Link\"><a:hlinkClick r:id=\"rId9\" action=\"ppaction://hlinksldjump\"/><a:hlinkHover r:id=\"rId9\"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sld>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/><Relationship Id=\"rId9\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slide1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/notesSlide1.xml".to_owned(),
+            format!(
+                "<p:notes xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        let deck = zip_entries(entries);
+
+        let deleted = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&deleted).unwrap();
+        let slide2_xml = String::from_utf8_lossy(pkg.part("ppt/slides/slide2.xml").unwrap());
+        assert!(
+            !slide2_xml.contains("rId9"),
+            "surviving slide2.xml must not retain dangling rId9: {slide2_xml}"
+        );
+        let slide2_rels =
+            parse_relationships(pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        assert!(!slide2_rels.iter().any(|rel| rel.id == "rId9"));
+
+        assert!(pkg.contains("ppt/notesSlides/notesSlide1.xml"));
+        let notes_rels = parse_relationships(
+            pkg.part("ppt/notesSlides/_rels/notesSlide1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        let slide_backlinks: Vec<_> = notes_rels
+            .iter()
+            .filter(|rel| is_slide_relationship(&rel.relationship_type))
+            .collect();
+        assert_eq!(slide_backlinks.len(), 1);
+        assert_eq!(
+            resolve_relationship_target(
+                "ppt/notesSlides/notesSlide1.xml",
+                &slide_backlinks[0].target
+            )
+            .unwrap(),
+            "ppt/slides/slide2.xml"
+        );
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn reuse_slides_merges_comment_authors_and_remaps_comment_author_ids() {
+        let build_comment_deck = |author: Option<(&str, &str)>, with_comment: bool| -> Vec<u8> {
+            let mut entries = BTreeMap::new();
+            let mut overrides = String::new();
+            let mut pres_rels = format!(
+                "<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>"
+            );
+            let mut slide_rels = String::new();
+            if let Some((name, initials)) = author {
+                overrides.push_str(&format!(
+                    "<Override PartName=\"/ppt/commentAuthors.xml\" ContentType=\"{COMMENT_AUTHORS_CT}\"/>"
+                ));
+                pres_rels.push_str(&format!(
+                    "<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/commentAuthors\" Target=\"commentAuthors.xml\"/>"
+                ));
+                entries.insert(
+                    "ppt/commentAuthors.xml".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"{name}\" initials=\"{initials}\" lastIdx=\"1\" clrIdx=\"0\"/></p:cmAuthorLst>"
+                    )
+                    .into_bytes(),
+                );
+            }
+            if with_comment {
+                overrides.push_str(&format!(
+                    "<Override PartName=\"/ppt/comments/comment1.xml\" ContentType=\"{COMMENTS_CT}\"/>"
+                ));
+                slide_rels.push_str(&format!(
+                    "<Relationship Id=\"rId4\" Type=\"{OFFICE_RELATIONSHIPS_NS}/comments\" Target=\"../comments/comment1.xml\"/>"
+                ));
+                entries.insert(
+                    "ppt/comments/comment1.xml".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>Review note</p:text></p:cm></p:cmLst>"
+                    )
+                    .into_bytes(),
+                );
+            }
+            entries.insert(
+                CONTENT_TYPES_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>{overrides}</Types>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PACKAGE_RELS_PART.to_owned(),
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_RELS_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{pres_rels}</Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slides/slide1.xml".to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{slide_rels}</Relationships>"
+                )
+                .into_bytes(),
+            );
+            zip_entries(entries)
+        };
+
+        // Case A: destination already has Alice (id=0), source has Bob (id=0).
+        let dest_with_alice = build_comment_deck(Some(("Alice", "A")), false);
+        let source_with_bob = build_comment_deck(Some(("Bob", "B")), true);
+        let reused = edit(
+            PresentationEditRequest {
+                data: dest_with_alice,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "bob.pptx".to_owned(),
+                },
+            },
+            Some(&source_with_bob),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&reused).unwrap();
+        let authors = extract_comment_author_entries(pkg.part("ppt/commentAuthors.xml").unwrap());
+        let alice = authors
+            .iter()
+            .find(|(_, name, _)| name == "Alice")
+            .expect("Alice must remain in commentAuthors.xml");
+        let bob = authors
+            .iter()
+            .find(|(_, name, _)| name == "Bob")
+            .expect("Bob must be merged into commentAuthors.xml");
+        assert_ne!(alice.0, bob.0, "Alice and Bob must have distinct authorIds");
+
+        let slides = slide_order(&pkg).unwrap();
+        let imported_rels =
+            parse_relationships(pkg.part(&relationships_part_name(&slides[1])).unwrap()).unwrap();
+        let cm_rel = imported_rels
+            .iter()
+            .find(|rel| rel.relationship_type.ends_with("/comments"))
+            .expect("imported slide must have comments relationship");
+        let cm_path = resolve_relationship_target(&slides[1], &cm_rel.target).unwrap();
+        let cm_author_ids = extract_comment_author_ids(pkg.part(&cm_path).unwrap());
+        assert_eq!(cm_author_ids, vec![bob.0]);
+        assert_no_dangling_internal_relationships(&reused);
+
+        // Case B: destination has NO commentAuthors.xml initially.
+        let dest_without_authors = build_comment_deck(None, false);
+        let reused_new = edit(
+            PresentationEditRequest {
+                data: dest_without_authors,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "bob.pptx".to_owned(),
+                },
+            },
+            Some(&source_with_bob),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg_new = Package::open(&reused_new).unwrap();
+        assert!(pkg_new.contains("ppt/commentAuthors.xml"));
+        let pres_rels = parse_relationships(pkg_new.part(PRESENTATION_RELS_PART).unwrap()).unwrap();
+        assert!(pres_rels
+            .iter()
+            .any(|rel| rel.relationship_type.ends_with("/commentAuthors")));
+        let ct = parse_content_types(pkg_new.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        assert_eq!(
+            ct.for_part("ppt/commentAuthors.xml"),
+            Some(COMMENT_AUTHORS_CT)
+        );
+        let new_authors =
+            extract_comment_author_entries(pkg_new.part("ppt/commentAuthors.xml").unwrap());
+        assert_eq!(new_authors.len(), 1);
+        assert_eq!(new_authors[0].1, "Bob");
+        assert_no_dangling_internal_relationships(&reused_new);
+    }
+
+    #[test]
+    fn strict_ooxml_add_and_reuse_emit_zero_transitional_uris() {
+        let build_strict_deck = |with_extras: bool| -> Vec<u8> {
+            let mut entries = BTreeMap::new();
+            let mut overrides = String::new();
+            let mut pres_rels = format!(
+                "<Relationship Id=\"rId1\" Type=\"{STRICT_SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>"
+            );
+            let mut slide_rels = format!(
+                "<Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
+            );
+            let mut pres_prefix = String::new();
+            if with_extras {
+                overrides.push_str(&format!(
+                    "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"{SLIDE_MASTER_CT}\"/><Override PartName=\"/ppt/notesSlides/notesSlide1.xml\" ContentType=\"{NOTES_SLIDE_CT}\"/><Override PartName=\"/ppt/notesMasters/notesMaster1.xml\" ContentType=\"{NOTES_MASTER_CT}\"/><Override PartName=\"/ppt/comments/comment1.xml\" ContentType=\"{COMMENTS_CT}\"/><Override PartName=\"/ppt/commentAuthors.xml\" ContentType=\"{COMMENT_AUTHORS_CT}\"/>"
+                ));
+                pres_rels.push_str(&format!(
+                    "<Relationship Id=\"rId50\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/><Relationship Id=\"rId60\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/notesMaster\" Target=\"notesMasters/notesMaster1.xml\"/><Relationship Id=\"rId70\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/commentAuthors\" Target=\"commentAuthors.xml\"/>"
+                ));
+                pres_prefix.push_str(
+                    "<p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId50\"/></p:sldMasterIdLst><p:notesMasterIdLst><p:notesMasterId r:id=\"rId60\"/></p:notesMasterIdLst>",
+                );
+                slide_rels.push_str(&format!(
+                    "<Relationship Id=\"rId3\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/><Relationship Id=\"rId4\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/comments\" Target=\"../comments/comment1.xml\"/>"
+                ));
+                entries.insert(
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/slideMasters/slideMaster1.xml".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldMaster xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/notesSlides/notesSlide1.xml".to_owned(),
+                    format!(
+                        "<p:notes xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/notesMaster\" Target=\"../notesMasters/notesMaster1.xml\"/></Relationships>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/notesMasters/notesMaster1.xml".to_owned(),
+                    format!(
+                        "<p:notesMaster xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notesMaster>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/comments/comment1.xml".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmLst xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>Strict comment</p:text></p:cm></p:cmLst>"
+                    )
+                    .into_bytes(),
+                );
+                entries.insert(
+                    "ppt/commentAuthors.xml".to_owned(),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"StrictAuthor\" initials=\"SA\" lastIdx=\"1\" clrIdx=\"0\"/></p:cmAuthorLst>"
+                    )
+                    .into_bytes(),
+                );
+            }
+            entries.insert(
+                CONTENT_TYPES_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>{overrides}</Types>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PACKAGE_RELS_PART.to_owned(),
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\">{pres_prefix}<p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_RELS_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{pres_rels}</Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slides/slide1.xml".to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{slide_rels}</Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+                format!(
+                    "<p:sldLayout xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+                )
+                .into_bytes(),
+            );
+            zip_entries(entries)
+        };
+
+        let assert_zero_transitional = |pptx: &[u8]| {
+            let pkg = Package::open(pptx).unwrap();
+            for name in pkg.active_names() {
+                if !name.ends_with(".xml") && !name.ends_with(".rels") {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(pkg.part(name).unwrap());
+                for forbidden in [
+                    "http://schemas.openxmlformats.org/officeDocument/2006/",
+                    "http://schemas.openxmlformats.org/presentationml/2006/main",
+                    "http://schemas.openxmlformats.org/drawingml/2006/main",
+                ] {
+                    assert!(
+                        !text.contains(forbidden),
+                        "part {name} leaked Transitional URI {forbidden}:\n{text}"
+                    );
+                }
+            }
+            assert_no_dangling_internal_relationships(pptx);
+        };
+
+        let strict_dest = build_strict_deck(false);
+        let strict_source = build_strict_deck(true);
+
+        let after_add = edit(
+            PresentationEditRequest {
+                data: strict_dest,
+                operation: PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        assert_zero_transitional(&after_add);
+
+        let after_reuse = edit(
+            PresentationEditRequest {
+                data: after_add,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 1,
+                    source_path: "strict-source.pptx".to_owned(),
+                },
+            },
+            Some(&strict_source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        assert_zero_transitional(&after_reuse);
     }
 }
