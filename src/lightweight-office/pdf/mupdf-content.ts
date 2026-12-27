@@ -295,6 +295,105 @@ export function textLayerForPage(
 
 const EXTRACT_TEXT_SHRINK_INTERVAL = 10
 const SEARCH_TEXT_SHRINK_INTERVAL = 10
+export const SEARCH_TEXT_CHUNK_PAGES = 10
+export const SELECTABLE_TEXT_PROBE_MAX_PAGES = 10
+
+export interface SearchDocumentTextChunkOptions {
+  startPage: number
+  endPage: number
+  maxHits: number
+  matches: PdfSearchMatch[]
+  hasSelectableText: boolean
+  probedSelectablePages: number
+}
+
+export interface SearchDocumentTextChunkResult {
+  nextPage: number
+  truncated: boolean
+  hasSelectableText: boolean
+  probedSelectablePages: number
+}
+
+export function normalizeSearchMaxHits(maxHits?: number): number {
+  return Math.max(
+    1,
+    Math.min(
+      Number.isFinite(maxHits) ? Math.floor(maxHits!) : DEFAULT_PDF_SEARCH_MAX_HITS,
+      MAX_PDF_SEARCH_MAX_HITS,
+    ),
+  )
+}
+
+export function searchDocumentTextChunk(
+  state: OpenDocumentState,
+  needle: string,
+  options: SearchDocumentTextChunkOptions,
+): SearchDocumentTextChunkResult {
+  const totalPages = state.document.countPages()
+  const startPage = Math.max(0, Math.floor(options.startPage))
+  const endPage = Math.min(totalPages, Math.max(startPage, Math.floor(options.endPage)))
+  let truncated = false
+  let hasSelectableText = options.hasSelectableText || state.hasSelectableText === true
+  let probedSelectablePages = options.probedSelectablePages
+  const canProbeSelectableText = state.hasSelectableText === undefined
+
+  for (let pageIndex = startPage; pageIndex < endPage; pageIndex += 1) {
+    const page = state.document.loadPage(pageIndex)
+    try {
+      const bounds = pageBounds(page)
+      const rawHits = page.search(needle, 'ignore-case')
+      if (rawHits.length > 0) {
+        hasSelectableText = true
+        state.hasSelectableText = true
+        for (const hitQuads of rawHits) {
+          const rects: PdfNormalizedRect[] = []
+          for (const quad of hitQuads) {
+            const rect = normalizeQuadToRect(quad, bounds)
+            if (rect) rects.push(rect)
+          }
+          if (rects.length === 0) continue
+          if (options.matches.length >= options.maxHits) {
+            truncated = true
+            break
+          }
+          options.matches.push({ pageIndex, rects })
+        }
+      } else if (
+        !hasSelectableText
+        && canProbeSelectableText
+        && probedSelectablePages < SELECTABLE_TEXT_PROBE_MAX_PAGES
+      ) {
+        probedSelectablePages += 1
+        const structuredText = page.toStructuredText('')
+        try {
+          if (structuredText.asText().trim().length > 0) {
+            hasSelectableText = true
+            state.hasSelectableText = true
+          }
+        } finally {
+          destroyObject(structuredText)
+        }
+      }
+      if (truncated) break
+    } finally {
+      destroyObject(page)
+      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
+        trimStore(0)
+      }
+    }
+  }
+
+  if (!truncated && endPage >= totalPages && state.hasSelectableText === undefined) {
+    state.hasSelectableText = hasSelectableText
+  }
+
+  return {
+    nextPage: truncated ? totalPages : endPage,
+    truncated,
+    hasSelectableText,
+    probedSelectablePages,
+  }
+}
 
 export function searchDocumentText(
   state: OpenDocumentState,
@@ -311,53 +410,26 @@ export function searchDocumentText(
       hasSelectableText: totalPages > 0,
     }
   }
-  const maxHits = Math.max(
-    1,
-    Math.min(
-      Number.isFinite(options?.maxHits) ? Math.floor(options!.maxHits!) : DEFAULT_PDF_SEARCH_MAX_HITS,
-      MAX_PDF_SEARCH_MAX_HITS,
-    ),
-  )
+  const maxHits = normalizeSearchMaxHits(options?.maxHits)
   const matches: PdfSearchMatch[] = []
   let truncated = false
-  let hasSelectableText = false
+  let hasSelectableText = state.hasSelectableText === true
+  let probedSelectablePages = 0
 
-  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    try {
-      const bounds = pageBounds(page)
-      const rawHits = page.search(needle, 'ignore-case')
-      if (rawHits.length > 0) {
-        hasSelectableText = true
-        for (const hitQuads of rawHits) {
-          const rects: PdfNormalizedRect[] = []
-          for (const quad of hitQuads) {
-            const rect = normalizeQuadToRect(quad, bounds)
-            if (rect) rects.push(rect)
-          }
-          if (rects.length === 0) continue
-          if (matches.length >= maxHits) {
-            truncated = true
-            break
-          }
-          matches.push({ pageIndex, rects })
-        }
-      } else if (!hasSelectableText) {
-        const structuredText = page.toStructuredText('')
-        try {
-          if (structuredText.asText().trim().length > 0) {
-            hasSelectableText = true
-          }
-        } finally {
-          destroyObject(structuredText)
-        }
-      }
-      if (truncated) break
-    } finally {
-      destroyObject(page)
-      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
-      }
+  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += SEARCH_TEXT_CHUNK_PAGES) {
+    const chunk = searchDocumentTextChunk(state, needle, {
+      startPage: pageIndex,
+      endPage: Math.min(totalPages, pageIndex + SEARCH_TEXT_CHUNK_PAGES),
+      maxHits,
+      matches,
+      hasSelectableText,
+      probedSelectablePages,
+    })
+    hasSelectableText = chunk.hasSelectableText
+    probedSelectablePages = chunk.probedSelectablePages
+    if (chunk.truncated) {
+      truncated = true
+      break
     }
   }
 

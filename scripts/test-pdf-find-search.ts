@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
+import {
+  extractText,
+  SEARCH_TEXT_CHUNK_PAGES,
+  searchDocumentText,
+  searchDocumentTextChunk,
+  SELECTABLE_TEXT_PROBE_MAX_PAGES,
+} from '../src/lightweight-office/pdf/mupdf-content'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import {
@@ -11,9 +17,11 @@ import {
   type PdfSearchMatch,
   type PdfSearchTextResult,
   type PdfWorkerRequest,
+  type PdfWorkerResponse,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { pdfCanonicalToViewRect, pdfViewToCanonicalRect } from '../src/lightweight-office/pdf/pdf-coordinates'
 import {
+  computeMatchScrollLeft,
   computeMatchScrollTop,
   findInitialMatchIndex,
   groupPdfMatchesByPage,
@@ -140,6 +148,42 @@ function testPureHelpers(): void {
   const scrollTop = computeMatchScrollTop(1000, 400, rect, 90, 600)
   assert.ok(Number.isFinite(scrollTop) && scrollTop >= 0)
 
+  // Horizontal scroll computation respects overflow bounds and rotation.
+  const rightEdgeRect = { x: 0.85, y: 0.2, width: 0.1, height: 0.05 }
+  assert.equal(
+    computeMatchScrollLeft(100, 600, rightEdgeRect, 0, 800, 800),
+    0,
+    'computeMatchScrollLeft must return 0 when there is no horizontal overflow',
+  )
+  assert.equal(
+    computeMatchScrollLeft(24, 1500, rightEdgeRect, 0, 800, 1548),
+    748,
+    'computeMatchScrollLeft must clamp right-edge match to maxScrollLeft (scrollWidth - viewportWidth)',
+  )
+  assert.equal(
+    computeMatchScrollLeft(24, 1500, { x: 0.6, y: 0.2, width: 0.1, height: 0.05 }, 0, 800, 1548),
+    599,
+    'computeMatchScrollLeft must center off-screen match horizontally when within overflow bounds',
+  )
+  const rotatedRightEdge = computeMatchScrollLeft(
+    24,
+    1500,
+    { x: 0.1, y: 0.05, width: 0.2, height: 0.05 },
+    90,
+    800,
+    1548,
+  )
+  assert.equal(
+    rotatedRightEdge,
+    748,
+    'computeMatchScrollLeft must transform canonical rect under 90-degree rotation',
+  )
+  for (const rotation of [0, 90, 180, 270] as PdfRotation[]) {
+    const left = computeMatchScrollLeft(24, 1500, rect, rotation, 800, 1548)
+    assert.ok(Number.isFinite(left) && left >= 0 && left <= 748, `scrollLeft out of bounds for ${rotation}`)
+  }
+  assert.equal(computeMatchScrollLeft(10, 1500, undefined, 0, 800, 1548), 0)
+
   // Protocol validation for searchText.
   assert.equal(
     validPdfResult('searchText', {
@@ -204,6 +248,224 @@ async function testMuPdfSearchIntegration(): Promise<void> {
     assert.equal(scannedRes.truncated, false)
   } finally {
     scannedState.document.destroy()
+  }
+
+  // Chunked search parity across >1 chunk (25 pages) and maxHits truncation across chunks.
+  const multiChunkTexts = Array.from({ length: 25 }, (_, i) => (
+    i === 3 || i === 12 || i === 22 ? `Page ${i + 1} chunked-needle match` : `Page ${i + 1} filler text`
+  ))
+  const chunkedState = makeDocState(buildMultiPagePdf(multiChunkTexts))
+  try {
+    const full = searchDocumentText(chunkedState, 'chunked-needle')
+    assert.deepEqual(full.matches.map((m) => m.pageIndex), [3, 12, 22])
+
+    const manualMatches: PdfSearchMatch[] = []
+    let nextPage = 0
+    let hasSelectableText = false
+    let probedSelectablePages = 0
+    let truncated = false
+    let chunkCalls = 0
+    while (nextPage < 25) {
+      chunkCalls += 1
+      const step = searchDocumentTextChunk(chunkedState, 'chunked-needle', {
+        startPage: nextPage,
+        endPage: Math.min(25, nextPage + SEARCH_TEXT_CHUNK_PAGES),
+        maxHits: 100,
+        matches: manualMatches,
+        hasSelectableText,
+        probedSelectablePages,
+      })
+      nextPage = step.nextPage
+      hasSelectableText = step.hasSelectableText
+      probedSelectablePages = step.probedSelectablePages
+      truncated = step.truncated
+      if (truncated) break
+    }
+    assert.equal(chunkCalls, 3, '25 pages should run in 3 chunks of 10 pages')
+    assert.equal(truncated, false)
+    assert.equal(hasSelectableText, true)
+    assert.deepEqual(manualMatches, full.matches, 'searchDocumentTextChunk must match searchDocumentText output')
+  } finally {
+    chunkedState.document.destroy()
+  }
+
+  // Scanned 35-page PDF: bounded toStructuredText probing on first miss, 0 calls on second miss.
+  const scanned35 = makeDocState(buildMultiPagePdf(Array.from({ length: 35 }, () => null)))
+  let structuredTextCalls = 0
+  const origLoadPage = scanned35.document.loadPage.bind(scanned35.document)
+  scanned35.document.loadPage = ((pageIndex: number) => {
+    const page = origLoadPage(pageIndex)
+    const origToStructuredText = page.toStructuredText.bind(page)
+    page.toStructuredText = ((options?: string) => {
+      structuredTextCalls += 1
+      return origToStructuredText(options)
+    }) as typeof page.toStructuredText
+    return page
+  }) as typeof scanned35.document.loadPage
+  try {
+    const firstMiss = searchDocumentText(scanned35, 'nonexistent')
+    assert.equal(firstMiss.matches.length, 0)
+    assert.equal(firstMiss.hasSelectableText, false)
+    assert.equal(scanned35.hasSelectableText, false)
+    assert.ok(
+      structuredTextCalls <= SELECTABLE_TEXT_PROBE_MAX_PAGES,
+      `first scanned miss should probe at most ${SELECTABLE_TEXT_PROBE_MAX_PAGES} pages, got ${structuredTextCalls}`,
+    )
+
+    structuredTextCalls = 0
+    const secondMiss = searchDocumentText(scanned35, 'another-miss')
+    assert.equal(secondMiss.matches.length, 0)
+    assert.equal(secondMiss.hasSelectableText, false)
+    assert.equal(
+      structuredTextCalls,
+      0,
+      'second scanned miss must reuse cached hasSelectableText=false with 0 toStructuredText calls',
+    )
+  } finally {
+    scanned35.document.destroy()
+  }
+}
+
+async function testWorkerChunkedSearchPreemptionAndCancellation(): Promise<void> {
+  const responses: PdfWorkerResponse[] = []
+  const waiters = new Map<string, { resolve: (res: PdfWorkerResponse) => void }>()
+  const workerSelf = new EventTarget() as EventTarget & {
+    postMessage: (message: PdfWorkerResponse, options?: { transfer?: Transferable[] }) => void
+  }
+  workerSelf.postMessage = (message: PdfWorkerResponse) => {
+    responses.push(message)
+    const waiter = waiters.get(message.requestId)
+    if (waiter) {
+      waiters.delete(message.requestId)
+      waiter.resolve(message)
+    }
+  }
+
+  const prevSelfDesc = Object.getOwnPropertyDescriptor(globalThis, 'self')
+  Object.defineProperty(globalThis, 'self', { configurable: true, writable: true, value: workerSelf })
+
+  const waitForResponse = (requestId: string, timeoutMs = 10_000): Promise<PdfWorkerResponse> => {
+    const existing = responses.find((r) => r.requestId === requestId)
+    if (existing) return Promise.resolve(existing)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiters.delete(requestId)
+        reject(new Error(`Timed out waiting for worker response ${requestId}`))
+      }, timeoutMs)
+      waiters.set(requestId, {
+        resolve: (res) => {
+          clearTimeout(timer)
+          resolve(res)
+        },
+      })
+    })
+  }
+
+  const send = (req: PdfWorkerRequest): void => {
+    workerSelf.dispatchEvent(new MessageEvent('message', { data: req }))
+  }
+
+  const docId = 'worker-chunked-search-doc'
+  try {
+    await import('../src/lightweight-office/pdf/mupdf.worker')
+    const pdf60 = buildMultiPagePdf(
+      Array.from({ length: 60 }, (_, i) => (
+        i === 5 || i === 25 || i === 55
+          ? `Page ${i + 1} target-needle value`
+          : `Page ${i + 1} body content without hit`
+      )),
+    )
+
+    send({ type: 'open', requestId: 'open-1', documentId: docId, data: pdf60.slice().buffer })
+    const openRes = await waitForResponse('open-1')
+    assert.equal(openRes.ok, true, 'worker open should succeed')
+
+    // 1. Preemption: high-priority render enqueued mid-search completes before search finishes.
+    send({ type: 'searchText', requestId: 'search-preempt', documentId: docId, query: 'target-needle', epoch: 1 })
+    await new Promise((r) => setTimeout(r, 0))
+    send({
+      type: 'render',
+      requestId: 'render-high',
+      documentId: docId,
+      pageIndex: 0,
+      targetWidth: 100,
+      rotation: 0,
+      priority: 'high',
+      format: 'png',
+    })
+    const [renderRes, searchRes] = await Promise.all([
+      waitForResponse('render-high'),
+      waitForResponse('search-preempt'),
+    ])
+    assert.equal(renderRes.ok, true, 'preempting high-priority render should succeed')
+    assert.equal(searchRes.ok, true, 'preempted chunked search should still complete')
+    const renderOrder = responses.findIndex((r) => r.requestId === 'render-high')
+    const searchOrder = responses.findIndex((r) => r.requestId === 'search-preempt')
+    assert.ok(
+      renderOrder >= 0 && searchOrder >= 0 && renderOrder < searchOrder,
+      `high-priority render (idx ${renderOrder}) must preempt and complete before multi-chunk search (idx ${searchOrder})`,
+    )
+    const searchResult = (searchRes as { ok: true; result: PdfSearchTextResult }).result
+    assert.deepEqual(searchResult.matches.map((m) => m.pageIndex), [5, 25, 55])
+
+    // 2. Mid-run cancelSearch with minEpoch aborts active search without posting a late success.
+    send({ type: 'searchText', requestId: 'search-cancel-epoch', documentId: docId, query: 'nonexistent', epoch: 2 })
+    await new Promise((r) => setTimeout(r, 0))
+    send({ type: 'cancelSearch', requestId: 'cancel-1', documentId: docId, minEpoch: 3 })
+    const cancelledRes = await waitForResponse('search-cancel-epoch')
+    assert.equal(cancelledRes.ok, false)
+    assert.equal((cancelledRes as { ok: false; error: { code: string } }).error.code, 'search-cancelled')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      responses.filter((r) => r.requestId === 'search-cancel-epoch').length,
+      1,
+      'cancelled search must never post a late success response',
+    )
+
+    // 3. Mid-run cancelSearch without minEpoch (Find bar close) aborts active search immediately.
+    send({ type: 'searchText', requestId: 'search-cancel-all', documentId: docId, query: 'nonexistent', epoch: 3 })
+    await new Promise((r) => setTimeout(r, 0))
+    send({ type: 'cancelSearch', requestId: 'cancel-2', documentId: docId })
+    const cancelledAllRes = await waitForResponse('search-cancel-all')
+    assert.equal(cancelledAllRes.ok, false)
+    assert.equal((cancelledAllRes as { ok: false; error: { code: string } }).error.code, 'search-cancelled')
+
+    // 4. Newer searchText supersedes an active in-flight searchText.
+    send({ type: 'searchText', requestId: 'search-old', documentId: docId, query: 'nonexistent', epoch: 4 })
+    await new Promise((r) => setTimeout(r, 0))
+    send({ type: 'searchText', requestId: 'search-new', documentId: docId, query: 'target-needle', epoch: 5 })
+    const [oldRes, newRes] = await Promise.all([
+      waitForResponse('search-old'),
+      waitForResponse('search-new'),
+    ])
+    assert.equal(oldRes.ok, false)
+    assert.equal((oldRes as { ok: false; error: { code: string } }).error.code, 'search-cancelled')
+    assert.equal(newRes.ok, true)
+    assert.deepEqual(
+      (newRes as { ok: true; result: PdfSearchTextResult }).result.matches.map((m) => m.pageIndex),
+      [5, 25, 55],
+    )
+
+    // 5. Closing document aborts active search with stale-document and posts no late success.
+    send({ type: 'searchText', requestId: 'search-before-close', documentId: docId, query: 'nonexistent', epoch: 6 })
+    await new Promise((r) => setTimeout(r, 0))
+    send({ type: 'close', requestId: 'close-1', documentId: docId })
+    const [staleRes, closeRes] = await Promise.all([
+      waitForResponse('search-before-close'),
+      waitForResponse('close-1'),
+    ])
+    assert.equal(staleRes.ok, false)
+    assert.equal((staleRes as { ok: false; error: { code: string } }).error.code, 'stale-document')
+    assert.equal(closeRes.ok, true)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      responses.filter((r) => r.requestId === 'search-before-close').length,
+      1,
+      'search aborted by close must never post a late success response',
+    )
+  } finally {
+    if (prevSelfDesc) Object.defineProperty(globalThis, 'self', prevSelfDesc)
+    else delete (globalThis as Record<string, unknown>).self
   }
 }
 
@@ -278,10 +540,12 @@ async function testPdfViewerFindFlow(): Promise<void> {
     }),
   })
   dom.window.HTMLElement.prototype.scrollTo = function scrollToStub(options?: ScrollToOptions | number, y?: number) {
-    if (typeof options === 'object' && options !== null && typeof options.top === 'number') {
-      this.scrollTop = options.top
-    } else if (typeof y === 'number') {
-      this.scrollTop = y
+    if (typeof options === 'object' && options !== null) {
+      if (typeof options.top === 'number') this.scrollTop = options.top
+      if (typeof options.left === 'number') this.scrollLeft = options.left
+    } else if (typeof options === 'number') {
+      this.scrollLeft = options
+      if (typeof y === 'number') this.scrollTop = y
     }
   }
   const origCreateObjectURL = URL.createObjectURL
@@ -486,7 +750,49 @@ async function testPdfViewerFindFlow(): Promise<void> {
     const pageInput = host.querySelector('[data-testid="pdf-page-input"]') as HTMLInputElement | null
     assert.equal(pageInput?.value, '3', 'wrapping to match 3 should jump to page 3')
 
-    // 5. Rotating page 90 deg updates highlight view-space coordinates via pdfCanonicalToViewRect.
+    // 5. Horizontal scroll brings off-screen right-edge match into view at high zoom.
+    const scroller = host.querySelector('[data-pdf-pages-list]')?.parentElement as HTMLElement | null
+    const page0El = host.querySelector('[data-page-num="1"]') as HTMLElement | null
+    assert.ok(scroller && page0El, 'scroller and page 1 element should exist')
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 400 })
+    Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 1200 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 })
+    scroller.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 600, width: 400, height: 600, x: 0, y: 0, toJSON() {} })
+    page0El.getBoundingClientRect = () => ({ left: 20, top: 20, right: 1180, bottom: 1620, width: 1160, height: 1600, x: 20, y: 20, toJSON() {} })
+    mockSearchResponse = {
+      query: 'right-edge',
+      matches: [{ pageIndex: 0, rects: [{ x: 0.85, y: 0.2, width: 0.1, height: 0.05 }] }],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    await act(async () => {
+      nativeSetter.call(findInput, 'right-edge')
+      findInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await flushUi(act, 8)
+    assert.ok(
+      scroller.scrollLeft > 0,
+      `scrollToSearchMatch must scroll horizontally to reveal right-edge match, got scrollLeft=${scroller.scrollLeft}`,
+    )
+
+    // Restore original mockSearchResponse and re-query before rotation check.
+    mockSearchResponse = {
+      query: 'needle',
+      matches: [
+        { pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] },
+        { pageIndex: 0, rects: [{ x: 0.4, y: 0.5, width: 0.2, height: 0.05 }] },
+        { pageIndex: 2, rects: [{ x: 0.2, y: 0.3, width: 0.25, height: 0.05 }] },
+      ],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    await act(async () => {
+      nativeSetter.call(findInput, 'needle')
+      findInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await flushUi(act, 8)
+
+    // 6. Rotating page 90 deg updates highlight view-space coordinates via pdfCanonicalToViewRect.
     const rotateRightBtn = host.querySelector('[data-testid="pdf-rotate-right"]') as HTMLButtonElement | null
     assert.ok(rotateRightBtn, 'rotate right button should exist')
     await act(async () => {
@@ -547,6 +853,7 @@ async function testPdfViewerFindFlow(): Promise<void> {
 async function main(): Promise<void> {
   testPureHelpers()
   await testMuPdfSearchIntegration()
+  await testWorkerChunkedSearchPreemptionAndCancellation()
   await testClientCancellation()
   await testPdfViewerFindFlow()
   console.log('PDF find bar & MuPDF worker search regression tests passed')

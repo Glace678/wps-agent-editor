@@ -25,6 +25,8 @@ export interface OpenDocumentState {
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
+  /** Cached per-document selectable-text probe result to avoid repeated scanned-page toStructuredText calls. */
+  hasSelectableText?: boolean
 }
 
 export interface WorkerResult {

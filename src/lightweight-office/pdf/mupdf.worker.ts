@@ -1,10 +1,23 @@
-import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import type { PdfOpenResult, PdfSearchMatch, PdfSearchTextResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
-import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
+import { SEARCH_TEXT_CHUNK_PAGES, extractPages, extractText, normalizeSearchMaxHits, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentTextChunk, textLayerForPage } from './mupdf-content'
 import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+
+type SearchTextRequest = Extract<PdfWorkerRequest, { type: 'searchText' }>
+
+interface ActiveSearchJob {
+  request: SearchTextRequest
+  needle: string
+  totalPages: number
+  maxHits: number
+  nextPage: number
+  matches: PdfSearchMatch[]
+  hasSelectableText: boolean
+  probedSelectablePages: number
+}
 
 let current: OpenDocumentState | null = null
 
@@ -12,6 +25,8 @@ const pendingQueue: PdfWorkerRequest[] = []
 let draining = false
 let latestRenderEpochByDoc: { documentId: string; epoch: number } | null = null
 let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
+let activeSearch: ActiveSearchJob | null = null
+let searchCancelSeq = 0
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
@@ -62,6 +77,14 @@ function disposeCurrent(): void {
   renderedPixelsSinceTrim = 0
   renderCountSinceTrim = 0
   if (!current) return
+  if (activeSearch && activeSearch.request.documentId === current.documentId) {
+    cancelActiveSearch(
+      current.documentId,
+      undefined,
+      'stale-document',
+      'The PDF request belongs to a closed document',
+    )
+  }
   current.password = undefined
   current.fonts.clear()
   current.annotationsByPage?.clear()
@@ -212,14 +235,6 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       }),
     }
   }
-  if (request.type === 'searchText') {
-    return {
-      result: searchDocumentText(state, request.query, {
-        maxHits: request.maxHits,
-        epoch: request.epoch,
-      }),
-    }
-  }
   if (request.type === 'loadTextLayer') {
     if (
       !Number.isInteger(request.pageIndex)
@@ -239,6 +254,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Edit PDF text', () => {
       affectedPage = upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
@@ -257,6 +273,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         request.auxFonts,
       )
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
@@ -268,6 +285,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Replace PDF text', () => {
       dirtyPages = batchReplaceText(state, request.steps)
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { dirtyPages })
     return {
       result,
@@ -354,6 +372,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Insert blank PDF page', () => {
       insertBlankPage(state, request.index, request.width, request.height)
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -364,6 +383,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Delete PDF pages', () => {
       deletePages(state, request.pageIndices)
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -384,6 +404,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Merge PDF pages', () => {
       mergePdf(state, request.data, request.insertAt)
     })
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -398,6 +419,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
+    state.hasSelectableText = undefined
     const result = mutationResult(state, { fullRebuild: true, includePages: true })
     return {
       result,
@@ -412,7 +434,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'markSaved') {
     markDocumentSaved(state)
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -456,6 +478,31 @@ function recordLatestSearchEpoch(documentId: string, epoch: number | undefined):
     latestSearchEpochByDoc = { documentId, epoch }
   } else if (epoch > latestSearchEpochByDoc.epoch) {
     latestSearchEpochByDoc.epoch = epoch
+  }
+}
+
+function isSearchEpochStale(documentId: string, epoch: number | undefined): boolean {
+  return Boolean(
+    latestSearchEpochByDoc
+    && latestSearchEpochByDoc.documentId === documentId
+    && epoch !== undefined
+    && epoch < latestSearchEpochByDoc.epoch,
+  )
+}
+
+function cancelActiveSearch(
+  documentId: string,
+  minEpoch?: number,
+  code = 'search-cancelled',
+  message = 'Superseded by a newer search request',
+): void {
+  if (!activeSearch || activeSearch.request.documentId !== documentId) return
+  const staleEpoch = minEpoch === undefined
+    || (activeSearch.request.epoch !== undefined && activeSearch.request.epoch < minEpoch)
+  if (staleEpoch) {
+    const cancelled = activeSearch.request
+    activeSearch = null
+    postError(cancelled, code, message, collectWorkerTelemetry())
   }
 }
 
@@ -528,13 +575,15 @@ function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerReque
   return false
 }
 
-function dequeueNextRequest(): PdfWorkerRequest | undefined {
+function dequeueNextRequest(maxReadPriority?: number): PdfWorkerRequest | undefined {
   while (pendingQueue.length > 0) {
     // Mutations, open/close, authenticate, and save act as strict FIFO barriers:
     // read-only requests before the first barrier may be prioritized, while no
     // request may overtake a barrier.
     const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
-    if (firstBarrier === 0) return pendingQueue.shift()
+    if (firstBarrier === 0) {
+      return maxReadPriority === undefined ? pendingQueue.shift() : undefined
+    }
     const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
     // Evict any stale-epoch renders or searches before running.
     if (latestRenderEpochByDoc || latestSearchEpochByDoc) {
@@ -572,39 +621,163 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
         bestIndex = i
       }
     }
+    if (maxReadPriority !== undefined && readRequestPriority(pendingQueue[bestIndex]) >= maxReadPriority) {
+      return undefined
+    }
     return pendingQueue.splice(bestIndex, 1)[0]
   }
   return undefined
 }
 
-async function runNextStep(): Promise<void> {
-  const request = dequeueNextRequest()
-  if (!request) {
-    draining = false
+function runActiveSearchChunk(job: ActiveSearchJob): void {
+  if (activeSearch !== job) return
+  if (isSearchEpochStale(job.request.documentId, job.request.epoch)) {
+    activeSearch = null
+    postError(
+      job.request,
+      'search-cancelled',
+      'Superseded by a newer search request',
+      collectWorkerTelemetry(),
+    )
+    return
+  }
+  if (!current || current.documentId !== job.request.documentId) {
+    activeSearch = null
+    postError(
+      job.request,
+      'stale-document',
+      'The PDF request belongs to a closed document',
+      collectWorkerTelemetry(),
+    )
     return
   }
   try {
-    const response = await handleRequest(request)
-    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
+    requireAuthenticated(current)
+    const chunk = searchDocumentTextChunk(current, job.needle, {
+      startPage: job.nextPage,
+      endPage: Math.min(job.totalPages, job.nextPage + SEARCH_TEXT_CHUNK_PAGES),
+      maxHits: job.maxHits,
+      matches: job.matches,
+      hasSelectableText: job.hasSelectableText,
+      probedSelectablePages: job.probedSelectablePages,
+    })
+    job.nextPage = chunk.nextPage
+    job.hasSelectableText = chunk.hasSelectableText
+    job.probedSelectablePages = chunk.probedSelectablePages
+    if (chunk.truncated || job.nextPage >= job.totalPages) {
+      activeSearch = null
+      const result: PdfSearchTextResult = {
+        query: job.needle,
+        matches: job.matches,
+        truncated: chunk.truncated,
+        hasSelectableText: job.hasSelectableText,
+      }
+      postResponse({
+        requestId: job.request.requestId,
+        documentId: job.request.documentId,
+        ok: true,
+        result,
+        telemetry: collectWorkerTelemetry(),
+      })
+    }
+  } catch (error) {
+    if (activeSearch === job) activeSearch = null
+    postError(
+      job.request,
+      error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
+      error instanceof Error ? error.message : String(error),
+      collectWorkerTelemetry(),
+    )
+  }
+}
+
+async function startSearchRequest(request: SearchTextRequest): Promise<void> {
+  const startCancelSeq = searchCancelSeq
+  await initializeMuPdf()
+  if (searchCancelSeq !== startCancelSeq || isSearchEpochStale(request.documentId, request.epoch)) {
+    throw new PdfWorkerError('search-cancelled', 'Superseded by a newer search request')
+  }
+  const state = requireDocument(request.documentId)
+  requireAuthenticated(state)
+  const needle = request.query.trim()
+  const totalPages = state.document.countPages()
+  if (!needle || totalPages <= 0) {
+    const result: PdfSearchTextResult = {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: totalPages > 0,
+    }
     postResponse({
       requestId: request.requestId,
       documentId: request.documentId,
       ok: true,
-      result: response.result,
-      ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
-    }, response.transfer)
-  } catch (error) {
-    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
-    postError(
-      request,
-      error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
-      error instanceof Error ? error.message : String(error),
-      includeTelemetry ? collectWorkerTelemetry() : undefined,
-    )
+      result,
+      telemetry: collectWorkerTelemetry(),
+    })
+    return
   }
-  if (pendingQueue.length > 0) {
+  const job: ActiveSearchJob = {
+    request,
+    needle,
+    totalPages,
+    maxHits: normalizeSearchMaxHits(request.maxHits),
+    nextPage: 0,
+    matches: [],
+    hasSelectableText: state.hasSelectableText === true,
+    probedSelectablePages: 0,
+  }
+  activeSearch = job
+  runActiveSearchChunk(job)
+}
+
+async function runNextStep(): Promise<void> {
+  const request = activeSearch
+    ? dequeueNextRequest(readRequestPriority(activeSearch.request))
+    : dequeueNextRequest()
+  if (!request) {
+    if (activeSearch) {
+      runActiveSearchChunk(activeSearch)
+    } else {
+      draining = false
+      return
+    }
+  } else if (request.type === 'searchText') {
+    try {
+      await startSearchRequest(request)
+    } catch (error) {
+      postError(
+        request,
+        error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
+        error instanceof Error ? error.message : String(error),
+        collectWorkerTelemetry(),
+      )
+    }
+  } else {
+    try {
+      const response = await handleRequest(request)
+      const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
+      postResponse({
+        requestId: request.requestId,
+        documentId: request.documentId,
+        ok: true,
+        result: response.result,
+        ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
+      }, response.transfer)
+    } catch (error) {
+      const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
+      postError(
+        request,
+        error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
+        error instanceof Error ? error.message : String(error),
+        includeTelemetry ? collectWorkerTelemetry() : undefined,
+      )
+    }
+  }
+  if (activeSearch !== null || pendingQueue.length > 0) {
     // Cooperative macrotask yield so newly arrived high-priority renders,
-    // zoom supersessions, or edits are ingested before starting the next op.
+    // zoom supersessions, search cancellations, or edits are ingested before
+    // starting the next op or search chunk.
     scheduleMacrotask(() => { void runNextStep() })
   } else {
     draining = false
@@ -623,8 +796,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     return
   }
   if (request.type === 'cancelSearch') {
+    searchCancelSeq += 1
     recordLatestSearchEpoch(request.documentId, request.minEpoch)
     cancelQueuedSearches(request.documentId, request.minEpoch)
+    cancelActiveSearch(request.documentId, request.minEpoch)
     return
   }
   if (request.type === 'render') {
@@ -644,9 +819,15 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       }
     }
   } else if (request.type === 'searchText') {
+    if (isSearchEpochStale(request.documentId, request.epoch)) {
+      postError(request, 'search-cancelled', 'Superseded by a newer search request')
+      return
+    }
+    searchCancelSeq += 1
     recordLatestSearchEpoch(request.documentId, request.epoch)
-    // Latest-request-wins: supersede any older queued search for this document.
+    // Latest-request-wins: supersede any older queued or active search for this document.
     cancelQueuedSearches(request.documentId)
+    cancelActiveSearch(request.documentId)
   } else if (request.type === 'loadTextLayer') {
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
@@ -663,12 +844,19 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     latestRenderEpochByDoc = null
     latestSearchEpochByDoc = null
   } else if (request.type === 'close') {
+    searchCancelSeq += 1
     if (latestRenderEpochByDoc?.documentId === request.documentId) {
       latestRenderEpochByDoc = null
     }
     if (latestSearchEpochByDoc?.documentId === request.documentId) {
       latestSearchEpochByDoc = null
     }
+    cancelActiveSearch(
+      request.documentId,
+      undefined,
+      'stale-document',
+      'The PDF request belongs to a closed document',
+    )
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
       if (existing.documentId === request.documentId && !isBarrierRequest(existing)) {

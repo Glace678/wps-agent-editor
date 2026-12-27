@@ -18,7 +18,7 @@ import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSi
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, errorMessage, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
-import { computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
+import { computeMatchScrollLeft, computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand, stepPdfPage } from './pdf-view-layout'
 import {
@@ -2013,10 +2013,16 @@ export function PdfViewer({
     const pageNumber = match.pageIndex + 1
     const pageEl = scroller.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
     const band = pageBandsRef.current[match.pageIndex]
-    const pageTop = pageEl
-      ? pageEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+    const scrollerRect = scroller.getBoundingClientRect()
+    const pageRect = pageEl?.getBoundingClientRect()
+    const pageTop = pageRect
+      ? pageRect.top - scrollerRect.top + scroller.scrollTop
       : (band?.top ?? 0)
-    const pageHeight = pageEl?.getBoundingClientRect().height || band?.height || 0
+    const pageHeight = pageRect?.height || band?.height || 0
+    const pageLeft = pageRect
+      ? pageRect.left - scrollerRect.left + scroller.scrollLeft
+      : 0
+    const pageWidth = pageRect?.width || previousDisplayWidthRef.current || 0
     const targetTop = computeMatchScrollTop(
       pageTop,
       pageHeight,
@@ -2024,7 +2030,15 @@ export function PdfViewer({
       rotationRef.current,
       scroller.clientHeight,
     )
-    scroller.scrollTo({ top: targetTop })
+    const targetLeft = computeMatchScrollLeft(
+      pageLeft,
+      pageWidth,
+      match.rects[0],
+      rotationRef.current,
+      scroller.clientWidth,
+      scroller.scrollWidth,
+    )
+    scroller.scrollTo({ top: targetTop, left: targetLeft })
     currentPageRef.current = pageNumber
     setCurrentPage(pageNumber)
   }, [])
