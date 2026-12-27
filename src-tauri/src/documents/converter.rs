@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 #[cfg(windows)]
 use std::{collections::BTreeMap, ffi::OsStr};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -389,10 +389,20 @@ impl CachedPreparedDocument {
     }
 }
 
+const MAX_PATH_INVALIDATION_EPOCHS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrepareCacheEpochSnapshot {
+    global_epoch: u64,
+    path_epoch: u64,
+}
+
 struct PrepareCache {
     entries: VecDeque<(PrepareCacheKey, CachedPreparedDocument)>,
     total_bytes: usize,
     budget: PrepareCacheBudget,
+    global_epoch: u64,
+    path_epochs: HashMap<String, u64>,
 }
 
 impl Default for PrepareCache {
@@ -407,7 +417,39 @@ impl PrepareCache {
             entries: VecDeque::new(),
             total_bytes: 0,
             budget,
+            global_epoch: 0,
+            path_epochs: HashMap::new(),
         }
+    }
+
+    fn epoch_snapshot(&self, path: &Path) -> PrepareCacheEpochSnapshot {
+        let key = crate::files::path_key(path);
+        PrepareCacheEpochSnapshot {
+            global_epoch: self.global_epoch,
+            path_epoch: self.path_epochs.get(&key).copied().unwrap_or(0),
+        }
+    }
+
+    fn matches_epoch(&self, path: &Path, snapshot: PrepareCacheEpochSnapshot) -> bool {
+        self.global_epoch == snapshot.global_epoch
+            && self
+                .path_epochs
+                .get(&crate::files::path_key(path))
+                .copied()
+                .unwrap_or(0)
+                == snapshot.path_epoch
+    }
+
+    fn bump_path_epoch(&mut self, path: &Path) {
+        let key = crate::files::path_key(path);
+        if !self.path_epochs.contains_key(&key)
+            && self.path_epochs.len() >= MAX_PATH_INVALIDATION_EPOCHS
+        {
+            self.global_epoch = self.global_epoch.wrapping_add(1);
+            self.path_epochs.clear();
+        }
+        let entry = self.path_epochs.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     fn get(&mut self, key: &PrepareCacheKey) -> Option<CachedPreparedDocument> {
@@ -446,11 +488,14 @@ impl PrepareCache {
                 index += 1;
             }
         }
+        self.bump_path_epoch(path);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.path_epochs.clear();
     }
 
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
@@ -507,11 +552,33 @@ pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
 /// an immediate close/reopen or tab reload hits the zero-copy `Arc<[u8]>` cache
 /// without re-running ZIP + XML normalization.
 pub async fn seed_word_cache(path: &Path, data: &[u8]) {
+    seed_word_cache_with_key_lookup(path, data, |canonical| async move {
+        prepare_cache_key(DocumentKind::Word, &canonical).await
+    })
+    .await;
+}
+
+async fn seed_word_cache_with_key_lookup<F, Fut>(path: &Path, data: &[u8], lookup_key: F)
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Option<PrepareCacheKey>>,
+{
     if extension(path) != "docx" {
         evict_prepare_cache_path(path);
         return;
     }
-    let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
+    let pre_snapshot = prepare_cache()
+        .lock()
+        .ok()
+        .map(|guard| guard.epoch_snapshot(path));
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
+    let canonical_snapshot = prepare_cache()
+        .lock()
+        .ok()
+        .map(|guard| guard.epoch_snapshot(&canonical));
+    let Some(key) = lookup_key(canonical).await else {
         if let Ok(mut guard) = prepare_cache().lock() {
             guard.evict_path(DocumentKind::Word, path);
         }
@@ -536,8 +603,12 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
         normalized_table_count: 0,
         removed_underline_run_count: 0,
     };
-    if let Ok(mut guard) = prepare_cache().lock() {
-        guard.insert(key, CachedPreparedDocument::Word(prepared));
+    if let (Some(pre), Some(canon)) = (pre_snapshot, canonical_snapshot) {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            if guard.matches_epoch(path, pre) && guard.matches_epoch(&key.path, canon) {
+                guard.insert(key, CachedPreparedDocument::Word(prepared));
+            }
+        }
     }
 }
 

@@ -971,6 +971,8 @@ async fn restore_file_history_for_owner(
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
+    let path_lock = super::documents::binary_save_lock(&file);
+    let _save_guard = path_lock.lock().await;
     let restored = files.history.restore(&file, version_id).await?;
     if restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
@@ -2125,5 +2127,132 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_binary_save_and_equal_length_history_restore_never_poisons_prepare_cache() {
+        use crate::documents::converter::{
+            clear_prepare_cache, global_cache_test_lock, prepare_word_with_metadata,
+        };
+        use std::io::{Cursor, Write as _};
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        fn build_docx(text: &str) -> Vec<u8> {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            writer.write_all(xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+
+        let _cache_guard = global_cache_test_lock().lock().await;
+        clear_prepare_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = std::sync::Arc::new(
+            FileServices::new(temp.path().join("data"), workspace.clone()).unwrap(),
+        );
+
+        let file = workspace.join("equal-len-race.docx");
+        let v1_bytes = build_docx("VERSION_01_RESTORED_CONTENT_AAAA");
+        let v2_bytes = build_docx("VERSION_02_SAVED_BY_EDITOR_BBBB!");
+        assert_eq!(
+            v1_bytes.len(),
+            v2_bytes.len(),
+            "test requires identical byte lengths to exercise equal-length cache poisoning"
+        );
+
+        tokio::fs::write(&file, &v1_bytes).await.unwrap();
+        let canonical = tokio::fs::canonicalize(&file).await.unwrap();
+        assert!(services.history.snapshot(&canonical, true).await.unwrap());
+        let versions = services.history.list(&canonical).await.unwrap();
+        let v1_id = versions[0].id.clone();
+
+        let grant = services
+            .access
+            .grant_existing("main", &canonical, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        for _ in 0..10 {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+            let save_services = std::sync::Arc::clone(&services);
+            let save_path = canonical.clone();
+            let save_payload = v2_bytes.clone();
+            let save_barrier = std::sync::Arc::clone(&barrier);
+            let save_handle = tokio::spawn(async move {
+                save_barrier.wait().await;
+                crate::commands::documents::save_binary_and_seed_cache(
+                    &save_services.history,
+                    &save_path,
+                    &save_payload,
+                )
+                .await
+                .unwrap();
+            });
+
+            let restore_services = std::sync::Arc::clone(&services);
+            let restore_path = grant.path.clone();
+            let restore_grant_id = grant.grant_id.clone();
+            let restore_version_id = v1_id.clone();
+            let restore_barrier = std::sync::Arc::clone(&barrier);
+            let restore_handle = tokio::spawn(async move {
+                restore_barrier.wait().await;
+                let res = restore_file_history_for_owner(
+                    "main",
+                    &restore_path,
+                    &restore_grant_id,
+                    &restore_version_id,
+                    &restore_services,
+                    |_| false,
+                )
+                .await
+                .unwrap();
+                assert!(res.success);
+            });
+
+            save_handle.await.unwrap();
+            restore_handle.await.unwrap();
+
+            let on_disk = tokio::fs::read(&canonical).await.unwrap();
+            let prepared = prepare_word_with_metadata(&canonical).await.unwrap();
+            assert_eq!(
+                prepared.data.as_ref(),
+                on_disk.as_slice(),
+                "PrepareCache must always match the exact bytes committed on disk after concurrent save + restore"
+            );
+        }
+
+        // Explicit final restore after a save must always serve restored v1 bytes.
+        crate::commands::documents::save_binary_and_seed_cache(
+            &services.history,
+            &canonical,
+            &v2_bytes,
+        )
+        .await
+        .unwrap();
+        let final_restore = restore_file_history_for_owner(
+            "main",
+            &grant.path,
+            &grant.grant_id,
+            &v1_id,
+            &services,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(final_restore.success);
+        let reopened = prepare_word_with_metadata(&canonical).await.unwrap();
+        assert_eq!(reopened.data.as_ref(), v1_bytes.as_slice());
+
+        clear_prepare_cache();
     }
 }

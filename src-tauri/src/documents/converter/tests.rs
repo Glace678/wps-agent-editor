@@ -940,3 +940,250 @@ async fn prepare_cached_singleflight_coalesces_eight_concurrent_callers_and_clea
     }
     evict_prepare_cache_path(&err_path);
 }
+
+#[tokio::test]
+async fn prepare_cached_skips_insert_when_cleared_while_in_flight() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("in-flight-clear.xlsx");
+    let payload = vec![b'C'; 4096];
+    tokio::fs::write(&path, &payload).await.unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let leader_path = path.clone();
+    let leader_payload = payload.clone();
+    let leader_started = Arc::clone(&started);
+    let leader_release = Arc::clone(&release);
+    let leader = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &leader_path,
+            move || async move {
+                leader_started.notify_one();
+                leader_release.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    leader_payload,
+                )))
+            },
+        )
+        .await
+    });
+
+    started.notified().await;
+
+    let follower_path = path.clone();
+    let follower = tokio::spawn(async move {
+        prepare_cached(DocumentKind::Spreadsheet, &follower_path, || async {
+            panic!("follower must coalesce with in-flight leader")
+        })
+        .await
+    });
+    while in_flight_follower_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    clear_prepare_cache();
+    release.notify_one();
+
+    let leader_doc = leader.await.unwrap().unwrap();
+    let follower_doc = follower.await.unwrap().unwrap();
+    for doc in [leader_doc, follower_doc] {
+        match doc {
+            CachedPreparedDocument::Spreadsheet(bytes) => {
+                assert_eq!(bytes.as_ref(), payload.as_slice());
+            }
+            _ => panic!("expected spreadsheet result"),
+        }
+    }
+
+    assert_eq!(
+        cached_bytes_for_path(&path),
+        0,
+        "in-flight prepare must not insert into PrepareCache after clear_prepare_cache"
+    );
+    assert_eq!(prepare_cache_stats(), (0, 0));
+}
+
+#[tokio::test]
+async fn prepare_cached_skips_insert_when_path_evicted_while_in_flight() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path_a = temp.path().join("in-flight-evict-a.xlsx");
+    let path_b = temp.path().join("in-flight-keep-b.xlsx");
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 3072];
+    tokio::fs::write(&path_a, &payload_a).await.unwrap();
+    tokio::fs::write(&path_b, &payload_b).await.unwrap();
+
+    let started_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let started_b = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+
+    let path_a_task = path_a.clone();
+    let payload_a_task = payload_a.clone();
+    let started_a_task = Arc::clone(&started_a);
+    let release_a_task = Arc::clone(&release_a);
+    let handle_a = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &path_a_task,
+            move || async move {
+                started_a_task.notify_one();
+                release_a_task.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    payload_a_task,
+                )))
+            },
+        )
+        .await
+    });
+
+    let path_b_task = path_b.clone();
+    let payload_b_task = payload_b.clone();
+    let started_b_task = Arc::clone(&started_b);
+    let release_b_task = Arc::clone(&release_b);
+    let handle_b = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &path_b_task,
+            move || async move {
+                started_b_task.notify_one();
+                release_b_task.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    payload_b_task,
+                )))
+            },
+        )
+        .await
+    });
+
+    started_a.notified().await;
+    started_b.notified().await;
+
+    evict_prepare_cache_path(&path_a);
+    release_a.notify_one();
+    release_b.notify_one();
+
+    match handle_a.await.unwrap().unwrap() {
+        CachedPreparedDocument::Spreadsheet(bytes) => {
+            assert_eq!(bytes.as_ref(), payload_a.as_slice());
+        }
+        _ => panic!("expected spreadsheet result for path_a"),
+    }
+    match handle_b.await.unwrap().unwrap() {
+        CachedPreparedDocument::Spreadsheet(bytes) => {
+            assert_eq!(bytes.as_ref(), payload_b.as_slice());
+        }
+        _ => panic!("expected spreadsheet result for path_b"),
+    }
+
+    assert_eq!(
+        cached_bytes_for_path(&path_a),
+        0,
+        "evicted path must not be inserted into PrepareCache after in-flight work finishes"
+    );
+    assert_eq!(
+        cached_bytes_for_path(&path_b),
+        payload_b.len(),
+        "unrelated path must still be cached when another path is evicted"
+    );
+    clear_prepare_cache();
+}
+
+#[test]
+fn prepare_cache_path_invalidation_epochs_stay_bounded() {
+    let mut cache = PrepareCache::default();
+    let initial_global = cache.global_epoch;
+
+    for i in 0..(MAX_PATH_INVALIDATION_EPOCHS + 64) {
+        let path = PathBuf::from(format!("/tmp/epoch-bound-{i}.docx"));
+        cache.evict_path_all_kinds(&path);
+        assert!(
+            cache.path_epochs.len() <= MAX_PATH_INVALIDATION_EPOCHS,
+            "per-path epoch map must never exceed MAX_PATH_INVALIDATION_EPOCHS"
+        );
+    }
+    assert!(
+        cache.global_epoch > initial_global,
+        "overflowing per-path epoch map must bump global_epoch"
+    );
+
+    let before_clear_global = cache.global_epoch;
+    cache.clear();
+    assert_eq!(cache.global_epoch, before_clear_global.wrapping_add(1));
+    assert!(
+        cache.path_epochs.is_empty(),
+        "clear() must reset per-path epoch storage"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn evict_prepare_cache_path_bumps_both_canonical_and_raw_keys() {
+    let _cache_guard = global_cache_test_lock().blocking_lock();
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_path = temp.path().join("real-target.docx");
+    std::fs::write(&real_path, minimal_unchanged_docx()).unwrap();
+    let symlink_path = temp.path().join("alias-target.docx");
+    std::os::unix::fs::symlink(&real_path, &symlink_path).unwrap();
+    let canonical = std::fs::canonicalize(&symlink_path).unwrap();
+    assert_ne!(canonical, symlink_path);
+
+    let (canonical_snap, raw_snap) = {
+        let guard = prepare_cache().lock().unwrap();
+        (
+            guard.epoch_snapshot(&canonical),
+            guard.epoch_snapshot(&symlink_path),
+        )
+    };
+
+    evict_prepare_cache_path(&symlink_path);
+
+    let guard = prepare_cache().lock().unwrap();
+    assert!(!guard.matches_epoch(&canonical, canonical_snap));
+    assert!(!guard.matches_epoch(&symlink_path, raw_snap));
+}
+
+#[tokio::test]
+async fn seed_word_cache_skips_insert_when_invalidated_during_lookup() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("seed-epoch.docx");
+    let bytes = minimal_unchanged_docx();
+    tokio::fs::write(&path, &bytes).await.unwrap();
+
+    // 1. Global clear during metadata lookup skips insert.
+    seed_word_cache_with_key_lookup(&path, &bytes, |canonical| async move {
+        let key = prepare_cache_key(DocumentKind::Word, &canonical).await;
+        clear_prepare_cache();
+        key
+    })
+    .await;
+    assert_eq!(cached_bytes_for_path(&path), 0);
+
+    // 2. Per-path eviction during metadata lookup skips insert.
+    let path_for_evict = path.clone();
+    seed_word_cache_with_key_lookup(&path, &bytes, |canonical| async move {
+        let key = prepare_cache_key(DocumentKind::Word, &canonical).await;
+        evict_prepare_cache_path(&path_for_evict);
+        key
+    })
+    .await;
+    assert_eq!(cached_bytes_for_path(&path), 0);
+
+    // 3. Normal seed without invalidation still populates PrepareCache.
+    seed_word_cache(&path, &bytes).await;
+    assert_eq!(cached_bytes_for_path(&path), bytes.len());
+    clear_prepare_cache();
+}

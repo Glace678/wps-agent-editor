@@ -266,15 +266,16 @@ pub async fn documents_read_font(font_id: String) -> AppResult<Response> {
     Ok(Response::new(data))
 }
 
-/// Serializes overlapping binary saves to the same path across disk write and
-/// Word cache seeding so an earlier save cannot overwrite the cache with stale
-/// bytes after a later save commits to disk.
+/// Serializes overlapping binary saves and history restores to the same path
+/// across disk writes and cache updates so an earlier save cannot overwrite
+/// `PrepareCache` with stale bytes after a later save or restore commits.
 static BINARY_SAVE_LOCKS: OnceLock<
     parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 > = OnceLock::new();
 
-fn binary_save_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let key = crate::files::path_key(path);
+pub(crate) fn binary_save_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = crate::files::path_key(&canonical);
     let mut locks = BINARY_SAVE_LOCKS
         .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
         .lock();
@@ -297,7 +298,25 @@ fn save_document_response(history_warning: Option<String>) -> Value {
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn save_binary_and_seed_cache(
+    history: &crate::files::history::HistoryStore,
+    path: &Path,
+    data: &[u8],
+) -> AppResult<Option<String>> {
+    save_binary_and_seed_cache_impl(history, path, data).await
+}
+
+#[cfg(not(test))]
 async fn save_binary_and_seed_cache(
+    history: &crate::files::history::HistoryStore,
+    path: &Path,
+    data: &[u8],
+) -> AppResult<Option<String>> {
+    save_binary_and_seed_cache_impl(history, path, data).await
+}
+
+async fn save_binary_and_seed_cache_impl(
     history: &crate::files::history::HistoryStore,
     path: &Path,
     data: &[u8],

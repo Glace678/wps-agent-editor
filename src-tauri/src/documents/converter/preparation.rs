@@ -34,6 +34,15 @@ pub fn clear_prepare_cache() {
 }
 
 #[cfg(test)]
+static IN_FLIGHT_FOLLOWER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn in_flight_follower_count() -> usize {
+    IN_FLIGHT_FOLLOWER_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
 pub(crate) fn global_cache_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -85,6 +94,7 @@ pub(crate) fn cached_bytes_for_path(path: &Path) -> usize {
 struct InFlightPrepareGuard {
     key: PrepareCacheKey,
     tx: Option<watch::Sender<InFlightResult>>,
+    epoch_snapshot: PrepareCacheEpochSnapshot,
 }
 
 impl InFlightPrepareGuard {
@@ -122,7 +132,9 @@ impl InFlightPrepareGuard {
                     if cacheable {
                         if let Some(cache_key) = cache_if_ok {
                             if let Ok(mut cache) = prepare_cache().lock() {
-                                cache.insert(cache_key, shared.clone());
+                                if cache.matches_epoch(&cache_key.path, self.epoch_snapshot) {
+                                    cache.insert(cache_key, shared.clone());
+                                }
                             }
                         }
                     }
@@ -181,18 +193,23 @@ fn acquire_singleflight_slot(key: &PrepareCacheKey) -> SingleflightSlot {
 
     // Re-check PrepareCache while holding the in-flight lock (strict lock order:
     // in_flight_prepares -> prepare_cache) to close the window between a leader's
-    // cache insert and in-flight removal.
-    if let Ok(mut guard) = prepare_cache().lock() {
+    // cache insert and in-flight removal, and snapshot the invalidation epochs.
+    let epoch_snapshot = {
+        let mut guard = prepare_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(hit) = guard.get(key) {
             return SingleflightSlot::Hit(hit);
         }
-    }
+        guard.epoch_snapshot(&key.path)
+    };
 
     let (tx, rx) = watch::channel(None);
     map.insert(key.clone(), rx);
     SingleflightSlot::Leader(InFlightPrepareGuard {
         key: key.clone(),
         tx: Some(tx),
+        epoch_snapshot,
     })
 }
 
@@ -212,14 +229,29 @@ where
     let guard = loop {
         match acquire_singleflight_slot(&cache_key) {
             SingleflightSlot::Hit(hit) => return Ok(hit),
-            SingleflightSlot::Follower(mut rx) => match rx.wait_for(Option::is_some).await {
-                Ok(value) => {
-                    if let Some(result) = value.as_ref() {
-                        return result.clone();
+            SingleflightSlot::Follower(mut rx) => {
+                #[cfg(test)]
+                struct FollowerCountGuard;
+                #[cfg(test)]
+                impl Drop for FollowerCountGuard {
+                    fn drop(&mut self) {
+                        IN_FLIGHT_FOLLOWER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
-                Err(_) => continue,
-            },
+                #[cfg(test)]
+                let _follower_guard = {
+                    IN_FLIGHT_FOLLOWER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    FollowerCountGuard
+                };
+                match rx.wait_for(Option::is_some).await {
+                    Ok(value) => {
+                        if let Some(result) = value.as_ref() {
+                            return result.clone();
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
             SingleflightSlot::Leader(guard) => break guard,
         }
     };
