@@ -162,9 +162,17 @@ try {
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Tab', isComposing: false, keyCode: 9 })), true)
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Backspace', isComposing: false, keyCode: 8 })), true)
 
-  // End IME composition and capture timestamp.
+  // End IME composition and capture the exact timestamp recorded by the tracker
+  // (using a post-dispatch Date.now() can flake whenever the wall clock ticks
+  // across a millisecond boundary before the exact grace-window assertion).
+  const beforeEndAt = Date.now()
   input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
-  const endAt = Date.now()
+  const afterEndAt = Date.now()
+  const endAt = tracker.lastCompositionEndAt
+  assert.ok(
+    Number.isFinite(endAt) && endAt >= beforeEndAt && endAt <= afterEndAt,
+    `compositionend should record lastCompositionEndAt within [${beforeEndAt}, ${afterEndAt}], got ${endAt}`,
+  )
 
   // Within Safari / WKWebView grace window: trailing Enter / Escape are guarded.
   assert.equal(IME_COMPOSITION_END_GRACE_MS >= 30 && IME_COMPOSITION_END_GRACE_MS <= 50, true)
