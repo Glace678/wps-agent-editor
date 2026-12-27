@@ -441,6 +441,7 @@ export function PdfViewer({
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
   const textLayersRef = useRef(new Map<number, PdfTextLayer>())
   const [textLayerVersion, setTextLayerVersion] = useState(0)
+  const [structureVersion, setStructureVersion] = useState(0)
   // “点原文直接改”的本地草稿（未提交的 WAE FreeText 占位，失焦才落盘到 worker）
   const bodyDraftsRef = useRef(new Map<string, BodyDraft>())
   // 正文被涂改的页：撤销/重做后这些页的位图与文字层都要重新拉取
@@ -698,12 +699,14 @@ export function PdfViewer({
 
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
+    selectPageImage(null)
     textLayersRef.current.clear()
     client.invalidateAllTextLayers()
     setTextLayerVersion((value) => value + 1)
+    setStructureVersion((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
-  }, [clearRenderedPages])
+  }, [clearRenderedPages, selectPageImage])
 
   /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转：重拉相关页的位图与文字层。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
@@ -1179,7 +1182,7 @@ export function PdfViewer({
         }
       }
     }
-  }, [pages.length, renderTargets, visiblePages])
+  }, [pages.length, renderTargets, structureVersion, visiblePages])
 
   const queueMutation = useCallback((
     client: MuPdfWorkerClient,
@@ -2121,7 +2124,7 @@ export function PdfViewer({
         client.cancelSearch?.({ minEpoch: epoch + 1 })
       }
     }
-  }, [findOpen, findQuery, pages.length, scrollToSearchMatch])
+  }, [findOpen, findQuery, pages.length, scrollToSearchMatch, structureVersion])
 
   usePdfEditShortcuts({
     rootRef,

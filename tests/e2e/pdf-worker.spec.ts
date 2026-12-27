@@ -3470,3 +3470,221 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
 
   expect(pageErrors).toEqual([])
 })
+
+/** Builds a 2-page PDF with an embedded 2x2 RGB XObject image on page 1 and text on page 2. */
+function buildTwoPageImagePdfBase64(): string {
+  const imageStream = '\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00'
+  const page1Content = 'q 120 0 0 80 60 220 cm /Im0 Do Q\nBT /F1 14 Tf 40 340 Td (Image Page One) Tj ET\n'
+  const page2Content = 'BT /F1 14 Tf 40 340 Td (Second Text Page) Tj ET\n'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> /XObject << /Im0 5 0 R >> >> /Contents 6 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${imageStream.length} >>\nstream\n${imageStream}\nendstream`,
+    `<< /Length ${page1Content.length} >>\nstream\n${page1Content}endstream`,
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 8 0 R >>',
+    `<< /Length ${page2Content.length} >>\nstream\n${page2Content}endstream`,
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf, 'latin1').toString('base64')
+}
+
+test('PDF viewer reloads text layers, inline editing, and search highlights after rotation, reorder, and undo without scrolling', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  const fixture = buildMultiPageTextPdfBase64([
+    'Alpha Needle First',
+    'Beta Second Page',
+  ])
+  await installPdfDesktopMock(page, fixture)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('pdf-text-layer-0')).toContainText('Alpha Needle First', { timeout: 20_000 })
+
+  // Open page organizer sidebar and active find bar searching for "Needle" on page 1.
+  await page.getByTestId('pdf-toggle-organizer').click()
+  await expect(page.getByTestId('pdf-page-organizer')).toBeVisible()
+
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeVisible()
+  await findInput.fill('Needle')
+  await expect(page.getByTestId('pdf-find-count')).toHaveText('1 / 1', { timeout: 15_000 })
+  const page0ActiveHighlight = page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')
+  await expect(page0ActiveHighlight).toHaveCount(1)
+
+  const boxBeforeRotate = await page.evaluate(() => {
+    const pageEl = document.querySelector('[data-page-num="1"]')!.getBoundingClientRect()
+    const hlEl = document.querySelector('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')!.getBoundingClientRect()
+    return {
+      relX: (hlEl.left - pageEl.left) / pageEl.width,
+      relY: (hlEl.top - pageEl.top) / pageEl.height,
+      pageAspect: pageEl.width / pageEl.height,
+    }
+  })
+
+  // 1. Persistently rotate page 1 by 90° (same page count) without scrolling.
+  await page.getByTestId('pdf-organizer-rotate-1').click()
+  await expect.poll(async () => page.evaluate(() => {
+    const rect = document.querySelector('[data-page-num="1"]')?.getBoundingClientRect()
+    return rect ? rect.width > rect.height : false
+  }), { timeout: 15_000 }).toBe(true)
+
+  // Text layer effect must re-run and reattach pdf-text-layer-0 without scrolling.
+  await expect(page.getByTestId('pdf-text-layer-0')).toBeAttached({ timeout: 15_000 })
+
+  // Active search highlight must recompute to the rotated coordinates inside page 1 bounds.
+  await expect.poll(async () => page.evaluate(() => {
+    const pageEl = document.querySelector('[data-page-num="1"]')?.getBoundingClientRect()
+    const hlEl = document.querySelector('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')?.getBoundingClientRect()
+    if (!pageEl || !hlEl) return null
+    return {
+      inside: hlEl.left >= pageEl.left - 1 && hlEl.right <= pageEl.right + 1
+        && hlEl.top >= pageEl.top - 1 && hlEl.bottom <= pageEl.bottom + 1,
+      relX: (hlEl.left - pageEl.left) / pageEl.width,
+      relY: (hlEl.top - pageEl.top) / pageEl.height,
+    }
+  }), { timeout: 15_000 }).toMatchObject({ inside: true })
+
+  const boxAfterRotate = await page.evaluate(() => {
+    const pageEl = document.querySelector('[data-page-num="1"]')!.getBoundingClientRect()
+    const hlEl = document.querySelector('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')!.getBoundingClientRect()
+    return {
+      relX: (hlEl.left - pageEl.left) / pageEl.width,
+      relY: (hlEl.top - pageEl.top) / pageEl.height,
+    }
+  })
+  expect(
+    Math.abs(boxAfterRotate.relX - boxBeforeRotate.relX) + Math.abs(boxAfterRotate.relY - boxBeforeRotate.relY),
+  ).toBeGreaterThan(0.1)
+
+  // Rotate page 1 another 90° (180° total, horizontal text direction) without scrolling:
+  // visible text layer lines and inline body editing must reload automatically.
+  await page.getByTestId('pdf-organizer-rotate-1').click()
+  await expect.poll(async () => page.evaluate(() => {
+    const rect = document.querySelector('[data-page-num="1"]')?.getBoundingClientRect()
+    return rect ? rect.height > rect.width : false
+  }), { timeout: 15_000 }).toBe(true)
+  await expect(page.getByTestId('pdf-text-layer-0')).toContainText('Alpha Needle First', { timeout: 15_000 })
+
+  // Inline body editing must work immediately on rotated page 1 without scrolling.
+  const editMode = page.getByTestId('pdf-edit-mode')
+  await editMode.click()
+  const page0BodyParagraph = page.locator('[data-testid="pdf-body-edit-layer-0"] [data-pdf-body-paragraph]').first()
+  await expect(page0BodyParagraph).toBeVisible({ timeout: 15_000 })
+  await page0BodyParagraph.click()
+  const inlineEditor = page.locator('[data-annot-id] .pdf-annot-text[contenteditable="true"]').first()
+  await expect(inlineEditor).toBeVisible({ timeout: 15_000 })
+  await expect(inlineEditor).toContainText('Alpha Needle First')
+  await inlineEditor.press('Escape')
+  await editMode.click()
+
+  // 2. Reorder page 1 down to page 2 (same page count) without scrolling.
+  await page.getByTestId('pdf-organizer-move-down-1').click()
+
+  // Active search highlight must move from page 0 to page 1 and scroll to the moved match.
+  await expect(page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-match]')).toHaveCount(0, { timeout: 15_000 })
+  await expect(page.locator('[data-testid="pdf-search-highlights-1"] [data-pdf-search-active="true"]')).toHaveCount(1, { timeout: 15_000 })
+  await expect(page.getByTestId('pdf-text-layer-1')).toContainText('Alpha Needle First', { timeout: 15_000 })
+
+  // Inline body editing on the visible reordered page must work immediately without manual scrolling.
+  await editMode.click()
+  const page1BodyParagraph = page.locator('[data-testid="pdf-body-edit-layer-1"] [data-pdf-body-paragraph]').first()
+  await expect(page1BodyParagraph).toBeVisible({ timeout: 15_000 })
+  await page1BodyParagraph.click()
+  await expect(inlineEditor).toBeVisible({ timeout: 15_000 })
+  await expect(inlineEditor).toContainText('Alpha Needle First')
+  await inlineEditor.press('Escape')
+
+  // 3. Undo the reorder (same page count) without scrolling.
+  await page.getByTestId('pdf-edit-undo').click()
+  await editMode.click()
+  await expect(page.locator('[data-testid="pdf-search-highlights-1"] [data-pdf-search-match]')).toHaveCount(0, { timeout: 15_000 })
+  await expect(page.locator('[data-testid="pdf-search-highlights-0"] [data-pdf-search-active="true"]')).toHaveCount(1, { timeout: 15_000 })
+  await expect(page.getByTestId('pdf-text-layer-0')).toContainText('Alpha Needle First', { timeout: 15_000 })
+
+  // Inline body editing on page 1 after undo must also work without scrolling.
+  await editMode.click()
+  await expect(page0BodyParagraph).toBeVisible({ timeout: 15_000 })
+  await page0BodyParagraph.click()
+  await expect(inlineEditor).toBeVisible({ timeout: 15_000 })
+  await expect(inlineEditor).toContainText('Alpha Needle First')
+  await inlineEditor.press('Escape')
+
+  expect(pageErrors).toEqual([])
+})
+
+test('PDF viewer clears selectedPageImage across all five structure actions', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await installPdfDesktopMock(page, buildTwoPageImagePdfBase64())
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/?session=pdf')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-toggle-organizer').click()
+  await expect(page.getByTestId('pdf-page-organizer')).toBeVisible()
+
+  const deleteImageBtn = page.getByTestId('pdf-page-image-delete-btn')
+  const selectImageOnPage = async (pageIndex: number) => {
+    const imgTarget = page.locator(`[data-pdf-page-image="${pageIndex}-0"]`)
+    await expect(imgTarget).toBeVisible({ timeout: 15_000 })
+    await imgTarget.click()
+    await expect(deleteImageBtn).toBeVisible({ timeout: 10_000 })
+  }
+
+  // 1. Persistent rotate clears selectedPageImage.
+  await selectImageOnPage(0)
+  await page.getByTestId('pdf-organizer-rotate-1').click()
+  await expect(deleteImageBtn).toHaveCount(0, { timeout: 15_000 })
+
+  // 2. Insert blank page clears selectedPageImage.
+  await selectImageOnPage(0)
+  await page.getByTestId('pdf-organizer-insert-blank').click()
+  await expect(page.getByTestId('pdf-organizer-page-3')).toBeVisible({ timeout: 15_000 })
+  await expect(deleteImageBtn).toHaveCount(0, { timeout: 15_000 })
+
+  // 3. Reorder pages clears selectedPageImage (moves page 1 with image to page 2).
+  await selectImageOnPage(0)
+  await page.getByTestId('pdf-organizer-move-down-1').click()
+  await expect(deleteImageBtn).toHaveCount(0, { timeout: 15_000 })
+
+  // 4. Merge PDF clears selectedPageImage.
+  await selectImageOnPage(1)
+  const [fileChooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByTestId('pdf-organizer-merge-pdf').click(),
+  ])
+  await fileChooser.setFiles({
+    name: 'merge-extra.pdf',
+    mimeType: 'application/pdf',
+    buffer: Buffer.from(MINIMAL_PDF_BASE64, 'base64'),
+  })
+  await expect(page.getByTestId('pdf-organizer-page-4')).toBeVisible({ timeout: 15_000 })
+  await expect(deleteImageBtn).toHaveCount(0, { timeout: 15_000 })
+
+  // 5. Delete page clears selectedPageImage.
+  await selectImageOnPage(1)
+  await page.getByTestId('pdf-organizer-delete-1').click()
+  await expect(page.getByTestId('pdf-organizer-page-4')).toHaveCount(0, { timeout: 15_000 })
+  await expect(deleteImageBtn).toHaveCount(0, { timeout: 15_000 })
+
+  expect(pageErrors).toEqual([])
+})
