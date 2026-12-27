@@ -1366,21 +1366,6 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   if (tracker.appliedSteps <= 0) return true
   if (!editor) return false
 
-  if (typeof editor.commands?.undo === 'function') {
-    try {
-      for (let i = 0; i < tracker.appliedSteps; i++) {
-        const undone = editor.commands.undo()
-        if (undone === false) {
-          return false
-        }
-      }
-      restoreWordSelection(editor, tracker.initialSelection)
-      return true
-    } catch {
-      return false
-    }
-  }
-
   if (
     tracker.allStepsInvertible
     && tracker.inverseStepBatches.length > 0
@@ -1396,6 +1381,21 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
         }
       }
       editor.view.dispatch(tr)
+      restoreWordSelection(editor, tracker.initialSelection)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (typeof editor.commands?.undo === 'function') {
+    try {
+      for (let i = 0; i < tracker.appliedSteps; i++) {
+        const undone = editor.commands.undo()
+        if (undone === false) {
+          return false
+        }
+      }
       restoreWordSelection(editor, tracker.initialSelection)
       return true
     } catch {
@@ -1527,11 +1527,23 @@ export function validateWordBatchCommand(
       return `Unsupported edit_table operation: ${command.operation}`
     }
     if (command.row !== undefined || command.col !== undefined) {
-      const targetRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
-      const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
+      const hasExplicitRow = command.row !== undefined
+      const hasExplicitCol = command.col !== undefined
+      const targetRow = hasExplicitRow
+        ? (typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1)
+        : 1
+      const targetCol = hasExplicitCol
+        ? (typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1)
+        : 1
       const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
       if (!cell) {
-        return `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+        const rowLabel = hasExplicitRow && (typeof command.row !== 'number' || !Number.isFinite(command.row))
+          ? String(command.row)
+          : String(targetRow)
+        const colLabel = hasExplicitCol && (typeof command.col !== 'number' || !Number.isFinite(command.col))
+          ? String(command.col)
+          : String(targetCol)
+        return `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
       }
     }
     return null
@@ -1741,6 +1753,7 @@ export function formatWordTextEnhanced(
   let selectionMutated = false
   let selectionRestoredInChain = false
   let directMutatingSteps = 0
+  const prevBatchInvertible = activeWordBatchTracker?.allStepsInvertible ?? true
 
   const hasCmd = (cmdName: string): boolean =>
     useChain ? typeof chain?.[cmdName] === 'function' : typeof cmds[cmdName] === 'function'
@@ -1752,6 +1765,7 @@ export function formatWordTextEnhanced(
       if (next) chain = next
       return true
     }
+    if (rejectedCommands.length > 0) return false
     const result = cmds[cmdName](...args)
     if (result === false) {
       rejectedCommands.push(cmdName)
@@ -1841,6 +1855,38 @@ export function formatWordTextEnhanced(
     }
 
     if (rejectedCommands.length > 0) {
+      if (directMutatingSteps > 0) {
+        let rolledBack = false
+        let undoneSteps = 0
+        if (typeof cmds.undo === 'function') {
+          try {
+            let allUndone = true
+            for (let i = 0; i < directMutatingSteps; i++) {
+              const undone = cmds.undo()
+              if (undone === false) {
+                allUndone = false
+                break
+              }
+              undoneSteps += 1
+            }
+            rolledBack = allUndone
+          } catch {
+            rolledBack = false
+          }
+        }
+        if (activeWordBatchTracker && undoneSteps > 0) {
+          activeWordBatchTracker.appliedSteps = Math.max(0, activeWordBatchTracker.appliedSteps - undoneSteps)
+          if (rolledBack) {
+            activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
+          }
+        }
+        return {
+          success: false,
+          changed: !rolledBack,
+          rolledBack,
+          error: `Format command rejected: ${rejectedCommands.join(', ')}`,
+        }
+      }
       return {
         success: false,
         changed: false,
@@ -2101,11 +2147,32 @@ export function editWordTableEnhanced(
   }
 
   // Structural table actions: move cursor to targeted cell (or first cell) and invoke command.
+  const hasExplicitRow = command.row !== undefined
+  const hasExplicitCol = command.col !== undefined
+  const hasExplicitCoord = hasExplicitRow || hasExplicitCol
+  const anchorRow = hasExplicitRow
+    ? (typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1)
+    : 1
+  const anchorCol = hasExplicitCol
+    ? (typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1)
+    : 1
+  const matchedCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol)
+  if (hasExplicitCoord && !matchedCell) {
+    const rowLabel = hasExplicitRow && (typeof command.row !== 'number' || !Number.isFinite(command.row))
+      ? String(command.row)
+      : String(anchorRow)
+    const colLabel = hasExplicitCol && (typeof command.col !== 'number' || !Number.isFinite(command.col))
+      ? String(command.col)
+      : String(anchorCol)
+    return {
+      success: false,
+      changed: false,
+      error: `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`,
+    }
+  }
+  const anchorCell = matchedCell ?? table.cells[0]
   const prevSelection = snapshotWordSelection(editor)
   let mappedSelection: SelectionSnapshot | null = null
-  const anchorRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
-  const anchorCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
-  const anchorCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol) ?? table.cells[0]
   let selectionMutated = false
   let selectionRestoredInChain = false
   try {

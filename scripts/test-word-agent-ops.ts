@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
 import {
   AGENT_EDIT_META_KEY,
+  beginWordBatchTracking,
   collectWordBlocks,
   deleteWordBlockEnhanced,
   editWordTableEnhanced,
+  endWordBatchTracking,
   formatWordTextEnhanced,
   insertWordContentEnhanced,
+  replaceWordTextEnhanced,
+  rollbackWordBatch,
 } from '../src/lightweight-office/agent/word-document-ops'
 
 interface MockTextNode {
@@ -813,6 +817,348 @@ const chainedEditor = {
     [[3, 3 + 'Only item'.length]],
     'sole remaining listItem block must clear inner paragraph content instead of removing listItem node',
   )
+}
+
+// 10. CASE-03 3A: editWordTableEnhanced rejects out-of-bounds row/col instead of falling back to table.cells[0].
+{
+  let deleteRowCalls = 0
+  let setSelectionCalls = 0
+  const boundsEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 2, to: 4 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        setSelectionCalls += 1
+        boundsEditor.state.selection = { from: sel.from, to: sel.to }
+        return true
+      },
+      deleteRow() {
+        deleteRowCalls += 1
+        return true
+      },
+    },
+  }
+
+  const invalidCoords: Array<{ row?: number; col?: number; label: string }> = [
+    { row: 99, label: 'row: 99' },
+    { row: 0, label: 'row: 0' },
+    { row: -1, label: 'row: -1' },
+    { row: Number.NaN, label: 'row: NaN' },
+    { col: 99, label: 'col: 99' },
+    { col: 0, label: 'col: 0' },
+    { col: Number.POSITIVE_INFINITY, label: 'col: Infinity' },
+  ]
+
+  for (const coord of invalidCoords) {
+    deleteRowCalls = 0
+    setSelectionCalls = 0
+    boundsEditor.state.selection = { from: 2, to: 4 }
+    const res = editWordTableEnhanced(boundsEditor, {
+      action: 'editTable',
+      operation: 'delete_row',
+      tableIndex: 1,
+      row: coord.row,
+      col: coord.col,
+    }) as { success: boolean; changed?: boolean; error?: string }
+    assert.equal(res.success, false, `expected ${coord.label} to be rejected`)
+    assert.equal(res.changed, false, `expected ${coord.label} to report changed: false`)
+    assert.match(res.error ?? '', /CELL_NOT_FOUND/, `expected CELL_NOT_FOUND for ${coord.label}`)
+    assert.equal(deleteRowCalls, 0, `deleteRow must not run for ${coord.label}`)
+    assert.equal(setSelectionCalls, 0, `selection must not mutate for ${coord.label}`)
+    assert.deepEqual(boundsEditor.state.selection, { from: 2, to: 4 })
+  }
+
+  // Omitting both row and col still falls back to table.cells[0] and succeeds.
+  deleteRowCalls = 0
+  setSelectionCalls = 0
+  boundsEditor.state.selection = { from: 2, to: 4 }
+  const defaultRes = editWordTableEnhanced(boundsEditor, {
+    action: 'editTable',
+    operation: 'delete_row',
+    tableIndex: 1,
+  }) as { success: boolean; changed?: boolean }
+  assert.equal(defaultRes.success, true)
+  assert.equal(defaultRes.changed, true)
+  assert.equal(deleteRowCalls, 1)
+  assert.deepEqual(boundsEditor.state.selection, { from: 2, to: 4 })
+}
+
+// 11. CASE-03 3B: formatWordTextEnhanced non-chain partial failure rolls back or reports changed: true.
+{
+  // 11a. No undo command available: bold leaks -> must report changed: true and stop further commands.
+  let boldApplied = false
+  let underlineCalled = false
+  const noUndoPartialEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        noUndoPartialEditor.state.selection = { from: sel.from, to: sel.to }
+        return true
+      },
+      setBold() {
+        boldApplied = true
+        return true
+      },
+      setItalic() {
+        return false
+      },
+      setUnderline() {
+        underlineCalled = true
+        return true
+      },
+    },
+  }
+  const noUndoRes = formatWordTextEnhanced(noUndoPartialEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+    underline: true,
+  }) as { success: boolean; changed?: boolean; rolledBack?: boolean; error?: string }
+  assert.equal(noUndoRes.success, false)
+  assert.equal(noUndoRes.changed, true, 'must not report changed: false when partial non-chain formatting could not roll back')
+  assert.equal(noUndoRes.rolledBack, false)
+  assert.match(noUndoRes.error ?? '', /setItalic/)
+  assert.equal(boldApplied, true)
+  assert.equal(underlineCalled, false, 'must stop invoking subsequent format commands after rejection')
+  assert.deepEqual(noUndoPartialEditor.state.selection, { from: 1, to: 1 })
+
+  // 11b. Undo command available and succeeds: rolls back setBold and reports changed: false, rolledBack: true.
+  const markStack: boolean[] = [false]
+  let undoCalls = 0
+  const undoPartialEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        undoPartialEditor.state.selection = { from: sel.from, to: sel.to }
+        return true
+      },
+      setBold() {
+        markStack.push(true)
+        return true
+      },
+      setItalic() {
+        return false
+      },
+      undo() {
+        undoCalls += 1
+        if (markStack.length <= 1) return false
+        markStack.pop()
+        return true
+      },
+    },
+  }
+  const undoRes = formatWordTextEnhanced(undoPartialEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+  }) as { success: boolean; changed?: boolean; rolledBack?: boolean; error?: string }
+  assert.equal(undoRes.success, false)
+  assert.equal(undoRes.changed, false)
+  assert.equal(undoRes.rolledBack, true)
+  assert.match(undoRes.error ?? '', /setItalic/)
+  assert.equal(undoCalls, 1)
+  assert.equal(markStack[markStack.length - 1], false, 'bold mark must be rolled back via undo()')
+
+  // 11c. Undo command returns false: reports changed: true, rolledBack: false.
+  const failingUndoPartialEditor = {
+    state: {
+      doc: formatDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection() { return true },
+      setBold() { return true },
+      setItalic() { return false },
+      undo() { return false },
+    },
+  }
+  const failingUndoRes = formatWordTextEnhanced(failingUndoPartialEditor, {
+    action: 'formatText',
+    search: 'world',
+    bold: true,
+    italic: true,
+  }) as { success: boolean; changed?: boolean; rolledBack?: boolean; error?: string }
+  assert.equal(failingUndoRes.success, false)
+  assert.equal(failingUndoRes.changed, true)
+  assert.equal(failingUndoRes.rolledBack, false)
+}
+
+// 12. CASE-03 3C: rollbackWordBatch prefers inverseStepBatches over undo() to preserve PRIOR_USER_EDIT under merged history.
+{
+  const makeParagraphDoc = (text: string) => makeDoc([makeContainer('paragraph', [makeText(text)], {}, true)])
+
+  // 12a. Merged history: 2 batch steps merged into 1 history group after PRIOR_USER_EDIT.
+  // Calling editor.commands.undo() twice would erase PRIOR_USER_EDIT; inverse steps must be used instead.
+  let currentText = 'PRIOR_USER_EDIT alpha beta'
+  const mergedHistory: string[] = ['', 'PRIOR_USER_EDIT alpha beta']
+  let undoCalls = 0
+  let inverseDispatchCount = 0
+  let inverseDispatchMeta: Map<string, unknown> = new Map()
+  let throwOnInverseDispatch = false
+  let selection = { from: 2, to: 6 }
+
+  const mergedHistoryEditor = {
+    state: {
+      get doc() { return makeParagraphDoc(currentText) },
+      get selection() { return selection },
+      get tr() {
+        const steps: Array<{ invert: (docBefore: string) => () => void }> = []
+        const docs: string[] = []
+        const pendingForward: Array<() => void> = []
+        const pendingInverse: Array<() => void> = []
+        const meta = new Map<string, unknown>()
+        const trObj = {
+          steps,
+          docs,
+          setMeta(key: string, value: unknown) {
+            meta.set(key, value)
+            return trObj
+          },
+          insertText(replacement: string, from: number, to: number) {
+            const beforeText = currentText
+            docs.push(beforeText)
+            steps.push({
+              invert: (docBefore: string) => () => {
+                currentText = docBefore
+              },
+            })
+            const startIdx = Math.max(0, from - 1)
+            const endIdx = Math.max(startIdx, to - 1)
+            pendingForward.push(() => {
+              currentText = currentText.slice(0, startIdx) + replacement + currentText.slice(endIdx)
+            })
+            return trObj
+          },
+          step(invFn: () => void) {
+            pendingInverse.push(invFn)
+            return trObj
+          },
+          _commit() {
+            if (pendingInverse.length > 0) {
+              if (throwOnInverseDispatch) {
+                throw new Error('simulated inverse dispatch error')
+              }
+              inverseDispatchCount += 1
+              inverseDispatchMeta = meta
+              for (const fn of pendingInverse) fn()
+              return
+            }
+            // Simulate ProseMirror history merging both batch steps into a single history group.
+            if (mergedHistory.length === 2) {
+              mergedHistory.push(currentText)
+            }
+            for (const fn of pendingForward) fn()
+          },
+        }
+        return trObj
+      },
+    },
+    view: {
+      dispatch(tr: { _commit?: () => void }) {
+        tr._commit?.()
+      },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number }) {
+        selection = { from: sel.from, to: sel.to }
+        return true
+      },
+      undo() {
+        undoCalls += 1
+        if (mergedHistory.length <= 1) return false
+        mergedHistory.pop()
+        currentText = mergedHistory[mergedHistory.length - 1]
+        return true
+      },
+      insertContentAt() {
+        mergedHistory.push(currentText)
+        currentText += ' APPENDED'
+        return true
+      },
+    },
+  }
+
+  const tracker = beginWordBatchTracking(mergedHistoryEditor)
+  try {
+    const step1 = replaceWordTextEnhanced(mergedHistoryEditor, {
+      action: 'replaceText',
+      search: 'alpha',
+      replace: 'ALPHA',
+    }) as { success: boolean }
+    const step2 = replaceWordTextEnhanced(mergedHistoryEditor, {
+      action: 'replaceText',
+      search: 'beta',
+      replace: 'BETA',
+    }) as { success: boolean }
+    assert.equal(step1.success, true)
+    assert.equal(step2.success, true)
+    assert.equal(currentText, 'PRIOR_USER_EDIT ALPHA BETA')
+    assert.equal(tracker.appliedSteps, 2)
+    assert.equal(tracker.allStepsInvertible, true)
+    assert.equal(tracker.inverseStepBatches.length, 2)
+
+    selection = { from: 10, to: 10 }
+    const rolledBack = rollbackWordBatch(mergedHistoryEditor, tracker)
+    assert.equal(rolledBack, true)
+    assert.equal(undoCalls, 0, 'rollbackWordBatch must prefer inverseStepBatches over editor.commands.undo()')
+    assert.equal(inverseDispatchCount, 1)
+    assert.equal(inverseDispatchMeta.get(AGENT_EDIT_META_KEY), true)
+    assert.equal(currentText, 'PRIOR_USER_EDIT alpha beta', 'PRIOR_USER_EDIT must be preserved after inverse rollback')
+    assert.deepEqual(selection, { from: 2, to: 6 }, 'initial selection must be restored')
+  } finally {
+    endWordBatchTracking(tracker)
+  }
+
+  // 12b. When inverseStepBatches dispatch throws, return false cleanly without calling undo().
+  undoCalls = 0
+  throwOnInverseDispatch = true
+  const failingInvTracker = beginWordBatchTracking(mergedHistoryEditor)
+  try {
+    const step = replaceWordTextEnhanced(mergedHistoryEditor, {
+      action: 'replaceText',
+      search: 'alpha',
+      replace: 'ALPHA',
+    }) as { success: boolean }
+    assert.equal(step.success, true)
+    const rolledBack = rollbackWordBatch(mergedHistoryEditor, failingInvTracker)
+    assert.equal(rolledBack, false, 'throwing inverseStepBatches dispatch must return false')
+    assert.equal(undoCalls, 0, 'must not fall back to undo() after inverseStepBatches dispatch throws')
+  } finally {
+    throwOnInverseDispatch = false
+    endWordBatchTracking(failingInvTracker)
+  }
+
+  // 12c. Non-invertible batch step falls back to editor.commands.undo().
+  currentText = 'PRIOR_USER_EDIT alpha beta'
+  mergedHistory.length = 0
+  mergedHistory.push('', 'PRIOR_USER_EDIT alpha beta')
+  undoCalls = 0
+  const fallbackTracker = beginWordBatchTracking(mergedHistoryEditor)
+  try {
+    const ins = insertWordContentEnhanced(mergedHistoryEditor, {
+      action: 'insertText',
+      text: 'extra',
+      position: 'end',
+    }) as { success: boolean }
+    assert.equal(ins.success, true)
+    assert.equal(fallbackTracker.allStepsInvertible, false)
+    const rolledBack = rollbackWordBatch(mergedHistoryEditor, fallbackTracker)
+    assert.equal(rolledBack, true)
+    assert.equal(undoCalls, 1, 'non-invertible batch must fall back to editor.commands.undo()')
+    assert.equal(currentText, 'PRIOR_USER_EDIT alpha beta')
+  } finally {
+    endWordBatchTracking(fallbackTracker)
+  }
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')
