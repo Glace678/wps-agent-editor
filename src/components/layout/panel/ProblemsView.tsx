@@ -1,9 +1,50 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CircleAlert, CircleCheck, Info, TriangleAlert } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useEditorStore } from '@/stores/editor.store'
 import { usePanelStore } from '@/stores/panel.store'
+
+export const PROBLEMS_ROW_HEIGHT_PX = 24
+export const PROBLEMS_OVERSCAN_ROWS = 8
+export const PROBLEMS_DEFAULT_VIEWPORT_HEIGHT_PX = 240
+
+export interface ProblemsWindow {
+  startIndex: number
+  endIndex: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+}
+
+export function computeProblemsWindow(
+  totalCount: number,
+  scrollTop: number,
+  viewportHeight: number,
+): ProblemsWindow {
+  if (totalCount <= 0) {
+    return {
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+    }
+  }
+  const effectiveViewportHeight =
+    viewportHeight > 0 ? viewportHeight : PROBLEMS_DEFAULT_VIEWPORT_HEIGHT_PX
+  const maxScrollTop = Math.max(0, totalCount * PROBLEMS_ROW_HEIGHT_PX - effectiveViewportHeight)
+  const clampedScrollTop = Math.min(Math.max(0, scrollTop), maxScrollTop)
+  const visibleStart = Math.floor(clampedScrollTop / PROBLEMS_ROW_HEIGHT_PX)
+  const visibleCount = Math.max(1, Math.ceil(effectiveViewportHeight / PROBLEMS_ROW_HEIGHT_PX))
+  const startIndex = Math.max(0, visibleStart - PROBLEMS_OVERSCAN_ROWS)
+  const endIndex = Math.min(totalCount, visibleStart + visibleCount + PROBLEMS_OVERSCAN_ROWS)
+
+  return {
+    startIndex,
+    endIndex,
+    topSpacerPx: startIndex * PROBLEMS_ROW_HEIGHT_PX,
+    bottomSpacerPx: Math.max(0, (totalCount - endIndex) * PROBLEMS_ROW_HEIGHT_PX),
+  }
+}
 
 interface MarkerItem {
   id: string
@@ -45,6 +86,29 @@ export interface ProblemsViewProps {
 
 const defaultLoadMonaco = (): Promise<MonacoMarkersModule> => import('monaco-editor')
 
+function shouldRefreshForResources(
+  resources: readonly unknown[] | undefined,
+  currentFile: string | null,
+  monacoModule: MonacoMarkersModule,
+): boolean {
+  if (!currentFile) return true
+  if (!Array.isArray(resources) || resources.length === 0) return false
+  const currentPath = monacoModule.Uri.file(currentFile).path
+  for (const resource of resources) {
+    if (
+      typeof resource !== 'object' ||
+      resource === null ||
+      typeof (resource as { path?: unknown }).path !== 'string'
+    ) {
+      return true
+    }
+    if ((resource as { path: string }).path === currentPath) {
+      return true
+    }
+  }
+  return false
+}
+
 function areMarkerItemsEqual(prev: MarkerItem[], next: MarkerItem[]): boolean {
   if (prev.length !== next.length) return false
   for (let i = 0; i < prev.length; i += 1) {
@@ -82,13 +146,20 @@ export function ProblemsView({
   const [items, setItems] = useState<MarkerItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(PROBLEMS_DEFAULT_VIEWPORT_HEIGHT_PX)
+  const currentFileRef = useRef<string | null>(currentFile)
+  currentFileRef.current = currentFile
   const itemsRef = useRef<MarkerItem[]>(items)
   const loadingRef = useRef(loading)
   const retryRef = useRef<() => void>(() => {})
+  const refreshRef = useRef<(() => void) | null>(null)
+  const listContainerRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     let cancelled = false
     let retryTimer: number | undefined
+    let refreshRafId: number | null = null
     let failureCount = 0
     let loadedMonaco: MonacoMarkersModule | null = null
     let markerSubscription: MonacoDisposableLike | null = null
@@ -105,16 +176,29 @@ export function ProblemsView({
       }
     }
 
+    const cancelScheduledRefresh = () => {
+      if (refreshRafId !== null) {
+        if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(refreshRafId)
+        } else if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(refreshRafId)
+        }
+        refreshRafId = null
+      }
+    }
+
     const isHidden = () =>
       typeof document !== 'undefined' && document.visibilityState === 'hidden'
 
     const refresh = () => {
       if (cancelled || !loadedMonaco || isHidden()) return
+      cancelScheduledRefresh()
       const all = loadedMonaco.editor.getModelMarkers({})
       // 与 CodeEditor 创建模型时保持一致：用 monaco.Uri.file 归一化路径，
       // 统一 Windows（C:\...）与 Unix（/...）规则，避免双斜杠导致全部过滤。
-      const currentPath = currentFile
-        ? loadedMonaco.Uri.file(currentFile).path
+      const activeFile = currentFileRef.current
+      const currentPath = activeFile
+        ? loadedMonaco.Uri.file(activeFile).path
         : null
       const markers = currentPath
         ? all.filter((marker) => marker.resource.path === currentPath)
@@ -140,6 +224,25 @@ export function ProblemsView({
       }
     }
 
+    const scheduleRefresh = () => {
+      if (cancelled || !loadedMonaco || isHidden()) return
+      if (refreshRafId !== null) return
+      const raf =
+        typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+          ? window.requestAnimationFrame.bind(window)
+          : typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame
+            : null
+      if (!raf) {
+        refresh()
+        return
+      }
+      refreshRafId = raf(() => {
+        refreshRafId = null
+        refresh()
+      })
+    }
+
     const connect = async () => {
       if (cancelled || loadedMonaco || connectInFlight) return
       connectInFlight = true
@@ -152,8 +255,10 @@ export function ProblemsView({
         failureCount = 0
         setLoadFailed(false)
         markerSubscription?.dispose()
-        markerSubscription = monacoModule.editor.onDidChangeMarkers(() => {
-          refresh()
+        markerSubscription = monacoModule.editor.onDidChangeMarkers((resources) => {
+          if (cancelled || !loadedMonaco || isHidden()) return
+          if (!shouldRefreshForResources(resources, currentFileRef.current, loadedMonaco)) return
+          scheduleRefresh()
         })
         if (!isHidden()) {
           refresh()
@@ -176,7 +281,11 @@ export function ProblemsView({
     }
 
     const onVisibilityChange = () => {
-      if (cancelled || isHidden()) return
+      if (cancelled) return
+      if (isHidden()) {
+        cancelScheduledRefresh()
+        return
+      }
       if (loadedMonaco) {
         refresh()
       } else if (failureCount < MAX_FAILURES) {
@@ -184,8 +293,11 @@ export function ProblemsView({
       }
     }
 
+    refreshRef.current = refresh
+
     retryRef.current = () => {
       clearRetryTimer()
+      cancelScheduledRefresh()
       failureCount = 0
       setLoadFailed(false)
       loadingRef.current = true
@@ -205,18 +317,55 @@ export function ProblemsView({
     return () => {
       cancelled = true
       clearRetryTimer()
+      cancelScheduledRefresh()
       markerSubscription?.dispose()
       markerSubscription = null
+      loadedMonaco = null
+      refreshRef.current = null
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
       retryRef.current = () => {}
     }
-  }, [currentFile, loadMonaco, retryDelayMs])
+  }, [loadMonaco, retryDelayMs])
+
+  useEffect(() => {
+    currentFileRef.current = currentFile
+    setScrollTop(0)
+    if (listContainerRef.current) {
+      listContainerRef.current.scrollTop = 0
+    }
+    refreshRef.current?.()
+  }, [currentFile])
+
+  useEffect(() => {
+    if (loading || loadFailed) return
+    const el = listContainerRef.current
+    if (!el) return
+    const updateHeight = () => {
+      if (el.clientHeight > 0) {
+        setViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight))
+      }
+    }
+    updateHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateHeight)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [loading, loadFailed])
 
   useEffect(() => {
     onCountChange(items.length)
   }, [items.length, onCountChange])
+
+  const { startIndex, endIndex, topSpacerPx, bottomSpacerPx } = useMemo(
+    () => computeProblemsWindow(items.length, scrollTop, viewportHeight),
+    [items.length, scrollTop, viewportHeight],
+  )
+  const visibleItems = useMemo(
+    () => items.slice(startIndex, endIndex),
+    [items, startIndex, endIndex],
+  )
 
   if (loading) {
     return (
@@ -243,39 +392,54 @@ export function ProblemsView({
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto">
+    <div
+      ref={listContainerRef}
+      className="min-h-0 flex-1 overflow-auto"
+      onScroll={(e) => {
+        const nextScrollTop = e.currentTarget.scrollTop
+        const nextHeight = e.currentTarget.clientHeight
+        setScrollTop(nextScrollTop)
+        if (nextHeight > 0 && nextHeight !== viewportHeight) {
+          setViewportHeight(nextHeight)
+        }
+      }}
+    >
       {items.length === 0 ? (
         <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
           <CircleCheck className="h-3.5 w-3.5 text-green-600 dark:text-green-500" />
           {t('bottomPanel.problemsNone')}
         </div>
       ) : (
-        items.map((item) => {
-          const kind = severityName(item.severity)
-          const Icon = kind === 'error'
-            ? CircleAlert
-            : kind === 'warning'
-              ? TriangleAlert
-              : Info
-          const color = kind === 'error'
-            ? 'text-red-600 dark:text-red-400'
-            : kind === 'warning'
-              ? 'text-amber-600 dark:text-amber-400'
-              : 'text-blue-600 dark:text-blue-400'
-          return (
-            <button
-              type="button"
-              key={item.id}
-              className="flex w-full items-start gap-2 px-3 py-1 text-left text-xs hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
-              onClick={() => navigateToLine(item.line, item.column, currentFile ?? undefined)}
-            >
-              <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${color}`} />
-              <span className="min-w-0 flex-1 break-words text-foreground">{item.message}</span>
-              <span className="shrink-0 text-[11px] text-muted-foreground">{item.line}:{item.column}</span>
-              <span className="shrink-0 text-[10px] uppercase text-muted-foreground">{item.source}</span>
-            </button>
-          )
-        })
+        <>
+          {topSpacerPx > 0 && <div aria-hidden="true" style={{ height: `${topSpacerPx}px` }} />}
+          {visibleItems.map((item) => {
+            const kind = severityName(item.severity)
+            const Icon = kind === 'error'
+              ? CircleAlert
+              : kind === 'warning'
+                ? TriangleAlert
+                : Info
+            const color = kind === 'error'
+              ? 'text-red-600 dark:text-red-400'
+              : kind === 'warning'
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-blue-600 dark:text-blue-400'
+            return (
+              <button
+                type="button"
+                key={item.id}
+                className="flex w-full items-start gap-2 px-3 py-1 text-left text-xs hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                onClick={() => navigateToLine(item.line, item.column, currentFile ?? undefined)}
+              >
+                <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${color}`} />
+                <span className="min-w-0 flex-1 break-words text-foreground">{item.message}</span>
+                <span className="shrink-0 text-[11px] text-muted-foreground">{item.line}:{item.column}</span>
+                <span className="shrink-0 text-[10px] uppercase text-muted-foreground">{item.source}</span>
+              </button>
+            )
+          })}
+          {bottomSpacerPx > 0 && <div aria-hidden="true" style={{ height: `${bottomSpacerPx}px` }} />}
+        </>
       )}
     </div>
   )
