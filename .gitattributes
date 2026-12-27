@@ -1,0 +1,3 @@
+# Keep patch-package artifacts in LF across platforms; patch-package@8.0.1
+# preserves raw CR bytes from CRLF patches when applying hunks on Windows.
+patches/*.patch text eol=lf
