@@ -454,8 +454,18 @@ export interface SaveDocumentOptions {
   ephemeralThresholdBytes?: number
 }
 
-export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSaveResult {
+export interface OptimizeSavedPdfOptions {
+  encrypted?: boolean
+  password?: string
+}
+
+export function optimizeSavedPdfBuffer(
+  rawData: ArrayBuffer | Uint8Array,
+  options?: OptimizeSavedPdfOptions,
+): PdfSaveResult {
   trimStore(0)
+  const encrypted = options?.encrypted === true
+  let secret = options?.password
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
@@ -464,6 +474,14 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     scratch = new mupdf.PDFDocument(bytes)
+    if (encrypted && scratch.needsPassword()) {
+      if (scratch.authenticatePassword(secret ?? '') <= 0) {
+        throw new PdfWorkerError(
+          'font-subset-failed',
+          'Could not authenticate scratch PDF copy for font subsetting',
+        )
+      }
+    }
     try {
       scratch.subsetFonts()
     } catch (error) {
@@ -472,9 +490,10 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
         error instanceof Error ? error.message : 'Could not subset embedded fonts',
       )
     }
-    finalBuffer = scratch.saveToBuffer(
-      'compress=yes,compress-fonts=yes,garbage=deduplicate',
-    )
+    const finalSaveOptions = encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate'
+      : 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+    finalBuffer = scratch.saveToBuffer(finalSaveOptions)
     destroyObject(scratch)
     scratch = undefined
     if (finalBuffer.length <= 0) {
@@ -488,6 +507,10 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
     finalBuffer = undefined
     return { data }
   } finally {
+    secret = undefined
+    if (options && 'password' in options) {
+      options.password = undefined
+    }
     destroyObject(finalBuffer)
     destroyObject(scratch)
     trimStore(0)
@@ -517,8 +540,7 @@ export function saveDocument(
 
     const threshold = options?.ephemeralThresholdBytes
     if (
-      !state.encrypted
-      && typeof threshold === 'number'
+      typeof threshold === 'number'
       && Number.isFinite(threshold)
       && threshold >= 0
       && rawBuffer.length >= threshold
@@ -529,6 +551,7 @@ export function saveDocument(
       return {
         data: rawData,
         needsOptimization: true,
+        ...(state.encrypted ? { encrypted: true } : {}),
         ...journalState(state),
         checkpointed: false,
       }

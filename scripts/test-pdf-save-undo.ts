@@ -305,10 +305,11 @@ function verifyStagedBufferCleanupAndEphemeralSplit(pdfBytes: ArrayBuffer, encry
     destroyObject(state.document)
   }
 
-  // 3. Encrypted saves ignore ephemeralThresholdBytes and stay on direct encrypt=keep path.
+  // 3. Encrypted saves at or above ephemeralThresholdBytes defer to ephemeral optimization
+  //    and optimizeSavedPdfBuffer preserves encrypt=keep when given the unlock password.
   const encDoc = new mupdf.PDFDocument(new Uint8Array(encryptedBytes))
   const encState: OpenDocumentState = {
-    documentId: 'test-encrypted-no-ephemeral',
+    documentId: 'test-encrypted-ephemeral',
     document: encDoc,
     encrypted: true,
     authenticated: false,
@@ -324,8 +325,19 @@ function verifyStagedBufferCleanupAndEphemeralSplit(pdfBytes: ArrayBuffer, encry
     encState.password = pwd
     openResult(encState)
     const encSaved = saveDocument(encState, { ephemeralThresholdBytes: 0 })
-    assert.equal(encSaved.needsOptimization, undefined, 'encrypted save must never defer to ephemeral worker')
+    assert.equal(encSaved.needsOptimization, true, 'encrypted save >= threshold must defer to ephemeral worker')
+    assert.equal(encSaved.encrypted, true, 'encrypted deferred save must mark encrypted=true')
     assert.equal(new TextDecoder().decode(encSaved.data.slice(0, 5)), '%PDF-')
+
+    const optOpts = { encrypted: true, password: pwd }
+    const encOptimized = optimizeSavedPdfBuffer(encSaved.data, optOpts)
+    assert.equal(optOpts.password, undefined, 'optimizeSavedPdfBuffer must clear password option in finally')
+    assert.equal(new TextDecoder().decode(encOptimized.data.slice(0, 5)), '%PDF-')
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(encOptimized.data)))
+      assert.equal(reopened.needsPassword(), true, 'ephemeral-optimized encrypted PDF must keep encryption')
+      assert.ok(reopened.authenticatePassword(pwd) > 0, 'ephemeral-optimized encrypted PDF must unlock with original password')
+    })
   } finally {
     for (const font of encState.fonts.values()) destroyObject(font)
     destroyObject(encState.document)

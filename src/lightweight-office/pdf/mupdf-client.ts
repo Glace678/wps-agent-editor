@@ -18,7 +18,7 @@ import type {
   PdfWorkerRequest,
 } from './mupdf-protocol'
 import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
-import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
+import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES, MAX_SAVE_BYTES } from './worker/wae-limits'
 
 interface PendingRequest {
   type: PdfWorkerRequest['type']
@@ -265,6 +265,8 @@ export class MuPdfWorkerClient {
   private opened = false
   private documentPageCount: number | null = null
   private documentEpoch = 0
+  private documentEncrypted = false
+  private unlockSecret: string | undefined
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -428,6 +430,7 @@ export class MuPdfWorkerClient {
     if (response.ok && type === 'open') {
       const open = response.result as PdfOpenResult
       const pages = open.pages
+      this.documentEncrypted = open.encrypted
       this.workerStats.cumulativePageCount += pages.length
       if (!open.needsPassword) {
         this.documentPageCount = pages.length
@@ -435,10 +438,17 @@ export class MuPdfWorkerClient {
     } else if (response.ok && type === 'authenticate') {
       const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
       if (auth.authenticated && auth.document) {
+        this.documentEncrypted = auth.document.encrypted
         this.workerStats.cumulativePageCount += auth.document.pages.length
         this.documentPageCount = auth.document.pages.length
       }
     } else if (response.ok && isPdfMutationResult(response.result) && response.result.pages) {
+      if (type === 'mergePdf') {
+        const addedPages = this.documentPageCount !== null
+          ? Math.max(0, response.result.pages.length - this.documentPageCount)
+          : response.result.pages.length
+        this.workerStats.cumulativePageCount += addedPages
+      }
       this.documentPageCount = response.result.pages.length
     }
     if (late) {
@@ -634,17 +644,27 @@ export class MuPdfWorkerClient {
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
     this.opened = true
     this.documentPageCount = null
+    this.documentEncrypted = false
+    this.unlockSecret = undefined
     this.documentEpoch += 1
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
 
-  authenticate(password: string): Promise<{
+  async authenticate(password: string): Promise<{
     authenticated: boolean
     document?: PdfOpenResult
   }> {
-    return this.request({ type: 'authenticate', password })
+    const epoch = this.documentEpoch
+    const result = await this.request<{
+      authenticated: boolean
+      document?: PdfOpenResult
+    }>({ type: 'authenticate', password })
+    if (result.authenticated && !this.disposed && this.documentEpoch === epoch) {
+      this.unlockSecret = password
+    }
+    return result
   }
 
   render(
@@ -1008,6 +1028,8 @@ export class MuPdfWorkerClient {
   }
 
   async mergePdf(data: ArrayBuffer, insertAt?: number): Promise<PdfMutationResult> {
+    const incomingBytes = data.byteLength
+    this.workerStats.cumulativeDocumentBytes += incomingBytes
     const result = await this.request<PdfMutationResult>({ type: 'mergePdf', data, insertAt }, [data], true)
     this.textLayerCache.clear()
     return result
@@ -1029,16 +1051,22 @@ export class MuPdfWorkerClient {
     return result
   }
 
-  private runEphemeralSaveOptimization(rawData: ArrayBuffer): Promise<PdfSaveResult> {
+  private runEphemeralSaveOptimization(
+    rawData: ArrayBuffer,
+    options?: { encrypted?: boolean; password?: string },
+  ): Promise<PdfSaveResult> {
     if (this.disposed) {
       return Promise.reject(new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'))
     }
+    const encrypted = options?.encrypted === true
+    let secret = encrypted ? options?.password : undefined
     const ephemeralWorker = createMuPdfWorker(`wae-pdf-save-${this.documentId}`)
     const requestId = crypto.randomUUID()
     return new Promise<PdfSaveResult>((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
       const cleanup = () => {
+        secret = undefined
         if (timer !== undefined) {
           clearTimeout(timer)
           timer = undefined
@@ -1124,15 +1152,19 @@ export class MuPdfWorkerClient {
       }, DEFAULT_REQUEST_TIMEOUT_MS)
 
       try {
-        ephemeralWorker.postMessage(
-          {
-            type: 'optimizeSavedPdf',
-            requestId,
-            documentId: this.documentId,
-            data: rawData,
-          } satisfies PdfWorkerRequest,
-          [rawData],
-        )
+        // Transfer a copy so the caller retains rawData intact for raw-buffer fallback
+        // if font subsetting fails inside the ephemeral worker.
+        const payloadBuffer = rawData.slice(0)
+        const payload: PdfWorkerRequest = {
+          type: 'optimizeSavedPdf',
+          requestId,
+          documentId: this.documentId,
+          data: payloadBuffer,
+          ...(encrypted ? { encrypted: true } : {}),
+          ...(encrypted && secret !== undefined ? { password: secret } : {}),
+        }
+        ephemeralWorker.postMessage(payload, [payloadBuffer])
+        secret = undefined
       } catch (error) {
         finish({ ok: false, error })
       }
@@ -1155,16 +1187,29 @@ export class MuPdfWorkerClient {
     if (!first.needsOptimization) {
       return { data: first.data, ...journalMeta }
     }
+    const encrypted = first.encrypted ?? this.documentEncrypted
     try {
-      const optimized = await this.runEphemeralSaveOptimization(first.data)
+      const optimized = await this.runEphemeralSaveOptimization(first.data, {
+        encrypted,
+        password: encrypted ? this.unlockSecret : undefined,
+      })
       return { data: optimized.data, ...journalMeta }
     } catch (error) {
       if (this.disposed) {
         throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
       }
+      if (error instanceof MuPdfClientError && error.code === 'font-subset-failed') {
+        if (first.data.byteLength <= 0) {
+          throw new MuPdfClientError('save-failed', 'MuPDF returned an empty PDF')
+        }
+        if (first.data.byteLength > MAX_SAVE_BYTES) {
+          throw new MuPdfClientError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+        }
+        return { data: first.data, ...journalMeta }
+      }
       if (
         error instanceof MuPdfClientError
-        && (error.code === 'font-subset-failed' || error.code === 'pdf-too-large' || error.code === 'save-failed')
+        && (error.code === 'pdf-too-large' || error.code === 'save-failed')
       ) {
         throw error
       }
@@ -1188,6 +1233,8 @@ export class MuPdfWorkerClient {
     if (this.disposed) return
     this.disposed = true
     this.documentPageCount = null
+    this.documentEncrypted = false
+    this.unlockSecret = undefined
     this.documentEpoch += 1
     const canRecycle = this.pooled
       && !this.workerFailed

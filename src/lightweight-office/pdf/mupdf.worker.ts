@@ -91,8 +91,19 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     return { result: { ready: true } }
   }
   if (request.type === 'optimizeSavedPdf') {
-    const result = optimizeSavedPdfBuffer(request.data)
-    return { result, transfer: [result.data] }
+    let secret = request.password
+    try {
+      const result = optimizeSavedPdfBuffer(request.data, {
+        encrypted: request.encrypted,
+        password: secret,
+      })
+      return { result, transfer: [result.data] }
+    } finally {
+      secret = undefined
+      if ('password' in request) {
+        ;(request as { password?: string }).password = undefined
+      }
+    }
   }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening

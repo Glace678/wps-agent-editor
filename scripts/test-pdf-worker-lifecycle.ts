@@ -1739,8 +1739,34 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       crashClient.dispose()
     }
 
-    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
-    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+    // 3a. font-subset-failed from ephemeral worker falls back to validated first.data raw buffer.
+    {
+      const subsetClient = new MuPdfWorkerClient('ephemeral-font-subset-fallback')
+      const subsetLive = WorkerPort.latest!
+      try {
+        const rawBytes = new TextEncoder().encode('%PDF-1.7\nraw-subset-fallback').buffer
+        const subsetSave = subsetClient.save()
+        subsetLive.reply(subsetLive.requestAt(0), { data: rawBytes, needsOptimization: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const subsetEphemeral = WorkerPort.latest!
+        const optReq = subsetEphemeral.requestAt(0)
+        subsetEphemeral.respond({
+          requestId: optReq.requestId,
+          documentId: optReq.documentId,
+          ok: false,
+          error: { code: 'font-subset-failed', message: 'simulated font-subset-failed' },
+        })
+        const res = await deadline(subsetSave, 'ephemeral font-subset-failed raw fallback')
+        assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nraw-subset-fallback')
+        assert.equal(subsetEphemeral.terminated, true, 'ephemeral worker must terminate on font-subset-failed')
+        assert.equal(subsetLive.requests.length, 1, 'font-subset-failed must reuse first.data without re-saving on live worker')
+      } finally {
+        subsetClient.dispose()
+      }
+    }
+
+    // 3b. Hard save errors (pdf-too-large / save-failed) propagate without fallback.
+    for (const code of ['pdf-too-large', 'save-failed'] as const) {
       const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
       const errLive = WorkerPort.latest!
       try {

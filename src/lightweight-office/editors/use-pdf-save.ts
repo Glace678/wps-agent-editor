@@ -15,9 +15,128 @@ export type PdfExportFormat = 'pdf' | 'png'
 export interface PdfExportOptions {
   format: PdfExportFormat
   pageIndices: number[]
+  signal?: AbortSignal
+  maxTotalBytes?: number
 }
 
 const EXPORT_PNG_TARGET_WIDTH = 1600
+export const EXPORT_PNG_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+function throwIfExportAborted(signal: AbortSignal | undefined, language: LanguageCode): void {
+  if (signal?.aborted) {
+    throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
+  }
+}
+
+function awaitWithExportAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  language: LanguageCode,
+): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled')))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled')))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+export interface BuildPdfExportBytesInputs {
+  client: Pick<MuPdfWorkerClient, 'extractPages' | 'render'>
+  format: PdfExportFormat
+  pageIndices: number[]
+  language: LanguageCode
+  isCurrent: () => boolean
+  signal?: AbortSignal
+  maxTotalBytes?: number
+}
+
+export async function buildPdfExportBytes({
+  client,
+  format,
+  pageIndices,
+  language,
+  isCurrent,
+  signal,
+  maxTotalBytes,
+}: BuildPdfExportBytesInputs): Promise<Uint8Array> {
+  throwIfExportAborted(signal, language)
+  const maxPngBytes = typeof maxTotalBytes === 'number' && Number.isFinite(maxTotalBytes) && maxTotalBytes > 0
+    ? maxTotalBytes
+    : EXPORT_PNG_MAX_TOTAL_BYTES
+  if (format === 'pdf') {
+    const extracted = await awaitWithExportAbort(client.extractPages(pageIndices), signal, language)
+    if (!isCurrent()) throw staleDocument()
+    throwIfExportAborted(signal, language)
+    return new Uint8Array(extracted.data)
+  }
+  if (pageIndices.length === 1) {
+    const rendered = await awaitWithExportAbort(
+      client.render(pageIndices[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
+        priority: 'high',
+        includeWaeAnnotations: true,
+        format: 'png',
+      }),
+      signal,
+      language,
+    )
+    if (!isCurrent()) throw staleDocument()
+    throwIfExportAborted(signal, language)
+    if (!rendered.png) throw new Error('PNG render output missing')
+    const pngBytes = new Uint8Array(rendered.png)
+    if (pngBytes.byteLength > maxPngBytes) {
+      throw new MuPdfClientError('export-too-large', 'The exported PNG images exceed the 100 MiB export limit')
+    }
+    return pngBytes
+  }
+  const { default: JSZip } = await import('jszip')
+  const zip = new JSZip()
+  let totalPngBytes = 0
+  for (const pageIndex of pageIndices) {
+    throwIfExportAborted(signal, language)
+    const rendered = await awaitWithExportAbort(
+      client.render(pageIndex, EXPORT_PNG_TARGET_WIDTH, 0, {
+        priority: 'high',
+        includeWaeAnnotations: true,
+        format: 'png',
+      }),
+      signal,
+      language,
+    )
+    if (!isCurrent()) throw staleDocument()
+    throwIfExportAborted(signal, language)
+    if (!rendered.png) throw new Error('PNG render output missing')
+    const pngBytes = new Uint8Array(rendered.png)
+    totalPngBytes += pngBytes.byteLength
+    if (totalPngBytes > maxPngBytes) {
+      throw new MuPdfClientError('export-too-large', 'The exported PNG images exceed the 100 MiB export limit')
+    }
+    zip.file(`page-${pageIndex + 1}.png`, pngBytes, { compression: 'STORE' })
+  }
+  throwIfExportAborted(signal, language)
+  const output = await awaitWithExportAbort(
+    zip.generateAsync({ type: 'uint8array', compression: 'STORE' }),
+    signal,
+    language,
+  )
+  if (!isCurrent()) throw staleDocument()
+  throwIfExportAborted(signal, language)
+  return output
+}
 
 interface PdfSaveInputs {
   filePath: string
@@ -281,11 +400,12 @@ export function usePdfSave({
   }, [baselineRef, blurActiveTextEditor, clientRef, dirtyRef, discardFreshAnnotations, editEpochRef, filePath, flushBodyDrafts,
     hasUncommittedText, language, mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef])
 
-  const exportDocument = useCallback(async ({ format, pageIndices }: PdfExportOptions) => {
+  const exportDocument = useCallback(async ({ format, pageIndices, signal, maxTotalBytes }: PdfExportOptions) => {
     const client = clientRef.current
     if (!client || savingOwner.current === client) {
       throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to export or a save is already in progress')
     }
+    throwIfExportAborted(signal, language)
     const uniquePages = [...new Set(pageIndices)].filter((index) => Number.isInteger(index) && index >= 0)
     if (uniquePages.length === 0) {
       throw new MuPdfClientError('invalid-page', 'At least one PDF page must be selected for export')
@@ -297,48 +417,31 @@ export function usePdfSave({
       discardFreshAnnotations()
       blurActiveTextEditor()
       flushBodyDrafts()
-      await mutationQueueRef.current
+      await awaitWithExportAbort(mutationQueueRef.current, signal, language)
       if (!current()) throw staleDocument()
+      throwIfExportAborted(signal, language)
       if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
 
       const defaultName = format === 'pdf'
         ? exportedPdfName(filePath)
         : exportedImageName(filePath, uniquePages)
-      const chosen = await desktopApi.files.selectSaveFile(defaultName)
+      const chosen = await awaitWithExportAbort(desktopApi.files.selectSaveFile(defaultName), signal, language)
       if (!current()) throw staleDocument()
+      throwIfExportAborted(signal, language)
       const targetPath = chosen?.path ?? null
       if (!targetPath) throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
 
-      let outputBytes: Uint8Array
-      if (format === 'pdf') {
-        const extracted = await client.extractPages(uniquePages)
-        if (!current()) throw staleDocument()
-        outputBytes = new Uint8Array(extracted.data)
-      } else if (uniquePages.length === 1) {
-        const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
-          priority: 'high',
-          includeWaeAnnotations: true,
-          format: 'png',
-        })
-        if (!current()) throw staleDocument()
-        if (!rendered.png) throw new Error('PNG render output missing')
-        outputBytes = new Uint8Array(rendered.png)
-      } else {
-        const { default: JSZip } = await import('jszip')
-        const zip = new JSZip()
-        for (const pageIndex of uniquePages) {
-          const rendered = await client.render(pageIndex, EXPORT_PNG_TARGET_WIDTH, 0, {
-            priority: 'high',
-            includeWaeAnnotations: true,
-            format: 'png',
-          })
-          if (!current()) throw staleDocument()
-          if (!rendered.png) throw new Error('PNG render output missing')
-          zip.file(`page-${pageIndex + 1}.png`, new Uint8Array(rendered.png))
-        }
-        outputBytes = await zip.generateAsync({ type: 'uint8array' })
-      }
+      const outputBytes = await buildPdfExportBytes({
+        client,
+        format,
+        pageIndices: uniquePages,
+        language,
+        isCurrent: current,
+        signal,
+        maxTotalBytes,
+      })
       if (!current()) throw staleDocument()
+      throwIfExportAborted(signal, language)
       await saveFileBuffer(targetPath, toArrayBuffer(outputBytes))
       if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
         releaseDocumentGrant(targetPath)

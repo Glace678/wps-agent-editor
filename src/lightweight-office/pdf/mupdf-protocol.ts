@@ -339,6 +339,8 @@ export type PdfWorkerRequest =
       requestId: string
       documentId: string
       data: ArrayBuffer
+      encrypted?: boolean
+      password?: string
     }
   | {
       type: 'undo' | 'redo' | 'markSaved' | 'close'
@@ -363,6 +365,7 @@ export interface PdfStampPreviewResult {
 export interface PdfSaveResult {
   data: ArrayBuffer
   needsOptimization?: boolean
+  encrypted?: boolean
   canUndo?: boolean
   canRedo?: boolean
   dirty?: boolean
@@ -536,6 +539,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'render': return validRenderResult(value)
     case 'save': return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
       && (value.needsOptimization === undefined || typeof value.needsOptimization === 'boolean')
+      && (value.encrypted === undefined || typeof value.encrypted === 'boolean')
       && (value.canUndo === undefined || typeof value.canUndo === 'boolean')
       && (value.canRedo === undefined || typeof value.canRedo === 'boolean')
       && (value.dirty === undefined || typeof value.dirty === 'boolean')
