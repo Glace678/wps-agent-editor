@@ -159,7 +159,7 @@ function replaceAliases(query: string, replacements: readonly { aliases: readonl
       const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       result = result.replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$)`, 'g'), `$1${canonical}`)
     } else {
-      result = result.split(alias).join(canonical)
+      result = result.split(alias).join(` ${canonical} `)
     }
   }
   return result
