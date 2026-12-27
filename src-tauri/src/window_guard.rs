@@ -143,6 +143,7 @@ impl WindowGuard {
         if !self.quit.pending.remove(label) {
             return None;
         }
+        self.quit.acknowledged.remove(label);
         if self.quit.pending.is_empty() {
             let mode = self.quit.mode;
             self.quit.armed = false;
@@ -156,13 +157,18 @@ impl WindowGuard {
     }
 
     /// Abort the whole flow (a user pressed Cancel in any window).
+    /// Once exit has been approved (e.g. `finalize_exit` already revoked
+    /// window grants and triggered process exit/restart), a late cancel must
+    /// not clear `exit_approved`.
     pub(crate) fn cancel_quit(&mut self) {
+        if self.exit_approved {
+            return;
+        }
         self.quit.armed = false;
         self.quit.mode = ExitMode::Exit;
         self.quit.pending.clear();
         self.quit.acknowledged.clear();
         self.quit.total = 0;
-        self.exit_approved = false;
     }
 
     /// Advance the per-window occlusion generation before spawning an async
@@ -216,13 +222,31 @@ impl WindowGuard {
         if !self.quit.armed {
             return None;
         }
-        self.confirm_quit(label)
+        if !self.quit.pending.remove(label) {
+            return None;
+        }
+        let was_acknowledged = self.quit.acknowledged.remove(label);
+        if !was_acknowledged {
+            self.quit.total = self.quit.total.saturating_sub(1);
+        }
+        if self.quit.pending.is_empty() {
+            let mode = self.quit.mode;
+            self.quit.armed = false;
+            self.quit.mode = ExitMode::Exit;
+            self.quit.total = 0;
+            self.quit.acknowledged.clear();
+            Some(mode)
+        } else {
+            None
+        }
     }
 
     /// Whether no window answered the quit request for `generation` yet. The
     /// unresponsive-renderer fallback uses this to force-exit only when every
-    /// WebView is dead in the same quit flow; as soon as one renderer
-    /// acknowledges, confirms, cancels, or closes this returns false.
+    /// surviving WebView is unresponsive in the same quit flow; as soon as one
+    /// renderer acknowledges, confirms, or cancels this returns false, whereas
+    /// destroying an unanswered window shrinks the pending count without
+    /// disabling the fallback for remaining unresponsive windows.
     pub(crate) fn quit_completely_unanswered(&self, generation: u64) -> bool {
         self.quit.armed
             && self.quit.generation == generation
@@ -443,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn approved_exit_prevents_rearming_and_resets_on_cancel() {
+    fn approved_exit_prevents_rearming_and_ignores_late_cancel() {
         let mut guard = WindowGuard::default();
         assert!(!guard.is_exit_approved());
         guard.approve_exit();
@@ -460,8 +484,68 @@ mod tests {
         );
 
         guard.cancel_quit();
-        assert!(!guard.is_exit_approved());
-        assert!(guard.arm_quit(["main"]).is_some());
+        assert!(
+            guard.is_exit_approved(),
+            "late cancel must not clear an already-approved exit"
+        );
+        assert!(
+            guard.arm_quit(["main"]).is_none(),
+            "already-approved exit must remain locked after late cancel"
+        );
+    }
+
+    #[test]
+    fn destroying_unanswered_window_preserves_unresponsive_fallback() {
+        let mut guard = WindowGuard::default();
+        let generation = guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Exit)
+            .expect("arms multi-window quit");
+        assert!(guard.quit_completely_unanswered(generation));
+
+        assert_eq!(guard.note_window_destroyed("doc-1"), None);
+        assert!(
+            guard.quit_completely_unanswered(generation),
+            "destroying an unanswered window must keep fallback active for remaining hung windows"
+        );
+        assert_eq!(
+            guard.take_unanswered_quit(generation),
+            Some(ExitMode::Exit),
+            "fallback timer must finalize exit when surviving windows stay unresponsive"
+        );
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn destroying_acknowledged_or_other_window_after_interaction_keeps_fallback_disarmed() {
+        // An acknowledged window is destroyed while another window may still be
+        // showing its save prompt: the remaining window must not be treated as
+        // completely unanswered.
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms quit");
+        assert!(guard.ack_quit("main"));
+        assert!(!guard.quit_completely_unanswered(generation));
+        assert_eq!(guard.note_window_destroyed("main"), None);
+        assert!(
+            !guard.quit_completely_unanswered(generation),
+            "destroying a window that already acknowledged must not re-enable dead-renderer fallback"
+        );
+        assert_eq!(guard.take_unanswered_quit(generation), None);
+        assert_eq!(guard.confirm_quit("doc-1"), Some(ExitMode::Exit));
+
+        // One window already confirmed, then a second unanswered window is
+        // destroyed while a third window is still resolving its prompt.
+        let mut guard = WindowGuard::default();
+        let generation = guard
+            .arm_quit(["main", "doc-1", "doc-2"])
+            .expect("arms 3-window quit");
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(guard.note_window_destroyed("doc-1"), None);
+        assert!(
+            !guard.quit_completely_unanswered(generation),
+            "a confirmed window must keep fallback disarmed even if another unanswered window is destroyed"
+        );
+        assert_eq!(guard.take_unanswered_quit(generation), None);
+        assert_eq!(guard.confirm_quit("doc-2"), Some(ExitMode::Exit));
     }
 
     #[test]

@@ -324,21 +324,32 @@ pub fn app_window_close(window: WebviewWindow) -> AppResult<SuccessResult> {
     Ok(success())
 }
 
+fn close_window_with_confirmed_token<F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    label: &str,
+    close: F,
+) -> AppResult<SuccessResult>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    guard.lock().mark_close_confirmed(label);
+    // Do not revoke explicitly: revoke_window would consume the one-shot token
+    // above. The Destroyed event performs the identical cleanup after close.
+    if let Err(error) = close() {
+        guard.lock().take_close_allowed(label);
+        return Err(AppError::internal(error));
+    }
+    Ok(success())
+}
+
 #[tauri::command]
 pub fn app_close_confirmed(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state
-        .window_guard
-        .lock()
-        .mark_close_confirmed(window.label());
-    // Do not revoke explicitly: revoke_window would consume the one-shot token
-    // above. The Destroyed event performs the identical cleanup after close.
-    window
-        .close()
-        .map_err(|error| AppError::internal(error.to_string()))?;
-    Ok(success())
+    close_window_with_confirmed_token(&state.window_guard, window.label(), || {
+        window.close().map_err(|error| error.to_string())
+    })
 }
 
 fn ensure_new_window_allowed(
@@ -1255,6 +1266,62 @@ mod tests {
         assert!(
             guard.lock().arm_quit(["main"]).is_some(),
             "quit guard must be disarmed after total emit failure"
+        );
+    }
+
+    #[test]
+    fn partial_emit_failure_preserves_unresponsive_fallback_for_surviving_windows() {
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should still arm quit for surviving windows");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert!(
+            guard.lock().quit_completely_unanswered(generation),
+            "failing to emit to doc-1 must not disable timeout fallback for hung main window"
+        );
+        assert_eq!(
+            guard.lock().take_unanswered_quit(generation),
+            Some(ExitMode::Exit),
+            "timeout fallback must cleanly exit when surviving window never answers"
+        );
+    }
+
+    #[test]
+    fn close_confirmed_rolls_back_one_shot_token_when_window_close_fails() {
+        let guard = Mutex::new(WindowGuard::default());
+        let error = close_window_with_confirmed_token(&guard, "main", || {
+            Err("native close failed".to_owned())
+        })
+        .expect_err("close failure must propagate an error");
+        assert!(
+            error.message.contains("native close failed"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            !guard.lock().take_close_allowed("main"),
+            "failed window.close() must revoke its one-shot close_confirmed token"
+        );
+
+        let result = close_window_with_confirmed_token(&guard, "main", || Ok(()))
+            .expect("successful close should succeed");
+        assert!(result.success);
+        assert!(
+            guard.lock().take_close_allowed("main"),
+            "successful window.close() keeps one-shot token for CloseRequested"
         );
     }
 
