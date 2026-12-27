@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -15,7 +16,61 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
+const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) type RecoveryNotices = Arc<parking_lot::Mutex<Vec<RecoveryNotice>>>;
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to read non-regular or symbolic link state file {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "State file {} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Refusing to read non-regular state file {}", path.display()),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "State file {} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -226,16 +281,30 @@ pub(crate) fn read_versioned_json<T>(
 where
     T: DeserializeOwned + Default,
 {
-    match std::fs::read(path) {
+    read_versioned_json_with_limit(path, resource, notices, MAX_VERSIONED_JSON_BYTES)
+}
+
+fn read_versioned_json_with_limit<T>(
+    path: &Path,
+    resource: &str,
+    notices: &RecoveryNotices,
+    max_bytes: usize,
+) -> AppResult<T>
+where
+    T: DeserializeOwned + Default,
+{
+    match read_bounded_regular_file(path, max_bytes) {
         Ok(bytes) => match decode_versioned_json(&bytes, resource) {
             Ok(value) => Ok(value),
             Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => Err(error),
-            Err(primary_error) => recover_versioned_json(path, resource, notices, primary_error),
+            Err(primary_error) => {
+                recover_versioned_json_with_limit(path, resource, notices, primary_error, max_bytes)
+            }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A prior recovery may have quarantined the primary before an interrupted write.
             let backup = backup_path(path);
-            match std::fs::read(&backup) {
+            match read_bounded_regular_file(&backup, max_bytes) {
                 Ok(bytes) => match decode_versioned_json(&bytes, resource) {
                     Ok(value) => {
                         crate::files::atomic::write_atomic(path, &bytes)?;
@@ -295,14 +364,15 @@ pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(Into::into)
 }
 
-fn recover_versioned_json<T: DeserializeOwned + Default>(
+fn recover_versioned_json_with_limit<T: DeserializeOwned + Default>(
     path: &Path,
     resource: &str,
     notices: &RecoveryNotices,
     primary_error: AppError,
+    max_bytes: usize,
 ) -> AppResult<T> {
     let backup = backup_path(path);
-    match std::fs::read(&backup) {
+    match read_bounded_regular_file(&backup, max_bytes) {
         Ok(bytes) => match decode_versioned_json::<T>(&bytes, resource) {
             Ok(value) => {
                 let quarantined = quarantine(path)?;
@@ -433,9 +503,17 @@ fn quarantine_with_token(
 }
 
 pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> AppResult<()> {
+    atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
+}
+
+fn atomic_write_json_with_limit<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+    max_bytes: usize,
+) -> AppResult<()> {
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
-    if let Ok(existing) = std::fs::read(path) {
+    if let Ok(existing) = read_bounded_regular_file(path, max_bytes) {
         if existing == data {
             return Ok(());
         }
@@ -848,5 +926,128 @@ mod tests {
         // Closing the active document in win-b immediately unblocks win-a.
         state.current_files.lock().remove("win-b");
         assert!(!state.is_file_open_in_other_window("win-a", &file));
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_size_limit_and_regular_file_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let exact = temp.path().join("exact.json");
+        std::fs::write(&exact, b"12345678").unwrap();
+        assert_eq!(read_bounded_regular_file(&exact, 8).unwrap(), b"12345678");
+
+        let oversized = temp.path().join("oversized.json");
+        std::fs::write(&oversized, b"123456789").unwrap();
+        let err = read_bounded_regular_file(&oversized, 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let missing = temp.path().join("missing.json");
+        let missing_err = read_bounded_regular_file(&missing, 8).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_err = read_bounded_regular_file(&dir, 8).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_versioned_json_rejects_oversized_primary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let payload = format!(r#"{{"version":1,"value":"{}"}}"#, "a".repeat(128));
+        std::fs::write(&path, payload.as_bytes()).unwrap();
+        let notices = new_recovery_notices();
+
+        let err = read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+            .unwrap_err();
+        assert_eq!(err.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn read_versioned_json_rejects_oversized_backup_on_missing_or_corrupt_primary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let oversized_backup = format!(r#"{{"version":1,"value":"{}"}}"#, "b".repeat(128));
+        std::fs::write(backup_path(&path), oversized_backup.as_bytes()).unwrap();
+        let notices = new_recovery_notices();
+
+        // Missing primary -> tries to read oversized .bak -> must reject.
+        let err_missing =
+            read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+                .unwrap_err();
+        assert_eq!(err_missing.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+
+        // Corrupt small primary -> recovery tries to read oversized .bak -> must reject.
+        std::fs::write(&path, b"{broken").unwrap();
+        let err_corrupt =
+            read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+                .unwrap_err();
+        assert_eq!(err_corrupt.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn atomic_write_json_skips_backup_read_when_existing_file_exceeds_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let oversized_existing = format!(r#"{{"version":1,"value":"{}"}}"#, "x".repeat(256));
+        std::fs::write(&path, oversized_existing.as_bytes()).unwrap();
+
+        let updated = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "small".to_owned(),
+        };
+        atomic_write_json_with_limit(&path, &updated, 64).unwrap();
+
+        // Oversized existing file was not read into a .bak backup, and new value was written.
+        assert!(!backup_path(&path).exists());
+        let saved: TestFile =
+            decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
+        assert_eq!(saved.value, "small");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_state_io_rejects_unix_symlinks_on_read_recovery_and_write() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let external = temp.path().join("external.json");
+        let external_value = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "secret".to_owned(),
+        };
+        let mut external_bytes = serde_json::to_vec_pretty(&external_value).unwrap();
+        external_bytes.push(b'\n');
+        std::fs::write(&external, &external_bytes).unwrap();
+
+        // 1. Primary symlink is rejected by read_versioned_json.
+        let primary_link = temp.path().join("primary-link.json");
+        symlink(&external, &primary_link).unwrap();
+        let notices = new_recovery_notices();
+        let primary_err =
+            read_versioned_json::<TestFile>(&primary_link, "test state", &notices).unwrap_err();
+        assert_eq!(primary_err.code, codes::IO_ERROR);
+
+        // 2. Backup symlink is rejected when primary is missing or corrupt.
+        let state_path = temp.path().join("state.json");
+        symlink(&external, backup_path(&state_path)).unwrap();
+        let missing_backup_err =
+            read_versioned_json::<TestFile>(&state_path, "test state", &notices).unwrap_err();
+        assert_eq!(missing_backup_err.code, codes::IO_ERROR);
+
+        std::fs::write(&state_path, b"corrupt").unwrap();
+        let recover_backup_err =
+            read_versioned_json::<TestFile>(&state_path, "test state", &notices).unwrap_err();
+        assert_eq!(recover_backup_err.code, codes::IO_ERROR);
+
+        // 3. atomic_write_json refuses symlink target even when bytes match, without creating .bak.
+        let write_err = atomic_write_json(&primary_link, &external_value).unwrap_err();
+        assert_eq!(write_err.code, codes::ACCESS_DENIED);
+        assert!(!backup_path(&primary_link).exists());
+        assert_eq!(std::fs::read(&external).unwrap(), external_bytes);
     }
 }
