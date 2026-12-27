@@ -12,8 +12,12 @@ export const MAX_PRINT_PAGE_SIDE = 2400
 export const MAX_PRINT_PAGE_PIXELS = 4_500_000
 /** Document-wide pixel budget (~720 MiB RGBA) so very long PDFs scale down safely. */
 export const MAX_TOTAL_PRINT_PIXELS = 180_000_000
-/** Floor for per-page pixel budget so even huge documents remain legible. */
+/** Maximum number of PDF pages supported for browser DOM print rendering. */
+export const MAX_PRINT_PAGES = 450
+/** Floor for per-page pixel budget when total budget allows it so documents remain legible. */
 const MIN_PRINT_PAGE_PIXELS = 400_000
+/** Number of print page images decoded concurrently per batch to cap peak memory. */
+const IMAGE_DECODE_BATCH_SIZE = 8
 
 const FALLBACK_CLEANUP_MS = 1000
 
@@ -51,6 +55,7 @@ export interface PdfPrintControllerOptions {
   maxSide?: number
   maxPixels?: number
   maxTotalPixels?: number
+  maxPages?: number
   fallbackCleanupMs?: number
   createObjectURL?: (blob: Blob) => string
   revokeObjectURL?: (url: string) => void
@@ -91,10 +96,11 @@ export function computePrintTargetWidth(
   const maxPixels = options?.maxPixels ?? MAX_PRINT_PAGE_PIXELS
   const pageCount = Math.max(1, options?.pageCount ?? 1)
   const maxTotalPixels = options?.maxTotalPixels ?? MAX_TOTAL_PRINT_PIXELS
-  const effectiveMaxPixels = Math.max(
-    MIN_PRINT_PAGE_PIXELS,
-    Math.min(maxPixels, Math.floor(maxTotalPixels / pageCount)),
-  )
+  const budgetPerPage = Math.max(1, Math.floor(maxTotalPixels / pageCount))
+  const cappedPerPage = Math.min(maxPixels, budgetPerPage)
+  const effectiveMaxPixels = pageCount * MIN_PRINT_PAGE_PIXELS <= maxTotalPixels
+    ? Math.max(MIN_PRINT_PAGE_PIXELS, cappedPerPage)
+    : Math.max(1, cappedPerPage)
 
   const dpiScale = dpi / 72
   const sideScale = maxSide / Math.max(view.width, view.height)
@@ -147,6 +153,11 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   const invokePrint = options.print ?? (() => window.print())
   const decodeImage = options.decodeImage ?? defaultDecodeImage
   const fallbackMs = options.fallbackCleanupMs ?? FALLBACK_CLEANUP_MS
+  const maxPages = typeof options.maxPages === 'number'
+    && Number.isFinite(options.maxPages)
+    && options.maxPages >= 1
+    ? Math.floor(options.maxPages)
+    : MAX_PRINT_PAGES
 
   let printing = false
   let disposed = false
@@ -251,11 +262,23 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   })
 
+  const rejectPageLimitExceeded = (pageCount: number): false => {
+    const err = new Error(
+      `PDF print page limit exceeded: document has ${pageCount} pages (maximum supported: ${maxPages}).`,
+    )
+    cleanupAfterPrint()
+    options.onError?.(err)
+    return false
+  }
+
   const prepareAndPrint = async (): Promise<boolean> => {
     if (disposed || printing) return false
     const initialClient = options.getClient()
     const initialPages = options.getPages()
     if (!initialClient || initialPages.length === 0) return false
+    if (initialPages.length > maxPages) {
+      return rejectPageLimitExceeded(initialPages.length)
+    }
 
     printing = true
     const jobId = ++activeJobId
@@ -280,6 +303,9 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       if (!client || pages.length === 0) {
         cleanupAfterPrint()
         return false
+      }
+      if (pages.length > maxPages) {
+        return rejectPageLimitExceeded(pages.length)
       }
 
       const container = document.createElement('div')
@@ -349,10 +375,17 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       mountedContainer = container
       options.onProgress?.(null)
 
-      await Promise.allSettled(images.map((img) => decodeImage(img)))
-      if (isCancelled()) {
-        cleanupAfterPrint()
-        return false
+      for (let offset = 0; offset < images.length; offset += IMAGE_DECODE_BATCH_SIZE) {
+        if (isCancelled()) {
+          cleanupAfterPrint()
+          return false
+        }
+        const batch = images.slice(offset, offset + IMAGE_DECODE_BATCH_SIZE)
+        await Promise.allSettled(batch.map((img) => decodeImage(img)))
+        if (isCancelled()) {
+          cleanupAfterPrint()
+          return false
+        }
       }
 
       await waitForNextFrame()

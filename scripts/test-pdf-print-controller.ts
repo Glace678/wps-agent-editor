@@ -9,6 +9,8 @@ import {
   DEFAULT_PRINT_DPI,
   MAX_PRINT_PAGE_PIXELS,
   MAX_PRINT_PAGE_SIDE,
+  MAX_PRINT_PAGES,
+  MAX_TOTAL_PRINT_PIXELS,
   PDF_PRINT_PAGE_ATTR,
   PDF_PRINT_ROOT_ATTR,
   type PdfPrintProgress,
@@ -58,6 +60,20 @@ async function main() {
     const singlePageWidth = computePrintTargetWidth(letter, 0, { pageCount: 1 })
     assert.ok(longDocWidth < singlePageWidth, 'very long PDFs must scale down per-page raster width to stay bounded')
     assert.ok(longDocWidth >= 400, 'scaled-down width must remain legible')
+
+    for (const hugePageCount of [1000, 3000]) {
+      const targetWidth = computePrintTargetWidth(letter, 0, { pageCount: hugePageCount })
+      const targetHeight = Math.round(targetWidth * (letter.height / letter.width))
+      const totalPixels = hugePageCount * targetWidth * targetHeight
+      assert.ok(
+        totalPixels <= MAX_TOTAL_PRINT_PIXELS * 1.02,
+        `expected ${hugePageCount}-page total pixels (${totalPixels}) <= ${MAX_TOTAL_PRINT_PIXELS * 1.02}`,
+      )
+    }
+
+    // Extreme tiny budget edge case must remain finite and >= 1
+    const tinyBudgetWidth = computePrintTargetWidth(letter, 0, { pageCount: 100_000, maxTotalPixels: 10 })
+    assert.ok(Number.isFinite(tinyBudgetWidth) && tinyBudgetWidth >= 1, 'tiny budget must clamp cleanly to >= 1')
   }
 
   // 2. Full print lifecycle: flush -> sequential render with rotation, PNG format & WAE annotations ->
@@ -413,6 +429,185 @@ async function main() {
       assert.equal(revokedUrls.length, 3)
     } finally {
       controller.dispose()
+    }
+  }
+
+  // 6b. Page limit guard rejects documents exceeding maxPages without rendering or mounting DOM
+  {
+    assert.equal(MAX_PRINT_PAGES, 450)
+    const pages: PdfPageInfo[] = [
+      { index: 0, width: 612, height: 792 },
+      { index: 1, width: 612, height: 792 },
+      { index: 2, width: 612, height: 792 },
+      { index: 3, width: 612, height: 792 },
+    ]
+    let renderCalls = 0
+    let printCalls = 0
+    const receivedErrors: unknown[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => {
+          renderCalls += 1
+          return {
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * 1.29),
+            png: new Uint8Array([pageIndex]).buffer,
+          }
+        },
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      maxPages: 3,
+      onError: (err) => receivedErrors.push(err),
+      createObjectURL: () => 'blob:limit-test',
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => {
+        printCalls += 1
+      },
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, false, 'prepareAndPrint must return false when page count exceeds maxPages')
+      assert.equal(receivedErrors.length, 1, 'onError must be invoked with page limit error')
+      assert.ok(receivedErrors[0] instanceof Error, 'page limit error must be an Error instance')
+      assert.match((receivedErrors[0] as Error).message, /3/, 'error message must mention the page limit')
+      assert.equal(renderCalls, 0, 'client.render must not be called when maxPages is exceeded')
+      assert.equal(printCalls, 0, 'print must not be called when maxPages is exceeded')
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(controller.isPrinting(), false)
+    } finally {
+      controller.dispose()
+    }
+
+    // Invalid maxPages (<= 0 or non-finite) must fall back to default MAX_PRINT_PAGES
+    for (const invalidMaxPages of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      let fallbackPrintCalls = 0
+      const fallbackController = createPdfPrintController({
+        getClient: () => ({
+          render: async (pageIndex, targetWidth) => ({
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * 1.29),
+            png: new Uint8Array([pageIndex]).buffer,
+          }),
+        }),
+        getPages: () => [pages[0]],
+        getRotation: () => 0,
+        maxPages: invalidMaxPages,
+        createObjectURL: () => 'blob:invalid-max-pages',
+        revokeObjectURL: () => undefined,
+        decodeImage: async () => undefined,
+        print: () => {
+          fallbackPrintCalls += 1
+        },
+      })
+      try {
+        const ok = await fallbackController.prepareAndPrint()
+        assert.equal(ok, true, `invalid maxPages (${String(invalidMaxPages)}) must fall back to default limit`)
+        assert.equal(fallbackPrintCalls, 1)
+        fallbackController.cleanupAfterPrint()
+      } finally {
+        fallbackController.dispose()
+      }
+    }
+  }
+
+  // 6c. Batched image decoding bounds concurrency and aborts cleanly on cancellation between batches
+  {
+    const pages: PdfPageInfo[] = Array.from({ length: 12 }, (_, index) => ({
+      index,
+      width: 612,
+      height: 792,
+    }))
+    let activeDecodes = 0
+    let maxConcurrentDecodes = 0
+    let totalDecoded = 0
+    let printCalls = 0
+    let urlCounter = 0
+
+    const normalController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.29),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:batch-ok-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => {
+        activeDecodes += 1
+        maxConcurrentDecodes = Math.max(maxConcurrentDecodes, activeDecodes)
+        totalDecoded += 1
+        await sleep(5)
+        activeDecodes -= 1
+      },
+      print: () => {
+        printCalls += 1
+      },
+    })
+
+    try {
+      const ok = await normalController.prepareAndPrint()
+      assert.equal(ok, true)
+      assert.equal(totalDecoded, 12)
+      assert.ok(maxConcurrentDecodes <= 8, `expected decode concurrency <= 8, got ${maxConcurrentDecodes}`)
+      assert.equal(printCalls, 1)
+      normalController.cleanupAfterPrint()
+    } finally {
+      normalController.dispose()
+    }
+
+    // Cancellation during the first decode batch must prevent subsequent batches from decoding
+    let cancelledDecodeCalls = 0
+    let cancelledPrintCalls = 0
+    const batchResolvers: Array<() => void> = []
+    const cancelController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.29),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:batch-cancel-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: () => {
+        cancelledDecodeCalls += 1
+        return new Promise<void>((resolve) => {
+          batchResolvers.push(resolve)
+        })
+      },
+      print: () => {
+        cancelledPrintCalls += 1
+      },
+    })
+
+    try {
+      const printPromise = cancelController.prepareAndPrint()
+      await sleep(20)
+      assert.equal(cancelledDecodeCalls, 8, 'only the first batch of 8 images should start decoding')
+      cancelController.cancelPrint()
+      while (batchResolvers.length > 0) {
+        batchResolvers.shift()?.()
+      }
+      const ok = await printPromise
+      assert.equal(ok, false)
+      assert.equal(cancelledDecodeCalls, 8, 'remaining images must not decode after cancellation')
+      assert.equal(cancelledPrintCalls, 0)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+    } finally {
+      cancelController.dispose()
     }
   }
 
