@@ -940,3 +940,176 @@ async fn prepare_cached_singleflight_coalesces_eight_concurrent_callers_and_clea
     }
     evict_prepare_cache_path(&err_path);
 }
+
+fn docx_with_document_xml(document_xml: &str) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default();
+    writer.start_file("[Content_Types].xml", opts).unwrap();
+    writer
+        .write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+    writer.start_file("word/document.xml", opts).unwrap();
+    writer.write_all(document_xml.as_bytes()).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn table_border_override_docx() -> Vec<u8> {
+    docx_with_document_xml(
+        r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    )
+}
+
+#[tokio::test]
+async fn seed_word_cache_normalizes_table_borders_and_records_counts() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("table-borders.docx");
+    let source = table_border_override_docx();
+    let expected = normalize_word(source.clone()).await.unwrap();
+    assert_eq!(expected.normalized_table_count, 1);
+    assert_ne!(expected.data, source);
+
+    tokio::fs::write(&path, &source).await.unwrap();
+    seed_word_cache(&path, &source).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert!(prepared.data.is_shared());
+    assert_eq!(prepared.data.as_ref(), expected.data.as_slice());
+    assert_eq!(prepared.normalized_table_count, 1);
+    assert_eq!(
+        prepared.normalized_legacy_image_count,
+        expected.normalized_legacy_image_count
+    );
+    assert_eq!(
+        prepared.removed_underline_run_count,
+        expected.removed_underline_run_count
+    );
+    evict_prepare_cache_path(&path);
+}
+
+#[tokio::test]
+async fn seed_word_cache_rejects_dtd_and_evicts_entry() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dtd-rejected.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let dtd_docx = docx_with_document_xml(
+        r#"<!DOCTYPE x [<!ENTITY x "boom">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+    );
+    tokio::fs::write(&path, &dtd_docx).await.unwrap();
+    seed_word_cache(&path, &dtd_docx).await;
+    assert!(!prepare_cache_contains_path(&path));
+
+    let error = prepare_word_with_metadata(&path).await.unwrap_err();
+    assert_eq!(error.code, codes::INVALID_DOCUMENT);
+    assert!(!prepare_cache_contains_path(&path));
+}
+
+#[tokio::test]
+async fn seed_word_cache_rejects_corrupt_zip_magic_buffer() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("corrupt-zip.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let corrupt = b"PK\x03\x04truncated-not-a-valid-docx";
+    tokio::fs::write(&path, corrupt).await.unwrap();
+    seed_word_cache(&path, corrupt).await;
+    assert!(!prepare_cache_contains_path(&path));
+
+    let error = prepare_word_with_metadata(&path).await.unwrap_err();
+    assert_eq!(error.code, codes::INVALID_DOCUMENT);
+    assert!(!prepare_cache_contains_path(&path));
+}
+
+#[tokio::test]
+async fn seed_word_cache_skips_stale_key_after_concurrent_overwrite() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("concurrent-overwrite.docx");
+
+    let v1 = docx_with_document_xml(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>v1</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let v2 = table_border_override_docx();
+    let v3 = docx_with_document_xml(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>v3-newer-concurrent-save-payload</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    assert_ne!(v2.len(), v3.len());
+
+    tokio::fs::write(&path, &v1).await.unwrap();
+    seed_word_cache(&path, &v1).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    tokio::fs::write(&path, &v2).await.unwrap();
+    let path_for_overwrite = path.clone();
+    let v3_for_overwrite = v3.clone();
+    seed_word_cache_with(
+        &path,
+        &v2,
+        PrepareCacheBudget::for_tier(current_memory_tier()),
+        move |bytes| async move {
+            tokio::fs::write(&path_for_overwrite, &v3_for_overwrite)
+                .await
+                .unwrap();
+            normalize_word(bytes).await
+        },
+    )
+    .await;
+    assert!(
+        !prepare_cache_contains_path(&path),
+        "concurrent overwrite during normalization must evict prior entry and skip stale insertion"
+    );
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data.as_ref(), v3.as_slice());
+    evict_prepare_cache_path(&path);
+}
+
+#[tokio::test]
+async fn seed_word_cache_evicts_entry_when_normalized_payload_exceeds_budget() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("budget-overflow.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let source = table_border_override_docx();
+    let expected = normalize_word(source.clone()).await.unwrap();
+    assert!(
+        expected.data.len() > source.len(),
+        "normalized table-border DOCX should grow past its raw saved size"
+    );
+
+    let tight_budget = PrepareCacheBudget {
+        max_entries: 4,
+        max_entry_bytes: source.len(),
+        max_total_bytes: source.len(),
+    };
+    tokio::fs::write(&path, &source).await.unwrap();
+    seed_word_cache_with(&path, &source, tight_budget, normalize_word).await;
+    assert!(
+        !prepare_cache_contains_path(&path),
+        "post-normalization budget overflow must evict prior cache entry"
+    );
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data.as_ref(), expected.data.as_slice());
+    assert_eq!(prepared.normalized_table_count, 1);
+    evict_prepare_cache_path(&path);
+}

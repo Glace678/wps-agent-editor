@@ -507,6 +507,24 @@ pub async fn prepare_word(path: &Path) -> AppResult<Vec<u8>> {
 /// an immediate close/reopen or tab reload hits the zero-copy `Arc<[u8]>` cache
 /// without re-running ZIP + XML normalization.
 pub async fn seed_word_cache(path: &Path, data: &[u8]) {
+    seed_word_cache_with(
+        path,
+        data,
+        PrepareCacheBudget::for_tier(current_memory_tier()),
+        normalize_word,
+    )
+    .await;
+}
+
+async fn seed_word_cache_with<F, Fut>(
+    path: &Path,
+    data: &[u8],
+    budget: PrepareCacheBudget,
+    normalizer: F,
+) where
+    F: FnOnce(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<word::WordNormalization>>,
+{
     if extension(path) != "docx" {
         evict_prepare_cache_path(path);
         return;
@@ -517,7 +535,6 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
         }
         return;
     };
-    let budget = PrepareCacheBudget::for_tier(current_memory_tier());
     if key.len != data.len() as u64
         || !budget.can_cache_entry(data.len())
         || !looks_like_ooxml(data)
@@ -527,14 +544,28 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
         }
         return;
     }
+    let Ok(normalized) = normalizer(data.to_vec()).await else {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.evict_path(DocumentKind::Word, &key.path);
+        }
+        return;
+    };
+    if !budget.can_cache_entry(normalized.data.len())
+        || prepare_cache_key(DocumentKind::Word, path).await.as_ref() != Some(&key)
+    {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            guard.evict_path(DocumentKind::Word, &key.path);
+        }
+        return;
+    }
     let prepared = PreparedWord {
-        data: PreparedPayload::Shared(Arc::from(data)),
+        data: PreparedPayload::Shared(Arc::from(normalized.data)),
         converted_from_legacy: false,
         converter: None,
         native_conversion_failed: false,
-        normalized_legacy_image_count: 0,
-        normalized_table_count: 0,
-        removed_underline_run_count: 0,
+        normalized_legacy_image_count: normalized.normalized_legacy_image_count,
+        normalized_table_count: normalized.normalized_table_count,
+        removed_underline_run_count: normalized.removed_underline_run_count,
     };
     if let Ok(mut guard) = prepare_cache().lock() {
         guard.insert(key, CachedPreparedDocument::Word(prepared));
