@@ -3500,6 +3500,247 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyPdfTextLayerLruAndVisibleRefresh(): Promise<void> {
+  interface PdfViewerLruExports {
+    MAX_TEXT_LAYERS: number
+    upsertPdfTextLayerLru: (
+      cache: Map<number, PdfTextLayer>,
+      pageIndex: number,
+      layer: PdfTextLayer,
+      protectedPages: ReadonlySet<number>,
+      maxEntries?: number,
+    ) => void
+  }
+  const pdfViewerModulePath = '../src/lightweight-office/editors/PdfViewer'
+  const { MAX_TEXT_LAYERS, upsertPdfTextLayerLru } = (await import(pdfViewerModulePath)) as PdfViewerLruExports
+  assert.equal(MAX_TEXT_LAYERS, 20, 'MAX_TEXT_LAYERS must be exported as 20')
+
+  const makePageLayer = (pageIndex: number, text: string): PdfTextLayer => ({
+    pageIndex,
+    lines: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.05, text, spans: [] }],
+    paragraphs: [{
+      x: 0.1,
+      y: 0.1,
+      width: 0.5,
+      height: 0.05,
+      text,
+      fontSize: 12,
+      baseline: 10,
+      lineHeight: 14,
+      firstLineIndent: 0,
+      align: 'left',
+      fontMono: false,
+      color: '#000000',
+      lines: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.05, text, spans: [] }],
+    }],
+    images: [],
+  })
+
+  // 1. Rapid scrolling + late async off-screen resolution strictly obeys MAX_TEXT_LAYERS = 20.
+  const lruCache = new Map<number, PdfTextLayer>()
+  let visibleWindow = new Set<number>([0, 1, 2, 3, 4])
+  for (let page = 0; page < 50; page += 1) {
+    visibleWindow = new Set([page, Math.min(49, page + 1), Math.min(49, page + 2), Math.min(49, page + 3), Math.min(49, page + 4)])
+    upsertPdfTextLayerLru(lruCache, page, makePageLayer(page, `Page ${page}`), visibleWindow, MAX_TEXT_LAYERS)
+    assert.ok(lruCache.size <= MAX_TEXT_LAYERS, `LRU cache exceeded cap (${lruCache.size}) on page ${page}`)
+    for (const p of visibleWindow) {
+      if (p <= page) assert.ok(lruCache.has(p), `visible page ${p} must remain protected in LRU`)
+    }
+  }
+  // Race: user scrolled to [45..49], then a stale async load for off-screen page 2 resolves.
+  upsertPdfTextLayerLru(lruCache, 2, makePageLayer(2, 'Stale offscreen'), visibleWindow, MAX_TEXT_LAYERS)
+  assert.ok(lruCache.size <= MAX_TEXT_LAYERS, `Late off-screen upsert exceeded cap (${lruCache.size})`)
+
+  // 2. 50-page Agent batch edit + undo: only visible window pages reload text layers.
+  const totalPages = 50
+  const serverLayers = Array.from({ length: totalPages }, (_, i) => makePageLayer(i, `Draft clause ${i}`))
+  const refreshLoadCalls: number[] = []
+  const invalidatedPages: number[] = []
+  let inRefreshPhase = false
+  let undoCount = 0
+
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const client = {
+    async extractText() { return '' },
+    async loadTextLayer(pageIndex: number) {
+      if (inRefreshPhase) refreshLoadCalls.push(pageIndex)
+      return serverLayers[pageIndex]
+    },
+    invalidateTextLayer(pageIndex: number) {
+      invalidatedPages.push(pageIndex)
+    },
+    async batchReplaceText(steps: Array<{ kind: string; pageIndex?: number; annotation?: PdfTextAnnotationRecord }>) {
+      inRefreshPhase = true
+      for (const step of steps) {
+        if (step.kind === 'body' && typeof step.pageIndex === 'number' && step.annotation) {
+          serverLayers[step.pageIndex] = makePageLayer(step.pageIndex, step.annotation.text)
+        }
+      }
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true } as PdfMutationResult
+    },
+    async undo() {
+      undoCount += 1
+      for (let i = 0; i < totalPages; i += 1) {
+        serverLayers[i] = makePageLayer(i, `Draft clause ${i}`)
+      }
+      return { annotations: [], canUndo: false, canRedo: true, dirty: false } as PdfMutationResult
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+  const renderTargetsRef = { current: new Set<number>([0, 1, 2, 3, 4]) }
+  const bodyEditedPagesRef = { current: new Set<number>() }
+  const forcedRerenderRef = { current: new Set<number>() }
+  const clientRef = { current: client }
+  let textLayerVersion = 0
+
+  // Seed some cached off-screen pages (e.g. from prior scrolling) to ensure they get invalidated.
+  for (let i = 0; i < 15; i += 1) {
+    upsertPdfTextLayerLru(textLayersRef.current, i, serverLayers[i], renderTargetsRef.current, MAX_TEXT_LAYERS)
+  }
+
+  const refreshTextLayer = (activeClient: MuPdfWorkerClient, pageIndex: number, priority?: 'high' | 'low') => {
+    const removed = textLayersRef.current.delete(pageIndex)
+    activeClient.invalidateTextLayer(pageIndex)
+    if (!renderTargetsRef.current.has(pageIndex)) {
+      if (removed) textLayerVersion += 1
+      return
+    }
+    void activeClient.loadTextLayer(pageIndex, priority).then((layer) => {
+      if (clientRef.current !== activeClient) return
+      upsertPdfTextLayerLru(textLayersRef.current, pageIndex, layer, renderTargetsRef.current, MAX_TEXT_LAYERS)
+      textLayerVersion += 1
+    })
+  }
+
+  const options: UsePdfBridgeAdapterOptions = {
+    filePath: 'fifty-pages.pdf',
+    pages: Array.from({ length: totalPages }, (_, index) => ({ index, width: 612, height: 792 })),
+    canAnnotate: true,
+    clientRef,
+    pagesRef: { current: Array.from({ length: totalPages }, (_, index) => ({ index, width: 612, height: 792 })) },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [] },
+    editEpochRef: { current: 1 },
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef: { current: Promise.resolve() },
+    bodyEditedPagesRef,
+    forcedRerenderRef,
+    textLayersRef,
+    renderTargetsRef,
+    refreshTextLayer,
+    setTextLayerVersion: () => { textLayerVersion += 1 },
+    setRenderDispatchTick: () => {},
+    applyMutationResult: () => {},
+    eligibleFontFaces: [fallbackFace],
+    selectFontFace: () => fallbackFace,
+    upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+    withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+  }
+
+  const adapter = createPdfBridgeAdapter(() => options)
+  const batchRes = await adapter.replaceText!('Draft', 'Final', true)
+  // Flush microtasks for visible-page loadTextLayer promises.
+  await Promise.resolve()
+  await Promise.resolve()
+
+  assert.equal(batchRes.success, true)
+  assert.equal(batchRes.replaced, totalPages)
+  assert.equal(bodyEditedPagesRef.current.size, totalPages, 'all 50 edited pages should be tracked')
+  assert.equal(forcedRerenderRef.current.size, totalPages, 'all 50 edited pages should be marked for forced rerender')
+  assert.equal(invalidatedPages.length, totalPages, 'all 50 edited pages should invalidate worker text layer')
+  assert.deepEqual(
+    [...refreshLoadCalls].sort((a, b) => a - b),
+    [0, 1, 2, 3, 4],
+    'only visible-window pages should dispatch loadTextLayer after 50-page batch edit',
+  )
+  assert.ok(textLayersRef.current.size <= MAX_TEXT_LAYERS, 'retained text layers must stay <= 20')
+  assert.equal(textLayersRef.current.size, 5, 'only visible-window pages should remain cached after full invalidation')
+  assert.equal(textLayersRef.current.get(0)?.paragraphs[0].text, 'Final clause 0')
+  assert.equal(textLayersRef.current.has(42), false, 'off-screen edited page 42 must be evicted/invalidated')
+
+  // 3. Undo across all 50 mutated pages only reloads visible window pages.
+  refreshLoadCalls.length = 0
+  invalidatedPages.length = 0
+  const undoOk = await adapter.undoSteps!(1, Array.from({ length: totalPages }, (_, i) => i))
+  await Promise.resolve()
+  await Promise.resolve()
+
+  assert.equal(undoOk, true)
+  assert.equal(undoCount, 1)
+  assert.equal(invalidatedPages.length, totalPages)
+  assert.deepEqual(
+    [...refreshLoadCalls].sort((a, b) => a - b),
+    [0, 1, 2, 3, 4],
+    'undo must only reload text layers for visible-window pages',
+  )
+  assert.equal(textLayersRef.current.size, 5)
+  assert.equal(textLayersRef.current.get(0)?.paragraphs[0].text, 'Draft clause 0')
+  assert.ok(textLayerVersion > 0)
+
+  // 4. Scrolling an off-screen edited page back into viewport lazily extracts the latest text layer.
+  serverLayers[42] = makePageLayer(42, 'Updated clause 42')
+  renderTargetsRef.current = new Set([40, 41, 42, 43, 44])
+  assert.equal(textLayersRef.current.has(42), false, 'page 42 must be absent until scrolled into view')
+  const lazyLayer = await client.loadTextLayer(42, 'high')
+  upsertPdfTextLayerLru(textLayersRef.current, 42, lazyLayer, renderTargetsRef.current, MAX_TEXT_LAYERS)
+  assert.equal(textLayersRef.current.get(42)?.paragraphs[0].text, 'Updated clause 42')
+  assert.ok(textLayersRef.current.size <= MAX_TEXT_LAYERS)
+
+  // 5. Fallback path (renderTargetsRef without custom refreshTextLayer) also gates off-screen reloads.
+  refreshLoadCalls.length = 0
+  const fallbackOptions: UsePdfBridgeAdapterOptions = {
+    ...options,
+    refreshTextLayer: undefined,
+    renderTargetsRef: { current: new Set([10, 11, 12, 13, 14]) },
+    textLayersRef: { current: new Map() },
+  }
+  const fallbackAdapter = createPdfBridgeAdapter(() => fallbackOptions)
+  await fallbackAdapter.undoSteps!(1, Array.from({ length: totalPages }, (_, i) => i))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(
+    [...refreshLoadCalls].sort((a, b) => a - b),
+    [10, 11, 12, 13, 14],
+    'fallback bridge refreshPage must also respect renderTargetsRef visibility window',
+  )
+  assert.equal(fallbackOptions.textLayersRef.current.size, 5)
+
+  // 6. Source guard: PdfViewer.tsx converges all text-layer writes to upsertTextLayerWithLru / invalidateAndRefreshTextLayer.
+  const pdfViewerSource = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.doesNotMatch(
+    pdfViewerSource,
+    /textLayersRef\.current\.set\(/,
+    'PdfViewer.tsx must not bypass LRU via direct textLayersRef.current.set(...)',
+  )
+  assert.match(
+    pdfViewerSource,
+    /export const MAX_TEXT_LAYERS = 20/,
+    'PdfViewer.tsx must promote MAX_TEXT_LAYERS = 20 to module level',
+  )
+  assert.match(
+    pdfViewerSource,
+    /refreshTextLayer:\s*invalidateAndRefreshTextLayer/,
+    'PdfViewer.tsx must wire invalidateAndRefreshTextLayer into usePdfBridgeAdapter',
+  )
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3760,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyPdfTextLayerLruAndVisibleRefresh()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

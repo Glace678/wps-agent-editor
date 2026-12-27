@@ -82,6 +82,30 @@ export interface RenderedPage {
   decodedBytes: number
 }
 
+export const MAX_TEXT_LAYERS = 20
+
+/**
+ * Insert or refresh a page's text layer as MRU and immediately enforce the
+ * viewport-aware LRU cap so off-screen pages cannot accumulate past `maxEntries`.
+ */
+export function upsertPdfTextLayerLru(
+  cache: Map<number, PdfTextLayer>,
+  pageIndex: number,
+  layer: PdfTextLayer,
+  protectedPages: ReadonlySet<number>,
+  maxEntries = MAX_TEXT_LAYERS,
+): void {
+  const cap = Math.max(1, maxEntries)
+  cache.delete(pageIndex)
+  cache.set(pageIndex, layer)
+  if (cache.size > cap) {
+    for (const key of [...cache.keys()]) {
+      if (cache.size <= cap) break
+      if (!protectedPages.has(key)) cache.delete(key)
+    }
+  }
+}
+
 function stampRectDimsKey(rect: PdfNormalizedRect): string {
   return `${Math.round(rect.width * 10000)}x${Math.round(rect.height * 10000)}`
 }
@@ -696,6 +720,35 @@ export function PdfViewer({
     setEditFontFamily(preferred.familyName)
   }, [editFontFamily, eligibleFontFaces, systemFontsLoaded])
 
+  const upsertTextLayerWithLru = useCallback((pageIndex: number, layer: PdfTextLayer) => {
+    upsertPdfTextLayerLru(textLayersRef.current, pageIndex, layer, renderTargetsRef.current, MAX_TEXT_LAYERS)
+  }, [])
+
+  const invalidateAndRefreshTextLayer = useCallback((
+    client: MuPdfWorkerClient,
+    pageIndex: number,
+    priority?: 'high' | 'low',
+  ) => {
+    const removed = textLayersRef.current.delete(pageIndex)
+    client.invalidateTextLayer(pageIndex)
+    if (!renderTargetsRef.current.has(pageIndex)) {
+      if (removed) setTextLayerVersion((value) => value + 1)
+      return
+    }
+    void client.loadTextLayer(pageIndex, priority)
+      .then((layer) => {
+        if (clientRef.current !== client) return
+        upsertTextLayerWithLru(pageIndex, layer)
+        setTextLayerVersion((value) => value + 1)
+      })
+      .catch((cause) => {
+        if (cause instanceof MuPdfClientError && cause.code === 'text-layer-cancelled') return
+        if (clientRef.current === client) {
+          console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause)
+        }
+      })
+  }, [upsertTextLayerWithLru])
+
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
     textLayersRef.current.clear()
@@ -705,7 +758,7 @@ export function PdfViewer({
     setRenderDispatchTick((value) => value + 1)
   }, [clearRenderedPages])
 
-  /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转：重拉相关页的位图与文字层。 */
+  /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转：失效相关页并按可见窗口重拉位图与文字层。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
     if (structureEditedRef.current) {
       invalidatePagesAfterStructureChange(client)
@@ -714,20 +767,11 @@ export function PdfViewer({
     if (bodyEditedPagesRef.current.size === 0) return
     for (const pageIndex of bodyEditedPagesRef.current) {
       forcedRerenderRef.current.add(pageIndex)
-      textLayersRef.current.delete(pageIndex)
-      client.invalidateTextLayer(pageIndex)
-      void client.loadTextLayer(pageIndex)
-        .then((layer) => {
-          if (clientRef.current === client) {
-            textLayersRef.current.set(pageIndex, layer)
-            setTextLayerVersion((value) => value + 1)
-          }
-        })
-        .catch((cause) => console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause))
+      invalidateAndRefreshTextLayer(client, pageIndex)
     }
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
-  }, [invalidatePagesAfterStructureChange])
+  }, [invalidateAndRefreshTextLayer, invalidatePagesAfterStructureChange])
 
   const {
     layout,
@@ -1109,7 +1153,6 @@ export function PdfViewer({
     const client = clientRef.current
     if (!client || pages.length === 0) return
     let cancelled = false
-    const MAX_TEXT_LAYERS = 20
     const targets = new Set(renderTargets)
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : renderTargets.slice(0, 2))
     const cached = textLayersRef.current
@@ -1137,14 +1180,7 @@ export function PdfViewer({
       void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
           if (cancelled || clientRef.current !== client) return
-          cached.delete(pageIndex)
-          cached.set(pageIndex, layer)
-          if (cached.size > MAX_TEXT_LAYERS) {
-            for (const key of [...cached.keys()]) {
-              if (cached.size <= MAX_TEXT_LAYERS) break
-              if (!renderTargetsRef.current.has(key)) cached.delete(key)
-            }
-          }
+          upsertTextLayerWithLru(pageIndex, layer)
           setTextLayerVersion((value) => value + 1)
         })
         .catch((cause) => {
@@ -1179,7 +1215,7 @@ export function PdfViewer({
         }
       }
     }
-  }, [pages.length, renderTargets, visiblePages])
+  }, [pages.length, renderTargets, upsertTextLayerWithLru, visiblePages])
 
   const queueMutation = useCallback((
     client: MuPdfWorkerClient,
@@ -1300,17 +1336,8 @@ export function PdfViewer({
       forcedRerenderRef.current.add(pageIndex)
       setThumbnailVersion((value) => value + 1)
       setRenderDispatchTick((value) => value + 1)
-      // 原文已被涂除：丢弃本地与 client 的文字层缓存并重新提取
-      textLayersRef.current.delete(pageIndex)
-      client.invalidateTextLayer(pageIndex)
-      void client.loadTextLayer(pageIndex)
-        .then((layer) => {
-          if (clientRef.current === client) {
-            textLayersRef.current.set(pageIndex, layer)
-            setTextLayerVersion((value) => value + 1)
-          }
-        })
-        .catch((cause) => console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause))
+      // 原文已被涂除：丢弃本地与 client 的文字层缓存并按可见窗口按需重新提取
+      invalidateAndRefreshTextLayer(client, pageIndex)
     }
     queueMutation(
       client,
@@ -1334,7 +1361,7 @@ export function PdfViewer({
       refreshPage,
     )
     return true
-  }, [withWorkerTextFonts, queueMutation, setSelectedAnnotationId])
+  }, [invalidateAndRefreshTextLayer, withWorkerTextFonts, queueMutation, setSelectedAnnotationId])
 
   /** 将所有已修改但尚未失焦提交的正文草稿落盘到 worker，未改动的草稿直接清理。 */
   const flushBodyDrafts = useCallback(() => {
@@ -1909,16 +1936,7 @@ export function PdfViewer({
         forcedRerenderRef.current.add(pageIndex)
         setThumbnailVersion((value) => value + 1)
         setRenderDispatchTick((value) => value + 1)
-        textLayersRef.current.delete(pageIndex)
-        client.invalidateTextLayer(pageIndex)
-        void client.loadTextLayer(pageIndex)
-          .then((layer) => {
-            if (clientRef.current === client) {
-              textLayersRef.current.set(pageIndex, layer)
-              setTextLayerVersion((value) => value + 1)
-            }
-          })
-          .catch((cause) => console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause))
+        invalidateAndRefreshTextLayer(client, pageIndex)
       }
       queueMutation(client, () => client.deletePageImage(pageIndex, rect), 'delete page image', false, refreshPage)
       return
@@ -1938,7 +1956,7 @@ export function PdfViewer({
     if (!client) return
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation')
-  }, [queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [invalidateAndRefreshTextLayer, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
     discardFreshAnnotations()
@@ -2174,16 +2192,7 @@ export function PdfViewer({
         forcedRerenderRef.current.add(pageIndex)
         setThumbnailVersion((value) => value + 1)
         setRenderDispatchTick((value) => value + 1)
-        textLayersRef.current.delete(pageIndex)
-        client.invalidateTextLayer(pageIndex)
-        void client.loadTextLayer(pageIndex)
-          .then((layer) => {
-            if (clientRef.current === client) {
-              textLayersRef.current.set(pageIndex, layer)
-              setTextLayerVersion((value) => value + 1)
-            }
-          })
-          .catch((cause) => console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause))
+        invalidateAndRefreshTextLayer(client, pageIndex)
       }
       queueMutation(
         client,
@@ -2195,7 +2204,7 @@ export function PdfViewer({
     } catch (cause) {
       if (current()) showOperationError('replace page image', cause)
     }
-  }, [language, queueMutation, selectPageImage, setSelectedAnnotationId, showOperationError])
+  }, [invalidateAndRefreshTextLayer, language, queueMutation, selectPageImage, setSelectedAnnotationId, showOperationError])
 
   const rotatePagesPersistent = useCallback((pageIndices: number[], delta: 90 | 270) => {
     const client = clientRef.current
@@ -2431,6 +2440,7 @@ export function PdfViewer({
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
+    renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
     selectFontFace, upsertText, withWorkerTextFonts,
   })

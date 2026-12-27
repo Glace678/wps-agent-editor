@@ -42,6 +42,8 @@ export interface UsePdfBridgeAdapterOptions {
   bodyEditedPagesRef: MutableRefObject<Set<number>>
   forcedRerenderRef: MutableRefObject<Set<number>>
   textLayersRef: MutableRefObject<Map<number, PdfTextLayer>>
+  renderTargetsRef?: { readonly current: ReadonlySet<number> }
+  refreshTextLayer?: (client: MuPdfWorkerClient, pageIndex: number, priority?: 'high' | 'low') => void
   setTextLayerVersion: Dispatch<SetStateAction<number>>
   setRenderDispatchTick: Dispatch<SetStateAction<number>>
   applyMutationResult: (result: PdfMutationResult) => void
@@ -431,23 +433,49 @@ async function loadTextLayerForBridge(
   }
 }
 
+const FALLBACK_MAX_TEXT_LAYERS = 20
+
 export function createPdfBridgeAdapter(
   getOptions: () => UsePdfBridgeAdapterOptions,
   cachedExtractRef: MutableRefObject<{ client: MuPdfWorkerClient; epoch: number; text: string } | null> = { current: null },
 ): PdfDocumentBridgeAdapter {
   const refreshPage = (client: MuPdfWorkerClient, pageIndex: number) => {
-    const { bodyEditedPagesRef, forcedRerenderRef, textLayersRef, clientRef, setTextLayerVersion, setRenderDispatchTick } = getOptions()
+    const {
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      textLayersRef,
+      renderTargetsRef,
+      refreshTextLayer,
+      clientRef,
+      setTextLayerVersion,
+      setRenderDispatchTick,
+    } = getOptions()
     bodyEditedPagesRef.current.add(pageIndex)
     forcedRerenderRef.current.add(pageIndex)
-    textLayersRef.current.delete(pageIndex)
-    client.invalidateTextLayer(pageIndex)
     setRenderDispatchTick((value) => value + 1)
+    if (refreshTextLayer) {
+      refreshTextLayer(client, pageIndex, 'high')
+      return
+    }
+    const removed = textLayersRef.current.delete(pageIndex)
+    client.invalidateTextLayer(pageIndex)
+    if (renderTargetsRef && !renderTargetsRef.current.has(pageIndex)) {
+      if (removed) setTextLayerVersion((value) => value + 1)
+      return
+    }
     void client.loadTextLayer(pageIndex, 'high')
       .then((layer) => {
-        if (clientRef.current === client) {
-          textLayersRef.current.set(pageIndex, layer)
-          setTextLayerVersion((value) => value + 1)
+        if (clientRef.current !== client) return
+        const cached = textLayersRef.current
+        cached.delete(pageIndex)
+        cached.set(pageIndex, layer)
+        if (cached.size > FALLBACK_MAX_TEXT_LAYERS) {
+          for (const key of [...cached.keys()]) {
+            if (cached.size <= FALLBACK_MAX_TEXT_LAYERS) break
+            if (!renderTargetsRef?.current.has(key)) cached.delete(key)
+          }
         }
+        setTextLayerVersion((value) => value + 1)
       })
       .catch(() => { /* best effort refresh */ })
   }
