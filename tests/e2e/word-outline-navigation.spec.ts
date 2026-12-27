@@ -129,12 +129,21 @@ test('outline click navigates accurately to unmounted virtualized pages, duplica
   const page18Text = await page.locator('.superdoc-page[data-page-index="17"]').textContent()
   expect(page18Text).toContain('Chapter 18 Target Heading')
 
+  // Let scrollToPositionAsync's post-mount rAF alignment and selection sync
+  // settle before resetting scrollTop to 0; otherwise an in-flight callback
+  // can scroll the viewport back down to page 17 right after scrollTop = 0.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  }))
+
   // 2. Scroll back to top, then click the SECOND "Duplicate Section" heading (page 16, index 15).
-  await page.evaluate(() => {
-    const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
-    if (sc) sc.scrollTop = 0
-  })
-  await expect.poll(async () => (await getVisiblePageIndices(page)).visiblePages.includes(0), { timeout: 10_000 }).toBe(true)
+  await expect.poll(async () => {
+    await page.evaluate(() => {
+      const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+      if (sc && sc.scrollTop !== 0) sc.scrollTop = 0
+    })
+    return (await getVisiblePageIndices(page)).visiblePages.includes(0)
+  }, { timeout: 10_000 }).toBe(true)
 
   await page.getByTestId('word-view-outline').click()
   await expect(outlineView).toBeVisible()

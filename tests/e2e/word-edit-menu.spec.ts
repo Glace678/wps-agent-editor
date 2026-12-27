@@ -222,6 +222,7 @@ test('routes top Edit menu actions (Undo, Redo, Select All, Copy, Cut, Paste) to
 
   await clickEditMenuItem(page, 'paste')
   await expect.poll(() => readProseMirrorText(page)).toContain(pastedMarker)
+  const pastedAt = Date.now()
 
   if (process.env.WAE_EDIT_MENU_SCREENSHOT_PATH) {
     await page.screenshot({ path: process.env.WAE_EDIT_MENU_SCREENSHOT_PATH })
@@ -240,6 +241,15 @@ test('routes top Edit menu actions (Undo, Redo, Select All, Copy, Cut, Paste) to
   })
   await clickEditMenuItem(page, 'copy')
   await page.waitForTimeout(150)
+
+  // ProseMirror's history plugin defaults to newGroupDelay = 500ms and merges
+  // adjacent transactions (such as Paste followed by Select All + Cut) into a
+  // single undo step if they occur within 500ms. Ensure the group window has
+  // elapsed so Edit -> Undo after Cut reliably restores the pasted content.
+  const remainingGroupDelay = 600 - (Date.now() - pastedAt)
+  if (remainingGroupDelay > 0) {
+    await page.waitForTimeout(remainingGroupDelay)
+  }
 
   // 5. Edit -> Cut removes selected text and Edit -> Undo restores it.
   await clickEditMenuItem(page, 'cut')
