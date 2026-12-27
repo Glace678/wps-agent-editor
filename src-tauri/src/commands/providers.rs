@@ -203,7 +203,8 @@ pub async fn providers_set_base_url(
 ) -> AppResult<ProviderBaseUrlResult> {
     let base_url = state
         .providers
-        .set_base_url(&input.provider_id, &input.base_url)?;
+        .set_base_url(&input.provider_id, &input.base_url)
+        .await?;
     Ok(ProviderBaseUrlResult {
         success: true,
         base_url,
@@ -247,7 +248,7 @@ pub async fn providers_custom_save(
     provider: CustomProviderConfig,
     state: State<'_, AppState>,
 ) -> AppResult<CustomProviderConfig> {
-    state.providers.custom_save(provider)
+    state.providers.custom_save(provider).await
 }
 
 #[tauri::command]
@@ -1265,5 +1266,76 @@ mod tests {
                 "8 concurrent callers must coalesce to 1 fetch"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_list_and_get_stay_responsive_during_async_store_writes() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).expect("store"));
+        let cache = Arc::new(CatalogCache::new(Duration::from_secs(60)));
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let reader_store = Arc::clone(&store);
+        let reader_cache = Arc::clone(&cache);
+        let reader_done = Arc::clone(&done);
+        let reader_reads = Arc::clone(&reads);
+        let reader_task = tokio::spawn(async move {
+            while !reader_done.load(Ordering::Relaxed) {
+                let list = providers_list_with_cache(
+                    Some(false),
+                    &reader_store,
+                    &reader_cache,
+                    || async { panic!("force_refresh=false must not fetch remotely") },
+                )
+                .await
+                .expect("providers_list succeeds");
+                assert!(!list.is_empty());
+                let _ = providers_get_with_cache("openai", &reader_store, &reader_cache);
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for i in 0..4 {
+            store
+                .custom_save(CustomProviderConfig {
+                    id: format!("custom-cmd-{i}"),
+                    name: format!("Custom Command {i}"),
+                    base_url: format!("https://custom-cmd-{i}.example.com/v1"),
+                    default_model: "model-1".into(),
+                    models: vec![],
+                    protocol: ProviderProtocol::OpenaiCompatible,
+                    created_at: 0,
+                })
+                .await
+                .expect("custom_save succeeds");
+            store
+                .set_base_url("openai", &format!("https://gateway-{i}.example.com/v1"))
+                .await
+                .expect("set_base_url succeeds");
+        }
+
+        done.store(true, Ordering::Relaxed);
+        reader_task.await.expect("reader task joined");
+
+        assert!(reads.load(Ordering::Relaxed) > 0);
+        let final_list = providers_list_with_cache(Some(false), &store, &cache, || async {
+            panic!("force_refresh=false must not fetch remotely")
+        })
+        .await
+        .expect("final list succeeds");
+        for i in 0..4 {
+            assert!(final_list.iter().any(|p| p.id == format!("custom-cmd-{i}")));
+        }
+        let openai = providers_get_with_cache("openai", &store, &cache).expect("openai present");
+        assert_eq!(openai.api, "https://gateway-3.example.com/v1");
+        assert!(openai.is_api_overridden);
     }
 }

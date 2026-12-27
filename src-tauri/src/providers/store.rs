@@ -307,7 +307,9 @@ pub struct ProviderStore {
     base_url_path: PathBuf,
     credential_index_path: PathBuf,
     custom: RwLock<Vec<CustomProviderConfig>>,
+    custom_write_lock: tokio::sync::Mutex<()>,
     base_urls: RwLock<HashMap<String, String>>,
+    base_url_write_lock: tokio::sync::Mutex<()>,
     credential_index: RwLock<CredentialIndexState>,
     credential_index_write_lock: tokio::sync::Mutex<()>,
     provider_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -433,7 +435,9 @@ impl ProviderStore {
             base_url_path,
             credential_index_path,
             custom: RwLock::new(valid_custom),
+            custom_write_lock: tokio::sync::Mutex::new(()),
             base_urls: RwLock::new(valid_base_urls),
+            base_url_write_lock: tokio::sync::Mutex::new(()),
             credential_index: RwLock::new(CredentialIndexState::new(credential_index.providers)),
             credential_index_write_lock: tokio::sync::Mutex::new(()),
             provider_locks: parking_lot::Mutex::new(HashMap::new()),
@@ -465,7 +469,7 @@ impl ProviderStore {
         self.custom.read().clone()
     }
 
-    pub fn custom_save(
+    pub async fn custom_save(
         &self,
         mut provider: CustomProviderConfig,
     ) -> AppResult<CustomProviderConfig> {
@@ -490,37 +494,37 @@ impl ProviderStore {
         if provider.created_at == 0 {
             provider.created_at = unix_millis();
         }
-        let mut providers = self.custom.write();
-        let mut candidate = providers.clone();
+        let _write_guard = self.custom_write_lock.lock().await;
+        let mut candidate = self.custom.read().clone();
         if let Some(existing) = candidate.iter_mut().find(|item| item.id == provider.id) {
             *existing = provider.clone();
         } else {
             candidate.push(provider.clone());
         }
-        self.persist_custom(&candidate)?;
-        *providers = candidate;
+        self.persist_custom_async(candidate.clone()).await?;
+        *self.custom.write() = candidate;
         Ok(provider)
     }
 
     pub async fn custom_delete(&self, id: &str) -> AppResult<bool> {
         let id = validate_provider_id(id)?;
         let removed = {
-            let mut providers = self.custom.write();
-            let mut candidate = providers.clone();
+            let _write_guard = self.custom_write_lock.lock().await;
+            let mut candidate = self.custom.read().clone();
             let original_len = candidate.len();
             candidate.retain(|provider| provider.id != id);
             let removed = candidate.len() != original_len;
             if removed {
                 // Persist the custom-provider list before mutating memory so an I/O
-                // error never desyncs memory from disk, then drop the custom write
-                // guard before clearing any base-url override or stored credential.
-                self.persist_custom(&candidate)?;
-                *providers = candidate;
+                // error never desyncs memory from disk, then release the custom write
+                // lock before clearing any base-url override or stored credential.
+                self.persist_custom_async(candidate.clone()).await?;
+                *self.custom.write() = candidate;
             }
             removed
         };
         if removed {
-            self.set_base_url(id, "")?;
+            self.set_base_url(id, "").await?;
             // Guard keyring cleanup on index/cache membership so deleting a
             // keyless local custom provider never touches the OS keyring (and
             // never fails on headless Linux environments without Secret Service).
@@ -541,35 +545,33 @@ impl ProviderStore {
             .cloned()
     }
 
-    pub fn set_base_url(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
+    pub async fn set_base_url(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
         let provider_id = validate_provider_id(provider_id)?;
         let normalized = if base_url.trim().is_empty() {
             String::new()
         } else {
             validate_base_url(base_url)?
         };
-        let mut overrides = self.base_urls.write();
-        if normalized.is_empty() {
-            if !overrides.contains_key(provider_id) {
+        let _write_guard = self.base_url_write_lock.lock().await;
+        let candidate = {
+            let overrides = self.base_urls.read();
+            if normalized.is_empty() {
+                if !overrides.contains_key(provider_id) {
+                    return Ok(normalized);
+                }
+            } else if overrides.get(provider_id).map(String::as_str) == Some(normalized.as_str()) {
                 return Ok(normalized);
             }
-        } else if overrides.get(provider_id).map(String::as_str) == Some(normalized.as_str()) {
-            return Ok(normalized);
-        }
-        let mut candidate = overrides.clone();
-        if normalized.is_empty() {
-            candidate.remove(provider_id);
-        } else {
-            candidate.insert(provider_id.to_owned(), normalized.clone());
-        }
-        atomic_write_json(
-            &self.base_url_path,
-            &BaseUrlFile {
-                version: DATA_SCHEMA_VERSION,
-                overrides: candidate.clone(),
-            },
-        )?;
-        *overrides = candidate;
+            let mut candidate = overrides.clone();
+            if normalized.is_empty() {
+                candidate.remove(provider_id);
+            } else {
+                candidate.insert(provider_id.to_owned(), normalized.clone());
+            }
+            candidate
+        };
+        self.persist_base_urls_async(candidate.clone()).await?;
+        *self.base_urls.write() = candidate;
         Ok(normalized)
     }
 
@@ -866,14 +868,34 @@ impl ProviderStore {
         Ok(resolved)
     }
 
-    fn persist_custom(&self, providers: &[CustomProviderConfig]) -> AppResult<()> {
-        atomic_write_json(
-            &self.custom_path,
-            &CustomProviderFile {
-                version: DATA_SCHEMA_VERSION,
-                providers: providers.to_vec(),
-            },
-        )
+    async fn persist_custom_async(&self, providers: Vec<CustomProviderConfig>) -> AppResult<()> {
+        let path = self.custom_path.clone();
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json(
+                &path,
+                &CustomProviderFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers,
+                },
+            )
+        })
+        .await
+        .map_err(|_| AppError::internal("custom provider persist task panicked"))?
+    }
+
+    async fn persist_base_urls_async(&self, overrides: HashMap<String, String>) -> AppResult<()> {
+        let path = self.base_url_path.clone();
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json(
+                &path,
+                &BaseUrlFile {
+                    version: DATA_SCHEMA_VERSION,
+                    overrides,
+                },
+            )
+        })
+        .await
+        .map_err(|_| AppError::internal("provider base URL persist task panicked"))?
     }
 
     async fn persist_credential_index_async(&self, providers: HashSet<String>) -> AppResult<()> {
@@ -1315,9 +1337,11 @@ mod tests {
 
         let saved = store
             .custom_save(sample_custom_provider("custom-cleanup"))
+            .await
             .unwrap();
         store
             .set_base_url(&saved.id, "https://override.example.com/v1")
+            .await
             .unwrap();
         store
             .set_api_key(&saved.id, "placeholder-v1")
@@ -1354,6 +1378,7 @@ mod tests {
 
         let saved = store
             .custom_save(sample_custom_provider("custom-keyless"))
+            .await
             .unwrap();
         assert!(store.custom_delete(&saved.id).await.unwrap());
         assert!(store.custom_get(&saved.id).is_none());
@@ -1483,16 +1508,17 @@ mod tests {
         let base_url_path = temp.path().join("provider-base-urls.json");
         let backup_path = temp.path().join("provider-base-urls.json.bak");
 
-        assert_eq!(store.set_base_url("openai", "").unwrap(), "");
+        assert_eq!(store.set_base_url("openai", "").await.unwrap(), "");
         assert!(!base_url_path.exists());
 
-        let saved = store.custom_save(sample_custom_provider("")).unwrap();
+        let saved = store.custom_save(sample_custom_provider("")).await.unwrap();
         assert!(store.custom_delete(&saved.id).await.unwrap());
         assert!(!base_url_path.exists());
 
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v1/")
+                .await
                 .unwrap(),
             "https://api.example.com/v1"
         );
@@ -1502,6 +1528,7 @@ mod tests {
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v1")
+                .await
                 .unwrap(),
             "https://api.example.com/v1"
         );
@@ -1510,6 +1537,7 @@ mod tests {
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v2")
+                .await
                 .unwrap(),
             "https://api.example.com/v2"
         );
@@ -1574,22 +1602,24 @@ mod tests {
         assert_eq!(store.credential_index.read().providers, persisted.providers);
     }
 
-    #[test]
-    fn custom_save_and_set_base_url_validate_and_trim_provider_ids() {
+    #[tokio::test]
+    async fn custom_save_and_set_base_url_validate_and_trim_provider_ids() {
         let temp = tempfile::tempdir().unwrap();
         let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
 
-        let generated = store.custom_save(sample_custom_provider("")).unwrap();
+        let generated = store.custom_save(sample_custom_provider("")).await.unwrap();
         assert!(generated.id.starts_with("custom-"));
 
         let trimmed = store
             .custom_save(sample_custom_provider("  custom-trimmed  "))
+            .await
             .unwrap();
         assert_eq!(trimmed.id, "custom-trimmed");
         assert!(store.custom_get("custom-trimmed").is_some());
 
         store
             .set_base_url("  custom-trimmed  ", "https://override.example.com/v1")
+            .await
             .unwrap();
         assert_eq!(
             store.base_url("custom-trimmed").as_deref(),
@@ -1606,6 +1636,7 @@ mod tests {
         ] {
             let err = store
                 .custom_save(sample_custom_provider(invalid))
+                .await
                 .unwrap_err();
             assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
         }
@@ -1620,6 +1651,7 @@ mod tests {
         ] {
             let err = store
                 .set_base_url(invalid, "https://override.example.com/v1")
+                .await
                 .unwrap_err();
             assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
         }
@@ -2072,5 +2104,178 @@ mod tests {
         backend.clear_write_hook();
         task_a.await.unwrap().unwrap();
         assert_eq!(store.api_key("provider-a").await.unwrap(), "placeholder-a");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_and_base_url_readers_stay_unblocked_during_async_persist() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_reads = Arc::new(AtomicUsize::new(0));
+
+        let reader_store = Arc::clone(&store);
+        let reader_done = Arc::clone(&done);
+        let reader_count = Arc::clone(&reader_reads);
+        let reader_task = tokio::spawn(async move {
+            while !reader_done.load(Ordering::Relaxed) {
+                let _ = reader_store.custom_list().len();
+                let _ = reader_store.custom_get("custom-0");
+                let _ = reader_store.base_url("provider-0");
+                reader_count.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for i in 0..8 {
+            store
+                .custom_save(sample_custom_provider(&format!("custom-{i}")))
+                .await
+                .unwrap();
+            store
+                .set_base_url(
+                    &format!("provider-{i}"),
+                    &format!("https://provider-{i}.example.com/v1"),
+                )
+                .await
+                .unwrap();
+        }
+
+        done.store(true, Ordering::Relaxed);
+        reader_task.await.unwrap();
+
+        assert!(reader_reads.load(Ordering::Relaxed) > 0);
+        assert_eq!(store.custom_list().len(), 8);
+        let persisted_custom: CustomProviderFile = read_versioned_json(
+            &temp.path().join("custom-providers.json"),
+            "custom provider",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_custom.providers.len(), 8);
+
+        let persisted_base_urls: BaseUrlFile = read_versioned_json(
+            &temp.path().join("provider-base-urls.json"),
+            "provider base URL",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_base_urls.overrides.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn custom_and_base_url_persist_failure_leaves_memory_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap();
+
+        store
+            .custom_save(sample_custom_provider("custom-initial"))
+            .await
+            .unwrap();
+        store
+            .set_base_url("openai", "https://initial.example.com/v1")
+            .await
+            .unwrap();
+
+        let custom_path = temp.path().join("custom-providers.json");
+        std::fs::remove_file(&custom_path).unwrap();
+        std::fs::create_dir(&custom_path).unwrap();
+
+        assert!(store
+            .custom_save(sample_custom_provider("custom-failed"))
+            .await
+            .is_err());
+        assert!(store.custom_get("custom-failed").is_none());
+        assert!(store.custom_get("custom-initial").is_some());
+        assert_eq!(store.custom_list().len(), 1);
+
+        assert!(store.custom_delete("custom-initial").await.is_err());
+        assert!(store.custom_get("custom-initial").is_some());
+
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        std::fs::remove_file(&base_url_path).unwrap();
+        std::fs::create_dir(&base_url_path).unwrap();
+
+        assert!(store
+            .set_base_url("openai", "https://updated.example.com/v1")
+            .await
+            .is_err());
+        assert_eq!(
+            store.base_url("openai").as_deref(),
+            Some("https://initial.example.com/v1")
+        );
+
+        assert!(store
+            .set_base_url("anthropic", "https://new.example.com/v1")
+            .await
+            .is_err());
+        assert!(store.base_url("anthropic").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_custom_save_and_set_base_url_serialize_without_lost_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap());
+
+        const WRITERS: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS * 2));
+        let mut tasks = Vec::with_capacity(WRITERS * 2);
+
+        for i in 0..WRITERS {
+            let store_custom = Arc::clone(&store);
+            let barrier_custom = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier_custom.wait().await;
+                store_custom
+                    .custom_save(sample_custom_provider(&format!("custom-concurrent-{i}")))
+                    .await
+                    .map(|_| ())
+            }));
+
+            let store_url = Arc::clone(&store);
+            let barrier_url = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier_url.wait().await;
+                store_url
+                    .set_base_url(
+                        &format!("provider-{i}"),
+                        &format!("https://concurrent-{i}.example.com/v1"),
+                    )
+                    .await
+                    .map(|_| ())
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert_eq!(store.custom_list().len(), WRITERS);
+        for i in 0..WRITERS {
+            assert!(store
+                .custom_get(&format!("custom-concurrent-{i}"))
+                .is_some());
+            assert_eq!(
+                store.base_url(&format!("provider-{i}")).as_deref(),
+                Some(format!("https://concurrent-{i}.example.com/v1").as_str())
+            );
+        }
+
+        let persisted_custom: CustomProviderFile = read_versioned_json(
+            &temp.path().join("custom-providers.json"),
+            "custom provider",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_custom.providers.len(), WRITERS);
+
+        let persisted_base_urls: BaseUrlFile = read_versioned_json(
+            &temp.path().join("provider-base-urls.json"),
+            "provider base URL",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_base_urls.overrides.len(), WRITERS);
     }
 }

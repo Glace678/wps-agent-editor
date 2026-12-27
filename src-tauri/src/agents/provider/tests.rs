@@ -90,6 +90,7 @@ async fn consumes_real_openai_compatible_sse_response() {
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
     store
         .set_base_url("ollama", &format!("http://{address}/v1"))
+        .await
         .unwrap();
     let result = complete(
         &store,
@@ -117,6 +118,7 @@ async fn retains_last_delta_and_usage_when_provider_ends_without_a_separator() {
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
     store
         .set_base_url("ollama", &format!("http://{address}/v1"))
+        .await
         .unwrap();
     let result = complete(
         &store,
@@ -139,6 +141,7 @@ async fn reports_openai_deltas_before_returning_the_completion() {
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
     store
         .set_base_url("ollama", &format!("http://{address}/v1"))
+        .await
         .unwrap();
     let deltas = std::sync::Mutex::new(Vec::new());
     let observe = |delta: &str| {
@@ -167,6 +170,7 @@ async fn cancellation_interrupts_an_open_sse_response() {
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
     store
         .set_base_url("ollama", &format!("http://{address}/v1"))
+        .await
         .unwrap();
     let cancellation = CancellationToken::new();
     let cancel = cancellation.clone();
@@ -738,7 +742,7 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
     let temp = tempfile::tempdir().unwrap();
     let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
     let url = format!("http://{address}/v1");
-    store.set_base_url("ollama", &url).unwrap();
+    store.set_base_url("ollama", &url).await.unwrap();
     let result = complete(
         &store,
         &test_agent(),
