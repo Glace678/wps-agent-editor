@@ -196,6 +196,7 @@ function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
 interface WarmWorkerEntry {
   worker: Worker
   idleTimer: ReturnType<typeof setTimeout>
+  onMessage: (event: MessageEvent<unknown>) => void
   onError: () => void
 }
 
@@ -217,6 +218,7 @@ function clearWarmWorker(terminate: boolean): Worker | null {
   if (!entry) return null
   warmWorker = null
   clearTimeout(entry.idleTimer)
+  entry.worker.removeEventListener('message', entry.onMessage)
   entry.worker.removeEventListener('error', entry.onError)
   entry.worker.removeEventListener('messageerror', entry.onError)
   if (terminate) {
@@ -231,16 +233,22 @@ function parkWarmWorker(worker: Worker): void {
     worker.terminate()
     return
   }
+  const onMessage = (event: MessageEvent<unknown>) => {
+    if (isPdfWorkerResponse(event.data) && event.data.ok) {
+      MuPdfWorkerClient.releaseUnusedRenderResult(event.data.result)
+    }
+  }
   const onError = () => {
     if (warmWorker?.worker === worker) clearWarmWorker(true)
   }
+  worker.addEventListener('message', onMessage)
   worker.addEventListener('error', onError)
   worker.addEventListener('messageerror', onError)
   const idleTimer = setTimeout(() => {
     if (warmWorker?.worker === worker) clearWarmWorker(true)
   }, WARM_WORKER_IDLE_TTL_MS)
   ;(idleTimer as { unref?: () => void }).unref?.()
-  warmWorker = { worker, idleTimer, onError }
+  warmWorker = { worker, idleTimer, onMessage, onError }
 }
 
 type PdfWorkerRequestInput = PdfWorkerRequest extends infer Request
@@ -364,7 +372,8 @@ export class MuPdfWorkerClient {
     return exceedsWarmWorkerCap(this.workerStats)
   }
 
-  private static releaseUnusedRenderResult(result: unknown): void {
+  /** @internal */
+  static releaseUnusedRenderResult(result: unknown): void {
     if (!result || typeof result !== 'object') return
     const bitmap = (result as { bitmap?: unknown }).bitmap
     if (bitmap && typeof (bitmap as ImageBitmap).close === 'function') {
@@ -447,6 +456,9 @@ export class MuPdfWorkerClient {
       if (recovered) {
         this.degraded = false
         this.recoverableTimeout = false
+      }
+      if (recovered || (late.mutation && response.ok)) {
+        this.textLayerCache.clear()
       }
       if (late.mutation && response.ok && isPdfMutationResult(response.result)) {
         for (const listener of this.lateMutationListeners) {
@@ -1164,7 +1176,7 @@ export class MuPdfWorkerClient {
       }
       if (
         error instanceof MuPdfClientError
-        && (error.code === 'font-subset-failed' || error.code === 'pdf-too-large' || error.code === 'save-failed')
+        && (error.code === 'pdf-too-large' || error.code === 'save-failed')
       ) {
         throw error
       }

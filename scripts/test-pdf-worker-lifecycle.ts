@@ -1739,8 +1739,8 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       crashClient.dispose()
     }
 
-    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
-    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+    // 3. Deterministic content errors (pdf-too-large / save-failed) propagate without fallback.
+    for (const code of ['pdf-too-large', 'save-failed'] as const) {
       const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
       const errLive = WorkerPort.latest!
       try {
@@ -1761,6 +1761,39 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       } finally {
         errClient.dispose()
       }
+    }
+
+    // 3b. Ephemeral font-subset-failed falls back to main worker save without ephemeralThresholdBytes.
+    const subsetClient = new MuPdfWorkerClient('ephemeral-font-subset-fallback')
+    const subsetLive = WorkerPort.latest!
+    try {
+      const subsetSave = subsetClient.save()
+      const firstReq = subsetLive.requestAt(0)
+      assert.equal(firstReq.type, 'save')
+      assert.equal(firstReq.ephemeralThresholdBytes, 0)
+      subsetLive.reply(firstReq, { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const subsetEphemeral = WorkerPort.latest!
+      assert.notEqual(subsetEphemeral, subsetLive)
+      const optReq = subsetEphemeral.requestAt(0)
+      subsetEphemeral.respond({
+        requestId: optReq.requestId,
+        documentId: optReq.documentId,
+        ok: false,
+        error: { code: 'font-subset-failed', message: 'simulated font-subset-failed' },
+      })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(subsetEphemeral.terminated, true, 'ephemeral worker must terminate on font-subset-failed')
+      assert.equal(subsetLive.requests.length, 2, 'font-subset-failed must trigger main worker fallback save')
+      const fallbackReq = subsetLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback save must omit ephemeralThresholdBytes')
+      const fallbackBytes = new TextEncoder().encode('%PDF-1.7\nfont-subset-fallback').buffer
+      subsetLive.reply(fallbackReq, { data: fallbackBytes })
+      const savedFallback = await deadline(subsetSave, 'font-subset-failed fallback save')
+      assert.equal(new TextDecoder().decode(savedFallback.data), '%PDF-1.7\nfont-subset-fallback')
+    } finally {
+      subsetClient.dispose()
     }
 
     // 4. Spawn failure (new Worker throws) falls back to staged in-worker save cleanly.
@@ -1841,6 +1874,103 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   }
 }
 
+async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promise<void> {
+  // Case B: cancelRenders + immediate dispose() parks healthy worker; warm pool must drain late ImageBitmap
+  // responses and detach the idle listener once the worker is re-acquired.
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  const originalImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'ImageBitmap')
+  class FakeImageBitmap {
+    closed = 0
+    constructor(readonly width: number, readonly height: number) {}
+    close(): void {
+      this.closed += 1
+    }
+  }
+  Object.defineProperty(globalThis, 'ImageBitmap', { value: FakeImageBitmap, configurable: true })
+  try {
+    const firstClient = MuPdfWorkerClient.acquire('warm-drain-doc-1')
+    const sharedWorker = WorkerPort.latest!
+    const canceledRender = assert.rejects(firstClient.render(0, 120, 0), matchesCode('render-superseded'))
+    const canceledReq = sharedWorker.requestAt(0)
+    assert.equal(canceledReq.type, 'render')
+    firstClient.cancelRenders({ keepPages: [5] })
+    await canceledRender
+    firstClient.dispose()
+    assert.equal(sharedWorker.terminated, false, 'pooled healthy worker should enter warm pool')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warm pool should hold the recycled worker')
+
+    // Deliver a late render response while the worker is parked idle in the warm pool.
+    const lateBitmap = new FakeImageBitmap(16, 16)
+    sharedWorker.reply(canceledReq, { pageIndex: 0, width: 16, height: 16, bitmap: lateBitmap })
+    assert.equal(lateBitmap.closed, 1, 'warm pool idle listener must close late in-flight ImageBitmap once')
+
+    // Re-acquire the warm worker: idle drain listener must be detached so active bitmaps are not closed.
+    const secondClient = MuPdfWorkerClient.acquire('warm-drain-doc-2')
+    try {
+      assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+      assert.equal(WorkerPort.latest, sharedWorker, 'expected warm worker to be reused')
+      const activeRender = secondClient.render(0, 120, 0)
+      const activeReq = sharedWorker.requests[sharedWorker.requests.length - 1]
+      assert.ok(activeReq && activeReq.type === 'render')
+      const activeBitmap = new FakeImageBitmap(32, 32)
+      sharedWorker.reply(activeReq, { pageIndex: 0, width: 32, height: 32, bitmap: activeBitmap })
+      const rendered = await deadline(activeRender, 'reacquired warm worker render')
+      assert.equal(rendered.bitmap, activeBitmap as unknown as ImageBitmap)
+      assert.equal(activeBitmap.closed, 0, 'active session ImageBitmap must not be closed by detached idle listener')
+    } finally {
+      secondClient.dispose()
+    }
+  } finally {
+    MuPdfWorkerClient.clearWarmPool()
+    if (originalImageBitmap) Object.defineProperty(globalThis, 'ImageBitmap', originalImageBitmap)
+    else Reflect.deleteProperty(globalThis, 'ImageBitmap')
+  }
+
+  // Case C: Recovering from a timeout (and receiving late mutations) must clear textLayerCache
+  // before recovery listeners fire so subsequent loadTextLayer issues a fresh worker request.
+  const recoveryClient = new MuPdfWorkerClient('timeout-recovery-text-cache')
+  const recoveryWorker = workerFor(recoveryClient)
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const initialLayerPromise = recoveryClient.loadTextLayer(0)
+    const initialLayerReq = recoveryWorker.requestAt(0)
+    assert.equal(initialLayerReq.type, 'loadTextLayer')
+    recoveryWorker.reply(initialLayerReq, textLayer(0, 'stale cached text'))
+    assert.equal((await initialLayerPromise).lines[0]?.text, 'stale cached text')
+    assert.equal(recoveryClient.loadTextLayer(0), initialLayerPromise, 'textLayerCache should hit before timeout')
+    assert.equal(recoveryWorker.requests.length, 1)
+
+    let requestCountInRecoveredCallback = -1
+    const refreshedInRecoveredCallback: { promise?: Promise<PdfTextLayer> } = {}
+    recoveryClient.onRecovered(() => {
+      refreshedInRecoveredCallback.promise = recoveryClient.loadTextLayer(0)
+      requestCountInRecoveredCallback = recoveryWorker.requests.length
+    })
+
+    const timedOutMutation = assert.rejects(recoveryClient.upsertText(annotation), matchesCode('request-timeout'))
+    const mutationReq = recoveryWorker.requestAt(1)
+    assert.equal(mutationReq.type, 'upsertText')
+    mock.timers.tick(120_000)
+    await timedOutMutation
+    assert.equal(recoveryClient.isDegraded, true)
+
+    // Late mutation arrives and triggers recovery; textLayerCache must already be cleared before onRecovered runs.
+    recoveryWorker.reply(mutationReq, pendingResult(true, [annotation]))
+    assert.equal(recoveryClient.isDegraded, false)
+    assert.equal(requestCountInRecoveredCallback, 3, 'loadTextLayer inside onRecovered must dispatch a new worker request')
+    assert.ok(refreshedInRecoveredCallback.promise, 'expected refreshed text layer promise in onRecovered')
+    assert.notEqual(refreshedInRecoveredCallback.promise, initialLayerPromise, 'must not return stale cached Promise after recovery')
+    const refreshedReq = recoveryWorker.requestAt(2)
+    assert.equal(refreshedReq.type, 'loadTextLayer')
+    recoveryWorker.reply(refreshedReq, textLayer(0, 'fresh post-recovery text'))
+    assert.equal((await refreshedInRecoveredCallback.promise).lines[0]?.text, 'fresh post-recovery text')
+  } finally {
+    recoveryClient.dispose()
+    mock.timers.reset()
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -1850,6 +1980,7 @@ async function main(): Promise<void> {
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
     await ephemeralSaveWorkerFallbackAndTelemetry()
+    await warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await verifyPdfBatchReplaceAndSaveQueue()
