@@ -186,30 +186,103 @@ pub(super) async fn await_attachment_extraction(
     .await
 }
 
+fn invalid_pdf_attachment_error(detail: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        crate::error::codes::INVALID_ATTACHMENT,
+        format!("Cannot extract PDF attachment text: {detail}"),
+    )
+}
+
+fn normalize_inline_encrypt_dictionary(
+    bytes: &[u8],
+    doc: lopdf::Document,
+) -> std::io::Result<Vec<u8>> {
+    let header_offset = bytes
+        .windows(5)
+        .position(|window| window == b"%PDF-")
+        .unwrap_or(0);
+    let encrypt_dict = doc
+        .trailer
+        .get(b"Encrypt")
+        .and_then(lopdf::Object::as_dict)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        .clone();
+
+    let mut incremental =
+        lopdf::IncrementalDocument::create_from(bytes[header_offset..].to_vec(), doc);
+    let encrypt_id = incremental
+        .new_document
+        .add_object(lopdf::Object::Dictionary(encrypt_dict));
+    incremental
+        .new_document
+        .trailer
+        .set("Encrypt", lopdf::Object::Reference(encrypt_id));
+    incremental.new_document.trailer.remove(b"DecodeParms");
+
+    let mut updated = Vec::with_capacity(bytes.len().saturating_sub(header_offset) + 512);
+    incremental.save_to(&mut updated)?;
+    Ok(updated)
+}
+
+fn load_and_decrypt_pdf_document(bytes: &[u8]) -> AppResult<lopdf::Document> {
+    let mut doc = lopdf::Document::load_mem(bytes).map_err(invalid_pdf_attachment_error)?;
+
+    if matches!(
+        doc.trailer.get(b"Encrypt"),
+        Ok(lopdf::Object::Dictionary(_))
+    ) {
+        let normalized_bytes =
+            normalize_inline_encrypt_dictionary(bytes, doc).map_err(|error| {
+                invalid_pdf_attachment_error(format!(
+                    "encrypted PDF inline /Encrypt dictionary could not be normalized ({error})"
+                ))
+            })?;
+        doc = lopdf::Document::load_mem(&normalized_bytes).map_err(|error| {
+            invalid_pdf_attachment_error(format!(
+                "encrypted PDF could not be reloaded after normalizing /Encrypt ({error})"
+            ))
+        })?;
+    }
+
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|error| {
+            invalid_pdf_attachment_error(format!(
+                "encrypted PDF requires a password or uses unsupported encryption ({error})"
+            ))
+        })?;
+    }
+
+    if doc.trailer.get(b"Encrypt").is_ok() {
+        return Err(invalid_pdf_attachment_error(
+            "encrypted PDF could not be decrypted",
+        ));
+    }
+
+    Ok(doc)
+}
+
 pub(super) fn extract_pdf_attachment_text(
     path: &std::path::Path,
     maximum_chars: usize,
     cancel: &AtomicBool,
 ) -> AppResult<String> {
     check_extraction_cancelled(cancel)?;
-    let body_text = pdf_extract::extract_text(path).map_err(|error| {
-        AppError::new(
-            crate::error::codes::INVALID_ATTACHMENT,
-            format!("Cannot extract PDF attachment text: {error}"),
-        )
-    })?;
+    let bytes = std::fs::read(path).map_err(invalid_pdf_attachment_error)?;
+    check_extraction_cancelled(cancel)?;
+
+    let doc = load_and_decrypt_pdf_document(&bytes)?;
+    check_extraction_cancelled(cancel)?;
+
+    let mut body_text = String::new();
+    {
+        let mut output = pdf_extract::PlainTextOutput::new(&mut body_text);
+        pdf_extract::output_doc(&doc, &mut output).map_err(invalid_pdf_attachment_error)?;
+    }
     check_extraction_cancelled(cancel)?;
 
     let limit = maximum_chars.saturating_add(1);
     if body_text.chars().count() >= limit {
         return Ok(truncate_chars(&body_text, limit));
-    }
-
-    let Ok(mut doc) = lopdf::Document::load(path) else {
-        return Ok(body_text);
-    };
-    if doc.is_encrypted() && doc.decrypt("").is_err() {
-        return Ok(body_text);
     }
 
     let trimmed_body = body_text.trim_end();
@@ -3384,5 +3457,134 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    fn encrypt_test_pdf_v5_aes256(
+        doc: &mut lopdf::Document,
+        user_pw: &str,
+        owner_pw: &str,
+        inline_encrypt_dict: bool,
+    ) {
+        use std::collections::BTreeMap;
+
+        use lopdf::{
+            encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+            EncryptionState, EncryptionVersion, Permissions,
+        };
+
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        let file_encryption_key = [0x42_u8; 32];
+        let version = EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            file_encryption_key: &file_encryption_key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner_pw,
+            user_password: user_pw,
+            permissions: Permissions::all(),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+
+        if inline_encrypt_dict {
+            let encrypt_id = doc.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            let encrypt_obj = doc.objects.remove(&encrypt_id).unwrap();
+            doc.trailer.set("Encrypt", encrypt_obj);
+        }
+    }
+
+    #[test]
+    fn extracts_body_and_annotations_from_inline_encrypt_aes256_empty_user_pw_pdf() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let free_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 640.into(), 300.into(), 660.into()],
+            "Contents" => Object::String(b"Encrypted FreeText note".to_vec(), StringFormat::Literal),
+        };
+        let mut doc = build_test_pdf(vec![(
+            Some("Encrypted empty user pw body"),
+            vec![free_note],
+            false,
+        )]);
+        encrypt_test_pdf_v5_aes256(&mut doc, "", "test-password", true);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("inline-encrypt-empty-user-pw.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        // Confirm raw lopdf load sees an inline /Encrypt dictionary and 0 pages before normalization.
+        let raw_doc = lopdf::Document::load(&pdf_path).unwrap();
+        assert!(!raw_doc.is_encrypted());
+        assert!(matches!(
+            raw_doc.trailer.get(b"Encrypt"),
+            Ok(Object::Dictionary(_))
+        ));
+        assert_eq!(raw_doc.get_pages().len(), 0);
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Encrypted empty user pw body"),
+            "missing body text:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- Encrypted FreeText note"),
+            "missing FreeText annotation:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn returns_invalid_attachment_for_user_password_locked_pdf() {
+        let temp = tempfile::tempdir().unwrap();
+
+        for (filename, inline_encrypt_dict) in
+            [("locked-indirect.pdf", false), ("locked-inline.pdf", true)]
+        {
+            let mut doc = build_test_pdf(vec![(Some("Confidential content"), vec![], false)]);
+            encrypt_test_pdf_v5_aes256(
+                &mut doc,
+                "test-password",
+                "placeholder-password",
+                inline_encrypt_dict,
+            );
+            let pdf_path = temp.path().join(filename);
+            doc.save(&pdf_path).unwrap();
+
+            let err = extract_pdf_attachment_text(
+                &pdf_path,
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_ATTACHMENT,
+                "expected INVALID_ATTACHMENT for {filename}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn returns_empty_string_for_unencrypted_empty_text_pdf() {
+        let mut doc = build_test_pdf(vec![(None, vec![], false)]);
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("empty-unencrypted.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(extracted, "");
     }
 }
