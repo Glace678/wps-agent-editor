@@ -2358,8 +2358,8 @@ test('deletePageImage handles nested Form XObject images safely (stashes annotat
     const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
 
     // Build a 2-page PDF:
-    // Page 0: single image inside a Form XObject (non-overlapping -> safe stashed fallback)
-    // Page 1: two overlapping images inside a Form XObject (must NOT silently delete both)
+    // Page 0: single image inside a Form XObject (isolated deletion keeps note)
+    // Page 1: two overlapping images inside a Form XObject (isolated deletion removes only target image)
     const doc = new mupdf.PDFDocument()
     const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
     pm1.clear(90)
@@ -2438,7 +2438,7 @@ test('deletePageImage handles nested Form XObject images safely (stashes annotat
       client.invalidateTextLayer(0)
       const layer0After = await withTimeout('layer 0 after', client.loadTextLayer(0), disposeClient)
 
-      // Page 1: overlapping Form XObject images -> refuses silent deletion with image-not-isolatable
+      // Page 1: overlapping Form XObject images -> isolates and removes only the targeted image
       let overlapErrorCode: string | null = null
       try {
         await withTimeout('delete page 1 image', client.deletePageImage(1, layer1Before.images[0]), disposeClient)
@@ -2470,8 +2470,8 @@ test('deletePageImage handles nested Form XObject images safely (stashes annotat
     page0ImagesAfter: 0,
     page0KeptNote: true,
     page1ImagesBefore: 2,
-    page1ImagesAfter: 2,
-    overlapErrorCode: 'image-not-isolatable',
+    page1ImagesAfter: 1,
+    overlapErrorCode: null,
   })
   expect(pageErrors).toEqual([])
 })
