@@ -1,0 +1,3 @@
+# Keep patch-package diff files LF-only so Windows checkouts (core.autocrlf=true)
+# do not inject CRLF into patched node_modules artifacts during postinstall.
+patches/*.patch text eol=lf
