@@ -1,11 +1,60 @@
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
-index 7b84a76..a638940 100644
+index 7b84a76..a9fbc46 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
-@@ -314,6 +314,13 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +314,62 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
++var DOCX_UNZIP_CONCURRENCY = 4;
++async function runWithConcurrency(items, concurrency, worker) {
++	if (!items.length) return;
++	let nextIndex = 0;
++	const poolSize = Math.min(Math.max(1, concurrency), items.length);
++	await Promise.all(Array.from({ length: poolSize }, async () => {
++		while (nextIndex < items.length) {
++			const idx = nextIndex++;
++			await worker(items[idx], idx);
++		}
++	}));
++}
++function concatUint8Arrays(chunks) {
++	if (chunks.length === 0) return new Uint8Array(0);
++	if (chunks.length === 1) return chunks[0];
++	let total = 0;
++	for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
++	const merged = new Uint8Array(total);
++	let offset = 0;
++	for (let i = 0; i < chunks.length; i++) {
++		merged.set(chunks[i], offset);
++		offset += chunks[i].byteLength;
++	}
++	return merged;
++}
++function readZipEntryBytesSync(zipEntry) {
++	const data = zipEntry?._data;
++	if (!data) return null;
++	if (data instanceof Uint8Array) return data;
++	if (data instanceof ArrayBuffer) return new Uint8Array(data);
++	if (data.compressedContent != null && data.compression && typeof data.compression.uncompressWorker === "function") {
++		const raw = data.compressedContent instanceof Uint8Array ? data.compressedContent : new Uint8Array(data.compressedContent);
++		const worker = data.compression.uncompressWorker();
++		const chunks = [];
++		let failed = null;
++		worker.on("data", (chunk) => {
++			if (chunk?.data) chunks.push(chunk.data instanceof Uint8Array ? chunk.data : new Uint8Array(chunk.data));
++		});
++		worker.on("error", (err) => {
++			failed = err;
++		});
++		worker.resume();
++		worker.processChunk({ data: raw, meta: { percent: 0 } });
++		worker.flush();
++		worker.end();
++		if (!failed) return concatUint8Arrays(chunks);
++	}
++	return null;
++}
 +function uint8ArrayToBase64(u8) {
 +	let binary = "";
 +	const chunkSize = 32768;
@@ -16,7 +65,7 @@ index 7b84a76..a638940 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +330,50 @@ var DocxZipper = class {
+@@ -323,13 +379,51 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
@@ -51,6 +100,7 @@ index 7b84a76..a638940 100644
 +		}
 +		this._objectUrls.clear();
 +		if (this.media && typeof this.media === "object") mediaZippers.delete(this.media);
++		this.zip = new import_jszip_min.default();
 +		this.media = {};
 +		this.mediaFiles = {};
 +		this.files = [];
@@ -69,13 +119,13 @@ index 7b84a76..a638940 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -347,39 +391,64 @@ var DocxZipper = class {
+@@ -347,39 +441,70 @@ var DocxZipper = class {
  		}
  		const extractedFiles = await this.unzip(fileData);
  		const files = Object.entries(extractedFiles.files);
 -		for (const [, zipEntry] of files) {
 +		const xmlEntries = new Array(files.length);
-+		await Promise.all(files.map(async ([, zipEntry], idx) => {
++		await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
  			const name = zipEntry.name;
 -			if (isXmlLike(name)) {
 -				const content = ensureXmlString(await zipEntry.async("uint8array"));
@@ -116,58 +166,113 @@ index 7b84a76..a638940 100644
 -				this.fonts[name] = uint8array;
 +					const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
 +					const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
++					u8 = null;
 +					this._objectUrls.add(objectUrl);
 +					this.media[name] = objectUrl;
 +					let encoded = null;
++					let lazyEntry = zipEntry;
 +					Object.defineProperty(this.mediaFiles, name, {
 +						enumerable: true,
 +						configurable: true,
 +						get: () => {
 +							if (encoded === null) {
-+								encoded = u8 ? `data:${mimeType};base64,${uint8ArrayToBase64(u8)}` : "";
-+								u8 = null;
++								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++								encoded = bytes ? `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}` : "";
++								lazyEntry = null;
 +							}
 +							return encoded;
 +						},
 +						set: (v) => {
 +							encoded = v;
-+							u8 = null;
++							lazyEntry = null;
 +						}
 +					});
 +				} else {
++					u8 = null;
 +					let encoded = null;
++					let lazyEntry = zipEntry;
 +					Object.defineProperty(this.mediaFiles, name, {
 +						enumerable: true,
 +						configurable: true,
 +						get: () => {
 +							if (encoded === null) {
-+								encoded = u8 ? uint8ArrayToBase64(u8) : "";
-+								u8 = null;
++								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++								encoded = bytes ? uint8ArrayToBase64(bytes) : "";
++								lazyEntry = null;
 +							}
 +							return encoded;
 +						},
 +						set: (v) => {
 +							encoded = v;
-+							u8 = null;
++							lazyEntry = null;
 +						}
 +					});
 +				}
  			}
 -		}
 +			else if (name.startsWith("word/fonts") && name !== "word/fonts/") this.fonts[name] = await zipEntry.async("uint8array");
-+		}));
++		});
 +		for (let i = 0; i < xmlEntries.length; i++) if (xmlEntries[i]) this.files.push(xmlEntries[i]);
  		return this.files;
  	}
  	getFileExtension(fileName) {
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
-index ec3156b..5102246 100644
+index ec3156b..263ad4e 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
-@@ -314,6 +314,13 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +314,62 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
++var DOCX_UNZIP_CONCURRENCY = 4;
++async function runWithConcurrency(items, concurrency, worker) {
++	if (!items.length) return;
++	let nextIndex = 0;
++	const poolSize = Math.min(Math.max(1, concurrency), items.length);
++	await Promise.all(Array.from({ length: poolSize }, async () => {
++		while (nextIndex < items.length) {
++			const idx = nextIndex++;
++			await worker(items[idx], idx);
++		}
++	}));
++}
++function concatUint8Arrays(chunks) {
++	if (chunks.length === 0) return new Uint8Array(0);
++	if (chunks.length === 1) return chunks[0];
++	let total = 0;
++	for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
++	const merged = new Uint8Array(total);
++	let offset = 0;
++	for (let i = 0; i < chunks.length; i++) {
++		merged.set(chunks[i], offset);
++		offset += chunks[i].byteLength;
++	}
++	return merged;
++}
++function readZipEntryBytesSync(zipEntry) {
++	const data = zipEntry?._data;
++	if (!data) return null;
++	if (data instanceof Uint8Array) return data;
++	if (data instanceof ArrayBuffer) return new Uint8Array(data);
++	if (data.compressedContent != null && data.compression && typeof data.compression.uncompressWorker === "function") {
++		const raw = data.compressedContent instanceof Uint8Array ? data.compressedContent : new Uint8Array(data.compressedContent);
++		const worker = data.compression.uncompressWorker();
++		const chunks = [];
++		let failed = null;
++		worker.on("data", (chunk) => {
++			if (chunk?.data) chunks.push(chunk.data instanceof Uint8Array ? chunk.data : new Uint8Array(chunk.data));
++		});
++		worker.on("error", (err) => {
++			failed = err;
++		});
++		worker.resume();
++		worker.processChunk({ data: raw, meta: { percent: 0 } });
++		worker.flush();
++		worker.end();
++		if (!failed) return concatUint8Arrays(chunks);
++	}
++	return null;
++}
 +function uint8ArrayToBase64(u8) {
 +	let binary = "";
 +	const chunkSize = 32768;
@@ -178,7 +283,7 @@ index ec3156b..5102246 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +330,50 @@ var DocxZipper = class {
+@@ -323,13 +379,51 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
@@ -213,6 +318,7 @@ index ec3156b..5102246 100644
 +		}
 +		this._objectUrls.clear();
 +		if (this.media && typeof this.media === "object") mediaZippers.delete(this.media);
++		this.zip = new import_jszip_min.default();
 +		this.media = {};
 +		this.mediaFiles = {};
 +		this.files = [];
@@ -231,13 +337,13 @@ index ec3156b..5102246 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -347,39 +391,64 @@ var DocxZipper = class {
+@@ -347,39 +441,70 @@ var DocxZipper = class {
  		}
  		const extractedFiles = await this.unzip(fileData);
  		const files = Object.entries(extractedFiles.files);
 -		for (const [, zipEntry] of files) {
 +		const xmlEntries = new Array(files.length);
-+		await Promise.all(files.map(async ([, zipEntry], idx) => {
++		await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
  			const name = zipEntry.name;
 -			if (isXmlLike(name)) {
 -				const content = ensureXmlString(await zipEntry.async("uint8array"));
@@ -278,46 +384,52 @@ index ec3156b..5102246 100644
 -				this.fonts[name] = uint8array;
 +					const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
 +					const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
++					u8 = null;
 +					this._objectUrls.add(objectUrl);
 +					this.media[name] = objectUrl;
 +					let encoded = null;
++					let lazyEntry = zipEntry;
 +					Object.defineProperty(this.mediaFiles, name, {
 +						enumerable: true,
 +						configurable: true,
 +						get: () => {
 +							if (encoded === null) {
-+								encoded = u8 ? `data:${mimeType};base64,${uint8ArrayToBase64(u8)}` : "";
-+								u8 = null;
++								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++								encoded = bytes ? `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}` : "";
++								lazyEntry = null;
 +							}
 +							return encoded;
 +						},
 +						set: (v) => {
 +							encoded = v;
-+							u8 = null;
++							lazyEntry = null;
 +						}
 +					});
 +				} else {
++					u8 = null;
 +					let encoded = null;
++					let lazyEntry = zipEntry;
 +					Object.defineProperty(this.mediaFiles, name, {
 +						enumerable: true,
 +						configurable: true,
 +						get: () => {
 +							if (encoded === null) {
-+								encoded = u8 ? uint8ArrayToBase64(u8) : "";
-+								u8 = null;
++								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++								encoded = bytes ? uint8ArrayToBase64(bytes) : "";
++								lazyEntry = null;
 +							}
 +							return encoded;
 +						},
 +						set: (v) => {
 +							encoded = v;
-+							u8 = null;
++							lazyEntry = null;
 +						}
 +					});
 +				}
  			}
 -		}
 +			else if (name.startsWith("word/fonts") && name !== "word/fonts/") this.fonts[name] = await zipEntry.async("uint8array");
-+		}));
++		});
 +		for (let i = 0; i < xmlEntries.length; i++) if (xmlEntries[i]) this.files.push(xmlEntries[i]);
  		return this.files;
  	}

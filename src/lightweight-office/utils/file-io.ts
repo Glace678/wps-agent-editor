@@ -252,6 +252,11 @@ export interface ReadFileOptions {
    * By default, readers return shared read-only views/buffers with zero copy.
    */
   clone?: boolean
+  /**
+   * Bypass the frontend `preparedFileCache` (neither reading from nor writing to it).
+   * Useful for Word payloads already cached in Rust `PrepareCache`.
+   */
+  skipCache?: boolean
 }
 
 export interface PresentationFileBuffer {
@@ -276,8 +281,9 @@ export async function readWordBuffer(
   options?: ReadFileOptions,
 ): Promise<WordFileBuffer> {
   const clone = options?.clone === true
+  const skipCache = options?.skipCache === true
   const key = preparedCacheKey('word', filePath)
-  if (preparedFileCache.has(key)) {
+  if (!skipCache && preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<WordFileBuffer>(key, stat)
     if (cached) {
@@ -285,7 +291,7 @@ export async function readWordBuffer(
     }
   }
   const epoch = invalidationEpoch
-  const statBefore = await tryStatFile(filePath)
+  const statBefore = skipCache ? null : await tryStatFile(filePath)
   const result = await desktopApi.documents.prepareWord(filePath)
   const buffer = toArrayBuffer(result.data)
   const wordBuffer: WordFileBuffer = {
@@ -297,15 +303,17 @@ export async function readWordBuffer(
     normalizedTableCount: result.normalizedTableCount,
     removedUnderlineRunCount: result.removedUnderlineRunCount,
   }
-  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
-  const budget = currentPreparedCacheBudget()
-  if (
-    epoch === invalidationEpoch
-    && hasConsistentStat(statBefore, statAfter)
-    && buffer.byteLength > 0
-    && buffer.byteLength <= budget.maxEntryBytes
-  ) {
-    putPreparedEntry(key, filePath, statAfter, buffer.byteLength, wordBuffer)
+  if (!skipCache) {
+    const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
+    const budget = currentPreparedCacheBudget()
+    if (
+      epoch === invalidationEpoch
+      && hasConsistentStat(statBefore, statAfter)
+      && buffer.byteLength > 0
+      && buffer.byteLength <= budget.maxEntryBytes
+    ) {
+      putPreparedEntry(key, filePath, statAfter, buffer.byteLength, wordBuffer)
+    }
   }
   return clone ? { ...wordBuffer, buffer: buffer.slice(0) } : wordBuffer
 }

@@ -454,11 +454,6 @@ function isImeComposingKeyEvent(event: KeyboardEvent): boolean {
   return isImeComposing(event) || event.key === 'Dead'
 }
 
-// Start fetching & parsing the lazy SuperDoc engine chunk as soon as WordEditor
-// loads so it overlaps with Rust document preparation and font enumeration
-// instead of waiting serially until <SuperDocEditor> mounts.
-void import('superdoc').catch(() => {})
-
 function clampWordPercent(value: number): number {
   return Math.min(500, Math.max(10, Math.round(value)))
 }
@@ -543,15 +538,22 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
     reloadToken: number
-    file: File
+    name: string
+    size: number
+    file: File | null
+    descriptor: {
+      type: string
+      name: string
+      data: File | null
+    }
   } | null>(null)
-  const document = loadedDocument
+  const activeDocument = loadedDocument
     && loadedDocument.path === filePath
     && loadedDocument.reloadToken === reloadToken
-    ? loadedDocument.file
+    ? loadedDocument
     : null
   const documentRef = useRef<File | null>(null)
-  documentRef.current = document
+  documentRef.current = activeDocument?.file ?? null
   const activeExportRef = useRef<ActiveWordExport | null>(null)
   const [error, setError] = useState<'document' | 'legacy' | null>(null)
   const [errorDetail, setErrorDetail] = useState('')
@@ -1030,7 +1032,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         // Capture the on-disk stat (F5 conflict detection) in parallel with preparing the Word bytes.
         const [openStat, wordFile] = await Promise.all([
           desktopApi.files.stat(filePath),
-          readWordBuffer(filePath),
+          readWordBuffer(filePath, { skipCache: true }),
         ])
         if (cancelled) return
         if (openStat.exists) baselineStatRef.current = openStat
@@ -1044,12 +1046,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           prepared.bytes.byteOffset === 0 && prepared.bytes.byteLength === prepared.bytes.buffer.byteLength
             ? (prepared.bytes.buffer as ArrayBuffer)
             : prepared.bytes.slice().buffer
+        const docFile = new File([filePart], prepared.displayName, {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        })
         setLoadedDocument({
           path: filePath,
           reloadToken,
-          file: new File([filePart], prepared.displayName, {
-            type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          }),
+          name: docFile.name,
+          size: docFile.size,
+          file: docFile,
+          descriptor: {
+            type: docFile.type,
+            name: docFile.name,
+            data: docFile,
+          },
         })
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
@@ -2073,7 +2083,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     )
   }
 
-  if (!document) {
+  if (!activeDocument) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
         <WaitingText
@@ -2096,11 +2106,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     >
       <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
         <SuperDocEditor
-          key={`${filePath}:${reloadToken}:${document.name}:${document.size}`}
+          key={`${filePath}:${reloadToken}:${activeDocument.name}:${activeDocument.size}`}
           className="min-h-0 flex-1"
           style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}
           contained
-          document={document}
+          document={activeDocument.descriptor}
           documentMode={documentMode}
           role="editor"
           telemetry={SUPERDOC_TELEMETRY_DISABLED}
@@ -2143,6 +2153,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             setSuperdocInstance(event.superdoc)
             documentBridge.setWord(event.superdoc, savePathRef.current)
             isReadyRef.current = true
+            // Release the transient DOCX File reference once SuperDoc has parsed
+            // the document while keeping the descriptor identity stable so
+            // @superdoc-dev/react does not destroy/recreate the live instance.
+            setLoadedDocument((current) => {
+              if (!current || current.path !== filePath || current.reloadToken !== reloadToken) {
+                return current
+              }
+              if (current.file === null && current.descriptor.data === null) {
+                return current
+              }
+              current.descriptor.data = null
+              return { ...current, file: null }
+            })
+            documentRef.current = null
             if (pendingConflictReloadRef.current === filePath) {
               pendingConflictReloadRef.current = null
               dirtyStateRef.current.reset()
