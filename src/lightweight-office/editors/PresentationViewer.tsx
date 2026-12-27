@@ -10,6 +10,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
+import { invalidatePreparedFileCache } from '../utils/file-io'
 import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
@@ -39,6 +40,8 @@ interface PresentationViewerProps {
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
+  onRegisterUndo?: (fn: (() => boolean) | null) => void
+  onRegisterRedo?: (fn: (() => boolean) | null) => void
 }
 
 interface PresentationOutlineSlide {
@@ -61,6 +64,8 @@ export function PresentationViewer({
   onRegisterSave,
   onRegisterSaveAs,
   onRegisterPrint,
+  onRegisterUndo,
+  onRegisterRedo,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
   const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
@@ -116,7 +121,7 @@ export function PresentationViewer({
 
   const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
-  const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
+  const { editBusy, editError, setEditError, executeEditOperation, undo, redo } = usePresentationFileActions({
     file,
     adoptEditedSlide,
     contentChanged,
@@ -126,6 +131,48 @@ export function PresentationViewer({
     onRegisterSave,
     onRegisterSaveAs,
   })
+
+  useEffect(() => {
+    if (!onRegisterUndo) return
+    const handleUndo = () => {
+      const active = document.activeElement
+      if (
+        !file.canUndo
+        || editDialogMode !== null
+        || isPresentingRef.current
+        || isEditableTarget(active)
+        || (active instanceof Element
+          && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
+      ) {
+        return false
+      }
+      void undo()
+      return true
+    }
+    onRegisterUndo(handleUndo)
+    return () => onRegisterUndo(null)
+  }, [editDialogMode, file, onRegisterUndo, undo])
+
+  useEffect(() => {
+    if (!onRegisterRedo) return
+    const handleRedo = () => {
+      const active = document.activeElement
+      if (
+        !file.canRedo
+        || editDialogMode !== null
+        || isPresentingRef.current
+        || isEditableTarget(active)
+        || (active instanceof Element
+          && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
+      ) {
+        return false
+      }
+      void redo()
+      return true
+    }
+    onRegisterRedo(handleRedo)
+    return () => onRegisterRedo(null)
+  }, [editDialogMode, file, onRegisterRedo, redo])
 
   useEffect(() => {
     if (!viewer) {
@@ -932,6 +979,7 @@ export function PresentationViewer({
                   onClick={() => {
                     void (async () => {
                       file.bytes = null
+                      invalidatePreparedFileCache(filePath)
                       try {
                         await desktopApi.process.probeDependencies()
                       } catch (error) {

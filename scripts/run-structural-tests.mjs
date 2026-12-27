@@ -129,6 +129,7 @@ export const STRUCTURAL_TESTS = [
   'test-presentation-prepare-race.ts',
   'test-presentation-print-controller.ts',
   'test-presentation-rendering-perf.ts',
+  'test-presentation-session-history.ts',
   'test-presentation-slides.ts',
   'test-presentation-spaces.ts',
   'test-presentation-stage-layout.ts',

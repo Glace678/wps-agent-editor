@@ -248,3 +248,132 @@ test('inline edit selects topmost overlapping shape, tracks resize/zoom, preserv
   })
   await expect(textarea).toHaveCount(0)
 })
+
+test('inline edit yields Ctrl+Z while focused and supports Ctrl+Z/Ctrl+Y after commit', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const deckBytes = await makeOverlappingDeck()
+
+  await page.exposeFunction('mockInlineEditWithXml', async (rawBytes: number[]) => {
+    const buf = Uint8Array.from(rawBytes)
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    const metaLen = view.getUint32(4, true)
+    const meta = JSON.parse(new TextDecoder().decode(buf.slice(8, 8 + metaLen))) as {
+      operation: { type: string; slideIndex?: number; nodeId?: string; text?: string }
+    }
+    const payload = buf.slice(8 + metaLen)
+    const zip = await JSZip.loadAsync(payload)
+    const op = meta.operation
+    const slideIndex = op.slideIndex ?? 0
+    const slidePath = `ppt/slides/slide${slideIndex + 1}.xml`
+    const xml = (await zip.file(slidePath)?.async('string')) ?? ''
+    const escaped = (op.text ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+    const updatedXml = xml.replace('Foreground callout', escaped)
+    zip.file(slidePath, updatedXml)
+    const nextBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+    const encodedMeta = new TextEncoder().encode(JSON.stringify({
+      slideCount: 2,
+      currentSlideIndex: slideIndex,
+      converter: 'powerpoint',
+      normalizedWmfCount: 0,
+      hasData: true,
+    }))
+    const out = new Uint8Array(8 + encodedMeta.length + nextBytes.length)
+    out.set([87, 65, 69, 49])
+    new DataView(out.buffer).setUint32(4, encodedMeta.length, true)
+    out.set(encodedMeta, 8)
+    out.set(nextBytes, 8 + encodedMeta.length)
+    return Array.from(out)
+  })
+
+  await page.addInitScript((bytes) => {
+    const path = '/mock/inline-undo.pptx'
+    const grantId = 'test-inline-undo'
+    const invoke = async (command: string, args?: unknown) => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock', grantId: 'test-home' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [{ path, grantId }], activeFile: path }
+      }
+      if (command === 'files_stat') {
+        return { exists: true, size: bytes.length, modifiedAt: 1, createdAt: 1, extension: 'pptx' }
+      }
+      if (command === 'documents_prepare_presentation') {
+        const meta = new TextEncoder().encode(JSON.stringify({ convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 }))
+        const out = new Uint8Array(8 + meta.length + bytes.length)
+        out.set([87, 65, 69, 49])
+        new DataView(out.buffer).setUint32(4, meta.length, true)
+        out.set(meta, 8)
+        out.set(bytes, 8 + meta.length)
+        return out
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(bytes)
+      if (command === 'documents_edit_presentation') {
+        const raw = args instanceof Uint8Array
+          ? Array.from(args)
+          : ArrayBuffer.isView(args)
+            ? Array.from(new Uint8Array(args.buffer, args.byteOffset, args.byteLength))
+            : args instanceof ArrayBuffer
+              ? Array.from(new Uint8Array(args))
+              : []
+        const editFn = Reflect.get(window, 'mockInlineEditWithXml') as (payload: number[]) => Promise<number[]>
+        return Uint8Array.from(await editFn(raw))
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, deckBytes)
+
+  await page.goto('/')
+  const id = (name: string) => page.getByTestId(name)
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
+
+  const fgNode = id('presentation-slide-host').locator('[data-presentation-node-id="4"]')
+  await expect(fgNode).toBeVisible()
+  const fgBox = await fgNode.boundingBox()
+  expect(fgBox).not.toBeNull()
+  await page.mouse.click(fgBox!.x + fgBox!.width / 2, fgBox!.y + fgBox!.height / 2)
+
+  const textarea = id('presentation-inline-edit').getByRole('textbox')
+  await expect(textarea).toBeVisible()
+  await expect(textarea).toBeFocused()
+  await textarea.press('End')
+  await textarea.type(' edited')
+  await expect(textarea).toHaveValue('Foreground callout edited')
+
+  // While focus is inside the editable textarea, Ctrl+Z yields to native text undo
+  // and does not close the inline editor.
+  await page.keyboard.press('Control+z')
+  await expect(textarea).toBeVisible()
+  await expect(textarea).toBeFocused()
+
+  // Commit updated text
+  await textarea.fill('Committed inline text')
+  await textarea.press('Control+Enter')
+  await expect(textarea).toHaveCount(0)
+  await expect(id('presentation-slide-host')).toContainText('Committed inline text')
+
+  // After commit, Ctrl+Z undoes the committed slide mutation
+  await page.keyboard.press('Control+z')
+  await expect(id('presentation-slide-host')).toContainText('Foreground callout', { timeout: 15_000 })
+
+  // Ctrl+Y reapplies the committed slide mutation
+  await page.keyboard.press('Control+y')
+  await expect(id('presentation-slide-host')).toContainText('Committed inline text', { timeout: 15_000 })
+})

@@ -194,6 +194,34 @@ export function usePresentationFileActions({
     return t('presentationViewer.editFailedGeneric')
   }, [t])
 
+  const syncDirtyState = useCallback(() => {
+    if (file.isDirty) {
+      onDirty?.()
+    } else {
+      onSaveSuccess?.()
+    }
+  }, [file, onDirty, onSaveSuccess])
+
+  const undo = useCallback(async (): Promise<boolean> => {
+    setEditError('')
+    const entry = await file.undo()
+    if (!entry) return false
+    adoptEditedSlide(entry.slideIndex, entry.slideCount)
+    contentChanged()
+    syncDirtyState()
+    return true
+  }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
+
+  const redo = useCallback(async (): Promise<boolean> => {
+    setEditError('')
+    const entry = await file.redo()
+    if (!entry) return false
+    adoptEditedSlide(entry.slideIndex, entry.slideCount)
+    contentChanged()
+    syncDirtyState()
+    return true
+  }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
+
   const executeEditOperation = useCallback(async (
     operation: PresentationEditOperation,
   ): Promise<PresentationEditResult | null> => {
@@ -211,5 +239,5 @@ export function usePresentationFileActions({
     }
   }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
 
-  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs }
+  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs, undo, redo }
 }

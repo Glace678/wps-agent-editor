@@ -185,6 +185,7 @@ export function usePresentationSlides({
     }
     if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
     desiredSlideIndexRef.current = next
+    file.setSlideState(next, activeViewer.slideCount)
     setCurrentSlide(next)
     ensureSlideXmlLoaded(activeViewer, next)
     prepareSlideRuntime(activeViewer, next)
@@ -192,7 +193,7 @@ export function usePresentationSlides({
       next > previous ? 'next' : 'previous',
       getPresentationTransition(activeViewer, next, presentationSlideXmlRef.current[next]),
     )
-  }, [animateSlide, ensureSlideXmlLoaded, prepareSlideRuntime])
+  }, [animateSlide, ensureSlideXmlLoaded, file, prepareSlideRuntime])
 
   useEffect(() => {
     const host = slideHostRef.current
@@ -280,6 +281,7 @@ export function usePresentationSlides({
           if (cancelled) return
         }
         desiredSlideIndexRef.current = desiredSlide
+        file.setSlideState(desiredSlide, count)
         setSlideCount(count)
         setCurrentSlide(desiredSlide)
         setAspectRatio(

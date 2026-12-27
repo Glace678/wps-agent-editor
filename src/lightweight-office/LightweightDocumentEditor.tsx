@@ -1053,6 +1053,8 @@ export function LightweightDocumentEditor() {
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
+            onRegisterUndo={handleRegisterUndo}
+            onRegisterRedo={handleRegisterRedo}
           />
         </Suspense>
       )
