@@ -21,7 +21,7 @@ import {
   Minus,
   Plus,
 } from 'lucide-react'
-import DOMPurify from 'dompurify'
+import DOMPurify, { type Config as DOMPurifyConfig } from 'dompurify'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   Tooltip,
@@ -158,6 +158,42 @@ function ControlTooltip({ label, children }: { label: string; children: ReactNod
   )
 }
 
+export const WORD_ALTERNATE_VIEW_PURIFY_CONFIG: DOMPurifyConfig = {
+  USE_PROFILES: { html: true },
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: [
+    'script',
+    'style',
+    'iframe',
+    'object',
+    'embed',
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'option',
+    'fieldset',
+    'legend',
+    'base',
+    'link',
+    'meta',
+  ],
+  FORBID_ATTR: [
+    'formaction',
+    'srcdoc',
+    'autofocus',
+    'onerror',
+    'onload',
+    'onclick',
+    'onmouseover',
+  ],
+}
+
+export function sanitizeWordAlternateViewHtml(html: string): string {
+  return DOMPurify.sanitize(html, WORD_ALTERNATE_VIEW_PURIFY_CONFIG)
+}
+
 export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: WordAlternateViewProps) {
   const { t } = useTranslation()
   const style = { '--word-alternate-zoom': String(zoom) } as CSSProperties
@@ -174,17 +210,10 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
   // snapshot.html may originate from imports, collaboration, or other untrusted
   // sources. Sanitize here in the component that renders it, rather than relying
   // on every upstream caller to sanitize. The safe-HTML profile keeps document
-  // structure/styling while stripping scripts, event handlers and javascript:
-  // URLs.
+  // structure/styling while stripping scripts, <style> blocks, form controls,
+  // metadata tags, event handlers, data-* attributes, and javascript: URLs.
   const sanitizedHtml = useMemo(
-    () =>
-      mode === 'outline'
-        ? ''
-        : DOMPurify.sanitize(snapshot.html, {
-            USE_PROFILES: { html: true },
-            FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
-            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
-          }),
+    () => (mode === 'outline' ? '' : sanitizeWordAlternateViewHtml(snapshot.html)),
     [mode, snapshot.html],
   )
 

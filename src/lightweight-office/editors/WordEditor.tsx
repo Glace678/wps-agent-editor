@@ -4,7 +4,6 @@ import '../word-editor.css'
 import '../word-color-picker.css'
 import { SuperDocEditor } from '@superdoc-dev/react'
 import { MousePointer2 } from 'lucide-react'
-import DOMPurify from 'dompurify'
 import type { DocumentMode, Editor, SuperDocInstance } from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
@@ -71,6 +70,7 @@ import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
   WordViewStatusBar,
+  sanitizeWordAlternateViewHtml,
   type WordOutlineItem,
   type WordViewMode,
   type WordViewSnapshot,
@@ -630,9 +630,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     if (!editor) return
     try {
       const info = editor.doc.info({})
-      const html = DOMPurify.sanitize(editor.doc.getHtml({}), {
-        FORBID_TAGS: ['script', 'style'],
-      })
+      const html = sanitizeWordAlternateViewHtml(editor.doc.getHtml({}))
       const doc = (editor as unknown as { state?: { doc?: ProseMirrorNodeLike } }).state?.doc
       const docHeadings = collectDocHeadings(doc)
       setViewSnapshot({
