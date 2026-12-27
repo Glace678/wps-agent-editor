@@ -84,6 +84,7 @@ const URI_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'"')
     .add(b'#')
     .add(b'%')
+    .add(b':')
     .add(b'<')
     .add(b'>')
     .add(b'?')
@@ -435,10 +436,12 @@ pub fn edit_bytes(
             // the whole source deck preserves hyperlinks and other cross-slide
             // relationships without recursively creating hidden duplicate slides.
             let mut mapping = HashMap::new();
-            let mut reserved = HashSet::new();
+            let mut reserved_lower = HashSet::new();
+            let mut next_slide_index = 1_usize;
             for source_slide in &source_order {
-                let destination_slide = next_slide_path_excluding(&package, &reserved)?;
-                reserved.insert(destination_slide.clone());
+                let destination_slide =
+                    next_slide_path_from_cursor(&package, &reserved_lower, &mut next_slide_index)?;
+                reserved_lower.insert(destination_slide.to_ascii_lowercase());
                 mapping.insert(source_slide.clone(), destination_slide);
             }
             for source_slide in &source_order {
@@ -590,7 +593,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
     // Keyed by ASCII-lowercase normalized part path -> (canonical source path, target PNG path)
     // so relationship targets with differing ASCII case still resolve to the converted PNG.
     let mut path_updates = BTreeMap::<String, (String, String)>::new();
-    let mut allocated = HashSet::new();
+    let mut allocated_lower = HashSet::new();
     for (source_path, png) in converted {
         if !is_legacy_metafile_path(source_path) || !package.contains(source_path) {
             continue;
@@ -611,8 +614,9 @@ pub(crate) fn replace_legacy_presentation_metafiles(
             })));
         }
         validate_rasterized_png(source_path, png)?;
-        let target_path = allocate_normalized_media_path(&package, source_path, &allocated)?;
-        allocated.insert(target_path.clone());
+        let target_path =
+            allocate_normalized_media_path_lower(&package, source_path, &allocated_lower)?;
+        allocated_lower.insert(target_path.to_ascii_lowercase());
         path_updates.insert(folded_source, (source_path.clone(), target_path));
     }
     if path_updates.is_empty() {
