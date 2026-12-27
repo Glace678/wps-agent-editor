@@ -54,6 +54,135 @@ interface ExcelEditorProps {
 }
 
 const DIRTY_CHECK_SETTLE_MS = 120
+export const EXCEL_SETTLE_WINDOW_MS = 500
+export const EXCEL_AGENT_ECHO_TIMEOUT_MS = 150
+
+export interface ExcelGuardState {
+  mountedWorkbookKey: string | null
+  ready: boolean
+  suppressDirty: boolean
+  watchInitialEdits: boolean
+  dirtyReported: boolean
+  pendingAgentEcho: boolean
+}
+
+export function buildExcelWorkbookKey(
+  filePath: string,
+  reloadToken: number,
+  workbookLanguage: string,
+): string {
+  return `${filePath}:${reloadToken}:${workbookLanguage}`
+}
+
+export function createExcelGuardState(): ExcelGuardState {
+  return {
+    mountedWorkbookKey: null,
+    ready: false,
+    suppressDirty: true,
+    watchInitialEdits: true,
+    dirtyReported: false,
+    pendingAgentEcho: false,
+  }
+}
+
+/**
+ * Re-arms the post-remount settle guard when `workbookKey` changes (e.g. UI
+ * language switch) while preserving `dirtyReported` and in-memory sheets.
+ */
+export function resetGuardForWorkbookKeyChange(state: ExcelGuardState): void {
+  state.ready = false
+  state.suppressDirty = true
+  state.watchInitialEdits = true
+  state.pendingAgentEcho = false
+}
+
+/**
+ * Evaluates a `handleWorkbookRef(api)` attachment for `workbookKey`.
+ * Returns `true` when a new workbook instance mounted and needs a fresh settle
+ * timer, or `false` for normal Fortune imperative handle refreshes on the same
+ * `workbookKey`.
+ */
+export function attachWorkbookForKey(
+  state: ExcelGuardState,
+  workbookKey: string,
+): boolean {
+  if (state.ready && state.mountedWorkbookKey === workbookKey) {
+    return false
+  }
+  state.mountedWorkbookKey = workbookKey
+  state.ready = true
+  state.suppressDirty = true
+  state.watchInitialEdits = true
+  state.pendingAgentEcho = false
+  return true
+}
+
+/** Completes the post-mount settle window and clears any residual echo flag. */
+export function completeWorkbookSettle(state: ExcelGuardState): void {
+  state.suppressDirty = false
+  state.watchInitialEdits = false
+  state.pendingAgentEcho = false
+}
+
+/**
+ * Records an Excel agent mutation during the settle window so the editor can
+ * drain `documentBridge`'s one-shot `pendingAgentEcho` before a genuine user
+ * edit arrives.
+ */
+export function recordExcelAgentMutationDuringSettle(
+  state: ExcelGuardState,
+  event: Pick<DocumentEvent, 'engine' | 'type' | 'message' | 'position' | 'range'>,
+): boolean {
+  if (event.engine !== 'excel') return false
+  const isAgentMutation =
+    (event.type === 'revision-changed' && event.message !== 'user-edit')
+    || (event.type === 'operation-applied' && (event.position !== undefined || event.range !== undefined))
+  if (!isAgentMutation || !state.suppressDirty) return false
+  state.pendingAgentEcho = true
+  return true
+}
+
+export interface HandleChangeBridgeDecision {
+  markUserEditCount: number
+  consumedPendingEcho: boolean
+  suppressed: boolean
+}
+
+export function evaluateExcelChangeForBridge(
+  state: ExcelGuardState,
+  options: { contentReferencesUnchanged: boolean; isAgentMutating: boolean },
+): HandleChangeBridgeDecision {
+  if (state.suppressDirty) {
+    if (!options.contentReferencesUnchanged && !options.isAgentMutating && state.pendingAgentEcho) {
+      state.pendingAgentEcho = false
+      return { markUserEditCount: 1, consumedPendingEcho: true, suppressed: true }
+    }
+    return { markUserEditCount: 0, consumedPendingEcho: false, suppressed: true }
+  }
+  if (!options.contentReferencesUnchanged && !options.isAgentMutating) {
+    return { markUserEditCount: 1, consumedPendingEcho: false, suppressed: false }
+  }
+  return { markUserEditCount: 0, consumedPendingEcho: false, suppressed: false }
+}
+
+export interface HandleInitialOperationsDecision {
+  markUserEditCount: number
+  consumedPendingEcho: boolean
+}
+
+export function evaluateInitialOperationsForBridge(
+  state: ExcelGuardState,
+  options: { isAgentMutating: boolean },
+): HandleInitialOperationsDecision {
+  if (options.isAgentMutating) {
+    return { markUserEditCount: 0, consumedPendingEcho: false }
+  }
+  if (state.pendingAgentEcho) {
+    state.pendingAgentEcho = false
+    return { markUserEditCount: 2, consumedPendingEcho: true }
+  }
+  return { markUserEditCount: 1, consumedPendingEcho: false }
+}
 
 // Fortune Sheet's default cellContextMenu exposes an unimplemented "chart"
 // entry with no handler in @fortune-sheet/react; omit it explicitly.
@@ -103,6 +232,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const pendingConflictReloadRef = useRef<string | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
+  const mountedWorkbookKeyRef = useRef<string | null>(null)
   const readyRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
@@ -115,6 +245,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   /** Tracks the 500ms post-mount baseline settle timer so it can be cancelled. */
   const baselineSettleTimerRef = useRef<number | null>(null)
   const dirtyReportedRef = useRef(false)
+  /** Tracks whether a settle-window agent mutation armed documentBridge's one-shot echo. */
+  const pendingAgentEchoRef = useRef(false)
+  /** Tracks the 150ms agent-echo expiry timer during the settle window. */
+  const pendingAgentEchoTimerRef = useRef<number | null>(null)
   const activeCellColorSyncRef = useRef<() => void>(() => {})
   const sheetsRef = useRef<Sheet[]>([])
   const onDirtyRef = useRef(onDirty)
@@ -182,11 +316,70 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // Cancel the post-mount baseline settle timer on unmount.
   useEffect(() => () => cancelBaselineSettle(), [cancelBaselineSettle])
 
+  const readGuardState = useCallback((): ExcelGuardState => ({
+    mountedWorkbookKey: mountedWorkbookKeyRef.current,
+    ready: readyRef.current,
+    suppressDirty: suppressDirtyRef.current,
+    watchInitialEdits: watchInitialEditsRef.current,
+    dirtyReported: dirtyReportedRef.current,
+    pendingAgentEcho: pendingAgentEchoRef.current,
+  }), [])
+
+  const applyGuardState = useCallback((next: ExcelGuardState) => {
+    mountedWorkbookKeyRef.current = next.mountedWorkbookKey
+    readyRef.current = next.ready
+    suppressDirtyRef.current = next.suppressDirty
+    watchInitialEditsRef.current = next.watchInitialEdits
+    dirtyReportedRef.current = next.dirtyReported
+    pendingAgentEchoRef.current = next.pendingAgentEcho
+  }, [])
+
+  const cancelPendingAgentEcho = useCallback(() => {
+    pendingAgentEchoRef.current = false
+    if (pendingAgentEchoTimerRef.current === null) return
+    window.clearTimeout(pendingAgentEchoTimerRef.current)
+    pendingAgentEchoTimerRef.current = null
+  }, [])
+
+  const armPendingAgentEcho = useCallback(() => {
+    if (pendingAgentEchoTimerRef.current !== null) {
+      window.clearTimeout(pendingAgentEchoTimerRef.current)
+    }
+    pendingAgentEchoRef.current = true
+    pendingAgentEchoTimerRef.current = window.setTimeout(() => {
+      pendingAgentEchoTimerRef.current = null
+      pendingAgentEchoRef.current = false
+    }, EXCEL_AGENT_ECHO_TIMEOUT_MS)
+  }, [])
+
+  useEffect(() => () => cancelPendingAgentEcho(), [cancelPendingAgentEcho])
+
   const workbookLanguage = language === 'zh-CN'
     ? 'zh'
     : language === 'es' || language === 'ru'
       ? language
       : 'en'
+  const workbookKey = buildExcelWorkbookKey(filePath, reloadToken, workbookLanguage)
+
+  // Re-arm the settle guard when workbookKey changes (e.g. UI language switch)
+  // without reloading from disk or discarding live unsaved sheets.
+  useLayoutEffect(() => {
+    return () => {
+      const nextGuard = readGuardState()
+      resetGuardForWorkbookKeyChange(nextGuard)
+      applyGuardState(nextGuard)
+      cancelPendingDirtyCheck()
+      cancelBaselineSettle()
+      cancelPendingAgentEcho()
+    }
+  }, [
+    workbookKey,
+    applyGuardState,
+    cancelBaselineSettle,
+    cancelPendingAgentEcho,
+    cancelPendingDirtyCheck,
+    readGuardState,
+  ])
 
   useEffect(() => {
     let cancelled = false
@@ -222,14 +415,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   useEffect(() => {
     let cancelled = false
     setSheets(null)
-    watchInitialEditsRef.current = true
     setLoadError(null)
     setUnsupportedChartCount(0)
     setChartWarningDismissed(false)
     hasUnsupportedChartsRef.current = false
     workbookRef.current = null
-    readyRef.current = false
-    suppressDirtyRef.current = true
+    mountedWorkbookKeyRef.current = null
+    const nextGuard = readGuardState()
+    resetGuardForWorkbookKeyChange(nextGuard)
+    applyGuardState(nextGuard)
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
     if (pendingConflictReloadRef.current !== filePath) {
@@ -238,6 +432,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
     cancelPendingDirtyCheck()
     cancelBaselineSettle()
+    cancelPendingAgentEcho()
     baselineStatRef.current = null
     documentBridge.clear()
     // F4: CSV files save back to their own .csv path (CSV serializer below);
@@ -335,7 +530,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       lastContentSnapshotRef.current = null
       documentBridge.clear()
     }
-  }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
+  }, [applyGuardState, cancelBaselineSettle, cancelPendingAgentEcho, cancelPendingDirtyCheck, filePath, readGuardState, reloadToken])
 
   useEffect(() => {
     onRegisterSave(() => {
@@ -553,7 +748,19 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       data,
     )
     lastContentSnapshotRef.current = data
-    if (suppressDirtyRef.current) return
+    if (suppressDirtyRef.current) {
+      const nextGuard = readGuardState()
+      const settleDecision = evaluateExcelChangeForBridge(nextGuard, {
+        contentReferencesUnchanged,
+        isAgentMutating: documentBridge.isAgentMutating(),
+      })
+      applyGuardState(nextGuard)
+      if (settleDecision.consumedPendingEcho) {
+        cancelPendingAgentEcho()
+        documentBridge.markUserEdit()
+      }
+      return
+    }
     if (!contentReferencesUnchanged && !documentBridge.isAgentMutating()) {
       // Notify the AI document bridge of genuine user content edits so
       // concurrent agent writes detect revision conflicts on spreadsheets.
@@ -562,7 +769,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     if (dirtyReportedRef.current) return
     if (contentReferencesUnchanged && dirtyCheckTimerRef.current === null) return
     scheduleDirtyCheck()
-  }, [scheduleDirtyCheck])
+  }, [applyGuardState, cancelPendingAgentEcho, readGuardState, scheduleDirtyCheck])
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
     if (!watchInitialEditsRef.current || !suppressDirtyRef.current) return
@@ -573,6 +780,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       || INITIAL_CONTENT_OPS.has(op),
     )) return
 
+    const nextGuard = readGuardState()
+    const echoDecision = evaluateInitialOperationsForBridge(nextGuard, {
+      isAgentMutating: documentBridge.isAgentMutating(),
+    })
+    applyGuardState(nextGuard)
+    if (echoDecision.consumedPendingEcho) {
+      cancelPendingAgentEcho()
+      documentBridge.markUserEdit()
+    }
     if (!documentBridge.isAgentMutating()) {
       documentBridge.markUserEdit()
     }
@@ -586,21 +802,24 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         if (loadGenerationRef.current === generation && dirtyReportedRef.current) onDirtyRef.current()
       })
     }
-  }, [])
+  }, [applyGuardState, cancelPendingAgentEcho, readGuardState])
 
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
     if (!api) return
     documentBridge.setExcel(api, filePath)
-    if (readyRef.current) return
-    readyRef.current = true
+    const nextGuard = readGuardState()
+    if (!attachWorkbookForKey(nextGuard, workbookKey)) return
+    applyGuardState(nextGuard)
+    cancelPendingDirtyCheck()
+    cancelPendingAgentEcho()
     if (pendingConflictReloadRef.current === filePath) {
       pendingConflictReloadRef.current = null
       dirtyReportedRef.current = false
       onSaveSuccessRef.current()
     }
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
-    // (Single rAF was too short �?click/selection still looked "dirty".)
+    // (Single rAF was too short — click/selection still looked "dirty".)
     cancelBaselineSettle()
     const generation = loadGenerationRef.current
     baselineSettleTimerRef.current = window.setTimeout(() => {
@@ -614,11 +833,22 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       // Preserve the imported baseline if a real edit already arrived. The
       // dirty flag stays set until a successful save of the current snapshot.
       if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
-      suppressDirtyRef.current = false
+      const settledGuard = readGuardState()
+      completeWorkbookSettle(settledGuard)
+      applyGuardState(settledGuard)
       watchInitialEditsRef.current = false
-    }, 500)
+      cancelPendingAgentEcho()
+    }, EXCEL_SETTLE_WINDOW_MS)
     onReadyRef.current()
-  }, [cancelBaselineSettle, filePath])
+  }, [
+    applyGuardState,
+    cancelBaselineSettle,
+    cancelPendingAgentEcho,
+    cancelPendingDirtyCheck,
+    filePath,
+    readGuardState,
+    workbookKey,
+  ])
 
   /**
    * DPR 变化监听（窗口拖到不同缩放比的显示器）：
@@ -700,6 +930,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
 
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
+      const nextGuard = readGuardState()
+      if (recordExcelAgentMutationDuringSettle(nextGuard, event)) {
+        applyGuardState(nextGuard)
+        armPendingAgentEcho()
+      }
       if (event.engine !== 'excel' || event.type !== 'operation-applied') return
       const workbook = workbookRef.current
       if (!workbook) return
@@ -764,7 +999,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       cancelPendingScroll()
       unsubscribe()
     }
-  }, [])
+  }, [applyGuardState, armPendingAgentEcho, readGuardState])
 
   // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
   // initSheetData populates `data` from `celldata`, so live sheets must be
@@ -866,7 +1101,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         data-testid="excel-editor-shell"
       >
         <Workbook
-          key={`${filePath}:${reloadToken}:${workbookLanguage}`}
+          key={workbookKey}
           ref={handleWorkbookRef}
           data={workbookData}
           devicePixelRatio={devicePixelRatio}
