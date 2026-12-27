@@ -229,16 +229,35 @@ function calculateAnchoredScroll(params: {
     /ZOOM_SETTLE_MS/,
     'WordDocumentLayout must not delay fitsTwoPages evaluation with ZOOM_SETTLE_MS',
   )
-  assert.match(layout, /coverWithPagesClone/, 'WordDocumentLayout must cover mode switches with a page clone')
-  assert.match(layout, /cloneNode\(true\)/, 'WordDocumentLayout must deep-clone the pages host as cover')
+  assert.doesNotMatch(
+    layout,
+    /coverWithPagesClone/,
+    'WordDocumentLayout must not clone pages into a dead opacity: 0 cover overlay',
+  )
+  assert.doesNotMatch(
+    layout,
+    /cloneNode\(true\)/,
+    'WordDocumentLayout must not deep-clone the pages host on mode switches',
+  )
+  assert.doesNotMatch(
+    layout,
+    /data-word-mode-swap-cover|wordModeSwapCover/,
+    'WordDocumentLayout must not create data-word-mode-swap-cover nodes',
+  )
+  assert.doesNotMatch(
+    layout,
+    /containerRef\.current\?\.clientWidth/,
+    'WordDocumentLayout must not read containerRef.current?.clientWidth synchronously during render',
+  )
   assert.match(layout, /captureScrollAnchor/, 'WordDocumentLayout must capture a scroll anchor before switching')
   assert.match(layout, /restoreScrollAnchor/, 'WordDocumentLayout must restore the scroll anchor after switching')
   assert.match(layout, /syncWordLayoutWithZoom/, 'WordDocumentLayout must export syncWordLayoutWithZoom for atomic threshold transitions')
   assert.match(layout, /\.super-editor-container\.contained/, 'WordDocumentLayout must target the real scroll container .super-editor-container.contained')
-  assert.match(
-    layout,
-    /data-word-mode-swap-cover|wordModeSwapCover/,
-    'cover clone must be tagged for easy inspection/cleanup',
+  const css = read('src/lightweight-office/word-editor.css')
+  assert.doesNotMatch(
+    css,
+    /data-word-mode-swap-cover/,
+    'word-editor.css must not retain unused data-word-mode-swap-cover print rules',
   )
 }
 

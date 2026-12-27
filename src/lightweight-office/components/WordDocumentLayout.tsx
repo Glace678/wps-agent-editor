@@ -38,11 +38,6 @@ const DEFAULT_TWO_PAGE_BASE_WIDTH =
 /** onReady 后 PresentationEditor / 对开 DOM 可能尚未就绪，轮询等待 */
 const APPLY_RETRY_MS = 120
 const APPLY_RETRY_LIMIT = 25
-/**
- * 模式切换后保留克隆覆盖层的时间：引擎已同步完成重绘与滚动锚定，
- * 透明覆盖层保留短暂窗口供过渡采样与无白帧兜底，随后自动撤除。
- */
-const MODE_SWAP_COVER_MS = 180
 /** paginationUpdate 事件丢失时的兜底超时（正常在同步重绘或事件回调里立即收尾）。 */
 const MODE_SWAP_FALLBACK_MS = 900
 
@@ -212,36 +207,6 @@ export function restoreScrollAnchor(
   }
 }
 
-/**
- * 模式切换时挂载页面宿主深克隆覆盖层（不随滚动移动、不接收指针事件），
- * 配合引擎同步 setLayoutMode 重绘与同步滚动锚定，保证双页↔单页切换全程无闪跳。
- * 返回撤收函数。
- */
-function coverWithPagesClone(container: HTMLElement, pagesHost: HTMLElement): () => void {
-  const clone = pagesHost.cloneNode(true) as HTMLElement
-  clone.removeAttribute('id')
-  clone.classList.remove('presentation-editor__pages')
-  for (const el of Array.from(
-    clone.querySelectorAll<HTMLElement>('.superdoc-page, .superdoc-spread, [data-page-index]'),
-  )) {
-    el.classList.remove('superdoc-page', 'superdoc-spread')
-    el.removeAttribute('data-page-index')
-  }
-  clone.setAttribute('aria-hidden', 'true')
-  clone.dataset.wordModeSwapCover = 'true'
-  const containerRect = container.getBoundingClientRect()
-  const hostRect = pagesHost.getBoundingClientRect()
-  clone.style.position = 'absolute'
-  clone.style.margin = '0'
-  clone.style.pointerEvents = 'none'
-  clone.style.opacity = '0'
-  clone.style.zIndex = '30'
-  clone.style.left = `${hostRect.left - containerRect.left}px`
-  clone.style.top = `${hostRect.top - containerRect.top}px`
-  container.appendChild(clone)
-  return () => clone.remove()
-}
-
 export interface WordLayoutZoomSyncOptions {
   nextPercent: number
   anchorCoords?: { x: number; y: number }
@@ -282,6 +247,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const containerRef = useRef<HTMLDivElement>(null)
   const [containerWidth, setContainerWidth] = useState(0)
   const [twoPageBaseWidth, setTwoPageBaseWidth] = useState(DEFAULT_TWO_PAGE_BASE_WIDTH)
+  const [mountedPageCount, setMountedPageCount] = useState(0)
   const fitsTwoPagesRef = useRef(false)
   const [hint, setHint] = useState<string | null>(null)
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -293,7 +259,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const totalPagesRef = useRef(totalPages)
   const modeRef = useRef<WordPageLayoutMode>('vertical')
   const twoPageBaseWidthRef = useRef(DEFAULT_TWO_PAGE_BASE_WIDTH)
-  const coverCleanupRef = useRef<(() => void) | null>(null)
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   zoomFactorRef.current = zoom
   totalPagesRef.current = totalPages
@@ -357,16 +322,43 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
     }
   }, [totalPages])
 
-  const liveClientWidth = containerRef.current?.clientWidth ?? 0
-  const effectiveContainerWidth = liveClientWidth > 0 ? liveClientWidth : containerWidth
-  const effectiveBaseWidth = twoPageBaseWidthRef.current || twoPageBaseWidth
+  // 总页数尚未知晓（pagination-update 未到达）时，在 effect 与局部 MutationObserver 内追踪已挂载页数，
+  // 避免在渲染函数体内同步执行 querySelectorAll。
+  useLayoutEffect(() => {
+    if (totalPages != null) return
+    const el = containerRef.current
+    if (!el) return
+
+    const syncMountedPages = () => {
+      const nextCount = el.querySelectorAll('.superdoc-page[data-page-index]').length
+      setMountedPageCount((prev) => (prev === nextCount ? prev : nextCount))
+      if (nextCount >= 2 && twoPageBaseWidthRef.current === DEFAULT_TWO_PAGE_BASE_WIDTH) {
+        const nextBase = measureTwoPageBaseWidth(el)
+        twoPageBaseWidthRef.current = nextBase
+        setTwoPageBaseWidth((prev) => (prev === nextBase ? prev : nextBase))
+      }
+    }
+
+    syncMountedPages()
+
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.addedNodes.length > 0 || record.removedNodes.length > 0) {
+          syncMountedPages()
+          return
+        }
+      }
+    })
+    observer.observe(el, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [superdoc, totalPages])
+
   const fitsTwoPages =
-    effectiveContainerWidth > 0 && effectiveContainerWidth >= effectiveBaseWidth * zoom
+    containerWidth > 0 && containerWidth >= twoPageBaseWidth * zoom
   fitsTwoPagesRef.current = fitsTwoPages
 
-  // 页数未知（事件未到）时回退读取已挂载页数，少于 2 页时保持 vertical。
-  const effectivePageCount =
-    totalPages ?? (containerRef.current ? getOrderedPages(containerRef.current).length : 0)
+  // 页数未知（事件未到）时回退读取 effect 维护的已挂载页数，少于 2 页时保持 vertical。
+  const effectivePageCount = totalPages ?? mountedPageCount
   const bookEligible = effectivePageCount >= 2
   const mode: WordPageLayoutMode =
     zoom <= BOOK_MODE_MAX_ZOOM && fitsTwoPages && bookEligible ? 'book' : 'vertical'
@@ -404,10 +396,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
           ? captureScrollAnchor(viewport, pagesHost, options?.anchorCoords, prevZoom)
           : null
 
-      coverCleanupRef.current?.()
-      const removeCover = container && pagesHost ? coverWithPagesClone(container, pagesHost) : null
-      coverCleanupRef.current = removeCover
-
       try {
         if (Math.round(superdoc.getZoom()) !== targetPercent) {
           superdoc.setZoom(targetPercent)
@@ -416,8 +404,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         presentation.setLayoutMode(next)
       } catch (err) {
         console.warn('[WordDocumentLayout] setLayoutMode 失败:', err)
-        removeCover?.()
-        if (coverCleanupRef.current === removeCover) coverCleanupRef.current = null
         return false
       }
 
@@ -463,10 +449,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         if (!anchoredImmediately) {
           correct()
         }
-        later(() => {
-          removeCover?.()
-          if (coverCleanupRef.current === removeCover) coverCleanupRef.current = null
-        }, MODE_SWAP_COVER_MS)
       }
 
       if (anchoredImmediately) {
@@ -575,8 +557,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current)
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
-      coverCleanupRef.current?.()
-      coverCleanupRef.current = null
     },
     [],
   )
