@@ -545,6 +545,66 @@ impl AccessRegistry {
         (unshared, has_remaining_grants)
     }
 
+    /// Collects live granted paths held by `owner` that are not also held by
+    /// any active other owner, along with whether any active other owner holds
+    /// at least one live grant. Read-only: preserves all existing grants.
+    pub fn snapshot_owner_idle_eviction(
+        &self,
+        owner: &str,
+        is_other_owner_active: impl Fn(&str) -> bool,
+    ) -> (Vec<PathBuf>, bool) {
+        let Ok(state) = self.state.read() else {
+            return (Vec::new(), false);
+        };
+        let now = Instant::now();
+        let mut owner_paths: HashMap<&str, PathBuf> = HashMap::new();
+        let mut active_other_keys: HashSet<&str> = HashSet::new();
+        let mut has_active_other_owner = false;
+
+        for grant in state.grants.values() {
+            if grant.expires_at.is_some_and(|deadline| deadline <= now) {
+                continue;
+            }
+            if grant.owner == owner {
+                owner_paths
+                    .entry(grant.path_key.as_str())
+                    .or_insert_with(|| grant.path.clone());
+            } else if is_other_owner_active(&grant.owner) {
+                has_active_other_owner = true;
+                active_other_keys.insert(grant.path_key.as_str());
+            }
+        }
+
+        let unshared = owner_paths
+            .into_iter()
+            .filter(|(key, _)| !active_other_keys.contains(key))
+            .map(|(_, path)| path)
+            .collect();
+        (unshared, has_active_other_owner)
+    }
+
+    /// Returns `true` when another active owner holds a live grant for `path`.
+    pub fn has_active_other_owner_grant_for_path(
+        &self,
+        owner: &str,
+        path: &Path,
+        is_other_owner_active: impl Fn(&str) -> bool,
+    ) -> bool {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical_key = path_key(&canonical);
+        let raw_key = path_key(path);
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let now = Instant::now();
+        state.grants.values().any(|grant| {
+            grant.owner != owner
+                && is_other_owner_active(&grant.owner)
+                && !grant.expires_at.is_some_and(|deadline| deadline <= now)
+                && (grant.path_key == canonical_key || grant.path_key == raw_key)
+        })
+    }
+
     pub fn has_any_grant_for_path(&self, path: &Path) -> bool {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let canonical_key = path_key(&canonical);

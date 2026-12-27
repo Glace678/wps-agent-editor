@@ -206,6 +206,13 @@ impl WindowGuard {
         }
     }
 
+    /// Returns a snapshot of currently occluded/hidden window labels so callers
+    /// can check other windows' visibility without holding the `WindowGuard`
+    /// lock across other `AppState` locks.
+    pub(crate) fn occluded_windows_snapshot(&self) -> HashSet<String> {
+        self.occluded_windows.clone()
+    }
+
     /// A window was destroyed while a quit flow was active: its ack will never
     /// arrive, so release its label slot if still pending. Returns `Some(mode)`
     /// when it was the last pending window and the app must finalize exit/restart.

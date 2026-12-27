@@ -384,6 +384,15 @@ pub async fn documents_set_current_file(
     Ok(serde_json::json!({ "success": true }))
 }
 
+#[tauri::command]
+pub async fn documents_evict_idle_caches(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    state.evict_idle_caches(window.label());
+    Ok(serde_json::json!({ "success": true }))
+}
+
 /// Bounds how many PNG clipboard decodes may run at once. Even with a 96 MiB
 /// final RGBA cap, decoding multiple near-limit images concurrently would stack
 /// large pixel buffers; limiting to 1 active permit bounds peak memory.

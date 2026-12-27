@@ -825,11 +825,11 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   assert.equal(getCachedWorkbookSheets('D:\\Work\\Book.xlsx', { size: 1024, modifiedAt: 1700000005000 }), null)
   assert.equal(getWorkbookSheetsCacheStats().entries, 0)
 
-  // LRU capacity cap (max 8 workbooks).
+  // LRU capacity cap (medium tier default when navigator.deviceMemory is unavailable: max 4 workbooks).
   for (let i = 0; i < 10; i += 1) {
     setCachedWorkbookSheets(`D:\\Work\\Sheet${i}.xlsx`, statV1, imported)
   }
-  assert.equal(getWorkbookSheetsCacheStats().entries, 8)
+  assert.equal(getWorkbookSheetsCacheStats().entries, 4)
   assert.equal(getCachedWorkbookSheets('D:\\Work\\Sheet0.xlsx', statV1), null)
   assert.ok(getCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx', statV1))
   invalidateCachedWorkbookSheets('D:\\Work\\Sheet9.xlsx')
@@ -1987,15 +1987,26 @@ async function assertWorkbookCacheEvictionAndByteAccounting(): Promise<void> {
   assert.equal(hasCachedWorkbookSheets('/work/huge.xlsx'), false)
   assert.deepEqual(getWorkbookSheetsCacheStats(), { entries: 0, estimatedBytes: 0 })
 
-  // 30 MiB total cap evicts oldest ~11.75 MiB entry.
-  setCachedWorkbookSheets('/work/heavy1.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
-  setCachedWorkbookSheets('/work/heavy2.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
-  setCachedWorkbookSheets('/work/heavy3.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
-  assert.equal(getWorkbookSheetsCacheStats().entries, 2)
-  assert.equal(hasCachedWorkbookSheets('/work/heavy1.xlsx'), false)
-  assert.equal(hasCachedWorkbookSheets('/work/heavy2.xlsx'), true)
-  assert.equal(hasCachedWorkbookSheets('/work/heavy3.xlsx'), true)
-  clearWorkbookSheetsCache()
+  // High-tier (> 8 GiB) 30 MiB total cap evicts oldest ~11.75 MiB entry.
+  const nav = globalThis.navigator as Navigator & { deviceMemory?: number }
+  const prevDeviceMemoryDesc = Object.getOwnPropertyDescriptor(nav, 'deviceMemory')
+  Object.defineProperty(nav, 'deviceMemory', { configurable: true, writable: true, value: 16 })
+  try {
+    setCachedWorkbookSheets('/work/heavy1.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+    setCachedWorkbookSheets('/work/heavy2.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+    setCachedWorkbookSheets('/work/heavy3.xlsx', stat, [makeStringHeavySheet(1000, 2000)])
+    assert.equal(getWorkbookSheetsCacheStats().entries, 2)
+    assert.equal(hasCachedWorkbookSheets('/work/heavy1.xlsx'), false)
+    assert.equal(hasCachedWorkbookSheets('/work/heavy2.xlsx'), true)
+    assert.equal(hasCachedWorkbookSheets('/work/heavy3.xlsx'), true)
+  } finally {
+    if (prevDeviceMemoryDesc) {
+      Object.defineProperty(nav, 'deviceMemory', prevDeviceMemoryDesc)
+    } else {
+      delete nav.deviceMemory
+    }
+    clearWorkbookSheetsCache()
+  }
 }
 
 function assertAgentExcelMergedCellsAndBatchRollback(): void {

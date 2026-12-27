@@ -220,6 +220,7 @@ export interface DocumentsApi {
     height: number
   }>
   setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  evictIdleCaches: () => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {

@@ -84,6 +84,44 @@ export function clearAllRegisteredCaches(): void {
   }
 }
 
+export type BackendIdleCacheEvictor = () => Promise<unknown> | void
+
+// Hoisted without an initializer so `src/platform/desktop.ts` can register
+// during module evaluation (via `window-events -> @/platform -> desktop`)
+// without hitting TDZ or being overwritten when this module finishes loading.
+var backendIdleCacheEvictor: BackendIdleCacheEvictor | null | undefined
+
+/**
+ * Registers the desktop backend idle cache eviction callback from
+ * `src/platform/desktop.ts` so `cache-lifecycle.ts` remains a leaf module
+ * with no circular imports into `@/platform`.
+ */
+export function setBackendIdleCacheEvictor(
+  evictor: BackendIdleCacheEvictor | null,
+): () => void {
+  backendIdleCacheEvictor = evictor
+  return () => {
+    if (backendIdleCacheEvictor === evictor) {
+      backendIdleCacheEvictor = null
+    }
+  }
+}
+
+function evictBackendIdleCaches(): void {
+  const evictor = backendIdleCacheEvictor
+  if (!evictor) return
+  try {
+    const result = evictor()
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        console.error('[cache-lifecycle] backend idle cache eviction failed:', error)
+      })
+    }
+  } catch (error: unknown) {
+    console.error('[cache-lifecycle] backend idle cache eviction failed:', error)
+  }
+}
+
 export interface CacheVisibilityLifecycleOptions {
   /** Override the idle TTL in ms (defaults to tier-scaled `getCacheIdleTtlMs()`). */
   idleTtlMs?: number
@@ -128,6 +166,7 @@ export function installCacheVisibilityLifecycle(
     sweepTimer = setInterval(() => {
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
       evictIdleCaches(ttlMs, Date.now())
+      evictBackendIdleCaches()
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()
@@ -140,11 +179,13 @@ export function installCacheVisibilityLifecycle(
       if (hiddenTimer !== null) return
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
+        evictBackendIdleCaches()
       } else {
         hiddenTimer = setTimeout(() => {
           hiddenTimer = null
           if (isWindowEffectivelyHidden()) {
             clearAllRegisteredCaches()
+            evictBackendIdleCaches()
           }
         }, hiddenEvictDelayMs)
         if (typeof hiddenTimer === 'object' && hiddenTimer !== null && 'unref' in hiddenTimer) {

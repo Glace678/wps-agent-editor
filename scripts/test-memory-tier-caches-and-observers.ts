@@ -39,7 +39,7 @@ import {
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
 import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
-import { desktopApi } from '../src/platform'
+import { configureTauriBindings, desktopApi } from '../src/platform'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const readSource = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8')
@@ -83,14 +83,15 @@ async function withDeviceMemoryAsync<T>(value: number | undefined, fn: () => Pro
 }
 
 async function main() {
-  // 1. Memory-tier classification & monotonic scaling across all 4 frontend cache tables.
+  // 1. Memory-tier classification (aligned with Rust classify_memory_tier) & monotonic scaling.
   assert.equal(detectMemoryTier(0.5), 'low')
   assert.equal(detectMemoryTier(2), 'low')
-  assert.equal(detectMemoryTier(4), 'medium')
+  assert.equal(detectMemoryTier(4), 'low')
   assert.equal(detectMemoryTier(6), 'medium')
-  assert.equal(detectMemoryTier(8), 'high')
-  assert.equal(detectMemoryTier(undefined), 'high')
-  assert.equal(detectMemoryTier(null), 'high')
+  assert.equal(detectMemoryTier(8), 'medium')
+  assert.equal(detectMemoryTier(16), 'high')
+  assert.equal(detectMemoryTier(undefined), 'medium')
+  assert.equal(detectMemoryTier(null), 'medium')
 
   for (const table of [
     PREPARED_FILE_CACHE_BUDGETS,
@@ -240,14 +241,86 @@ async function main() {
     stopDefaultLifecycle()
   }
 
-  // Explicit hiddenEvictDelayMs: 0 clears immediately when hidden.
+  // Explicit hiddenEvictDelayMs: 0 clears immediately when hidden and triggers backend eviction when Tauri IPC is available.
+  const invokedCommands: string[] = []
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const capturedIntervals: Array<{ fn: () => void; cleared: boolean }> = []
+  const capturedTimeouts: Array<{ fn: () => void; ms: number; cleared: boolean }> = []
+  globalThis.setInterval = ((fn: () => void) => {
+    const entry = { fn, cleared: false }
+    capturedIntervals.push(entry)
+    return entry as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = ((id: unknown) => {
+    if (id && typeof id === 'object' && 'cleared' in id) {
+      ;(id as { cleared: boolean }).cleared = true
+    }
+  }) as typeof clearInterval
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    const entry = { fn, ms: ms ?? 0, cleared: false }
+    capturedTimeouts.push(entry)
+    return entry as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((id: unknown) => {
+    if (id && typeof id === 'object' && 'cleared' in id) {
+      ;(id as { cleared: boolean }).cleared = true
+    }
+  }) as typeof clearTimeout
+
+  configureTauriBindings({
+    invoke: async <T>(command: string) => {
+      invokedCommands.push(command)
+      return { success: true } as T
+    },
+  })
+
+  fakeDoc.visibilityState = 'visible'
   const stopImmediateLifecycle = installCacheVisibilityLifecycle({ hiddenEvictDelayMs: 0, sweepIntervalMs: 60_000 })
+  try {
+    // Periodic idle sweep triggers Rust idle cache eviction.
+    const activeSweep = capturedIntervals.find((entry) => !entry.cleared)
+    assert.ok(activeSweep, 'visible lifecycle must schedule an idle sweep timer')
+    activeSweep.fn()
+    await Promise.resolve()
+    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
+
+    // Immediate hidden eviction triggers both frontend clear and Rust idle cache eviction.
+    fakeDoc.visibilityState = 'hidden'
+    for (const listener of docListeners.get('visibilitychange') ?? []) listener()
+    await Promise.resolve()
+    assert.equal(getWorkbookSheetsCacheStats().entries, 0, 'visibilitychange hidden with 0ms delay must evict workbook cache')
+    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches', 'documents_evict_idle_caches'])
+  } finally {
+    stopImmediateLifecycle()
+  }
+
+  // Delayed hidden eviction (120s) triggers Rust idle cache eviction once the timer fires.
+  invokedCommands.length = 0
+  capturedTimeouts.length = 0
+  fakeDoc.visibilityState = 'visible'
+  setCachedWorkbookSheets('/tmp/vis-delayed.xlsx', stat, sampleSheet)
+  const stopDelayedLifecycle = installCacheVisibilityLifecycle({ sweepIntervalMs: 60_000 })
   try {
     fakeDoc.visibilityState = 'hidden'
     for (const listener of docListeners.get('visibilitychange') ?? []) listener()
-    assert.equal(getWorkbookSheetsCacheStats().entries, 0, 'visibilitychange hidden with 0ms delay must evict workbook cache')
+    assert.equal(capturedTimeouts.length, 1)
+    assert.equal(capturedTimeouts[0].ms, DEFAULT_HIDDEN_EVICT_DELAY_MS)
+    assert.equal(invokedCommands.length, 0, 'must not evict backend caches before 120s hidden delay expires')
+    capturedTimeouts[0].cleared = true
+    capturedTimeouts[0].fn()
+    await Promise.resolve()
+    assert.equal(getWorkbookSheetsCacheStats().entries, 0)
+    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
   } finally {
-    stopImmediateLifecycle()
+    stopDelayedLifecycle()
+    configureTauriBindings(undefined)
+    globalThis.setInterval = origSetInterval
+    globalThis.clearInterval = origClearInterval
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
     ;(globalThis as Record<string, unknown>).document = prevDoc
     clearAllRegisteredCaches()
   }

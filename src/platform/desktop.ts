@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -36,7 +36,7 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
-import { notifyFileMutated } from '@/lib/cache-lifecycle'
+import { notifyFileMutated, setBackendIdleCacheEvictor } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -54,7 +54,7 @@ import {
   type GrantUse,
 } from './grants'
 import { subscribeDesktopEvent } from './subscription'
-import { desktopTransport } from './transport'
+import { desktopTransport, isTauriAvailable } from './transport'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -674,7 +674,22 @@ const documents: DocumentsApi = {
     }
     return { success: value.success }
   },
+  async evictIdleCaches() {
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.documents.evictIdleCaches,
+      undefined,
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.evictIdleCaches returned invalid data', details: value })
+    }
+    return { success: value.success }
+  },
 }
+
+setBackendIdleCacheEvictor(() => {
+  if (!isTauriAvailable()) return
+  return documents.evictIdleCaches()
+})
 
 const agents: AgentsApi = {
   list: async () => {

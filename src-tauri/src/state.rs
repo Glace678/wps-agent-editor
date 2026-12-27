@@ -178,6 +178,68 @@ impl AppState {
             }
         }
     }
+
+    /// Reclaims Rust `PrepareCache` and `FontBytesCache` when `window_label`
+    /// goes idle or hidden. Clears global caches when no other visible window
+    /// actively holds grants, startup files, or open documents; otherwise
+    /// preserves shared caches and evicts only `PrepareCache` paths exclusive
+    /// to `window_label`. Never revokes file access grants.
+    pub fn evict_idle_caches(&self, window_label: &str) {
+        let occluded = self.window_guard.lock().occluded_windows_snapshot();
+        let is_active_other =
+            |other_label: &str| other_label != window_label && !occluded.contains(other_label);
+
+        let (unshared_paths, has_active_other_grants) = self
+            .files
+            .access
+            .snapshot_owner_idle_eviction(window_label, |other| !occluded.contains(other));
+        let has_active_other_startup = {
+            let startup = self.startup_files.lock();
+            startup.has_other_window(is_active_other)
+        };
+        let (caller_current_path, active_other_current_keys, has_active_other_current) = {
+            let current = self.current_files.lock();
+            let caller_path = current
+                .get(window_label)
+                .map(|granted| PathBuf::from(&granted.path));
+            let mut active_keys = HashSet::new();
+            let mut has_active = false;
+            for (other_label, granted) in current.iter() {
+                if is_active_other(other_label) {
+                    has_active = true;
+                    active_keys.insert(simplified_canonical_key(Path::new(&granted.path)));
+                }
+            }
+            (caller_path, active_keys, has_active)
+        };
+
+        let has_active_other_windows =
+            has_active_other_grants || has_active_other_startup || has_active_other_current;
+        if !has_active_other_windows {
+            crate::documents::converter::clear_prepare_cache();
+            crate::documents::fonts::clear_font_bytes_cache();
+            return;
+        }
+
+        for path in unshared_paths {
+            let key = simplified_canonical_key(&path);
+            if !active_other_current_keys.contains(&key) {
+                crate::documents::converter::evict_prepare_cache_path(&path);
+            }
+        }
+        if let Some(current_path) = caller_current_path {
+            let current_key = simplified_canonical_key(&current_path);
+            if !active_other_current_keys.contains(&current_key)
+                && !self.files.access.has_active_other_owner_grant_for_path(
+                    window_label,
+                    &current_path,
+                    |other| !occluded.contains(other),
+                )
+            {
+                crate::documents::converter::evict_prepare_cache_path(&current_path);
+            }
+        }
+    }
 }
 
 fn simplified_canonical_key(path: &Path) -> String {
@@ -211,6 +273,12 @@ impl StartupFileQueue {
 
     fn is_empty(&self) -> bool {
         self.by_window.is_empty()
+    }
+
+    fn has_other_window(&self, predicate: impl Fn(&str) -> bool) -> bool {
+        self.by_window
+            .iter()
+            .any(|(label, queue)| !queue.is_empty() && predicate(label))
     }
 }
 
@@ -848,5 +916,223 @@ mod tests {
         // Closing the active document in win-b immediately unblocks win-a.
         state.current_files.lock().remove("win-b");
         assert!(!state.is_file_open_in_other_window("win-a", &file));
+    }
+
+    #[tokio::test]
+    async fn evict_idle_caches_scopes_to_visible_windows_and_preserves_grants() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+
+        let shared_path = temp.path().join("idle-shared.docx");
+        let only_a_path = temp.path().join("idle-only-a.docx");
+        let only_b_path = temp.path().join("idle-only-b.docx");
+        let shared_bytes = build_docx("shared");
+        let only_a_bytes = build_docx("only-a");
+        let only_b_bytes = build_docx("only-b");
+        tokio::fs::write(&shared_path, &shared_bytes).await.unwrap();
+        tokio::fs::write(&only_a_path, &only_a_bytes).await.unwrap();
+        tokio::fs::write(&only_b_path, &only_b_bytes).await.unwrap();
+
+        let grant_a_shared = state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_a_only = state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &only_a_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_b_shared = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_b_only = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &only_b_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        crate::documents::converter::seed_word_cache(&shared_path, &shared_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_a_path, &only_a_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_b_path, &only_b_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("idle-font-1", vec![7u8; 16 * 1024]);
+
+        // While win-b is visible, win-a idle eviction drops only win-a's unshared path
+        // and preserves shared docs, win-b docs, FontBytesCache, and all grants.
+        state.evict_idle_caches("win-a");
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &only_a_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &only_b_path
+        ));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        // Grants for both windows remain valid after idle eviction.
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-a",
+                &grant_a_only.path,
+                &grant_a_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-a",
+                &grant_a_shared.path,
+                &grant_a_shared.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_shared.path,
+                &grant_b_shared.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_only.path,
+                &grant_b_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+
+        // Once win-b is also occluded, no other visible window requires global caches:
+        // both PrepareCache and FontBytesCache clear to zero while grants stay intact.
+        state.window_guard.lock().set_window_occluded("win-b", true);
+        state.evict_idle_caches("win-a");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_only.path,
+                &grant_b_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn evict_idle_caches_clears_global_caches_for_single_window() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>solo</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let docx_bytes = writer.finish().unwrap().into_inner();
+        let solo_path = temp.path().join("solo.docx");
+        tokio::fs::write(&solo_path, &docx_bytes).await.unwrap();
+
+        let grant = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &solo_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .current_files
+            .lock()
+            .insert("main".to_owned(), grant.clone());
+
+        crate::documents::converter::seed_word_cache(&solo_path, &docx_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("solo-font", vec![3u8; 8 * 1024]);
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 1);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        state.evict_idle_caches("main");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+        assert!(state
+            .files
+            .access
+            .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+            .is_ok());
     }
 }
