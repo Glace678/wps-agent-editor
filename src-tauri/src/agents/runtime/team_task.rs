@@ -139,19 +139,7 @@ pub async fn run_multi_agent_task(
     }
 
     let results = completed;
-    let context = truncate_chars(
-        &results
-            .iter()
-            .map(|result| {
-                format!(
-                    "{} ({}/{}):\n{}",
-                    result.agent_name, result.provider_id, result.model, result.response
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-        MAX_SHARED_CONTEXT_CHARS,
-    );
+    let context = build_fair_synthesis_context(&results, MAX_SHARED_CONTEXT_CHARS);
     for contributor in parallel_handoff_targets(&selected, &results, &root.id) {
         let mut handoff = AgentCollaborationEvent::new(run_id, "handoff");
         handoff.from_agent_id = Some(contributor.id.clone());
@@ -198,6 +186,102 @@ pub async fn run_multi_agent_task(
     )?;
     runtime.emit_terminal_event(window, &terminal_event).await?;
     Ok(results)
+}
+
+const SYNTHESIS_TRUNCATION_MARKER: &str = "\n[... truncated for synthesis budget ...]";
+
+fn allocate_synthesis_budgets(response_lengths: &[usize], total_budget: usize) -> Vec<usize> {
+    let count = response_lengths.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut allocations = vec![None; count];
+    let mut remaining_budget = total_budget;
+    let mut unassigned = count;
+
+    while unassigned > 0 {
+        let fair_share = remaining_budget / unassigned;
+        let mut newly_assigned = false;
+
+        for (index, &len) in response_lengths.iter().enumerate() {
+            if allocations[index].is_none() && len <= fair_share {
+                allocations[index] = Some(len);
+                remaining_budget = remaining_budget.saturating_sub(len);
+                unassigned -= 1;
+                newly_assigned = true;
+            }
+        }
+
+        if !newly_assigned {
+            let base = remaining_budget / unassigned;
+            let mut extra = remaining_budget % unassigned;
+            for slot in &mut allocations {
+                if slot.is_none() {
+                    let share = base + usize::from(extra > 0);
+                    extra = extra.saturating_sub(1);
+                    *slot = Some(share);
+                }
+            }
+            break;
+        }
+    }
+
+    allocations
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+fn build_fair_synthesis_context(results: &[AgentTaskResult], max_total_chars: usize) -> String {
+    if results.is_empty() || max_total_chars == 0 {
+        return String::new();
+    }
+
+    let headers: Vec<String> = results
+        .iter()
+        .map(|result| {
+            format!(
+                "{} ({}/{}):\n",
+                result.agent_name, result.provider_id, result.model
+            )
+        })
+        .collect();
+    let separator_chars = results.len().saturating_sub(1).saturating_mul(2);
+    let total_overhead = headers.iter().fold(separator_chars, |acc, header| {
+        acc.saturating_add(header.chars().count())
+    });
+    let response_budget = max_total_chars.saturating_sub(total_overhead);
+    let response_lengths: Vec<usize> = results
+        .iter()
+        .map(|result| result.response.chars().count())
+        .collect();
+    let budgets = allocate_synthesis_budgets(&response_lengths, response_budget);
+    let marker_chars = SYNTHESIS_TRUNCATION_MARKER.chars().count();
+
+    let sections: Vec<String> = results
+        .iter()
+        .zip(headers.iter())
+        .zip(response_lengths.iter().copied())
+        .zip(budgets.iter().copied())
+        .map(|(((result, header), response_len), budget)| {
+            if response_len <= budget {
+                format!("{header}{}", result.response)
+            } else if budget >= marker_chars {
+                let kept = truncate_chars(&result.response, budget.saturating_sub(marker_chars));
+                format!("{header}{kept}{SYNTHESIS_TRUNCATION_MARKER}")
+            } else {
+                let marker = truncate_chars(SYNTHESIS_TRUNCATION_MARKER, budget);
+                format!("{header}{marker}")
+            }
+        })
+        .collect();
+
+    let joined = sections.join("\n\n");
+    if total_overhead > max_total_chars {
+        truncate_chars(&joined, max_total_chars)
+    } else {
+        joined
+    }
 }
 
 fn team_conversation_id(run_id: &str, agent_id: &str) -> String {
@@ -360,9 +444,13 @@ fn finalize_parallel_synthesis(
             // separate per-invocation record instead of folding its usage into the
             // root's work result while replacing the response text.
             results.push(synthesis);
-            let complete =
-                build_parallel_terminal_event(run_id, "run-complete", &results, &failures)?;
-            Ok((results, complete))
+            let event_type = if is_cancelled {
+                "run-cancelled"
+            } else {
+                "run-complete"
+            };
+            let terminal = build_parallel_terminal_event(run_id, event_type, &results, &failures)?;
+            Ok((results, terminal))
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
             failures.push((root.id.clone(), error.message));
@@ -826,5 +914,164 @@ mod tests {
         assert_eq!(event_failures.len(), 2);
         assert_eq!(event_failures[0]["agentId"], "peer-b");
         assert_eq!(event_failures[1]["agentId"], "root");
+    }
+
+    #[test]
+    fn fair_synthesis_context_prevents_starvation_and_reallocates_surplus() {
+        let peer_1 = test_agent("peer-1", "Peer 1");
+        let peer_2 = test_agent("peer-2", "Peer 2");
+        let peer_3 = test_agent("peer-3", "Peer 3");
+
+        let long_response = "A".repeat(70_000);
+        let peer_2_response = format!("PEER2_START_{}_PEER2_END", "b".repeat(478));
+        let peer_3_response = format!("PEER3_START_{}_PEER3_END", "c".repeat(478));
+        assert_eq!(peer_2_response.chars().count(), 500);
+        assert_eq!(peer_3_response.chars().count(), 500);
+
+        let results = vec![
+            test_result(&peer_1, &long_response),
+            test_result(&peer_2, &peer_2_response),
+            test_result(&peer_3, &peer_3_response),
+        ];
+
+        let context = build_fair_synthesis_context(&results, MAX_SHARED_CONTEXT_CHARS);
+
+        assert!(
+            context.chars().count() <= MAX_SHARED_CONTEXT_CHARS,
+            "context exceeded MAX_SHARED_CONTEXT_CHARS: {}",
+            context.chars().count()
+        );
+        assert!(
+            context.contains(&peer_2_response),
+            "Peer 2 short contribution must be preserved 100%"
+        );
+        assert!(
+            context.contains(&peer_3_response),
+            "Peer 3 short contribution must be preserved 100%"
+        );
+        assert!(
+            context.contains(SYNTHESIS_TRUNCATION_MARKER),
+            "Oversized Peer 1 contribution must carry explicit truncation marker"
+        );
+        let sections: Vec<&str> = context.split("\n\n").collect();
+        assert_eq!(sections.len(), 3);
+        // Peer 1 should absorb the unused surplus from Peer 2 and Peer 3 (> 60_000 chars).
+        assert!(
+            sections[0].chars().count() > 60_000,
+            "Peer 1 should absorb reclaimed surplus, got {} chars",
+            sections[0].chars().count()
+        );
+        assert!(!sections[1].contains(SYNTHESIS_TRUNCATION_MARKER));
+        assert!(!sections[2].contains(SYNTHESIS_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn fair_synthesis_context_splits_equally_when_all_peers_exceed_quota() {
+        let peers: Vec<AgentConfig> = (1..=4)
+            .map(|idx| test_agent(&format!("peer-{idx}"), &format!("Peer {idx}")))
+            .collect();
+        let results: Vec<AgentTaskResult> = peers
+            .iter()
+            .enumerate()
+            .map(|(idx, agent)| {
+                let marker = format!("PEER_{}_UNIQUE_", idx + 1);
+                let filler_char = (b'a' + idx as u8) as char;
+                let body = format!(
+                    "{marker}{}",
+                    filler_char
+                        .to_string()
+                        .repeat(40_000 - marker.chars().count())
+                );
+                test_result(agent, &body)
+            })
+            .collect();
+
+        let context = build_fair_synthesis_context(&results, MAX_SHARED_CONTEXT_CHARS);
+        assert!(context.chars().count() <= MAX_SHARED_CONTEXT_CHARS);
+
+        let sections: Vec<&str> = context.split("\n\n").collect();
+        assert_eq!(sections.len(), 4);
+        let expected_quarter = MAX_SHARED_CONTEXT_CHARS / 4;
+        for (idx, section) in sections.iter().enumerate() {
+            let marker = format!("PEER_{}_UNIQUE_", idx + 1);
+            assert!(
+                section.contains(&marker),
+                "Peer {} content missing from synthesis context",
+                idx + 1
+            );
+            assert!(
+                section.contains(SYNTHESIS_TRUNCATION_MARKER),
+                "Peer {} should carry truncation marker",
+                idx + 1
+            );
+            let len = section.chars().count();
+            assert!(
+                len.abs_diff(expected_quarter) <= 64,
+                "Peer {} expected ~{expected_quarter} chars, got {len}",
+                idx + 1
+            );
+        }
+    }
+
+    #[test]
+    fn fair_synthesis_context_handles_utf8_and_max_parallel_overhead_safely() {
+        let cjk_peer_1 = test_agent("cjk-1", "中文成员甲");
+        let cjk_peer_2 = test_agent("cjk-2", "中文成员乙");
+        let results = vec![
+            test_result(&cjk_peer_1, &"汉".repeat(500)),
+            test_result(&cjk_peer_2, &"字".repeat(50)),
+        ];
+        let context = build_fair_synthesis_context(&results, 200);
+        assert!(context.chars().count() <= 200);
+        assert!(context.contains(&"字".repeat(50)));
+        assert!(context.contains(SYNTHESIS_TRUNCATION_MARKER));
+
+        // 16 peers (MAX_PARALLEL_AGENTS) with tight budget where header overhead exceeds budget.
+        let many_results: Vec<AgentTaskResult> = (0..MAX_PARALLEL_AGENTS)
+            .map(|idx| {
+                let agent = test_agent(
+                    &format!("agent-{idx}"),
+                    &format!("VeryLongAgentNameWith中文-{idx}"),
+                );
+                test_result(&agent, &"x".repeat(100))
+            })
+            .collect();
+        let tight = build_fair_synthesis_context(&many_results, 64);
+        assert!(tight.chars().count() <= 64);
+    }
+
+    #[test]
+    fn synthesis_success_respects_is_cancelled_flag() {
+        let runtime = AgentRuntime::default();
+        let root = test_agent("root", "Root");
+        let peer_a = test_agent("peer-a", "Peer A");
+
+        let (cancelled_results, cancelled_event) = finalize_parallel_synthesis(
+            &runtime,
+            "main",
+            "run-cancel-race",
+            &root,
+            vec![test_result(&peer_a, "peer-a contribution")],
+            Vec::new(),
+            Ok(test_result(&root, "synthesized answer")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(cancelled_event.event_type, "run-cancelled");
+        assert_eq!(cancelled_results.len(), 2);
+
+        let (complete_results, complete_event) = finalize_parallel_synthesis(
+            &runtime,
+            "main",
+            "run-complete-ok",
+            &root,
+            vec![test_result(&peer_a, "peer-a contribution")],
+            Vec::new(),
+            Ok(test_result(&root, "synthesized answer")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(complete_event.event_type, "run-complete");
+        assert_eq!(complete_results.len(), 2);
     }
 }
