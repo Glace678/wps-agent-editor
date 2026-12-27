@@ -1,0 +1,3 @@
+# Ensure patch-package diff files always check out with LF on Windows so
+# patch-package@8.0.1 (which splits on \n) does not inject \r\n into node_modules.
+patches/*.patch text eol=lf
