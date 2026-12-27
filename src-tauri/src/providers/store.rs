@@ -334,6 +334,16 @@ impl ProviderStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_for_test_with_get_hook<F>(app_data_dir: PathBuf, hook: F) -> AppResult<Self>
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        let backend = Arc::new(tests::MemoryCredentialBackend::new());
+        backend.set_get_hook(hook);
+        Self::new_with_credentials(app_data_dir, backend)
+    }
+
+    #[cfg(test)]
     fn new_with_credentials(
         app_data_dir: PathBuf,
         credentials: Arc<dyn CredentialBackend>,
@@ -1194,7 +1204,7 @@ mod tests {
             }
         }
 
-        fn set_get_hook<F>(&self, hook: F)
+        pub(super) fn set_get_hook<F>(&self, hook: F)
         where
             F: Fn(&str) + Send + Sync + 'static,
         {

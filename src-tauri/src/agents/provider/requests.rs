@@ -345,6 +345,21 @@ pub(super) fn openai_request_body(
     body
 }
 
+async fn fetch_api_key_cancellable(
+    store: &ProviderStore,
+    provider_id: &str,
+    cancellation: &CancellationToken,
+) -> AppResult<String> {
+    if cancellation.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(cancelled_error()),
+        result = store.api_key(provider_id) => result,
+    }
+}
+
 pub(super) async fn complete_openai(
     store: &ProviderStore,
     provider: &ResolvedProvider,
@@ -365,7 +380,7 @@ pub(super) async fn complete_openai(
     let api_key = if provider.is_local {
         None
     } else {
-        Some(store.api_key(&provider.id).await?)
+        Some(fetch_api_key_cancellable(store, &provider.id, context.cancellation).await?)
     };
     let cred_fp = credential_fingerprint(api_key.as_deref());
     let mut unsupported = cached_unsupported_features(provider, model, &cred_fp);
@@ -669,7 +684,7 @@ pub(super) async fn complete_anthropic(
     } else {
         append_endpoint(&provider.api, "v1/messages")
     };
-    let api_key = store.api_key(&provider.id).await?;
+    let api_key = fetch_api_key_cancellable(store, &provider.id, context.cancellation).await?;
     let observe = |event_name: &str, value: &Value| {
         if let (Some(observer), Some(delta)) =
             (context.on_delta, anthropic_event_delta(event_name, value))
@@ -838,7 +853,7 @@ pub(super) async fn complete_google(
     context: &CompletionContext<'_>,
 ) -> AppResult<ProviderCompletion> {
     let url = google_stream_url(&provider.api, model);
-    let api_key = store.api_key(&provider.id).await?;
+    let api_key = fetch_api_key_cancellable(store, &provider.id, context.cancellation).await?;
     let observe = |_: &str, value: &Value| {
         if let Some(observer) = context.on_delta {
             let delta = google_text(value);
@@ -1371,5 +1386,191 @@ pub(super) fn detect_rejected_anthropic_features(
     RejectedFeatures {
         persistent: persistent & !already_disabled,
         transient: transient & !already_disabled,
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    fn unused_tcp_listener() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, format!("http://{addr}/v1"))
+    }
+
+    fn assert_no_downstream_connection(listener: &std::net::TcpListener) {
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("expected no downstream network request after cancellation"),
+            Err(err) => panic!("unexpected listener error: {err}"),
+        }
+    }
+
+    fn cloud_provider(id: &str, api: String, protocol: ProviderProtocol) -> ResolvedProvider {
+        ResolvedProvider {
+            id: id.to_owned(),
+            api,
+            protocol,
+            is_local: false,
+        }
+    }
+
+    async fn run_provider_completion(
+        store: &ProviderStore,
+        provider: &ResolvedProvider,
+        cancellation: &CancellationToken,
+    ) -> AppResult<ProviderCompletion> {
+        let messages = [ProviderMessage::new("user", "hello")];
+        let context = CompletionContext {
+            conversation_id: "cancel-test-conv",
+            cancellation,
+            on_delta: None,
+        };
+        match provider.protocol {
+            ProviderProtocol::Openai | ProviderProtocol::OpenaiCompatible => {
+                complete_openai(store, provider, "test-model", &None, &messages, &context).await
+            }
+            ProviderProtocol::Anthropic => {
+                complete_anthropic(store, provider, "test-model", &None, &messages, &context).await
+            }
+            ProviderProtocol::Google => {
+                complete_google(store, provider, "test-model", &None, &messages, &context).await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn assert_pre_cancelled_entrypoint(id: &str, protocol: ProviderProtocol) {
+        let temp = tempfile::tempdir().unwrap();
+        let keyring_calls = Arc::new(AtomicUsize::new(0));
+        let keyring_calls_hook = Arc::clone(&keyring_calls);
+        let store =
+            ProviderStore::new_for_test_with_get_hook(temp.path().to_path_buf(), move |_| {
+                keyring_calls_hook.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        let (listener, base_url) = unused_tcp_listener();
+        let provider = cloud_provider(id, base_url, protocol);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let started = Instant::now();
+        let error = run_provider_completion(&store, &provider, &cancellation)
+            .await
+            .expect_err("pre-cancelled completion should return cancelled error");
+        let elapsed = started.elapsed();
+
+        assert_eq!(error.code, codes::CANCELLED);
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "expected cancellation within 10ms for {id}, took {elapsed:?}"
+        );
+        assert_eq!(
+            keyring_calls.load(Ordering::SeqCst),
+            0,
+            "pre-cancelled {id} must not invoke blocking keyring lookup"
+        );
+        assert_no_downstream_connection(&listener);
+    }
+
+    async fn assert_mid_blocking_cancel_entrypoint(id: &str, protocol: ProviderProtocol) {
+        let temp = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let store = Arc::new(
+            ProviderStore::new_for_test_with_get_hook(temp.path().to_path_buf(), move |_| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            })
+            .unwrap(),
+        );
+        let (listener, base_url) = unused_tcp_listener();
+        let provider = cloud_provider(id, base_url, protocol);
+        let cancellation = CancellationToken::new();
+
+        let task_store = Arc::clone(&store);
+        let task_provider = provider.clone();
+        let task_cancel = cancellation.clone();
+        let handle = tokio::spawn(async move {
+            run_provider_completion(&task_store, &task_provider, &task_cancel).await
+        });
+
+        // Wait until the blocking keyring lookup is actively stalled inside spawn_blocking.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("timed out waiting for keyring lookup to enter blocking hook")
+            .expect("entered channel dropped unexpectedly");
+
+        let cancel_started = Instant::now();
+        cancellation.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("completion hung after cancellation")
+            .expect("completion task panicked")
+            .expect_err("cancelled completion should return cancelled error");
+        let elapsed = cancel_started.elapsed();
+
+        assert_eq!(error.code, codes::CANCELLED);
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "expected mid-blocking cancellation within 10ms for {id}, took {elapsed:?}"
+        );
+        assert_no_downstream_connection(&listener);
+
+        // Unblock the background spawn_blocking thread so test cleanup exits cleanly.
+        let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn complete_openai_pre_cancelled_returns_immediately_without_network() {
+        assert_pre_cancelled_entrypoint("openai", ProviderProtocol::Openai).await;
+    }
+
+    #[tokio::test]
+    async fn complete_anthropic_pre_cancelled_returns_immediately_without_network() {
+        assert_pre_cancelled_entrypoint("anthropic", ProviderProtocol::Anthropic).await;
+    }
+
+    #[tokio::test]
+    async fn complete_google_pre_cancelled_returns_immediately_without_network() {
+        assert_pre_cancelled_entrypoint("google", ProviderProtocol::Google).await;
+    }
+
+    #[tokio::test]
+    async fn complete_openai_cancels_while_api_key_lookup_is_blocked() {
+        assert_mid_blocking_cancel_entrypoint("openai", ProviderProtocol::Openai).await;
+    }
+
+    #[tokio::test]
+    async fn complete_anthropic_cancels_while_api_key_lookup_is_blocked() {
+        assert_mid_blocking_cancel_entrypoint("anthropic", ProviderProtocol::Anthropic).await;
+    }
+
+    #[tokio::test]
+    async fn complete_google_cancels_while_api_key_lookup_is_blocked() {
+        assert_mid_blocking_cancel_entrypoint("google", ProviderProtocol::Google).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_api_key_cancellable_returns_configured_key_when_uncancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap();
+        store.set_api_key("openai", "sk-test-12345").await.unwrap();
+
+        let key = fetch_api_key_cancellable(&store, "openai", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(key, "sk-test-12345");
     }
 }
