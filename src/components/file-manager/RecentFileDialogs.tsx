@@ -323,14 +323,9 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     }
   }
 
-  return (
-    <ModalShell title={t('recentFiles.historyTitle')} onClose={onClose} testId="history-dialog">
-      <div className="mb-2 flex items-center gap-2">
-        <FileIcon filePath={file.path} />
-        <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
-      </div>
-      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
-      {confirming ? (
+  const renderHistoryBody = (): ReactNode => {
+    if (confirming) {
+      return (
         <div>
           <p className="py-2 text-[13px]">
             {t('recentFiles.historyRestoreMessage', { time: formatDate(confirming.savedAt, language) })}
@@ -344,33 +339,50 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
             </Button>
           </div>
         </div>
-      ) : versions === null ? null : versions.length === 0 ? (
-        <p className="py-3 text-[13px] text-muted-foreground">{t('recentFiles.historyEmpty')}</p>
-      ) : (
-        <div className="flex flex-col">
-          {versions.map((version) => (
-            <div
-              key={version.id}
-              className="flex items-center gap-3 border-b border-border py-2 text-[13px] last:border-b-0"
-            >
-              <div className="min-w-0 flex-1">
-                <p>{formatDate(version.savedAt, language)}</p>
-                <p className="text-xs text-muted-foreground">{formatFileSize(version.size)}</p>
-              </div>
-              {restoredId === version.id ? (
-                <span className="flex items-center gap-1 text-xs text-green-500">
-                  <Check className="h-3.5 w-3.5" />
-                  {t('recentFiles.historyRestored')}
-                </span>
-              ) : (
-                <Button variant="outline" size="sm" onClick={() => setConfirming(version)}>
-                  {t('recentFiles.historyRestore')}
-                </Button>
-              )}
+      )
+    }
+
+    if (versions === null) return null
+
+    if (versions.length === 0) {
+      return <p className="py-3 text-[13px] text-muted-foreground">{t('recentFiles.historyEmpty')}</p>
+    }
+
+    return (
+      <div className="flex flex-col">
+        {versions.map((version) => (
+          <div
+            key={version.id}
+            className="flex items-center gap-3 border-b border-border py-2 text-[13px] last:border-b-0"
+          >
+            <div className="min-w-0 flex-1">
+              <p>{formatDate(version.savedAt, language)}</p>
+              <p className="text-xs text-muted-foreground">{formatFileSize(version.size)}</p>
             </div>
-          ))}
-        </div>
-      )}
+            {restoredId === version.id ? (
+              <span className="flex items-center gap-1 text-xs text-green-500">
+                <Check className="h-3.5 w-3.5" />
+                {t('recentFiles.historyRestored')}
+              </span>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setConfirming(version)}>
+                {t('recentFiles.historyRestore')}
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <ModalShell title={t('recentFiles.historyTitle')} onClose={onClose} testId="history-dialog">
+      <div className="mb-2 flex items-center gap-2">
+        <FileIcon filePath={file.path} />
+        <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
+      </div>
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
+      {renderHistoryBody()}
     </ModalShell>
   )
 }
