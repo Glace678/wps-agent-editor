@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Channel as TauriChannel } from '@tauri-apps/api/core'
 import { invalidatePreparedFileCache, readWordBuffer, toArrayBuffer } from '../src/lightweight-office/utils/file-io'
 import { base64ToBytes, decodeWae1, encodeWae1 } from '../src/platform/binary'
 import { desktopApi } from '../src/platform/desktop'
@@ -12,10 +13,10 @@ import type { DesktopChannel, InvokeBody } from '../src/types/desktop-api'
 let nextChannelId = 0
 class MockChannel<T> implements DesktopChannel<T> {
   readonly id = ++nextChannelId
-  onmessage: ((message: T) => void) | null
+  onmessage: (message: T) => void
 
   constructor(handler?: (message: T) => void) {
-    this.onmessage = handler ?? null
+    this.onmessage = handler ?? (() => {})
   }
 
   toJSON(): string {
@@ -45,7 +46,23 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 function emitChannel(channel: DesktopChannel<unknown>, payload: unknown): void {
-  channel.onmessage?.(payload)
+  channel.onmessage(payload)
+}
+
+function assertChannelDetached(
+  channel: DesktopChannel<unknown>,
+  latePayload: unknown,
+  delivered: unknown[],
+  message: string,
+  previousHandler?: (payload: unknown) => void,
+): void {
+  assert.equal(typeof channel.onmessage, 'function', `${message}: onmessage must remain a callable noop`)
+  if (previousHandler) {
+    assert.notEqual(channel.onmessage, previousHandler, `${message}: onmessage must release previous handler closure`)
+  }
+  const beforeCount = delivered.length
+  assert.doesNotThrow(() => emitChannel(channel, latePayload), `${message}: in-flight event must not throw after detach`)
+  assert.equal(delivered.length, beforeCount, `${message}: in-flight event must not invoke detached handler`)
 }
 
 const channels: DesktopChannel<unknown>[] = []
@@ -159,15 +176,20 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const chatResolveChannel = captured[0]
-  assert.notEqual(chatResolveChannel.onmessage, null)
-  chatResolveChannel.onmessage?.({ runId: 'chat-other' })
-  chatResolveChannel.onmessage?.({ runId: 'chat-ok' })
+  const chatResolveHandler = chatResolveChannel.onmessage
+  assert.equal(typeof chatResolveHandler, 'function')
+  chatResolveChannel.onmessage({ runId: 'chat-other' })
+  chatResolveChannel.onmessage({ runId: 'chat-ok' })
   assert.deepEqual(delivered, ['chat-ok'])
   pendingChat!.resolve({ success: true, runId: 'chat-ok' })
   await chatResolvePromise
-  assert.equal(chatResolveChannel.onmessage, null, 'agents.chat must detach onmessage on resolution')
-  emitChannel(chatResolveChannel, { runId: 'chat-ok' })
-  assert.deepEqual(delivered, ['chat-ok'])
+  assertChannelDetached(
+    chatResolveChannel,
+    { runId: 'chat-ok' },
+    delivered,
+    'agents.chat must detach onmessage on resolution',
+    chatResolveHandler,
+  )
 
   // 2. agents.chat rejects -> detaches in finally
   const chatRejectPromise = desktopApi.agents.chat({
@@ -178,10 +200,17 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const chatRejectChannel = captured[1]
-  assert.notEqual(chatRejectChannel.onmessage, null)
+  const chatRejectHandler = chatRejectChannel.onmessage
+  assert.equal(typeof chatRejectHandler, 'function')
   pendingChat!.reject(new Error('chat failed'))
   await assert.rejects(chatRejectPromise, /chat failed/)
-  assert.equal(chatRejectChannel.onmessage, null, 'agents.chat must detach onmessage on rejection')
+  assertChannelDetached(
+    chatRejectChannel,
+    { runId: 'chat-fail' },
+    delivered,
+    'agents.chat must detach onmessage on rejection',
+    chatRejectHandler,
+  )
 
   // 3. agents.runTask resolves -> delivers while pending, detaches in finally
   const taskResolvePromise = desktopApi.agents.runTask({
@@ -193,15 +222,20 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const taskResolveChannel = captured[2]
-  assert.notEqual(taskResolveChannel.onmessage, null)
-  taskResolveChannel.onmessage?.({ runId: 'task-other' })
-  taskResolveChannel.onmessage?.({ runId: 'task-ok' })
+  const taskResolveHandler = taskResolveChannel.onmessage
+  assert.equal(typeof taskResolveHandler, 'function')
+  taskResolveChannel.onmessage({ runId: 'task-other' })
+  taskResolveChannel.onmessage({ runId: 'task-ok' })
   assert.deepEqual(delivered, ['chat-ok', 'task-ok'])
   pendingTask!.resolve([])
   await taskResolvePromise
-  assert.equal(taskResolveChannel.onmessage, null, 'agents.runTask must detach onmessage on resolution')
-  emitChannel(taskResolveChannel, { runId: 'task-ok' })
-  assert.deepEqual(delivered, ['chat-ok', 'task-ok'])
+  assertChannelDetached(
+    taskResolveChannel,
+    { runId: 'task-ok' },
+    delivered,
+    'agents.runTask must detach onmessage on resolution',
+    taskResolveHandler,
+  )
 
   // 4. agents.runTask rejects -> detaches in finally
   const taskRejectPromise = desktopApi.agents.runTask({
@@ -213,10 +247,17 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const taskRejectChannel = captured[3]
-  assert.notEqual(taskRejectChannel.onmessage, null)
+  const taskRejectHandler = taskRejectChannel.onmessage
+  assert.equal(typeof taskRejectHandler, 'function')
   pendingTask!.reject(new Error('task failed'))
   await assert.rejects(taskRejectPromise, /task failed/)
-  assert.equal(taskRejectChannel.onmessage, null, 'agents.runTask must detach onmessage on rejection')
+  assertChannelDetached(
+    taskRejectChannel,
+    { runId: 'task-fail' },
+    delivered,
+    'agents.runTask must detach onmessage on rejection',
+    taskRejectHandler,
+  )
 }
 
 async function testLongLivedChannelCleanup(): Promise<void> {
@@ -258,60 +299,258 @@ async function testLongLivedChannelCleanup(): Promise<void> {
     delivered.push(`${event.sessionId}:${event.event}`)
   })
   const dbgStopChannel = captured[0]
-  assert.notEqual(dbgStopChannel.onmessage, null, 'debugStart must keep channel active on success')
-  dbgStopChannel.onmessage?.({ sessionId: 'dbg-stop', windowLabel: 'main', event: 'resumed' })
+  const dbgStopHandler = dbgStopChannel.onmessage
+  assert.equal(typeof dbgStopHandler, 'function', 'debugStart must keep channel active on success')
+  dbgStopChannel.onmessage({ sessionId: 'dbg-stop', windowLabel: 'main', event: 'resumed' })
   assert.deepEqual(delivered, ['dbg-stop:resumed'])
   await desktopApi.process.debugStop('dbg-stop')
-  assert.equal(dbgStopChannel.onmessage, null, 'debugStop must detach session channel')
+  assertChannelDetached(
+    dbgStopChannel,
+    { sessionId: 'dbg-stop', windowLabel: 'main', event: 'resumed' },
+    delivered,
+    'debugStop must detach session channel',
+    dbgStopHandler,
+  )
 
   // Debug: detaches after exit event (delivering exit first)
   await desktopApi.process.debugStart('dbg-exit', 'C:\\workspace\\example.ts', [], (event) => {
     delivered.push(`${event.sessionId}:${event.event}`)
   })
   const dbgExitChannel = captured[1]
-  dbgExitChannel.onmessage?.({ sessionId: 'dbg-exit', windowLabel: 'main', event: 'exit', code: 0 })
+  const dbgExitHandler = dbgExitChannel.onmessage
+  dbgExitChannel.onmessage({ sessionId: 'dbg-exit', windowLabel: 'main', event: 'exit', code: 0 })
   assert.deepEqual(delivered, ['dbg-stop:resumed', 'dbg-exit:exit'])
-  assert.equal(dbgExitChannel.onmessage, null, 'debug exit event must detach session channel')
+  assertChannelDetached(
+    dbgExitChannel,
+    { sessionId: 'dbg-exit', windowLabel: 'main', event: 'resumed' },
+    delivered,
+    'debug exit event must detach session channel',
+    dbgExitHandler,
+  )
 
   // Debug: detaches on startup rejection and ok:false failure
   await assert.rejects(
-    desktopApi.process.debugStart('dbg-reject', 'C:\\workspace\\example.ts', [], () => undefined),
+    desktopApi.process.debugStart('dbg-reject', 'C:\\workspace\\example.ts', [], (event) => {
+      delivered.push(`${event.sessionId}:${event.event}`)
+    }),
     /debug spawn failed/,
   )
-  assert.equal(captured[2].onmessage, null, 'debugStart rejection must detach channel')
-  const dbgFailResult = await desktopApi.process.debugStart('dbg-fail', 'C:\\workspace\\example.ts', [], () => undefined)
+  assertChannelDetached(
+    captured[2],
+    { sessionId: 'dbg-reject', windowLabel: 'main', event: 'resumed' },
+    delivered,
+    'debugStart rejection must detach channel',
+  )
+  const dbgFailResult = await desktopApi.process.debugStart('dbg-fail', 'C:\\workspace\\example.ts', [], (event) => {
+    delivered.push(`${event.sessionId}:${event.event}`)
+  })
   assert.equal(dbgFailResult.ok, false)
-  assert.equal(captured[3].onmessage, null, 'debugStart ok:false must detach channel')
+  assertChannelDetached(
+    captured[3],
+    { sessionId: 'dbg-fail', windowLabel: 'main', event: 'resumed' },
+    delivered,
+    'debugStart ok:false must detach channel',
+  )
 
   // Terminal: stays active after started:true, detaches on terminalKill
   await desktopApi.process.terminalStart('term-kill', undefined, (event) => {
     delivered.push(`${event.sessionId}:${event.type}`)
   })
   const termKillChannel = captured[4]
-  assert.notEqual(termKillChannel.onmessage, null, 'terminalStart must keep channel active on success')
-  termKillChannel.onmessage?.({ sessionId: 'term-kill', windowLabel: 'main', type: 'output', text: 'hi' })
+  const termKillHandler = termKillChannel.onmessage
+  assert.equal(typeof termKillHandler, 'function', 'terminalStart must keep channel active on success')
+  termKillChannel.onmessage({ sessionId: 'term-kill', windowLabel: 'main', type: 'output', text: 'hi' })
   assert.equal(delivered.at(-1), 'term-kill:output')
   await desktopApi.process.terminalKill('term-kill')
-  assert.equal(termKillChannel.onmessage, null, 'terminalKill must detach session channel')
+  assertChannelDetached(
+    termKillChannel,
+    { sessionId: 'term-kill', windowLabel: 'main', type: 'output', text: 'after-kill' },
+    delivered,
+    'terminalKill must detach session channel',
+    termKillHandler,
+  )
 
   // Terminal: detaches after exit event (delivering exit first)
   await desktopApi.process.terminalStart('term-exit', undefined, (event) => {
     delivered.push(`${event.sessionId}:${event.type}`)
   })
   const termExitChannel = captured[5]
-  termExitChannel.onmessage?.({ sessionId: 'term-exit', windowLabel: 'main', type: 'exit', code: 0 })
+  const termExitHandler = termExitChannel.onmessage
+  termExitChannel.onmessage({ sessionId: 'term-exit', windowLabel: 'main', type: 'exit', code: 0 })
   assert.equal(delivered.at(-1), 'term-exit:exit')
-  assert.equal(termExitChannel.onmessage, null, 'terminal exit event must detach session channel')
+  assertChannelDetached(
+    termExitChannel,
+    { sessionId: 'term-exit', windowLabel: 'main', type: 'output', text: 'after-exit' },
+    delivered,
+    'terminal exit event must detach session channel',
+    termExitHandler,
+  )
 
   // Terminal: detaches on startup rejection and started:false failure
   await assert.rejects(
-    desktopApi.process.terminalStart('term-reject', undefined, () => undefined),
+    desktopApi.process.terminalStart('term-reject', undefined, (event) => {
+      delivered.push(`${event.sessionId}:${event.type}`)
+    }),
     /terminal spawn failed/,
   )
-  assert.equal(captured[6].onmessage, null, 'terminalStart rejection must detach channel')
-  const termFailResult = await desktopApi.process.terminalStart('term-fail', undefined, () => undefined)
+  assertChannelDetached(
+    captured[6],
+    { sessionId: 'term-reject', windowLabel: 'main', type: 'output', text: 'after-reject' },
+    delivered,
+    'terminalStart rejection must detach channel',
+  )
+  const termFailResult = await desktopApi.process.terminalStart('term-fail', undefined, (event) => {
+    delivered.push(`${event.sessionId}:${event.type}`)
+  })
   assert.equal(termFailResult.started, false)
-  assert.equal(captured[7].onmessage, null, 'terminalStart started:false must detach channel')
+  assertChannelDetached(
+    captured[7],
+    { sessionId: 'term-fail', windowLabel: 'main', type: 'output', text: 'after-fail' },
+    delivered,
+    'terminalStart started:false must detach channel',
+  )
+}
+
+async function testRealTauriChannelDetachmentAndCleanup(): Promise<void> {
+  const globalWindowRef = globalThis as unknown as { window?: unknown }
+  const previousWindow = globalWindowRef.window
+  const hasOwnWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window')
+
+  let nextCallbackId = 1000
+  const callbacks = new Map<number, (payload: unknown) => void>()
+  const unregisteredIds: number[] = []
+  let uncaughtErrors = 0
+
+  const dispatchRawFrame = (channelId: number, frame: unknown): void => {
+    const callback = callbacks.get(channelId)
+    assert.ok(callback, `Expected registered callback for channel ${channelId}`)
+    try {
+      callback(frame)
+    } catch {
+      uncaughtErrors += 1
+    }
+  }
+
+  globalWindowRef.window = {
+    __TAURI_INTERNALS__: {
+      transformCallback(callback: (payload: unknown) => void) {
+        const id = ++nextCallbackId
+        callbacks.set(id, callback)
+        return id
+      },
+      unregisterCallback(id: number) {
+        unregisteredIds.push(id)
+        callbacks.delete(id)
+      },
+    },
+  }
+
+  try {
+    const captured: DesktopChannel<unknown>[] = []
+    let pendingChat: Deferred<{ success: boolean; runId: string }> | undefined
+
+    configureTauriBindings({
+      channel: TauriChannel as unknown as new <T>(handler?: (message: T) => void) => DesktopChannel<T>,
+      listen: async () => () => undefined,
+      invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+        const payload = args as Record<string, unknown> | undefined
+        if (payload?.onEvent) captured.push(payload.onEvent as DesktopChannel<unknown>)
+        if (command === 'agents_chat') {
+          pendingChat = createDeferred<{ success: boolean; runId: string }>()
+          return pendingChat.promise as Promise<T>
+        }
+        if (command === 'process_debug_start') {
+          const sessionId = (payload?.request as { sessionId: string }).sessionId
+          return { ok: true, kind: 'node', sessionId } as T
+        }
+        if (command === 'process_debug_stop' || command === 'process_terminal_kill') {
+          return { success: true } as T
+        }
+        if (command === 'process_terminal_start') {
+          const sessionId = (payload?.request as { sessionId: string }).sessionId
+          return { started: true, cwd: '.', sessionId } as T
+        }
+        throw new Error(`Unexpected command in real Tauri Channel test: ${command}`)
+      },
+    })
+
+    // Sequence 1 (in-order): frame 0 -> detach -> in-flight frame 1 -> end frame 2
+    const chatDelivered: string[] = []
+    const chatPromise = desktopApi.agents.chat({
+      agentId: 'agent',
+      messages: [],
+      conversationId: undefined,
+      runId: 'real-chat',
+      onEvent: (event) => chatDelivered.push(event.runId),
+    })
+    const chatChannel = captured[0]
+    assert.ok(callbacks.has(chatChannel.id), 'Tauri Channel must register callback on creation')
+    dispatchRawFrame(chatChannel.id, { index: 0, message: { runId: 'real-chat' } })
+    assert.deepEqual(chatDelivered, ['real-chat'])
+    pendingChat!.resolve({ success: true, runId: 'real-chat' })
+    await chatPromise
+    // In-flight frame 1 arrives after detach, followed by Rust end frame 2.
+    dispatchRawFrame(chatChannel.id, { index: 1, message: { runId: 'real-chat' } })
+    dispatchRawFrame(chatChannel.id, { index: 2, end: true })
+    assert.equal(uncaughtErrors, 0, 'Detached Tauri Channel must consume in-flight frame without throwing')
+    assert.deepEqual(chatDelivered, ['real-chat'], 'Detached Tauri Channel must not invoke old business callback')
+    assert.equal(callbacks.has(chatChannel.id), false, 'Rust end frame must unregister Tauri Channel callback')
+    assert.ok(unregisteredIds.includes(chatChannel.id), 'window.__TAURI_INTERNALS__.unregisterCallback must be called')
+
+    // Sequence 2 (out-of-order drain): frame 0 -> debugStop -> frame 2 -> end frame 3 -> frame 1
+    desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.ts', grantId: 'debug-grant-real' })
+    const debugDelivered: string[] = []
+    await desktopApi.process.debugStart('real-dbg', 'C:\\workspace\\example.ts', [], (event) => {
+      debugDelivered.push(`${event.sessionId}:${event.event}`)
+    })
+    const debugChannel = captured[1]
+    dispatchRawFrame(debugChannel.id, {
+      index: 0,
+      message: { sessionId: 'real-dbg', windowLabel: 'main', event: 'resumed' },
+    })
+    assert.deepEqual(debugDelivered, ['real-dbg:resumed'])
+    await desktopApi.process.debugStop('real-dbg')
+    dispatchRawFrame(debugChannel.id, {
+      index: 2,
+      message: { sessionId: 'real-dbg', windowLabel: 'main', event: 'output' },
+    })
+    dispatchRawFrame(debugChannel.id, { index: 3, end: true })
+    assert.equal(callbacks.has(debugChannel.id), true, 'Callback stays registered until missing frame 1 arrives')
+    dispatchRawFrame(debugChannel.id, {
+      index: 1,
+      message: { sessionId: 'real-dbg', windowLabel: 'main', event: 'output' },
+    })
+    assert.equal(uncaughtErrors, 0, 'Out-of-order drain after detach must not throw')
+    assert.deepEqual(debugDelivered, ['real-dbg:resumed'])
+    assert.equal(callbacks.has(debugChannel.id), false, 'Out-of-order drain must reach end index and unregister callback')
+
+    // Sequence 3 (idempotent double detach): exit event -> terminalKill -> late frame 1 -> end frame 2
+    const terminalDelivered: string[] = []
+    await desktopApi.process.terminalStart('real-term', undefined, (event) => {
+      terminalDelivered.push(`${event.sessionId}:${event.type}`)
+    })
+    const terminalChannel = captured[2]
+    dispatchRawFrame(terminalChannel.id, {
+      index: 0,
+      message: { sessionId: 'real-term', windowLabel: 'main', type: 'exit', code: 0 },
+    })
+    await desktopApi.process.terminalKill('real-term')
+    dispatchRawFrame(terminalChannel.id, {
+      index: 1,
+      message: { sessionId: 'real-term', windowLabel: 'main', type: 'output', text: 'late' },
+    })
+    dispatchRawFrame(terminalChannel.id, { index: 2, end: true })
+    assert.equal(uncaughtErrors, 0, 'Repeated detach must remain idempotent without throwing')
+    assert.deepEqual(terminalDelivered, ['real-term:exit'])
+    assert.equal(callbacks.has(terminalChannel.id), false)
+    assert.equal(callbacks.size, 0, 'No Tauri callbacks may leak after end frames')
+  } finally {
+    if (hasOwnWindow) {
+      globalWindowRef.window = previousWindow
+    } else {
+      delete globalWindowRef.window
+    }
+  }
 }
 
 async function testCallbackErrorIsolationAndRegistrationRaces(): Promise<void> {
@@ -881,23 +1120,21 @@ async function main(): Promise<void> {
   assert.equal(channels.length, 8)
   assert.equal(new Set(channels).size, channels.length)
   assert.deepEqual(channels.map((channel) => channel.id), [1, 2, 3, 4, 5, 6, 7, 8])
-  // Bounded channels (chat / runTask) are detached after settlement, so late frames are ignored.
-  assert.equal(channels[0].onmessage, null)
-  assert.equal(channels[1].onmessage, null)
-  assert.equal(channels[6].onmessage, null)
-  assert.equal(channels[7].onmessage, null)
-  emitChannel(channels[0], { runId: 'agent-1' })
-  emitChannel(channels[6], { runId: 'collaboration-directed' })
-  emitChannel(channels[7], { runId: 'collaboration-parallel' })
+  // Bounded channels (chat / runTask) are detached to a shared noop after settlement, so late frames are ignored without throwing.
+  assertChannelDetached(channels[0], { runId: 'agent-1' }, delivered, 'channels[0] (agents.chat) must be detached')
+  assertChannelDetached(channels[1], { runId: 'agent-2' }, delivered, 'channels[1] (agents.chat) must be detached')
+  assertChannelDetached(channels[6], { runId: 'collaboration-directed' }, delivered, 'channels[6] (agents.runTask) must be detached')
+  assertChannelDetached(channels[7], { runId: 'collaboration-parallel' }, delivered, 'channels[7] (agents.runTask) must be detached')
   // Long-lived channels (terminalStart / debugStart) remain active after startup resolves.
-  channels[2].onmessage?.({ sessionId: 'terminal-2' })
-  channels[2].onmessage?.({ sessionId: 'terminal-1' })
-  channels[4].onmessage?.({ sessionId: 'debug-2' })
-  channels[4].onmessage?.({ sessionId: 'debug-1' })
+  channels[2].onmessage({ sessionId: 'terminal-2' })
+  channels[2].onmessage({ sessionId: 'terminal-1' })
+  channels[4].onmessage({ sessionId: 'debug-2' })
+  channels[4].onmessage({ sessionId: 'debug-1' })
   assert.deepEqual(delivered, ['agent-1', 'collaboration-directed', 'collaboration-parallel', 'terminal-1', 'debug-1'])
 
   await testBoundedChannelDetachment()
   await testLongLivedChannelCleanup()
+  await testRealTauriChannelDetachmentAndCleanup()
   await testCallbackErrorIsolationAndRegistrationRaces()
   await testConfirmReloadForwardsForceFlag()
 

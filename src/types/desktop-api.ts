@@ -90,7 +90,7 @@ export interface InvokeOptions {
 
 export interface DesktopChannel<T> {
   readonly id: number
-  onmessage: ((message: T) => void) | null
+  onmessage: (message: T) => void
   toJSON: () => string
 }
 

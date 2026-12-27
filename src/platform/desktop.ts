@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -222,6 +222,12 @@ function filteredChannel<T>(
   })
 }
 
+const NOOP_CHANNEL_HANDLER = (): void => {}
+
+function detachChannel<T>(channel: DesktopChannel<T>): void {
+  channel.onmessage = NOOP_CHANNEL_HANDLER
+}
+
 const activeDebugChannels = new Map<string, DesktopChannel<RoutedDebugEvent>>()
 const activeTerminalChannels = new Map<string, DesktopChannel<TerminalEvent>>()
 
@@ -231,12 +237,12 @@ function detachTrackedChannel<T>(
   expectedChannel?: DesktopChannel<T>,
 ): void {
   if (expectedChannel) {
-    expectedChannel.onmessage = null
+    detachChannel(expectedChannel)
   }
   const current = registry.get(sessionId)
   if (!current) return
   if (expectedChannel && current !== expectedChannel) return
-  current.onmessage = null
+  detachChannel(current)
   registry.delete(sessionId)
 }
 
@@ -764,7 +770,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
@@ -783,7 +789,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async cancel(runId) {

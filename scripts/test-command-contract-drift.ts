@@ -274,7 +274,7 @@ async function testRuntimeIpcPayloads(): Promise<void> {
   const invocations: Array<{ command: string; args: InvokeBody | undefined }> = []
   class MockChannel<T> implements DesktopChannel<T> {
     readonly id = 1
-    onmessage: ((message: T) => void) | null = null
+    onmessage: (message: T) => void = () => {}
     toJSON() { return 'mock-channel:1' }
   }
   configureTauriBindings({
