@@ -17,6 +17,13 @@ export type StashedAnnotationRunner = (
 interface StreamSlice {
   streamObj: InstanceType<typeof mupdf.PDFObject>
   bytes: Uint8Array
+  arrayIndex: number | null
+}
+
+interface CollectedPageStreams {
+  kind: 'none' | 'single' | 'array'
+  slices: StreamSlice[]
+  arrayEntries: InstanceType<typeof mupdf.PDFObject>[]
 }
 
 interface ByteSpan {
@@ -373,31 +380,49 @@ function rectsOverlap(a: Rect, b: Rect): boolean {
 function collectPageStreams(
   pageObj: InstanceType<typeof mupdf.PDFObject>,
   own: <V extends { destroy(): void }>(handle: V) => V,
-): StreamSlice[] {
+): CollectedPageStreams {
   const contents = own(pageObj.get('Contents'))
-  if (contents.isNull()) return []
-  const streamObjs: InstanceType<typeof mupdf.PDFObject>[] = []
-  if (contents.isStream()) {
-    streamObjs.push(contents)
-  } else if (contents.isArray()) {
-    for (let i = 0; i < contents.length; i += 1) {
-      const entry = own(contents.get(i))
-      if (entry.isStream()) streamObjs.push(entry)
-    }
+  if (contents.isNull()) {
+    return { kind: 'none', slices: [], arrayEntries: [] }
   }
-  const slices: StreamSlice[] = []
-  for (const streamObj of streamObjs) {
+
+  const readSlice = (
+    streamObj: InstanceType<typeof mupdf.PDFObject>,
+    arrayIndex: number | null,
+  ): StreamSlice => {
     const buffer = streamObj.readStream()
     try {
       const view = buffer.asUint8Array()
       const copy = new Uint8Array(view.byteLength)
       copy.set(view)
-      slices.push({ streamObj, bytes: copy })
+      return { streamObj, bytes: copy, arrayIndex }
     } finally {
       destroyObject(buffer)
     }
   }
-  return slices
+
+  if (contents.isStream()) {
+    return {
+      kind: 'single',
+      slices: [readSlice(contents, null)],
+      arrayEntries: [],
+    }
+  }
+
+  if (contents.isArray()) {
+    const arrayEntries: InstanceType<typeof mupdf.PDFObject>[] = []
+    const slices: StreamSlice[] = []
+    for (let i = 0; i < contents.length; i += 1) {
+      const entry = own(contents.get(i))
+      arrayEntries.push(entry)
+      if (entry.isStream()) {
+        slices.push(readSlice(entry, i))
+      }
+    }
+    return { kind: 'array', slices, arrayEntries }
+  }
+
+  return { kind: 'none', slices: [], arrayEntries: [] }
 }
 
 function lookupXObjectSubtype(
@@ -620,7 +645,8 @@ export function removeTargetedPageImage(
       const xobjects = resources.isDictionary()
         ? own(resources.get('XObject'))
         : mupdf.PDFObject.Null
-      const slices = collectPageStreams(pageObj, own)
+      const collected = collectPageStreams(pageObj, own)
+      const { slices } = collected
       const candidates = scanTopLevelImageCandidates(slices, xobjects, pageTransform, bounds)
       const matched = selectBestCandidate(candidates, sourceRect, bounds)
 
@@ -633,8 +659,25 @@ export function removeTargetedPageImage(
           }
           modifiedStreams.add(span.streamIndex)
         }
-        for (const streamIndex of modifiedStreams) {
-          slices[streamIndex].streamObj.writeStream(slices[streamIndex].bytes)
+        if (modifiedStreams.size > 0) {
+          if (collected.kind === 'single') {
+            const streamIndex = modifiedStreams.values().next().value!
+            const newStreamObj = own(state.document.addStream(slices[streamIndex].bytes, {}))
+            pageObj.put('Contents', newStreamObj)
+          } else if (collected.kind === 'array') {
+            const replacements = new Map<number, InstanceType<typeof mupdf.PDFObject>>()
+            for (const streamIndex of modifiedStreams) {
+              const slice = slices[streamIndex]
+              if (slice.arrayIndex !== null) {
+                replacements.set(slice.arrayIndex, own(state.document.addStream(slice.bytes, {})))
+              }
+            }
+            const newArrayObj = own(state.document.newArray())
+            for (let i = 0; i < collected.arrayEntries.length; i += 1) {
+              newArrayObj.push(replacements.get(i) ?? collected.arrayEntries[i])
+            }
+            pageObj.put('Contents', newArrayObj)
+          }
         }
         removedDirectly = true
       }

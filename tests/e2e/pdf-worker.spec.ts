@@ -2476,6 +2476,342 @@ test('deletePageImage handles nested Form XObject images safely (stashes annotat
   expect(pageErrors).toEqual([])
 })
 
+test('deletePageImage copy-on-writes shared single and array /Contents streams without corrupting sibling pages', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.addInitScript(() => {
+    let callbackId = 0
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [], activeFile: null }
+      }
+      if (command === 'files_list' || command === 'files_search' || command === 'files_get_recent') return []
+      if (['agents_list', 'agents_conversations_list', 'providers_list', 'documents_list_fonts'].includes(command)) return []
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'files_session_save') return null
+      if (command === 'documents_set_current_file') return { success: true }
+      return null
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback() {
+          callbackId += 1
+          return callbackId
+        },
+        unregisterCallback() {},
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, mupdfUrl, stepTimeoutMs }) => {
+    const withTimeout = <T,>(label: string, promise: Promise<T>, onTimeout?: () => void): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          try { onTimeout?.() } catch { /* ignore */ }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timer))
+    }
+
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+
+    const inspectSavedDoc = (savedData: ArrayBuffer) => {
+      const reopened = new mupdf.PDFDocument(savedData.slice(0))
+      try {
+        const inspectPage = (pageIndex: number) => {
+          const pdfPage = reopened.loadPage(pageIndex)
+          try {
+            const st = pdfPage.toStructuredText('preserve-images')
+            const bboxes: Array<[number, number, number, number]> = []
+            try {
+              st.walk({
+                onImageBlock(bbox, _matrix, image) {
+                  try {
+                    bboxes.push([bbox[0], bbox[1], bbox[2], bbox[3]])
+                  } finally {
+                    image.destroy()
+                  }
+                },
+              })
+            } finally {
+              st.destroy()
+            }
+            const pixmap = pdfPage.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false)
+            let nonWhitePixels = 0
+            try {
+              const pixels = pixmap.getPixels()
+              for (let i = 0; i < pixels.length; i += 3) {
+                if (pixels[i]! < 245 || pixels[i + 1]! < 245 || pixels[i + 2]! < 245) {
+                  nonWhitePixels += 1
+                }
+              }
+            } finally {
+              pixmap.destroy()
+            }
+            return { imageCount: bboxes.length, bboxes, nonWhitePixels }
+          } finally {
+            pdfPage.destroy()
+          }
+        }
+        return { page0: inspectPage(0), page1: inspectPage(1) }
+      } finally {
+        reopened.destroy()
+      }
+    }
+
+    const rectClose = (
+      a: { x: number; y: number; width: number; height: number } | undefined,
+      b: { x: number; y: number; width: number; height: number } | undefined,
+    ): boolean => (
+      !!a && !!b
+      && Math.abs(a.x - b.x) < 0.01
+      && Math.abs(a.y - b.y) < 0.01
+      && Math.abs(a.width - b.width) < 0.01
+      && Math.abs(a.height - b.height) < 0.01
+    )
+
+    // Scenario 1: Two pages sharing the exact same single indirect /Contents stream object
+    const buildSharedSingleStreamPdf = (): ArrayBuffer => {
+      const doc = new mupdf.PDFDocument()
+      try {
+        const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+        pm.clear(60)
+        const img = new mupdf.Image(pm)
+        const imgRef = doc.addImage(img)
+        img.destroy()
+        pm.destroy()
+
+        const resources = doc.newDictionary()
+        const xobjects = doc.newDictionary()
+        xobjects.put('Im1', imgRef)
+        resources.put('XObject', xobjects)
+
+        const sharedStream = doc.addStream('q 100 0 0 80 60 220 cm /Im1 Do Q\n', {})
+        const page0 = doc.addPage([0, 0, 300, 400], 0, resources, '')
+        page0.put('Contents', sharedStream)
+        doc.insertPage(-1, page0)
+
+        const page1 = doc.addPage([0, 0, 300, 400], 0, resources, '')
+        page1.put('Contents', sharedStream)
+        doc.insertPage(-1, page1)
+
+        const buf = doc.saveToBuffer('compress=yes')
+        try {
+          return new Uint8Array(buf.asUint8Array()).slice().buffer
+        } finally {
+          buf.destroy()
+        }
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // Scenario 2: Two pages sharing an indirect /Contents array with 2 stream slices
+    const buildSharedArrayStreamPdf = (): ArrayBuffer => {
+      const doc = new mupdf.PDFDocument()
+      try {
+        const pm1 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+        pm1.clear(60)
+        const img1 = new mupdf.Image(pm1)
+        const imgRef1 = doc.addImage(img1)
+        img1.destroy()
+        pm1.destroy()
+
+        const pm2 = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 4, 4], false)
+        pm2.clear(140)
+        const img2 = new mupdf.Image(pm2)
+        const imgRef2 = doc.addImage(img2)
+        img2.destroy()
+        pm2.destroy()
+
+        const resources = doc.newDictionary()
+        const xobjects = doc.newDictionary()
+        xobjects.put('Im1', imgRef1)
+        xobjects.put('Im2', imgRef2)
+        resources.put('XObject', xobjects)
+
+        const slice0 = doc.addStream('q 80 0 0 60 40 260 cm /Im1 Do Q\n', {})
+        const slice1 = doc.addStream('q 80 0 0 60 160 120 cm /Im2 Do Q\n', {})
+        const contentsArr = doc.newArray()
+        contentsArr.push(slice0)
+        contentsArr.push(slice1)
+        const sharedArrayRef = doc.addObject(contentsArr)
+
+        const page0 = doc.addPage([0, 0, 300, 400], 0, resources, '')
+        page0.put('Contents', sharedArrayRef)
+        doc.insertPage(-1, page0)
+
+        const page1 = doc.addPage([0, 0, 300, 400], 0, resources, '')
+        page1.put('Contents', sharedArrayRef)
+        doc.insertPage(-1, page1)
+
+        const buf = doc.saveToBuffer('compress=yes')
+        try {
+          return new Uint8Array(buf.asUint8Array()).slice().buffer
+        } finally {
+          buf.destroy()
+        }
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // Run Scenario 1
+    const singleClient = new MuPdfWorkerClient(`cow-single-${crypto.randomUUID()}`)
+    const disposeSingle = () => singleClient.dispose()
+    let singleResult
+    try {
+      await withTimeout('open single', singleClient.open(buildSharedSingleStreamPdf()), disposeSingle)
+      const p0Before = await withTimeout('single p0 before', singleClient.loadTextLayer(0), disposeSingle)
+      const p1Before = await withTimeout('single p1 before', singleClient.loadTextLayer(1), disposeSingle)
+
+      await withTimeout('single delete p0', singleClient.deletePageImage(0, p0Before.images[0]), disposeSingle)
+      singleClient.invalidateTextLayer(0)
+      singleClient.invalidateTextLayer(1)
+      const p0After = await withTimeout('single p0 after', singleClient.loadTextLayer(0), disposeSingle)
+      const p1After = await withTimeout('single p1 after', singleClient.loadTextLayer(1), disposeSingle)
+
+      const saved = await withTimeout('single save', singleClient.save(), disposeSingle)
+      const reopened = inspectSavedDoc(saved.data)
+
+      await withTimeout('single undo', singleClient.undo(), disposeSingle)
+      singleClient.invalidateTextLayer(0)
+      singleClient.invalidateTextLayer(1)
+      const p0Undo = await withTimeout('single p0 undo', singleClient.loadTextLayer(0), disposeSingle)
+      const p1Undo = await withTimeout('single p1 undo', singleClient.loadTextLayer(1), disposeSingle)
+
+      await withTimeout('single redo', singleClient.redo(), disposeSingle)
+      singleClient.invalidateTextLayer(0)
+      singleClient.invalidateTextLayer(1)
+      const p0Redo = await withTimeout('single p0 redo', singleClient.loadTextLayer(0), disposeSingle)
+      const p1Redo = await withTimeout('single p1 redo', singleClient.loadTextLayer(1), disposeSingle)
+
+      singleResult = {
+        p0Before: p0Before.images.length,
+        p1Before: p1Before.images.length,
+        p0After: p0After.images.length,
+        p1After: p1After.images.length,
+        p1AfterMatchesOriginal: rectClose(p1After.images[0], p1Before.images[0]),
+        reopenedP0Images: reopened.page0.imageCount,
+        reopenedP0NonWhite: reopened.page0.nonWhitePixels,
+        reopenedP1Images: reopened.page1.imageCount,
+        reopenedP1HasPixels: reopened.page1.nonWhitePixels > 5000,
+        p0Undo: p0Undo.images.length,
+        p1Undo: p1Undo.images.length,
+        p0Redo: p0Redo.images.length,
+        p1Redo: p1Redo.images.length,
+      }
+    } finally {
+      singleClient.dispose()
+    }
+
+    // Run Scenario 2
+    const arrayClient = new MuPdfWorkerClient(`cow-array-${crypto.randomUUID()}`)
+    const disposeArray = () => arrayClient.dispose()
+    let arrayResult
+    try {
+      await withTimeout('open array', arrayClient.open(buildSharedArrayStreamPdf()), disposeArray)
+      const p0Before = await withTimeout('array p0 before', arrayClient.loadTextLayer(0), disposeArray)
+      const p1Before = await withTimeout('array p1 before', arrayClient.loadTextLayer(1), disposeArray)
+
+      // Delete only the first image (from slice 0) on page 0
+      await withTimeout('array delete p0 img0', arrayClient.deletePageImage(0, p0Before.images[0]), disposeArray)
+      arrayClient.invalidateTextLayer(0)
+      arrayClient.invalidateTextLayer(1)
+      const p0After = await withTimeout('array p0 after', arrayClient.loadTextLayer(0), disposeArray)
+      const p1After = await withTimeout('array p1 after', arrayClient.loadTextLayer(1), disposeArray)
+
+      const saved = await withTimeout('array save', arrayClient.save(), disposeArray)
+      const reopened = inspectSavedDoc(saved.data)
+
+      await withTimeout('array undo', arrayClient.undo(), disposeArray)
+      arrayClient.invalidateTextLayer(0)
+      arrayClient.invalidateTextLayer(1)
+      const p0Undo = await withTimeout('array p0 undo', arrayClient.loadTextLayer(0), disposeArray)
+      const p1Undo = await withTimeout('array p1 undo', arrayClient.loadTextLayer(1), disposeArray)
+
+      await withTimeout('array redo', arrayClient.redo(), disposeArray)
+      arrayClient.invalidateTextLayer(0)
+      arrayClient.invalidateTextLayer(1)
+      const p0Redo = await withTimeout('array p0 redo', arrayClient.loadTextLayer(0), disposeArray)
+      const p1Redo = await withTimeout('array p1 redo', arrayClient.loadTextLayer(1), disposeArray)
+
+      arrayResult = {
+        p0Before: p0Before.images.length,
+        p1Before: p1Before.images.length,
+        p0After: p0After.images.length,
+        p0RemainingMatchesIm2: rectClose(p0After.images[0], p0Before.images[1]),
+        p1After: p1After.images.length,
+        p1BothMatchOriginal: rectClose(p1After.images[0], p1Before.images[0])
+          && rectClose(p1After.images[1], p1Before.images[1]),
+        reopenedP0Images: reopened.page0.imageCount,
+        reopenedP1Images: reopened.page1.imageCount,
+        reopenedP1HasMorePixelsThanP0: reopened.page1.nonWhitePixels > reopened.page0.nonWhitePixels + 2000,
+        p0Undo: p0Undo.images.length,
+        p1Undo: p1Undo.images.length,
+        p0Redo: p0Redo.images.length,
+        p1Redo: p1Redo.images.length,
+      }
+    } finally {
+      arrayClient.dispose()
+    }
+
+    return { singleResult, arrayResult }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result).toEqual({
+    singleResult: {
+      p0Before: 1,
+      p1Before: 1,
+      p0After: 0,
+      p1After: 1,
+      p1AfterMatchesOriginal: true,
+      reopenedP0Images: 0,
+      reopenedP0NonWhite: 0,
+      reopenedP1Images: 1,
+      reopenedP1HasPixels: true,
+      p0Undo: 1,
+      p1Undo: 1,
+      p0Redo: 0,
+      p1Redo: 1,
+    },
+    arrayResult: {
+      p0Before: 2,
+      p1Before: 2,
+      p0After: 1,
+      p0RemainingMatchesIm2: true,
+      p1After: 2,
+      p1BothMatchOriginal: true,
+      reopenedP0Images: 1,
+      reopenedP1Images: 2,
+      reopenedP1HasMorePixelsThanP0: true,
+      p0Undo: 2,
+      p1Undo: 2,
+      p0Redo: 1,
+      p1Redo: 2,
+    },
+  })
+  expect(pageErrors).toEqual([])
+})
+
 test('in-place save keeps live worker session, Edit Mode, selection, and immediate Undo/Redo', async ({ page }) => {
   test.setTimeout(e2eTestTimeout(90_000))
   await installPdfDesktopMock(page)
