@@ -145,19 +145,48 @@ function uniqueAliasTexts(terms: readonly ProviderSearchAliasTerm[], language?: 
   return uniqueTexts(values)
 }
 
-function replaceAliases(query: string, replacements: readonly { aliases: readonly string[]; canonical: string }[]): string {
-  const ordered = replacements
+interface CompiledAliasReplacement {
+  readonly alias: string
+  readonly canonical: string
+  readonly pattern: RegExp | null
+}
+
+function compileAliasReplacements(
+  replacements: readonly { aliases: readonly string[]; canonical: string }[],
+): readonly CompiledAliasReplacement[] {
+  return replacements
     .flatMap(({ aliases, canonical }) => aliases.map((alias) => ({ alias: normalizeProviderSearchText(alias), canonical })))
     .filter(({ alias }) => alias.length > 0)
     .sort((left, right) => right.alias.length - left.alias.length)
+    .map(({ alias, canonical }) => {
+      // Latin aliases must match complete normalized tokens. Without the
+      // boundary check, the context word "models" corrupts "modelscope" and
+      // short aliases can match inside unrelated brand names.
+      if (/^[a-z\d ]+$/i.test(alias)) {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return {
+          alias,
+          canonical,
+          pattern: new RegExp(`(^|\\s)${escaped}(?=\\s|$)`, 'g'),
+        }
+      }
+      return {
+        alias,
+        canonical,
+        pattern: null,
+      }
+    })
+}
+
+const COMPILED_QUERY_REPLACEMENTS = compileAliasReplacements(getProviderSearchQueryReplacements())
+const COMPILED_CONTEXT_REPLACEMENTS = compileAliasReplacements(getProviderSearchContextReplacements())
+
+function replaceAliases(query: string, replacements: readonly CompiledAliasReplacement[]): string {
   let result = query
-  for (const { alias, canonical } of ordered) {
-    // Latin aliases must match complete normalized tokens. Without the
-    // boundary check, the context word "models" corrupts "modelscope" and
-    // short aliases can match inside unrelated brand names.
-    if (/^[a-z\d ]+$/i.test(alias)) {
-      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      result = result.replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$)`, 'g'), `$1${canonical}`)
+  for (const { alias, canonical, pattern } of replacements) {
+    if (!result.includes(alias)) continue
+    if (pattern) {
+      result = result.replace(pattern, `$1${canonical}`)
     } else {
       result = result.split(alias).join(canonical)
     }
@@ -170,8 +199,8 @@ function canonicalizeQuery(value: string): string {
   if (!query) return ''
   const originalQuery = query
 
-  query = replaceAliases(query, getProviderSearchQueryReplacements())
-  query = replaceAliases(query, getProviderSearchContextReplacements())
+  query = replaceAliases(query, COMPILED_QUERY_REPLACEMENTS)
+  query = replaceAliases(query, COMPILED_CONTEXT_REPLACEMENTS)
   return query.replace(/\s+/g, ' ').trim() || originalQuery
 }
 
@@ -250,47 +279,99 @@ function localizedScore(
   return all
 }
 
-function providerModelScore(
-  entry: ProviderSearchIndexEntry,
-  queries: readonly IndexedText[],
-): { score: number; models: readonly ProviderModel[] } {
-  const matches = entry.models
-    .map(({ model, text }) => ({
-      model,
-      score: Math.max(...queries.map((query) => scoreText(text, query, MODEL_WEIGHTS))),
-    }))
-    .filter(({ score }) => score > 0)
-    .sort((left, right) => right.score - left.score || left.model.id.localeCompare(right.model.id))
-  return {
-    score: matches[0]?.score ?? 0,
-    models: matches.map(({ model }) => model),
-  }
+interface ScoredModelMatch {
+  readonly model: ProviderModel
+  readonly position: number
+  readonly fullScore: number
+  readonly matchingParts: number
+  readonly score: number
 }
 
-function rankedMatchedModels(
+interface ProviderModelEvaluation {
+  readonly bestFullScore: number
+  readonly bestPartScores: readonly number[]
+  readonly matches: readonly ScoredModelMatch[]
+  readonly hasFullMatch: boolean
+  readonly maxMatchingParts: number
+}
+
+function bestModelTextScore(text: IndexedText, queries: readonly IndexedText[]): number {
+  let best = 0
+  for (const query of queries) {
+    const score = scoreText(text, query, MODEL_WEIGHTS)
+    if (score > best) {
+      best = score
+      if (best === MODEL_WEIGHTS.exact) break
+    }
+  }
+  return best
+}
+
+function evaluateProviderModels(
   entry: ProviderSearchIndexEntry,
-  fullQueries: readonly IndexedText[],
+  full: QueryPart,
   queryParts: readonly QueryPart[],
-): readonly ProviderModel[] {
-  const matches = entry.models
-    .map(({ model, text }, position) => {
-      const fullScore = Math.max(...fullQueries.map((query) => scoreText(text, query, MODEL_WEIGHTS)))
-      const partScores = queryParts.map((part) => Math.max(...part.variants.map((query) => scoreText(text, query, MODEL_WEIGHTS))))
-      return {
+): ProviderModelEvaluation {
+  const partCount = queryParts.length
+  const singlePartMatchesFull = partCount === 1 && queryParts[0].primary.normalized === full.primary.normalized
+  const bestPartScores = new Array<number>(partCount).fill(0)
+  const matches: ScoredModelMatch[] = []
+  let bestFullScore = 0
+  let hasFullMatch = false
+  let maxMatchingParts = 0
+
+  for (let position = 0; position < entry.models.length; position += 1) {
+    const { model, text } = entry.models[position]
+    const fullScore = bestModelTextScore(text, full.variants)
+    if (fullScore > bestFullScore) bestFullScore = fullScore
+
+    let matchingParts = 0
+    let partScoreSum = 0
+
+    if (singlePartMatchesFull) {
+      if (fullScore > 0) {
+        if (fullScore > bestPartScores[0]) bestPartScores[0] = fullScore
+        matchingParts = 1
+        partScoreSum = fullScore
+      }
+    } else {
+      for (let partIndex = 0; partIndex < partCount; partIndex += 1) {
+        const partScore = bestModelTextScore(text, queryParts[partIndex].variants)
+        if (partScore > 0) {
+          if (partScore > bestPartScores[partIndex]) bestPartScores[partIndex] = partScore
+          matchingParts += 1
+          partScoreSum += partScore
+        }
+      }
+    }
+
+    if (fullScore > 0 || matchingParts > 0) {
+      if (fullScore > 0) hasFullMatch = true
+      if (matchingParts > maxMatchingParts) maxMatchingParts = matchingParts
+      matches.push({
         model,
         position,
         fullScore,
-        matchingParts: partScores.filter((score) => score > 0).length,
-        score: fullScore * 4 + partScores.reduce((sum, partScore) => sum + partScore, 0),
-      }
-    })
-    .filter(({ fullScore, matchingParts }) => fullScore > 0 || matchingParts > 0)
+        matchingParts,
+        score: fullScore * 4 + partScoreSum,
+      })
+    }
+  }
 
-  const fullMatches = matches.filter(({ fullScore }) => fullScore > 0)
-  const maxMatchingParts = matches.reduce((maximum, match) => Math.max(maximum, match.matchingParts), 0)
-  const relevantMatches = fullMatches.length > 0
-    ? fullMatches
-    : matches.filter(({ matchingParts }) => matchingParts === maxMatchingParts)
+  return {
+    bestFullScore,
+    bestPartScores,
+    matches,
+    hasFullMatch,
+    maxMatchingParts,
+  }
+}
+
+function rankScoredModels(evaluation: ProviderModelEvaluation): readonly ProviderModel[] {
+  if (evaluation.matches.length === 0) return []
+  const relevantMatches = evaluation.hasFullMatch
+    ? evaluation.matches.filter(({ fullScore }) => fullScore > 0)
+    : evaluation.matches.filter(({ matchingParts }) => matchingParts === evaluation.maxMatchingParts)
 
   return relevantMatches
     .sort((left, right) => right.score - left.score || left.position - right.position)
@@ -336,7 +417,6 @@ export interface ProviderSearchOptions {
 }
 
 const NO_FIELD_SCORE: { score: number; field: IndexedText | null } = { score: 0, field: null }
-const NO_MODEL_SCORE: { score: number; models: readonly ProviderModel[] } = { score: 0, models: [] }
 
 export function searchProviderIndex(
   index: ProviderSearchIndex,
@@ -363,25 +443,25 @@ export function searchProviderIndex(
     const familyFull = includeModelMatches
       ? localizedScore(entry.familyText, entry.localizedFamilyText, full.variants, FAMILY_WEIGHTS)
       : NO_FIELD_SCORE
-    const modelFull = includeModelMatches
-      ? providerModelScore(entry, full.variants)
-      : NO_MODEL_SCORE
+    const modelEvaluation = includeModelMatches && entry.models.length > 0
+      ? evaluateProviderModels(entry, full, parts)
+      : null
+    const modelFullScore = modelEvaluation ? modelEvaluation.bestFullScore : 0
     let tokenScore = 0
     let bestKind: ProviderSearchMatchKind | null = null
     let bestKindScore = 0
     let allPartsMatch = true
     let providerMatchedParts = 0
 
-    for (const part of parts) {
+    for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+      const part = parts[partIndex]
       const direct = bestTextScore(entry.providerText, part.variants, TEXT_WEIGHTS, { allowCompactSubstring: true })
       const alias = localizedScore(entry.aliasText, entry.localizedAliasText, part.variants, ALIAS_WEIGHTS)
       const family = includeModelMatches
         ? localizedScore(entry.familyText, entry.localizedFamilyText, part.variants, FAMILY_WEIGHTS)
         : NO_FIELD_SCORE
-      const model = includeModelMatches
-        ? providerModelScore(entry, part.variants)
-        : NO_MODEL_SCORE
-      const partScore = Math.max(direct.score, alias.score, family.score, model.score)
+      const modelPartScore = modelEvaluation ? modelEvaluation.bestPartScores[partIndex] : 0
+      const partScore = Math.max(direct.score, alias.score, family.score, modelPartScore)
       if (!partScore) {
         allPartsMatch = false
         break
@@ -400,19 +480,19 @@ export function searchProviderIndex(
         bestKind = 'alias'
         bestKindScore = family.score
       }
-      if (model.score > bestKindScore) {
+      if (modelPartScore > bestKindScore) {
         bestKind = 'model'
-        bestKindScore = model.score
+        bestKindScore = modelPartScore
       }
     }
     if (!allPartsMatch) continue
 
-    const strongestFull = Math.max(directFull.score, aliasFull.score, familyFull.score, modelFull.score)
+    const strongestFull = Math.max(directFull.score, aliasFull.score, familyFull.score, modelFullScore)
     if (!strongestFull && !tokenScore) continue
-    if (directFull.score >= aliasFull.score && directFull.score >= familyFull.score && directFull.score >= modelFull.score && directFull.score > 0) bestKind = 'provider'
-    else if (aliasFull.score >= familyFull.score && aliasFull.score >= modelFull.score && aliasFull.score > 0) bestKind = 'alias'
-    else if (familyFull.score >= modelFull.score && familyFull.score > 0) bestKind = 'alias'
-    else if (modelFull.score > 0) bestKind = 'model'
+    if (directFull.score >= aliasFull.score && directFull.score >= familyFull.score && directFull.score >= modelFullScore && directFull.score > 0) bestKind = 'provider'
+    else if (aliasFull.score >= familyFull.score && aliasFull.score >= modelFullScore && aliasFull.score > 0) bestKind = 'alias'
+    else if (familyFull.score >= modelFullScore && familyFull.score > 0) bestKind = 'alias'
+    else if (modelFullScore > 0) bestKind = 'model'
 
     const hasDirectProviderMatch = directFull.score > 0 || aliasFull.score > 0 || providerMatchedParts > 0
     const providerCoverageBonus = providerMatchedParts === parts.length
@@ -426,7 +506,7 @@ export function searchProviderIndex(
         + providerCoverageBonus
         + (hasDirectProviderMatch ? entry.relevanceBoost : 0),
       matchKind: bestKind,
-      matchedModels: rankedMatchedModels(entry, full.variants, parts),
+      matchedModels: modelEvaluation ? rankScoredModels(modelEvaluation) : [],
       position: entry.position,
     })
   }
