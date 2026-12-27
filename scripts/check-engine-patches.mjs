@@ -15,7 +15,11 @@ function check(condition, message) {
 }
 
 function readText(target) {
-  return readFileSync(target, 'utf8')
+  // Normalize CRLF to LF: on Windows, git checkout with core.autocrlf=true
+  // checks out patches/*.patch with CRLF, and patch-package splices inserted
+  // lines verbatim into node_modules, causing multiline LF marker checks to
+  // fail even when all patches applied cleanly.
+  return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
 }
 function installedVersion(packageDir) {
   const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
