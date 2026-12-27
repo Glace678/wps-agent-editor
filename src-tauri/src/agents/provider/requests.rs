@@ -616,7 +616,10 @@ pub(super) fn anthropic_request_body_with_flags(
         system_blocks.push(block);
     }
     let mut conversation: Vec<Value> = Vec::new();
-    for message in messages.iter().filter(|message| message.role != "system") {
+    for message in messages
+        .iter()
+        .filter(|message| message.role != "system" && !message.content.trim().is_empty())
+    {
         let role = if message.role == "assistant" {
             "assistant"
         } else {

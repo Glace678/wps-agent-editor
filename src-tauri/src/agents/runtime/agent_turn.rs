@@ -421,19 +421,32 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         }
     }
 
-    // Drop any earlier opening non-system message that was trimmed completely
-    // empty, then re-enforce the no-leading-assistant invariant.
-    let protected_start = messages.len().saturating_sub(2);
+    // Drop any non-system message that was trimmed to empty/whitespace, while
+    // keeping a non-empty fallback for the last remaining user turn so the
+    // conversation never becomes empty (e.g. if system prompts alone exceed
+    // max_chars). Then re-enforce the no-leading-assistant invariant.
+    let mut remaining_users = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .count();
     let mut idx = 0usize;
-    while idx < protected_start.min(messages.len().saturating_sub(2)) {
-        if messages[idx].role != "system"
-            && messages[idx].content.is_empty()
-            && messages[idx].reasoning_content.is_none()
-        {
-            messages.remove(idx);
-        } else {
+    while idx < messages.len() {
+        let is_empty_non_system = messages[idx].role != "system"
+            && messages[idx].content.trim().is_empty()
+            && messages[idx].reasoning_content.is_none();
+        if !is_empty_non_system {
             idx += 1;
+            continue;
         }
+        if messages[idx].role == "user" && remaining_users <= 1 {
+            messages[idx].content = "[truncated]".to_owned();
+            idx += 1;
+            continue;
+        }
+        if messages[idx].role == "user" {
+            remaining_users = remaining_users.saturating_sub(1);
+        }
+        messages.remove(idx);
     }
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
@@ -741,5 +754,75 @@ mod tests {
         assert_eq!(messages[3].content, latest_assistant);
         assert_eq!(messages[4].role, "user");
         assert_eq!(messages[4].content, latest_user);
+    }
+
+    #[test]
+    fn provider_request_budget_prunes_empty_protected_assistant_at_555k_chars() {
+        // Reproduce a 555,000-character over-budget multi-round payload where
+        // trimming the protected assistant turn (25,000 chars < 30,712 excess)
+        // reduces its content to empty and reasoning_content to None.
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(130_000)),
+            ProviderMessage::new("user", "U".repeat(200_000)),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "A".repeat(20_000),
+                reasoning_content: Some("R".repeat(5_000)),
+            },
+            ProviderMessage::new("user", "T".repeat(200_000)),
+        ];
+        let before_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert_eq!(before_chars, 555_000);
+        assert!(before_chars > MAX_REQUEST_CHARS);
+
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            after_chars <= MAX_REQUEST_CHARS,
+            "total chars {after_chars} exceeded MAX_REQUEST_CHARS ({MAX_REQUEST_CHARS})"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.role != "system" && message.content.trim().is_empty()),
+            "budget trimming must never leave an empty non-system message"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == "assistant"),
+            "protected assistant trimmed to empty should be pruned"
+        );
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+    }
+
+    #[test]
+    fn provider_request_budget_keeps_non_empty_user_fallback_when_system_exceeds_budget() {
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(300)),
+            ProviderMessage::new("user", "opening request"),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "assistant tool call".to_owned(),
+                reasoning_content: Some("thinking".to_owned()),
+            },
+            ProviderMessage::new("user", "latest tool result"),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        let non_system: Vec<&ProviderMessage> = messages
+            .iter()
+            .filter(|message| message.role != "system")
+            .collect();
+        assert_eq!(non_system.len(), 1);
+        assert_eq!(non_system[0].role, "user");
+        assert!(
+            !non_system[0].content.trim().is_empty(),
+            "last remaining user turn must keep a non-empty fallback"
+        );
     }
 }

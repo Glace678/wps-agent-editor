@@ -2299,17 +2299,12 @@ fn anthropic_breakpoints_skip_empty_and_whitespace_text_blocks() {
     ];
     let body = anthropic_request_body("claude-sonnet-4-6", &None, &messages);
     let conversation = body["messages"].as_array().unwrap();
-    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation.len(), 1);
 
     let user_blocks = conversation[0]["content"].as_array().unwrap();
-    assert_eq!(user_blocks.len(), 3);
+    assert_eq!(user_blocks.len(), 1);
+    assert_eq!(user_blocks[0]["text"], "real prompt");
     assert_eq!(user_blocks[0]["cache_control"]["type"], "ephemeral");
-    assert!(user_blocks[1].get("cache_control").is_none());
-    assert!(user_blocks[2].get("cache_control").is_none());
-
-    let assistant_blocks = conversation[1]["content"].as_array().unwrap();
-    assert_eq!(assistant_blocks.len(), 1);
-    assert!(assistant_blocks[0].get("cache_control").is_none());
 
     let mut raw = vec![
         json!({
@@ -2332,6 +2327,48 @@ fn anthropic_breakpoints_skip_empty_and_whitespace_text_blocks() {
     assert!(raw[0]["content"][1].get("cache_control").is_none());
     assert!(raw[1]["content"][0].get("cache_control").is_none());
     assert!(raw[1]["content"][1].get("cache_control").is_none());
+}
+
+#[test]
+fn anthropic_request_body_omits_empty_non_system_text_blocks_and_merges_adjacent_roles() {
+    let messages = vec![
+        ProviderMessage::new("system", "system rules"),
+        ProviderMessage::new("user", "opening user request"),
+        ProviderMessage::new("assistant", ""),
+        ProviderMessage::new("user", "latest tool result"),
+        ProviderMessage::new("assistant", "   \n\t "),
+        ProviderMessage::new("assistant", "non-empty assistant reply"),
+        ProviderMessage::new("user", ""),
+    ];
+    let body = anthropic_request_body("claude-sonnet-4-6", &None, &messages);
+    let conversation = body["messages"].as_array().unwrap();
+
+    // Adjacent non-empty user messages (separated only by an empty assistant
+    // message) merge into one user message, followed by the non-empty assistant.
+    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation[0]["role"], "user");
+    let user_blocks = conversation[0]["content"].as_array().unwrap();
+    assert_eq!(user_blocks.len(), 2);
+    assert_eq!(user_blocks[0]["text"], "opening user request");
+    assert_eq!(user_blocks[1]["text"], "latest tool result");
+    assert_eq!(user_blocks[1]["cache_control"]["type"], "ephemeral");
+
+    assert_eq!(conversation[1]["role"], "assistant");
+    let assistant_blocks = conversation[1]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks.len(), 1);
+    assert_eq!(assistant_blocks[0]["text"], "non-empty assistant reply");
+    assert_eq!(assistant_blocks[0]["cache_control"]["type"], "ephemeral");
+
+    // Zero empty or whitespace-only text blocks may appear anywhere in messages.
+    for msg in conversation {
+        for block in msg["content"].as_array().unwrap() {
+            assert_eq!(block["type"], "text");
+            assert!(
+                !block["text"].as_str().unwrap_or_default().trim().is_empty(),
+                "Anthropic request must never contain an empty text block: {block}"
+            );
+        }
+    }
 }
 
 #[test]
