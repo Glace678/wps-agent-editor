@@ -50,12 +50,70 @@ function main(): void {
     assert.equal(parsedRenderer.message, `renderer ${rendererCode}`)
   }
 
-  // 4. Unknown error codes, prototype keys, empty JSON objects, and non-JSON brace messages
-  // must fall back to 'invoke-failed' and preserve the original error.message without throwing.
+  // 4. Structured JSON payloads with unknown codes or prototype keys wrapped in Error
+  // must map code to 'invoke-failed' while preserving structured metadata.
+  const structuredUnknownCases = [
+    {
+      raw: JSON.stringify({
+        code: 'unknown-future-code',
+        message: 'future backend failure',
+        messageKey: 'errors.future-code',
+        retryable: true,
+        details: { step: 'sync' },
+        command: 'backend_cmd',
+      }),
+      expectedMessage: 'future backend failure',
+      expectedMessageKey: 'errors.future-code',
+      expectedRetryable: true,
+      expectedDetails: { step: 'sync' },
+      expectedCommand: 'backend_cmd',
+    },
+    {
+      raw: JSON.stringify({
+        code: 'toString',
+        message: 'proto toString',
+        messageKey: 'errors.provider-timeout',
+        retryable: false,
+      }),
+      expectedMessage: 'proto toString',
+      expectedMessageKey: 'errors.provider-timeout',
+      expectedRetryable: false,
+      expectedDetails: undefined,
+      expectedCommand: undefined,
+    },
+    {
+      raw: JSON.stringify({
+        code: 'constructor',
+        message: 'proto constructor',
+        retryable: true,
+      }),
+      expectedMessage: 'proto constructor',
+      expectedMessageKey: undefined,
+      expectedRetryable: true,
+      expectedDetails: undefined,
+      expectedCommand: undefined,
+    },
+  ]
+  for (const testCase of structuredUnknownCases) {
+    const err = new Error(testCase.raw)
+    const result = AppError.from(err, 'test_cmd')
+    assert.equal(result.code, 'invoke-failed', `expected invoke-failed for ${testCase.raw}`)
+    assert.equal(result.message, testCase.expectedMessage)
+    assert.equal(result.messageKey, testCase.expectedMessageKey)
+    assert.equal(result.retryable, testCase.expectedRetryable)
+    assert.deepEqual(result.details, testCase.expectedDetails)
+    assert.equal(result.command, 'test_cmd')
+    assert.equal(result.cause, err)
+
+    // Without an explicit command argument, embedded command is preserved.
+    const resultWithoutArg = AppError.from(err)
+    assert.equal(resultWithoutArg.code, 'invoke-failed')
+    assert.equal(resultWithoutArg.command, testCase.expectedCommand)
+  }
+
+  // Empty JSON objects, invalid JSON, and plain strings wrapped in Error must
+  // fall back to 'invoke-failed' and preserve the original error.message.
   const fallbackCases = [
-    '{"code":"unknown-future-code","message":"x"}',
-    '{"code":"toString","message":"x"}',
-    '{"code":"constructor","message":"x"}',
     '{}',
     '{not-json}',
     'plain local failure',

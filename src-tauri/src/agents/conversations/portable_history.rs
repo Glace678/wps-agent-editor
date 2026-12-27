@@ -320,16 +320,38 @@ pub(super) fn parse_codex_rollout_with_limits(
     Ok(ConversationRecord { summary, messages })
 }
 
+fn starts_with_omitted_image_placeholder(suffix: &str) -> bool {
+    let Some(rest) = suffix.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    if rest.starts_with('0') {
+        return false;
+    }
+    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return false;
+    }
+    let Ok(count) = rest[..digit_len].parse::<usize>() else {
+        return false;
+    };
+    let expected_prefix = if count == 1 {
+        " image attachment "
+    } else {
+        " image attachments "
+    };
+    rest[digit_len..].starts_with(expected_prefix)
+}
+
 fn portable_content_matches(left: &str, right: &str) -> bool {
     let left = left.trim();
     let right = right.trim();
     left == right
         || left
             .strip_prefix(right)
-            .is_some_and(|suffix| suffix.trim_start().starts_with("[1 image attachment"))
+            .is_some_and(starts_with_omitted_image_placeholder)
         || right
             .strip_prefix(left)
-            .is_some_and(|suffix| suffix.trim_start().starts_with("[1 image attachment"))
+            .is_some_and(starts_with_omitted_image_placeholder)
 }
 
 fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
@@ -584,19 +606,27 @@ mod tests {
         .to_string()
     }
 
-    fn response_image_msg_line(role: &str, text: &str) -> String {
+    fn response_images_msg_line(role: &str, text: &str, image_count: usize) -> String {
+        let mut content = vec![serde_json::json!({ "type": "input_text", "text": text })];
+        for index in 0..image_count {
+            content.push(serde_json::json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,img{index}")
+            }));
+        }
         serde_json::json!({
             "type": "response_item",
             "payload": {
                 "type": "message",
                 "role": role,
-                "content": [
-                    { "type": "input_text", "text": text },
-                    { "type": "input_image", "image_url": "data:image/png;base64,abc" }
-                ]
+                "content": content
             }
         })
         .to_string()
+    }
+
+    fn response_image_msg_line(role: &str, text: &str) -> String {
+        response_images_msg_line(role, text, 1)
     }
 
     fn event_msg_line(event_type: &str, message: &str) -> String {
@@ -871,6 +901,89 @@ mod tests {
                 (ChatRole::Assistant, "Already padded reply"),
                 (ChatRole::User, "Unpadded message"),
                 (ChatRole::Assistant, "Final answer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn portable_content_matches_handles_singular_and_plural_image_placeholders() {
+        let base = "Inspect chart";
+        let one = "Inspect chart\n\n[1 image attachment from the original Codex conversation]";
+        let two = "Inspect chart\n\n[2 image attachments from the original Codex conversation]";
+        let twelve = "Inspect chart\n\n[12 image attachments from the original Codex conversation]";
+
+        assert!(portable_content_matches(base, one));
+        assert!(portable_content_matches(one, base));
+        assert!(portable_content_matches(base, two));
+        assert!(portable_content_matches(two, base));
+        assert!(portable_content_matches(base, twelve));
+        assert!(portable_content_matches(twelve, base));
+
+        // Reject zero, leading zeros, non-numeric counts, singular/plural mismatch, and unrelated suffixes.
+        for non_matching in [
+            "Inspect chart\n\n[0 image attachments from the original Codex conversation]",
+            "Inspect chart\n\n[0 image attachment from the original Codex conversation]",
+            "Inspect chart\n\n[01 image attachment from the original Codex conversation]",
+            "Inspect chart\n\n[abc image attachment from the original Codex conversation]",
+            "Inspect chart\n\n[-1 image attachment from the original Codex conversation]",
+            "Inspect chart\n\n[1 image attachments from the original Codex conversation]",
+            "Inspect chart\n\n[2 image attachment from the original Codex conversation]",
+            "Inspect chart\n\n[2 images attached]",
+            "Inspect chart with extra text",
+        ] {
+            assert!(
+                !portable_content_matches(base, non_matching),
+                "expected mismatch for {non_matching}"
+            );
+            assert!(
+                !portable_content_matches(non_matching, base),
+                "expected mismatch for {non_matching}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_handles_multiple_image_attachments_in_codex_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let lines = vec![
+            event_msg_line("user_message", "One image"),
+            response_images_msg_line("user", "One image", 1),
+            response_msg_line("assistant", "Reply 1"),
+            event_msg_line("user_message", "Two images"),
+            response_images_msg_line("user", "Two images", 2),
+            response_msg_line("assistant", "Reply 2"),
+            response_images_msg_line("user", "Three images", 3),
+            event_msg_line("user_message", "Three images"),
+            response_msg_line("assistant", "Reply 3"),
+        ];
+        let path = write_rollout(temp.path(), &lines);
+        let actual = parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+        let expected = baseline_parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+        assert_record_parity(&actual, &expected);
+
+        let contents: Vec<(ChatRole, &str)> = actual
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                (
+                    ChatRole::User,
+                    "One image\n\n[1 image attachment from the original Codex conversation]"
+                ),
+                (ChatRole::Assistant, "Reply 1"),
+                (
+                    ChatRole::User,
+                    "Two images\n\n[2 image attachments from the original Codex conversation]"
+                ),
+                (ChatRole::Assistant, "Reply 2"),
+                (
+                    ChatRole::User,
+                    "Three images\n\n[3 image attachments from the original Codex conversation]"
+                ),
+                (ChatRole::Assistant, "Reply 3"),
             ]
         );
     }
