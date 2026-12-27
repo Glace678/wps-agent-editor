@@ -167,7 +167,191 @@ function testCollaborationEventDedupWithout2sWindow(): void {
   assert.equal(useAgentStore.getState().collaborationEvents.length, 2)
 }
 
+function testCollaborationEventStaleRunGating(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+
+  // Start Run A, then transition to Run B (which closes Run A)
+  store.setActiveRunId('run-A')
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'run-start',
+    windowLabel: 'main',
+    timestamp: 100,
+    content: 'Task A',
+  })
+  assert.equal(useAgentStore.getState().collaborationEvents.length, 1)
+
+  store.clearCollaborationEvents()
+  store.setActiveRunId('run-B')
+  store.addCollaborationEventBatch([
+    {
+      runId: 'run-B',
+      type: 'run-start',
+      windowLabel: 'main',
+      timestamp: 200,
+      content: 'Task B',
+    },
+    {
+      runId: 'run-B',
+      type: 'agent-stream',
+      windowLabel: 'main',
+      operationId: 'stream:gpt:tokB:0',
+      agentId: 'gpt',
+      agentName: 'GPT',
+      timestamp: 201,
+      content: 'Run B streaming',
+    },
+  ])
+
+  let notifications = 0
+  const unsub = useAgentStore.subscribe(() => {
+    notifications += 1
+  })
+
+  // Late run-cancelled and error from Run A must be dropped with 0 notifications
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'run-cancelled',
+    windowLabel: 'main',
+    timestamp: 202,
+  })
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'error',
+    windowLabel: 'main',
+    timestamp: 203,
+    error: 'stale run A error',
+  })
+  store.addCollaborationEventBatch([
+    {
+      runId: 'run-A',
+      type: 'run-cancelled',
+      windowLabel: 'main',
+      timestamp: 204,
+    },
+    {
+      runId: 'run-unknown',
+      type: 'error',
+      windowLabel: 'main',
+      timestamp: 205,
+      error: 'wrong active run',
+    },
+  ])
+  assert.equal(notifications, 0, 'all-stale collaboration events must return original state without notifying')
+
+  // Mixed batch keeps only Run B events and drops Run A events
+  store.addCollaborationEventBatch([
+    {
+      runId: 'run-A',
+      type: 'run-cancelled',
+      windowLabel: 'main',
+      timestamp: 206,
+    },
+    {
+      runId: 'run-B',
+      type: 'agent-stream',
+      windowLabel: 'main',
+      operationId: 'stream:gpt:tokB:0',
+      agentId: 'gpt',
+      agentName: 'GPT',
+      timestamp: 207,
+      content: ' continues',
+    },
+  ])
+  unsub()
+
+  assert.equal(notifications, 1, 'mixed batch with active Run B event must emit 1 notification')
+  const events = useAgentStore.getState().collaborationEvents
+  assert.equal(events.some((e) => e.runId === 'run-A'), false, 'no Run A event may leak into Run B')
+  assert.equal(events.some((e) => e.type === 'run-cancelled'), false, 'stale run-cancelled must not leak into Run B')
+  assert.equal(events.find((e) => e.operationId === 'stream:gpt:tokB:0')?.content, 'Run B streaming continues')
+
+  // After Run B closes (setActiveRunId(null)), late Run B events are also rejected
+  store.setActiveRunId(null)
+  store.addCollaborationEvent({
+    runId: 'run-B',
+    type: 'error',
+    windowLabel: 'main',
+    timestamp: 210,
+    error: 'late after close',
+  })
+  assert.equal(
+    useAgentStore.getState().collaborationEvents.some((e) => e.error === 'late after close'),
+    false,
+    'events for a closed run must be rejected even when activeRunId is null',
+  )
+}
+
+function testCompleteAssistantStreamImmediateSealing(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+
+  // 1. Single-agent run: late frames during async persistConversation (while activeRunId is still set)
+  // must NOT spawn a duplicate assistant bubble.
+  store.setActiveRunId('run-single-seal')
+  store.appendAssistantStream('assistant', 'inv:assistant:tok1', 'run-single-seal', 'Hello')
+  store.completeAssistantStream('assistant', 'run-single-seal', {
+    role: 'assistant',
+    content: 'Hello world',
+  })
+  // Simulate trailing agent-stream frames arriving before finally calls setActiveRunId(null)
+  store.appendAssistantStream('assistant', 'inv:assistant:tok1', 'run-single-seal', ' trailing')
+  store.appendAssistantStreamBatch([
+    { agentId: 'assistant', streamKey: 'inv:assistant:tok1', runId: 'run-single-seal', content: ' trailing batch' },
+  ])
+  const singleMsgs = useAgentStore.getState().messages.assistant || []
+  assert.equal(singleMsgs.length, 1, 'late stream deltas after completeAssistantStream must not create a second bubble')
+  assert.equal(singleMsgs[0].content, 'Hello world')
+  assert.equal(singleMsgs[0].streamingRunId, undefined)
+
+  // 2. Single-agent run where streamKey equals runId (exact match path) also seals immediately
+  resetStore()
+  store.setActiveRunId('run-exact-seal')
+  store.appendAssistantStream('assistant', 'run-exact-seal', 'run-exact-seal', 'Hi')
+  store.completeAssistantStream('assistant', 'run-exact-seal', {
+    role: 'assistant',
+    content: 'Hi there',
+  })
+  store.appendAssistantStream('assistant', 'run-exact-seal', 'run-exact-seal', ' extra')
+  const exactMsgs = useAgentStore.getState().messages.assistant || []
+  assert.equal(exactMsgs.length, 1, 'exact-key single-agent completion must seal runId immediately')
+  assert.equal(exactMsgs[0].content, 'Hi there')
+
+  // 3. Multi-agent collaboration: completing peer A's invocation seals only inv:peer-a:tok1,
+  // while sibling peer B under the same runId keeps streaming unimpeded.
+  resetStore()
+  store.setActiveRunId('run-collab-seal')
+  store.appendAssistantStream('peer-a', 'inv:peer-a:tok1', 'run-collab-seal', 'A-1')
+  store.appendAssistantStream('peer-b', 'inv:peer-b:tok2', 'run-collab-seal', 'B-1')
+  store.completeAssistantStream('peer-a', 'inv:peer-a:tok1', {
+    role: 'assistant',
+    content: 'A-final',
+  })
+  // Late frame for completed peer-a invocation must be dropped
+  store.appendAssistantStream('peer-a', 'inv:peer-a:tok1', 'run-collab-seal', ' A-late')
+  store.appendAssistantStreamBatch([
+    { agentId: 'peer-a', streamKey: 'inv:peer-a:tok1', runId: 'run-collab-seal', content: ' A-late-batch' },
+    { agentId: 'peer-b', streamKey: 'inv:peer-b:tok2', runId: 'run-collab-seal', content: ' B-2' },
+  ])
+  const peerAMsgs = useAgentStore.getState().messages['peer-a'] || []
+  const peerBMsgs = useAgentStore.getState().messages['peer-b'] || []
+  assert.equal(peerAMsgs.length, 1, 'completed peer invocation must not spawn a duplicate bubble on late delta')
+  assert.equal(peerAMsgs[0].content, 'A-final')
+  assert.equal(peerBMsgs.length, 1, 'sibling peer must continue streaming in the same bubble')
+  assert.equal(peerBMsgs[0].content, 'B-1 B-2')
+  assert.equal(peerBMsgs[0].streamingRunId, 'inv:peer-b:tok2')
+
+  // Settling the collaboration run closes run-collab-seal for all peers
+  store.settleStreamingMessages('run-collab-seal', 'cancelled')
+  store.appendAssistantStream('peer-b', 'inv:peer-b:tok2', 'run-collab-seal', ' B-after-settle')
+  assert.equal(useAgentStore.getState().messages['peer-b'].length, 1)
+  assert.equal(useAgentStore.getState().messages['peer-b'][0].content, 'B-1 B-2')
+}
+
 testStaleStreamDeltaGating()
 testCompleteAssistantStreamSettlesAllRunBubbles()
 testCollaborationEventDedupWithout2sWindow()
+testCollaborationEventStaleRunGating()
+testCompleteAssistantStreamImmediateSealing()
 console.log('Agent store state-machine tests passed')

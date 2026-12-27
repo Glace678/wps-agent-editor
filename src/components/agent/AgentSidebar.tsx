@@ -133,7 +133,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     flushPendingCollaborationEvents()
     const currentRunId = useAgentStore.getState().activeRunId
     if (currentRunId) {
+      stopLatchRef.current.latch(currentRunId)
       documentBridge.endRun(currentRunId)
+      useAgentStore.getState().settleStreamingMessages(currentRunId, 'cancelled')
+      useAgentStore.getState().setActiveRunId(null)
       if (isTauriAvailable()) {
         void desktopApi.agents.cancel(currentRunId).catch((error) => {
           console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
@@ -515,6 +518,23 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setCollaborationMode(mode)
     setTaskStatus(t('agentUi.collaborating'), 'running')
 
+    const ensureRunCancelledEvent = () => {
+      flushPendingCollaborationEvents()
+      const currentEvents = useAgentStore.getState().collaborationEvents
+      const hasRecordedCancel = currentEvents.some(
+        (event) => event.runId === runId && event.type === 'run-cancelled',
+      )
+      if (!hasRecordedCancel) {
+        const existingRunEvent = currentEvents.find((event) => event.runId === runId)
+        addCollaborationEvent({
+          runId,
+          windowLabel: existingRunEvent?.windowLabel ?? 'main',
+          type: 'run-cancelled',
+          timestamp: Date.now(),
+        })
+      }
+    }
+
     try {
       const { result: results } = await desktopApi.agents.runTask({
         agentIds,
@@ -548,6 +568,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         && !stopLatchRef.current.isAlreadyFinished(runId)
       if (stoppedBeforeCompletion) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        ensureRunCancelledEvent()
       } else {
         setTaskStatus(t('agentUi.collaborationCompleted', { count: results.length }), 'success')
       }
@@ -557,6 +578,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const wasStopping = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
       if (wasStopping) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        ensureRunCancelledEvent()
       } else {
         const resolved = resolveAgentError(err, 'agents_run_task')
         const detail = resolved.message || t('agentUi.requestFailedGeneric')

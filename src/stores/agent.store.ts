@@ -15,6 +15,8 @@ export const MAX_MESSAGES_PER_AGENT = 200
 
 const MAX_CLOSED_RUN_IDS = 64
 const closedRunIds = new Set<string>()
+const MAX_CLOSED_STREAM_KEYS = 256
+const closedStreamKeys = new Set<string>()
 
 function isInFlightStreamingMessage(message: ChatMessage): boolean {
   return message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined
@@ -226,8 +228,25 @@ function markRunClosed(runId: string | null | undefined): void {
   }
 }
 
+function markStreamKeyClosed(streamKey: string | null | undefined): void {
+  if (!streamKey) return
+  if (closedStreamKeys.has(streamKey)) {
+    closedStreamKeys.delete(streamKey)
+  }
+  closedStreamKeys.add(streamKey)
+  while (closedStreamKeys.size > MAX_CLOSED_STREAM_KEYS) {
+    const oldest = closedStreamKeys.values().next().value
+    if (oldest === undefined) break
+    closedStreamKeys.delete(oldest)
+  }
+}
+
 function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
   return (activeRunId !== null && runId !== activeRunId) || closedRunIds.has(runId)
+}
+
+function isStaleStreamEntry(activeRunId: string | null, runId: string, streamKey: string): boolean {
+  return isStaleStreamRun(activeRunId, runId) || closedStreamKeys.has(streamKey)
 }
 
 interface AgentState {
@@ -468,7 +487,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
     }),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content || isStaleStreamRun(state.activeRunId, runId)) return state
+    if (!content || isStaleStreamEntry(state.activeRunId, runId, streamKey)) return state
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -496,7 +515,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const touchedAgentIds = new Set<string>()
     const now = Date.now()
     for (const entry of entries) {
-      if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
+      if (!entry.content || isStaleStreamEntry(state.activeRunId, entry.runId, entry.streamKey)) continue
       const sourceMessages = nextMessages ?? state.messages
       const current = sourceMessages[entry.agentId] || []
       const index = current.findIndex((message) => message.streamingRunId === entry.streamKey)
@@ -555,6 +574,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         index = candidate
         break
       }
+    }
+    // Seal immediately so late stream frames arriving before async
+    // persistence/finally cannot spawn a duplicate assistant bubble.
+    // Per-invocation keys (`inv:...`) only seal that invocation so sibling
+    // peers in the same multi-agent collaboration run can keep streaming.
+    if (runIdOrKey.startsWith('inv:')) {
+      markStreamKeyClosed(runIdOrKey)
+    } else if (
+      matchedByRunId
+      || runIdOrKey === state.activeRunId
+      || (index >= 0 && current[index].streamingOwnerRunId === runIdOrKey)
+    ) {
+      markRunClosed(runIdOrKey)
+    } else {
+      markStreamKeyClosed(runIdOrKey)
     }
     // Carry the placeholder's stable id onto the completed bubble; mint one
     // only when completion arrives without a streamed placeholder.
@@ -715,6 +749,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     if (runId) {
       closedRunIds.delete(runId)
+      closedStreamKeys.delete(runId)
     }
     return { activeRunId: runId }
   }),
@@ -760,13 +795,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
-  addCollaborationEvent: (event) => set((state) => ({
-    collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
-  })),
-  addCollaborationEventBatch: (events) => set((state) => (
-    events.length === 0
+  addCollaborationEvent: (event) => set((state) => (
+    isStaleStreamRun(state.activeRunId, event.runId)
       ? state
-      : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
+      : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]) }
   )),
+  addCollaborationEventBatch: (events) => set((state) => {
+    if (events.length === 0) return state
+    const activeEvents = events.filter((event) => !isStaleStreamRun(state.activeRunId, event.runId))
+    if (activeEvents.length === 0) return state
+    return { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, activeEvents) }
+  }),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
 }))

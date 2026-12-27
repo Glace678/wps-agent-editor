@@ -596,6 +596,31 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'synthetic run-cancelled settles all active typing and streaming speech rows with warning line',
+    events: [
+      { type: 'run-start', runId: 'p-stop', content: '协作任务' },
+      { type: 'agent-start', runId: 'p-stop', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p-stop', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-stream', runId: 'p-stop', operationId: 'stream:b:inv2:0', agentId: 'b', agentName: '阿B', content: '阿B正在输出' },
+      { type: 'run-cancelled', runId: 'p-stop', windowLabel: 'main', timestamp: 999 },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typing = items.filter((i) => i.kind === 'typing')
+      const streamingSpeech = items.filter((i) => i.kind === 'speech' && i.streaming)
+      const bBubbles = speechOf(items, 'b')
+      const cancelLine = items.find((i) => i.kind === 'system' && i.messageKey === 'runCancelled')
+      return [
+        [typing.length === 0, 'all typing indicators are cleared on run-cancelled'],
+        [streamingSpeech.length === 0, 'no speech bubble remains streaming after run-cancelled'],
+        [bBubbles.length === 1 && bBubbles[0].text === '阿B正在输出' && bBubbles[0].streaming === false, 'partial streamed text is preserved as settled'],
+        [cancelLine !== undefined && cancelLine.tone === 'warning', 'runCancelled warning system line is emitted'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
