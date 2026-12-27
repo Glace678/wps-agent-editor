@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
+import { pageTextAnnotations } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { replaceBodyText, upsertTextAnnotation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import {
@@ -202,8 +204,101 @@ async function testMuPdfSearchIntegration(): Promise<void> {
     assert.equal(scannedRes.matches.length, 0)
     assert.equal(scannedRes.hasSelectableText, false, 'scanned/blank PDF must report hasSelectableText=false')
     assert.equal(scannedRes.truncated, false)
+
+    // Adding a FreeText WAE annotation on a blank/scanned page makes it searchable and sets hasSelectableText=true.
+    const builtinFont = {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal' as const,
+    }
+    const freeNoteRect = { x: 0.15, y: 0.2, width: 0.5, height: 0.08 }
+    upsertTextAnnotation(scannedState, {
+      id: crypto.randomUUID(),
+      type: 'text',
+      pageIndex: 1,
+      rect: freeNoteRect,
+      text: 'FreeText Margin Note',
+      font: builtinFont,
+      fontSize: 14,
+      underline: false,
+      color: '#111111',
+    })
+    const freeNoteHit = searchDocumentText(scannedState, 'margin note')
+    assert.equal(freeNoteHit.hasSelectableText, true, 'page with WAE text annotation must report hasSelectableText=true')
+    assert.equal(freeNoteHit.matches.length, 1)
+    assert.equal(freeNoteHit.matches[0]?.pageIndex, 1)
+    assert.equal(freeNoteHit.matches[0]?.rects.length, 1)
+
+    const freeNoteMiss = searchDocumentText(scannedState, 'unmatched-query')
+    assert.equal(freeNoteMiss.hasSelectableText, true, 'non-empty WAE text annotation still implies selectable text')
+    assert.equal(freeNoteMiss.matches.length, 0)
   } finally {
     scannedState.document.destroy()
+  }
+
+  // Edited body text (via replaceBodyText) must be found by searchDocumentText with exact annotation rect,
+  // case-insensitive matching, and maxHits truncation.
+  const editedState = makeDocState(buildMultiPagePdf(['Original Alpha Line', 'Original Beta Line']))
+  try {
+    const builtinFont = {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal' as const,
+    }
+    const editRect = { x: 0.12, y: 0.1, width: 0.65, height: 0.08 }
+    const editedRecord = {
+      id: crypto.randomUUID(),
+      type: 'text' as const,
+      pageIndex: 0,
+      rect: editRect,
+      text: 'Replaced Quantum Summary',
+      font: builtinFont,
+      fontSize: 16,
+      baseline: 12,
+      underline: false,
+      color: '#000000',
+    }
+    replaceBodyText(editedState, 0, editRect, editedRecord)
+    upsertTextAnnotation(editedState, {
+      id: crypto.randomUUID(),
+      type: 'text',
+      pageIndex: 1,
+      rect: { x: 0.2, y: 0.3, width: 0.5, height: 0.08 },
+      text: 'Second QUANTUM Note',
+      font: builtinFont,
+      fontSize: 14,
+      underline: false,
+      color: '#000000',
+    })
+
+    const page0 = editedState.document.loadPage(0)
+    let storedRect = editRect
+    try {
+      const page0Annotations = pageTextAnnotations(page0, 0)
+      assert.equal(page0Annotations.length, 1)
+      storedRect = page0Annotations[0]!.rect
+    } finally {
+      page0.destroy()
+    }
+
+    const hitRes = searchDocumentText(editedState, 'quantum')
+    assert.equal(hitRes.hasSelectableText, true)
+    assert.equal(hitRes.truncated, false)
+    assert.equal(hitRes.matches.length, 2, 'case-insensitive search should match both replaceBodyText and FreeText annotations')
+    assert.equal(hitRes.matches[0]?.pageIndex, 0)
+    assert.deepEqual(hitRes.matches[0]?.rects, [storedRect], 'edited body text hit rect must match PdfTextAnnotationRecord.rect')
+    assert.equal(hitRes.matches[1]?.pageIndex, 1)
+
+    const truncatedRes = searchDocumentText(editedState, 'QUANTUM', { maxHits: 1 })
+    assert.equal(truncatedRes.matches.length, 1)
+    assert.equal(truncatedRes.truncated, true)
+    assert.equal(truncatedRes.hasSelectableText, true)
+  } finally {
+    editedState.document.destroy()
   }
 }
 

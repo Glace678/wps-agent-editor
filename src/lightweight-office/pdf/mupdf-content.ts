@@ -311,6 +311,7 @@ export function searchDocumentText(
       hasSelectableText: totalPages > 0,
     }
   }
+  const needleLower = needle.toLowerCase()
   const maxHits = Math.max(
     1,
     Math.min(
@@ -325,31 +326,45 @@ export function searchDocumentText(
   for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
     const page = state.document.loadPage(pageIndex)
     try {
-      const bounds = pageBounds(page)
-      const rawHits = page.search(needle, 'ignore-case')
-      if (rawHits.length > 0) {
-        hasSelectableText = true
-        for (const hitQuads of rawHits) {
-          const rects: PdfNormalizedRect[] = []
-          for (const quad of hitQuads) {
-            const rect = normalizeQuadToRect(quad, bounds)
-            if (rect) rects.push(rect)
+      const structuredText = page.toStructuredText('')
+      try {
+        const rawHits = structuredText.search(needle, 'ignore-case')
+        if (rawHits.length > 0) {
+          const bounds = pageBounds(page)
+          hasSelectableText = true
+          for (const hitQuads of rawHits) {
+            const rects: PdfNormalizedRect[] = []
+            for (const quad of hitQuads) {
+              const rect = normalizeQuadToRect(quad, bounds)
+              if (rect) rects.push(rect)
+            }
+            if (rects.length === 0) continue
+            if (matches.length >= maxHits) {
+              truncated = true
+              break
+            }
+            matches.push({ pageIndex, rects })
           }
-          if (rects.length === 0) continue
-          if (matches.length >= maxHits) {
-            truncated = true
-            break
-          }
-          matches.push({ pageIndex, rects })
-        }
-      } else if (!hasSelectableText) {
-        const structuredText = page.toStructuredText('')
-        try {
+        } else if (!hasSelectableText) {
           if (structuredText.asText().trim().length > 0) {
             hasSelectableText = true
           }
-        } finally {
-          destroyObject(structuredText)
+        }
+      } finally {
+        destroyObject(structuredText)
+      }
+      if (!truncated) {
+        const annotations = pageTextAnnotations(page, pageIndex)
+        if (annotations.length > 0) {
+          hasSelectableText = true
+          for (const record of annotations) {
+            if (!record.text.toLowerCase().includes(needleLower)) continue
+            if (matches.length >= maxHits) {
+              truncated = true
+              break
+            }
+            matches.push({ pageIndex, rects: [record.rect] })
+          }
         }
       }
       if (truncated) break
@@ -602,11 +617,28 @@ export function saveDocument(
 }
 
 const EXPORT_GRAFT_SHRINK_INTERVAL = 10
+const EXPORT_BASE_SAVE_OPTIONS = 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+const UNSAFE_MUPDF_PASSWORD_OPTION_RE = /[,\r\n\0]/
+
+function buildExtractSaveOptions(state: OpenDocumentState): string {
+  if (!state.encrypted) return EXPORT_BASE_SAVE_OPTIONS
+  const pwd = state.password
+  if (!pwd || UNSAFE_MUPDF_PASSWORD_OPTION_RE.test(pwd)) {
+    throw new PdfWorkerError(
+      'encrypted-export-unsupported',
+      'Cannot preserve encryption for this protected PDF during page extraction',
+    )
+  }
+  return `${EXPORT_BASE_SAVE_OPTIONS},encrypt=aes-256,user-password=${pwd},owner-password=${pwd}`
+}
 
 export function extractPages(
   state: OpenDocumentState,
   pageIndices: number[],
 ): PdfSaveResult {
+  if (!state.document.hasPermission('copy')) {
+    throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
+  }
   const totalPages = state.document.countPages()
   if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
     throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected for export')
@@ -616,6 +648,7 @@ export function extractPages(
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
   }
+  const saveOptions = buildExtractSaveOptions(state)
   const output = new mupdf.PDFDocument()
   let buffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
@@ -625,7 +658,7 @@ export function extractPages(
         trimStore(0)
       }
     }
-    buffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+    buffer = output.saveToBuffer(saveOptions)
     if (buffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
