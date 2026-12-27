@@ -5,11 +5,17 @@ import type { Sheet } from '@fortune-sheet/core'
 import {
   EXCEL_MAX_COLUMN,
   EXCEL_MAX_ROW,
+  columnLettersToIndex,
   indexToColumnLetters,
   parseCellAddress,
   validCellCoord,
   type CellAddressRange,
 } from './xlsx-coordinates'
+import {
+  normalizeWorkbookRelTarget,
+  parseXmlAttributes,
+  unescapeXmlText,
+} from './xlsx-xml'
 
 /* ---- Data validation ------------------------------------------------ */
 const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
@@ -46,19 +52,6 @@ export const MAX_DATA_VERIFICATION_CELLS = 50_000
 const COLUMN_ONLY_RANGE_RE = /^([A-Za-z]+):([A-Za-z]+)$/
 const ROW_ONLY_RANGE_RE = /^(\d+):(\d+)$/
 const UNBOUNDED_SQREF_TOKEN_RE = /^\$?(?:[A-Za-z]+:\$?[A-Za-z]+|\d+:\$?\d+)$/
-
-/** Column letters (`A`, `Z`, `AA`) → 0-based index. */
-function columnLettersToIndex(text: string): number {
-  let index = 0
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i)
-    const upper = code >= 97 && code <= 122 ? code - 32 : code
-    const digit = upper - 64
-    if (digit < 1 || digit > 26) return -1
-    index = index * 26 + digit
-  }
-  return index - 1
-}
 
 /**
  * Fast-path parser for plain single-cell keys (`A2`, `BC1048576`) that ExcelJS
@@ -151,37 +144,6 @@ function parseValidationRange(
   return parseCellAddress(cleaned)
 }
 
-function unescapeXmlText(text: string): string {
-  return text.replace(
-    /&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g,
-    (entity, token: string) => {
-      switch (token) {
-        case 'quot': return '"'
-        case 'apos': return '\''
-        case 'lt': return '<'
-        case 'gt': return '>'
-        case 'amp': return '&'
-        default: {
-          const codePoint = token.startsWith('#x')
-            ? Number.parseInt(token.slice(2), 16)
-            : Number.parseInt(token.slice(1), 10)
-          return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : entity
-        }
-      }
-    },
-  )
-}
-
-function parseXmlAttributes(attrText: string): Record<string, string> {
-  const attrs: Record<string, string> = {}
-  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(attrText)) !== null) {
-    attrs[match[1]] = unescapeXmlText(match[2] ?? match[3] ?? '')
-  }
-  return attrs
-}
-
 function parseXmlBool(value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined
   if (value === '1' || value === 'true') return true
@@ -246,11 +208,6 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
     model[item.sqref] = item.dv
   }
   return model
-}
-
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
 }
 
 /** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
