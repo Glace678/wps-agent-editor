@@ -520,28 +520,26 @@ fn openai_outbound_messages(
     }
 
     if openrouter_cache {
-        // Cache the static system prefix when large enough to cross Anthropic's
-        // minimum threshold, plus a rolling tail over the last 2 non-system turns.
-        let system_tokens: usize = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| estimate_tokens(&m.content))
-            .sum();
-        if system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            if let Some(block) = outbound
-                .iter_mut()
-                .rev()
-                .filter(|entry| entry["role"] == "system")
-                .find_map(|entry| {
-                    entry["content"].as_array_mut().and_then(|blocks| {
-                        blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|block| is_cache_control_eligible_block(block))
-                    })
-                })
-            {
-                block["cache_control"] = ephemeral_cache_control();
+        // Cache the static system prefix at the first non-empty system block
+        // where cumulative tokens reach Anthropic's minimum threshold, leaving
+        // trailing volatile system blocks uncached, plus a rolling tail over
+        // the last 2 non-system turns.
+        let mut cumulative_system_tokens = 0usize;
+        for (entry, message) in outbound.iter_mut().zip(messages.iter()) {
+            if entry["role"] != "system" || message.content.trim().is_empty() {
+                continue;
+            }
+            cumulative_system_tokens =
+                cumulative_system_tokens.saturating_add(estimate_tokens(&message.content));
+            if cumulative_system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
+                if let Some(block) = entry["content"].as_array_mut().and_then(|blocks| {
+                    blocks
+                        .iter_mut()
+                        .find(|block| is_cache_control_eligible_block(block))
+                }) {
+                    block["cache_control"] = ephemeral_cache_control();
+                    break;
+                }
             }
         }
         let non_system_indices = outbound
@@ -1168,6 +1166,7 @@ fn google_thinking_config(reasoning: &Option<Value>) -> Option<Value> {
         })),
         "effort" => {
             let level = match valid_effort(value)? {
+                "none" => return Some(json!({ "thinkingBudget": 0 })),
                 "minimal" => "minimal",
                 "low" => "low",
                 "medium" => "medium",

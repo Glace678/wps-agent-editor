@@ -2874,3 +2874,51 @@ async fn transient_cache_control_400_retries_once_without_poisoning_shared_cache
     server.join().unwrap();
     invalidate_unsupported_features_for_provider(&provider.id);
 }
+
+#[test]
+fn openrouter_claude_places_system_cache_breakpoint_on_first_threshold_static_prefix() {
+    let openrouter = ResolvedProvider {
+        id: "openrouter".into(),
+        api: "https://openrouter.ai/api/v1".into(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let static_prefix = "Static rule text. ".repeat(300);
+    assert!(estimate_tokens(&static_prefix) >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS);
+    let msgs = vec![
+        ProviderMessage::new("system", static_prefix),
+        ProviderMessage::new("system", "Volatile collaboration instruction for turn 5"),
+        ProviderMessage::new("system", "Volatile compaction marker #12"),
+        ProviderMessage::new("user", "hello"),
+    ];
+
+    let body = openai_request_body(
+        &openrouter,
+        "anthropic/claude-sonnet-4.6",
+        &None,
+        &msgs,
+        "conv",
+        0,
+    );
+
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(body["messages"][1]["content"][0]
+        .get("cache_control")
+        .is_none());
+    assert!(body["messages"][2]["content"][0]
+        .get("cache_control")
+        .is_none());
+}
+
+#[test]
+fn google_effort_none_maps_to_zero_thinking_budget() {
+    let msgs = vec![ProviderMessage::new("user", "hello")];
+    let body = google_request_body(&msgs, &Some(json!({ "kind": "effort", "value": "none" })));
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        json!({ "thinkingBudget": 0 })
+    );
+}
