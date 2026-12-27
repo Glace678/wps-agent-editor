@@ -46,7 +46,7 @@ pub(super) async fn execute_delegation(
         Err(error) => return Ok(fail(&error.message)),
     };
 
-    let delegation_index = {
+    {
         let mut counters = capability.counters.lock();
         if counters.delegations >= MAX_DELEGATIONS_PER_RUN {
             return Ok(fail(&format!(
@@ -54,8 +54,7 @@ pub(super) async fn execute_delegation(
             )));
         }
         counters.delegations += 1;
-        counters.delegations
-    };
+    }
 
     let mut delegated = AgentCollaborationEvent::new(run_id, "agent-delegated");
     delegated.from_agent_id = Some(caller.id.clone());
@@ -89,7 +88,7 @@ pub(super) async fn execute_delegation(
                 content: child_prompt,
                 attachments: None,
             }],
-            conversation_id: format!("{run_id}:delegate:{delegation_index}:{}", target.id),
+            conversation_id: delegated_conversation_id(run_id, &target.id),
             allow_document_tools: true,
             // A chain that reaches the depth limit becomes a leaf invocation.
             delegation: (child_chain.len() < MAX_DELEGATION_DEPTH).then_some(child_capability),
@@ -235,4 +234,40 @@ pub(super) fn delegation_protocol_text(
         ));
     }
     protocol
+}
+
+fn delegated_conversation_id(run_id: &str, target_agent_id: &str) -> String {
+    format!("{run_id}:delegate:{target_agent_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegated_conversation_id_and_prompt_cache_key_stay_stable_across_repeated_delegations() {
+        let run_id = "run-delegate-1";
+        let target_id = "reviewer";
+        let other_target_id = "editor";
+
+        let first_conversation_id = delegated_conversation_id(run_id, target_id);
+        let second_conversation_id = delegated_conversation_id(run_id, target_id);
+        let other_target_conversation_id = delegated_conversation_id(run_id, other_target_id);
+        let other_run_conversation_id = delegated_conversation_id("run-delegate-2", target_id);
+
+        assert_eq!(first_conversation_id, "run-delegate-1:delegate:reviewer");
+        assert_eq!(first_conversation_id, second_conversation_id);
+        assert_eq!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &second_conversation_id)
+        );
+        assert_ne!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &other_target_conversation_id)
+        );
+        assert_ne!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &other_run_conversation_id)
+        );
+    }
 }

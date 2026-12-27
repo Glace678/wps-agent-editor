@@ -520,28 +520,30 @@ fn openai_outbound_messages(
     }
 
     if openrouter_cache {
-        // Cache the static system prefix when large enough to cross Anthropic's
-        // minimum threshold, plus a rolling tail over the last 2 non-system turns.
-        let system_tokens: usize = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| estimate_tokens(&m.content))
-            .sum();
-        if system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            if let Some(block) = outbound
-                .iter_mut()
-                .rev()
-                .filter(|entry| entry["role"] == "system")
-                .find_map(|entry| {
-                    entry["content"].as_array_mut().and_then(|blocks| {
-                        blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|block| is_cache_control_eligible_block(block))
-                    })
-                })
+        // Anchor a single breakpoint on the first static system message where
+        // cumulative tokens reach Anthropic's minimum cache threshold, matching
+        // `anthropic_request_body_with_flags`, so trailing synthesis or
+        // continuation system messages do not shift the cached prefix.
+        let mut cumulative_system_tokens = 0usize;
+        for (message, entry) in messages.iter().zip(outbound.iter_mut()) {
+            if message.role != "system"
+                || entry["role"] != "system"
+                || message.content.trim().is_empty()
             {
+                continue;
+            }
+            cumulative_system_tokens =
+                cumulative_system_tokens.saturating_add(estimate_tokens(&message.content));
+            if cumulative_system_tokens < ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
+                continue;
+            }
+            if let Some(block) = entry["content"].as_array_mut().and_then(|blocks| {
+                blocks
+                    .iter_mut()
+                    .find(|block| is_cache_control_eligible_block(block))
+            }) {
                 block["cache_control"] = ephemeral_cache_control();
+                break;
             }
         }
         let non_system_indices = outbound
@@ -1371,5 +1373,169 @@ pub(super) fn detect_rejected_anthropic_features(
     RejectedFeatures {
         persistent: persistent & !already_disabled,
         transient: transient & !already_disabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn openrouter_provider() -> ResolvedProvider {
+        ResolvedProvider {
+            id: "openrouter".into(),
+            api: "https://openrouter.ai/api/v1".into(),
+            protocol: ProviderProtocol::OpenaiCompatible,
+            is_local: false,
+        }
+    }
+
+    fn system_cache_control_indices(body: &Value) -> Vec<usize> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let is_system = entry["role"] == "system";
+                let has_cache = entry["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()));
+                (is_system && has_cache).then_some(idx)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn openrouter_system_breakpoint_stays_anchored_when_synthesis_or_continuation_added() {
+        let openrouter = openrouter_provider();
+        let doc_protocol = "Document protocol rule. ".repeat(90);
+        let agent_prompt = "Role-specific analysis guidance. ".repeat(90);
+        let synthesis_directive =
+            "This is a synthesis pass. Return prose only and do not emit any tool block.";
+        let continuation_directive =
+            "Continue from the prior tool output without repeating completed sections.";
+
+        let work_messages = vec![
+            ProviderMessage::new("system", doc_protocol.clone()),
+            ProviderMessage::new("system", agent_prompt.clone()),
+            ProviderMessage::new("user", "draft section 1"),
+            ProviderMessage::new("assistant", "drafted"),
+            ProviderMessage::new("user", "refine section 1"),
+        ];
+        let synthesis_messages = vec![
+            ProviderMessage::new("system", doc_protocol.clone()),
+            ProviderMessage::new("system", agent_prompt.clone()),
+            ProviderMessage::new("system", synthesis_directive),
+            ProviderMessage::new("user", "synthesize contributions"),
+        ];
+        let continuation_messages = vec![
+            ProviderMessage::new("system", doc_protocol),
+            ProviderMessage::new("system", agent_prompt),
+            ProviderMessage::new("system", continuation_directive),
+            ProviderMessage::new("user", "continue drafting"),
+        ];
+
+        let work_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &work_messages,
+            "conv-or-1",
+            0,
+        );
+        let synthesis_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &synthesis_messages,
+            "conv-or-1",
+            0,
+        );
+        let continuation_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &continuation_messages,
+            "conv-or-1",
+            0,
+        );
+
+        assert_eq!(system_cache_control_indices(&work_body), vec![1]);
+        assert_eq!(system_cache_control_indices(&synthesis_body), vec![1]);
+        assert_eq!(system_cache_control_indices(&continuation_body), vec![1]);
+
+        let work_out = work_body["messages"].as_array().unwrap();
+        let synthesis_out = synthesis_body["messages"].as_array().unwrap();
+        let continuation_out = continuation_body["messages"].as_array().unwrap();
+        assert_eq!(work_out[0], synthesis_out[0]);
+        assert_eq!(work_out[1], synthesis_out[1]);
+        assert_eq!(work_out[0], continuation_out[0]);
+        assert_eq!(work_out[1], continuation_out[1]);
+        assert!(synthesis_out[2]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(continuation_out[2]["content"][0]
+            .get("cache_control")
+            .is_none());
+
+        // Rolling 2-turn conversation tail breakpoints remain intact.
+        assert!(work_out[2]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            work_out[3]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            work_out[4]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    #[test]
+    fn openrouter_system_breakpoint_places_marker_on_trailing_message_when_it_crosses_threshold() {
+        let openrouter = openrouter_provider();
+        let short_prefix = "Short static instruction. ".repeat(40);
+        let trailing_crossing = "Extended system policy rule. ".repeat(140);
+
+        let messages = vec![
+            ProviderMessage::new("system", short_prefix),
+            ProviderMessage::new("system", "   \n\t "),
+            ProviderMessage::new("system", trailing_crossing),
+            ProviderMessage::new("user", "hello"),
+        ];
+
+        let body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &messages,
+            "conv-or-2",
+            0,
+        );
+        assert_eq!(system_cache_control_indices(&body), vec![2]);
+        let out = body["messages"].as_array().unwrap();
+        assert!(out[0]["content"][0].get("cache_control").is_none());
+        assert!(out[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(out[2]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn openrouter_non_claude_requests_do_not_attach_cache_control() {
+        let openrouter = openrouter_provider();
+        let messages = vec![
+            ProviderMessage::new("system", "Static system prompt. ".repeat(250)),
+            ProviderMessage::new("user", "hello"),
+        ];
+
+        let body = openai_request_body(
+            &openrouter,
+            "openai/gpt-5",
+            &None,
+            &messages,
+            "conv-or-3",
+            0,
+        );
+        let out = body["messages"].as_array().unwrap();
+        assert!(out[0]["content"].is_string());
+        assert!(out[1]["content"].is_string());
     }
 }
