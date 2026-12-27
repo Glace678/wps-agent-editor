@@ -5,6 +5,13 @@ import { isImeComposing } from './ime'
 // and simple Tab focus cycling, plus focus restoration on unmount. Pair with
 // role="dialog" aria-modal="true" on the container.
 
+export const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]'
+
+/** True when any modal dialog (`role="dialog" aria-modal="true"`) is mounted in the document. */
+export function hasOpenModalDialog(): boolean {
+  return Boolean(globalThis.document?.querySelector(OPEN_MODAL_DIALOG_SELECTOR))
+}
+
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',

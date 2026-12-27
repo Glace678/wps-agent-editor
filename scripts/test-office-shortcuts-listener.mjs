@@ -357,5 +357,89 @@ await test('dispatches Word formatting shortcuts and custom overrides inside Pro
   }
 })
 
+await test('ignores Ctrl+W, Ctrl+S, Ctrl+P, and Ctrl+N while an aria-modal dialog is open (focus inside or outside), and resumes after closing', async () => {
+  const { dom, cleanup } = setupDomEnv(`
+    <div id="host"></div>
+    <div class="ProseMirror" contenteditable="true"><p id="editor">Doc</p></div>
+    <button id="outside" type="button">Outside</button>
+    <div id="modal" role="dialog" aria-modal="true" tabindex="-1">
+      <input id="modal-input" />
+    </div>
+  `)
+  let root
+  try {
+    const editor = document.getElementById('editor')
+    Object.defineProperty(editor, 'isContentEditable', { configurable: true, value: true })
+
+    const calls = []
+    __setActiveForTests('word', {
+      close: () => { calls.push('close') },
+      save: () => { calls.push('save') },
+      print: () => { calls.push('print') },
+      new: () => { calls.push('new') },
+    })
+
+    function ListenerHost() {
+      useGlobalOfficeShortcutListener(true)
+      return null
+    }
+    root = createRoot(document.getElementById('host'))
+    await act(() => root.render(createElement(ListenerHost)))
+
+    const modal = document.getElementById('modal')
+    const modalInput = document.getElementById('modal-input')
+    const outside = document.getElementById('outside')
+
+    // 1. IME and pure modifier keys must exit before querying the DOM for open modals
+    let querySelectorCalls = 0
+    const origQuerySelector = document.querySelector.bind(document)
+    document.querySelector = (selector) => {
+      querySelectorCalls += 1
+      return origQuerySelector(selector)
+    }
+    try {
+      dispatchKeyDown(dom, modalInput, { key: 's', ctrlKey: true, isComposing: true })
+      dispatchKeyDown(dom, modalInput, { key: 'Control' })
+      assert.equal(querySelectorCalls, 0, 'IME and pure modifier keys must not query document for modals')
+    } finally {
+      document.querySelector = origQuerySelector
+    }
+
+    // 2. While aria-modal="true" dialog is mounted, Ctrl+W/S/P/N are ignored regardless of target/focus
+    const targets = [modalInput, outside, editor, document.body]
+    for (const target of targets) {
+      for (const key of ['w', 's', 'p', 'n']) {
+        const res = dispatchKeyDown(dom, target, { key, ctrlKey: true })
+        assert.equal(res.defaultPrevented, false, `Ctrl+${key.toUpperCase()} on ${target.id || target.tagName} must not preventDefault while modal is open`)
+        assert.equal(res.stopped, false, `Ctrl+${key.toUpperCase()} on ${target.id || target.tagName} must not stopPropagation while modal is open`)
+      }
+    }
+    // Escape inside modal must also pass through untouched
+    const escRes = dispatchKeyDown(dom, modalInput, { key: 'Escape' })
+    assert.equal(escRes.defaultPrevented, false)
+    assert.equal(escRes.stopped, false)
+    assert.deepEqual(calls, [], 'no global Office shortcuts may fire while modal is open')
+
+    // 3. Removing the modal resumes shortcuts immediately (even if a non-modal dialog is present)
+    modal.remove()
+    const nonModal = document.createElement('div')
+    nonModal.setAttribute('role', 'dialog')
+    nonModal.setAttribute('aria-modal', 'false')
+    document.body.appendChild(nonModal)
+
+    for (const [key, expected] of [['w', 'close'], ['s', 'save'], ['p', 'print'], ['n', 'new']]) {
+      const res = dispatchKeyDown(dom, outside, { key, ctrlKey: true })
+      assert.equal(res.defaultPrevented, true, `Ctrl+${key.toUpperCase()} should resume after modal closes`)
+      assert.equal(res.stopped, true)
+      assert.equal(calls[calls.length - 1], expected)
+    }
+    assert.deepEqual(calls, ['close', 'save', 'print', 'new'])
+  } finally {
+    if (root) await act(() => root.unmount())
+    __setActiveForTests(null)
+    cleanup()
+  }
+})
+
 console.log(`\n${passed} office-shortcuts listener tests passed`)
 if (process.exitCode) process.exit(1)

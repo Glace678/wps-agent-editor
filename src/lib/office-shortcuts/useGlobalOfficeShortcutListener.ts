@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { isImeComposing } from '../ime'
+import { hasOpenModalDialog } from '../use-modal-dialog'
 import { resolveActionFromEvent } from './match'
 import {
   dispatchOfficeShortcut,
@@ -101,6 +102,11 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
 
       // Ignore pure modifier presses
       if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') {
+        return
+      }
+
+      // Do not dispatch background document shortcuts while any modal dialog is open.
+      if (hasOpenModalDialog()) {
         return
       }
 

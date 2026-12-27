@@ -17,6 +17,7 @@ import {
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSamePath } from '@/lib/path'
 import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
@@ -356,10 +357,6 @@ function cleanupWordInstanceHooks(inst: WordSuperdocWithCleanups | null): void {
 function isEditableFormControl(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   return Boolean(target.closest('input, textarea, select, [data-shortcut-recorder]'))
-}
-
-function hasOpenModalDialog(): boolean {
-  return Boolean(globalThis.document.querySelector('[role="dialog"][aria-modal="true"]'))
 }
 
 function isUnrelatedPanelTarget(target: EventTarget | null): boolean {

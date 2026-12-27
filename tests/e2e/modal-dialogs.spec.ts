@@ -3,10 +3,24 @@ import { createMinimalPagedDocx } from './support/minimal-docx'
 import { e2eTestTimeout } from './support/timeouts'
 
 const docxBytesPromise = createMinimalPagedDocx(1)
+const MINIMAL_PDF_BASE64 = 'JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguMQoKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFIvSW5mbzw8L1Byb2R1Y2VyKE11UERGIDEuMjguMSk+Pj4+CmVuZG9iagoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1s0IDAgUl0+PgplbmRvYmoKCjMgMCBvYmoKPDw+PgplbmRvYmoKCjQgMCBvYmoKPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAzMDAgNDAwXS9Sb3RhdGUgMC9SZXNvdXJjZXMgMyAwIFIvUGFyZW50IDIgMCBSPj4KZW5kb2JqCgp4cmVmCjAgNQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDEyMCAwMDAwMCBuIAowMDAwMDAwMTcyIDAwMDAwIG4gCjAwMDAwMDAxOTMgMDAwMDAgbiAKCnRyYWlsZXIKPDwvU2l6ZSA1L1Jvb3QgMSAwIFI+PgpzdGFydHhyZWYKMjg0CiUlRU9GCg=='
 
-async function installDesktopMock(page: Page, options: { openWordDoc?: boolean } = {}): Promise<void> {
-  const bytes = options.openWordDoc ? Array.from(await docxBytesPromise) : []
-  await page.addInitScript(({ rawBytes, openWordDoc }: { rawBytes: number[]; openWordDoc: boolean }) => {
+async function installDesktopMock(
+  page: Page,
+  options: { openWordDoc?: boolean; openPdfDoc?: boolean } = {},
+): Promise<void> {
+  const bytes = options.openWordDoc
+    ? Array.from(await docxBytesPromise)
+    : options.openPdfDoc
+      ? Array.from(Buffer.from(MINIMAL_PDF_BASE64, 'base64'))
+      : []
+  await page.addInitScript(({ rawBytes, openWordDoc, openPdfDoc }: { rawBytes: number[]; openWordDoc: boolean; openPdfDoc: boolean }) => {
+    const saveCalls: string[] = []
+    const printCalls: number[] = []
+    Object.assign(window, {
+      __WAE_MODAL_SHORTCUT_LOG__: { saveCalls, printCalls },
+      print: () => { printCalls.push(Date.now()) },
+    })
     const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
       const out = new Uint8Array(8 + meta.length + payload.length)
@@ -55,8 +69,16 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             mainDirectory: null,
             currentDirectory: null,
             recentDirectories: [],
-            openFiles: openWordDoc ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }] : [],
-            activeFile: openWordDoc ? '/mock/modal-test.docx' : null,
+            openFiles: openWordDoc
+              ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }]
+              : openPdfDoc
+                ? [{ path: '/mock/modal-test.pdf', grantId: 'pdf-grant' }]
+                : [],
+            activeFile: openWordDoc
+              ? '/mock/modal-test.docx'
+              : openPdfDoc
+                ? '/mock/modal-test.pdf'
+                : null,
           }
         case 'files_stat':
           return {
@@ -64,8 +86,12 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             size: rawBytes.length,
             modifiedAt: 1_788_825_600_000,
             createdAt: 1_788_825_600_000,
-            extension: 'docx',
+            extension: openPdfDoc ? 'pdf' : 'docx',
           }
+        case 'documents_save_binary':
+        case 'files_save_text':
+          saveCalls.push(command)
+          return { success: true, modifiedAt: 1_788_825_601_000 }
         case 'documents_prepare_word':
           return encodeWae1(
             {
@@ -127,7 +153,7 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc) })
+  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc), openPdfDoc: Boolean(options.openPdfDoc) })
 }
 
 test('AgentConfigDialog, CollaborationConfigDialog, and ProviderSettings trap focus, guard IME, and dismiss on Escape', async ({ page }) => {
@@ -260,4 +286,106 @@ test('WordInsertTableDialog traps focus and Enter on Cancel closes without inser
   await expect(tableDialog).toHaveCount(0)
   const tablesAfter = await page.locator('.superdoc-page table').count()
   expect(tablesAfter).toBe(tablesBefore)
+})
+
+test('open modal over active Word document blocks global Office shortcuts and resumes after closing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, { openWordDoc: true })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(300)
+
+  // Open ProviderSettings modal over the active Word document
+  const providerTrigger = page.locator('aside button:has(svg.lucide-key)').first()
+  await providerTrigger.click()
+
+  const modal = page.locator('[role="dialog"][aria-modal="true"]')
+  await expect(modal).toHaveCount(1)
+
+  // Press global Office shortcuts while focus is inside the modal
+  await page.keyboard.press('Control+w')
+  await page.keyboard.press('Control+s')
+  await page.keyboard.press('Control+p')
+  await page.keyboard.press('Control+n')
+
+  // Also test with focus moved outside the modal (e.g. document.body)
+  await page.evaluate(() => {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    document.body.focus()
+  })
+  await page.keyboard.press('Control+w')
+  await page.keyboard.press('Control+s')
+  await page.keyboard.press('Control+p')
+  await page.keyboard.press('Control+n')
+
+  await page.waitForTimeout(200)
+
+  // Modal and Word document must remain intact; no save or print fired
+  await expect(modal).toHaveCount(1)
+  await expect(page.locator('.superdoc-page').first()).toBeVisible()
+  const log = await page.evaluate(
+    () => (window as unknown as { __WAE_MODAL_SHORTCUT_LOG__: { saveCalls: string[]; printCalls: number[] } }).__WAE_MODAL_SHORTCUT_LOG__,
+  )
+  expect(log.saveCalls).toEqual([])
+  expect(log.printCalls).toEqual([])
+
+  // Close the modal with Escape and confirm global Office shortcuts resume immediately
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+
+  await page.keyboard.press('Control+w')
+  await expect(page.locator('.superdoc-page')).toHaveCount(0)
+})
+
+test('open modal over active PDF document blocks PDF shortcuts even when focus is outside, and resumes after closing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, { openPdfDoc: true })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const pdfToolbar = page.getByTestId('pdf-toolbar')
+  await pdfToolbar.waitFor({ timeout: 30_000 })
+  const zoomResetBtn = page.getByTestId('pdf-zoom-reset')
+  await expect(zoomResetBtn).toBeVisible()
+  const initialZoomText = (await zoomResetBtn.textContent())?.trim() ?? ''
+
+  // Open ProviderSettings modal over the active PDF document
+  const providerTrigger = page.locator('aside button:has(svg.lucide-key)').first()
+  await providerTrigger.click()
+
+  const modal = page.locator('[role="dialog"][aria-modal="true"]')
+  await expect(modal).toHaveCount(1)
+
+  // Move focus outside the modal to simulate a non-focus-stealing modal overlay
+  await page.evaluate(() => {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    document.body.focus()
+  })
+
+  // Press PDF shortcuts (Ctrl+F, Ctrl+Shift+R, Ctrl+=) and global Ctrl+W while modal is open
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+Shift+R')
+  await page.keyboard.press('Control+=')
+  await page.keyboard.press('Control+w')
+  await page.waitForTimeout(200)
+
+  await expect(modal).toHaveCount(1)
+  await expect(pdfToolbar).toBeVisible()
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+  await expect(zoomResetBtn).toHaveText(initialZoomText)
+
+  // Close modal via Escape and verify PDF shortcuts resume immediately
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+
+  await page.keyboard.press('Control+f')
+  await expect(page.getByTestId('pdf-find-bar')).toBeVisible()
+
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+
+  await page.keyboard.press('Control+=')
+  await expect(zoomResetBtn).not.toHaveText(initialZoomText)
 })

@@ -8,12 +8,14 @@ import {
   type WheelZoomGestureState,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
 
 const WHEEL_ZOOM_MIN_INTERVAL_MS = 32
 
-/** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
+/** True when any modal dialog is open, or keyboard focus is inside a terminal, Monaco editor, or external form control. */
 export function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (hasOpenModalDialog()) return true
   if (!(target instanceof Element)) return false
   if (target.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')) {
     return true
