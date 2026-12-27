@@ -19,8 +19,15 @@ interface PageVisibilityResult {
   renderTargets: number[]
 }
 
+interface PdfPageInfo {
+  index: number
+  width: number
+  height: number
+}
+
 interface PdfPageVisibilityModule {
   TEXT_VIEWPORT_HYSTERESIS_PX: number
+  computePagesGeometrySignature: (pages: readonly PdfPageInfo[]) => string
   computeRenderTargets: (activeVisible: readonly number[], pageCount: number) => number[]
   computeVisiblePageRange: (
     bands: readonly PdfPageBand[],
@@ -44,6 +51,7 @@ const visibilityModulePath = '../src/lightweight-office/editors/use-pdf-page-vis
 async function main() {
 const {
   TEXT_VIEWPORT_HYSTERESIS_PX,
+  computePagesGeometrySignature,
   computeRenderTargets,
   computeVisiblePageRange,
   findFirstIntersectingBand,
@@ -284,6 +292,134 @@ function assertParity(
     { index: 0, top: 16, bottom: 1016 },
     { index: 1, top: 1032, bottom: 2032 },
   ])
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Regression tests: computePagesGeometrySignature & same-length re-measure
+// ---------------------------------------------------------------------------
+{
+  // Empty document
+  assert.equal(computePagesGeometrySignature([]), '', 'empty pages must produce empty signature')
+
+  // Non-finite / non-positive dimensions fall back to 0 without NaN
+  const invalidPages: PdfPageInfo[] = [
+    { index: 0, width: Number.NaN, height: Number.POSITIVE_INFINITY },
+    { index: 1, width: Number.NEGATIVE_INFINITY, height: -50 },
+    { index: 2, width: 0, height: 792 },
+  ]
+  assert.equal(
+    computePagesGeometrySignature(invalidPages),
+    '0x0,0x0,0x79200',
+    'non-finite or non-positive dimensions must normalize to 0',
+  )
+
+  // Identical geometry across distinct array references produces the same signature
+  const portraitA: PdfPageInfo[] = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 612, height: 792 },
+  ]
+  const portraitB: PdfPageInfo[] = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 612, height: 792 },
+  ]
+  assert.equal(
+    computePagesGeometrySignature(portraitA),
+    computePagesGeometrySignature(portraitB),
+    'identical page dimensions must produce identical signatures',
+  )
+
+  // Persisted rotation (swapping width/height) with identical pages.length changes signature
+  const rotatedSameLength: PdfPageInfo[] = [
+    { index: 0, width: 792, height: 612 },
+    { index: 1, width: 612, height: 792 },
+  ]
+  assert.notEqual(
+    computePagesGeometrySignature(portraitA),
+    computePagesGeometrySignature(rotatedSameLength),
+    'persisted rotation with same pages.length must change geometry signature',
+  )
+
+  // Reordering mixed-size pages with identical pages.length changes signature
+  const mixedOrderA: PdfPageInfo[] = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 842, height: 595 },
+    { index: 2, width: 612, height: 792 },
+  ]
+  const mixedOrderB: PdfPageInfo[] = [
+    { index: 0, width: 842, height: 595 },
+    { index: 1, width: 612, height: 792 },
+    { index: 2, width: 612, height: 792 },
+  ]
+  assert.notEqual(
+    computePagesGeometrySignature(mixedOrderA),
+    computePagesGeometrySignature(mixedOrderB),
+    'reordering mixed-size pages with same pages.length must change geometry signature',
+  )
+
+  // Large 500-page document signature stability
+  const largePages: PdfPageInfo[] = Array.from({ length: 500 }, (_, index) => ({
+    index,
+    width: 612,
+    height: index % 2 === 0 ? 792 : 600,
+  }))
+  const largeSig = computePagesGeometrySignature(largePages)
+  assert.equal(largeSig.split(',').length, 500, '500-page signature must contain 500 entries')
+
+  // Regression: 10-page document changes from 1000px height to 600px height with same pages.length
+  const pageCount = 10
+  const scrollTop = 3080
+  const viewportHeight = 800
+  const beforePages: PdfPageInfo[] = Array.from({ length: pageCount }, (_, index) => ({
+    index,
+    width: 600,
+    height: 1000,
+  }))
+  const afterPages: PdfPageInfo[] = Array.from({ length: pageCount }, (_, index) => ({
+    index,
+    width: 1000,
+    height: 600,
+  }))
+  assert.equal(beforePages.length, afterPages.length)
+  assert.notEqual(
+    computePagesGeometrySignature(beforePages),
+    computePagesGeometrySignature(afterPages),
+    '10-page 1000px -> 600px geometry change must invalidate signature',
+  )
+
+  const buildMockDom = (pageHeight: number): HTMLElement => {
+    const viewportTop = 0
+    const nodes = Array.from({ length: pageCount }, (_, index) => {
+      const top = index * (pageHeight + PAGE_GAP)
+      const bottom = top + pageHeight
+      return {
+        dataset: { pageNum: String(index + 1) },
+        getBoundingClientRect: () => ({
+          top: top - scrollTop + viewportTop,
+          bottom: bottom - scrollTop + viewportTop,
+          height: pageHeight,
+        }),
+      }
+    })
+    return {
+      scrollTop,
+      clientHeight: viewportHeight,
+      getBoundingClientRect: () => ({ top: viewportTop, bottom: viewportTop + viewportHeight, height: viewportHeight }),
+      querySelectorAll: () => nodes,
+    } as unknown as HTMLElement
+  }
+
+  // Stale bands (1000px) misclassify visiblePages as [3] and miss index 6
+  const staleBands = measurePageBands(buildMockDom(1000))
+  const staleResult = computeVisiblePageRange(staleBands, scrollTop, scrollTop + viewportHeight, 0, pageCount)
+  assert.deepEqual(staleResult.visiblePages, [3], 'stale 1000px bands reproduce visiblePages=[3]')
+  assert.ok(!staleResult.visiblePages.includes(6), 'stale 1000px bands miss visible page index 6')
+
+  // After signature change triggers measurePageBands on updated 600px DOM, visibility is accurate
+  const refreshedBands = measurePageBands(buildMockDom(600))
+  const refreshedResult = computeVisiblePageRange(refreshedBands, scrollTop, scrollTop + viewportHeight, staleResult.nearest, pageCount)
+  assert.equal(refreshedResult.nearest, 5, 'refreshed 600px bands must resolve nearest === 5')
+  assert.deepEqual(refreshedResult.visiblePages, [5, 6], 'refreshed 600px bands must resolve visiblePages === [5, 6]')
+  assert.ok(refreshedResult.renderTargets.includes(6), 'refreshed renderTargets must include index 6')
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { sameNumberArray } from '../pdf/pdf-viewer-utils'
 import type { PdfPageInfo } from '../pdf/mupdf-protocol'
 
@@ -183,10 +183,27 @@ interface PdfPageVisibilityOptions {
   rotation: number
 }
 
+export function computePagesGeometrySignature(pages: readonly PdfPageInfo[]): string {
+  if (pages.length === 0) return ''
+  const parts = new Array<string>(pages.length)
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i]
+    const width = Number.isFinite(page.width) && page.width > 0 ? Math.round(page.width * 100) : 0
+    const height = Number.isFinite(page.height) && page.height > 0 ? Math.round(page.height * 100) : 0
+    parts[i] = `${width}x${height}`
+  }
+  return parts.join(',')
+}
+
 export function usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation
 }: PdfPageVisibilityOptions) {
+  const pagesGeometrySignature = useMemo(
+    () => computePagesGeometrySignature(pages),
+    [pages],
+  )
+
   useEffect(() => {
     const element = scrollRef.current
     if (!element || pages.length === 0) return
@@ -234,5 +251,5 @@ export function usePdfPageVisibility({
       element.removeEventListener('scroll', schedule)
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [displayWidth, layout, pages.length, rotation, viewportHeight])
+  }, [displayWidth, layout, pages.length, pagesGeometrySignature, rotation, viewportHeight])
 }
