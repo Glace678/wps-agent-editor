@@ -144,12 +144,15 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   const listPanelRef = useRef<HTMLDivElement>(null)
   const listContentRef = useRef<HTMLDivElement>(null)
   const listWidthRef = useRef(DEFAULT_LIST_WIDTH)
+  const activeResizeCleanupRef = useRef<(() => void) | null>(null)
   const customConnectionTestRef = useRef(0)
   const [listWidth, setListWidth] = useState(DEFAULT_LIST_WIDTH)
 
   const startListResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || !event.isPrimary) return
     event.preventDefault()
+    activeResizeCleanupRef.current?.()
+
     const startX = event.clientX
     const startWidth = listWidthRef.current
     const pointerId = event.pointerId
@@ -182,26 +185,43 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       if (animationFrame === null) animationFrame = requestAnimationFrame(flushWidth)
     }
 
-    const finishResize = () => {
+    const finishResize = (commitState = true) => {
       if (finished) return
       finished = true
+      if (activeResizeCleanupRef.current === cleanupOnUnmount) {
+        activeResizeCleanupRef.current = null
+      }
       document.removeEventListener('pointermove', onPointerMove, true)
       document.removeEventListener('pointerup', onPointerEnd, true)
       document.removeEventListener('pointercancel', onPointerEnd, true)
-      window.removeEventListener('blur', finishResize)
+      window.removeEventListener('blur', onWindowBlur)
 
-      if (animationFrame !== null) cancelAnimationFrame(animationFrame)
-      flushWidth()
-      setListWidth(latestWidth)
+      if (animationFrame !== null) {
+        cancelAnimationFrame(animationFrame)
+        animationFrame = null
+      }
+      if (commitState) {
+        flushWidth()
+        setListWidth(latestWidth)
+      }
       resizeHandle.removeAttribute('data-resizing')
       document.body.style.cursor = previousCursor
       document.body.style.userSelect = previousUserSelect
     }
 
+    const onWindowBlur = () => {
+      finishResize(true)
+    }
+
     const onPointerEnd = (endEvent: PointerEvent) => {
       if (endEvent.pointerId !== pointerId) return
-      finishResize()
+      finishResize(true)
     }
+
+    const cleanupOnUnmount = () => {
+      finishResize(false)
+    }
+    activeResizeCleanupRef.current = cleanupOnUnmount
 
     resizeHandle.setAttribute('data-resizing', 'true')
     document.body.style.cursor = 'col-resize'
@@ -209,7 +229,11 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     document.addEventListener('pointermove', onPointerMove, true)
     document.addEventListener('pointerup', onPointerEnd, true)
     document.addEventListener('pointercancel', onPointerEnd, true)
-    window.addEventListener('blur', finishResize)
+    window.addEventListener('blur', onWindowBlur)
+  }, [])
+
+  useEffect(() => () => {
+    activeResizeCleanupRef.current?.()
   }, [])
 
   const load = useCallback(async (forceRefresh = false): Promise<ProviderDefinition[]> => {

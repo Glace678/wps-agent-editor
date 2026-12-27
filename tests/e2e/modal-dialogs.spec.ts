@@ -4,9 +4,43 @@ import { e2eTestTimeout } from './support/timeouts'
 
 const docxBytesPromise = createMinimalPagedDocx(1)
 
-async function installDesktopMock(page: Page, options: { openWordDoc?: boolean } = {}): Promise<void> {
+type MockProvider = {
+  id: string
+  name: string
+  api: string
+  npm: string
+  env: string[]
+  protocol: string
+  models: Array<{ id: string; name: string }>
+  defaultModel: string
+  isCustom: boolean
+  isLocal: boolean
+}
+
+const DEFAULT_MOCK_PROVIDERS: MockProvider[] = [{
+  id: 'ollama',
+  name: 'Ollama',
+  api: 'http://127.0.0.1:11434/v1',
+  npm: '',
+  env: [],
+  protocol: 'openaiCompatible',
+  models: [{ id: 'test-model', name: 'Test Model' }],
+  defaultModel: 'test-model',
+  isCustom: false,
+  isLocal: true,
+}]
+
+async function installDesktopMock(
+  page: Page,
+  options: { openWordDoc?: boolean; providers?: MockProvider[] } = {},
+): Promise<void> {
   const bytes = options.openWordDoc ? Array.from(await docxBytesPromise) : []
-  await page.addInitScript(({ rawBytes, openWordDoc }: { rawBytes: number[]; openWordDoc: boolean }) => {
+  const providers = options.providers ?? DEFAULT_MOCK_PROVIDERS
+  await page.addInitScript(({ rawBytes, openWordDoc, mockProviders }: {
+    rawBytes: number[]
+    openWordDoc: boolean
+    mockProviders: MockProvider[]
+  }) => {
     const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
       const out = new Uint8Array(8 + meta.length + payload.length)
@@ -83,18 +117,7 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
         case 'agents_list':
           return agents
         case 'providers_list':
-          return [{
-            id: 'ollama',
-            name: 'Ollama',
-            api: 'http://127.0.0.1:11434/v1',
-            npm: '',
-            env: [],
-            protocol: 'openaiCompatible',
-            models: [{ id: 'test-model', name: 'Test Model' }],
-            defaultModel: 'test-model',
-            isCustom: false,
-            isLocal: true,
-          }]
+          return mockProviders
         case 'providers_auth_status':
           return {}
         case 'providers_detect_ollama':
@@ -127,7 +150,7 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc) })
+  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc), mockProviders: providers })
 }
 
 test('AgentConfigDialog, CollaborationConfigDialog, and ProviderSettings trap focus, guard IME, and dismiss on Escape', async ({ page }) => {
@@ -260,4 +283,140 @@ test('WordInsertTableDialog traps focus and Enter on Cancel closes without inser
   await expect(tableDialog).toHaveCount(0)
   const tablesAfter = await page.locator('.superdoc-page table').count()
   expect(tablesAfter).toBe(tablesBefore)
+})
+
+test('ProviderSettings virtualizes provider rows, falls back to initials on broken logos, and cleans up resize on unmount', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const manyProviders: MockProvider[] = [
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      api: 'https://api.deepseek.com/v1',
+      npm: '',
+      env: ['DEEPSEEK_API_KEY'],
+      protocol: 'openaiCompatible',
+      models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      defaultModel: 'deepseek-chat',
+      isCustom: false,
+      isLocal: false,
+    },
+    {
+      id: 'ollama',
+      name: 'Ollama',
+      api: 'http://127.0.0.1:11434/v1',
+      npm: '',
+      env: [],
+      protocol: 'openaiCompatible',
+      models: [{ id: 'test-model', name: 'Test Model' }],
+      defaultModel: 'test-model',
+      isCustom: false,
+      isLocal: true,
+    },
+    ...Array.from({ length: 178 }, (_, index) => {
+      const padded = String(index + 1).padStart(3, '0')
+      return {
+        id: `provider-${padded}`,
+        name: `ZZ Provider ${padded}`,
+        api: `https://provider-${padded}.example.com/v1`,
+        npm: '',
+        env: [],
+        protocol: 'openaiCompatible',
+        models: [{ id: `model-${padded}`, name: `Model ${padded}` }],
+        defaultModel: `model-${padded}`,
+        isCustom: false,
+        isLocal: false,
+      }
+    }),
+  ]
+
+  // Force the ollama logo image to fail decoding while keeping HTTP 200 so
+  // browser-acceptance runtimeSignals stays clean.
+  await page.route('**/provider-logos/ollama.*', async (route) => {
+    if (route.request().resourceType() !== 'image') {
+      await route.continue()
+      return
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: Buffer.from('not-a-valid-image'),
+    })
+  })
+
+  await installDesktopMock(page, { providers: manyProviders })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const providerTrigger = page.locator('aside button:has(svg.lucide-key)').first()
+  await providerTrigger.waitFor({ timeout: 20_000 })
+  await providerTrigger.click()
+
+  const providerDialog = page.locator('[role="dialog"][aria-modal="true"]')
+  await expect(providerDialog).toHaveCount(1)
+
+  const deepseekRow = providerDialog.getByTestId('provider-option-deepseek')
+  await expect(deepseekRow).toBeVisible()
+
+  // 1. Bounded rendered row count on modal open (180 total providers, only viewport + overscan mounted)
+  const providerRows = providerDialog.locator('[data-testid^="provider-option-"]')
+  const initialRowCount = await providerRows.count()
+  expect(initialRowCount).toBeGreaterThan(0)
+  expect(initialRowCount).toBeLessThan(50)
+
+  // 2. Lazy image attributes on loaded provider logo + initials fallback on broken image error
+  const deepseekImg = deepseekRow.locator('img')
+  await expect(deepseekImg).toHaveCount(1)
+  await expect(deepseekImg).toHaveAttribute('loading', 'lazy')
+  await expect(deepseekImg).toHaveAttribute('decoding', 'async')
+
+  const ollamaRow = providerDialog.getByTestId('provider-option-ollama')
+  await expect(ollamaRow).toBeVisible()
+  await expect(ollamaRow.locator('img')).toHaveCount(0)
+  await expect(ollamaRow.locator('span').filter({ hasText: /^OL$/ })).toHaveCount(1)
+
+  // Scrolling the Radix viewport mounts rows further down while keeping DOM count bounded
+  const viewport = providerDialog.locator('[data-radix-scroll-area-viewport]').first()
+  await viewport.evaluate((el) => {
+    el.scrollTop = 3600
+    el.dispatchEvent(new Event('scroll'))
+  })
+  await expect(providerDialog.getByTestId('provider-option-provider-095')).toBeVisible()
+  const scrolledRowCount = await providerRows.count()
+  expect(scrolledRowCount).toBeGreaterThan(0)
+  expect(scrolledRowCount).toBeLessThan(50)
+
+  // Search filtering still renders empty state on zero matches
+  const searchInput = providerDialog.getByTestId('provider-search')
+  await searchInput.fill('definitely-no-matching-provider-xyz')
+  await expect(providerDialog.getByTestId('provider-search-empty')).toBeVisible()
+  await expect(providerRows).toHaveCount(0)
+  await searchInput.fill('')
+  await expect(providerDialog.getByTestId('provider-search-empty')).toHaveCount(0)
+
+  // 3. Unmounting mid-drag restores document.body.style.cursor and userSelect
+  const resizer = providerDialog.getByTestId('provider-list-resizer')
+  await resizer.evaluate((el) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      isPrimary: true,
+      pointerId: 1,
+      clientX: 224,
+    }))
+  })
+  const midDragStyles = await page.evaluate(() => ({
+    cursor: document.body.style.cursor,
+    userSelect: document.body.style.userSelect,
+  }))
+  expect(midDragStyles).toEqual({ cursor: 'col-resize', userSelect: 'none' })
+
+  await page.keyboard.press('Escape')
+  await expect(providerDialog).toHaveCount(0)
+
+  const afterUnmountStyles = await page.evaluate(() => ({
+    cursor: document.body.style.cursor,
+    userSelect: document.body.style.userSelect,
+  }))
+  expect(afterUnmountStyles).toEqual({ cursor: '', userSelect: '' })
 })

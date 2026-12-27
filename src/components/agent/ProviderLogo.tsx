@@ -29,8 +29,12 @@ export function ProviderLogo({
 }: ProviderLogoProps) {
   const cached = resolveProviderLogoAsset(providerId, providerName)
   const [loaded, setLoaded] = useState<ProviderLogoAsset | undefined>(cached)
+  const logoKey = `${providerId}\0${providerName}`
+  const [failedLogoKey, setFailedLogoKey] = useState<string | null>(null)
+  const hasImageError = failedLogoKey === logoKey
 
   useEffect(() => {
+    setFailedLogoKey(null)
     const syncAsset = resolveProviderLogoAsset(providerId, providerName)
     if (syncAsset) {
       setLoaded(syncAsset)
@@ -49,12 +53,15 @@ export function ProviderLogo({
   const asset = cached ?? loaded
   const label = title || providerName
 
-  if (asset?.kind === 'image') {
+  if (asset?.kind === 'image' && !hasImageError) {
     return (
       <img
         alt={decorative ? '' : label}
         aria-hidden={decorative || undefined}
         className={`block shrink-0 object-contain ${className}`}
+        decoding="async"
+        loading="lazy"
+        onError={() => setFailedLogoKey(logoKey)}
         role={decorative ? undefined : 'img'}
         src={asset.url}
         title={title}

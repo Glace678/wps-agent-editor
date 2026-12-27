@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react'
-import { memo, type LegacyRef } from 'react'
+import { memo, useEffect, useRef, useState, type LegacyRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -7,6 +7,9 @@ import type { AuthStatus } from '@/types/provider'
 import type { ProviderSearchResult } from '@/lib/provider-search'
 import { ProviderLogo } from '../ProviderLogo'
 import { ProviderEnableSwitch } from './ProviderEnableSwitch'
+
+const PROVIDER_ROW_HEIGHT = 40
+const OVERSCAN_ROWS = 6
 
 export const ProviderListPanel = memo(function ProviderListPanel({
   listRef,
@@ -46,6 +49,100 @@ export const ProviderListPanel = memo(function ProviderListPanel({
   onToggleProvider: (id: string) => void
   onAddCustom: () => void
 }) {
+  const scrollAreaRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<HTMLElement | null>(null)
+  const lastScrolledSelectionRef = useRef<string | null>(null)
+  const [viewportHeight, setViewportHeight] = useState(0)
+  const [scrollTop, setScrollTop] = useState(0)
+
+  useEffect(() => {
+    const viewport = scrollAreaRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]') ?? null
+    viewportRef.current = viewport
+    if (!viewport) return
+
+    const updateViewportHeight = () => {
+      const measured = viewport.clientHeight
+      if (measured > 0) {
+        setViewportHeight((prev) => (prev === measured ? prev : measured))
+      }
+    }
+
+    const handleScroll = () => {
+      const nextTop = viewport.scrollTop
+      setScrollTop((prev) => (prev === nextTop ? prev : nextTop))
+    }
+
+    updateViewportHeight()
+    handleScroll()
+    viewport.addEventListener('scroll', handleScroll, { passive: true })
+
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(updateViewportHeight)
+      resizeObserver.observe(viewport)
+    }
+
+    return () => {
+      viewport.removeEventListener('scroll', handleScroll)
+      resizeObserver?.disconnect()
+      if (viewportRef.current === viewport) {
+        viewportRef.current = null
+      }
+    }
+  }, [])
+
+  const isVirtualized = viewportHeight > 0
+  const totalHeight = filtered.length * PROVIDER_ROW_HEIGHT
+  const maxScrollTop = isVirtualized ? Math.max(0, totalHeight - viewportHeight) : 0
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop)
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport || !isVirtualized) return
+    if (viewport.scrollTop > maxScrollTop) {
+      viewport.scrollTop = maxScrollTop
+      setScrollTop((prev) => (prev === maxScrollTop ? prev : maxScrollTop))
+    }
+  }, [isVirtualized, maxScrollTop])
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport || !isVirtualized || filtered.length === 0) return
+    if (lastScrolledSelectionRef.current === selectedId) return
+
+    const selectedIndex = filtered.findIndex(({ provider }) => provider.id === selectedId)
+    if (selectedIndex < 0) return
+
+    lastScrolledSelectionRef.current = selectedId
+    const rowTop = selectedIndex * PROVIDER_ROW_HEIGHT
+    const rowBottom = rowTop + PROVIDER_ROW_HEIGHT
+    const currentHeight = viewport.clientHeight > 0 ? viewport.clientHeight : viewportHeight
+    const viewTop = viewport.scrollTop
+    const viewBottom = viewTop + currentHeight
+
+    if (rowTop < viewTop) {
+      viewport.scrollTop = rowTop
+      setScrollTop((prev) => (prev === rowTop ? prev : rowTop))
+    } else if (rowBottom > viewBottom) {
+      const nextTop = Math.max(0, rowBottom - currentHeight)
+      viewport.scrollTop = nextTop
+      setScrollTop((prev) => (prev === nextTop ? prev : nextTop))
+    }
+  }, [filtered, isVirtualized, selectedId, viewportHeight])
+
+  const visibleCount = isVirtualized ? Math.ceil(viewportHeight / PROVIDER_ROW_HEIGHT) : filtered.length
+  const startIndex = isVirtualized
+    ? Math.max(0, Math.floor(clampedScrollTop / PROVIDER_ROW_HEIGHT) - OVERSCAN_ROWS)
+    : 0
+  const endIndex = isVirtualized
+    ? Math.min(filtered.length, startIndex + visibleCount + OVERSCAN_ROWS * 2)
+    : filtered.length
+  const visibleRows = isVirtualized ? filtered.slice(startIndex, endIndex) : filtered
+  const topSpacerHeight = isVirtualized ? startIndex * PROVIDER_ROW_HEIGHT : 0
+  const bottomSpacerHeight = isVirtualized
+    ? Math.max(0, (filtered.length - endIndex) * PROVIDER_ROW_HEIGHT)
+    : 0
+
   return (
     <div
       ref={listRef}
@@ -72,7 +169,7 @@ export const ProviderListPanel = memo(function ProviderListPanel({
           </p>
         )}
       </div>
-      <ScrollArea className="min-w-0 flex-1">
+      <ScrollArea ref={scrollAreaRef} className="min-w-0 flex-1">
         <div
           ref={contentRef}
           className="min-w-0 overflow-hidden"
@@ -87,21 +184,24 @@ export const ProviderListPanel = memo(function ProviderListPanel({
               {labels.noSearchResults}
             </p>
           )}
-          {filtered.map(({ provider: p }) => {
+          {topSpacerHeight > 0 && (
+            <div aria-hidden="true" style={{ height: topSpacerHeight }} />
+          )}
+          {visibleRows.map(({ provider: p }) => {
             const hasConfiguredApiKey = authStatus[p.id]?.configured
               && authStatus[p.id]?.type === 'api'
             return (
               <div
                 key={p.id}
                 data-testid={`provider-option-${p.id}`}
-                className={`flex w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
+                className={`flex h-10 w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
                   selectedId === p.id ? 'bg-accent' : ''
                 }`}
                 onClick={() => onSelect(p.id)}
               >
                 <button
                   type="button"
-                  className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
+                  className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
                   aria-pressed={selectedId === p.id}
                 >
                   <ProviderLogo
@@ -127,6 +227,9 @@ export const ProviderListPanel = memo(function ProviderListPanel({
               </div>
             )
           })}
+          {bottomSpacerHeight > 0 && (
+            <div aria-hidden="true" style={{ height: bottomSpacerHeight }} />
+          )}
         </div>
       </ScrollArea>
       <div className="border-t p-2">
