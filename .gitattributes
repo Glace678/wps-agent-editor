@@ -1,0 +1,2 @@
+# Keep patch-package diffs in LF so Windows checkouts do not inject CRLF into patched node_modules.
+patches/*.patch text eol=lf
